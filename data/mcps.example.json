@@ -42,6 +42,13 @@
     "enable": true
   },
   {
+    "name": "docker",
+    "command": "cmd.exe",
+    "args": "/c npx -y @hypnosis/docker-mcp-server",
+    "url": "",
+    "enable": true
+  },
+  {
     "name": "github",
     "command": "docker",
     "args": "run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server",
