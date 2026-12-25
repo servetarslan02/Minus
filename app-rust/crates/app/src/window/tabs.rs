@@ -152,6 +152,7 @@ pub enum WindowCmd {
     BrowserSwitchTab(u32),
     BrowserCloseTab(u32),
     TabNavigated { id: u32, url: String },
+    FocusWindow,
 }
 
 pub(super) struct NativeTab {

@@ -100,6 +100,15 @@ fn build_child_tab(
     })
 }
 
+fn bring_window_to_front(window: &tao::window::Window, webview: &wry::WebView) {
+    window.set_minimized(false);
+    window.set_visible(true);
+    window.set_always_on_top(true);
+    window.set_focus();
+    window.set_always_on_top(false);
+    let _ = webview.focus();
+}
+
 pub fn run_window(url: String) -> wry::Result<()> {
     let event_loop = tao::event_loop::EventLoopBuilder::<WindowCmd>::with_user_event().build();
     if let Ok(mut g) = window_proxy_store().lock() {
@@ -114,15 +123,25 @@ pub fn run_window(url: String) -> wry::Result<()> {
         .with_inner_size(tao::dpi::LogicalSize::new(1240.0, 760.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 520.0))
         .with_maximized(true)
+        .with_focused(true)
         .build(&event_loop)
         .expect("Pencere olusturulamadi");
 
     let mut web_context = wry::WebContext::new(Some(persistent_webview_profile_dir()));
+    let initial_focus_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let initial_focus_flag = initial_focus_done.clone();
 
     let webview = wry::WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&url)
         .with_background_color((24, 24, 28, 255))
         .with_devtools(cfg!(debug_assertions))
+        .with_on_page_load_handler(move |ev, _| {
+            if matches!(ev, wry::PageLoadEvent::Finished)
+                && !initial_focus_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                send_window_cmd(WindowCmd::FocusWindow);
+            }
+        })
         .build(&window)?;
 
     let mut browser_tabs: Vec<NativeTab> = Vec::new();
@@ -146,6 +165,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
         };
 
     apply_bounds(&window, &webview, window.inner_size());
+    bring_window_to_front(&window, &webview);
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = tao::event_loop::ControlFlow::Wait;
@@ -347,6 +367,9 @@ pub fn run_window(url: String) -> wry::Result<()> {
                         }
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
                     }
+                }
+                WindowCmd::FocusWindow => {
+                    bring_window_to_front(&window, &webview);
                 }
             },
             _ => {}
