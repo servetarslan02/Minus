@@ -196,16 +196,17 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                           return (
                             <AnimatedAccordionCard
                               key={`r-${bi}`}
-                              defaultOpen={!!m.live}
-                              className="glass-reasoning-card w-full min-w-0 rounded-2xl overflow-hidden group/r"
-                              headerClassName="px-3.5 py-2.5 text-[12px] text-[var(--warning-text)] flex items-center justify-between gap-2 select-none cursor-pointer hover:bg-white/[0.04] transition"
+                              defaultOpen={false}
+                              forceOpen={isLastStreaming}
+                              className="glass-reasoning-card w-full min-w-0 rounded-xl overflow-hidden group/r"
+                              headerClassName="px-3 py-1.5 text-[11px] text-[var(--warning-text)] flex items-center justify-between gap-2 select-none cursor-pointer hover:bg-white/[0.04] transition"
                               chevronClassName="text-[var(--warning-text)]"
                               renderHeader={(chevron) => (
                                 <>
-                                  <span className="flex items-center gap-2 min-w-0">
+                                  <span className="flex items-center gap-1.5 min-w-0">
                                     {chevron}
                                     <Sparkles
-                                      className={`w-3.5 h-3.5 text-[var(--warning-text)] shrink-0 ${
+                                      className={`w-3 h-3 text-[var(--warning-text)] shrink-0 ${
                                         isLastStreaming ? "animate-pulse" : ""
                                       }`}
                                     />
@@ -213,12 +214,12 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       {isLastStreaming ? "Düşünüyor…" : "Düşünme süreci"}
                                     </span>
                                     {!isLastStreaming && charLen > 0 && (
-                                      <span className="text-[10.5px] font-mono text-[var(--text-muted)] px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/40 border border-[var(--border-subtle)]">
+                                      <span className="text-[10px] font-mono text-[var(--text-muted)] px-1.5 py-0.2 rounded bg-[var(--bg-canvas)]/40 border border-[var(--border-subtle)]">
                                         {charLen.toLocaleString()} krk
                                       </span>
                                     )}
                                   </span>
-                                  <Badge tone="warn" className="shrink-0">
+                                  <Badge tone="warn" className="shrink-0 text-[10px] py-0">
                                     {isLastStreaming ? "Canlı" : "Tamamlandı"}
                                   </Badge>
                                 </>
@@ -227,11 +228,11 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                               <AutoScrollPane
                                 as="pre"
                                 contentKey={`${b.text?.length || 0}-${isLastStreaming ? 1 : 0}`}
-                                className="px-4 pb-3.5 pt-2.5 border-t border-[var(--warning-border)]/35 font-mono italic text-[12.5px] leading-relaxed text-[var(--text-secondary)]/85 whitespace-pre-wrap break-words max-h-[45vh] overflow-y-auto"
+                                className="px-3 pb-2.5 pt-2 border-t border-[var(--warning-border)]/35 font-mono italic text-[11px] leading-snug text-[var(--text-secondary)]/85 whitespace-pre-wrap break-words max-h-[20vh] overflow-y-auto"
                               >
                                 {b.text}
                                 {isLastStreaming && (
-                                  <span className="inline-block w-1.5 h-3.5 bg-[var(--warning)] animate-pulse ml-0.5 align-middle rounded-sm" />
+                                  <span className="inline-block w-1.5 h-3 bg-[var(--warning)] animate-pulse ml-0.5 align-middle rounded-sm" />
                                 )}
                               </AutoScrollPane>
                             </AnimatedAccordionCard>
