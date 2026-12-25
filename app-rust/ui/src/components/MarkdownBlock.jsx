@@ -129,10 +129,74 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
   );
 });
 
+function resolveMarkdownImageSrc(rawSrc) {
+  const src = String(rawSrc || "").trim();
+  if (!src) return "";
+  if (/^(https?:|data:|blob:|\/)/i.test(src)) return src;
+  return `/api/local-image?path=${encodeURIComponent(src)}`;
+}
+
+const InlineImage = React.memo(function InlineImage({ src, alt }) {
+  const [zoomed, setZoomed] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const resolved = resolveMarkdownImageSrc(src);
+
+  useEffect(() => {
+    if (!zoomed) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") setZoomed(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [zoomed]);
+
+  if (!resolved || failed) {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2 py-1 my-1 rounded-lg text-xs font-mono bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] text-[var(--text-muted)]">
+        Görsel yüklenemedi: {alt || src}
+      </span>
+    );
+  }
+
+  return (
+    <>
+      <figure className="my-3 inline-block max-w-full">
+        <img
+          src={resolved}
+          alt={alt || "Görsel önizleme"}
+          loading="lazy"
+          onClick={() => setZoomed(true)}
+          onError={() => setFailed(true)}
+          className="max-h-[420px] max-w-full rounded-xl border border-[var(--border-subtle)] object-contain cursor-zoom-in hover:opacity-95 transition bg-black/15"
+          title="Büyütmek için tıkla"
+        />
+        {alt && (
+          <figcaption className="mt-1.5 text-[11px] text-[var(--text-muted)] font-mono truncate max-w-[480px]">
+            {alt}
+          </figcaption>
+        )}
+      </figure>
+      {zoomed && (
+        <div
+          onClick={() => setZoomed(false)}
+          className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-sm flex items-center justify-center p-6 cursor-zoom-out"
+        >
+          <img
+            src={resolved}
+            alt={alt || "Görsel önizleme"}
+            className="max-h-[90vh] max-w-[92vw] rounded-2xl shadow-2xl object-contain"
+          />
+        </div>
+      )}
+    </>
+  );
+});
+
 function MarkdownBlock({ content, theme = "dark", onPreview }) {
   const components = useMemo(
     () => ({
       code: (props) => <CodeBlock {...props} theme={theme} onPreview={onPreview} />,
+      img: ({ src, alt }) => <InlineImage src={src} alt={alt} />,
       a: ({ href, children, ...props }) => (
         <a
           href={href}

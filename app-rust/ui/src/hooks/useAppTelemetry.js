@@ -52,7 +52,9 @@ export function useAppTelemetry({
     }
   };
 
-  // Tek merkezi /api/slots poller'ı (akışta 250ms, boştayken 4sn adaptif)
+  const wakeSlotsPollRef = useRef(null);
+
+  // Tek merkezi /api/slots poller'ı (akışta 250ms, boştayken 5sn adaptif; akış başlayınca anında uyanır)
   useEffect(() => {
     let alive = true;
     let timer = null;
@@ -76,6 +78,7 @@ export function useAppTelemetry({
           prev &&
           prev.is_processing === d.is_processing &&
           prev.n_ctx === d.n_ctx &&
+          prev.n_past === d.n_past &&
           prev.n_prompt_tokens === d.n_prompt_tokens &&
           prev.n_decoded === d.n_decoded
             ? prev
@@ -84,6 +87,17 @@ export function useAppTelemetry({
 
         if (d.strata_last?.id !== undefined && d.strata_last?.id !== null) {
           turnRef.current.lastStrataId = d.strata_last.id;
+        }
+        const sidNow = activeSessionRef?.current;
+        const liveCtxNow = Math.max(
+          Number(d.n_past || 0),
+          Number(d.n_prompt_tokens || 0) + Number(d.n_decoded || 0)
+        );
+        if (streamingRef.current && sidNow && liveCtxNow > 0) {
+          setSessionCtxById((prev) => {
+            const cur = prev[sidNow] || 0;
+            return liveCtxNow > cur ? { ...prev, [sidNow]: liveCtxNow } : prev;
+          });
         }
         if (!streamingRef.current) {
           return;
@@ -221,12 +235,23 @@ export function useAppTelemetry({
         schedule();
       }
     };
+    wakeSlotsPollRef.current = () => {
+      if (timer) clearTimeout(timer);
+      poll();
+    };
     poll();
     return () => {
       alive = false;
+      wakeSlotsPollRef.current = null;
       if (timer) clearTimeout(timer);
     };
   }, []);
+
+  useEffect(() => {
+    if (streaming) {
+      wakeSlotsPollRef.current?.();
+    }
+  }, [streaming]);
 
   useEffect(() => {
     refreshStatus();

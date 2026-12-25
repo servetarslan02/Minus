@@ -35,10 +35,11 @@ export default function ContextRing({
   }, [pinned]);
 
   const activeLimit = maxCtx || slots?.n_ctx || 0;
-  const livePrompt = streaming && slots?.is_processing ? Number(slots?.n_prompt_tokens || 0) : 0;
-  const liveDecoded = streaming && slots?.is_processing ? Number(slots?.n_decoded || 0) : 0;
-  const liveCtx = livePrompt > 0 ? livePrompt + liveDecoded : 0;
-  const rawCtx = liveCtx > 0 ? liveCtx : sessionCtx || 0;
+  const livePast = streaming ? Number(slots?.n_past || 0) : 0;
+  const livePrompt = streaming ? Number(slots?.n_prompt_tokens || 0) : 0;
+  const liveDecoded = streaming ? Number(slots?.n_decoded || 0) : 0;
+  const liveCtx = Math.max(livePast, livePrompt > 0 ? livePrompt + liveDecoded : 0);
+  const rawCtx = streaming ? Math.max(liveCtx, sessionCtx || 0) : (sessionCtx || 0);
   const currentCtx = activeLimit > 0 ? Math.min(rawCtx, activeLimit) : rawCtx;
   if (activeLimit <= 0) return null;
 

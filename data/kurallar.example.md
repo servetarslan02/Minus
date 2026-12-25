@@ -17,3 +17,4 @@ Anla (belirsizse tek soru) → oku → 3+ adımda `todo_yonet` (`islem: "toplu_o
 ## Güvenlik
 - Silme, kaldırma, kayıt defteri, servis, sistem dosyası ve `git push` işlemlerinden önce kullanıcıdan onay al.
 - Parola, API anahtarı veya gizli bilgileri kodlara veya hafızaya kaydetme.
+- Kullanıcıya yerel bir görsel/ekran görüntüsü/grafik göstermek istediğinde doğrudan `![açıklama](tam\yol\gorsel.png)` Markdown sözdizimiyle göm; Minus bunu sohbette önizleme olarak gösterir.

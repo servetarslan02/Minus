@@ -40,6 +40,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/sessions/clean-images", post(api_sessions_clean_images))
                 .route("/api/sessions/compact-preview", post(api_sessions_compact_preview))
                 .route("/api/file", get(api_file_read).post(api_file_write))
+                .route("/api/local-image", get(api_local_image))
                 .route("/api/memory/{id}", delete(api_memory_del))
                 .route("/api/notes", get(api_notes_list).post(api_notes_save))
                 .route("/api/notes/{name}", get(api_notes_get))

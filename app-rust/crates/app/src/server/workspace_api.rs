@@ -27,6 +27,73 @@ pub(super) async fn api_file_read(
     }
 }
 
+pub(super) async fn api_local_image(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raw = q.get("path").map(|s| s.as_str()).unwrap_or("").trim();
+    if raw.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
+    }
+    let cleaned = if let Some(rest) = raw.strip_prefix("file:") {
+        rest.trim_start_matches('/')
+    } else {
+        raw
+    };
+    let candidate = std::path::PathBuf::from(cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        state.paths.root.join(candidate)
+    };
+    let Ok(canon) = std::fs::canonicalize(&resolved) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "görsel bulunamadı" }))).into_response();
+    };
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "yalnızca görsel dosyaları önizlenebilir" })),
+            )
+                .into_response();
+        }
+    };
+    const MAX_IMG_BYTES: u64 = 25 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&canon) {
+        if meta.len() > MAX_IMG_BYTES {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "görsel 25 MB sınırını aşıyor" }))).into_response();
+        }
+    }
+    match tokio::fs::read(&canon).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("görsel okunamadı: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) async fn api_file_write(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
