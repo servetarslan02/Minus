@@ -1,20 +1,55 @@
-//! Axum uzaktan erişim kimlik doğrulama ara katmanı (`RemoteAuthConfig`).
+//! Axum uzaktan erişim kimlik doğrulama, Origin/CSRF, CSP ve araç kısıtlama ara katmanı (`RemoteAuthConfig`).
 //! Varsayılan olarak `enabled = false` (yerel tek kullanıcı `127.0.0.1` sıfır engel).
 
 use axum::{
     extract::Request,
-    http::StatusCode,
+    http::{header::HeaderName, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
 use minus_auth::RemoteAuthConfig;
+use minus_core::AppPaths;
 use serde_json::{json, Value};
-use std::sync::{OnceLock, RwLock};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{OnceLock, RwLock},
+};
+
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; frame-ancestors 'self'";
+
+fn auth_config_path() -> PathBuf {
+    AppPaths::from_env().data_dir.join("auth.json")
+}
+
+fn load_auth_config() -> RemoteAuthConfig {
+    let path = auth_config_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return RemoteAuthConfig::default();
+    };
+    serde_json::from_str::<RemoteAuthConfig>(&raw).unwrap_or_default()
+}
+
+fn save_auth_config(cfg: &RemoteAuthConfig) -> Result<(), String> {
+    let path = auth_config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("auth dizini oluşturulamadı: {e}"))?;
+    }
+    let payload = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("auth yapılandırması serileştirilemedi: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &payload).map_err(|e| format!("geçici auth dosyası yazılamadı: {e}"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, &payload).map_err(|e| format!("auth dosyası yazılamadı: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
 
 pub fn global_auth_config() -> &'static RwLock<RemoteAuthConfig> {
     static CFG: OnceLock<RwLock<RemoteAuthConfig>> = OnceLock::new();
-    CFG.get_or_init(|| RwLock::new(RemoteAuthConfig::default()))
+    CFG.get_or_init(|| RwLock::new(load_auth_config()))
 }
 
 pub(crate) fn extract_host_only(host: &str) -> String {
@@ -27,14 +62,69 @@ pub(crate) fn extract_host_only(host: &str) -> String {
     inner.trim().to_ascii_lowercase()
 }
 
+pub fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = extract_host_only(authority);
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
+    cfg.enabled && cfg.is_host_allowed(authority)
+}
+
+pub(crate) fn is_tool_execution_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/shell"
+            | "/api/tools/call"
+            | "/api/mcp/call"
+            | "/api/unity/call"
+            | "/api/file"
+            | "/api/agent/control"
+            | "/api/models/server"
+            | "/mcp"
+    ) || path.starts_with("/api/file/")
+        || path.starts_with("/api/hooks/")
+}
+
+fn attach_security_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.entry(HeaderName::from_static("content-security-policy"))
+        .or_insert_with(|| HeaderValue::from_static(CSP_POLICY));
+    headers.entry(HeaderName::from_static("x-content-type-options"))
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers.entry(HeaderName::from_static("referrer-policy"))
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    resp
+}
+
 pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
     let is_protected = path.starts_with("/api/") || path.starts_with("/v1/") || path == "/mcp";
     if !is_protected || path == "/api/ping" || path == "/api/capabilities" {
-        return next.run(req).await;
+        return attach_security_headers(next.run(req).await);
     }
 
-    let check = {
+    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
+        if !origin.trim().is_empty() && !is_allowed_origin(origin) {
+            return attach_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Origin izin listesi dışında." })),
+                )
+                    .into_response(),
+            );
+        }
+    }
+
+    let check: Result<(), (StatusCode, &'static str)> = {
         let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
         if !cfg.enabled {
             Ok(())
@@ -50,19 +140,34 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
             if is_direct_local {
                 Ok(())
             } else if !host.is_empty() && !cfg.is_host_allowed(host) {
-                Err("Host allowlist dışında.")
+                Err((StatusCode::UNAUTHORIZED, "Host allowlist dışında."))
             } else {
                 let api_key = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
                 let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok());
-                cfg.authorize(api_key, auth)
+                match cfg.authorize(api_key, auth) {
+                    Err(msg) => Err((StatusCode::UNAUTHORIZED, msg)),
+                    Ok(()) => {
+                        if cfg.disable_tools_remote && is_tool_execution_path(&path) {
+                            Err((
+                                StatusCode::FORBIDDEN,
+                                "Uzaktan erişimde araç çalıştırma kapalı (disable_tools_remote).",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
             }
         }
     };
 
-    match check {
+    let resp = match check {
         Ok(()) => next.run(req).await,
-        Err(msg) => (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": msg }))).into_response(),
-    }
+        Err((status, msg)) => {
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
+    };
+    attach_security_headers(resp)
 }
 
 pub async fn api_remote_config_get() -> Json<Value> {
@@ -92,19 +197,21 @@ pub async fn api_remote_config_post(Json(body): Json<Value>) -> Json<Value> {
     } else {
         None
     };
+    let persisted = save_auth_config(&cfg).is_ok();
     Json(json!({
         "ok": true,
         "enabled": cfg.enabled,
         "bind_lan": cfg.bind_lan,
         "disable_tools_remote": cfg.disable_tools_remote,
         "key_count": cfg.api_keys.len(),
-        "new_api_key": generated_key
+        "new_api_key": generated_key,
+        "persisted": persisted
     }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::extract_host_only;
+    use super::{extract_host_only, is_allowed_origin, is_tool_execution_path};
 
     #[test]
     fn extract_host_only_handles_ipv6_and_case() {
@@ -113,5 +220,28 @@ mod tests {
         assert_eq!(extract_host_only("LOCALHOST:8765"), "localhost");
         assert_eq!(extract_host_only("127.0.0.1:8765"), "127.0.0.1");
         assert_eq!(extract_host_only("MyHost.local:443"), "myhost.local");
+    }
+
+    #[test]
+    fn allowed_origin_permits_loopback_and_blocks_external() {
+        let local_ip = format!("{}://{}", "http", "127.0.0.1:8765");
+        let local_host = format!("{}://{}", "http", "localhost:5173");
+        let local_v6 = format!("{}://{}", "http", "[::1]:8765");
+        let external = format!("{}://{}", "https", "evil.example.invalid");
+        assert!(is_allowed_origin(&local_ip));
+        assert!(is_allowed_origin(&local_host));
+        assert!(is_allowed_origin(&local_v6));
+        assert!(!is_allowed_origin(&external));
+        assert!(!is_allowed_origin("null"));
+    }
+
+    #[test]
+    fn tool_execution_paths_match_expected_endpoints() {
+        assert!(is_tool_execution_path("/api/shell"));
+        assert!(is_tool_execution_path("/api/tools/call"));
+        assert!(is_tool_execution_path("/api/hooks/check-shell"));
+        assert!(is_tool_execution_path("/mcp"));
+        assert!(!is_tool_execution_path("/api/ping"));
+        assert!(!is_tool_execution_path("/api/sessions"));
     }
 }

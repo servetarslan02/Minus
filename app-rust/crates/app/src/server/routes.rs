@@ -68,6 +68,23 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/memory/global-summary", post(api_memory_global_summary))
                 .fallback(serve_static)
                 .layer(axum::middleware::from_fn(crate::v4::auth_mw::remote_auth_middleware))
-                .layer(CorsLayer::permissive())
+                .layer(
+                    CorsLayer::new()
+                        .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| {
+                            crate::v4::auth_mw::is_allowed_origin(origin.to_str().unwrap_or(""))
+                        }))
+                        .allow_methods([
+                            axum::http::Method::GET,
+                            axum::http::Method::POST,
+                            axum::http::Method::PUT,
+                            axum::http::Method::DELETE,
+                            axum::http::Method::OPTIONS,
+                        ])
+                        .allow_headers([
+                            header::AUTHORIZATION,
+                            header::CONTENT_TYPE,
+                            axum::http::HeaderName::from_static("x-api-key"),
+                        ]),
+                )
                 .with_state(state)
 }

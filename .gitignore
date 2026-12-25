@@ -10,6 +10,7 @@ data/mcps.json
 data/modeller.ini
 data/qwen4.yaml
 data/kurallar.md
+data/auth.json
 
 # === Tarayıcı Profilleri, Önbellekler ve Çalışma Veritabanları ===
 data/veri/cdp-profile/
