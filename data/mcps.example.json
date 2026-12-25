@@ -7,9 +7,23 @@
     "enable": true
   },
   {
+    "name": "playwright",
+    "command": "cmd.exe",
+    "args": "/c npx -y @playwright/mcp@latest",
+    "url": "",
+    "enable": true
+  },
+  {
     "name": "context7",
     "command": "cmd.exe",
     "args": "/c npx -y @upstash/context7-mcp",
+    "url": "",
+    "enable": true
+  },
+  {
+    "name": "sequential-thinking",
+    "command": "cmd.exe",
+    "args": "/c npx -y @modelcontextprotocol/server-sequential-thinking",
     "url": "",
     "enable": true
   },
@@ -26,5 +40,26 @@
     "args": "/c npx -y @magicuidesign/mcp@latest",
     "url": "",
     "enable": true
+  },
+  {
+    "name": "github",
+    "command": "cmd.exe",
+    "args": "/c npx -y @modelcontextprotocol/server-github",
+    "url": "",
+    "enable": false
+  },
+  {
+    "name": "firecrawl",
+    "command": "cmd.exe",
+    "args": "/c npx -y firecrawl-mcp@latest",
+    "url": "",
+    "enable": false
+  },
+  {
+    "name": "memory-graph",
+    "command": "cmd.exe",
+    "args": "/c npx -y @modelcontextprotocol/server-memory",
+    "url": "",
+    "enable": false
   }
 ]
