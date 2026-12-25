@@ -182,6 +182,12 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 .unwrap_or("listele")
                 .trim()
                 .to_ascii_lowercase();
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             match islem.as_str() {
                 "ekle" | "olustur" | "add" => {
                     let aciklama = args
@@ -194,7 +200,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     if aciklama.is_empty() {
                         return Some("Hata: aciklama boş".to_string());
                     }
-                    match todos::add_todo(&state.paths.todos_json, aciklama) {
+                    match todos::add_todo(&todos_path, aciklama) {
                         Ok(item) => format!("Görev eklendi: {item}"),
                         Err(e) => format!("Todo hatası: {e}"),
                     }
@@ -217,7 +223,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     if entries.is_empty() {
                         return Some("Hata: gorevler listesi boş".to_string());
                     }
-                    match todos::create_todos_batch(&state.paths.todos_json, &entries, replace) {
+                    match todos::create_todos_batch(&todos_path, &entries, replace) {
                         Ok(items) => truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000),
                         Err(e) => format!("Todo hatası: {e}"),
                     }
@@ -228,7 +234,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     if id.is_empty() || durum.is_empty() {
                         return Some("Hata: id ve durum gerekli".to_string());
                     }
-                    match todos::update_todo_status(&state.paths.todos_json, id, durum) {
+                    match todos::update_todo_status(&todos_path, id, durum) {
                         Ok(true) => format!("Görev güncellendi: {id} -> {}", todos::normalize_status(durum)),
                         Ok(false) => format!("Görev bulunamadı: {id}"),
                         Err(e) => format!("Todo hatası: {e}"),
@@ -239,7 +245,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     if id.is_empty() {
                         return Some("Hata: id gerekli".to_string());
                     }
-                    match todos::delete_todo(&state.paths.todos_json, id) {
+                    match todos::delete_todo(&todos_path, id) {
                         Ok(true) => format!("Görev silindi: {id}"),
                         Ok(false) => format!("Görev bulunamadı: {id}"),
                         Err(e) => format!("Todo hatası: {e}"),
@@ -247,18 +253,24 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 }
                 "temizle" | "clear" => {
                     let only_done = args.get("sadece_bitenler").and_then(|v| v.as_bool()).unwrap_or(true);
-                    match todos::clear_todos(&state.paths.todos_json, only_done) {
+                    match todos::clear_todos(&todos_path, only_done) {
                         Ok(n) => format!("{n} görev temizlendi."),
                         Err(e) => format!("Todo hatası: {e}"),
                     }
                 }
                 _ => {
-                    let items = todos::load_todos(&state.paths.todos_json);
+                    let items = todos::load_todos(&todos_path);
                     truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000)
                 }
             }
         }
         "create_todos" => {
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             let mut entries: Vec<(String, String)> = Vec::new();
             if let Some(arr) = args.get("todos").or_else(|| args.get("gorevler")).and_then(|v| v.as_array()) {
                 for it in arr {
@@ -274,19 +286,25 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             if entries.is_empty() {
                 return Some("Hata: todos listesi boş".to_string());
             }
-            match todos::create_todos_batch(&state.paths.todos_json, &entries, true) {
+            match todos::create_todos_batch(&todos_path, &entries, true) {
                 Ok(items) => truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000),
                 Err(e) => format!("Todo hatası: {e}"),
             }
         }
         "update_todos" => {
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             let mut updated = 0usize;
             if let Some(arr) = args.get("todos").or_else(|| args.get("updates")).and_then(|v| v.as_array()) {
                 for it in arr {
                     let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let st = it.get("status").or_else(|| it.get("durum")).and_then(|v| v.as_str()).unwrap_or("").trim();
                     if !id.is_empty() && !st.is_empty() {
-                        if todos::update_todo_status(&state.paths.todos_json, id, st).unwrap_or(false) {
+                        if todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
                             updated += 1;
                         }
                     }
@@ -295,53 +313,83 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 args.get("id").and_then(|v| v.as_str()),
                 args.get("status").or_else(|| args.get("durum")).and_then(|v| v.as_str()),
             ) {
-                if todos::update_todo_status(&state.paths.todos_json, id, st).unwrap_or(false) {
+                if todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
                     updated += 1;
                 }
             }
-            let items = todos::load_todos(&state.paths.todos_json);
+            let items = todos::load_todos(&todos_path);
             format!("{updated} görev güncellendi.\n{}", truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 6000))
         }
         "todo_listele" => {
-            let items = todos::load_todos(&state.paths.todos_json);
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
+            let items = todos::load_todos(&todos_path);
             truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000)
         }
         "todo_ekle" => {
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             let aciklama = args.get("aciklama").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("").trim();
             if aciklama.is_empty() {
                 return Some("Hata: aciklama boş".to_string());
             }
-            match todos::add_todo(&state.paths.todos_json, aciklama) {
+            match todos::add_todo(&todos_path, aciklama) {
                 Ok(item) => format!("Görev eklendi: {}", item),
                 Err(e) => format!("Todo hatası: {e}"),
             }
         }
         "todo_guncelle" => {
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             let durum = args.get("durum").or_else(|| args.get("status")).and_then(|v| v.as_str()).unwrap_or("").trim();
             if id.is_empty() || durum.is_empty() {
                 return Some("Hata: id ve durum gerekli".to_string());
             }
-            match todos::update_todo_status(&state.paths.todos_json, id, durum) {
+            match todos::update_todo_status(&todos_path, id, durum) {
                 Ok(true) => format!("Görev güncellendi: {id} -> {}", todos::normalize_status(durum)),
                 Ok(false) => format!("Görev bulunamadı: {id}"),
                 Err(e) => format!("Todo hatası: {e}"),
             }
         }
         "todo_sil" => {
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             if id.is_empty() {
                 return Some("Hata: id gerekli".to_string());
             }
-            match todos::delete_todo(&state.paths.todos_json, id) {
+            match todos::delete_todo(&todos_path, id) {
                 Ok(true) => format!("Görev silindi: {id}"),
                 Ok(false) => format!("Görev bulunamadı: {id}"),
                 Err(e) => format!("Todo hatası: {e}"),
             }
         }
         "todo_temizle" => {
+            let todos_path = session_todos_path(
+                state,
+                args.get("_session_id")
+                    .or_else(|| args.get("session_id"))
+                    .and_then(|v| v.as_str()),
+            );
             let only_done = args.get("sadece_bitenler").and_then(|v| v.as_bool()).unwrap_or(true);
-            match todos::clear_todos(&state.paths.todos_json, only_done) {
+            match todos::clear_todos(&todos_path, only_done) {
                 Ok(n) => format!("{n} görev temizlendi."),
                 Err(e) => format!("Todo hatası: {e}"),
             }

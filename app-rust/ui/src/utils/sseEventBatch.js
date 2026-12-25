@@ -21,7 +21,9 @@ export function createApplyEventBatch({
       } else if (t === "browser_event") {
         sawBrowserEvent = true;
       } else if (t === "todos_updated" && Array.isArray(ev.todos)) {
-        latestTodos = ev.todos;
+        if (!ev.session_id || !sid || ev.session_id === sid) {
+          latestTodos = ev.todos;
+        }
       } else if (t === "tts_sentence") {
         if (autoSpeakRef.current && ev.sentence && typeof window !== "undefined" && "speechSynthesis" in window) {
           const u = new SpeechSynthesisUtterance(ev.sentence);

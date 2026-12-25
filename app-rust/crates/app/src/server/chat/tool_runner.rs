@@ -4,6 +4,7 @@ use super::*;
 pub(super) async fn run_round_tools(
     state_bg: &Arc<AppState>,
     job_bg: &Arc<StreamJob>,
+    session_id: &str,
     backend_base: &str,
     request_model: &str,
     use_strata: bool,
@@ -420,7 +421,15 @@ pub(super) async fn run_round_tools(
                         _ => {
                             let st_exec = state_bg.clone();
                             let nm_exec = nm.clone();
-                            let args_exec = parsed_args.clone();
+                            let mut args_exec = parsed_args.clone();
+                            if matches!(
+                                nm_exec.as_str(),
+                                "todo_yonet" | "todo" | "todo_listele" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
+                            ) {
+                                if let Some(obj) = args_exec.as_object_mut() {
+                                    obj.insert("_session_id".to_string(), json!(session_id));
+                                }
+                            }
                             tokio::task::spawn_blocking(move || {
                                 execute_agent_tool(&st_exec, &nm_exec, &args_exec)
                             })
@@ -492,9 +501,11 @@ pub(super) async fn run_round_tools(
                         nm.as_str(),
                         "todo_yonet" | "todo" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
                     ) {
-                        let latest_todos = todos::load_todos(&state_bg.paths.todos_json);
+                        let todos_path = session_todos_path(state_bg, Some(session_id));
+                        let latest_todos = todos::load_todos(&todos_path);
                         let ev_todos = json!({
                             "type": "todos_updated",
+                            "session_id": session_id,
                             "todos": latest_todos
                         });
                         push(Bytes::from(format!("data: {ev_todos}\n\n")));

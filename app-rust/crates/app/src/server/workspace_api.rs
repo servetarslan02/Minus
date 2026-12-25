@@ -76,7 +76,36 @@ pub(super) async fn api_notes_save(
     }
 }
 
-pub(super) async fn api_todos(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub(super) fn session_todos_path(state: &AppState, session_id: Option<&str>) -> PathBuf {
+    let raw = session_id.unwrap_or("").trim();
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(80)
+        .collect();
+    if clean.is_empty() {
+        return state.paths.todos_json.clone();
+    }
+    state
+        .paths
+        .data_dir
+        .join("veri")
+        .join("session-todos")
+        .join(format!("{clean}.json"))
+}
+
+pub(super) async fn api_todos(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let sid = q.get("session_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+    if let Some(sid_str) = sid {
+        let p = session_todos_path(&state, Some(sid_str));
+        let t1 = tokio::task::spawn_blocking(move || todos::load_todos(&p))
+            .await
+            .unwrap_or_default();
+        return Json(json!({ "session_id": sid_str, "todos": t1, "web_todos": [] }));
+    }
     let p1 = state.paths.todos_json.clone();
     let p2 = state.paths.web_todos_json.clone();
     let (t1, t2) = tokio::task::spawn_blocking(move || (todos::load_todos(&p1), todos::load_todos(&p2)))
@@ -93,7 +122,9 @@ pub(super) async fn api_todos_add(
     if aciklama.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "aciklama gerekli" }))).into_response();
     }
-    match todos::add_todo(&state.paths.todos_json, aciklama) {
+    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let path = session_todos_path(&state, sid);
+    match todos::add_todo(&path, aciklama) {
         Ok(item) => Json(json!({ "ok": true, "item": item })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
@@ -108,7 +139,9 @@ pub(super) async fn api_todos_update(
     if id.is_empty() || durum.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id ve durum gerekli" }))).into_response();
     }
-    match todos::update_todo_status(&state.paths.todos_json, id, durum) {
+    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let path = session_todos_path(&state, sid);
+    match todos::update_todo_status(&path, id, durum) {
         Ok(true) => Json(json!({ "ok": true, "id": id, "durum": todos::normalize_status(durum), "source": "todos" })).into_response(),
         Ok(false) => match todos::update_todo_status(&state.paths.web_todos_json, id, durum) {
             Ok(found) => Json(json!({ "ok": found, "id": id, "durum": todos::normalize_status(durum), "source": "web_todos" })).into_response(),
@@ -126,7 +159,9 @@ pub(super) async fn api_todos_delete(
     if id.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id gerekli" }))).into_response();
     }
-    match todos::delete_todo(&state.paths.todos_json, id) {
+    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let path = session_todos_path(&state, sid);
+    match todos::delete_todo(&path, id) {
         Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
         Ok(false) => match todos::delete_todo(&state.paths.web_todos_json, id) {
             Ok(found) => Json(json!({ "ok": found, "id": id })).into_response(),
@@ -141,8 +176,14 @@ pub(super) async fn api_todos_clear(
     Json(body): Json<Value>,
 ) -> Response {
     let only_completed = body.get("only_completed").and_then(|v| v.as_bool()).unwrap_or(true);
-    let r1 = todos::clear_todos(&state.paths.todos_json, only_completed).unwrap_or(0);
-    let r2 = todos::clear_todos(&state.paths.web_todos_json, only_completed).unwrap_or(0);
+    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let path = session_todos_path(&state, sid);
+    let r1 = todos::clear_todos(&path, only_completed).unwrap_or(0);
+    let r2 = if sid.is_none() {
+        todos::clear_todos(&state.paths.web_todos_json, only_completed).unwrap_or(0)
+    } else {
+        0
+    };
     Json(json!({ "ok": true, "removed": r1 + r2 })).into_response()
 }
 

@@ -327,11 +327,26 @@ export default function App() {
   });
   sendMessageRef.current = sendMessage;
 
-  // Ajan planı yalnızca sohbet sırasında ajan görev oluşturduğunda canlı SSE ile açılır;
-  // uygulama açılışında veya başka sohbete geçildiğinde eski planlar ekrana gelmez.
+  // Her sohbetin kendi ayrı ajan planı vardır; sohbet değiştiğinde yalnızca o sohbetin aktif planı yüklenir.
   useEffect(() => {
     setTodos([]);
     setTodoOpen(false);
+    if (!sessionId) return;
+    let cancelled = false;
+    api(`/api/todos?session_id=${encodeURIComponent(sessionId)}`)
+      .then((d) => {
+        if (cancelled) return;
+        const list = Array.isArray(d?.todos) ? d.todos : [];
+        const hasPending = list.some((it) => String(it.durum || "").toLowerCase() !== "bitti");
+        if (hasPending) {
+          setTodos(list);
+          setTodoOpen(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [sessionId]);
 
   const addTodoItem = async (aciklama) => {

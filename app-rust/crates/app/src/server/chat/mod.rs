@@ -253,6 +253,7 @@ pub(super) async fn api_send_message(
                 run_round_tools(
                     &state_bg,
                     &job_bg,
+                    &sid_bg,
                     &backend_base,
                     &request_model,
                     use_strata,
