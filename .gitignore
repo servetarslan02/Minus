@@ -29,6 +29,8 @@ data/veri/browser_tabs.json
 # === Loglar, Yedekler ve Çalışma Zamanı Çıktıları ===
 logs/
 yedekler/
+release/
+*.zip
 Minus.exe
 Minus.exe.WebView2/
 Microsoft/

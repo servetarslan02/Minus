@@ -1,0 +1,59 @@
+name: Release Minus (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build React UI
+        working-directory: app-rust/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Minus.exe
+        working-directory: app-rust
+        run: cargo build --release --bin Minus
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { 'latest' }
+          $stage = "release-stage/Minus"
+          New-Item -ItemType Directory -Path "$stage/data/memory","$stage/data/sohbet","$stage/data/notlar","$stage/data/veri","$stage/logs" -Force | Out-Null
+          Copy-Item "app-rust/target/release/Minus.exe" "$stage/Minus.exe"
+          Copy-Item "README.md","LICENSE","kurulum.ps1" "$stage/"
+          Copy-Item "data/beceriler" "$stage/data/beceriler" -Recurse
+          Copy-Item "data/AGENTS.md","data/embed-config.json","data/memory-extract-config.json","data/tarayici-ayar.json" "$stage/data/"
+          Copy-Item "data/mcps.example.json" "$stage/data/mcps.json"
+          Copy-Item "data/modeller.example.ini" "$stage/data/modeller.ini"
+          Copy-Item "data/qwen4.example.yaml" "$stage/data/qwen4.yaml"
+          Copy-Item "data/kurallar.example.md" "$stage/data/kurallar.md"
+          Copy-Item "data/veri/arac-envanteri.md","data/veri/esanlam_sozcu.json","data/veri/takma_adlar.json","data/veri/unity_araclar.json" "$stage/data/veri/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "Minus-$tag-win64.zip" -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Minus-*-win64.zip
+          generate_release_notes: true
