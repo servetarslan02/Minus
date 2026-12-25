@@ -1,0 +1,414 @@
+import { useEffect, useRef, useState } from "react";
+import { api, getAuthHeaders } from "../api.js";
+
+export function useAppTelemetry({
+  sbSearch, setStatus, setSessions, setModelsData,
+  setSlots, setLiveMetrics, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
+  activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
+  scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
+  svcPopOpen, setSvcPopOpen, svcPopRef, wsPopOpen, setWsPopOpen, wsPopRef,
+  slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
+  setStudioOpen, setStudioTab, setCmdOpen,
+  newChat, openSession, messages, sessionId,
+  setBackendCommands, setAtOpen, setAtQuery, setAtIdx, input, setSlashIdx,
+  slashNavByKeyRef,
+  inputRef, mediaRecRef, sessions, setPreviewArtifact, setRenamingId, setWorkDir,
+  slashIdx, streaming, turnRef, vadAudioCtxRef, vadTimerRef, workDir,
+}) {
+  const refreshStatus = async () => {
+    try {
+      const st = await api("/api/status");
+      setStatus(st);
+      if (st.root_dir) setWorkDir((prev) => prev || st.root_dir);
+    } catch {
+      /* yoksay */
+    }
+  };
+
+  const loadSessions = async (q = sbSearch) => {
+    try {
+      const d = await api(`/api/sessions?limit=90&q=${encodeURIComponent(q)}`);
+      const list = d.sessions || [];
+      setSessions(list);
+      setSessionCtxById((prev) => {
+        const next = { ...prev };
+        for (const s of list) {
+          if (s.context_len > 0) next[s.id] = Math.max(next[s.id] || 0, s.context_len);
+        }
+        return next;
+      });
+      return list;
+    } catch {
+      return [];
+    }
+  };
+
+  const loadModels = async () => {
+    try {
+      const d = await api("/api/models");
+      setModelsData(d);
+    } catch {
+      /* yoksay */
+    }
+  };
+
+  // Tek merkezi /api/slots poller'ı (akışta 250ms, boştayken 4sn adaptif)
+  useEffect(() => {
+    let alive = true;
+    let timer = null;
+    const schedule = () => {
+      if (!alive) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(poll, streamingRef.current ? 250 : 5000);
+    };
+    const poll = async () => {
+      if (!alive) return;
+      if (document.hidden && !streamingRef.current) {
+        schedule();
+        return;
+      }
+      try {
+        const r = await fetch("/api/slots", { headers: getAuthHeaders() });
+        if (!r.ok) return;
+        const d = await r.json();
+        if (!alive) return;
+        setSlots((prev) =>
+          prev &&
+          prev.is_processing === d.is_processing &&
+          prev.n_ctx === d.n_ctx &&
+          prev.n_prompt_tokens === d.n_prompt_tokens &&
+          prev.n_decoded === d.n_decoded
+            ? prev
+            : d
+        );
+
+        if (d.strata_last?.id !== undefined && d.strata_last?.id !== null) {
+          turnRef.current.lastStrataId = d.strata_last.id;
+        }
+        if (!streamingRef.current) {
+          return;
+        }
+
+        const t = turnRef.current;
+        const now = Date.now();
+        const promptTotal = d.n_prompt_tokens || 0;
+        const cached = d.n_prompt_tokens_cache || 0;
+        const proc = d.n_prompt_tokens_processed || 0;
+        const decodedNow = d.n_decoded || t.decoded || 0;
+
+        if (d.is_processing) {
+          if (!t.wasProcessing) {
+            t.readTarget = 0;
+            t.readDone = 0;
+            t.readSpeed = 0;
+            t.writeSpeed = 0;
+            t.readFromLogMetrics = false;
+            t.writeFromLogMetrics = false;
+            slotSampleRef.current = null;
+          }
+          const needNow = Math.max(promptTotal - cached, 0);
+          if (needNow > 0 && (t.readTarget === 0 || (proc === 0 && needNow > t.readTarget))) {
+            t.readTarget = needNow;
+          }
+          t.cached = Math.max(t.cached, cached);
+          t.readDone = Math.max(t.readDone, proc);
+        }
+        t.wasProcessing = !!d.is_processing;
+
+        const prev = slotSampleRef.current;
+        const lm = d.log_metrics;
+        const m = d.metrics;
+        let gotExactRead = false;
+        let gotExactWrite = false;
+
+        const isStrata = d.backend === "strata";
+        // Strata doğrudan kendi canlı/kesin hızını verir; EMA/delta ile bozmadan birebir al.
+        if (lm) {
+          const lr = Number(lm.read_tps || 0);
+          const lw = Number(lm.write_tps || 0);
+          if (lr > 0 && lr < 50000) {
+            t.readSpeed = lr;
+            t.readFromLogMetrics = true;
+            gotExactRead = true;
+          }
+          if (lw > 0 && lw < 2000) {
+            t.writeSpeed = lw;
+            t.writeFromLogMetrics = true;
+            gotExactWrite = true;
+          }
+        }
+        if (isStrata) {
+          t.readFromLogMetrics = true;
+          t.writeFromLogMetrics = true;
+          gotExactRead = true;
+          gotExactWrite = true;
+        }
+
+        if (m && !isStrata) {
+          const curM = {
+            pTok: m.prompt_tokens_total || 0,
+            pSec: m.prompt_seconds_total || 0,
+            gTok: m.tokens_predicted_total || 0,
+            gSec: m.tokens_predicted_seconds_total || 0,
+          };
+          if (!t.metricsStart) {
+            t.metricsStart = curM;
+          }
+          t.metricsLast = curM;
+
+          const pm = t.metricsPrev;
+          if (pm) {
+            if (!gotExactRead) {
+              const dpTok = curM.pTok - pm.pTok;
+              const dpSec = curM.pSec - pm.pSec;
+              if (dpTok > 0 && dpSec >= 0.05) {
+                const instRead = dpTok / dpSec;
+                if (instRead > 0 && instRead < 4000) {
+                  t.readSpeed = t.readSpeed > 0 ? t.readSpeed * 0.55 + instRead * 0.45 : instRead;
+                  gotExactRead = true;
+                }
+              }
+            }
+            if (!gotExactWrite) {
+              const dgTok = curM.gTok - pm.gTok;
+              const dgSec = curM.gSec - pm.gSec;
+              if (dgTok > 0 && dgSec >= 0.05) {
+                const instWrite = dgTok / dgSec;
+                if (instWrite > 0 && instWrite < 500) {
+                  t.writeSpeed = t.writeSpeed > 0 ? t.writeSpeed * 0.55 + instWrite * 0.45 : instWrite;
+                  gotExactWrite = true;
+                }
+              }
+            }
+          }
+          if (!pm || curM.pTok !== pm.pTok || curM.gTok !== pm.gTok) {
+            t.metricsPrev = curM;
+          }
+        }
+
+        // Fallback yalnızca Prometheus metriği ve log_metrics yokken çalışsın.
+        if (prev && now - prev.ts >= 400) {
+          const dt = (now - prev.ts) / 1000;
+          const dRead = proc - prev.processed;
+          const dWrite = decodedNow - prev.decoded;
+          if (!m && !gotExactRead && prev.processed > 0 && dRead > 0) {
+            const instRead = dRead / dt;
+            if (instRead > 0 && instRead < 2500) {
+              t.readSpeed = t.readSpeed > 0 ? t.readSpeed * 0.65 + instRead * 0.35 : instRead;
+            }
+          }
+          if (!gotExactWrite && prev.decoded > 0 && dWrite > 0) {
+            const instWrite = dWrite / dt;
+            if (instWrite > 0 && instWrite < 500) {
+              t.writeSpeed = t.writeSpeed > 0 ? t.writeSpeed * 0.65 + instWrite * 0.35 : instWrite;
+            }
+          }
+        }
+        slotSampleRef.current = { ts: now, processed: proc, decoded: decodedNow };
+
+        setLiveMetrics({
+          readTarget: t.readTarget,
+          readDone: t.readDone,
+          cached: t.cached,
+          readSpeed: t.readSpeed,
+          writeSpeed: t.writeSpeed,
+          decoded: t.decoded,
+          reasonTokens: t.reasonTokens,
+        });
+      } catch {
+        /* yoksay */
+      } finally {
+        schedule();
+      }
+    };
+    poll();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    refreshStatus();
+    loadModels();
+    loadSessions("");
+    const iv = setInterval(() => {
+      if (!document.hidden) refreshStatus();
+    }, 6000);
+    const onVis = () => {
+      if (!document.hidden) refreshStatus();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!didMountSearchRef.current) {
+      didMountSearchRef.current = true;
+      return;
+    }
+    const t = setTimeout(() => loadSessions(sbSearch), 180);
+    return () => clearTimeout(t);
+  }, [sbSearch]);
+
+  const atBottomRef = useRef(true);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+
+  const scrollToBottom = (behavior = "smooth") => {
+    const el = scrollRef.current;
+    if (!el) return;
+    atBottomRef.current = true;
+    setShowScrollDown(false);
+    if (behavior === "smooth") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const SCROLL_THRESHOLD = 100;
+    const updateScrollState = () => {
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const isAtBottom = dist <= SCROLL_THRESHOLD;
+      atBottomRef.current = isAtBottom;
+      setShowScrollDown(!isAtBottom && el.scrollHeight > el.clientHeight + 120);
+    };
+    const onWheel = (e) => {
+      if (e.deltaY < 0) {
+        atBottomRef.current = false;
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (dist > 40) setShowScrollDown(true);
+      }
+    };
+    el.addEventListener("scroll", updateScrollState, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: true });
+    const contentEl = chatContentRef.current;
+    let ro = null;
+    if (contentEl && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        if (atBottomRef.current) {
+          el.scrollTop = el.scrollHeight;
+          setShowScrollDown(false);
+        } else {
+          updateScrollState();
+        }
+      });
+      ro.observe(contentEl);
+    }
+    return () => {
+      el.removeEventListener("scroll", updateScrollState);
+      el.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (atBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setShowScrollDown(false);
+    } else {
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowScrollDown(dist > 100 && el.scrollHeight > el.clientHeight + 120);
+    }
+  }, [messages, streaming]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setStudioOpen(true);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        newChat();
+      }
+      if (e.key === "Escape") {
+        setModelPopOpen(false);
+        setSvcPopOpen(false);
+        setSlashOpen(false);
+        setAtOpen(false);
+        setPreviewArtifact(null);
+        setStudioOpen(false);
+        setCmdOpen(false);
+        setWsPopOpen(false);
+        setRenamingId(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (vadTimerRef.current) {
+        clearInterval(vadTimerRef.current);
+        vadTimerRef.current = null;
+      }
+      if (vadAudioCtxRef.current) {
+        vadAudioCtxRef.current.close().catch(() => {});
+        vadAudioCtxRef.current = null;
+      }
+      try {
+        const mr = mediaRecRef.current;
+        if (mr) {
+          mr.onstop = null;
+          if (mr.state !== "inactive") mr.stop();
+          mr.stream?.getTracks().forEach((tr) => tr.stop());
+        }
+      } catch {}
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!wsPopOpen && !modelPopOpen && !svcPopOpen && !slashOpen) return;
+    const onOutsideClick = (e) => {
+      if (wsPopOpen && wsPopRef.current && !wsPopRef.current.contains(e.target)) {
+        setWsPopOpen(false);
+      }
+      if (modelPopOpen && modelPopRef.current && !modelPopRef.current.contains(e.target)) {
+        setModelPopOpen(false);
+      }
+      if (svcPopOpen && svcPopRef.current && !svcPopRef.current.contains(e.target)) {
+        setSvcPopOpen(false);
+      }
+      if (
+        slashOpen &&
+        slashPopRef.current &&
+        !slashPopRef.current.contains(e.target) &&
+        (!slashBtnRef.current || !slashBtnRef.current.contains(e.target)) &&
+        (!inputRef.current || !inputRef.current.contains(e.target))
+      ) {
+        setSlashOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onOutsideClick);
+    return () => document.removeEventListener("mousedown", onOutsideClick);
+  }, [wsPopOpen, modelPopOpen, svcPopOpen, slashOpen]);
+
+  useEffect(() => {
+    if (!slashOpen || !slashNavByKeyRef.current) return;
+    slashNavByKeyRef.current = false;
+    const container = slashPopRef.current;
+    if (!container) return;
+    if (slashIdx === 0) {
+      container.scrollTop = 0;
+      return;
+    }
+    const el = container.querySelector(`[data-slash-idx="${slashIdx}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [slashOpen, slashIdx]);
+
+  return { refreshStatus, loadSessions, loadModels, scrollToBottom, atBottomRef, showScrollDown, setShowScrollDown };
+}

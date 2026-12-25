@@ -1,0 +1,821 @@
+use crate::{
+    cloudflare_embed_url, discover_cloudflare_creds, discover_gemini_keys, embed_base_url,
+    load_embed_config, EmbedConfig, DEFAULT_CLOUDFLARE_EMBED_MODEL, DEFAULT_EMBED_PORT,
+    DEFAULT_GEMINI_EMBED_MODEL, GEMINI_EMBED_URL,
+};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::{path::Path, time::Duration};
+pub async fn fetch_embeddings_with_auth(
+    http: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    inputs: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    if inputs.is_empty() {
+        return Some(Vec::new());
+    }
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let endpoint = if trimmed.ends_with("/embeddings") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/embeddings")
+    };
+    let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::with_capacity(inputs.len());
+    for batch in inputs.chunks(64) {
+        let mut req = http
+            .post(&endpoint)
+            .json(&json!({ "model": model, "input": batch }))
+            .timeout(Duration::from_secs(30));
+        if let Some(k) = clean_key {
+            req = req.bearer_auth(k);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val = resp.json::<Value>().await.ok()?;
+        let data = val.get("data")?.as_array()?;
+        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        for (pos, item) in data.iter().enumerate() {
+            let idx = item
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(pos);
+            let arr = item.get("embedding")?.as_array()?;
+            let vec: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+            indexed.push((idx, vec));
+        }
+        if indexed.len() != batch.len() {
+            return None;
+        }
+        indexed.sort_by_key(|(i, _)| *i);
+        for (_, v) in indexed {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+fn resolve_gemini_model(cfg: &EmbedConfig) -> &str {
+    let m = cfg.model.trim();
+    if m.is_empty() || m.starts_with("@cf/") {
+        DEFAULT_GEMINI_EMBED_MODEL
+    } else {
+        m
+    }
+}
+
+fn resolve_cf_model(cfg: &EmbedConfig) -> &str {
+    let m = cfg.cf_model.trim();
+    if m.is_empty() {
+        DEFAULT_CLOUDFLARE_EMBED_MODEL
+    } else {
+        m
+    }
+}
+
+async fn try_gemini_embeddings(
+    http: &Client,
+    cfg: &EmbedConfig,
+    inputs: &[String],
+) -> Option<(Vec<Vec<f32>>, usize)> {
+    let model = resolve_gemini_model(cfg);
+    for (idx, key) in discover_gemini_keys(cfg).iter().enumerate() {
+        if let Some(vecs) =
+            fetch_embeddings_with_auth(http, GEMINI_EMBED_URL, Some(key), model, inputs).await
+        {
+            return Some((vecs, idx + 1));
+        }
+    }
+    None
+}
+
+async fn try_cloudflare_embeddings(
+    http: &Client,
+    cfg: &EmbedConfig,
+    inputs: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    let (acc, tok) = discover_cloudflare_creds(cfg)?;
+    let url = cloudflare_embed_url(&acc);
+    let model = resolve_cf_model(cfg);
+    fetch_embeddings_with_auth(http, &url, Some(&tok), model, inputs).await
+}
+
+/// Yapılandırmaya göre (`auto`, `gemini`, `cloudflare`, `cloud`, `local`, `disabled`) en uygun
+/// embedding kaynağını seçer; `auto` modunda Gemini (tüm anahtarlar) -> Cloudflare failover yapar.
+pub async fn fetch_embeddings_smart(
+    http: &Client,
+    data_dir: &Path,
+    inputs: &[String],
+) -> (Option<Vec<Vec<f32>>>, &'static str) {
+    if inputs.is_empty() {
+        return (Some(Vec::new()), "none");
+    }
+    let cfg = load_embed_config(data_dir);
+    match cfg.provider.as_str() {
+        "auto" => {
+            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, inputs).await {
+                return (Some(vecs), "gemini_cloud");
+            }
+            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, inputs).await {
+                return (Some(vecs), "cloudflare_cloud");
+            }
+            (None, "fts5_hash")
+        }
+        "gemini" => {
+            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, inputs).await {
+                return (Some(vecs), "gemini_cloud");
+            }
+            (None, "fts5_hash")
+        }
+        "cloudflare" => {
+            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, inputs).await {
+                return (Some(vecs), "cloudflare_cloud");
+            }
+            (None, "fts5_hash")
+        }
+        "cloud" if !cfg.api_url.trim().is_empty() => {
+            let key = if cfg.api_key.trim().is_empty() {
+                None
+            } else {
+                Some(cfg.api_key.as_str())
+            };
+            if let Some(vecs) =
+                fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, inputs).await
+            {
+                return (Some(vecs), "cloud_api");
+            }
+            (None, "fts5_hash")
+        }
+        "local" if minus_core::port_open(DEFAULT_EMBED_PORT) => {
+            if let Some(vecs) = fetch_embeddings(http, &embed_base_url(), "bge", inputs).await {
+                return (Some(vecs), "local_gguf");
+            }
+            (None, "fts5_hash")
+        }
+        _ => (None, "fts5_hash"),
+    }
+}
+
+/// Hem Gemini (keşfedilen anahtarlarla) hem de Cloudflare Workers AI embedding uçlarını canlı test eder.
+pub async fn test_cloud_embeddings(http: &Client, data_dir: &Path) -> Value {
+    let cfg = load_embed_config(data_dir);
+    let probe = vec!["Jarvis embedding bağlantısı testi".to_string()];
+
+    // 1. Gemini testi
+    let gem_keys = discover_gemini_keys(&cfg);
+    let gem_model = resolve_gemini_model(&cfg);
+    let t_gem = std::time::Instant::now();
+    let gem_res = if gem_keys.is_empty() {
+        json!({
+            "ok": false,
+            "keys_found": 0,
+            "key_index_used": Value::Null,
+            "model": gem_model,
+            "dim": 0,
+            "latency_ms": 0,
+            "error": "Gemini API anahtarı bulunamadı"
+        })
+    } else {
+        match try_gemini_embeddings(http, &cfg, &probe).await {
+            Some((vecs, idx)) => json!({
+                "ok": true,
+                "keys_found": gem_keys.len(),
+                "key_index_used": idx,
+                "model": gem_model,
+                "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
+                "latency_ms": t_gem.elapsed().as_millis() as u64,
+                "error": Value::Null
+            }),
+            None => json!({
+                "ok": false,
+                "keys_found": gem_keys.len(),
+                "key_index_used": Value::Null,
+                "model": gem_model,
+                "dim": 0,
+                "latency_ms": t_gem.elapsed().as_millis() as u64,
+                "error": "Hiçbir Gemini anahtarı geçerli vektör döndürmedi"
+            }),
+        }
+    };
+
+    // 2. Cloudflare Workers AI testi
+    let cf_creds = discover_cloudflare_creds(&cfg);
+    let cf_model = resolve_cf_model(&cfg);
+    let t_cf = std::time::Instant::now();
+    let cf_res = match cf_creds {
+        None => json!({
+            "ok": false,
+            "configured": false,
+            "model": cf_model,
+            "dim": 0,
+            "latency_ms": 0,
+            "error": "Cloudflare hesap kimliği veya token bulunamadı"
+        }),
+        Some(_) => match try_cloudflare_embeddings(http, &cfg, &probe).await {
+            Some(vecs) => json!({
+                "ok": true,
+                "configured": true,
+                "model": cf_model,
+                "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
+                "latency_ms": t_cf.elapsed().as_millis() as u64,
+                "error": Value::Null
+            }),
+            None => json!({
+                "ok": false,
+                "configured": true,
+                "model": cf_model,
+                "dim": 0,
+                "latency_ms": t_cf.elapsed().as_millis() as u64,
+                "error": "Cloudflare embedding isteği başarısız oldu"
+            }),
+        },
+    };
+
+    let gem_ok = gem_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cf_ok = cf_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let active_provider = match cfg.provider.as_str() {
+        "cloudflare" if cf_ok => "cloudflare_cloud",
+        "gemini" if gem_ok => "gemini_cloud",
+        "auto" if gem_ok => "gemini_cloud",
+        "auto" if cf_ok => "cloudflare_cloud",
+        other => other,
+    };
+
+    json!({
+        "ok": gem_ok || cf_ok,
+        "configured_mode": cfg.provider,
+        "active_provider": active_provider,
+        "gemini": gem_res,
+        "cloudflare": cf_res
+    })
+}
+
+/// Uzak/yerel `/v1/embeddings` ucundan vektör çeker; erişilemezse `None` döner (yerel yedek devreye girer).
+pub async fn fetch_embeddings(
+    http: &Client,
+    base_url: &str,
+    model: &str,
+    inputs: &[String],
+) -> Option<Vec<Vec<f32>>> {
+    fetch_embeddings_with_auth(http, base_url, None, model, inputs).await
+}
+
+pub(crate) fn is_indexable_text_file(p: &Path) -> bool {
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "md" | "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "cs" | "toml" | "yaml" | "yml" | "json" | "csv" | "html" | "css" | "sql"
+    )
+}
+
+/// Paragraf/başlık/fonksiyon sınırlarına saygılı örtüşmeli chunking.
+/// Tek başına `max_chars` sınırını aşan blokları da güvenli pencere boyutlarına böler.
+pub fn chunk_text_smart(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chars.max(64);
+    let step_overlap = overlap.min(limit / 2);
+
+    let mut parts: Vec<String> = Vec::new();
+    for para in clean.split("\n\n") {
+        let p = para.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = p.chars().collect();
+        if chars.len() <= limit {
+            parts.push(p.to_string());
+        } else {
+            let mut start = 0usize;
+            while start < chars.len() {
+                let end = (start + limit).min(chars.len());
+                let piece: String = chars[start..end].iter().collect();
+                let piece_trim = piece.trim();
+                if !piece_trim.is_empty() {
+                    parts.push(piece_trim.to_string());
+                }
+                if end == chars.len() {
+                    break;
+                }
+                start = end.saturating_sub(step_overlap);
+            }
+        }
+    }
+
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for p in parts {
+        if !cur.is_empty() && cur.chars().count() + p.chars().count() + 2 > limit {
+            chunks.push(cur.clone());
+            let tail: String = cur
+                .chars()
+                .rev()
+                .take(step_overlap)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            cur = if tail.is_empty() || tail.chars().count() + p.chars().count() + 2 > limit {
+                p
+            } else {
+                format!("{tail}\n\n{p}")
+            };
+        } else {
+            if !cur.is_empty() {
+                cur.push_str("\n\n");
+            }
+            cur.push_str(&p);
+        }
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Çevrimdışı deterministik özellik-hash embedding'i (L2 normalize) — sunucu kapalıyken de anlamsal arama çalışır.
+pub fn local_hash_embed(text: &str, dim: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim.max(16)];
+    let norm = text.to_lowercase().replace('\u{0307}', "");
+    for token in norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+    {
+        let h = fnv1a_u64(token.as_bytes());
+        let idx = (h as usize) % v.len();
+        let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+        v[idx] += sign;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+pub(crate) fn encode_f32_le(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for f in v {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn sanitize_fts_query(q: &str) -> String {
+    q.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| format!("\"{w}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+pub(crate) fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv1a_u64(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    #[test]
+    fn hybrid_rag_ingest_and_rrf_search_finds_relevant_doc() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = RagStore::new(&tmp);
+
+        store
+            .ingest_text(
+                "docs/vram.md",
+                "file",
+                "Qwen4-35B-A3B modeli için VRAM planlayıcı en az 512 MiB sürücü payı bırakır ve KV cache q4_0 kullanır.",
+                0,
+                None,
+            )
+            .unwrap();
+        store
+            .ingest_text(
+                "docs/tarif.md",
+                "file",
+                "Mercimek çorbası için kırmızı mercimek, soğan ve tereyağı gerekir.",
+                0,
+                None,
+            )
+            .unwrap();
+
+        let hits = store.search_hybrid("VRAM sürücü payı q4_0", None, 3);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].doc_path, "docs/vram.md");
+        assert_eq!(store.stats()["documents"], json!(2));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn embed_config_backwards_compat_and_helpers() {
+        let old_json = r#"{"provider":"cloud","api_url":"https://example.com/v1/embeddings","api_key":"k1","model":"m1"}"#;
+        let parsed: EmbedConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(parsed.provider, "cloud");
+        assert_eq!(parsed.cf_model, DEFAULT_CLOUDFLARE_EMBED_MODEL);
+        assert!(parsed.cf_account_id.is_empty());
+
+        let def = EmbedConfig::default();
+        assert_eq!(def.provider, "auto");
+        assert_eq!(def.model, DEFAULT_GEMINI_EMBED_MODEL);
+        assert_eq!(
+            cloudflare_embed_url("abc123"),
+            "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1/embeddings"
+        );
+
+        let mut cfg = EmbedConfig::default();
+        cfg.api_key = "dup-key".to_string();
+        let keys = discover_gemini_keys(&cfg);
+        assert!(!keys.is_empty());
+        assert_eq!(keys[0], "dup-key");
+        let unique_count = keys.iter().collect::<HashSet<_>>().len();
+        assert_eq!(keys.len(), unique_count);
+    }
+
+    #[test]
+    fn hybrid_search_keeps_fts5_matches_across_mixed_vector_dimensions() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_mix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = RagStore::new(&tmp);
+
+        // Insert 75 unrelated docs with 128d hash embeddings
+        for i in 0..75 {
+            store
+                .ingest_text(
+                    &format!("noise/doc_{i}.md"),
+                    "file",
+                    &format!("Rastgele dolgu belgesi numara {i} hakkında genel açıklama."),
+                    0,
+                    None,
+                )
+                .unwrap();
+        }
+        // Insert 1 target doc with a DIFFERENT vector dimension (16d)
+        let diff_vec = vec![vec![0.25f32; 16]];
+        store
+            .ingest_text(
+                "docs/special_token.md",
+                "file",
+                "BenzersizZümrütAnahtar kelimesi bu özel belgede saklıdır.",
+                0,
+                Some(&diff_vec),
+            )
+            .unwrap();
+
+        // Query with a 32d vector (mismatches BOTH 128d and 16d -> sim=0.0 for all!)
+        let q_vec = vec![0.1f32; 32];
+        let hits = store.search_hybrid("BenzersizZümrütAnahtar", Some(&q_vec), 3);
+        assert!(!hits.is_empty(), "FTS5 hit must NOT be dropped by mixed vector dimensions");
+        assert_eq!(hits[0].doc_path, "docs/special_token.md");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unchanged_document_check_and_fast_fts_recall() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_fast_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = RagStore::new(&tmp);
+        let doc = "docs/architecture.md";
+        let body = "KuvantumKilit mekanizması oturum güvenliğini hızlı şekilde doğrular.";
+
+        assert!(!store.has_unchanged_document(doc, body));
+        store.ingest_text(doc, "file", body, 0, None).unwrap();
+        assert!(store.has_unchanged_document(doc, body));
+        assert!(!store.has_unchanged_document(doc, "Değiştirilmiş metin"));
+
+        let hits = store.search_fast_fts("KuvantumKilit", 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_path, doc);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reingest_updates_external_content_fts5_without_error() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_reingest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = RagStore::new(&tmp);
+        let doc = "docs/degisen.md";
+
+        store
+            .ingest_text(doc, "file", "EskiSürümZümrüt metni burada bulunuyor.", 1000, None)
+            .expect("ilk indeksleme başarısız");
+        assert_eq!(store.search_fast_fts("EskiSürümZümrüt", 5).len(), 1);
+
+        store
+            .ingest_text(doc, "file", "YeniSürümSafir metni ile güncellendi.", 2000, None)
+            .expect("FTS5 external-content güncelleme hatasız geçmeli");
+        assert!(store.search_fast_fts("EskiSürümZümrüt", 5).is_empty());
+        let hits = store.search_fast_fts("YeniSürümSafir", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_path, doc);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chunk_text_smart_splits_giant_paragraph_and_hash_normalizes_turkish_i() {
+        let giant = "a".repeat(2500);
+        let chunks = chunk_text_smart(&giant, 900, 120);
+        assert!(chunks.len() >= 3, "dev tekil paragraf parçalara bölünmeli");
+        assert!(chunks.iter().all(|c| c.chars().count() <= 900));
+
+        let v1 = local_hash_embed("İstanbul İşlem", 128);
+        let v2 = local_hash_embed("istanbul islem", 128);
+        let v3 = local_hash_embed("istanbul işlem", 128);
+        assert_eq!(v1, v3, "Türkçe büyük İ ile küçük i aynı vektörü üretmeli");
+        assert_ne!(v1, v2);
+    }
+
+    #[test]
+    fn sync_folder_skips_ignored_dirs_records_mtime_and_indexes_conversation_archive() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("workspace");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("target")).unwrap();
+        fs::create_dir_all(ws.join("node_modules")).unwrap();
+        fs::write(ws.join("src").join("main.rs"), "fn ozel_motor_baslat() { /* KuvarsMotor */ }").unwrap();
+        fs::write(ws.join("target").join("ignored.rs"), "fn GorulmemeliHedef() {}").unwrap();
+        fs::write(ws.join("node_modules").join("ignored.js"), "function GorulmemeliNpm() {}").unwrap();
+
+        let store = RagStore::new(&tmp);
+        let sync_res = store.sync_folder(&ws).expect("sync_folder başarısız");
+        assert_eq!(sync_res["ok"], json!(true));
+        assert_eq!(sync_res["files_scanned"], json!(1));
+        assert!(sync_res["chunks_added"].as_u64().unwrap() >= 1);
+        assert_eq!(store.search_fast_fts("KuvarsMotor", 5).len(), 1);
+        assert!(store.search_fast_fts("GorulmemeliHedef", 5).is_empty());
+        assert!(store.search_fast_fts("GorulmemeliNpm", 5).is_empty());
+
+        let mtime_ms: i64 = open_sqlite_ro(store.db_path())
+            .unwrap()
+            .query_row("SELECT mtime_ms FROM documents LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(mtime_ms > 0, "gerçek dosya mtime_ms kaydedilmeli");
+
+        let sdb = tmp.join("web-session.db");
+        with_db_write(&sdb, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, position INTEGER, message_json TEXT);
+                 INSERT INTO sessions (id, title, created_at) VALUES ('conv1', 'Mimari Tartışma', '2026-12-25 10:00:00');
+                 INSERT INTO session_items (session_id, position, message_json) VALUES ('conv1', 1, '{\"role\":\"user\",\"content\":\"OpalArsivAnahtari detaylarını konuşalım\"}');
+                 INSERT INTO session_items (session_id, position, message_json) VALUES ('conv1', 2, '{\"role\":\"assistant\",\"content\":\"OpalArsivAnahtari başarıyla kaydedildi\"}');",
+            )
+        })
+        .unwrap();
+
+        let arch = index_conversation_archive(&store, &sdb, 10);
+        assert_eq!(arch["ok"], json!(true));
+        assert_eq!(arch["sessions_indexed"], json!(1));
+        let conv_hits = store.search_fast_fts("OpalArsivAnahtari", 5);
+        assert_eq!(conv_hits.len(), 1);
+        assert_eq!(conv_hits[0].source_kind, "conversation");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    async fn spawn_mock_embed_server(
+        status_line: &'static str,
+        expected_auth: Option<&'static str>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let auth_ok = Arc::new(AtomicBool::new(true));
+        let hits_bg = Arc::clone(&hits);
+        let auth_bg = Arc::clone(&auth_ok);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let he = pos + 4;
+                            header_end = Some(he);
+                            let headers = String::from_utf8_lossy(&buf[..he]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+
+                let raw = String::from_utf8_lossy(&buf);
+                if let Some(exp) = expected_auth {
+                    let needle = format!("authorization: bearer {exp}");
+                    if !raw.to_ascii_lowercase().contains(&needle) {
+                        auth_bg.store(false, Ordering::SeqCst);
+                    }
+                }
+
+                let body_str = if status_line.starts_with("200") {
+                    let req_body = header_end
+                        .map(|he| &buf[he..buf.len().min(he + content_len)])
+                        .unwrap_or(&[]);
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(req_body).unwrap_or_else(|_| json!({}));
+                    let count = parsed
+                        .get("input")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(1);
+                    // İndeks sıralama mantığını doğrulamak için yanıtı ters index sırasıyla dön.
+                    let data: Vec<serde_json::Value> = (0..count)
+                        .rev()
+                        .map(|i| {
+                            let tag = (i + 1) as f32;
+                            json!({
+                                "index": i,
+                                "embedding": [tag, 0.25, 0.5, 0.75]
+                            })
+                        })
+                        .collect();
+                    json!({ "data": data }).to_string()
+                } else {
+                    json!({ "error": "mock upstream failure" }).to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (addr, hits, auth_ok, handle)
+    }
+
+    #[tokio::test]
+    async fn async_cloud_embeddings_and_sync_folder_uses_http_vectors_and_skips_unchanged() {
+        use std::sync::atomic::Ordering;
+
+        let tmp = std::env::temp_dir().join(format!("minus_rag_http_ok_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("not.md"),
+            "BulutVektorTesti gerçek HTTP embedding akışını uçtan uca doğrular.",
+        )
+        .unwrap();
+
+        let (addr, hits, auth_ok, server) =
+            spawn_mock_embed_server("200 OK", Some("gizli-anahtar-42")).await;
+
+        let mut cfg = EmbedConfig::default();
+        cfg.provider = "cloud".to_string();
+        cfg.api_url = format!("http://{addr}");
+        cfg.api_key = "gizli-anahtar-42".to_string();
+        cfg.model = "mock-embed-4d".to_string();
+        save_embed_config(&tmp, &cfg).unwrap();
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Doğrudan fetch_embeddings_smart çağrısı: ters dönen index'leri sıraya sokmalı.
+        let inputs = vec!["birinci parça".to_string(), "ikinci parça".to_string()];
+        let (vecs, mode) = fetch_embeddings_smart(&http, &tmp, &inputs).await;
+        assert_eq!(mode, "cloud_api");
+        let vecs = vecs.expect("HTTP embedding vektörleri dönmeli");
+        assert_eq!(vecs.len(), 2);
+        assert_eq!(vecs[0], vec![1.0, 0.25, 0.5, 0.75]);
+        assert_eq!(vecs[1], vec![2.0, 0.25, 0.5, 0.75]);
+        assert!(auth_ok.load(Ordering::SeqCst), "Bearer token başlığı doğrulanmalı");
+
+        // 2. sync_folder_async gerçek HTTP üzerinden 4d vektörü (16 byte) SQLite'a yazmalı.
+        let store = RagStore::new(&tmp);
+        let res1 = store.sync_folder_async(&ws, &http).await.unwrap();
+        assert_eq!(res1["ok"], json!(true));
+        assert_eq!(res1["embedding_mode"], json!("cloud_api"));
+        assert_eq!(res1["chunks_added"], json!(1));
+        let blob_len: i64 = open_sqlite_ro(store.db_path())
+            .unwrap()
+            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(blob_len, 16, "4x f32 = 16 byte HTTP vektörü kaydedilmeli");
+
+        // 3. Değişmeyen dosya için ikinci sync HTTP isteği atmadan atlanmalı.
+        let hits_before = hits.load(Ordering::SeqCst);
+        let res2 = store.sync_folder_async(&ws, &http).await.unwrap();
+        assert_eq!(res2["chunks_added"], json!(0));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_before,
+            "değişmeyen belge için yeni HTTP embedding isteği atılmamalı"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn async_cloud_embeddings_falls_back_to_local_hash_on_http_500() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_http_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("yedek.md"),
+            "YedekHashKorumasi HTTP 500 durumunda indekslemeyi kesmeden sürdürür.",
+        )
+        .unwrap();
+
+        let (addr, _hits, _auth_ok, server) =
+            spawn_mock_embed_server("500 Internal Server Error", None).await;
+
+        let mut cfg = EmbedConfig::default();
+        cfg.provider = "cloud".to_string();
+        cfg.api_url = format!("http://{addr}");
+        cfg.api_key = "test-key".to_string();
+        cfg.model = "mock-embed-4d".to_string();
+        save_embed_config(&tmp, &cfg).unwrap();
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (vecs, mode) =
+            fetch_embeddings_smart(&http, &tmp, &["deneme".to_string()]).await;
+        assert!(vecs.is_none());
+        assert_eq!(mode, "fts5_hash");
+
+        let store = RagStore::new(&tmp);
+        let res = store.sync_folder_async(&ws, &http).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["embedding_mode"], json!("fts5_hash"));
+        assert_eq!(res["chunks_added"], json!(1));
+        let blob_len: i64 = open_sqlite_ro(store.db_path())
+            .unwrap()
+            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(blob_len, 512, "HTTP 500 sonrası 128x f32 = 512 byte yerel hash vektörü yazılmalı");
+        assert_eq!(store.search_fast_fts("YedekHashKorumasi", 5).len(), 1);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,160 @@
+use super::system::global_self_kill_guard;
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use minus_agent::AppState;
+use minus_auth::{start_cloudflare_tunnel, RemoteAuthConfig};
+use minus_browser::{launch_cdp_browser, ResearchStore};
+use minus_eval::run_core_eval_suite;
+use minus_mcp_server::handle_mcp_jsonrpc_full;
+use minus_rag::RagStore;
+use minus_tools::sandbox::run_git_readonly;
+use serde_json::{json, Value};
+use std::{path::PathBuf, sync::Arc};
+pub async fn api_browser_cdp_start(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let port = body
+        .get("cdp_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(9222);
+    let profile_dir = state.paths.data_dir.join("veri").join("cdp-profile");
+    let sup = state.supervisor.clone();
+    let res = tokio::task::spawn_blocking(move || launch_cdp_browser(&sup, &profile_dir, port))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub async fn api_research_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let store = ResearchStore::new(&state.paths.data_dir);
+    Json(json!({ "ok": true, "runs": store.list_runs(30) }))
+}
+
+pub async fn api_project_git(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let repo = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.paths.root.clone());
+    let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("status");
+    let args: Vec<&'static str> = match op {
+        "status" => vec!["status", "--short", "--branch"],
+        "diff" => vec!["diff", "--stat"],
+        "log" => vec!["log", "-n", "15", "--oneline"],
+        "branch" => vec!["branch", "--list"],
+        _ => return Json(json!({ "ok": false, "error": "Sadece status/diff/log/branch desteklenir." })),
+    };
+    let res = tokio::task::spawn_blocking(move || run_git_readonly(&repo, &args))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub async fn api_mcp_server_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<Value>,
+) -> Json<Value> {
+    let paths = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let rag = RagStore::new(&paths.data_dir);
+        handle_mcp_jsonrpc_full(
+            &req,
+            &paths.data_dir,
+            &paths.memory_db,
+            &paths.notes_dir,
+            &paths.skills_dir,
+            &rag,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "jsonrpc": "2.0", "error": { "code": -32603, "message": e.to_string() } }));
+    Json(res)
+}
+
+pub async fn api_capabilities() -> Response {
+    let cfg = crate::v4::auth_mw::global_auth_config()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| RemoteAuthConfig::default());
+    let skg_active = global_self_kill_guard()
+        .lock()
+        .map(|g| g.is_protected_pid(std::process::id()))
+        .unwrap_or(false);
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "remote_auth_enabled": cfg.enabled,
+            "bind_lan": cfg.bind_lan,
+            "disable_tools_remote": cfg.disable_tools_remote,
+            "self_kill_guard_active": skg_active,
+            "protocols": ["openai_chat", "openai_responses", "anthropic_messages", "mcp_2026_07_28"],
+            "features": ["process_supervisor_job_object", "self_kill_guard", "sqlite_gate_wal", "prefix_stable_cache", "tool_healing", "text_loop_guard", "hybrid_rag_rrf", "eval_suite"]
+        })),
+    )
+        .into_response()
+}
+
+pub async fn api_remote_tunnel_start(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let custom_exe = body
+        .get("cloudflared_exe")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let runtime_dir = state.paths.runtime_dir.clone();
+    let sup = state.supervisor.clone();
+    let web_port = state.paths.web_port;
+    let res = tokio::task::spawn_blocking(move || {
+        let exe = custom_exe.unwrap_or_else(|| {
+            let runtime_exe = runtime_dir.join("cloudflared.exe");
+            if runtime_exe.exists() {
+                return runtime_exe;
+            }
+            let fallbacks = [
+                PathBuf::from(r"C:\Program Files (x86)\cloudflared\cloudflared.exe"),
+                PathBuf::from(r"C:\Program Files\cloudflared\cloudflared.exe"),
+            ];
+            for fb in fallbacks {
+                if fb.exists() {
+                    return fb;
+                }
+            }
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                let winget_link = PathBuf::from(local_app)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("cloudflared.exe");
+                if winget_link.exists() {
+                    return winget_link;
+                }
+            }
+            runtime_exe
+        });
+        start_cloudflare_tunnel(&exe, &sup, web_port)
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub async fn api_eval_run() -> Json<Value> {
+    match tokio::task::spawn_blocking(run_core_eval_suite).await {
+        Ok(report) => Json(json!({ "ok": true, "report": report })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}

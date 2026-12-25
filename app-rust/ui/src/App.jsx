@@ -1,0 +1,608 @@
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { buildSidebarTools, BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
+import { AnimatePresence, motion } from "framer-motion";
+import { api, fmtCtx } from "./api.js";
+const StudioModal = lazy(() => import("./components/StudioModal.jsx"));
+const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
+const ArtifactDrawer = lazy(() => import("./components/ArtifactDrawer.jsx"));
+const AgentBrowserDrawer = lazy(() => import("./components/AgentBrowserDrawer.jsx"));
+import { ConfirmDialog, ToastStack } from "./components/Notifications.jsx";
+
+
+import { localDateStr } from "./utils/chatHelpers.js";
+import ChatSidebar from "./components/chat/ChatSidebar.jsx";
+import ChatTopBar from "./components/chat/ChatTopBar.jsx";
+import ChatWelcome from "./components/chat/ChatWelcome.jsx";
+import ChatMessageList from "./components/chat/ChatMessageList.jsx";
+import ChatOutline from "./components/chat/ChatOutline.jsx";
+import ChatComposer from "./components/chat/ChatComposer.jsx";
+import { useAppTelemetry } from "./hooks/useAppTelemetry.js";
+import { useSessionActions } from "./hooks/useSessionActions.js";
+import { useChatStream } from "./hooks/useChatStream.js";
+import { useChatCommands } from "./hooks/useChatCommands.js";
+import { useAttachments } from "./hooks/useAttachments.js";
+import { useVoiceMic } from "./hooks/useVoiceMic.js";
+export default function App() {
+  const [theme, setTheme] = useState(() => {
+    try {
+      return localStorage.getItem("minus-theme") || "dark";
+    } catch {
+      return "dark";
+    }
+  });
+  const [sbOpen, setSbOpen] = useState(true);
+  const [status, setStatus] = useState(null);
+  const [modelsData, setModelsData] = useState(null);
+  const [sessions, setSessions] = useState([]);
+  const [sbSearch, setSbSearch] = useState("");
+  const [sbFilter, setSbFilter] = useState("all");
+  const [sessionId, setSessionId] = useState(null);
+  const [sessionCtxById, setSessionCtxById] = useState({});
+  const [messages, setMessages] = useState([]);
+  const [todos, setTodos] = useState([]);
+  const [todoOpen, setTodoOpen] = useState(false);
+  const [editingIdx, setEditingIdx] = useState(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [input, setInput] = useState("");
+  const [effort, setEffort] = useState(() => {
+    try {
+      return localStorage.getItem("minus_effort") || "high";
+    } catch {
+      return "high";
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("minus_effort", effort);
+    } catch {}
+  }, [effort]);
+  const [attachUrl, setAttachUrl] = useState("");
+  const [attachedDocs, setAttachedDocs] = useState([]);
+  const [webEnabled, setWebEnabled] = useState(() => {
+    try {
+      return localStorage.getItem("minus_web_enabled") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const toggleWebEnabled = () => {
+    setWebEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("minus_web_enabled", next ? "1" : "0");
+      } catch {}
+      toast(
+        next
+          ? "Web arama ve tarayıcı araçları açıldı."
+          : "Yerel mod: Web/tarayıcı araçları bu mesajlarda gizlendi."
+      );
+      return next;
+    });
+  };
+  const [queuedItems, setQueuedItems] = useState([]);
+  const [compacting, setCompacting] = useState(false);
+  const [previewArtifact, setPreviewArtifact] = useState(null);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [browserRefreshTick, setBrowserRefreshTick] = useState(0);
+  const [rightPaneWidth, setRightPaneWidth] = useState(520);
+  const [atOpen, setAtOpen] = useState(false);
+  const [atQuery, setAtQuery] = useState("");
+  const [atFiles, setAtFiles] = useState([]);
+  const [atIdx, setAtIdx] = useState(0);
+  const [listening, setListening] = useState(false);
+  const mediaRecRef = useRef(null);
+  const vadTimerRef = useRef(null);
+  const vadAudioCtxRef = useRef(null);
+  const inputTextRef = useRef(input);
+  useEffect(() => {
+    inputTextRef.current = input;
+  }, [input]);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [wsPopOpen, setWsPopOpen] = useState(false);
+  const modelPopRef = useRef(null);
+  const wsPopRef = useRef(null);
+  const svcPopRef = useRef(null);
+  const slashPopRef = useRef(null);
+  const slashBtnRef = useRef(null);
+  const [recentDirs, setRecentDirs] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("minus_recent_dirs") || "[]");
+    } catch {
+      return [];
+    }
+  });
+  const [wsDraft, setWsDraft] = useState("");
+  const [flavor, setFlavor] = useState("");
+  const [workDir, setWorkDir] = useState("");
+  const [latestCheckpoint, setLatestCheckpoint] = useState(null);
+  const [autoSpeak, setAutoSpeak] = useState(() => {
+    try {
+      return localStorage.getItem("minus_auto_speak") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const autoSpeakRef = useRef(autoSpeak);
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeak;
+  }, [autoSpeak]);
+  const toggleAutoSpeak = () => {
+    setAutoSpeak((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("minus_auto_speak", next ? "1" : "0");
+      } catch {}
+      if (!next && typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      return next;
+    });
+  };
+  const [streaming, setStreaming] = useState(false);
+  const [tokenMeta, setTokenMeta] = useState("");
+  const [modelPopOpen, setModelPopOpen] = useState(false);
+  const [svcPopOpen, setSvcPopOpen] = useState(false);
+  const [backendCommands, setBackendCommands] = useState([]);
+  const [slashOpen, setSlashOpen] = useState(false);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const slashNavByKeyRef = useRef(false);
+  const [renamingId, setRenamingId] = useState(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDialog, setConfirmDialog] = useState(null);
+  const confirmResolverRef = useRef(null);
+  const toastTimersRef = useRef(new Map());
+  const [dragOver, setDragOver] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioTab, setStudioTab] = useState("models");
+  const [toasts, setToasts] = useState([]);
+
+  // Merkezi slot & canlı okuma/yazma metrikleri (tek polling döngüsü)
+  const [slots, setSlots] = useState(null);
+  const [liveMetrics, setLiveMetrics] = useState({
+    readTarget: 0,
+    readDone: 0,
+    cached: 0,
+    readSpeed: 0,
+    writeSpeed: 0,
+    decoded: 0,
+    reasonTokens: 0,
+  });
+
+  const scrollRef = useRef(null);
+  const chatContentRef = useRef(null);
+  const fileRef = useRef(null);
+  const inputRef = useRef(null);
+  const abortRef = useRef(null);
+  const streamingRef = useRef(false);
+  const activeSessionRef = useRef(null);
+  const slotSampleRef = useRef(null);
+  const didMountSearchRef = useRef(false);
+  const turnRef = useRef({ readTarget: 0, readDone: 0, cached: 0, readSpeed: 0, writeSpeed: 0, decoded: 0, reasonTokens: 0, wasProcessing: false, metricsStart: null, metricsPrev: null, metricsLast: null });
+
+  streamingRef.current = streaming;
+  activeSessionRef.current = sessionId;
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("minus-theme", theme);
+    } catch {}
+  }, [theme]);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const dismissToast = (id) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
+
+  const toast = (msg, kind = "ok") => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-3), { id, msg, kind }]);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+    toastTimersRef.current.set(id, timer);
+  };
+
+  const askConfirm = (opts) =>
+    new Promise((resolve) => {
+      if (confirmResolverRef.current) {
+        confirmResolverRef.current(false);
+      }
+      confirmResolverRef.current = resolve;
+      setConfirmDialog(opts);
+    });
+
+  const resolveConfirm = (val) => {
+    const fn = confirmResolverRef.current;
+    confirmResolverRef.current = null;
+    setConfirmDialog(null);
+    if (fn) fn(Boolean(val));
+  };
+
+  const resetTurnMetrics = () => {
+    slotSampleRef.current = null;
+    turnRef.current = {
+      readTarget: 0,
+      readDone: 0,
+      cached: 0,
+      readSpeed: 0,
+      writeSpeed: 0,
+      decoded: 0,
+      reasonTokens: 0,
+      wasProcessing: false,
+      metricsStart: null,
+      metricsPrev: null,
+      metricsLast: null,
+    };
+    setLiveMetrics({
+      readTarget: 0,
+      readDone: 0,
+      cached: 0,
+      readSpeed: 0,
+      writeSpeed: 0,
+      decoded: 0,
+      reasonTokens: 0,
+    });
+  };
+
+  const sendMessageRef = useRef(null);
+  const newChatRef = useRef(null);
+  const openSessionRef = useRef(null);
+
+  const openStudio = (tab = "models") => {
+    setStudioTab(tab);
+    setStudioOpen(true);
+  };
+
+  const {
+    refreshStatus, loadSessions, loadModels, scrollToBottom,
+    atBottomRef, showScrollDown, setShowScrollDown,
+  } = useAppTelemetry({
+    sbSearch, setStatus, setSessions, setModelsData,
+    setSlots, setLiveMetrics, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
+    activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
+    scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
+    svcPopOpen, setSvcPopOpen, svcPopRef, wsPopOpen, setWsPopOpen, wsPopRef,
+    slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
+    setStudioOpen, setStudioTab, setCmdOpen,
+    newChat: () => newChatRef.current?.(),
+    openSession: (id) => openSessionRef.current?.(id),
+    messages, sessionId,
+    setBackendCommands, setAtOpen, setAtQuery, setAtIdx, input, setSlashIdx,
+    slashNavByKeyRef,
+    inputRef, mediaRecRef, sessions, setPreviewArtifact, setRenamingId, setWorkDir,
+    slashIdx, streaming, turnRef, vadAudioCtxRef, vadTimerRef, workDir,
+  });
+
+  const {
+    newChat, openSession, deleteSession, requestDeleteSession, toggleStarSession,
+    startRenameSession, cancelRenameSession, commitRenameSession, exportChatMarkdown,
+    truncateFromIndex, startEditMessage, cancelEditMessage, rewindMessage,
+    saveEditAndResend, regenerateFromAssistant, quickSvc, activateModel,
+  } = useSessionActions({
+    sessionId, setSessionId, sessions, setSessions,
+    messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
+    setTokenMeta, streaming, setStreaming, setEditingIdx, setEditDraft,
+    setRenamingId, setRenameDraft, setModelPopOpen, setSvcPopOpen,
+    setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
+    abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
+    resetTurnMetrics, loadSessions, loadModels, refreshStatus,
+    sendMessageRef, toast, askConfirm, editDraft, renameDraft,
+  });
+  newChatRef.current = newChat;
+  openSessionRef.current = openSession;
+
+  const { runCompactSession, runBuiltinSlashCommand } = useChatCommands({
+    sessionId, activeSessionRef, compacting, setCompacting, setInput, setSlashOpen,
+    setBrowserOpen, setTheme,
+    newChat, openSession, openStudio, loadSessions, exportChatMarkdown,
+    refreshStatus, toast,
+    activeModel: status?.active?.model || "Model yükleniyor…",
+    effort, input, messages, sessions, setEffort, streaming,
+  });
+
+  const { sendMessage, stopStream } = useChatStream({
+    status, flavor,
+    input, setInput, attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
+    streaming, setStreaming, sessionId, setSessionId,
+    messages, setMessages, setTokenMeta, setSessionCtxById, setQueuedItems,
+    setBrowserOpen, setBrowserRefreshTick, setSlashOpen, setAtOpen,
+    setTodos, setTodoOpen,
+    webEnabled, effort, workDir,
+    abortRef, streamingRef, activeSessionRef, atBottomRef, autoSpeakRef, turnRef, inputRef, sendMessageRef,
+    resetTurnMetrics, loadSessions, toast, runBuiltinSlashCommand,
+  });
+  sendMessageRef.current = sendMessage;
+
+  // Ajan planı yalnızca sohbet sırasında ajan görev oluşturduğunda canlı SSE ile açılır;
+  // uygulama açılışında veya başka sohbete geçildiğinde eski planlar ekrana gelmez.
+  useEffect(() => {
+    setTodos([]);
+    setTodoOpen(false);
+  }, [sessionId]);
+
+  const addTodoItem = async (aciklama) => {
+    try {
+      const res = await api("/api/todos", {
+        method: "POST",
+        body: JSON.stringify({ aciklama }),
+      });
+      if (res?.item) {
+        setTodos((prev) => [...prev, res.item]);
+        setTodoOpen(true);
+      }
+    } catch (e) {
+      toast(`Görev eklenemedi: ${e.message}`, "err");
+    }
+  };
+
+  const updateTodoItem = async (id, durum) => {
+    setTodos((prev) => prev.map((it) => (it.id === id ? { ...it, durum } : it)));
+    try {
+      await api("/api/todos/update", {
+        method: "POST",
+        body: JSON.stringify({ id, durum }),
+      });
+    } catch (e) {
+      toast(`Görev güncellenemedi: ${e.message}`, "err");
+    }
+  };
+
+  const deleteTodoItem = async (id) => {
+    setTodos((prev) => prev.filter((it) => it.id !== id));
+    try {
+      await api("/api/todos/delete", {
+        method: "POST",
+        body: JSON.stringify({ id }),
+      });
+    } catch (e) {
+      toast(`Görev silinemedi: ${e.message}`, "err");
+    }
+  };
+
+  const clearCompletedTodos = async () => {
+    setTodos((prev) => prev.filter((it) => String(it.durum || "").toLowerCase() !== "bitti"));
+    try {
+      await api("/api/todos/clear", {
+        method: "POST",
+        body: JSON.stringify({ only_completed: true }),
+      });
+    } catch (e) {
+      toast(`Görevler temizlenemedi: ${e.message}`, "err");
+    }
+  };
+
+  const {
+    attachImageFile, attachAnyFile, pickWorkspaceFile,
+    enqueuePrompt, cancelQueuedPrompt, selectWorkspaceDir,
+  } = useAttachments({
+    workDir, setWorkDir, setWsDraft, setWsPopOpen, setRecentDirs,
+    sessionId, activeSessionRef, setSessionId, setQueuedItems,
+    setAttachUrl, setAttachedDocs,
+    atOpen, atQuery, setAtFiles, setAtOpen, setAtIdx, setAtQuery,
+    input, setInput, inputRef, toast,
+  });
+
+  const { blobToWavBase64, cleanupVad, toggleMic } = useVoiceMic({
+    listening, setListening, setInput,
+    mediaRecRef, vadAudioCtxRef, vadTimerRef,
+    streamingRef, inputTextRef, inputRef, sendMessageRef,
+    sendMessage, enqueuePrompt, toast,
+  });
+  const today = localDateStr();
+  const weekAgo = localDateStr(new Date(Date.now() - 7 * 864e5));
+  const starredCount = sessions.filter((s) => s.starred).length;
+  const visibleSessions = sbFilter === "starred" ? sessions.filter((s) => s.starred) : sessions;
+  const groups = { Yıldızlı: [], Bugün: [], "Son 7 gün": [], "Daha eski": [] };
+  for (const s of visibleSessions) {
+    if (s.starred) {
+      groups["Yıldızlı"].push(s);
+      continue;
+    }
+    const d = String(s.created_at || "").slice(0, 10);
+    if (d >= today) groups["Bugün"].push(s);
+    else if (d >= weekAgo) groups["Son 7 gün"].push(s);
+    else groups["Daha eski"].push(s);
+  }
+
+  const activeSession = sessions.find((s) => s.id === sessionId) || null;
+  const activeModel = status?.active?.model || "Model yükleniyor…";
+  const activeCtx = status?.active?.context_size || 262144;
+  const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;
+  const agentUp = Boolean(status?.services?.agent_api?.running);
+  const llamaUp = Boolean(status?.services?.llama_server?.running);
+  const strataUp = Boolean(status?.services?.strata?.running);
+  const modelUp = llamaUp || strataUp;
+  const activeEngineLabel = strataUp ? "Strata" : llamaUp ? "GGUF" : "";
+  const activeMissing = (modelsData?.models || []).some(
+    (m) => m.in_ini === activeModel && m.missing_on_disk
+  );
+  const seenCmdKeys = new Set(BUILTIN_SLASH_COMMANDS.map((c) => c.key));
+  const commandsList = [
+    ...BUILTIN_SLASH_COMMANDS,
+    ...backendCommands.filter((c) => !seenCmdKeys.has(c.key)),
+  ];
+  const slashQuery = input.startsWith("/") ? input.slice(1).split(/\s+/)[0].toLowerCase() : "";
+  const filteredCommands = commandsList.filter(
+    (c) =>
+      !slashQuery ||
+      String(c.key || "").toLowerCase().includes(slashQuery) ||
+      String(c.desc || "").toLowerCase().includes(slashQuery)
+  );
+  const hourNow = new Date().getHours();
+  const greeting =
+    hourNow < 6
+      ? "İyi geceler"
+      : hourNow < 12
+        ? "Günaydın"
+        : hourNow < 18
+          ? "İyi günler"
+          : "İyi akşamlar";
+
+  const SIDEBAR_TOOLS = buildSidebarTools(modelUp);
+
+  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, mediaRecRef, messages, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setConfirmDialog, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRightPaneWidth, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
+  return (
+    <div className="flex h-screen w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
+      <AnimatePresence>
+        {(modelPopOpen || svcPopOpen) && (
+          <motion.div
+            key="popover-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="fixed inset-0 z-10"
+            onClick={() => {
+              setModelPopOpen(false);
+              setSvcPopOpen(false);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* ================= SIDEBAR ================= */}
+      <ChatSidebar ctx={ctx} />
+
+      {/* ================= MAIN STAGE ================= */}
+      <main
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
+            e.preventDefault();
+            setDragOver(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setDragOver(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          const files = Array.from(e.dataTransfer?.files || []);
+          for (const f of files) attachAnyFile(f);
+        }}
+        className="flex-1 flex flex-col min-w-0 h-screen relative"
+      >
+        <ChatTopBar ctx={ctx} />
+        <ChatOutline messages={messages} scrollRef={scrollRef} />
+        {/* ================= CHAT STREAM ================= */}
+        <div
+          ref={scrollRef}
+          style={messages.length === 0 ? { backgroundImage: "var(--canvas-glow)" } : undefined}
+          className="flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-8"
+        >
+          <div ref={chatContentRef} className="max-w-[760px] mx-auto flex flex-col gap-7 min-h-full">
+            {messages.length === 0 ? (
+              <ChatWelcome ctx={ctx} />
+            ) : (
+              <ChatMessageList ctx={ctx} />
+            )}
+          </div>
+        </div>
+
+        {/* ================= COMPOSER (2-Row Command Surface) ================= */}
+        <ChatComposer ctx={ctx} />
+      </main>
+
+      {/* ================= STUDIO MODAL (Lazy) ================= */}
+      <Suspense fallback={null}>
+        {studioOpen && (
+          <StudioModal
+            open={studioOpen}
+            initialTab={studioTab}
+            onClose={() => setStudioOpen(false)}
+            toast={toast}
+            askConfirm={askConfirm}
+            onRefreshStatus={() => {
+              refreshStatus();
+              loadModels();
+            }}
+            status={status}
+          />
+        )}
+      </Suspense>
+
+      {/* ================= COMMAND PALETTE (Ctrl+P, Lazy) ================= */}
+      <Suspense fallback={null}>
+        {cmdOpen && (
+          <CommandPalette
+            open={cmdOpen}
+            onClose={() => setCmdOpen(false)}
+            sessions={sessions}
+            models={modelsData?.models || []}
+            theme={theme}
+            onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            onNewChat={newChat}
+            onOpenSession={openSession}
+            onOpenStudio={openStudio}
+            onActivateModel={activateModel}
+            onInsertText={(txt) => {
+              setInput((prev) => `${txt}${prev}`);
+              setTimeout(() => inputRef.current?.focus(), 40);
+            }}
+            toast={toast}
+          />
+        )}
+      </Suspense>
+
+      {/* ================= LIVE AGENT BROWSER SPLIT-PANE (Native 60 FPS WebView2) ================= */}
+      <Suspense fallback={null}>
+        {browserOpen && (
+          <AgentBrowserDrawer
+            open={browserOpen}
+            obstructed={Boolean(studioOpen || cmdOpen || previewArtifact || confirmDialog)}
+            width={rightPaneWidth}
+            onResize={setRightPaneWidth}
+            refreshTick={browserRefreshTick}
+            hasArtifact={Boolean(previewArtifact)}
+            onSwitchToArtifact={() => {}}
+            onSendPageToChat={(page) => {
+              const title = String(page?.title || page?.url || "Web Sayfası").trim();
+              const url = String(page?.url || "").trim();
+              const txt = String(page?.text || "").trim().slice(0, 6000);
+              setAttachedDocs((prev) => [
+                ...prev.slice(-4),
+                {
+                  filename: `${title.slice(0, 40)}.web`,
+                  chars: txt.length,
+                  text: `URL: ${url}\n\n${txt}`,
+                },
+              ]);
+              toast(`Sayfa sohbete eklendi: ${title.slice(0, 36)}`, "ok");
+              setTimeout(() => inputRef.current?.focus(), 40);
+            }}
+            onClose={() => setBrowserOpen(false)}
+          />
+        )}
+      </Suspense>
+
+      {/* ================= ARTIFACT PREVIEW DRAWER (Lazy) ================= */}
+      <Suspense fallback={null}>
+        {previewArtifact && (
+          <ArtifactDrawer
+            artifact={previewArtifact}
+            theme={theme}
+            onClose={() => setPreviewArtifact(null)}
+          />
+        )}
+      </Suspense>
+
+      {/* ================= TOASTS & CONFIRM DIALOG ================= */}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ConfirmDialog dialog={confirmDialog} onResolve={resolveConfirm} />
+    </div>
+  );
+}

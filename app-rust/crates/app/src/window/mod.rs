@@ -1,0 +1,355 @@
+mod tabs;
+pub use tabs::{
+    native_browser_tabs_json, native_browser_url, native_browser_visible, send_window_cmd,
+    WindowCmd, DEFAULT_HOME_URL,
+};
+use tabs::{
+    load_saved_tabs_from_disk, set_native_browser_url, set_tab_loading_in_snapshot,
+    short_title_from_url, sync_tabs_snapshot, update_tab_url_in_snapshot, window_proxy_store,
+    NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
+};
+
+const ICON_RGBA_48: &[u8] = include_bytes!("../minus-icon-48.rgba");
+
+pub fn apply_webview2_memory_flags() {
+    // Mevcut kullanıcı tanımı yoksa WebView2'yi hem düşük RAM hem de canlı CDP (:9222) ile yapılandır
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        let flags = [
+            "--remote-debugging-port=9222",
+            "--renderer-process-limit=2",
+            "--process-per-site",
+            "--disable-extensions",
+            "--disable-sync",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-breakpad",
+            "--disable-domain-reliability",
+            "--disable-spell-checking",
+            "--disable-gpu-shader-disk-cache",
+            "--disk-cache-size=4194304",
+            "--media-cache-size=1048576",
+            "--disable-features=Translate,OptimizationHints,MediaRouter,msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,AutofillServerCommunication,DialMediaRouteProvider,InterestFeedContentSuggestions,Spellcheck",
+            "--js-flags=\"--optimize-for-size --max-old-space-size=192\"",
+        ]
+        .join(" ");
+        unsafe {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", flags);
+        }
+    }
+}
+
+fn persistent_webview_profile_dir() -> std::path::PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dir = base.join("data").join("veri").join("webview2-profile");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn build_child_tab(
+    window: &tao::window::Window,
+    web_context: &mut wry::WebContext,
+    id: u32,
+    url: &str,
+    rect: wry::Rect,
+    visible: bool,
+) -> Option<NativeTab> {
+    let clean_url = if url.trim().is_empty() {
+        DEFAULT_HOME_URL
+    } else {
+        url.trim()
+    };
+    let wv = wry::WebViewBuilder::with_web_context(web_context)
+        .with_url(clean_url)
+        .with_bounds(rect)
+        .with_visible(visible)
+        .with_initialization_script(COOKIE_CONSENT_AUTO_DISMISS_JS)
+        .with_navigation_handler(move |nav_url| {
+            set_tab_loading_in_snapshot(id, true);
+            update_tab_url_in_snapshot(id, &nav_url);
+            send_window_cmd(WindowCmd::TabNavigated { id, url: nav_url });
+            true
+        })
+        .with_on_page_load_handler(move |ev, nav_url| {
+            match ev {
+                wry::PageLoadEvent::Started => set_tab_loading_in_snapshot(id, true),
+                wry::PageLoadEvent::Finished => {
+                    set_tab_loading_in_snapshot(id, false);
+                    update_tab_url_in_snapshot(id, &nav_url);
+                }
+            }
+        })
+        .with_new_window_req_handler(|req_url| {
+            if !req_url.trim().is_empty() {
+                send_window_cmd(WindowCmd::BrowserNewTab(req_url));
+            }
+            false
+        })
+        .build_as_child(window)
+        .ok()?;
+    Some(NativeTab {
+        id,
+        url: clean_url.to_string(),
+        title: short_title_from_url(clean_url),
+        loading: true,
+        webview: wv,
+    })
+}
+
+pub fn run_window(url: String) -> wry::Result<()> {
+    let event_loop = tao::event_loop::EventLoopBuilder::<WindowCmd>::with_user_event().build();
+    if let Ok(mut g) = window_proxy_store().lock() {
+        *g = Some(event_loop.create_proxy());
+    }
+
+    let app_icon = tao::window::Icon::from_rgba(ICON_RGBA_48.to_vec(), 48, 48).ok();
+
+    let window = tao::window::WindowBuilder::new()
+        .with_title("Minus")
+        .with_window_icon(app_icon)
+        .with_inner_size(tao::dpi::LogicalSize::new(1240.0, 760.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 520.0))
+        .with_maximized(true)
+        .build(&event_loop)
+        .expect("Pencere olusturulamadi");
+
+    let mut web_context = wry::WebContext::new(Some(persistent_webview_profile_dir()));
+
+    let webview = wry::WebViewBuilder::with_web_context(&mut web_context)
+        .with_url(&url)
+        .with_background_color((24, 24, 28, 255))
+        .with_devtools(cfg!(debug_assertions))
+        .build(&window)?;
+
+    let mut browser_tabs: Vec<NativeTab> = Vec::new();
+    let mut active_tab_id: u32 = 0;
+    let mut next_tab_id: u32 = 1;
+    let mut last_rect = wry::Rect {
+        position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(640, 84)),
+        size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(580, 680)),
+    };
+    let mut is_browser_visible = false;
+
+    let apply_bounds =
+        |_w: &tao::window::Window, wv: &wry::WebView, size: tao::dpi::PhysicalSize<u32>| {
+            let _ = wv.set_bounds(wry::Rect {
+                position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+                size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                    size.width,
+                    size.height,
+                )),
+            });
+        };
+
+    apply_bounds(&window, &webview, window.inner_size());
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = tao::event_loop::ControlFlow::Wait;
+        match event {
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::CloseRequested,
+                ..
+            } => {
+                crate::server::shutdown_all_processes();
+                *control_flow = tao::event_loop::ControlFlow::Exit;
+            }
+            tao::event::Event::LoopDestroyed => {
+                crate::server::shutdown_all_processes();
+            }
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::Resized(size),
+                ..
+            } => {
+                apply_bounds(&window, &webview, size);
+            }
+            tao::event::Event::WindowEvent {
+                event: tao::event::WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                apply_bounds(&window, &webview, window.inner_size());
+            }
+            tao::event::Event::UserEvent(cmd) => match cmd {
+                WindowCmd::SetBrowserLayout {
+                    visible,
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    is_browser_visible = visible;
+                    if visible && width > 20 && height > 20 {
+                        last_rect = wry::Rect {
+                            position: wry::dpi::Position::Physical(
+                                wry::dpi::PhysicalPosition::new(x, y),
+                            ),
+                            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                                width, height,
+                            )),
+                        };
+                    }
+                    if visible && browser_tabs.is_empty() && width > 20 && height > 20 {
+                        let (saved_idx, saved_urls) = load_saved_tabs_from_disk();
+                        let init_urls = if saved_urls.is_empty() {
+                            vec![native_browser_url()]
+                        } else {
+                            saved_urls
+                        };
+                        let target_idx = saved_idx.min(init_urls.len().saturating_sub(1));
+                        for (idx, u) in init_urls.iter().enumerate() {
+                            let id = next_tab_id;
+                            next_tab_id += 1;
+                            let is_act = idx == target_idx;
+                            if let Some(tab) = build_child_tab(&window, &mut web_context, id, u, last_rect, is_act) {
+                                if is_act {
+                                    active_tab_id = id;
+                                }
+                                browser_tabs.push(tab);
+                            }
+                        }
+                        if active_tab_id == 0 {
+                            if let Some(first) = browser_tabs.first() {
+                                active_tab_id = first.id;
+                                let _ = first.webview.set_visible(true);
+                            }
+                        }
+                        if !browser_tabs.is_empty() {
+                            sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                        }
+                    } else {
+                        for tab in &browser_tabs {
+                            let show_this = visible && tab.id == active_tab_id;
+                            if show_this && width > 20 && height > 20 {
+                                let _ = tab.webview.set_bounds(last_rect);
+                            }
+                            let _ = tab.webview.set_visible(show_this);
+                        }
+                    }
+                }
+                WindowCmd::BrowserNewTab(target_url) => {
+                    for tab in &browser_tabs {
+                        let _ = tab.webview.set_visible(false);
+                    }
+                    let id = next_tab_id;
+                    next_tab_id += 1;
+                    let u = if target_url.trim().is_empty() {
+                        DEFAULT_HOME_URL
+                    } else {
+                        target_url.trim()
+                    };
+                    if let Some(tab) =
+                        build_child_tab(&window, &mut web_context, id, u, last_rect, is_browser_visible)
+                    {
+                        active_tab_id = id;
+                        browser_tabs.push(tab);
+                        sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+                WindowCmd::BrowserSwitchTab(id) => {
+                    if browser_tabs.iter().any(|t| t.id == id) {
+                        active_tab_id = id;
+                        for tab in &browser_tabs {
+                            let show_this = is_browser_visible && tab.id == active_tab_id;
+                            if show_this {
+                                let _ = tab.webview.set_bounds(last_rect);
+                            }
+                            let _ = tab.webview.set_visible(show_this);
+                        }
+                        sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+                WindowCmd::BrowserCloseTab(id) => {
+                    if let Some(pos) = browser_tabs.iter().position(|t| t.id == id) {
+                        let removed = browser_tabs.remove(pos);
+                        let _ = removed.webview.set_visible(false);
+                        drop(removed);
+                        if browser_tabs.is_empty() {
+                            // Son sekme kapanırsa temiz bir Google ana sayfa sekmesi aç
+                            let new_id = next_tab_id;
+                            next_tab_id += 1;
+                            if let Some(tab) = build_child_tab(
+                                &window,
+                                &mut web_context,
+                                new_id,
+                                DEFAULT_HOME_URL,
+                                last_rect,
+                                is_browser_visible,
+                            ) {
+                                active_tab_id = new_id;
+                                browser_tabs.push(tab);
+                            } else {
+                                active_tab_id = 0;
+                            }
+                        } else if active_tab_id == id {
+                            let next_idx = pos.min(browser_tabs.len() - 1);
+                            active_tab_id = browser_tabs[next_idx].id;
+                            for tab in &browser_tabs {
+                                let show_this = is_browser_visible && tab.id == active_tab_id;
+                                if show_this {
+                                    let _ = tab.webview.set_bounds(last_rect);
+                                }
+                                let _ = tab.webview.set_visible(show_this);
+                            }
+                        }
+                        sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+                WindowCmd::BrowserNavigate(target_url) => {
+                    set_native_browser_url(&target_url);
+                    if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == active_tab_id) {
+                        tab.url = target_url.clone();
+                        tab.title = short_title_from_url(&target_url);
+                        let _ = tab.webview.load_url(&target_url);
+                        sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+                WindowCmd::BrowserHome => {
+                    set_native_browser_url(DEFAULT_HOME_URL);
+                    if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == active_tab_id) {
+                        tab.url = DEFAULT_HOME_URL.to_string();
+                        tab.title = short_title_from_url(DEFAULT_HOME_URL);
+                        let _ = tab.webview.load_url(DEFAULT_HOME_URL);
+                        sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+                WindowCmd::BrowserBack => {
+                    if let Some(tab) = browser_tabs.iter().find(|t| t.id == active_tab_id) {
+                        let _ = tab.webview.evaluate_script("window.history.back()");
+                    }
+                }
+                WindowCmd::BrowserForward => {
+                    if let Some(tab) = browser_tabs.iter().find(|t| t.id == active_tab_id) {
+                        let _ = tab.webview.evaluate_script("window.history.forward()");
+                    }
+                }
+                WindowCmd::BrowserReload => {
+                    if let Some(tab) = browser_tabs.iter().find(|t| t.id == active_tab_id) {
+                        let _ = tab.webview.evaluate_script("window.location.reload()");
+                    }
+                }
+                WindowCmd::BrowserEval(js) => {
+                    if let Some(tab) = browser_tabs.iter().find(|t| t.id == active_tab_id) {
+                        let _ = tab.webview.evaluate_script(&js);
+                    }
+                }
+                WindowCmd::TabNavigated { id, url } => {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("http://127.0.0.1:8765") {
+                        if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == id) {
+                            tab.url = trimmed.to_string();
+                            tab.title = short_title_from_url(trimmed);
+                        }
+                        if id == active_tab_id {
+                            set_native_browser_url(trimmed);
+                        }
+                        sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+            },
+            _ => {}
+        }
+    });
+}

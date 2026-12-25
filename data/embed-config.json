@@ -1,0 +1,9 @@
+{
+  "provider": "auto",
+  "api_url": "https://generativelanguage.googleapis.com/v1beta/openai/embeddings",
+  "api_key": "",
+  "model": "gemini-embedding-001",
+  "cf_account_id": "",
+  "cf_api_token": "",
+  "cf_model": "@cf/baai/bge-m3"
+}

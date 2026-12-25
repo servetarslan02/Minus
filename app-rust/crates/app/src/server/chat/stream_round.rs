@@ -1,0 +1,380 @@
+use super::*;
+
+pub(super) struct StreamRoundOutcome {
+    pub(super) round_text: String,
+    pub(super) calls_to_run: Vec<(String, String, Value, Option<String>)>,
+    pub(super) should_break: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_stream_round(
+    state_bg: &Arc<AppState>,
+    job_bg: &Arc<StreamJob>,
+    backend_base: &str,
+    request_model: &str,
+    messages: &[Value],
+    tools_schema: &Value,
+    reasoning_effort_bg: &str,
+    _round: usize,
+    round_prompt_tok: u64,
+    full_text: &mut String,
+    full_reasoning: &mut String,
+    total_gen_tok: &mut u64,
+    sent_stopped: &mut bool,
+    rep_guard: &mut RepetitionGuard,
+    turn_telem: &mut UsageTelemetry,
+    sentence_buf: &mut minus_audio::SentenceStreamBuffer,
+    total_tool_healed: &mut u32,
+    total_tool_errors: &mut u32,
+) -> StreamRoundOutcome {
+    let push = |b: Bytes| push_sse_event(job_bg, b);
+    let mut should_break = false;
+    let chat_template_kwargs = if reasoning_effort_bg == "off" {
+                    json!({
+                        "enable_thinking": false,
+                        "preserve_thinking": false,
+                        "reasoning_effort": "off"
+                    })
+                } else {
+                    json!({
+                        "enable_thinking": true,
+                        "preserve_thinking": true,
+                        "reasoning_effort": reasoning_effort_bg
+                    })
+                };
+                let llama_payload = json!({
+                    "model": request_model,
+                    "messages": messages,
+                    "stream": true,
+                    "stream_options": { "include_usage": true },
+                    "cache_prompt": true,
+                    "tools": tools_schema,
+                    "tool_choice": "auto",
+                    "chat_template_kwargs": chat_template_kwargs
+                });
+                let req_start = std::time::Instant::now();
+                let mut first_tok_at: Option<std::time::Instant> = None;
+                let mut last_decode_ms: f64 = 0.0;
+                let mut gen_chars: usize = 0;
+                let mut last_gen_tok_est: u64 = 0;
+                {
+                    let mut lm = state_bg.live_metrics.lock().unwrap_or_else(|e| e.into_inner());
+                    lm.active = 1;
+                    lm.phase = "reading".to_string();
+                    lm.prompt_tokens = round_prompt_tok.max(1);
+                    lm.output_tokens = 0;
+                }
+
+                let mut round_text = String::new();
+                let mut think_splitter = ThinkingStreamSplitter::new(None);
+                let mut tc_acc: std::collections::BTreeMap<usize, (String, String, String)> =
+                    std::collections::BTreeMap::new();
+                let mut round_error = false;
+
+                match send_llama_chat_stream(
+                    &state_bg.http,
+                    &backend_base,
+                    &llama_payload,
+                )
+                .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let mut stream = resp.bytes_stream();
+                        let mut raw_buf: Vec<u8> = Vec::new();
+                        while let Some(item) = stream.next().await {
+                            if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                                push(Bytes::from_static(
+                                    b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
+                                ));
+                                *sent_stopped = true;
+                                break;
+                            }
+                            match item {
+                                Ok(chunk) => {
+                                    raw_buf.extend_from_slice(&chunk);
+                                    while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                                        let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                                        let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                                        if let Some(data_str) = line.strip_prefix("data:") {
+                                            let trimmed = data_str.trim();
+                                            if trimmed == "[DONE]" {
+                                                continue;
+                                            }
+                                            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                                turn_telem.ingest_chunk(&v);
+                                                let rc_opt = v
+                                                    .pointer("/choices/0/delta/reasoning_content")
+                                                    .or_else(|| v.pointer("/choices/0/delta/reasoning"))
+                                                    .and_then(|c| c.as_str())
+                                                    .filter(|s| !s.is_empty());
+                                                let ct_opt = v
+                                                    .pointer("/choices/0/delta/content")
+                                                    .and_then(|c| c.as_str())
+                                                    .filter(|s| !s.is_empty());
+                                                let tc_arr = v
+                                                    .pointer("/choices/0/delta/tool_calls")
+                                                    .and_then(|x| x.as_array());
+                                                if rc_opt.is_some() || ct_opt.is_some() || tc_arr.is_some() {
+                                                    let added_chars = rc_opt.map_or(0, |s| s.chars().count())
+                                                        + ct_opt.map_or(0, |s| s.chars().count())
+                                                        + tc_arr.map_or(0, |arr| {
+                                                            arr.iter()
+                                                                .filter_map(|t| t.pointer("/function/arguments").and_then(|a| a.as_str()))
+                                                                .map(|s| s.chars().count())
+                                                                .sum::<usize>()
+                                                        });
+                                                    gen_chars = gen_chars.saturating_add(added_chars);
+                                                    let new_tok_est = (((gen_chars + 3) / 4).max(1)) as u64;
+                                                    last_gen_tok_est = new_tok_est;
+
+                                                    let now_i = std::time::Instant::now();
+                                                    let mut lm = state_bg.live_metrics.lock().unwrap_or_else(|e| e.into_inner());
+                                                    if first_tok_at.is_none() {
+                                                        first_tok_at = Some(now_i);
+                                                        lm.phase = "writing".to_string();
+                                                        let p_ms = now_i.duration_since(req_start).as_secs_f64() * 1000.0;
+                                                        lm.prompt_ms += p_ms;
+                                                        if p_ms >= 50.0 {
+                                                            let raw_p = (round_prompt_tok.max(1) as f64) / (p_ms / 1000.0);
+                                                            if raw_p < 20000.0 {
+                                                                lm.prompt_tps = raw_p;
+                                                            }
+                                                        }
+                                                    }
+                                                    let first = *first_tok_at.get_or_insert(now_i);
+                                                    let d_ms = now_i.duration_since(first).as_secs_f64() * 1000.0;
+                                                    let delta_ms = (d_ms - last_decode_ms).max(0.0);
+                                                    last_decode_ms = d_ms;
+                                                    lm.output_tokens = new_tok_est;
+                                                    if turn_telem.prompt_tokens > 0 {
+                                                        lm.prompt_tokens = turn_telem.prompt_tokens;
+                                                    }
+                                                    lm.decode_ms += delta_ms;
+                                                    if d_ms >= 150.0 {
+                                                        let raw_g = (new_tok_est as f64) / (d_ms / 1000.0);
+                                                        if raw_g < 1000.0 {
+                                                            lm.decode_tps = if lm.decode_tps > 0.0 {
+                                                                lm.decode_tps * 0.7 + raw_g * 0.3
+                                                            } else {
+                                                                raw_g
+                                                            };
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(rc) = rc_opt {
+                                                    full_reasoning.push_str(rc);
+                                                    let ev = json!({
+                                                        "type": "agent_choice_reasoning",
+                                                        "content": rc
+                                                    });
+                                                    push(Bytes::from(format!("data: {ev}\n\n")));
+                                                }
+                                                if let Some(delta) = ct_opt {
+                                                    let (th_delta, ans_delta) = think_splitter.push(delta);
+                                                    if !th_delta.is_empty() {
+                                                        full_reasoning.push_str(&th_delta);
+                                                        let ev = json!({
+                                                            "type": "agent_choice_reasoning",
+                                                            "content": th_delta
+                                                        });
+                                                        push(Bytes::from(format!("data: {ev}\n\n")));
+                                                    }
+                                                    if !ans_delta.is_empty() {
+                                                        round_text.push_str(&ans_delta);
+                                                        full_text.push_str(&ans_delta);
+                                                        let ev = json!({
+                                                            "type": "agent_choice",
+                                                            "content": ans_delta
+                                                        });
+                                                        push(Bytes::from(format!("data: {ev}\n\n")));
+                                                        for s in sentence_buf.push(&ans_delta) {
+                                                            if let Err(loop_err) = rep_guard.check_text_loop(&s) {
+                                                                let msg = json!({ "type": "error", "error": loop_err });
+                                                                push(Bytes::from(format!("data: {msg}\n\n")));
+                                                                *sent_stopped = true;
+                                                                round_error = true;
+                                                                break;
+                                                            }
+                                                            let ev_s = json!({
+                                                                "type": "tts_sentence",
+                                                                "sentence": s
+                                                            });
+                                                            push(Bytes::from(format!("data: {ev_s}\n\n")));
+                                                        }
+                                                        if round_error {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(arr) = tc_arr {
+                                                    for item in arr {
+                                                        let idx = item.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                                        let entry = tc_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                                                        if let Some(id) = item.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                                            entry.0 = id.to_string();
+                                                        }
+                                                        let nm_delta = item.pointer("/function/name").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+                                                        if let Some(nm) = nm_delta {
+                                                            entry.1.push_str(nm);
+                                                        }
+                                                        let ag_delta = item.pointer("/function/arguments").and_then(|x| x.as_str()).unwrap_or("");
+                                                        if !ag_delta.is_empty() {
+                                                            entry.2.push_str(ag_delta);
+                                                        }
+                                                        if nm_delta.is_some() || !ag_delta.is_empty() {
+                                                            let partial_id = if entry.0.is_empty() {
+                                                                format!("call_{}_{}", _round, idx)
+                                                            } else {
+                                                                entry.0.clone()
+                                                            };
+                                                            let ev_partial = json!({
+                                                                "type": "partial_tool_call",
+                                                                "tool_call": {
+                                                                    "id": partial_id,
+                                                                    "type": "function",
+                                                                    "function": {
+                                                                        "name": entry.1,
+                                                                        "arguments": ag_delta
+                                                                    }
+                                                                }
+                                                            });
+                                                            push(Bytes::from(format!("data: {ev_partial}\n\n")));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = json!({ "type": "error", "error": e.to_string() });
+                                    push(Bytes::from(format!("data: {msg}\n\n")));
+                                    *sent_stopped = true;
+                                    round_error = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        let msg = json!({ "type": "error", "error": format!("HTTP {code}: {txt}") });
+                        push(Bytes::from(format!("data: {msg}\n\n")));
+                        *sent_stopped = true;
+                        round_error = true;
+                    }
+                    Err(e) => {
+                        let msg = json!({ "type": "error", "error": e });
+                        push(Bytes::from(format!("data: {msg}\n\n")));
+                        *sent_stopped = true;
+                        round_error = true;
+                    }
+                }
+                *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
+                if *sent_stopped || round_error {
+                    should_break = true;
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break };
+                }
+
+                // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
+                let (fl_r, fl_c) = think_splitter.flush();
+                if !fl_r.is_empty() {
+                    full_reasoning.push_str(&fl_r);
+                    let ev = json!({
+                        "type": "agent_choice_reasoning",
+                        "content": fl_r
+                    });
+                    push(Bytes::from(format!("data: {ev}\n\n")));
+                }
+                if !fl_c.is_empty() {
+                    round_text.push_str(&fl_c);
+                    full_text.push_str(&fl_c);
+                    let ev = json!({
+                        "type": "agent_choice",
+                        "content": fl_c
+                    });
+                    push(Bytes::from(format!("data: {ev}\n\n")));
+                    for s in sentence_buf.push(&fl_c) {
+                        let ev_s = json!({
+                            "type": "tts_sentence",
+                            "sentence": s
+                        });
+                        push(Bytes::from(format!("data: {ev_s}\n\n")));
+                    }
+                }
+                let mut calls_to_run: Vec<(String, String, Value, Option<String>)> = Vec::new();
+                if !tc_acc.is_empty() {
+                    for (idx, (id, nm, arg_str)) in tc_acc {
+                        let call_id = if id.is_empty() {
+                            format!("call_{}_{}", _round, idx)
+                        } else {
+                            id
+                        };
+                        match heal_tool_arguments(&arg_str) {
+                            Ok((v, healed)) => {
+                                if healed {
+                                    *total_tool_healed += 1;
+                                }
+                                if let Err(loop_err) = rep_guard.check_tool_call(&nm, &v) {
+                                    *total_tool_errors += 1;
+                                    calls_to_run.push((call_id, nm, v, Some(loop_err)));
+                                } else {
+                                    calls_to_run.push((call_id, nm, v, None));
+                                }
+                            }
+                            Err(e) => {
+                                *total_tool_errors += 1;
+                                let err_msg = format!(
+                                    "Hata: Araç argümanları geçerli JSON değil ({nm}): {e}. Ham veri: {}",
+                                    truncate_utf8_chars(&arg_str, 400)
+                                );
+                                calls_to_run.push((call_id, nm, json!({}), Some(err_msg)));
+                            }
+                        }
+                    }
+                } else {
+                    for (idx, tc) in extract_healed_tool_calls(&round_text).into_iter().enumerate() {
+                        if tc.healed {
+                            *total_tool_healed += 1;
+                        }
+                        let loop_err = rep_guard.check_tool_call(&tc.name, &tc.arguments).err();
+                        calls_to_run.push((
+                            format!("call_{}_{}", _round, idx),
+                            tc.name,
+                            tc.arguments,
+                            loop_err,
+                        ));
+                    }
+                }
+                // KV-Cache-Safe uzman_arac_cagir ağ geçidi açma (unwrap)
+                for entry in calls_to_run.iter_mut() {
+                    if entry.1 == "uzman_arac_cagir" && entry.3.is_none() {
+                        let inner_name = entry
+                            .2
+                            .get("arac")
+                            .or_else(|| entry.2.get("tool"))
+                            .or_else(|| entry.2.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if inner_name.is_empty() {
+                            entry.3 = Some("Hata: uzman_arac_cagir için 'arac' adı gerekli.".to_string());
+                        } else {
+                            let inner_args = entry
+                                .2
+                                .get("args")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            entry.1 = inner_name;
+                            entry.2 = inner_args;
+                        }
+                    }
+                }
+    StreamRoundOutcome {
+        round_text,
+        calls_to_run,
+        should_break,
+    }
+}

@@ -1,0 +1,185 @@
+//! Windows sistem telemetrisi (RAM, CPU, Disk ve önbellekli `nvidia-smi` GPU).
+
+use serde_json::{json, Value};
+use std::{
+    process::Command,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+#[cfg(windows)]
+pub fn query_system_ram() -> Option<Value> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 || st.ull_total_phys == 0 {
+        return None;
+    }
+    let total_gb = st.ull_total_phys as f64 / (1024.0 * 1024.0 * 1024.0);
+    let used_gb = (st.ull_total_phys.saturating_sub(st.ull_avail_phys)) as f64
+        / (1024.0 * 1024.0 * 1024.0);
+    Some(json!({
+        "used_gb": (used_gb * 10.0).round() / 10.0,
+        "total_gb": (total_gb * 10.0).round() / 10.0
+    }))
+}
+
+#[cfg(not(windows))]
+pub fn query_system_ram() -> Option<Value> {
+    None
+}
+
+#[cfg(windows)]
+pub fn query_cpu_stats() -> Option<Value> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        fn to_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+    unsafe extern "system" {
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+    fn sample() -> Option<(u64, u64, u64)> {
+        let mut idle = FileTime { low: 0, high: 0 };
+        let mut kernel = FileTime { low: 0, high: 0 };
+        let mut user = FileTime { low: 0, high: 0 };
+        if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        Some((idle.to_u64(), kernel.to_u64(), user.to_u64()))
+    }
+    static PREV: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
+    let cell = PREV.get_or_init(|| Mutex::new(None));
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let now = sample()?;
+    let mut util_pct = 0.0f64;
+    if let Ok(mut guard) = cell.lock() {
+        if let Some(prev) = *guard {
+            let idle_d = now.0.saturating_sub(prev.0);
+            let total_d = now.1.saturating_sub(prev.1).saturating_add(now.2.saturating_sub(prev.2));
+            if total_d > 0 {
+                let busy = total_d.saturating_sub(idle_d);
+                util_pct = ((busy as f64 / total_d as f64) * 100.0).clamp(0.0, 100.0);
+            }
+        }
+        *guard = Some(now);
+    }
+    Some(json!({ "util_pct": (util_pct * 10.0).round() / 10.0, "cores": cores }))
+}
+
+#[cfg(not(windows))]
+pub fn query_cpu_stats() -> Option<Value> {
+    None
+}
+
+#[cfg(windows)]
+pub fn query_disk_stats() -> Option<Value> {
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    const ROOT: [u16; 4] = [b'C' as u16, b':' as u16, b'\\' as u16, 0];
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    if unsafe { GetDiskFreeSpaceExW(ROOT.as_ptr(), &mut free_avail, &mut total_bytes, &mut total_free) } == 0
+        || total_bytes == 0
+    {
+        return None;
+    }
+    let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let used_gb = total_bytes.saturating_sub(total_free) as f64 / (1024.0 * 1024.0 * 1024.0);
+    Some(json!({
+        "drive": "C:",
+        "used_gb": (used_gb * 10.0).round() / 10.0,
+        "total_gb": (total_gb * 10.0).round() / 10.0
+    }))
+}
+
+#[cfg(not(windows))]
+pub fn query_disk_stats() -> Option<Value> {
+    None
+}
+
+pub fn query_gpu_stats_cached() -> Option<Value> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<Value>)>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new((None, None)));
+    if let Ok(guard) = cell.lock() {
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_secs(3) {
+                return guard.1.clone();
+            }
+        }
+    }
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.used,memory.total,utilization.gpu,utilization.memory,temperature.gpu,power.draw,clocks.sm",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let gpu = cmd.output().ok().and_then(|out| {
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let line = s.lines().find(|l| !l.trim().is_empty())?;
+        let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
+        if parts.len() < 8 {
+            return None;
+        }
+        Some(json!({
+            "name": parts[0],
+            "vram_used_mb": parts[1].parse::<f64>().unwrap_or(0.0),
+            "vram_total_mb": parts[2].parse::<f64>().unwrap_or(0.0),
+            "util_pct": parts[3].parse::<f64>().unwrap_or(0.0),
+            "mem_util_pct": parts[4].parse::<f64>().unwrap_or(0.0),
+            "temp_c": parts[5].parse::<f64>().unwrap_or(0.0),
+            "power_w": parts[6].parse::<f64>().unwrap_or(0.0),
+            "clock_mhz": parts[7].parse::<f64>().unwrap_or(0.0)
+        }))
+    });
+    if let Ok(mut guard) = cell.lock() {
+        *guard = (Some(Instant::now()), gpu.clone());
+    }
+    gpu
+}

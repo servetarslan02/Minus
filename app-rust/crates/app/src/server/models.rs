@@ -1,0 +1,424 @@
+use super::*;
+pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let state_scan = state.clone();
+    let (
+        hf_dir,
+        strata_running,
+        llama_running,
+        active_model,
+        agent_name,
+        ctx_size,
+        ini_raw,
+        ini_sections,
+        models,
+        mmprojs,
+        drafts,
+        other_repos,
+    ) = tokio::task::spawn_blocking(move || {
+    let state = state_scan;
+    let ini_raw = fs::read_to_string(&state.paths.modeller_ini).unwrap_or_default();
+    let ini_sections = parse_ini_sections(&ini_raw);
+    let (active_model, agent_name, ctx_size) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let llama_running = port_open(state.paths.llama_port);
+    let strata_running = port_open(state.paths.strata_port);
+    let hf_dir = find_hf_hub_dir();
+
+    let norm_path = |s: &str| -> String {
+        s.trim().replace('/', "\\").to_ascii_lowercase()
+    };
+
+    let mut models: Vec<Value> = Vec::new();
+    let mut mmprojs: Vec<Value> = Vec::new();
+    let mut drafts: Vec<Value> = Vec::new();
+    let mut other_repos: Vec<Value> = Vec::new();
+    let mut matched_ini_sections: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Strata modelleri: <hf_dir>/models/<alt_klasor>
+    let strata_root = hf_dir.join("models");
+    if strata_root.is_dir() {
+        let mut subdirs: Vec<PathBuf> = fs::read_dir(&strata_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+
+        for dir in subdirs {
+            let folder_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("strata")
+                .to_string();
+            let mut files = Vec::new();
+            collect_files_recursive(&dir, &mut files);
+
+            let mut total_bytes: u64 = 0;
+            let mut main_ggufs: Vec<(PathBuf, u64)> = Vec::new();
+            let mut seen_mmproj = std::collections::HashSet::new();
+
+            for (p, sz) in &files {
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let flower = fname.to_ascii_lowercase();
+                if flower.ends_with(".done") {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(*sz);
+                if flower.ends_with(".gguf") {
+                    if flower.contains("mmproj") {
+                        if seen_mmproj.insert(flower) {
+                            mmprojs.push(json!({
+                                "name": fname,
+                                "path": p.to_string_lossy(),
+                                "size_mb": round2(*sz as f64 / (1024.0 * 1024.0))
+                            }));
+                        }
+                    } else if flower.starts_with("dflash") || flower.contains("draft") {
+                        drafts.push(json!({
+                            "name": fname,
+                            "path": p.to_string_lossy(),
+                            "size_mb": round2(*sz as f64 / (1024.0 * 1024.0))
+                        }));
+                    } else {
+                        main_ggufs.push((p.clone(), *sz));
+                    }
+                }
+            }
+
+            if main_ggufs.is_empty() && total_bytes == 0 {
+                continue;
+            }
+            main_ggufs.sort_by_key(|(p, _)| p.to_string_lossy().to_string());
+            let primary_name = main_ggufs
+                .iter()
+                .find(|(p, _)| p.to_string_lossy().to_ascii_lowercase().contains("iq3"))
+                .or_else(|| main_ggufs.first())
+                .map(|(p, _)| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string())
+                .unwrap_or_else(|| folder_name.clone());
+            let quant = detect_quant_from_name(&primary_name);
+            let active_match = active_model.to_ascii_lowercase().contains(&folder_name.to_ascii_lowercase());
+            let display_name = if active_match {
+                format!("Strata — {active_model}")
+            } else {
+                format!("Strata — {folder_name}")
+            };
+            let id = if active_match {
+                active_model.clone()
+            } else {
+                format!("strata-{folder_name}")
+            };
+            let shard_cnt = main_ggufs.len().max(1);
+            let mut shard_ok = !main_ggufs.is_empty();
+            // Strata karışık önekli shard'ları (ör. GSQ-RCO-...-00001-of-00002 + UD-Q6_K_XL-...-00002-of-00002)
+            // ve eki olmayan trunk*.gguf dosyalarını aynı klasörde eşleştirebilir; önek yerine
+            // toplam parça sayısına göre benzersiz indeks kümesini (1..=total) doğrula.
+            let mut shards_by_total: HashMap<usize, std::collections::HashSet<usize>> = HashMap::new();
+            for (p, _) in &main_ggufs {
+                let fnm = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if let Some((_prefix, idx, total)) = parse_gguf_shard_name(fnm) {
+                    shards_by_total.entry(total).or_default().insert(idx);
+                }
+            }
+            for (total, indices) in &shards_by_total {
+                if !(1..=*total).all(|i| indices.contains(&i)) {
+                    shard_ok = false;
+                }
+            }
+            models.push(json!({
+                "id": id,
+                "name": display_name,
+                "quant": quant,
+                "repo": format!("Strata · models/{folder_name}"),
+                "provider": "strata",
+                "base_url": format!("{}/v1", state.paths.strata_base()),
+                "in_ini": Value::Null,
+                "path": dir.to_string_lossy(),
+                "missing_on_disk": false,
+                "is_complete": shard_ok,
+                "size_gb": round2(total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                "shards": format!("{shard_cnt}/{shard_cnt}"),
+                "kind": "strata",
+                "active_strata": active_match && strata_running,
+                "ini_config": { "ctx-size": "262144", "provider": "strata" }
+            }));
+        }
+    }
+
+    // 2. llama.cpp uyumlu modeller: <hf_dir>/models--*
+    if hf_dir.is_dir() {
+        let mut repos: Vec<PathBuf> = fs::read_dir(&hf_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.starts_with("models--"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        repos.sort();
+
+        for repo_dir in repos {
+            let raw_name = repo_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let repo_id = raw_name
+                .strip_prefix("models--")
+                .unwrap_or(&raw_name)
+                .replace("--", "/");
+            let scan_dir = {
+                let snap = repo_dir.join("snapshots");
+                if snap.is_dir() { snap } else { repo_dir.clone() }
+            };
+            let mut files = Vec::new();
+            collect_files_recursive(&scan_dir, &mut files);
+
+            // Aynı dosya adını tekilleştir (symlink/snapshot tekrarı).
+            let mut seen_fnames: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut total_repo_bytes: u64 = 0;
+            let mut gguf_files: Vec<(PathBuf, String, u64)> = Vec::new();
+            let mut has_shared_engram = false;
+            for (p, sz) in files {
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                let flower = fname.to_ascii_lowercase();
+                let plower = p.to_string_lossy().to_ascii_lowercase();
+                if !seen_fnames.insert(flower.clone()) {
+                    continue;
+                }
+                total_repo_bytes = total_repo_bytes.saturating_add(sz);
+                // Ortak engram dosyalari (ör. engram/*.gguf_file veya *engram*.gguf) ayri/eksik model sayilmaz.
+                if flower.contains("engram") || plower.contains("\\engram\\") || plower.contains("/engram/") {
+                    has_shared_engram = true;
+                    other_repos.push(json!({
+                        "kind": "engram (ortak)",
+                        "repo": fname,
+                        "path": p.to_string_lossy(),
+                        "size_gb": round2(sz as f64 / (1024.0 * 1024.0 * 1024.0))
+                    }));
+                    continue;
+                }
+                if flower.ends_with(".gguf") {
+                    if flower.contains("mmproj") {
+                        mmprojs.push(json!({
+                            "name": fname,
+                            "path": p.to_string_lossy(),
+                            "size_mb": round2(sz as f64 / (1024.0 * 1024.0))
+                        }));
+                    } else if flower.starts_with("dflash") || flower.contains("draft") || plower.contains("\\mtp\\") || plower.contains("/mtp/") {
+                        drafts.push(json!({
+                            "name": fname,
+                            "path": p.to_string_lossy(),
+                            "size_mb": round2(sz as f64 / (1024.0 * 1024.0))
+                        }));
+                    } else {
+                        gguf_files.push((p, fname, sz));
+                    }
+                }
+            }
+
+            let is_embed_repo = repo_id.to_ascii_lowercase().contains("bge-")
+                || repo_id.to_ascii_lowercase().contains("embed");
+            if gguf_files.is_empty() || is_embed_repo {
+                other_repos.push(json!({
+                    "kind": if is_embed_repo { "embedding" } else { "repo" },
+                    "repo": repo_id,
+                    "path": repo_dir.to_string_lossy(),
+                    "size_gb": round2(total_repo_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                }));
+                continue;
+            }
+
+            // Parçalı GGUF'leri grupla (ör. Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf)
+            let mut groups: BTreeMap<String, (usize, Vec<(usize, PathBuf, String, u64)>)> =
+                BTreeMap::new();
+            for (p, fname, sz) in gguf_files {
+                if let Some((prefix, idx, total)) = parse_gguf_shard_name(&fname) {
+                    let entry = groups.entry(prefix).or_insert_with(|| (total, Vec::new()));
+                    entry.0 = entry.0.max(total);
+                    entry.1.push((idx, p, fname, sz));
+                } else {
+                    let prefix = fname.strip_suffix(".gguf").unwrap_or(&fname).to_string();
+                    let entry = groups.entry(prefix).or_insert_with(|| (1, Vec::new()));
+                    entry.1.push((1, p, fname, sz));
+                }
+            }
+
+            for (prefix, (total_shards, mut shard_list)) in groups {
+                shard_list.sort_by_key(|(idx, _, _, _)| *idx);
+                let present = shard_list.len();
+                let uses_shared_engram = present == 1 && total_shards == 2 && has_shared_engram;
+                let is_complete = present >= total_shards || uses_shared_engram;
+                let group_bytes: u64 = shard_list.iter().map(|(_, _, _, sz)| *sz).sum();
+                let first_path = shard_list[0].1.to_string_lossy().to_string();
+                let first_norm = norm_path(&first_path);
+                let first_fname = Path::new(&first_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let quant = detect_quant_from_name(&prefix);
+
+                let mut in_ini: Option<String> = None;
+                let mut ini_cfg: Value = json!({});
+                for (sec, kv) in &ini_sections {
+                    if sec == "*" || sec.eq_ignore_ascii_case("strata") {
+                        continue;
+                    }
+                    let mp = kv.get("model").map(|s| s.as_str()).unwrap_or("");
+                    let mp_fname = Path::new(mp)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !mp.is_empty()
+                        && (norm_path(mp) == first_norm
+                            || (!first_fname.is_empty() && mp_fname == first_fname))
+                    {
+                        in_ini = Some(sec.clone());
+                        ini_cfg = json!(kv);
+                        matched_ini_sections.insert(sec.clone());
+                        break;
+                    }
+                }
+
+                let shards_label = if uses_shared_engram {
+                    "1/1 + ortak engram".to_string()
+                } else {
+                    format!("{present}/{total_shards}")
+                };
+
+                models.push(json!({
+                    "id": in_ini.clone().unwrap_or_else(|| prefix.clone()),
+                    "name": prefix,
+                    "quant": quant,
+                    "repo": format!("llama.cpp · {repo_id}"),
+                    "provider": "llama.cpp",
+                    "in_ini": in_ini,
+                    "path": first_path,
+                    "missing_on_disk": false,
+                    "is_complete": is_complete,
+                    "size_gb": round2(group_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                    "shards": shards_label,
+                    "kind": "llm",
+                    "ini_config": ini_cfg
+                }));
+            }
+        }
+    }
+
+    // 3. modeller.ini'de olup yukarıda eşleşmeyen yerel girdiler ([*] ve [strata] hariç)
+    for (sec, kv) in &ini_sections {
+        if sec == "*"
+            || sec.eq_ignore_ascii_case("strata")
+            || sec.eq_ignore_ascii_case("global")
+            || matched_ini_sections.contains(sec)
+        {
+            continue;
+        }
+        let model_path = kv.get("model").cloned().unwrap_or_default();
+        if model_path.is_empty()
+            || model_path.starts_with("http://")
+            || model_path.starts_with("https://")
+        {
+            continue;
+        }
+        let p = Path::new(&model_path);
+        let exists = p.exists();
+        let sz_gb = if exists {
+            fs::metadata(p)
+                .map(|m| round2(m.len() as f64 / (1024.0 * 1024.0 * 1024.0)))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        models.push(json!({
+            "id": sec,
+            "name": sec,
+            "quant": detect_quant_from_name(&model_path),
+            "repo": "modeller.ini",
+            "provider": "llama.cpp",
+            "in_ini": sec,
+            "path": model_path,
+            "missing_on_disk": !exists,
+            "is_complete": exists,
+            "size_gb": sz_gb,
+            "shards": if exists { "1/1" } else { "0/1" },
+            "kind": "llm",
+            "ini_config": kv
+        }));
+    }
+    (
+        hf_dir,
+        strata_running,
+        llama_running,
+        active_model,
+        agent_name,
+        ctx_size,
+        ini_raw,
+        ini_sections,
+        models,
+        mmprojs,
+        drafts,
+        other_repos,
+    )
+    })
+    .await
+    .unwrap_or_else(|_| (
+        PathBuf::new(),
+        false,
+        false,
+        String::new(),
+        String::new(),
+        0,
+        String::new(),
+        Default::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ));
+
+    let llama_models: Value = if llama_running {
+        match state
+            .http
+            .get(format!("{}/models", state.paths.llama_base()))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+            .ok()
+            .and_then(|r| r.error_for_status().ok())
+        {
+            Some(r) => {
+                let v = r.json::<Value>().await.unwrap_or(Value::Null);
+                v.get("data").cloned().unwrap_or_else(|| if v.is_array() { v } else { json!([]) })
+            }
+            None => json!([]),
+        }
+    } else {
+        json!([])
+    };
+
+    Json(json!({
+        "ok": true,
+        "hf_dir": hf_dir.to_string_lossy(),
+        "strata_running": strata_running,
+        "llama_running": llama_running,
+        "llama_models": llama_models,
+        "active": { "model": active_model, "agent": agent_name, "ctx_size": ctx_size },
+        "ini_raw": ini_raw,
+        "ini_sections": ini_sections,
+        "models": models,
+        "mmprojs": mmprojs,
+        "drafts": drafts,
+        "other_repos": other_repos
+    }))
+}
+

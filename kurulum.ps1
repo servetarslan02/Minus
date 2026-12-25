@@ -1,0 +1,39 @@
+# Minus — Tek Komutla Kurulum ve Derleme Betiği (Windows PowerShell)
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $Root
+
+Write-Host "==> 1/4 Klasör ve varsayılan ayar dosyaları hazırlanıyor..." -ForegroundColor Cyan
+foreach ($dir in @("data\memory", "data\sohbet", "data\notlar", "data\veri", "logs")) {
+    $full = Join-Path $Root $dir
+    if (-not (Test-Path $full)) { New-Item -ItemType Directory -Path $full -Force | Out-Null }
+}
+
+$templates = @(
+    @{ src = "data\mcps.example.json"; dst = "data\mcps.json" },
+    @{ src = "data\modeller.example.ini"; dst = "data\modeller.ini" },
+    @{ src = "data\qwen4.example.yaml"; dst = "data\qwen4.yaml" },
+    @{ src = "data\kurallar.example.md"; dst = "data\kurallar.md" }
+)
+foreach ($t in $templates) {
+    $dstPath = Join-Path $Root $t.dst
+    if (-not (Test-Path $dstPath)) {
+        Copy-Item (Join-Path $Root $t.src) $dstPath
+        Write-Host "    Oluşturuldu: $($t.dst)" -ForegroundColor DarkGray
+    }
+}
+
+Write-Host "==> 2/4 Arayüz bağımlılıkları yükleniyor ve derleniyor (React + Vite)..." -ForegroundColor Cyan
+Push-Location (Join-Path $Root "app-rust\ui")
+npm install
+npm run build
+Pop-Location
+
+Write-Host "==> 3/4 Rust uygulaması derleniyor (Minus.exe)..." -ForegroundColor Cyan
+Push-Location (Join-Path $Root "app-rust")
+cargo build --release --bin Minus
+Copy-Item ".\target\release\Minus.exe" (Join-Path $Root "Minus.exe") -Force
+Pop-Location
+
+Write-Host "==> 4/4 Kurulum tamamlandı! Başlatmak için:" -ForegroundColor Green
+Write-Host "    .\Minus.exe" -ForegroundColor White

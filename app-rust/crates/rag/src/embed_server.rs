@@ -1,0 +1,289 @@
+//! Yerel GGUF Embedding Sunucusu (`llama-server.exe --embedding --port 18084 -ngl 0`).
+//! CPU'da çalışarak GPU VRAM'inden 0 MB harcar; `ProcessSupervisor` (Job Object) altında yönetilir.
+
+use minus_core::{port_open, AppPaths, ProcessSupervisor};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+pub const GEMINI_EMBED_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/openai/embeddings";
+pub const DEFAULT_GEMINI_EMBED_MODEL: &str = "gemini-embedding-001";
+pub const DEFAULT_CLOUDFLARE_EMBED_MODEL: &str = "@cf/baai/bge-m3";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbedConfig {
+    /// "auto" (Gemini 4-key -> Cloudflare failover) | "gemini" | "cloudflare" | "cloud" | "local" | "disabled"
+    pub provider: String,
+    pub api_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub cf_account_id: String,
+    pub cf_api_token: String,
+    pub cf_model: String,
+}
+
+impl Default for EmbedConfig {
+    fn default() -> Self {
+        Self {
+            provider: "auto".to_string(),
+            api_url: GEMINI_EMBED_URL.to_string(),
+            api_key: String::new(),
+            model: DEFAULT_GEMINI_EMBED_MODEL.to_string(),
+            cf_account_id: String::new(),
+            cf_api_token: String::new(),
+            cf_model: DEFAULT_CLOUDFLARE_EMBED_MODEL.to_string(),
+        }
+    }
+}
+
+pub fn cloudflare_embed_url(account_id: &str) -> String {
+    format!(
+        "https://api.cloudflare.com/client/v4/accounts/{}/ai/v1/embeddings",
+        account_id.trim()
+    )
+}
+
+fn read_nonempty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Yapılandırma + ortam değişkenlerinden (`JARVIS_GEMINI_KEY*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
+/// benzersiz Gemini anahtarlarını sırayla döndürür.
+pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_unique = |k: String| {
+        let t = k.trim();
+        if !t.is_empty() && !keys.iter().any(|x| x == t) {
+            keys.push(t.to_string());
+        }
+    };
+    push_unique(cfg.api_key.clone());
+    if let Some(k) = read_nonempty_env("JARVIS_GEMINI_KEY") {
+        push_unique(k);
+    }
+    for i in 2..=9 {
+        if let Some(k) = read_nonempty_env(&format!("JARVIS_GEMINI_KEY{i}")) {
+            push_unique(k);
+        }
+    }
+    for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Some(k) = read_nonempty_env(name) {
+            push_unique(k);
+        }
+    }
+    keys
+}
+
+/// Yapılandırma + ortam değişkenlerinden (`JARVIS_CF_HESAP`/`CLOUDFLARE_ACCOUNT_ID` ve
+/// `JARVIS_CF_TOKEN`/`CLOUDFLARE_API_TOKEN`) Cloudflare Workers AI kimlik bilgilerini bulur.
+pub fn discover_cloudflare_creds(cfg: &EmbedConfig) -> Option<(String, String)> {
+    let acc = if !cfg.cf_account_id.trim().is_empty() {
+        cfg.cf_account_id.trim().to_string()
+    } else {
+        read_nonempty_env("JARVIS_CF_HESAP")
+            .or_else(|| read_nonempty_env("CLOUDFLARE_ACCOUNT_ID"))?
+    };
+    let tok = if !cfg.cf_api_token.trim().is_empty() {
+        cfg.cf_api_token.trim().to_string()
+    } else {
+        read_nonempty_env("JARVIS_CF_TOKEN")
+            .or_else(|| read_nonempty_env("CLOUDFLARE_API_TOKEN"))?
+    };
+    Some((acc, tok))
+}
+
+pub fn load_embed_config(data_dir: &Path) -> EmbedConfig {
+    let p = data_dir.join("embed-config.json");
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<EmbedConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_embed_config(data_dir: &Path, cfg: &EmbedConfig) -> Result<(), String> {
+    let _ = fs::create_dir_all(data_dir);
+    let p = data_dir.join("embed-config.json");
+    let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(&p, raw).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+pub const DEFAULT_EMBED_PORT: u16 = 18084;
+
+pub fn embed_base_url() -> String {
+    format!("http://127.0.0.1:{DEFAULT_EMBED_PORT}")
+}
+
+/// Hugging Face önbelleğinde yerel embedding GGUF modelini otomatik bulur
+/// (`bge-m3` öncelikli, yoksa `bge-small` / `*embed*.gguf`).
+pub fn find_local_embedding_gguf() -> Option<PathBuf> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return cached.clone();
+            }
+        }
+    }
+
+    let hub = env::var("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .ok()
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            env::var("USERPROFILE")
+                .ok()
+                .map(|u| PathBuf::from(u).join(".cache").join("huggingface").join("hub"))
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\serve\.cache\huggingface\hub"));
+
+    let found = if !hub.is_dir() {
+        None
+    } else {
+        let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&hub) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !(name.contains("bge-") || name.contains("embed") || name.contains("nomic")) {
+                    continue;
+                }
+                let prio: u8 = if name.contains("bge-m3") {
+                    0
+                } else if name.contains("gguf") {
+                    1
+                } else {
+                    2
+                };
+                collect_ggufs(&dir, prio, &mut candidates);
+            }
+        }
+        candidates.sort_by_key(|(prio, p)| (*prio, p.to_string_lossy().to_string()));
+        candidates.into_iter().next().map(|(_, p)| p)
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn collect_ggufs(dir: &Path, prio: u8, out: &mut Vec<(u8, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_ggufs(&p, prio, out);
+        } else if p.is_file() {
+            let low = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if low.ends_with(".gguf") && !low.contains("mmproj") {
+                out.push((prio, p));
+            }
+        }
+    }
+}
+
+/// Yerel embedding GGUF modelini CPU'da (`-ngl 0`, 0 MB VRAM) `llama-server --embedding` olarak başlatır.
+pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervisor>) -> Value {
+    if port_open(DEFAULT_EMBED_PORT) {
+        return json!({ "ok": true, "already_running": true, "port": DEFAULT_EMBED_PORT });
+    }
+    if !paths.llama_server_exe.is_file() {
+        return json!({ "ok": false, "error": "llama-server.exe bulunamadı" });
+    }
+    let Some(gguf) = find_local_embedding_gguf() else {
+        return json!({ "ok": false, "error": "Yerel embedding GGUF modeli bulunamadı" });
+    };
+
+    let _ = fs::create_dir_all(&paths.logs_dir);
+    let err_log = fs::File::create(paths.logs_dir.join("embed-server.log"))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut cmd = Command::new(&paths.llama_server_exe);
+    cmd.args([
+        "-m",
+        &gguf.to_string_lossy(),
+        "--embedding",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &DEFAULT_EMBED_PORT.to_string(),
+        "-ngl",
+        "0",
+        "-c",
+        "2048",
+        "--no-webui",
+    ])
+    .current_dir(&paths.root)
+    .stdout(Stdio::null())
+    .stderr(err_log);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut path_parts: Vec<String> = Vec::new();
+    if let Some(d) = paths.llama_server_exe.parent() {
+        path_parts.push(d.to_string_lossy().to_string());
+    }
+    if paths.cuda_lib_dir.is_dir() {
+        path_parts.push(paths.cuda_lib_dir.to_string_lossy().to_string());
+    }
+    if !path_parts.is_empty() {
+        path_parts.push(env::var("PATH").unwrap_or_default());
+        cmd.env("PATH", path_parts.join(";"));
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = supervisor.register_child("embed-server", child, true);
+            for _ in 0..25 {
+                if port_open(DEFAULT_EMBED_PORT) {
+                    return json!({
+                        "ok": true,
+                        "started": true,
+                        "pid": pid,
+                        "port": DEFAULT_EMBED_PORT,
+                        "model": gguf.to_string_lossy()
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            json!({
+                "ok": false,
+                "pid": pid,
+                "port": DEFAULT_EMBED_PORT,
+                "error": "embed-server portu zaman aşımına uğradı; logs\\embed-server.log kontrol et."
+            })
+        }
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}

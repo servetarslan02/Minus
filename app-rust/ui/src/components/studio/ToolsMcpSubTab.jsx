@@ -1,0 +1,159 @@
+import React from "react";
+import { Globe, Plus, Plug, Server, Terminal, Trash2 } from "lucide-react";
+import { Badge, Button, SegmentedControl, StatusDot } from "../ui.jsx";
+import { BulkBar, Checkbox, EmptyState } from "./StudioPrimitives.jsx";
+
+export default function ToolsMcpSubTab({
+  mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
+  mcpTransport, setMcpTransport, saveMcp, deleteMcp, bulkDeleteMcps, isBusy,
+}) {
+  return (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4 text-[var(--accent-text)]" />
+                <span className="text-xs font-semibold">Yeni MCP Sunucusu Bağla</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <SegmentedControl
+                  value={mcpTransport}
+                  onChange={(v) => {
+                    setMcpTransport(v);
+                    if (v === "http") setMcpForm({ ...mcpForm, command: "", args: "" });
+                    else setMcpForm({ ...mcpForm, url: "", command: mcpForm.command || "npx" });
+                  }}
+                  options={[
+                    { value: "stdio", label: "stdio (Komut)" },
+                    { value: "http", label: "HTTP (URL)" },
+                  ]}
+                />
+                <Button size="xs" variant="primary" disabled={isBusy("saveMcp")} onClick={saveMcp}>
+                  <Plus className="w-3 h-3" />
+                  Ekle
+                </Button>
+              </div>
+            </div>
+
+            <div className="p-4 grid grid-cols-1 sm:grid-cols-12 gap-3">
+              <div className="sm:col-span-3 space-y-1">
+                <span className="text-[10.5px] text-[var(--text-muted)]">Sunucu Adı</span>
+                <input
+                  value={mcpForm.name}
+                  onChange={(e) => setMcpForm({ ...mcpForm, name: e.target.value })}
+                  placeholder="ör. github"
+                  className="w-full ui-input text-xs"
+                />
+              </div>
+              {mcpTransport === "stdio" ? (
+                <>
+                  <div className="sm:col-span-3 space-y-1">
+                    <span className="text-[10.5px] text-[var(--text-muted)]">Komut</span>
+                    <input
+                      value={mcpForm.command}
+                      onChange={(e) => setMcpForm({ ...mcpForm, command: e.target.value })}
+                      placeholder="npx / uvx / node"
+                      className="w-full ui-input font-mono text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-6 space-y-1">
+                    <span className="text-[10.5px] text-[var(--text-muted)]">Argümanlar</span>
+                    <input
+                      value={mcpForm.args}
+                      onChange={(e) => setMcpForm({ ...mcpForm, args: e.target.value })}
+                      placeholder="-y @modelcontextprotocol/server-github"
+                      className="w-full ui-input font-mono text-xs"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="sm:col-span-9 space-y-1">
+                  <span className="text-[10.5px] text-[var(--text-muted)]">Uç Nokta URL</span>
+                  <input
+                    value={mcpForm.url}
+                    onChange={(e) => setMcpForm({ ...mcpForm, url: e.target.value })}
+                    placeholder="Sunucu MCP JSON-RPC adresi"
+                    className="w-full ui-input font-mono text-xs"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          <BulkBar
+            count={selectedMcps.length}
+            total={mcps.length}
+            busy={isBusy("bulkMcp")}
+            onSelectAll={() => setSelectedMcps(mcps.map((m) => m.name))}
+            onClear={() => setSelectedMcps([])}
+            onDelete={bulkDeleteMcps}
+          />
+
+          {mcps.length === 0 ? (
+            <EmptyState
+              icon={Server}
+              title="Kayıtlı MCP sunucusu yok"
+              desc="Yukarıdan stdio veya HTTP MCP sunucusu ekleyebilirsin."
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {mcps.map((m) => {
+                const checked = selectedMcps.includes(m.name);
+                const isHttp = Boolean(m.url);
+                const cmdText =
+                  m.url ||
+                  `${m.command || ""} ${Array.isArray(m.args) ? m.args.join(" ") : m.args || ""}`.trim();
+                return (
+                  <div
+                    key={m.name}
+                    className="p-3.5 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] transition space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Checkbox
+                          checked={checked}
+                          onChange={(val) =>
+                            setSelectedMcps((prev) =>
+                              val ? [...prev, m.name] : prev.filter((x) => x !== m.name)
+                            )
+                          }
+                        />
+                        <div className="w-7 h-7 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
+                          {isHttp ? (
+                            <Globe className="w-3.5 h-3.5 text-[var(--info-text)]" />
+                          ) : (
+                            <Terminal className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold truncate">{m.name}</div>
+                          <div className="flex items-center gap-1 mt-0.5">
+                            <Badge tone={isHttp ? "info" : "neutral"}>
+                              {isHttp ? "HTTP" : "stdio"}
+                            </Badge>
+                            {m.source && (
+                              <Badge tone="neutral">
+                                {m.source === "registry_db" ? "DB" : "JSON"}
+                              </Badge>
+                            )}
+                            {(m.enabled === false || m.enable === false) && (
+                              <Badge tone="warn">Pasif</Badge>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <Button size="xs" variant="danger" onClick={() => deleteMcp(m.name)}>
+                        <Trash2 className="w-3 h-3" />
+                      </Button>
+                    </div>
+                    <div className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--text-secondary)] truncate">
+                      {cmdText || "(komut belirtilmedi)"}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+  );
+}

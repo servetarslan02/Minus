@@ -1,0 +1,31 @@
+providers:
+  strata:
+    api_type: openai_chatcompletions
+    base_url: http://127.0.0.1:47831/v1
+  yerel:
+    api_type: openai_chatcompletions
+    base_url: http://127.0.0.1:18081/v1
+
+models:
+  default-local:
+    provider: strata
+    model: default-local
+    max_tokens: 12288
+    temperature: 0.8
+    top_p: 0.95
+    capabilities:
+      image: true
+    cost:
+      input: 0
+      output: 0
+    compaction_threshold: 0.92
+    provider_opts:
+      top_k: 64
+      context_size: 131072
+      stream_idle_timeout: 30m
+      replay_reasoning: true
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: true
+          preserve_thinking: true
+          reasoning_effort: high

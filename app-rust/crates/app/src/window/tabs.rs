@@ -1,0 +1,398 @@
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, OnceLock,
+};
+
+pub const DEFAULT_HOME_URL: &str = "http://127.0.0.1:8765/browser-home";
+/// Yerleşik otomatik çerez/GDPR/KVKK engelleyici + kozmetik reklam gizleyici + pasif konsol/ağ izleyici.
+pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
+(() => {
+  if (window.__jarvisCookieShield) return;
+  window.__jarvisCookieShield = true;
+
+  // Pasif konsol & ağ hata tamponu (browser_console / browser_network için, 0 ek süreç)
+  window.__jarvisConsoleLog = window.__jarvisConsoleLog || [];
+  window.__jarvisNetLog = window.__jarvisNetLog || [];
+  const pushLog = (arr, item) => {
+    arr.push(item);
+    if (arr.length > 40) arr.shift();
+  };
+  const origErr = console.error.bind(console);
+  const origWarn = console.warn.bind(console);
+  console.error = (...a) => {
+    pushLog(window.__jarvisConsoleLog, { level: 'error', ts: Date.now(), text: a.map(String).join(' ').slice(0, 300) });
+    return origErr(...a);
+  };
+  console.warn = (...a) => {
+    pushLog(window.__jarvisConsoleLog, { level: 'warn', ts: Date.now(), text: a.map(String).join(' ').slice(0, 300) });
+    return origWarn(...a);
+  };
+  window.addEventListener('error', (e) => {
+    pushLog(window.__jarvisConsoleLog, { level: 'uncaught', ts: Date.now(), text: String(e.message || e.error || '').slice(0, 300) });
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    pushLog(window.__jarvisConsoleLog, { level: 'rejection', ts: Date.now(), text: String(e.reason?.message || e.reason || '').slice(0, 300) });
+  });
+  if (typeof window.fetch === 'function') {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+      try {
+        const res = await origFetch(...args);
+        if (res.status >= 400) pushLog(window.__jarvisNetLog, { kind: 'fetch', status: res.status, url: String(url).slice(0, 220), ts: Date.now() });
+        return res;
+      } catch (err) {
+        pushLog(window.__jarvisNetLog, { kind: 'fetch_err', status: 0, url: String(url).slice(0, 220), error: String(err?.message || err).slice(0, 140), ts: Date.now() });
+        throw err;
+      }
+    };
+  }
+
+  // Alt link önizleme çubuğu (hover tooltip)
+  if (!window.__jarvisLinkPreviewInit) {
+    window.__jarvisLinkPreviewInit = true;
+    let tip = null;
+    const ensureTip = () => {
+      if (tip) return tip;
+      tip = document.createElement('div');
+      tip.style.cssText = 'position:fixed;left:8px;bottom:8px;max-width:68vw;padding:3px 8px;border-radius:6px;background:rgba(16,17,23,0.88);color:#e4e4e7;border:1px solid rgba(255,255,255,0.14);font:11px/1.35 ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:2147483646;pointer-events:none;display:none;backdrop-filter:blur(8px);';
+      (document.body || document.documentElement).appendChild(tip);
+      return tip;
+    };
+    document.addEventListener('mouseover', (e) => {
+      const a = e.target?.closest?.('a[href]');
+      if (a && a.href) {
+        const el = ensureTip();
+        el.textContent = a.href;
+        el.style.display = 'block';
+      }
+    }, true);
+    document.addEventListener('mouseout', (e) => {
+      const a = e.target?.closest?.('a[href]');
+      if (a && tip) tip.style.display = 'none';
+    }, true);
+  }
+
+  const SELECTORS = [
+    '#onetrust-reject-all-handler',
+    '#onetrust-accept-btn-handler',
+    '#CybotCookiebotDialogBodyButtonDecline',
+    '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+    '#didomi-notice-disagree-button',
+    '.didomi-continue-without-agreeing',
+    'button[id*="reject" i]',
+    'button[aria-label*="Reject all" i]',
+    'button[aria-label*="Tümünü reddet" i]',
+    'button[aria-label*="Reddet" i]',
+    'form[action*="consent.google"] button'
+  ];
+  const HIDE_CONTAINERS = [
+    '#onetrust-consent-sdk',
+    '#CybotCookiebotDialog',
+    '#didomi-host',
+    '.qc-cmp2-container',
+    '[id*="cookie-banner" i]',
+    '[class*="cookie-banner" i]',
+    '[id*="cookie-consent" i]',
+    '[class*="cookie-consent" i]',
+    '[aria-label*="cookie" i][role="dialog"]',
+    'ins.adsbygoogle',
+    '[id*="ad-banner" i]',
+    '[class*="ad-slot" i]',
+    '[class*="newsletter-modal" i]'
+  ];
+  let tries = 0;
+  const sweep = () => {
+    tries++;
+    for (const sel of SELECTORS) {
+      const btn = document.querySelector(sel);
+      if (btn && btn.offsetParent !== null) {
+        try { btn.click(); return; } catch {}
+      }
+    }
+    if (tries >= 3) {
+      for (const sel of HIDE_CONTAINERS) {
+        document.querySelectorAll(sel).forEach((el) => {
+          if (el && el.style) el.style.setProperty('display', 'none', 'important');
+        });
+      }
+    }
+  };
+  const run = () => {
+    sweep();
+    setTimeout(sweep, 600);
+    setTimeout(sweep, 1600);
+    setTimeout(sweep, 3200);
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', run, { once: true });
+  } else {
+    run();
+  }
+})();
+"#;
+
+#[derive(Debug, Clone)]
+pub enum WindowCmd {
+    SetBrowserLayout {
+        visible: bool,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    BrowserNavigate(String),
+    BrowserHome,
+    BrowserBack,
+    BrowserForward,
+    BrowserReload,
+    BrowserEval(String),
+    BrowserNewTab(String),
+    BrowserSwitchTab(u32),
+    BrowserCloseTab(u32),
+    TabNavigated { id: u32, url: String },
+}
+
+pub(super) struct NativeTab {
+    pub(super) id: u32,
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) loading: bool,
+    pub(super) webview: wry::WebView,
+}
+
+#[derive(Clone, Debug)]
+struct TabSummary {
+    pub(super) id: u32,
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) loading: bool,
+}
+
+fn tabs_persist_path() -> std::path::PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dir = base.join("data").join("veri");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("browser_tabs.json")
+}
+
+pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
+    let p = tabs_persist_path();
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return (0, Vec::new());
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (0, Vec::new());
+    };
+    let active_idx = v.get("active_idx").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    let urls: Vec<String> = v
+        .get("urls")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| u.as_str().map(str::trim))
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .take(6)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (active_idx, urls)
+}
+
+fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
+    if list.is_empty() {
+        return;
+    }
+    let active_idx = list.iter().position(|t| t.id == active_id).unwrap_or(0);
+    let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
+    let payload = json!({ "active_idx": active_idx, "urls": urls });
+    let _ = std::fs::write(tabs_persist_path(), payload.to_string());
+}
+
+pub(super) fn window_proxy_store() -> &'static Mutex<Option<tao::event_loop::EventLoopProxy<WindowCmd>>> {
+    static PROXY: OnceLock<Mutex<Option<tao::event_loop::EventLoopProxy<WindowCmd>>>> =
+        OnceLock::new();
+    PROXY.get_or_init(|| Mutex::new(None))
+}
+
+fn native_browser_url_store() -> &'static Mutex<String> {
+    static URL: OnceLock<Mutex<String>> = OnceLock::new();
+    URL.get_or_init(|| Mutex::new(DEFAULT_HOME_URL.to_string()))
+}
+
+fn native_tabs_snapshot_store() -> &'static Mutex<(u32, Vec<TabSummary>)> {
+    static TABS: OnceLock<Mutex<(u32, Vec<TabSummary>)>> = OnceLock::new();
+    TABS.get_or_init(|| Mutex::new((0, Vec::new())))
+}
+
+static NATIVE_BROWSER_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn short_title_from_url(url: &str) -> String {
+    if url.contains("/browser-home") {
+        return "Yeni Sekme".to_string();
+    }
+    let trimmed = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.");
+    if let Some(q_idx) = trimmed.find("?q=").or_else(|| trimmed.find("&q=")) {
+        let after = &trimmed[q_idx + 3..];
+        let raw_q = after.split('&').next().unwrap_or("");
+        let plus_fixed = raw_q.replace('+', " ");
+        let decoded = percent_encoding::percent_decode_str(&plus_fixed)
+            .decode_utf8_lossy()
+            .into_owned();
+        if !decoded.trim().is_empty() {
+            return format!("Ara: {}", decoded.trim().chars().take(18).collect::<String>());
+        }
+    }
+    let mut parts = trimmed.splitn(2, '/');
+    let host = parts.next().unwrap_or("Sekme");
+    let rest = parts.next().unwrap_or("").split('?').next().unwrap_or("").trim_end_matches('/');
+    if host.is_empty() {
+        "Yeni Sekme".to_string()
+    } else if !rest.is_empty() {
+        format!("{host}/{rest}").chars().take(24).collect()
+    } else {
+        host.chars().take(24).collect()
+    }
+}
+
+fn is_main_jarvis_ui_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let is_home = trimmed.starts_with("http://127.0.0.1:8765/browser-home")
+        || trimmed.starts_with("http://localhost:8765/browser-home");
+    !is_home && (trimmed.starts_with("http://127.0.0.1:8765") || trimmed.starts_with("http://localhost:8765"))
+}
+
+pub(super) fn set_native_browser_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || is_main_jarvis_ui_url(trimmed) {
+        return;
+    }
+    if let Ok(mut g) = native_browser_url_store().lock() {
+        *g = trimmed.to_string();
+    }
+}
+
+pub(super) fn update_tab_url_in_snapshot(tab_id: u32, url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || is_main_jarvis_ui_url(trimmed) {
+        return;
+    }
+    let mut is_active = false;
+    if let Ok(mut g) = native_tabs_snapshot_store().lock() {
+        let active_id = g.0;
+        is_active = active_id == tab_id;
+        if let Some(t) = g.1.iter_mut().find(|x| x.id == tab_id) {
+            t.url = trimmed.to_string();
+            t.title = short_title_from_url(trimmed);
+        }
+    }
+    if is_active {
+        set_native_browser_url(trimmed);
+    }
+}
+
+pub(super) fn set_tab_loading_in_snapshot(tab_id: u32, loading: bool) {
+    if let Ok(mut g) = native_tabs_snapshot_store().lock() {
+        if let Some(t) = g.1.iter_mut().find(|x| x.id == tab_id) {
+            t.loading = loading;
+        }
+    }
+}
+
+pub(super) fn sync_tabs_snapshot(active_id: u32, tabs: &[NativeTab]) {
+    let list: Vec<TabSummary> = tabs
+        .iter()
+        .map(|t| TabSummary {
+            id: t.id,
+            url: t.url.clone(),
+            title: t.title.clone(),
+            loading: t.loading,
+        })
+        .collect();
+    let active_url = tabs
+        .iter()
+        .find(|t| t.id == active_id)
+        .map(|t| t.url.clone());
+    save_tabs_to_disk(active_id, &list);
+    if let Ok(mut g) = native_tabs_snapshot_store().lock() {
+        *g = (active_id, list);
+    }
+    if let Some(u) = active_url {
+        set_native_browser_url(&u);
+    }
+}
+
+pub fn native_browser_url() -> String {
+    native_browser_url_store()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| DEFAULT_HOME_URL.to_string())
+}
+
+pub fn native_browser_visible() -> bool {
+    NATIVE_BROWSER_VISIBLE.load(Ordering::Relaxed)
+}
+
+pub fn native_browser_tabs_json() -> (u32, Vec<Value>) {
+    if let Ok(g) = native_tabs_snapshot_store().lock() {
+        let active_id = g.0;
+        let arr = g
+            .1
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "url": t.url,
+                    "title": t.title,
+                    "loading": t.loading,
+                    "active": t.id == active_id
+                })
+            })
+            .collect();
+        return (active_id, arr);
+    }
+    (0, Vec::new())
+}
+
+pub fn send_window_cmd(cmd: WindowCmd) -> bool {
+    if let WindowCmd::BrowserNavigate(ref u) = cmd {
+        set_native_browser_url(u);
+    }
+    if let WindowCmd::BrowserHome = cmd {
+        set_native_browser_url(DEFAULT_HOME_URL);
+    }
+    if let WindowCmd::SetBrowserLayout { visible, .. } = cmd {
+        NATIVE_BROWSER_VISIBLE.store(visible, Ordering::Relaxed);
+    }
+    if let Ok(g) = window_proxy_store().lock() {
+        if let Some(ref proxy) = *g {
+            return proxy.send_event(cmd).is_ok();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_title_from_url_decodes_utf8_turkish_query() {
+        let u = format!("{}{}", "https://duckduckgo", ".com/?q=t%C3%BCrk%C3%A7e+%C3%B6rnek&ia=web");
+        assert_eq!(short_title_from_url(&u), "Ara: türkçe örnek");
+        assert_eq!(short_title_from_url(DEFAULT_HOME_URL), "Yeni Sekme");
+        let host_url = format!("{}{}", "https://www.", "ornek.local/rehber");
+        assert_eq!(short_title_from_url(&host_url), "ornek.local/rehber");
+        assert_eq!(short_title_from_url(""), "Yeni Sekme");
+    }
+}

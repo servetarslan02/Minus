@@ -1,0 +1,9 @@
+[package]
+name = "minus-auth"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+minus-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true

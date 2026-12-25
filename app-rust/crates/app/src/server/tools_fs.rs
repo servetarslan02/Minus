@@ -1,0 +1,305 @@
+use super::*;
+
+pub(super) fn is_protected_windows_path(path: &Path) -> bool {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => norm.push(p.as_os_str()),
+            Component::RootDir => norm.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::Normal(c) => norm.push(c),
+        }
+    }
+    let s = norm.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    stripped == "c:\\windows" || stripped.starts_with("c:\\windows\\")
+}
+
+pub(super) fn try_exec_fs_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
+    let out = match name {
+        "dosya_oku" | "read_file" => {
+            let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if p_str.is_empty() {
+                return Some("Hata: path boş".to_string());
+            }
+            let target = std::path::PathBuf::from(p_str);
+            let abs = if target.is_absolute() {
+                target
+            } else {
+                state.paths.root.join(target)
+            };
+            match fs::read_to_string(&abs) {
+                Ok(txt) => {
+                    let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    if start_opt.is_some() || end_opt.is_some() {
+                        let lines: Vec<&str> = txt.lines().collect();
+                        let total = lines.len();
+                        if total == 0 {
+                            return Some("[Satır 0..0 / Toplam 0]\n(boş dosya)".to_string());
+                        }
+                        let s = start_opt.unwrap_or(1).max(1).min(total);
+                        let e = end_opt.unwrap_or(total).max(s).min(total);
+                        let mut out = format!("[Satır {s}..{e} / Toplam {total}]\n");
+                        for (offset, line) in lines[(s - 1)..e].iter().enumerate() {
+                            out.push_str(&format!("{}: {}\n", s + offset, line));
+                        }
+                        truncate_utf8_chars(&out, 24000)
+                    } else {
+                        truncate_utf8_chars(&txt, 24000)
+                    }
+                }
+                Err(e) => format!("Okuma hatası ({}): {e}", abs.display()),
+            }
+        }
+        "dosya_duzenle" | "edit_file" => {
+            let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
+            let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            if p_str.is_empty() {
+                return Some("Hata: path boş".to_string());
+            }
+            if old_text.is_empty() {
+                return Some("Hata: old_text boş".to_string());
+            }
+            let target = std::path::PathBuf::from(p_str);
+            let abs = if target.is_absolute() {
+                target
+            } else {
+                state.paths.root.join(target)
+            };
+            if is_protected_windows_path(&abs) {
+                return Some("Güvenlik engeli: C:\\Windows altına yazılamaz.".to_string());
+            }
+            let existing = match fs::read_to_string(&abs) {
+                Ok(txt) => txt,
+                Err(e) => return Some(format!("Okuma hatası ({}): {e}", abs.display())),
+            };
+            let count = existing.matches(old_text).count();
+            if count == 0 {
+                return Some(format!("Hata: old_text dosyada bulunamadı ({}).", abs.display()));
+            }
+            if count > 1 && !replace_all {
+                return Some(format!(
+                    "Hata: old_text dosyada {count} kez geçti; daha fazla bağlam ver veya replace_all: true kullan."
+                ));
+            }
+            let _ = crate::v4::system::global_file_history().snapshot_before_edit(&abs);
+            let (updated, replaced_count) = if replace_all {
+                (existing.replace(old_text, new_text), count)
+            } else {
+                (existing.replacen(old_text, new_text, 1), 1)
+            };
+            match fs::write(&abs, &updated) {
+                Ok(()) => {
+                    let syntax_note = hooks::validate_file_syntax(p_str, &updated)
+                        .map(|w| format!("\n[UYARI] {w}"))
+                        .unwrap_or_default();
+                    format!(
+                        "Düzenlendi: {} ({replaced_count} değişiklik, {} bayt){syntax_note}",
+                        abs.display(),
+                        updated.len()
+                    )
+                }
+                Err(e) => format!("Yazma hatası ({}): {e}", abs.display()),
+            }
+        }
+        "dosya_ara" | "search_files" | "search_files_content" => {
+            let query = args.get("query").or_else(|| args.get("pattern")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if query.is_empty() {
+                return Some("Hata: query boş".to_string());
+            }
+            let q_norm = query.to_lowercase().replace('\u{0307}', "");
+            let root_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let base = if root_arg.is_empty() {
+                state.paths.root.clone()
+            } else {
+                let p = std::path::PathBuf::from(root_arg);
+                if p.is_absolute() { p } else { state.paths.root.join(p) }
+            };
+            let ext_filter = args
+                .get("ext")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30)
+                .clamp(1, 80) as usize;
+            const SKIP_DIRS: &[&str] = &[
+                ".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__",
+            ];
+            let mut stack = vec![base.clone()];
+            let mut hits: Vec<String> = Vec::new();
+            while let Some(dir) = stack.pop() {
+                if hits.len() >= max_results {
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else { continue };
+                for entry in entries.flatten() {
+                    if hits.len() >= max_results {
+                        break;
+                    }
+                    let p = entry.path();
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if p.is_dir() {
+                        if !fname.starts_with('.') && !SKIP_DIRS.contains(&fname) {
+                            stack.push(p);
+                        }
+                        continue;
+                    }
+                    if let Some(ref wanted_ext) = ext_filter {
+                        let f_ext = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if f_ext != *wanted_ext {
+                            continue;
+                        }
+                    }
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if meta.len() == 0 || meta.len() > 1024 * 1024 {
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(&p) else { continue };
+                    if bytes.contains(&0) {
+                        continue;
+                    }
+                    let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+                    let rel = p
+                        .strip_prefix(&state.paths.root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .to_string();
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.to_lowercase().replace('\u{0307}', "").contains(&q_norm) {
+                            let preview = truncate_utf8_chars(line.trim(), 160);
+                            hits.push(format!("{rel}:{}: {preview}", idx + 1));
+                            if hits.len() >= max_results {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                format!("Eşleşme bulunamadı: {query}")
+            } else {
+                truncate_utf8_chars(&hits.join("\n"), 12000)
+            }
+        }
+        "dosya_yaz" | "write_file" => {
+            let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if p_str.is_empty() {
+                return Some("Hata: path boş".to_string());
+            }
+            let target = std::path::PathBuf::from(p_str);
+            let abs = if target.is_absolute() {
+                target
+            } else {
+                state.paths.root.join(target)
+            };
+            if is_protected_windows_path(&abs) {
+                return Some("Güvenlik engeli: C:\\Windows altına yazılamaz.".to_string());
+            }
+            if let Some(parent) = abs.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if abs.exists() {
+                let _ = crate::v4::system::global_file_history().snapshot_before_edit(&abs);
+            }
+            match fs::write(&abs, content) {
+                Ok(()) => {
+                    let syntax_note = hooks::validate_file_syntax(p_str, content)
+                        .map(|w| format!("\n[UYARI] {w}"))
+                        .unwrap_or_default();
+                    format!("Yazıldı: {} ({} bayt){syntax_note}", abs.display(), content.len())
+                }
+                Err(e) => format!("Yazma hatası ({}): {e}", abs.display()),
+            }
+        }
+        "dizin_listele" | "list_directory" => {
+            let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").trim();
+            let target = std::path::PathBuf::from(p_str);
+            let abs = if target.is_absolute() {
+                target
+            } else {
+                state.paths.root.join(target)
+            };
+            match fs::read_dir(&abs) {
+                Ok(entries) => {
+                    let mut rows = Vec::new();
+                    for e in entries.flatten().take(200) {
+                        let ft = if e.path().is_dir() { "dir" } else { "file" };
+                        let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        rows.push(format!("{ft}\t{}\t{sz}", e.file_name().to_string_lossy()));
+                    }
+                    rows.sort();
+                    if rows.is_empty() {
+                        "(boş klasör)".to_string()
+                    } else {
+                        truncate_utf8_chars(&rows.join("\n"), 12000)
+                    }
+                }
+                Err(e) => format!("Dizin okuma hatası ({}): {e}", abs.display()),
+            }
+        }
+        "directory_tree" => {
+            let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").trim();
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 5) as usize;
+            let target = std::path::PathBuf::from(p_str);
+            let abs = if target.is_absolute() {
+                target
+            } else {
+                state.paths.root.join(target)
+            };
+            const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__"];
+            let mut lines: Vec<String> = Vec::new();
+            fn walk_tree(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<String>) {
+                if depth > max_depth || lines.len() >= 250 {
+                    return;
+                }
+                let Ok(entries) = fs::read_dir(dir) else { return };
+                let mut sorted: Vec<_> = entries.flatten().collect();
+                sorted.sort_by_key(|e| e.file_name());
+                let indent = "  ".repeat(depth);
+                for e in sorted {
+                    if lines.len() >= 250 {
+                        break;
+                    }
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if p.is_dir() {
+                        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                            continue;
+                        }
+                        lines.push(format!("{indent}{name}/"));
+                        walk_tree(&p, depth + 1, max_depth, lines);
+                    } else {
+                        lines.push(format!("{indent}{name}"));
+                    }
+                }
+            }
+            if !abs.is_dir() {
+                format!("Dizin bulunamadı: {}", abs.display())
+            } else {
+                walk_tree(&abs, 0, max_depth, &mut lines);
+                if lines.is_empty() {
+                    "(boş klasör)".to_string()
+                } else {
+                    truncate_utf8_chars(&lines.join("\n"), 12000)
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(out)
+}

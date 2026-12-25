@@ -1,0 +1,526 @@
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_round_tools(
+    state_bg: &Arc<AppState>,
+    job_bg: &Arc<StreamJob>,
+    backend_base: &str,
+    request_model: &str,
+    use_strata: bool,
+    calls_to_run: Vec<(String, String, Value, Option<String>)>,
+    round_text: &str,
+    messages: &mut Vec<Value>,
+    db_tool_history: &mut Vec<Value>,
+) {
+    let push = |b: Bytes| push_sse_event(job_bg, b);
+                let mut assistant_tcs: Vec<Value> = Vec::new();
+                let mut tool_msgs: Vec<Value> = Vec::new();
+                // Aynı turda birden fazla salt-okunur araç varsa `JoinSet` ile paralel ön-çalıştır.
+                let mut parallel_results: HashMap<usize, ToolExecResult> = HashMap::new();
+                if calls_to_run.len() > 1
+                    && calls_to_run.iter().all(|(_, nm, _, err)| {
+                        err.is_none()
+                            && is_read_only_tool(nm)
+                            && !matches!(nm.as_str(), "unity_araclar" | "mcp_listele" | "web_fetch_content")
+                    })
+                {
+                    let mut js = tokio::task::JoinSet::new();
+                    for (idx, (_, nm, parsed_args, _)) in calls_to_run.iter().enumerate() {
+                        let st_p = state_bg.clone();
+                        let nm_p = nm.clone();
+                        let args_p = parsed_args.clone();
+                        js.spawn(async move {
+                            let t0 = std::time::Instant::now();
+                            let cache_spec = agent_tool_cache_spec(&st_p, &nm_p, &args_p);
+                            let cache_db = tool_cache_db_path(&st_p);
+                            if let Some((_, ref c_key, ttl_secs, ref sem_q)) = cache_spec {
+                                let hit = tool_cache::get_cached(&cache_db, c_key, &nm_p, ttl_secs)
+                                    .or_else(|| {
+                                        sem_q.as_deref().and_then(|q| {
+                                            tool_cache::get_semantic_cached(&cache_db, &nm_p, q, ttl_secs)
+                                        })
+                                    });
+                                if let Some(cached_txt) = hit {
+                                    return (idx, ToolExecResult::from_cached_text(cached_txt, t0.elapsed().as_millis() as u64));
+                                }
+                            }
+                            let res = if nm_p == "rag_search" {
+                                let q = args_p.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                                let lim = args_p.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                                let (mut q_vecs, _mode) = if !q.trim().is_empty() {
+                                    fetch_embeddings_smart(&st_p.http, &st_p.paths.data_dir, &[q.to_string()]).await
+                                } else {
+                                    (None, "fts5_hash")
+                                };
+                                let q_emb = q_vecs.as_mut().and_then(|v| v.pop());
+                                let rag = RagStore::new(&st_p.paths.data_dir);
+                                let hits = rag.search_hybrid(q, q_emb.as_deref(), lim);
+                                let out = truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000);
+                                ToolExecResult::from_text(out, t0.elapsed().as_millis() as u64)
+                            } else {
+                                let st_exec = st_p.clone();
+                                let nm_exec = nm_p.clone();
+                                let args_exec = args_p.clone();
+                                tokio::task::spawn_blocking(move || execute_agent_tool(&st_exec, &nm_exec, &args_exec))
+                                    .await
+                                    .unwrap_or_else(|e| ToolExecResult::error_only(format!("Paralel araç hatası: {e}"), 0))
+                            };
+                            if !res.is_error && !res.cached {
+                                if let Some((ref c_ns, ref c_key, _, ref sem_q)) = cache_spec {
+                                    let _ = tool_cache::put_cached(
+                                        &cache_db,
+                                        c_key,
+                                        &nm_p,
+                                        c_ns,
+                                        sem_q.as_deref().unwrap_or(""),
+                                        &res.combined,
+                                    );
+                                }
+                            }
+                            (idx, res)
+                        });
+                    }
+                    while let Some(Ok((idx, res))) = js.join_next().await {
+                        parallel_results.insert(idx, res);
+                    }
+                }
+                let mut turn_dedup: HashMap<String, ToolExecResult> = HashMap::new();
+                for (call_idx, (call_id, nm, parsed_args, parse_err)) in calls_to_run.into_iter().enumerate() {
+                    let arg_json_str = serde_json::to_string(&parsed_args).unwrap_or_else(|_| "{}".to_string());
+                    let ev_call = json!({
+                        "type": "tool_call",
+                        "tool_call": {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": nm,
+                                "arguments": parsed_args
+                            }
+                        }
+                    });
+                    push(Bytes::from(format!("data: {ev_call}\n\n")));
+                    assistant_tcs.push(json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": nm,
+                            "arguments": arg_json_str
+                        }
+                    }));
+
+                    let tool_start = std::time::Instant::now();
+                    crate::v4::system::global_tool_tasks().start_task(&call_id, &nm);
+                    let dedup_key = if parse_err.is_none() && is_read_only_tool(&nm) {
+                        Some(format!("{nm}::{arg_json_str}"))
+                    } else {
+                        None
+                    };
+                    let pre_res = parallel_results.remove(&call_idx);
+                    let dedup_hit = dedup_key.as_ref().and_then(|k| turn_dedup.get(k).cloned());
+                    let cache_spec = if pre_res.is_none() && dedup_hit.is_none() && parse_err.is_none() {
+                        agent_tool_cache_spec(&state_bg, &nm, &parsed_args)
+                    } else {
+                        None
+                    };
+                    let cache_db = tool_cache_db_path(&state_bg);
+                    let cached_hit = if let Some((_, ref c_key, ttl_secs, ref sem_q)) = cache_spec {
+                        tool_cache::get_cached(&cache_db, c_key, &nm, ttl_secs).or_else(|| {
+                            sem_q.as_deref().and_then(|q| {
+                                tool_cache::get_semantic_cached(&cache_db, &nm, q, ttl_secs)
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let exec_res = if let Some(pre) = pre_res {
+                        pre
+                    } else if let Some(prev) = dedup_hit {
+                        ToolExecResult::from_cached_text(prev.combined, tool_start.elapsed().as_millis() as u64)
+                    } else if let Some(err_msg) = parse_err {
+                        ToolExecResult::error_only(err_msg, tool_start.elapsed().as_millis() as u64)
+                    } else if let Some(hit_txt) = cached_hit {
+                        ToolExecResult::from_cached_text(hit_txt, tool_start.elapsed().as_millis() as u64)
+                    } else {
+                        let raw_res = match nm.as_str() {
+                        "rag_search" => {
+                            let q = parsed_args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                            let lim = parsed_args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                            let (mut q_vecs, _mode) = if !q.trim().is_empty() {
+                                fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &[q.to_string()]).await
+                            } else {
+                                (None, "fts5_hash")
+                            };
+                            let q_emb = q_vecs.as_mut().and_then(|v| v.pop());
+                            let rag = RagStore::new(&state_bg.paths.data_dir);
+                            let hits = rag.search_hybrid(q, q_emb.as_deref(), lim);
+                            let out = truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000);
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "rag_ingest" => {
+                            let path = parsed_args.get("path").and_then(|v| v.as_str()).unwrap_or("note.md");
+                            let text = parsed_args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            let chunks = chunk_text_smart(text, 900, 120);
+                            let (vecs, _mode) = fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &chunks).await;
+                            let rag = RagStore::new(&state_bg.paths.data_dir);
+                            let out = match rag.ingest_text(path, "agent", text, now_ms(), vecs.as_deref()) {
+                                Ok(n) => format!("RAG'a eklendi: {path} ({n} parça)"),
+                                Err(e) => format!("RAG hatası: {e}"),
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "spawn_subagent" => {
+                            let task = parsed_args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                            let sub_payload = json!({
+                                "model": request_model,
+                                "stream": false,
+                                "temperature": 0.3,
+                                "max_tokens": 1024,
+                                "messages": [
+                                    { "role": "system", "content": "Sen izole bir Minus alt-ajanısın. Yalnızca istenen analizi kısa, net ve yapılandırılmış olarak döndür." },
+                                    { "role": "user", "content": task }
+                                ]
+                            });
+                            let mut sub_req = state_bg
+                                .http
+                                .post(format!("{}/v1/chat/completions", backend_base.trim_end_matches('/')))
+                                .json(&sub_payload)
+                                .timeout(Duration::from_secs(90));
+                            if use_strata {
+                                if let Some(k) = minus_agent::get_strata_api_key() {
+                                    sub_req = sub_req.bearer_auth(k);
+                                }
+                            }
+                            let out = match sub_req.send().await {
+                                Ok(r) if r.status().is_success() => r
+                                    .json::<Value>()
+                                    .await
+                                    .ok()
+                                    .and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(String::from))
+                                    .unwrap_or_else(|| "Alt-ajan boş yanıt döndü.".into()),
+                                Ok(r) => format!("Alt-ajan HTTP {}", r.status()),
+                                Err(e) => format!("Alt-ajan hatası: {e}"),
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "unity_araclar" => {
+                            let tools = unity_bridge::list_unity_tools_live_or_cached(
+                                &state_bg.http,
+                                &state_bg.paths.root,
+                                &state_bg.paths.data_dir,
+                            )
+                            .await;
+                            let out = truncate_utf8_chars(&serde_json::to_string_pretty(&tools).unwrap_or_default(), 10000);
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "unity_cagir" => {
+                            let tool_name = parsed_args
+                                .get("tool")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let out = if tool_name.is_empty() {
+                                "Hata: tool gerekli".to_string()
+                            } else {
+                                let t_args = parsed_args.get("args").cloned().unwrap_or_else(|| json!({}));
+                                match unity_bridge::call_unity_mcp(&state_bg.http, tool_name, &t_args).await {
+                                    Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
+                                    Err(e) => format!("Unity MCP hatası: {e}"),
+                                }
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "mcp_listele" => {
+                            let server = parsed_args
+                                .get("server")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let out = list_mcp_server_tools(&state_bg, &server).await;
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "arac_cagri" => {
+                            let full_name = parsed_args
+                                .get("arac")
+                                .or_else(|| parsed_args.get("tool"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let t_args = parsed_args
+                                .get("argumanlar")
+                                .or_else(|| parsed_args.get("args"))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            let out = if full_name.is_empty() {
+                                "Hata: arac adı gerekli (ör. 'shadcn.search_items_in_registries').".to_string()
+                            } else {
+                                let (ns, tool_name) = if let Some((a, b)) = full_name.split_once('.') {
+                                    (a.trim().to_string(), b.trim().to_string())
+                                } else {
+                                    let resolved_ns = lookup_tool_ns(&state_bg.paths.arac_index_db, full_name)
+                                        .unwrap_or_else(|| "cekirdek".to_string());
+                                    (resolved_ns, full_name.to_string())
+                                };
+                                match dispatch_universal_tool(&state_bg, &ns, &tool_name, &t_args).await {
+                                    Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 12000),
+                                    Err(e) => format!("Araç çağrı hatası ({ns}.{tool_name}): {e}"),
+                                }
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "mcp_cagir" => {
+                            let server = parsed_args
+                                .get("server")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let tool_name = parsed_args
+                                .get("tool")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let out = if server.is_empty() || tool_name.is_empty() {
+                                "Hata: server ve tool gerekli".to_string()
+                            } else {
+                                let t_args = parsed_args.get("args").cloned().unwrap_or_else(|| json!({}));
+                                match dispatch_universal_tool(&state_bg, server, tool_name, &t_args).await {
+                                    Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 12000),
+                                    Err(e) => format!("MCP hatası ({server}.{tool_name}): {e}"),
+                                }
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "tarayici_kontrol" => {
+                            let tool_name = parsed_args
+                                .get("tool")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let t_args = parsed_args.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let out = if tool_name.is_empty() {
+                                "Hata: tool adı gerekli (browser_navigate, browser_snapshot, browser_click, browser_type, browser_scroll, browser_eval, browser_new_tab, browser_tabs, browser_home).".to_string()
+                            } else {
+                                // Sağdaki 60 FPS yerel WebView2 panelini canlı izleme için aç (idempotent)
+                                let ev_open = json!({
+                                    "type": "browser_event",
+                                    "tool": "tarayici_kontrol",
+                                    "args": t_args,
+                                    "summary": format!("Canlı tarayıcı: {tool_name}")
+                                });
+                                push(Bytes::from(format!("data: {ev_open}\n\n")));
+                                let (_, tabs_now) = crate::window::native_browser_tabs_json();
+                                if tabs_now.is_empty() {
+                                    for _ in 0..20 {
+                                        if minus_browser::cdp_ensure_page_target(&state_bg.http, 9222).await.is_ok() {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(150)).await;
+                                    }
+                                }
+                                crate::v4::extras::record_live_browser_action(&tool_name, &t_args);
+                                match tool_name.as_str() {
+                                    "browser_tabs" | "tabs" => {
+                                        let (active_id, tabs) = crate::window::native_browser_tabs_json();
+                                        serde_json::to_string_pretty(&json!({ "active_id": active_id, "tabs": tabs })).unwrap_or_default()
+                                    }
+                                    "browser_new_tab" | "new_tab" => {
+                                        let raw_url = t_args.get("url").and_then(|v| v.as_str()).unwrap_or(crate::window::DEFAULT_HOME_URL).trim();
+                                        if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+                                            "Hata: new_tab için geçerli bir http:// veya https:// URL gerekli.".to_string()
+                                        } else {
+                                            let url = raw_url.to_string();
+                                            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url.clone()));
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                            json!({ "ok": true, "action": "new_tab", "url": url }).to_string()
+                                        }
+                                    }
+                                    "browser_switch_tab" | "switch_tab" => {
+                                        let id = t_args.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                        crate::window::send_window_cmd(crate::window::WindowCmd::BrowserSwitchTab(id));
+                                        json!({ "ok": true, "action": "switch_tab", "id": id }).to_string()
+                                    }
+                                    "browser_close_tab" | "close_tab" => {
+                                        let id = t_args.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                        crate::window::send_window_cmd(crate::window::WindowCmd::BrowserCloseTab(id));
+                                        json!({ "ok": true, "action": "close_tab", "id": id }).to_string()
+                                    }
+                                    "browser_home" | "home" => {
+                                        crate::window::send_window_cmd(crate::window::WindowCmd::BrowserHome);
+                                        json!({ "ok": true, "action": "home", "url": "https://duckduckgo.com" }).to_string()
+                                    }
+                                    _ => match minus_browser::cdp_ensure_page_target(&state_bg.http, 9222).await {
+                                        Ok(target) => {
+                                            let ws_url = target
+                                                .get("webSocketDebuggerUrl")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if ws_url.is_empty() {
+                                                "Hata: Canlı tarayıcı WebSocket adresi bulunamadı.".to_string()
+                                            } else {
+                                                let tn = tool_name.clone();
+                                                let ta = t_args.clone();
+                                                match tokio::task::spawn_blocking(move || {
+                                                    minus_browser::cdp_run_agent_tool(&ws_url, &tn, &ta)
+                                                })
+                                                .await
+                                                {
+                                                    Ok(Ok(val)) => truncate_utf8_chars(
+                                                        &serde_json::to_string_pretty(&val).unwrap_or_default(),
+                                                        12000,
+                                                    ),
+                                                    Ok(Err(e)) => format!("Tarayıcı araç hatası ({tool_name}): {e}"),
+                                                    Err(e) => format!("Tarayıcı görev hatası: {e}"),
+                                                }
+                                            }
+                                        }
+                                        Err(e) => format!("Canlı tarayıcı sekmesi hazır değil: {e}"),
+                                    },
+                                }
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        "web_fetch_content" => {
+                            let url = parsed_args
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let out = if !(url.starts_with("http://") || url.starts_with("https://")) {
+                                "Hata: Geçerli bir http:// veya https:// URL gerekli.".to_string()
+                            } else {
+                                match state_bg
+                                    .http
+                                    .get(url)
+                                    .header("User-Agent", "Mozilla/5.0 Minus")
+                                    .timeout(Duration::from_secs(20))
+                                    .send()
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let status = resp.status();
+                                        match resp.text().await {
+                                            Ok(body) => {
+                                                let text = strip_html_to_text(&body);
+                                                if text.is_empty() {
+                                                    format!("HTTP {status} (boş içerik)")
+                                                } else {
+                                                    truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 14000)
+                                                }
+                                            }
+                                            Err(e) => format!("Sayfa okuma hatası: {e}"),
+                                        }
+                                    }
+                                    Err(e) => format!("Bağlantı hatası ({url}): {e}"),
+                                }
+                            };
+                            ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
+                        }
+                        _ => {
+                            let st_exec = state_bg.clone();
+                            let nm_exec = nm.clone();
+                            let args_exec = parsed_args.clone();
+                            tokio::task::spawn_blocking(move || {
+                                execute_agent_tool(&st_exec, &nm_exec, &args_exec)
+                            })
+                            .await
+                            .unwrap_or_else(|e| ToolExecResult::error_only(format!("Araç çalıştırma hatası: {e}"), 0))
+                        }
+                    };
+                        if !raw_res.is_error && !raw_res.cached {
+                            if let Some((ref c_ns, ref c_key, _, ref sem_q)) = cache_spec {
+                                let _ = tool_cache::put_cached(
+                                    &cache_db,
+                                    c_key,
+                                    &nm,
+                                    c_ns,
+                                    sem_q.as_deref().unwrap_or(""),
+                                    &raw_res.combined,
+                                );
+                            }
+                            invalidate_agent_tool_cache_on_write(&state_bg, &nm, &parsed_args);
+                        }
+                        raw_res
+                    };
+                    if let Some(dk) = dedup_key {
+                        if !exec_res.is_error {
+                            turn_dedup.entry(dk).or_insert_with(|| exec_res.clone());
+                        }
+                    }
+                    let result_txt = exec_res.combined.clone();
+                    let (ctx_result_txt, offloaded_path) =
+                        offload_large_tool_output(&nm, &call_id, &result_txt, 4500, 2200);
+                    let offloaded_str = offloaded_path.map(|p| p.to_string_lossy().to_string());
+                    let tq = crate::v4::system::global_tool_tasks();
+                    tq.append_output(&call_id, &truncate_utf8_chars(&result_txt, 500));
+                    tq.finish(&call_id, !exec_res.is_error);
+                    let tool_meta = json!({
+                        "stdout": exec_res.stdout,
+                        "stderr": exec_res.stderr,
+                        "exit_code": exec_res.exit_code,
+                        "is_error": exec_res.is_error,
+                        "duration_ms": exec_res.duration_ms,
+                        "cached": exec_res.cached,
+                        "offloaded_path": offloaded_str
+                    });
+
+                    let ev_res = json!({
+                        "type": "tool_call_response",
+                        "tool_call_id": call_id,
+                        "name": nm,
+                        "response": result_txt,
+                        "stdout": exec_res.stdout,
+                        "stderr": exec_res.stderr,
+                        "exit_code": exec_res.exit_code,
+                        "is_error": exec_res.is_error,
+                        "duration_ms": exec_res.duration_ms,
+                        "cached": exec_res.cached,
+                        "offloaded_path": offloaded_str
+                    });
+                    push(Bytes::from(format!("data: {ev_res}\n\n")));
+                    if nm == "tarayici_kontrol" || nm == "tarayici_ac" {
+                        let ev_browser = json!({
+                            "type": "browser_event",
+                            "tool": nm,
+                            "args": parsed_args,
+                            "summary": truncate_utf8_chars(&result_txt, 240)
+                        });
+                        push(Bytes::from(format!("data: {ev_browser}\n\n")));
+                    }
+                    if matches!(
+                        nm.as_str(),
+                        "todo_yonet" | "todo" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
+                    ) {
+                        let latest_todos = todos::load_todos(&state_bg.paths.todos_json);
+                        let ev_todos = json!({
+                            "type": "todos_updated",
+                            "todos": latest_todos
+                        });
+                        push(Bytes::from(format!("data: {ev_todos}\n\n")));
+                    }
+                    tool_msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": nm,
+                        "content": ctx_result_txt,
+                        "tool_meta": tool_meta
+                    }));
+                }
+
+                let a_msg = json!({
+                    "role": "assistant",
+                    "content": if round_text.is_empty() { Value::Null } else { json!(round_text) },
+                    "tool_calls": assistant_tcs
+                });
+                db_tool_history.push(a_msg.clone());
+                messages.push(a_msg);
+                for tm in tool_msgs {
+                    db_tool_history.push(tm.clone());
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tm.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                        "content": tm.get("content").cloned().unwrap_or(json!(""))
+                    }));
+                }
+}

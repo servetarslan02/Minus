@@ -1,0 +1,59 @@
+# === Kişisel Veriler, Hafıza, Sohbet ve Notlar (ASLA GÖNDERİLMEZ) ===
+data/memory/
+data/sohbet/
+data/notlar/
+data/notes/
+ajan-ayar/
+
+# === Yerel Konfigürasyonlar (Örnek şablonlar *.example.* olarak repoda tutulur) ===
+data/mcps.json
+data/modeller.ini
+data/qwen4.yaml
+data/kurallar.md
+
+# === Tarayıcı Profilleri, Önbellekler ve Çalışma Veritabanları ===
+data/veri/cdp-profile/
+data/veri/webview2-profile/
+data/veri/slot-kv/
+data/veri/tarayici/
+data/veri/arac-ciktilar/
+data/veri/*.db
+data/veri/*.db-wal
+data/veri/*.db-shm
+data/veri/memory.lock
+data/veri/todos.json
+data/veri/web-todos.json
+data/veri/browser_tabs.json
+
+# === Loglar, Yedekler ve Çalışma Zamanı Çıktıları ===
+logs/
+yedekler/
+Minus.exe
+Minus.exe.WebView2/
+Microsoft/
+lib/
+tools/
+araclar/
+
+# === Derleme Çıktıları ve Bağımlılıklar ===
+app-rust/target/
+app-rust/ui/node_modules/
+app-rust/ui/dist/
+app-rust/crates/app/ui-dist/
+
+# === Gizli Anahtarlar ve Çevre Dosyaları ===
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*api-key*
+*secret*
+*.log
+*.log.*
+*.zst
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db

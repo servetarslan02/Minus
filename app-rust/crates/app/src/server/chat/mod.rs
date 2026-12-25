@@ -1,0 +1,424 @@
+use super::*;
+
+mod context_prep;
+mod stream_round;
+mod tool_runner;
+
+use context_prep::prepare_chat_context;
+use stream_round::run_stream_round;
+use tool_runner::run_round_tools;
+
+pub(super) fn push_sse_event(job: &Arc<StreamJob>, b: Bytes) {
+    let mut g = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.events.push(b);
+    drop(g);
+    job.notify.notify_waiters();
+}
+pub(super) async fn api_send_message(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let content = body
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let image_data_url = body
+        .get("image_data_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let web_enabled = body
+        .get("web_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let reasoning_effort = match body
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("off") | Some("none") => "off".to_string(),
+        Some("low") => "low".to_string(),
+        Some("medium") => "medium".to_string(),
+        Some("high") => "high".to_string(),
+        Some("xhigh") => "xhigh".to_string(),
+        _ => "high".to_string(),
+    };
+    if content.is_empty() && image_data_url.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Mesaj boş" }))).into_response();
+    }
+    let strata_up = port_open(state.paths.strata_port);
+    let llama_up = port_open(state.paths.llama_port);
+    let direct_llama = body
+        .get("direct_llama")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || strata_up
+        || llama_up;
+
+    if !direct_llama && !port_open(state.paths.agent_api_port) {
+        let st = start_agent_api(&state);
+        if st.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": st.get("error") })),
+            )
+                .into_response();
+        }
+    }
+    let (active_model, default_agent, ctx_size) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let agent_name = body
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_agent)
+        .to_string();
+
+    let payload = if !image_data_url.is_empty() {
+        let mut mc = Vec::new();
+        if !content.is_empty() {
+            mc.push(json!({ "type": "text", "text": content }));
+        }
+        mc.push(json!({ "type": "image_url", "image_url": { "url": image_data_url } }));
+        json!({ "messages": [{ "role": "user", "multi_content": mc }] })
+    } else {
+        json!({ "messages": [{ "role": "user", "content": content }] })
+    };
+
+    let job = Arc::new(StreamJob {
+        inner: Mutex::new(StreamJobInner {
+            events: Vec::new(),
+            done: false,
+            cancelled: false,
+            start_ts: now_ms(),
+            user_text: content.clone(),
+        }),
+        notify: Notify::new(),
+    });
+
+    {
+        let mut map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.get(&sid) {
+            let mut pg = prev.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !pg.done {
+                pg.cancelled = true;
+                prev.notify.notify_waiters();
+            }
+        }
+        map.insert(sid.clone(), job.clone());
+    }
+
+    let state_bg = state.clone();
+    let job_bg = job.clone();
+    let sid_bg = sid.clone();
+    let content_bg = content.clone();
+    let image_data_url_bg = image_data_url.clone();
+    let reasoning_effort_bg = reasoning_effort.clone();
+    let _web_enabled_bg = web_enabled;
+    tokio::spawn(async move {
+        let _admit_guard = crate::v4::engine::global_admission().acquire_high().await;
+        let push = |b: Bytes| {
+            let mut g = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.events.push(b);
+            drop(g);
+            job_bg.notify.notify_waiters();
+        };
+
+        if direct_llama {
+            let prep = prepare_chat_context(
+                &state_bg,
+                &sid_bg,
+                &content_bg,
+                &image_data_url_bg,
+                &active_model,
+            )
+            .await;
+            let mut messages = prep.messages;
+            let est_tokens = prep.est_tokens;
+            let use_strata = prep.use_strata;
+            let backend_base = prep.backend_base;
+            let request_model = prep.request_model;
+            let tools_schema = builtin_agent_tools_schema();
+            let meta = json!({
+                "type": "agent_meta",
+                "engine": if use_strata { "rust-direct-strata" } else { "rust-direct-llama" },
+                "model": request_model,
+                "estimated_tokens": est_tokens,
+                "ctx_size": ctx_size,
+                "needs_compaction": needs_compaction(est_tokens, ctx_size),
+                "tools_enabled": true,
+                "web_enabled": true
+            });
+            push(Bytes::from(format!("data: {meta}\n\n")));
+            push(Bytes::from_static(
+                b"data: {\"type\":\"stream_started\"}\n\n",
+            ));
+
+            let mut full_text = String::new();
+            let mut final_round_text = String::new();
+            let mut full_reasoning = String::new();
+            let mut db_tool_history: Vec<Value> = Vec::new();
+            let mut total_gen_tok: u64 = 0;
+            let mut sent_stopped = false;
+            let p_tok = est_tokens.max(1);
+
+            let mut rep_guard = RepetitionGuard::new(3);
+            let mut turn_telem = UsageTelemetry::default();
+            let mut sentence_buf = minus_audio::SentenceStreamBuffer::default();
+            let mut total_tool_calls: u32 = 0;
+            let mut total_tool_healed: u32 = 0;
+            let mut total_tool_errors: u32 = 0;
+
+            let run_store = GenerationRunStore::new(&state_bg.paths.data_dir);
+            let run_id = format!("run_{}_{}", sid_bg, now_ms());
+            let mut completed_rounds: u32 = 0;
+
+            for _round in 0..40 {
+                completed_rounds = (_round + 1) as u32;
+                if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                    push(Bytes::from_static(
+                        b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
+                    ));
+                    sent_stopped = true;
+                    break;
+                }
+                let round_prompt_tok = estimate_messages_tokens(&messages) as u64;
+                // Kademe 0.5: Anthropic Tool Result Clearing & eski düşünme bloklarını temizleme (bağlam ≥ %55)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(55) {
+                    let _ = clear_old_tool_results(&mut messages, 10, 1200);
+                }
+                // Kademe 1: Micro-Compaction (bağlam ≥ %70)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(70) {
+                    let _ = micro_compact_tool_results(&mut messages, 8, 2500);
+                }
+                // Kademe 2: Bağlam ≥ %85 ise otomatik yapılandırılmış LLM compaction
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(85) && messages.len() > 8 {
+                    let split_at = messages.len().saturating_sub(6);
+                    let old_slice = messages[1..split_at].to_vec();
+                    let (summary, _src) = generate_summary_via_llm(
+                        &state_bg.http,
+                        &backend_base,
+                        Some(&request_model),
+                        &old_slice,
+                        2400,
+                    )
+                    .await;
+                    let mut compacted = Vec::with_capacity(8);
+                    compacted.push(messages[0].clone());
+                    compacted.push(json!({ "role": "user", "content": format!("[OTOMATIK COMPACTION OZETI]\n{summary}") }));
+                    compacted.extend_from_slice(&messages[split_at..]);
+                    messages = compacted;
+                }
+                let _ = run_store.save_checkpoint(
+                    &run_id,
+                    &sid_bg,
+                    _round as u32,
+                    "running",
+                    &json!({ "model": request_model, "messages": messages.len() }),
+                );
+                let outcome = run_stream_round(
+                    &state_bg,
+                    &job_bg,
+                    &backend_base,
+                    &request_model,
+                    &messages,
+                    &tools_schema,
+                    &reasoning_effort_bg,
+                    _round,
+                    round_prompt_tok,
+                    &mut full_text,
+                    &mut full_reasoning,
+                    &mut total_gen_tok,
+                    &mut sent_stopped,
+                    &mut rep_guard,
+                    &mut turn_telem,
+                    &mut sentence_buf,
+                    &mut total_tool_healed,
+                    &mut total_tool_errors,
+                )
+                .await;
+                if outcome.should_break {
+                    break;
+                }
+                let round_text = outcome.round_text;
+                let calls_to_run = outcome.calls_to_run;
+                total_tool_calls = total_tool_calls.saturating_add(calls_to_run.len() as u32);
+                if calls_to_run.is_empty() {
+                    final_round_text = round_text.clone();
+                    break;
+                }
+                run_round_tools(
+                    &state_bg,
+                    &job_bg,
+                    &backend_base,
+                    &request_model,
+                    use_strata,
+                    calls_to_run,
+                    &round_text,
+                    &mut messages,
+                    &mut db_tool_history,
+                )
+                .await;
+            }
+
+            if let Some(rem_sentence) = sentence_buf.flush() {
+                let ev_s = json!({
+                    "type": "tts_sentence",
+                    "sentence": rem_sentence
+                });
+                push(Bytes::from(format!("data: {ev_s}\n\n")));
+            }
+            let actual_in = if turn_telem.prompt_tokens > 0 { turn_telem.prompt_tokens } else { p_tok };
+            let actual_out = if turn_telem.completion_tokens > 0 { turn_telem.completion_tokens } else { total_gen_tok };
+            let ev_usage = json!({
+                "type": "token_usage",
+                "usage": {
+                    "input_tokens": actual_in,
+                    "output_tokens": actual_out,
+                    "context_length": actual_in.saturating_add(actual_out),
+                    "context_limit": ctx_size,
+                    "last_message": {
+                        "cached_input_tokens": turn_telem.cached_tokens
+                    }
+                }
+            });
+            push(Bytes::from(format!("data: {ev_usage}\n\n")));
+            if !sent_stopped {
+                push(Bytes::from_static(
+                    b"data: {\"type\":\"stream_stopped\",\"reason\":\"completed\"}\n\n",
+                ));
+            }
+            push(Bytes::from_static(b"data: [DONE]\n\n"));
+            let final_cp_status = if job_bg.inner.lock().map(|g| g.cancelled).unwrap_or(false) {
+                "cancelled"
+            } else if sent_stopped && full_text.is_empty() {
+                "error"
+            } else {
+                "completed"
+            };
+            let _ = run_store.save_checkpoint(
+                &run_id,
+                &sid_bg,
+                completed_rounds,
+                final_cp_status,
+                &json!({
+                    "model": request_model,
+                    "messages": messages.len(),
+                    "tool_calls": total_tool_calls
+                }),
+            );
+            if !full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty() {
+                let assistant_to_save = if db_tool_history.is_empty() {
+                    &full_text
+                } else {
+                    &final_round_text
+                };
+                save_direct_turn_to_session_db(
+                    &state_bg.paths.session_db,
+                    &sid_bg,
+                    &agent_name,
+                    &active_model,
+                    &content_bg,
+                    &db_tool_history,
+                    assistant_to_save,
+                    &full_reasoning,
+                    actual_in as i64,
+                    actual_out as i64,
+                );
+                crate::v4::extras::spawn_background_memory_extraction(
+                    state_bg.http.clone(),
+                    state_bg.paths.data_dir.clone(),
+                    state_bg.paths.memory_db.clone(),
+                    content_bg.clone(),
+                    assistant_to_save.to_string(),
+                );
+            }
+            let stats_store = ProfileStatsStore::new(&state_bg.paths.data_dir);
+            let _ = stats_store.record(&TurnStatRecord {
+                session_id: sid_bg.clone(),
+                model: request_model.clone(),
+                backend: if use_strata { "strata".into() } else { "llama.cpp".into() },
+                prompt_tokens: if turn_telem.prompt_tokens > 0 { turn_telem.prompt_tokens } else { p_tok },
+                cached_tokens: turn_telem.cached_tokens,
+                completion_tokens: if turn_telem.completion_tokens > 0 { turn_telem.completion_tokens } else { total_gen_tok },
+                ttft_ms: turn_telem.ttft_ms,
+                decode_tps: turn_telem.decode_tps,
+                cache_hit_pct: turn_telem.cache_hit_pct(),
+                tool_calls: total_tool_calls,
+                tool_healed: total_tool_healed,
+                tool_errors: total_tool_errors,
+                client: "minus-ui".into(),
+            });
+            {
+                let mut lm = state_bg.live_metrics.lock().unwrap_or_else(|e| e.into_inner());
+                lm.active = 0;
+                lm.phase = "idle".to_string();
+            }
+        } else {
+            let url = format!(
+                "{}/api/sessions/{}/agent/{}",
+                state_bg.paths.agent_base(),
+                sid_bg,
+                agent_name
+            );
+            let res = state_bg
+                .http
+                .post(&url)
+                .header(header::ACCEPT, "text/event-stream")
+                .json(&payload)
+                .timeout(Duration::from_secs(600))
+                .send()
+                .await;
+
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let mut stream = resp.bytes_stream();
+                    while let Some(item) = stream.next().await {
+                        if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                            push(Bytes::from_static(
+                                b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
+                            ));
+                            break;
+                        }
+                        match item {
+                            Ok(chunk) => push(chunk),
+                            Err(e) => {
+                                let msg = json!({ "type": "error", "error": e.to_string() });
+                                push(Bytes::from(format!("data: {msg}\n\n")));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let txt = resp.text().await.unwrap_or_default();
+                    let msg = json!({ "type": "error", "error": format!("HTTP {code}: {txt}") });
+                    push(Bytes::from(format!("data: {msg}\n\n")));
+                }
+                Err(e) => {
+                    let msg = json!({ "type": "error", "error": e.to_string() });
+                    push(Bytes::from(format!("data: {msg}\n\n")));
+                }
+            }
+        }
+
+        {
+            let mut g = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.done = true;
+        }
+        job_bg.notify.notify_waiters();
+        let mut map = state_bg.active_streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = map.get(&sid_bg) {
+            if Arc::ptr_eq(cur, &job_bg) {
+                map.remove(&sid_bg);
+            }
+        }
+    });
+
+    pipe_job_response(job)
+}
+

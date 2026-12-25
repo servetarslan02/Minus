@@ -1,0 +1,197 @@
+//! Anthropic Messages API (`/v1/messages`) <-> OpenAI dönüşümü + tool healing.
+
+use minus_agent::heal_tool_arguments;
+use minus_core::now_ms;
+use serde_json::{json, Value};
+
+pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
+    let model = req
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_model);
+    let mut messages: Vec<Value> = Vec::new();
+
+    if let Some(sys) = req.get("system") {
+        let sys_text = if let Some(s) = sys.as_str() {
+            s.to_string()
+        } else if let Some(arr) = sys.as_array() {
+            arr.iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            String::new()
+        };
+        if !sys_text.is_empty() {
+            messages.push(json!({ "role": "system", "content": sys_text }));
+        }
+    }
+
+    if let Some(arr) = req.get("messages").and_then(|v| v.as_array()) {
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            match m.get("content") {
+                Some(Value::String(s)) => messages.push(json!({ "role": role, "content": s })),
+                Some(Value::Array(blocks)) => {
+                    let mut text_parts = Vec::new();
+                    let mut tool_calls = Vec::new();
+                    let mut tool_results = Vec::new();
+                    for b in blocks {
+                        match b.get("type").and_then(|v| v.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            Some("tool_use") => {
+                                let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                                let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                                tool_calls.push(json!({
+                                    "id": id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": serde_json::to_string(&input).unwrap_or_else(|_| "{}".into())
+                                    }
+                                }));
+                            }
+                            Some("tool_result") => {
+                                let id = b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                                let c = match b.get("content") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(Value::Array(items)) => {
+                                        let joined = items
+                                            .iter()
+                                            .filter_map(|it| it.get("text").and_then(|t| t.as_str()))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        if joined.is_empty() {
+                                            Value::Array(items.clone()).to_string()
+                                        } else {
+                                            joined
+                                        }
+                                    }
+                                    Some(v) => v.to_string(),
+                                    None => String::new(),
+                                };
+                                tool_results.push(json!({ "role": "tool", "tool_call_id": id, "content": c }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    // OpenAI protokolü gereği `tool` mesajları, takip eden `user` metninden önce gelmelidir.
+                    messages.extend(tool_results);
+                    if !text_parts.is_empty() || !tool_calls.is_empty() {
+                        let mut msg = json!({
+                            "role": role,
+                            "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("\n")) }
+                        });
+                        if !tool_calls.is_empty() {
+                            msg["tool_calls"] = Value::Array(tool_calls);
+                        }
+                        messages.push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = json!({
+        "model": model,
+        "messages": messages,
+        "stream": req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
+    });
+    if let Some(mt) = req.get("max_tokens").and_then(|v| v.as_u64()) {
+        out["max_tokens"] = json!(mt);
+    }
+    if let Some(temp) = req.get("temperature").and_then(|v| v.as_f64()) {
+        out["temperature"] = json!(temp);
+    }
+    if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
+        let mapped: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        "description": t.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        "parameters": t.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}}))
+                    }
+                })
+            })
+            .collect();
+        if !mapped.is_empty() {
+            out["tools"] = Value::Array(mapped);
+        }
+    }
+    out
+}
+
+pub fn openai_to_anthropic_response(resp: &Value, model: &str) -> (Value, u32) {
+    let msg = resp.pointer("/choices/0/message").cloned().unwrap_or(json!({}));
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut healed_count = 0u32;
+
+    if let Some(rc) = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        blocks.push(json!({ "type": "thinking", "thinking": rc }));
+    }
+    if let Some(ct) = msg.get("content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        blocks.push(json!({ "type": "text", "text": ct }));
+    }
+
+    let mut has_tools = false;
+    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        for (i, tc) in tcs.iter().enumerate() {
+            has_tools = true;
+            let id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("toolu_{}_{}", now_ms(), i));
+            let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+            let input = match heal_tool_arguments(raw_args) {
+                Ok((val, healed)) => {
+                    if healed {
+                        healed_count += 1;
+                    }
+                    val
+                }
+                Err(_) => json!({ "_raw": raw_args }),
+            };
+            blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
+        }
+    }
+
+    let in_tok = resp.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let out_tok = resp.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cached_tok = resp
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let out = json!({
+        "id": format!("msg_{}", now_ms()),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": blocks,
+        "stop_reason": if has_tools { "tool_use" } else { "end_turn" },
+        "stop_sequence": Value::Null,
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cache_read_input_tokens": cached_tok
+        }
+    });
+    (out, healed_count)
+}

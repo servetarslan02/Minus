@@ -1,0 +1,37 @@
+[package]
+name = "minus-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "Minus"
+path = "src/main.rs"
+
+[dependencies]
+minus-core = { path = "../core" }
+minus-memory = { path = "../memory" }
+minus-engine = { path = "../engine" }
+minus-tools = { path = "../tools" }
+minus-agent = { path = "../agent" }
+minus-proxy = { path = "../proxy" }
+minus-rag = { path = "../rag" }
+minus-scheduler = { path = "../scheduler" }
+minus-audio = { path = "../audio" }
+minus-browser = { path = "../browser" }
+minus-auth = { path = "../auth" }
+minus-mcp-server = { path = "../mcp-server" }
+minus-eval = { path = "../eval" }
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+tao.workspace = true
+wry.workspace = true
+zstd.workspace = true

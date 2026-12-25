@@ -1,0 +1,491 @@
+{
+ "arayuz|get_item_examples_from_registries": [
+  "ornek",
+  "sample"
+ ],
+ "arayuz|search_items_in_registries": [
+  "bilesen",
+  "araya",
+  "ui",
+  "shadcn"
+ ],
+ "arayuz|view_items_in_registries": [
+  "gorester",
+  "goster"
+ ],
+ "dokuman|query-docs": [
+  "dokuman",
+  "docs",
+  "api",
+  "referans",
+  "belge"
+ ],
+ "dokuman|resolve-library-id": [
+  "kutuphane",
+  "kitap",
+  "lib",
+  "context7",
+  "kütüphane"
+ ],
+ "ekran|App": [
+  "uygulama",
+  "program",
+  "baslat",
+  "calistir",
+  "uyg"
+ ],
+ "ekran|Click": [
+  "tikla",
+  "tiklama",
+  "click",
+  "bas",
+  "basildi",
+  "dokun"
+ ],
+ "ekran|ControlStatus": [
+  "durum",
+  "kontrol",
+  "statu",
+  "erişim",
+  "enabled"
+ ],
+ "ekran|Move": [
+  "tasi",
+  "tasi_ma",
+  "fare",
+  "imlec",
+  "hareket",
+  "move",
+  "fareyi"
+ ],
+ "ekran|Screenshot": [
+  "goruntu",
+  "goruntule",
+  "goruntusu",
+  "foto",
+  "screenshot",
+  "cek",
+  "celik"
+ ],
+ "ekran|Scroll": [
+  "kaydir",
+  "scroll",
+  "tekerlek"
+ ],
+ "ekran|Shortcut": [
+  "kisayol",
+  "shortcut",
+  "temel",
+  "birlesik",
+  "klt",
+  "ctrl"
+ ],
+ "ekran|Snapshot": [
+  "snapshot",
+  "agac",
+  "dugum"
+ ],
+ "ekran|Type": [
+  "yaz",
+  "yazma",
+  "yazi",
+  "klavye",
+  "type",
+  "metin"
+ ],
+ "ekran|Wait": [
+  "bekle",
+  "duraklat",
+  "mola",
+  "wait"
+ ],
+ "ekran|WaitFor": [
+  "bekle_sart",
+  "sart",
+  "koşul",
+  "waitfor"
+ ],
+ "hafiza|hafiza_ara": [
+  "ara",
+  "arama",
+  "bul",
+  "sorgula",
+  "gecmiste"
+ ],
+ "hafiza|hafiza_arsivle": [
+  "arsivle",
+  "arsiv",
+  "kaldır",
+  "temizle",
+  "arsivleyip"
+ ],
+ "hafiza|hafiza_baglam": [
+  "baglam",
+  "ilgili",
+  "hatirlat",
+  "hatirla",
+  "iliskili"
+ ],
+ "hafiza|hafiza_durum": [
+  "durum",
+  "istatistik",
+  "sayi"
+ ],
+ "hafiza|hafiza_ekle": [
+  "ekle",
+  "kaydet",
+  "kaydetmeyi"
+ ],
+ "hafiza|hafiza_gecici_ekle": [
+  "kayit"
+ ],
+ "hafiza|hafiza_konsolide_et": [
+  "konsolide",
+  "ozetle",
+  "birlestir",
+  "ozetleyip"
+ ],
+ "hata|click": [
+  "tikla",
+  "click",
+  "bas"
+ ],
+ "hata|close_page": [
+  "kapat"
+ ],
+ "hata|drag": [
+  "surukle",
+  "drag",
+  "birak"
+ ],
+ "hata|emulate": [
+  "emulate",
+  "taklit"
+ ],
+ "hata|evaluate_script": [
+  "script",
+  "js",
+  "javascript",
+  "calistir",
+  "eval"
+ ],
+ "hata|fill_form": [
+  "form",
+  "doldur"
+ ],
+ "hata|get_console_message": [
+  "ayrinti"
+ ],
+ "hata|get_css_styles": [
+  "css",
+  "stil",
+  "renk"
+ ],
+ "hata|get_network_request": [
+  "ayrinti"
+ ],
+ "hata|hover": [
+  "hover",
+  "egerle",
+  "ustune"
+ ],
+ "hata|lighthouse_audit": [
+  "lighthouse",
+  "puan",
+  "denetim",
+  "audit"
+ ],
+ "hata|list_console_messages": [
+  "konsol",
+  "log"
+ ],
+ "hata|list_network_requests": [
+  "ag",
+  "istek",
+  "network"
+ ],
+ "hata|list_pages": [
+  "listele"
+ ],
+ "hata|navigate_page": [
+  "yenile",
+  "reload",
+  "refresh"
+ ],
+ "hata|new_page": [
+  "ac"
+ ],
+ "hata|open_devtools": [
+  "devtools",
+  "gelistirici"
+ ],
+ "hata|performance_start_trace": [
+  "performans",
+  "izleme",
+  "trace",
+  "profilleme"
+ ],
+ "hata|performance_stop_trace": [
+  "durdur"
+ ],
+ "hata|press_key": [
+  "tus",
+  "klavye",
+  "bas",
+  "press"
+ ],
+ "hata|resize_page": [
+  "boyut",
+  "pencere",
+  "resize"
+ ],
+ "hata|screencast_start": [
+  "video",
+  "kayit",
+  "screencast",
+  "videousu"
+ ],
+ "hata|screencast_stop": [
+  "durdur"
+ ],
+ "hata|select_page": [
+  "odaklan"
+ ],
+ "hata|take_heapsnapshot": [
+  "heap",
+  "heapsnapshot"
+ ],
+ "hata|take_screenshot": [
+  "goruntu",
+  "foto",
+  "cek",
+  "screenshot"
+ ],
+ "hata|type_text": [
+  "yaz",
+  "yazma",
+  "type",
+  "metin"
+ ],
+ "hata|upload_file": [
+  "yukle",
+  "dosya",
+  "upload"
+ ],
+ "hata|wait_for": [
+  "bekle",
+  "gelsin",
+  "yuklensin"
+ ],
+ "tarayici|browser_click": [
+  "tikla",
+  "tiklama",
+  "click",
+  "bas"
+ ],
+ "tarayici|browser_close": [
+  "kapat",
+  "kapa"
+ ],
+ "tarayici|browser_console_messages": [
+  "konsol",
+  "log",
+  "mesaj"
+ ],
+ "tarayici|browser_drag": [
+  "surukle",
+  "drag",
+  "birak",
+  "drop",
+  "surtukle"
+ ],
+ "tarayici|browser_evaluate": [
+  "javascript",
+  "js",
+  "eval",
+  "script",
+  "evalute"
+ ],
+ "tarayici|browser_file_upload": [
+  "yukle",
+  "dosya",
+  "upload",
+  "file"
+ ],
+ "tarayici|browser_fill_form": [
+  "form",
+  "doldur",
+  "doldurma",
+  "alan"
+ ],
+ "tarayici|browser_find": [
+  "bul",
+  "ara",
+  "find"
+ ],
+ "tarayici|browser_hover": [
+  "hover",
+  "egerle",
+  "ustune",
+  "dokun"
+ ],
+ "tarayici|browser_navigate": [
+  "git",
+  "gez",
+  "gezin",
+  "gezinme",
+  "url",
+  "adres",
+  "navigate"
+ ],
+ "tarayici|browser_navigate_back": [
+  "geri",
+  "geri_don",
+  "back"
+ ],
+ "tarayici|browser_network_requests": [
+  "ag",
+  "istek",
+  "network",
+  "request",
+  "http"
+ ],
+ "tarayici|browser_press_key": [
+  "tus",
+  "klavye",
+  "press",
+  "basi",
+  "key"
+ ],
+ "tarayici|browser_resize": [
+  "boyut",
+  "pencere",
+  "genislik",
+  "resize",
+  "buyut"
+ ],
+ "tarayici|browser_run_code_unsafe": [
+  "unsafe"
+ ],
+ "tarayici|browser_select_option": [
+  "sec",
+  "menu",
+  "dropdown",
+  "option",
+  "secenek"
+ ],
+ "tarayici|browser_snapshot": [
+  "snapshot",
+  "icerik",
+  "yapi",
+  "domet"
+ ],
+ "tarayici|browser_tabs": [
+  "sekme",
+  "tab",
+  "bolum",
+  "sekmeler"
+ ],
+ "tarayici|browser_take_screenshot": [
+  "goruntu",
+  "foto",
+  "cek",
+  "screenshot",
+  "goruntule"
+ ],
+ "tarayici|browser_type": [
+  "yaz",
+  "yazma",
+  "type"
+ ],
+ "tarayici|browser_wait_for": [
+  "bekle",
+  "bekleme",
+  "wait",
+  "gelsin",
+  "yuklensin"
+ ],
+ "unity|create_script": [
+  "script",
+  "kod",
+  "olustur"
+ ],
+ "unity|execute_code": [
+  "calistir",
+  "kod",
+  "execute"
+ ],
+ "unity|find_gameobjects": [
+  "bul",
+  "ara",
+  "sahnedeki"
+ ],
+ "unity|import_model": [
+  "model",
+  "3d"
+ ],
+ "unity|manage_animation": [
+  "animasyon",
+  "animation",
+  "anim"
+ ],
+ "unity|manage_build": [
+  "derle",
+  "build",
+  "yayin",
+  "derleme"
+ ],
+ "unity|manage_camera": [
+  "kamera",
+  "camera"
+ ],
+ "unity|manage_gameobject": [
+  "varlik",
+  "gameobject",
+  "obje"
+ ],
+ "unity|manage_material": [
+  "malzeme",
+  "material",
+  "materyal"
+ ],
+ "unity|manage_physics": [
+  "fizik",
+  "physics"
+ ],
+ "unity|manage_prefabs": [
+  "prefab"
+ ],
+ "unity|manage_scene": [
+  "sahne",
+  "scene",
+  "sahneyi"
+ ],
+ "unity|manage_shader": [
+  "shader",
+  "golsge"
+ ],
+ "unity|manage_texture": [
+  "doku",
+  "texture"
+ ],
+ "unity|read_console": [
+  "konsol",
+  "okumak",
+  "log"
+ ],
+ "unity|run_tests": [
+  "test",
+  "testleri"
+ ],
+ "unity|unity_docs": [
+  "dokuman",
+  "docs",
+  "kılavuz",
+  "refereans"
+ ],
+ "unity|validate_script": [
+  "doğrula",
+  "validate"
+ ]
+}

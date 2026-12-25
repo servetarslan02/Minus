@@ -1,0 +1,259 @@
+import { useMemo, useState } from "react";
+import { api } from "../api.js";
+
+export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
+  const [skills, setSkills] = useState([]);
+  const [selectedSkill, setSelectedSkill] = useState(null);
+  const [skillContent, setSkillContent] = useState("");
+  const [selectedSkills, setSelectedSkills] = useState([]);
+  const [creatingSkill, setCreatingSkill] = useState(false);
+  const [newSkillForm, setNewSkillForm] = useState({ name: "", description: "", body: "" });
+
+  // MEMORY
+  const [memData, setMemData] = useState(null);
+  const [memQ, setMemQ] = useState("");
+  const [memCat, setMemCat] = useState("");
+  const [selectedMems, setSelectedMems] = useState([]);
+  const [newMem, setNewMem] = useState({ category: "genel", content: "", keywords: "" });
+
+  const loadSkills = async (announce = false) => {
+    setBusy("skills", true);
+    try {
+      const d = await api("/api/skills");
+      const list = d.skills || [];
+      setSkills(list);
+      setSelectedSkills((prev) => prev.filter((n) => list.some((s) => s.name === n)));
+      setSelectedSkill((prev) => {
+        if (!prev) return null;
+        return list.find((s) => s.name === prev.name) || null;
+      });
+      if (announce) toast(`${list.length} beceri tarandı.`);
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("skills", false);
+    }
+  };
+
+  const createSkill = async () => {
+    const name = newSkillForm.name.trim();
+    if (!name) return toast("Beceri adı gerekli.", "err");
+    setBusy("saveSkill", true);
+    try {
+      const md = `---\nname: ${name}\ndescription: ${newSkillForm.description || name}\n---\n\n# ${name}\n\n${newSkillForm.body || ""}\n`;
+      await api(`/api/skills/${encodeURIComponent(name)}`, {
+        method: "POST",
+        body: JSON.stringify({ content: md }),
+      });
+      toast(`'${name}' becerisi oluşturuldu.`);
+      setCreatingSkill(false);
+      setNewSkillForm({ name: "", description: "", body: "" });
+      await loadSkills();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("saveSkill", false);
+    }
+  };
+
+  const saveSkill = async () => {
+    if (!selectedSkill?.name) return;
+    setBusy("saveSkill", true);
+    try {
+      await api(`/api/skills/${encodeURIComponent(selectedSkill.name)}`, {
+        method: "POST",
+        body: JSON.stringify({ content: skillContent }),
+      });
+      toast(`${selectedSkill.name}/SKILL.md kaydedildi.`);
+      await loadSkills();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("saveSkill", false);
+    }
+  };
+
+  const deleteSkill = async (name) => {
+    const ok = await confirmAction({
+      title: "Beceriyi Diskten Sil",
+      description: `"${name}" becerisi ve dosyaları diskten kalıcı olarak silinecek.`,
+      confirmText: "Diskten Sil",
+      tone: "danger",
+      icon: "skill",
+    });
+    if (!ok) return;
+    try {
+      await api(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+      toast(`'${name}' silindi.`);
+      if (selectedSkill?.name === name) setSelectedSkill(null);
+      setSelectedSkills((prev) => prev.filter((x) => x !== name));
+      await loadSkills();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const bulkDeleteSkills = async () => {
+    if (!selectedSkills.length) return;
+    const ok = await confirmAction({
+      title: `${selectedSkills.length} Beceriyi Diskten Sil`,
+      description: "Seçili tüm beceriler ve klasörleri diskten kalıcı olarak silinecek.",
+      confirmText: "Tümünü Sil",
+      tone: "danger",
+      icon: "skill",
+    });
+    if (!ok) return;
+    setBusy("bulkSkills", true);
+    try {
+      const results = await Promise.allSettled(
+        selectedSkills.map((name) =>
+          api(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" })
+        )
+      );
+      const okCount = results.filter((r) => r.status === "fulfilled").length;
+      const failCount = results.length - okCount;
+      if (failCount === 0) {
+        toast(`${okCount} beceri silindi.`);
+      } else {
+        toast(`${okCount} beceri silindi, ${failCount} tanesi silinemedi.`, "err");
+      }
+      if (selectedSkill && selectedSkills.includes(selectedSkill.name)) setSelectedSkill(null);
+      setSelectedSkills([]);
+      await loadSkills();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("bulkSkills", false);
+    }
+  };
+
+  const loadMemory = async (announce = false) => {
+    setBusy("memory", true);
+    try {
+      const d = await api(
+        `/api/memory?q=${encodeURIComponent(memQ)}&category=${encodeURIComponent(memCat)}&limit=200`
+      );
+      setMemData(d);
+      const ids = new Set((d.items || d.memories || []).map((x) => x.id));
+      setSelectedMems((prev) => prev.filter((id) => ids.has(id)));
+      if (announce) toast(`${(d.items || d.memories || []).length} hafıza kaydı yüklendi.`);
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("memory", false);
+    }
+  };
+
+  const addMemory = async () => {
+    if (!newMem.content.trim()) return toast("Hafıza metni boş olamaz.", "err");
+    setBusy("addMem", true);
+    try {
+      await api("/api/memory", { method: "POST", body: JSON.stringify(newMem) });
+      setNewMem((prev) => ({ ...prev, content: "", keywords: "" }));
+      toast("Hafızaya eklendi.");
+      await loadMemory();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("addMem", false);
+    }
+  };
+
+  const delMemory = async (id) => {
+    try {
+      await api(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
+      setSelectedMems((prev) => prev.filter((x) => x !== id));
+      toast("Hafıza kaydı silindi.");
+      await loadMemory();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const bulkDeleteMems = async () => {
+    if (!selectedMems.length) return;
+    const ok = await confirmAction({
+      title: `${selectedMems.length} Hafıza Kaydını Sil`,
+      description: "Seçili hafıza kayıtları veritabanından kalıcı olarak silinecek.",
+      confirmText: "Kayıtları Sil",
+      tone: "danger",
+      icon: "memory",
+    });
+    if (!ok) return;
+    setBusy("bulkMem", true);
+    try {
+      const results = await Promise.allSettled(
+        selectedMems.map((id) => api(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }))
+      );
+      const okCount = results.filter((r) => r.status === "fulfilled").length;
+      const failCount = results.length - okCount;
+      if (failCount === 0) {
+        toast(`${okCount} hafıza kaydı silindi.`);
+      } else {
+        toast(`${okCount} kayıt silindi, ${failCount} tanesi silinemedi.`, "err");
+      }
+      setSelectedMems([]);
+      await loadMemory();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("bulkMem", false);
+    }
+  };
+
+  const backupMemory = async () => {
+    setBusy("backupMem", true);
+    try {
+      const r = await api("/api/memory/backup", { method: "POST", body: JSON.stringify({}) });
+      toast(r.ok === false ? r.error || "Yedekleme başarısız" : "Hafıza yedeklendi.");
+      await loadMemory();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("backupMem", false);
+    }
+  };
+
+  const pruneMemory = async () => {
+    const ok = await confirmAction({
+      title: "Hafızayı Buda",
+      description: "Eski ve düşük öncelikli hafıza kayıtları kalıcı olarak temizlenecek.",
+      confirmText: "Buda",
+      tone: "warn",
+      icon: "prune",
+    });
+    if (!ok) return;
+    setBusy("pruneMem", true);
+    try {
+      const r = await api("/api/memory/prune", { method: "POST", body: JSON.stringify({}) });
+      toast(r.ok === false ? r.error || "Budama başarısız" : "Hafıza temizliği tamamlandı.");
+      await loadMemory();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("pruneMem", false);
+    }
+  };
+
+  // =================== COMPUTED ===================
+  const memList = useMemo(() => memData?.items || memData?.memories || [], [memData]);
+  const memCategories = useMemo(() => {
+    const set = new Set(["genel", "tercih", "proje", "sistem", "kod"]);
+    (memData?.categories || []).forEach((c) => {
+      const label = typeof c === "string" ? c : c?.category || c?.name || "";
+      if (label) set.add(String(label));
+    });
+    memList.forEach((m) => {
+      if (typeof m?.category === "string" && m.category) set.add(m.category);
+    });
+    return Array.from(set);
+  }, [memData, memList]);
+  return {
+    skills, selectedSkill, setSelectedSkill, skillContent, setSkillContent,
+    selectedSkills, setSelectedSkills, creatingSkill, setCreatingSkill, newSkillForm, setNewSkillForm,
+    memData, memList, memCategories, memQ, setMemQ, memCat, setMemCat,
+    selectedMems, setSelectedMems, newMem, setNewMem,
+    loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
+    loadMemory, addMemory, delMemory, bulkDeleteMems, backupMemory, pruneMemory,
+  };
+}

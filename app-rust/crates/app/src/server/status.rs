@@ -1,0 +1,550 @@
+use super::*;
+pub(super) async fn api_ping(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "engine": "rust-axum-workspace",
+        "root": state.paths.root.to_string_lossy(),
+        "port": state.paths.web_port
+    }))
+}
+
+pub(super) async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let res = tokio::task::spawn_blocking(move || {
+        let p = &state.paths;
+        let managed: Vec<Value> = state
+            .supervisor
+            .snapshot()
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "name": m.name,
+                    "pid": m.pid,
+                    "alive": m.alive,
+                    "in_job": m.in_job,
+                    "kill_on_close": m.kill_on_close,
+                    "restarts": m.restarts,
+                    "started_at_ms": m.started_at_ms,
+                })
+            })
+            .collect();
+        let ports_status = std::thread::scope(|s| {
+            let a = s.spawn(|| port_open(p.agent_api_port));
+            let l = s.spawn(|| port_open(p.llama_port));
+            let e = s.spawn(|| port_open(DEFAULT_EMBED_PORT));
+            let st = s.spawn(|| port_open(p.strata_port));
+            let g = s.spawn(|| port_open(p.gemini_port));
+            (
+                a.join().unwrap_or(false),
+                l.join().unwrap_or(false),
+                e.join().unwrap_or(false),
+                st.join().unwrap_or(false),
+                g.join().unwrap_or(false),
+            )
+        });
+        json!({
+            "ok": true,
+            "engine": "rust-workspace",
+            "checks": {
+                "session_db": p.session_db.exists(),
+                "memory_db": p.memory_db.exists(),
+                "arac_index_db": p.arac_index_db.exists(),
+                "modeller_ini": p.modeller_ini.exists(),
+                "kurallar_md": p.kurallar_md.exists(),
+                "skills_dir": p.skills_dir.is_dir(),
+                "notes_dir": p.notes_dir.is_dir(),
+                "data_dir_active": p.data_dir.is_dir(),
+                "runtime_llama_exe": p.llama_server_exe.exists(),
+                "whisper_server_exe": p.whisper_server_exe.exists(),
+                "audio_server_exe": p.audio_server_exe.exists(),
+                "docker_agent_exe": p.docker_agent_exe.exists(),
+                "job_object_active": state.supervisor.has_job_object(),
+                "agent_port_open": ports_status.0,
+                "llama_port_open": ports_status.1,
+                "embed_port_open": ports_status.2,
+                "strata_port_open": ports_status.3,
+                "gemini_port_open": ports_status.4,
+            },
+            "binaries": {
+                "llama_server": p.llama_server_exe.to_string_lossy(),
+                "whisper_server": p.whisper_server_exe.to_string_lossy(),
+                "audio_server": p.audio_server_exe.to_string_lossy(),
+                "embed_model": find_local_embedding_gguf().map(|m| m.to_string_lossy().to_string()),
+            },
+            "managed_processes": managed,
+            "screen_policy": {
+                "max_image_width": screen_policy::MAX_IMAGE_WIDTH,
+                "max_image_height": screen_policy::MAX_IMAGE_HEIGHT,
+                "user_control_lock_enabled": screen_policy::USER_CONTROL_LOCK_ENABLED,
+            }
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "ok": false }));
+    Json(res)
+}
+
+pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let agent_port = state.paths.agent_api_port;
+    let strata_port = state.paths.strata_port;
+    let llama_port = state.paths.llama_port;
+    let gemini_port = state.paths.gemini_port;
+    let qwen_yaml = state.paths.qwen_yaml.clone();
+    let (agent_up, strata_up, llama_up, gem_up, (model, agent_name, ctx)) =
+        tokio::task::spawn_blocking(move || {
+            std::thread::scope(|s| {
+                let a = s.spawn(|| port_open(agent_port));
+                let st = s.spawn(|| port_open(strata_port));
+                let l = s.spawn(|| port_open(llama_port));
+                let g = s.spawn(|| port_open(gemini_port));
+                let y = read_active_model_from_yaml(&qwen_yaml);
+                (
+                    a.join().unwrap_or(false),
+                    st.join().unwrap_or(false),
+                    l.join().unwrap_or(false),
+                    g.join().unwrap_or(false),
+                    y,
+                )
+            })
+        })
+        .await
+        .unwrap_or_else(|_| (false, false, false, false, (String::new(), String::new(), 0)));
+    let models_url = if strata_up {
+        Some(format!("{}/v1/models", state.paths.strata_base()))
+    } else if llama_up {
+        Some(format!("{}/models", state.paths.llama_base()))
+    } else {
+        None
+    };
+    let http_fut = async {
+        if let Some(url) = models_url {
+            let mut req = state.http.get(url).timeout(Duration::from_secs(2));
+            if strata_up {
+                if let Some(key) = minus_agent::get_strata_api_key() {
+                    req = req.bearer_auth(key);
+                }
+            }
+            match req
+                .send()
+                .await
+                .ok()
+                .and_then(|r| r.error_for_status().ok())
+            {
+                Some(r) => r.json::<Value>().await.unwrap_or(Value::Null),
+                None => Value::Null,
+            }
+        } else {
+            Value::Null
+        }
+    };
+    let stats_fut = tokio::task::spawn_blocking(|| {
+        (
+            query_gpu_stats_cached(),
+            query_system_ram(),
+            query_cpu_stats(),
+            query_disk_stats(),
+        )
+    });
+    let (models_json, stats_res) = tokio::join!(http_fut, stats_fut);
+    let (gpu, ram, cpu, disk) = stats_res.unwrap_or_else(|_| (None, None, None, None));
+
+    let model_up = strata_up || llama_up;
+    let model_port = if strata_up {
+        state.paths.strata_port
+    } else {
+        state.paths.llama_port
+    };
+    let model_backend = if strata_up { "strata" } else { "llama" };
+
+    Json(json!({
+        "ok": true,
+        "engine": "rust",
+        "root_dir": state.paths.root.to_string_lossy(),
+        "hardware": {
+            "gpu": gpu,
+            "ram": ram,
+            "cpu": cpu,
+            "disk": disk
+        },
+        "services": {
+            "agent_api": { "running": agent_up || model_up, "direct_rust": true, "external_running": agent_up, "port": state.paths.agent_api_port },
+            "strata": { "running": strata_up, "port": state.paths.strata_port },
+            "llama_server": { "running": model_up, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
+            "llama": { "running": llama_up, "port": state.paths.llama_port },
+            "gemini_pool": { "running": gem_up, "port": state.paths.gemini_port },
+            "gemini": { "running": gem_up, "port": state.paths.gemini_port }
+        },
+        "active": {
+            "model": model,
+            "agent": agent_name,
+            "context_size": ctx,
+            "ctx_size": ctx,
+            "commands": {}
+        },
+        "llama_models": models_json
+    }))
+}
+
+pub(super) fn parse_tail_llama_out_log(logs_dir: &Path) -> Value {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = logs_dir.join("llama-server.out.log");
+    let Ok(mut f) = fs::File::open(&path) else {
+        return json!({});
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let read_from = len.saturating_sub(32_768);
+    if f.seek(SeekFrom::Start(read_from)).is_err() {
+        return json!({});
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return json!({});
+    }
+    let txt = String::from_utf8_lossy(&buf);
+    let mut read_tps: f64 = 0.0;
+    let mut write_tps: f64 = 0.0;
+    let mut write_tps_3s: f64 = 0.0;
+    let mut n_gen: u64 = 0;
+
+    for line in txt.lines().rev() {
+        if write_tps == 0.0 && line.contains("tg =") && line.contains("n_gen =") {
+            if let Some(p) = line.find("n_gen =") {
+                let s = line[p + 7..].trim();
+                if let Some(tok) = s.split(',').next() {
+                    n_gen = tok.trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+            if let Some(p) = line.find("tg =") {
+                let s = line[p + 4..].trim();
+                if let Some(tok) = s.split_whitespace().next() {
+                    write_tps = tok.parse::<f64>().unwrap_or(0.0);
+                }
+            }
+            if let Some(p) = line.find("tg_3s =") {
+                let s = line[p + 7..].trim();
+                if let Some(tok) = s.split_whitespace().next() {
+                    write_tps_3s = tok.parse::<f64>().unwrap_or(0.0);
+                }
+            }
+        }
+        if write_tps == 0.0 && line.contains("eval time =") && !line.contains("prompt eval time =") {
+            if let Some(p) = line.rfind(',') {
+                let s = line[p + 1..].trim();
+                if let Some(tok) = s.split_whitespace().next() {
+                    write_tps = tok.parse::<f64>().unwrap_or(0.0);
+                }
+            }
+        }
+        if read_tps == 0.0 && line.contains("prompt eval time =") {
+            if let Some(p) = line.rfind(',') {
+                let s = line[p + 1..].trim();
+                if let Some(tok) = s.split_whitespace().next() {
+                    read_tps = tok.parse::<f64>().unwrap_or(0.0);
+                }
+            }
+        }
+        if read_tps > 0.0 && write_tps > 0.0 {
+            break;
+        }
+    }
+
+    json!({
+        "read_tps": read_tps,
+        "write_tps": write_tps,
+        "write_tps_3s": write_tps_3s,
+        "n_gen": n_gen
+    })
+}
+
+pub(super) fn find_llama_worker_port(logs_dir: &Path) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(logs_dir.join("llama-server.log")).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail_cap: u64 = 65_536;
+    if len > tail_cap {
+        let _ = f.seek(SeekFrom::End(-(tail_cap as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(tail_cap) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    for line in raw.lines().rev() {
+        if line.contains("spawning server instance") {
+            if let Some(pos) = line.rfind(" on port ") {
+                let port_str = line[pos + " on port ".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if let Ok(port) = port_str.parse::<u16>() {
+                    if port > 0 {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn load_strata_instance_info() -> Option<(u16, String)> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<(u16, String)>)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((ts, ref val)) = *guard {
+            if ts.elapsed() < Duration::from_secs(5) {
+                return val.clone();
+            }
+        }
+    }
+    let mut found: Option<(u16, String)> = None;
+    if let Ok(home) = env::var("USERPROFILE") {
+        let dir = PathBuf::from(home).join(".strata").join("data").join("native-instances");
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        let p = v
+                            .get("port")
+                            .and_then(|x| x.as_u64())
+                            .and_then(|n| u16::try_from(n).ok())
+                            .unwrap_or(0);
+                        let key = v
+                            .get("api_key")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if p > 0 {
+                            found = Some((p, key));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn extract_strata_token_from_html(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let idx = lower.find("name=\"strata-token\"").or_else(|| lower.find("name='strata-token'"))?;
+    let tag_start = html[..idx].rfind('<').unwrap_or(0);
+    let tag_end = html[idx..].find('>').map(|o| idx + o).unwrap_or(html.len());
+    let tag = &html[tag_start..tag_end];
+    let tag_lower = tag.to_ascii_lowercase();
+    let c_idx = tag_lower.find("content=")?;
+    let after = &tag[c_idx + "content=".len()..];
+    let quote = after.bytes().next()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &after[1..];
+    let end = rest.find(quote as char)?;
+    let tok = rest[..end].trim();
+    if tok.is_empty() { None } else { Some(tok.to_string()) }
+}
+
+async fn fetch_strata_control_token(http: &Client, strata_port: u16, force_refresh: bool) -> Option<String> {
+    use std::sync::OnceLock;
+    static TOKEN_CACHE: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
+    let cell = TOKEN_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = cell.lock() {
+            if let Some((p, ref tok)) = *guard {
+                if p == strata_port && !tok.is_empty() {
+                    return Some(tok.clone());
+                }
+            }
+        }
+    }
+    let resp = http
+        .get(format!("http://127.0.0.1:{strata_port}/"))
+        .timeout(Duration::from_millis(400))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    let tok = extract_strata_token_from_html(&html)?;
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((strata_port, tok.clone()));
+    }
+    Some(tok)
+}
+
+pub(super) async fn fetch_strata_monitor_json_fresh(
+    http: &Client,
+    strata_port: u16,
+    bypass_cache: bool,
+) -> Option<Value> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static MON_CACHE: OnceLock<Mutex<Option<(Instant, Option<Value>)>>> = OnceLock::new();
+    let cell = MON_CACHE.get_or_init(|| Mutex::new(None));
+
+    if !bypass_cache {
+        if let Ok(guard) = cell.lock() {
+            if let Some((ts, ref cached_val)) = *guard {
+                let ttl = if cached_val.is_some() {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_secs(2)
+                };
+                if ts.elapsed() < ttl {
+                    return cached_val.clone();
+                }
+            }
+        }
+    }
+
+    for attempt in 0..2 {
+        let Some(tok) = fetch_strata_control_token(http, strata_port, attempt == 1).await else {
+            break;
+        };
+        let resp = http
+            .get(format!("http://127.0.0.1:{strata_port}/api/monitor"))
+            .header(header::ACCEPT, "application/json")
+            .header("x-strata-token", tok)
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(v) = r.json::<Value>().await {
+                    if v.get("phase").is_some() || v.get("requests").is_some() {
+                        if let Ok(mut guard) = cell.lock() {
+                            *guard = Some((Instant::now(), Some(v.clone())));
+                        }
+                        return Some(v);
+                    }
+                }
+                break;
+            }
+            Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
+                continue;
+            }
+            _ => break,
+        }
+    }
+
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), None));
+    }
+    None
+}
+
+pub(super) async fn fetch_strata_metrics_json(http: &Client) -> Option<Value> {
+    fetch_strata_metrics_json_fresh(http, false).await
+}
+
+pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache: bool) -> Option<Value> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static LAST_OK: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
+    static RESP_CACHE: OnceLock<Mutex<Option<(Instant, Option<Value>)>>> = OnceLock::new();
+    let cache = LAST_OK.get_or_init(|| Mutex::new(None));
+    let resp_cache = RESP_CACHE.get_or_init(|| Mutex::new(None));
+
+    if !bypass_cache {
+        if let Ok(guard) = resp_cache.lock() {
+            if let Some((ts, ref cached_val)) = *guard {
+                let ttl = if cached_val.is_some() {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_secs(3)
+                };
+                if ts.elapsed() < ttl {
+                    return cached_val.clone();
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(u16, String)> = Vec::with_capacity(4);
+    if let Ok(guard) = cache.lock() {
+        if let Some(ref prev) = *guard {
+            candidates.push(prev.clone());
+        }
+    }
+    if let Some((inst_port, key)) = load_strata_instance_info() {
+        if candidates.iter().all(|(cp, _)| *cp != inst_port) {
+            candidates.push((inst_port, key));
+        }
+    }
+    for p in [18501u16, 18500u16] {
+        if candidates.iter().all(|(cp, _)| *cp != p) {
+            candidates.push((p, String::new()));
+        }
+    }
+    for (p, key) in candidates {
+        let open = tokio::task::spawn_blocking(move || port_open(p))
+            .await
+            .unwrap_or(false);
+        if !open {
+            continue;
+        }
+        let mut req = http
+            .get(format!("http://127.0.0.1:{p}/metrics"))
+            .header(header::ACCEPT, "application/json")
+            .timeout(Duration::from_millis(120));
+        if !key.is_empty() {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v.get("live").is_some() || v.get("totals").is_some() {
+                        if let Ok(mut guard) = cache.lock() {
+                            *guard = Some((p, key));
+                        }
+                        if let Ok(mut guard) = resp_cache.lock() {
+                            *guard = Some((Instant::now(), Some(v.clone())));
+                        }
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = resp_cache.lock() {
+        *guard = Some((Instant::now(), None));
+    }
+    None
+}
+
+pub(super) fn strata_prefill_of(obj: &Value) -> Option<f64> {
+    if let Some(direct) = obj
+        .get("prefill_tok_s")
+        .or_else(|| obj.get("prompt_tok_s"))
+        .or_else(|| obj.get("prefill_tok_s_mean"))
+        .and_then(|v| v.as_f64())
+        .filter(|&x| x.is_finite() && x > 0.0)
+    {
+        return Some(direct);
+    }
+    let pm = obj.get("prompt_ms").and_then(|v| v.as_f64())?;
+    let uncached = obj
+        .get("prompt_read")
+        .and_then(|v| v.as_f64())
+        .unwrap_or_else(|| {
+            let pt = obj.get("prompt_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let reused = obj.get("reused").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            (pt - reused).max(0.0)
+        });
+    if pm > 0.0 && uncached > 0.0 {
+        Some(uncached / (pm / 1000.0))
+    } else {
+        None
+    }
+}
+

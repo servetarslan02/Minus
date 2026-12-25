@@ -1,0 +1,339 @@
+use crate::{open_sqlite_ro, table_exists, today_ymd, with_db_write, MAX_BACKUPS};
+use minus_core::now_ms;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, String> {
+    if !db_path.exists() {
+        return Err("Hafıza veritabanı bulunamadı".into());
+    }
+    fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+    let etiket = today_ymd();
+    let hedef_dir = backup_dir.join(format!("minus-memory-{etiket}"));
+    fs::create_dir_all(&hedef_dir).map_err(|e| e.to_string())?;
+    let dest = hedef_dir.join("minus-memory.db");
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+
+    let snapshot_ok = Connection::open(db_path)
+        .ok()
+        .map(|conn| {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+            let dest_sql = dest.to_string_lossy().replace('\'', "''");
+            conn.execute_batch(&format!("VACUUM INTO '{dest_sql}'"))
+                .is_ok()
+        })
+        .unwrap_or(false);
+
+    if !snapshot_ok {
+        let fallback = backup_dir.join(format!("minus-memory-yedek-{}.db", now_ms()));
+        fs::copy(db_path, &fallback).map_err(|e| e.to_string())?;
+        return Ok(fallback.to_string_lossy().to_string());
+    }
+
+    // Eski yedekleri ada göre tersten sırala, MAX_BACKUPS (4) adetten fazlasını sil.
+    if let Ok(entries) = fs::read_dir(backup_dir) {
+        let mut dirs: Vec<_> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("minus-memory-")
+            })
+            .collect();
+        dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        for old in dirs.into_iter().skip(MAX_BACKUPS) {
+            let p = old.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(p);
+            } else {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// Eski ve düşük önem puanlı kayıtları temizler (Aşama 4.3 retention).
+pub fn prune_old_memories(db_path: &Path, max_age_days: i64, max_importance: f64) -> usize {
+    let modifier = format!("-{max_age_days} days");
+    with_db_write(db_path, |conn| {
+        if table_exists(conn, "memory_items") {
+            let sql = "DELETE FROM memory_items WHERE status != 'active' AND importance < ?1 AND created_at < datetime('now', ?2)";
+            conn.execute(sql, params![max_importance, modifier])
+        } else if table_exists(conn, "memories") {
+            let sql = "DELETE FROM memories WHERE importance < ?1 AND created_at < datetime('now', ?2)";
+            conn.execute(sql, params![max_importance, modifier])
+        } else {
+            Ok(0)
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// `retention.py` (`eskiyi_bul`) birebir Rust karşılığı:
+/// `max_age_days` günden eski VE `summary_text`'i dolu olan oturumları bulur.
+/// Özetsiz oturumlara ASLA dokunulmaz.
+pub fn retention_find_old_sessions(session_db: &Path, max_age_days: i64) -> Vec<(String, String)> {
+    if !session_db.exists() {
+        return Vec::new();
+    }
+    let Ok(conn) = open_sqlite_ro(session_db) else {
+        return Vec::new();
+    };
+    let modifier = format!("-{max_age_days} days");
+    let sql = "SELECT s.id, COALESCE(NULLIF(s.title,''), s.id) FROM sessions s \
+               WHERE datetime(s.created_at) < datetime('now', ?1) \
+               AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id AND i.item_type='summary' \
+               AND i.summary_text IS NOT NULL AND i.summary_text != '') \
+               ORDER BY s.created_at";
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map(params![modifier], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+/// `retention.py` (`temizle`) birebir Rust karşılığı:
+/// - `dry_run = true` ise silmez, yalnızca silinecek oturum listesini döner.
+/// - Önce tutarlı yedek (`session.db-YYYYMMDD.db`) alır.
+/// - `session_items` satırlarını siler, `sessions` satırlarını (başlık/meta) korur.
+/// - WAL checkpoint + `VACUUM` çalıştırır ve `max_age_days` günden eski yedekleri temizler.
+pub fn retention_clean_sessions(
+    session_db: &Path,
+    backup_dir: &Path,
+    max_age_days: i64,
+    dry_run: bool,
+) -> Value {
+    let targets = retention_find_old_sessions(session_db, max_age_days);
+    if targets.is_empty() || dry_run {
+        let preview: Vec<Value> = targets
+            .iter()
+            .map(|(id, title)| json!({ "id": id, "title": title }))
+            .collect();
+        return json!({
+            "ok": true,
+            "dry_run": dry_run,
+            "sessions": targets.len(),
+            "deleted_items": 0,
+            "stale_backups_removed": 0,
+            "targets": preview
+        });
+    }
+
+    let _ = fs::create_dir_all(backup_dir);
+    let backup_path = backup_dir.join(format!("session.db-{}.db", today_ymd()));
+    if !backup_path.exists() {
+        let backup_ok = Connection::open(session_db)
+            .ok()
+            .map(|conn| {
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+                let p = backup_path.to_string_lossy().replace('\'', "''");
+                conn.execute_batch(&format!("VACUUM INTO '{p}'")).is_ok()
+            })
+            .unwrap_or(false);
+        if !backup_ok {
+            let _ = fs::copy(session_db, &backup_path);
+        }
+    }
+
+    let deleted_items = with_db_write(session_db, |conn| {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let mut count = 0usize;
+        for (sid, _) in &targets {
+            count += conn
+                .execute(
+                    "DELETE FROM session_items WHERE session_id = ?1",
+                    params![sid],
+                )
+                .unwrap_or(0);
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        Ok(count)
+    })
+    .unwrap_or(0);
+
+    let mut stale_backups_removed = 0usize;
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(
+            (max_age_days.max(1) as u64) * 86_400,
+        ))
+        .unwrap_or(UNIX_EPOCH);
+    if let Ok(entries) = fs::read_dir(backup_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().to_string();
+            if p.is_file() && fname.starts_with("session.db-") {
+                if let Ok(meta) = e.metadata() {
+                    if let Ok(mod_time) = meta.modified() {
+                        if mod_time < cutoff && fs::remove_file(&p).is_ok() {
+                            stale_backups_removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    json!({
+        "ok": true,
+        "dry_run": false,
+        "sessions": targets.len(),
+        "deleted_items": deleted_items,
+        "backup": backup_path.to_string_lossy(),
+        "stale_backups_removed": stale_backups_removed
+    })
+}
+
+/// `hooks/goruntu_temizle.py` birebir Rust karşılığı:
+/// `session_items.message_json` içindeki `image_url` ve `image/*` `document` parçalarını
+/// `{"type": "text", "text": "[ekran goruntusu silindi]"}` ile değiştirir.
+pub fn clean_old_images(
+    session_db: &Path,
+    max_age_hours: f64,
+    session_id: Option<&str>,
+) -> Value {
+    if !session_db.exists() {
+        return json!({ "ok": false, "error": "session_db bulunamadı", "messages": 0, "images_removed": 0, "bytes_saved": 0 });
+    }
+    let Ok(conn) = Connection::open(session_db) else {
+        return json!({ "ok": false, "error": "session_db açılamadı", "messages": 0, "images_removed": 0, "bytes_saved": 0 });
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    let mut rows_to_check: Vec<(i64, String)> = Vec::new();
+    let age_secs = (max_age_hours.max(0.0) * 3600.0).round() as i64;
+    let age_mod = format!("-{age_secs} seconds");
+    let filter_by_age = age_secs > 0 && table_exists(&conn, "sessions");
+    let sid_opt = session_id.filter(|s| !s.is_empty());
+    let sql = match (sid_opt, filter_by_age) {
+        (Some(_), true) => {
+            "SELECT i.id, i.message_json FROM session_items i JOIN sessions s ON s.id = i.session_id WHERE (i.message_json LIKE '%\"image_url\"%' OR i.message_json LIKE '%\"image/%') AND i.session_id = ?1 AND datetime(s.created_at) < datetime('now', ?2)"
+        }
+        (Some(_), false) => {
+            "SELECT id, message_json FROM session_items WHERE (message_json LIKE '%\"image_url\"%' OR message_json LIKE '%\"image/%') AND session_id = ?1"
+        }
+        (None, true) => {
+            "SELECT i.id, i.message_json FROM session_items i JOIN sessions s ON s.id = i.session_id WHERE (i.message_json LIKE '%\"image_url\"%' OR i.message_json LIKE '%\"image/%') AND datetime(s.created_at) < datetime('now', ?1)"
+        }
+        (None, false) => {
+            "SELECT id, message_json FROM session_items WHERE (message_json LIKE '%\"image_url\"%' OR message_json LIKE '%\"image/%')"
+        }
+    };
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        let collect = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, String)> {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        };
+        match (sid_opt, filter_by_age) {
+            (Some(sid), true) => {
+                if let Ok(rows) = stmt.query_map(params![sid, age_mod], collect) {
+                    for row in rows.flatten() {
+                        rows_to_check.push(row);
+                    }
+                }
+            }
+            (Some(sid), false) => {
+                if let Ok(rows) = stmt.query_map(params![sid], collect) {
+                    for row in rows.flatten() {
+                        rows_to_check.push(row);
+                    }
+                }
+            }
+            (None, true) => {
+                if let Ok(rows) = stmt.query_map(params![age_mod], collect) {
+                    for row in rows.flatten() {
+                        rows_to_check.push(row);
+                    }
+                }
+            }
+            (None, false) => {
+                if let Ok(rows) = stmt.query_map([], collect) {
+                    for row in rows.flatten() {
+                        rows_to_check.push(row);
+                    }
+                }
+            }
+        }
+    }
+
+    drop(conn);
+
+    let placeholder = json!({ "type": "text", "text": "[ekran goruntusu silindi]" });
+    let mut updates: Vec<(i64, String, usize, i64)> = Vec::new();
+
+    for (id, raw_json) in rows_to_check {
+        let Ok(mut msg) = serde_json::from_str::<Value>(&raw_json) else {
+            continue;
+        };
+        let Some(parts) = msg.get_mut("multi_content").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        let mut removed_here = 0usize;
+        for part in parts.iter_mut() {
+            let is_image = match part.get("type").and_then(|v| v.as_str()) {
+                Some("image_url") => true,
+                Some("document") => part
+                    .get("document")
+                    .and_then(|d| d.get("mime_type").or_else(|| d.get("mimeType")))
+                    .and_then(|v| v.as_str())
+                    .map(|m| m.starts_with("image/"))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if is_image {
+                *part = placeholder.clone();
+                removed_here += 1;
+            }
+        }
+        if removed_here == 0 {
+            continue;
+        }
+        if let Ok(new_json) = serde_json::to_string(&msg) {
+            let saved = (raw_json.len() as i64) - (new_json.len() as i64);
+            updates.push((id, new_json, removed_here, saved));
+        }
+    }
+
+    let (messages, images_removed, bytes_saved) = with_db_write(session_db, |wconn| {
+        let mut msgs = 0usize;
+        let mut imgs = 0usize;
+        let mut saved_total = 0i64;
+        for (id, new_json, removed_here, saved) in updates {
+            if wconn
+                .execute(
+                    "UPDATE session_items SET message_json = ?1 WHERE id = ?2",
+                    params![new_json, id],
+                )
+                .is_ok()
+            {
+                msgs += 1;
+                imgs += removed_here;
+                saved_total += saved;
+            }
+        }
+        if imgs > 0 {
+            let _ = wconn.execute_batch("VACUUM;");
+        }
+        Ok((msgs, imgs, saved_total))
+    })
+    .unwrap_or((0, 0, 0));
+
+    json!({
+        "ok": true,
+        "messages": messages,
+        "images_removed": images_removed,
+        "bytes_saved": bytes_saved.max(0)
+    })
+}
+

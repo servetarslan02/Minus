@@ -1,0 +1,405 @@
+import V4RagIngestPanel from "./V4RagIngestPanel.jsx";
+import React, { useEffect, useState } from "react";
+import {
+  Database,
+  Search,
+  FolderSync,
+  FilePlus2,
+  FileText,
+  Archive,
+  RefreshCw,
+  Play,
+  Square,
+} from "lucide-react";
+import { api } from "../../api.js";
+import { Panel, Badge, Button, FieldLabel, StatusDot } from "../ui.jsx";
+import V4RagEmbedConfigCard from "./V4RagEmbedConfigCard.jsx";
+
+export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
+  const [stats, setStats] = useState(null);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState([]);
+  const [searchMeta, setSearchMeta] = useState(null);
+
+  const [folderPath, setFolderPath] = useState("");
+  const [filePath, setFilePath] = useState("");
+  const [inlinePath, setInlinePath] = useState("hizli-not.md");
+  const [inlineText, setInlineText] = useState("");
+  const [ingestMode, setIngestMode] = useState("folder");
+  const [busy, setBusy] = useState({});
+  const [lastLog, setLastLog] = useState("");
+  const [embedCfg, setEmbedCfg] = useState({
+    provider: "auto",
+    api_url: "https://generativelanguage.googleapis.com/v1beta/openai/embeddings",
+    model: "gemini-embedding-001",
+    cf_model: "@cf/baai/bge-m3",
+    api_key: "",
+    has_api_key: false,
+    api_key_masked: "",
+    gemini_env_keys_count: 0,
+    cloudflare_env_ready: false,
+  });
+  const [embedTest, setEmbedTest] = useState(null);
+
+  const loadStats = async () => {
+    try {
+      const [r, c] = await Promise.all([
+        api("/api/rag/stats"),
+        api("/api/rag/embed/config").catch(() => null),
+      ]);
+      setStats(r);
+      if (c?.ok) {
+        setEmbedCfg((prev) => ({
+          ...prev,
+          provider: c.provider || "auto",
+          api_url: c.api_url || prev.api_url,
+          model: c.model || prev.model,
+          cf_model: c.cf_model || prev.cf_model,
+          has_api_key: !!c.has_api_key,
+          api_key_masked: c.api_key_masked || "",
+          gemini_env_keys_count: c.gemini_env_keys_count ?? 0,
+          cloudflare_env_ready: !!c.cloudflare_env_ready,
+        }));
+      }
+      onStatusChange?.();
+    } catch (e) {
+      toast?.(e.message, "err");
+    }
+  };
+
+  const saveEmbedCfg = async () => {
+    setBusy((b) => ({ ...b, embedCfg: true }));
+    try {
+      const r = await api("/api/rag/embed/config", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: embedCfg.provider,
+          api_url: embedCfg.api_url,
+          model: embedCfg.model,
+          cf_model: embedCfg.cf_model,
+          api_key: embedCfg.api_key,
+        }),
+      });
+      if (r.ok) {
+        setEmbedCfg((prev) => ({
+          ...prev,
+          api_key: "",
+          has_api_key: !!r.has_api_key,
+          api_key_masked: r.api_key_masked || "",
+          gemini_env_keys_count: r.gemini_env_keys_count ?? prev.gemini_env_keys_count,
+          cloudflare_env_ready: r.cloudflare_env_ready ?? prev.cloudflare_env_ready,
+        }));
+        toast?.(`Embedding modu kaydedildi: ${r.provider}`);
+        loadStats();
+      } else {
+        toast?.(r.error || "Kaydedilemedi", "err");
+      }
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, embedCfg: false }));
+    }
+  };
+
+  const testEmbedCfg = async () => {
+    setBusy((b) => ({ ...b, embedTest: true }));
+    try {
+      const r = await api("/api/rag/embed/test", { method: "POST" });
+      setEmbedTest(r);
+      const gTxt = r.gemini?.ok ? `Gemini ${r.gemini.dim}d (${r.gemini.latency_ms}ms)` : "Gemini HATA";
+      const cTxt = r.cloudflare?.ok ? `Cloudflare ${r.cloudflare.dim}d (${r.cloudflare.latency_ms}ms)` : "Cloudflare HATA";
+      toast?.(`${gTxt} · ${cTxt}`, r.ok ? "ok" : "err");
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, embedTest: false }));
+    }
+  };
+
+  useEffect(() => {
+    loadStats();
+  }, [refreshTick]);
+
+  const runSearch = async () => {
+    if (!query.trim()) return;
+    setBusy((b) => ({ ...b, search: true }));
+    try {
+      const r = await api("/api/rag/search", {
+        method: "POST",
+        body: JSON.stringify({ query: query.trim(), limit: 6 }),
+      });
+      setHits(r.hits || []);
+      setSearchMeta({ mode: r.embedding_mode, dim: r.embedding_dim });
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, search: false }));
+    }
+  };
+
+  const syncFolder = async () => {
+    if (!folderPath.trim()) return toast?.("Klasör yolu gir.", "err");
+    setBusy((b) => ({ ...b, ingest: true }));
+    try {
+      const r = await api("/api/rag/sync-folder", {
+        method: "POST",
+        body: JSON.stringify({ path: folderPath.trim() }),
+      });
+      setLastLog(JSON.stringify(r));
+      toast?.(r.ok === false ? r.error : "Klasör senkronize edildi.", r.ok === false ? "err" : "ok");
+      loadStats();
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, ingest: false }));
+    }
+  };
+
+  const ingestFile = async () => {
+    if (!filePath.trim()) return toast?.("Dosya yolu gir.", "err");
+    setBusy((b) => ({ ...b, ingest: true }));
+    try {
+      const r = await api("/api/rag/ingest-file", {
+        method: "POST",
+        body: JSON.stringify({ path: filePath.trim() }),
+      });
+      setLastLog(JSON.stringify(r));
+      toast?.(
+        r.ok ? `${r.chunks_added || 0} parça eklendi (${r.embedding_mode}).` : r.error || "Hata",
+        r.ok ? "ok" : "err"
+      );
+      loadStats();
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, ingest: false }));
+    }
+  };
+
+  const ingestInline = async () => {
+    if (!inlineText.trim()) return toast?.("Metin boş olamaz.", "err");
+    setBusy((b) => ({ ...b, ingest: true }));
+    try {
+      const r = await api("/api/rag/ingest", {
+        method: "POST",
+        body: JSON.stringify({ path: inlinePath.trim() || "inline.md", text: inlineText }),
+      });
+      setLastLog(JSON.stringify(r));
+      if (r.ok) setInlineText("");
+      toast?.(
+        r.ok ? `${r.chunks_added || 0} parça indekslendi.` : r.error || "Hata",
+        r.ok ? "ok" : "err"
+      );
+      loadStats();
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, ingest: false }));
+    }
+  };
+
+  const archiveSessions = async () => {
+    setBusy((b) => ({ ...b, archive: true }));
+    try {
+      const r = await api("/api/rag/archive-sessions", {
+        method: "POST",
+        body: JSON.stringify({ limit: 50 }),
+      });
+      setLastLog(JSON.stringify(r));
+      toast?.("Sohbet geçmişi RAG deposuna arşivlendi.");
+      loadStats();
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, archive: false }));
+    }
+  };
+
+  const toggleEmbedServer = async () => {
+    const action = stats?.embed_server_running ? "stop" : "start";
+    setBusy((b) => ({ ...b, embed: true }));
+    try {
+      const r = await api("/api/rag/embed/control", {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      toast?.(
+        r.ok === false
+          ? r.error || "İşlem başarısız"
+          : action === "start"
+          ? "Embedding sunucusu başlatıldı."
+          : "Embedding sunucusu durduruldu.",
+        r.ok === false ? "err" : "ok"
+      );
+      await loadStats();
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, embed: false }));
+    }
+  };
+
+  const embedName = stats?.embed_model
+    ? stats.embed_model.split(/[\\/]/).pop()
+    : "Bulunamadı (Hash yedek)";
+
+  return (
+    <div className="space-y-4">
+      {/* KPI Header */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <Panel className="p-3.5 flex items-center justify-between">
+          <div>
+            <div className="text-[10.5px] text-[var(--text-muted)]">İndekslenmiş Belge</div>
+            <div className="text-lg font-mono font-semibold mt-0.5">
+              {stats?.stats?.documents ?? 0}
+            </div>
+          </div>
+          <Database className="w-5 h-5 text-[var(--accent-text)] opacity-80" />
+        </Panel>
+        <Panel className="p-3.5 flex items-center justify-between">
+          <div>
+            <div className="text-[10.5px] text-[var(--text-muted)]">Toplam Parça (Chunk)</div>
+            <div className="text-lg font-mono font-semibold mt-0.5">
+              {stats?.stats?.chunks ?? 0}
+            </div>
+          </div>
+          <FileText className="w-5 h-5 text-[var(--info-text)] opacity-80" />
+        </Panel>
+        <Panel className="p-3.5 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+              <StatusDot
+                state={
+                  stats?.embed_server_running ||
+                  ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
+                    ? "on"
+                    : "off"
+                }
+                className="w-1.5 h-1.5"
+              />
+              {stats?.embed_server_running
+                ? `Yerel Embedding (:${stats?.embed_port || 18084})`
+                : ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
+                ? "Embedding Motoru"
+                : `Embedding Sunucusu (:${stats?.embed_port || 18084})`}
+            </div>
+            <div className="text-[11.5px] font-mono font-medium truncate mt-1" title={stats?.embed_model || ""}>
+              {stats?.embed_server_running
+                ? embedName
+                : ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
+                ? "Bulut Aktif (Gemini/CF · 0 MB RAM)"
+                : "Kapalı (Hızlı FTS5/Hash)"}
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <Button
+              size="xs"
+              variant={stats?.embed_server_running ? "danger" : "secondary"}
+              disabled={busy.embed}
+              onClick={toggleEmbedServer}
+              title={stats?.embed_server_running ? "Embedding sunucusunu durdur" : "Embedding sunucusunu başlat"}
+            >
+              {stats?.embed_server_running ? (
+                <>
+                  <Square className="w-3 h-3 fill-current" />
+                  Durdur
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3 fill-current" />
+                  Başlat
+                </>
+              )}
+            </Button>
+            <Button size="xs" variant="ghost" onClick={loadStats}>
+              <RefreshCw className="w-3.5 h-3.5" />
+            </Button>
+          </div>
+        </Panel>
+      </div>
+
+      {/* Bulut / Yerel Embedding API Ayarları */}
+      <V4RagEmbedConfigCard
+        embedCfg={embedCfg}
+        setEmbedCfg={setEmbedCfg}
+        embedTest={embedTest}
+        stats={stats}
+        busy={busy}
+        testEmbedCfg={testEmbedCfg}
+        saveEmbedCfg={saveEmbedCfg}
+      />
+
+      {/* Main Split: Search & Ingest */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Left: Hybrid Search */}
+        <Panel className="lg:col-span-7 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Search className="w-4 h-4 text-[var(--accent-text)]" />
+              <h3 className="text-xs font-semibold">Hibrit Arama (Vektör + FTS5/BM25)</h3>
+            </div>
+            {searchMeta && (
+              <Badge tone={["gemini_cloud", "cloudflare_cloud", "cloud_api", "local_gguf", "neural_gguf"].includes(searchMeta.mode) ? "success" : "neutral"}>
+                {searchMeta.mode} · {searchMeta.dim}d
+              </Badge>
+            )}
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !busy.search) runSearch(); }}
+              placeholder="Belgeler, notlar ve geçmiş sohbetlerde ara…"
+              className="flex-1 ui-input text-xs"
+            />
+            <Button size="sm" variant="primary" disabled={busy.search} onClick={runSearch}>
+              <Search className="w-3.5 h-3.5" />
+              {busy.search ? "Aranıyor…" : "Ara"}
+            </Button>
+          </div>
+
+          <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
+            {hits.length === 0 ? (
+              <div className="p-6 text-center text-[11.5px] text-[var(--text-muted)] rounded-xl border border-dashed border-[var(--border)]">
+                Arama sonuçları burada skorlarıyla birlikte listelenir.
+              </div>
+            ) : (
+              hits.map((h, i) => (
+                <div
+                  key={i}
+                  className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-semibold text-[var(--accent-text)] truncate">
+                      {h.doc_path || h.path || "Belge"}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {h.chunk_index !== undefined && (
+                        <Badge tone="neutral">#{h.chunk_index}</Badge>
+                      )}
+                      <Badge tone="info">skor {Number(h.score || 0).toFixed(3)}</Badge>
+                    </div>
+                  </div>
+                  <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed line-clamp-4 whitespace-pre-wrap">
+                    {h.content || h.text || "(içerik boş)"}
+                  </p>
+                </div>
+              ))
+            )}
+          </div>
+        </Panel>
+
+        {/* Right: Content Ingestion */}
+        <V4RagIngestPanel
+          ingestMode={ingestMode} setIngestMode={setIngestMode}
+          folderPath={folderPath} setFolderPath={setFolderPath} syncFolder={syncFolder}
+          filePath={filePath} setFilePath={setFilePath} ingestFile={ingestFile}
+          inlinePath={inlinePath} setInlinePath={setInlinePath}
+          inlineText={inlineText} setInlineText={setInlineText} ingestInline={ingestInline}
+          archiveSessions={archiveSessions} lastLog={lastLog} busy={busy}
+        />
+      </div>
+    </div>
+  );
+}

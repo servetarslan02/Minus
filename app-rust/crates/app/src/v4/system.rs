@@ -1,0 +1,414 @@
+//! Scheduler, Ses, CDP Tarayıcı, Araştırma, Git, MCP Sunucusu, Uzaktan Erişim ve Eval rotaları.
+
+pub use super::ops_remote::*;
+
+use axum::{
+    extract::{Path as AxumPath, State},
+    Json,
+};
+use minus_agent::AppState;
+use minus_audio::{start_audio_tts_server, start_whisper_server, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
+use minus_core::SelfKillGuard;
+use minus_scheduler::{ScheduledTaskStore, ToolTaskQueue};
+use minus_tools::sandbox::FileHistory;
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+pub fn global_tool_tasks() -> &'static Arc<ToolTaskQueue> {
+    static Q: OnceLock<Arc<ToolTaskQueue>> = OnceLock::new();
+    Q.get_or_init(ToolTaskQueue::new)
+}
+
+pub fn global_self_kill_guard() -> &'static Mutex<SelfKillGuard> {
+    static G: OnceLock<Mutex<SelfKillGuard>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(SelfKillGuard::new()))
+}
+
+pub async fn api_tool_tasks_cancel(AxumPath(id): AxumPath<String>) -> Json<Value> {
+    let cancelled = global_tool_tasks().cancel(&id);
+    Json(json!({ "ok": true, "id": id, "cancelled": cancelled }))
+}
+
+pub fn global_file_history() -> &'static Arc<FileHistory> {
+    static FH: OnceLock<Arc<FileHistory>> = OnceLock::new();
+    FH.get_or_init(|| Arc::new(FileHistory::default()))
+}
+
+pub async fn api_file_history_list() -> Json<Value> {
+    let fh = global_file_history();
+    let items = fh.list_snapshots();
+    let total_snapshots: usize = items
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .map(|p| fh.snapshot_count(std::path::Path::new(p)))
+        .sum();
+    Json(json!({
+        "ok": true,
+        "snapshot_count": total_snapshots,
+        "items": items
+    }))
+}
+
+pub async fn api_file_history_undo(Json(body): Json<Value>) -> Json<Value> {
+    let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if path_str.is_empty() {
+        return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
+    }
+    match global_file_history().undo_last_edit(std::path::Path::new(path_str)) {
+        Ok(true) => Json(json!({ "ok": true, "restored": true, "path": path_str })),
+        Ok(false) => Json(json!({ "ok": false, "restored": false, "error": "Geri alınacak kayıt bulunamadı." })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(src) else { return 0 };
+    let _ = std::fs::create_dir_all(dst);
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            count += copy_dir_recursive(&p, &target);
+        } else if p.is_file() && std::fs::copy(&p, &target).is_ok() {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn compress_file_zstd(src: &std::path::Path, dst_zst: &std::path::Path) -> Result<u64, String> {
+    let reader = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let writer = std::fs::File::create(dst_zst).map_err(|e| e.to_string())?;
+    zstd::stream::copy_encode(reader, writer, 3).map_err(|e| e.to_string())?;
+    std::fs::metadata(dst_zst)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())
+}
+
+fn dir_size_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        } else if let Ok(m) = e.metadata() {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+fn remove_old_files(dir: &std::path::Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0usize;
+    let now = std::time::SystemTime::now();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            removed += remove_old_files(&p, max_age);
+            if std::fs::read_dir(&p).map(|mut it| it.next().is_none()).unwrap_or(false) {
+                let _ = std::fs::remove_dir(&p);
+            }
+        } else if let Ok(m) = e.metadata() {
+            let old = m
+                .modified()
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|d| d >= max_age)
+                .unwrap_or(false);
+            if old && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn rotate_backup_dirs(yedekler_dir: &std::path::Path, keep_max: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(yedekler_dir) else { return 0 };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let p = e.path();
+            if p.is_dir() && name.starts_with("tam-yedek-") {
+                Some((name, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0usize;
+    for (_, p) in dirs.into_iter().skip(keep_max) {
+        if std::fs::remove_dir_all(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
+    // 1. 24 saatten eski base64 ekran görüntülerini session.db'den temizle
+    let images_cleaned = if paths.session_db.exists() {
+        minus_memory::clean_old_images(&paths.session_db, 24.0, None)
+    } else {
+        json!({ "ok": true, "cleaned": 0 })
+    };
+
+    // 2. %TEMP%\minus (tool-outputs dahil) ve eski data/veri/tmp-attach içindeki 6 saatten eski geçici dosyaları temizle
+    let max_temp_age = std::time::Duration::from_secs(6 * 3600);
+    let mut temp_files_removed = remove_old_files(&minus_core::jarvis_temp_dir(), max_temp_age);
+    let tool_outputs_dir = minus_core::jarvis_temp_dir().join("tool-outputs");
+    if tool_outputs_dir.is_dir() {
+        temp_files_removed += remove_old_files(&tool_outputs_dir, max_temp_age);
+    }
+    let legacy_tmp = paths.data_dir.join("veri").join("tmp-attach");
+    if legacy_tmp.is_dir() {
+        temp_files_removed += remove_old_files(&legacy_tmp, std::time::Duration::from_secs(0));
+    }
+
+    // 2b. Süresi dolmuş tool önbellek kayıtlarını temizle (1 saatten eski)
+    let tool_cache_db = {
+        let p1 = paths.data_dir.join("veri").join("tool-onbellek.db");
+        if p1.exists() {
+            p1
+        } else {
+            paths.root.join("veri").join("tool-onbellek.db")
+        }
+    };
+    let tool_cache_pruned =
+        minus_tools::tool_cache::prune_expired(&tool_cache_db, 3600.0).unwrap_or(0);
+
+    // 3. CDP Chrome önbelleği 50 MB'ı aşarsa sadece Cache ve Code Cache'i temizle (çerez/eklenti/oturumlara DOKUNMA!)
+    let cdp_default = paths.data_dir.join("veri").join("cdp-profile").join("Default");
+    let cache_dirs = [cdp_default.join("Cache"), cdp_default.join("Code Cache")];
+    let combined_bytes: u64 = cache_dirs.iter().map(|d| dir_size_bytes(d)).sum();
+    let mut cdp_cache_mb_freed: f64 = 0.0;
+    if combined_bytes > 50 * 1024 * 1024 {
+        for d in &cache_dirs {
+            if d.is_dir() {
+                let sz = dir_size_bytes(d);
+                if std::fs::remove_dir_all(d).is_ok() {
+                    cdp_cache_mb_freed += (sz as f64) / (1024.0 * 1024.0);
+                }
+            }
+        }
+    }
+
+    // 4. logs/*.log > 10 MB ise zstd ile arsivle (maks 3 arsiv sakla)
+    let mut logs_archived = 0usize;
+    let arsiv_dir = paths.logs_dir.join("arsiv");
+    if let Ok(entries) = std::fs::read_dir(&paths.logs_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".log") {
+                continue;
+            }
+            let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if sz > 10 * 1024 * 1024 {
+                let _ = std::fs::create_dir_all(&arsiv_dir);
+                let dst = arsiv_dir.join(format!("{name}-{}.zst", minus_core::now_ms()));
+                if compress_file_zstd(&p, &dst).is_ok() {
+                    let _ = std::fs::File::create(&p);
+                    logs_archived += 1;
+                }
+            }
+        }
+    }
+    if arsiv_dir.is_dir() {
+        let mut zsts: Vec<(String, PathBuf)> = std::fs::read_dir(&arsiv_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.ends_with(".zst") {
+                    Some((n, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        zsts.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in zsts.into_iter().skip(3) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // 5. SQLite WAL dosyalarını küçült (TRUNCATE)
+    let mut wal_checkpointed = 0usize;
+    let rag_db = paths.data_dir.join("veri").join("rag.db");
+    for db in [&paths.session_db, &paths.memory_db, &rag_db] {
+        if db.exists()
+            && minus_memory::with_db_write(db, |conn| {
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            })
+            .is_ok()
+        {
+            wal_checkpointed += 1;
+        }
+    }
+
+    json!({
+        "ok": true,
+        "images_cleaned": images_cleaned,
+        "temp_files_removed": temp_files_removed,
+        "tool_cache_pruned": tool_cache_pruned,
+        "cdp_cache_mb_freed": (cdp_cache_mb_freed * 10.0).round() / 10.0,
+        "logs_archived": logs_archived,
+        "wal_checkpointed": wal_checkpointed,
+        "temp_dir": minus_core::jarvis_temp_dir().to_string_lossy()
+    })
+}
+
+pub async fn api_maintenance_auto_clean(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let paths = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || run_auto_maintenance(&paths))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let paths = state.paths.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let stamp = minus_core::now_ms();
+        let yedekler_dir = paths.data_dir.join("yedekler");
+        let backup_dir = yedekler_dir.join(format!("tam-yedek-{stamp}"));
+        if let Err(e) = std::fs::create_dir_all(&backup_dir) {
+            return json!({ "ok": false, "error": e.to_string() });
+        }
+        if paths.memory_db.is_file() {
+            let _ = minus_memory::with_db_write(&paths.memory_db, |conn| {
+                conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            });
+        }
+        let mut files_copied = 0usize;
+        let mut total_bytes = 0u64;
+        let single_files: Vec<(&str, PathBuf)> = vec![
+            ("minus-memory.db", paths.memory_db.clone()),
+            ("kurallar.md", paths.kurallar_md.clone()),
+            ("modeller.ini", paths.modeller_ini.clone()),
+            ("qwen4.yaml", paths.qwen_yaml.clone()),
+            ("todos.json", paths.todos_json.clone()),
+            ("embed-config.json", paths.data_dir.join("embed-config.json")),
+        ];
+        for (name, src) in single_files {
+            if src.is_file() {
+                let dst_zst = backup_dir.join(format!("{name}.zst"));
+                if let Ok(sz) = compress_file_zstd(&src, &dst_zst) {
+                    files_copied += 1;
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+            }
+        }
+        files_copied += copy_dir_recursive(&paths.skills_dir, &backup_dir.join("beceriler"));
+        files_copied += copy_dir_recursive(&paths.notes_dir, &backup_dir.join("notlar"));
+        let old_backups_removed = rotate_backup_dirs(&yedekler_dir, 4);
+        json!({
+            "ok": true,
+            "backup_dir": backup_dir.to_string_lossy(),
+            "files_copied": files_copied,
+            "compressed_zstd": true,
+            "total_bytes": total_bytes,
+            "old_backups_removed": old_backups_removed
+        })
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub async fn api_scheduled_tasks_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let store = ScheduledTaskStore::new(&state.paths.data_dir);
+    Json(json!({ "ok": true, "tasks": store.list() }))
+}
+
+pub async fn api_scheduled_tasks_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Görev");
+    let schedule = body.get("schedule").and_then(|v| v.as_str()).unwrap_or("0 * * * *");
+    let action_kind = body.get("action_kind").and_then(|v| v.as_str()).unwrap_or("prompt");
+    let payload = body.get("payload").cloned().unwrap_or(json!({}));
+    let store = ScheduledTaskStore::new(&state.paths.data_dir);
+    match store.create(name, schedule, action_kind, &payload) {
+        Ok(id) => Json(json!({ "ok": true, "id": id })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+pub async fn api_scheduled_tasks_delete(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Json<Value> {
+    let store = ScheduledTaskStore::new(&state.paths.data_dir);
+    match store.delete(id) {
+        Ok(()) => Json(json!({ "ok": true })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+pub async fn api_scheduled_tasks_toggle(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let store = ScheduledTaskStore::new(&state.paths.data_dir);
+    match store.set_enabled(id, enabled) {
+        Ok(()) => Json(json!({ "ok": true, "id": id, "enabled": enabled })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+pub async fn api_tool_tasks_list() -> Json<Value> {
+    Json(json!({ "ok": true, "tasks": global_tool_tasks().list() }))
+}
+
+pub async fn api_audio_control(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let service = body.get("service").and_then(|v| v.as_str()).unwrap_or("whisper");
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("start");
+    match (service, action) {
+        ("whisper", "start") => {
+            let paths = state.paths.clone();
+            let sup = state.supervisor.clone();
+            let model_path = body.get("model_path").and_then(|v| v.as_str()).map(String::from);
+            let res = tokio::task::spawn_blocking(move || {
+                start_whisper_server(&paths, &sup, model_path.as_deref(), DEFAULT_WHISPER_PORT)
+            })
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            Json(res)
+        }
+        ("whisper", "stop") => Json(json!({ "ok": true, "stopped": state.supervisor.stop_child("whisper-server") })),
+        ("tts", "start") => {
+            let paths = state.paths.clone();
+            let sup = state.supervisor.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                start_audio_tts_server(&paths, &sup, DEFAULT_AUDIO_TTS_PORT)
+            })
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            Json(res)
+        }
+        ("tts", "stop") => Json(json!({ "ok": true, "stopped": state.supervisor.stop_child("audiocpp-server") })),
+        _ => Json(json!({ "ok": false, "error": "Bilinmeyen ses servisi/aksiyonu" })),
+    }
+}
+

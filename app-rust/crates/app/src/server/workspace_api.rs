@@ -1,0 +1,148 @@
+use super::*;
+pub(super) async fn api_memory_global_summary(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    if content.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "content boş" }))).into_response();
+    }
+    match save_global_summary(&state.paths.memory_db, content) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_file_read(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let rel = q.get("path").map(|s| s.as_str()).unwrap_or("").trim();
+    if rel.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
+    }
+    match read_text_file_safe(&state.paths.root, rel) {
+        Ok(content) => Json(json!({ "ok": true, "path": rel, "content": content })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_file_write(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let rel = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    if rel.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
+    }
+    let syntax_warning = hooks::validate_file_syntax(rel, content);
+    if let Some(target) = safe_resolve_under(&state.paths.root, rel) {
+        let _ = crate::v4::system::global_file_history().snapshot_before_edit(&target);
+    }
+    match write_text_file_safe(&state.paths.root, rel, content) {
+        Ok(()) => Json(json!({ "ok": true, "path": rel, "syntax_warning": syntax_warning })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_notes_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let dir = state.paths.notes_dir.clone();
+    let notes = tokio::task::spawn_blocking(move || list_notes(&dir))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "notes": notes }))
+}
+
+pub(super) async fn api_notes_get(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    match read_note(&state.paths.notes_dir, &name) {
+        Ok(content) => Json(json!({ "name": name, "content": content })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_notes_save(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    match save_note(&state.paths.notes_dir, raw_name, content) {
+        Ok(name) => Json(json!({ "ok": true, "name": name })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_todos(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let p1 = state.paths.todos_json.clone();
+    let p2 = state.paths.web_todos_json.clone();
+    let (t1, t2) = tokio::task::spawn_blocking(move || (todos::load_todos(&p1), todos::load_todos(&p2)))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "todos": t1, "web_todos": t2 }))
+}
+
+pub(super) async fn api_todos_add(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let aciklama = body.get("aciklama").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if aciklama.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "aciklama gerekli" }))).into_response();
+    }
+    match todos::add_todo(&state.paths.todos_json, aciklama) {
+        Ok(item) => Json(json!({ "ok": true, "item": item })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_todos_update(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let durum = body.get("durum").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if id.is_empty() || durum.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id ve durum gerekli" }))).into_response();
+    }
+    match todos::update_todo_status(&state.paths.todos_json, id, durum) {
+        Ok(true) => Json(json!({ "ok": true, "id": id, "durum": todos::normalize_status(durum), "source": "todos" })).into_response(),
+        Ok(false) => match todos::update_todo_status(&state.paths.web_todos_json, id, durum) {
+            Ok(found) => Json(json!({ "ok": found, "id": id, "durum": todos::normalize_status(durum), "source": "web_todos" })).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        },
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_todos_delete(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id gerekli" }))).into_response();
+    }
+    match todos::delete_todo(&state.paths.todos_json, id) {
+        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Ok(false) => match todos::delete_todo(&state.paths.web_todos_json, id) {
+            Ok(found) => Json(json!({ "ok": found, "id": id })).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        },
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_todos_clear(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let only_completed = body.get("only_completed").and_then(|v| v.as_bool()).unwrap_or(true);
+    let r1 = todos::clear_todos(&state.paths.todos_json, only_completed).unwrap_or(0);
+    let r2 = todos::clear_todos(&state.paths.web_todos_json, only_completed).unwrap_or(0);
+    Json(json!({ "ok": true, "removed": r1 + r2 })).into_response()
+}
+

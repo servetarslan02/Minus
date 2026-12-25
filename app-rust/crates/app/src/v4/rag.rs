@@ -1,0 +1,245 @@
+//! Hibrit Vektör + FTS5 RAG rotaları (`/api/rag/*`) — Bulut API (Gemini/OpenAI/OpenRouter)
+//! veya yerel BGE GGUF embedding sunucusu destekli.
+
+use axum::{extract::State, Json};
+use minus_agent::AppState;
+use minus_core::{now_ms, port_open};
+use minus_rag::{
+    chunk_text_smart, discover_cloudflare_creds, discover_gemini_keys, fetch_embeddings_smart,
+    find_local_embedding_gguf, load_embed_config, save_embed_config, start_embedding_server,
+    test_cloud_embeddings, EmbedConfig, RagStore, DEFAULT_EMBED_PORT,
+};
+use serde_json::{json, Value};
+use std::{path::PathBuf, sync::Arc};
+
+fn mask_key(k: &str) -> String {
+    let t = k.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= 8 {
+        "••••".to_string()
+    } else {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}••••{tail}")
+    }
+}
+
+pub async fn api_rag_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let rag = RagStore::new(&data_dir);
+        let cfg = load_embed_config(&data_dir);
+        let gem_keys = discover_gemini_keys(&cfg).len();
+        let cf_ready = discover_cloudflare_creds(&cfg).is_some();
+        json!({
+            "ok": true,
+            "stats": rag.stats(),
+            "embed_server_running": port_open(DEFAULT_EMBED_PORT),
+            "embed_port": DEFAULT_EMBED_PORT,
+            "embed_model": find_local_embedding_gguf().map(|p| p.to_string_lossy().to_string()),
+            "embed_provider": cfg.provider,
+            "embed_api_model": cfg.model,
+            "embed_cf_model": cfg.cf_model,
+            "embed_has_key": !cfg.api_key.trim().is_empty(),
+            "gemini_env_keys_count": gem_keys,
+            "cloudflare_env_ready": cf_ready
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "ok": false }));
+    Json(res)
+}
+
+pub async fn api_rag_embed_config_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = load_embed_config(&state.paths.data_dir);
+    let gem_keys = discover_gemini_keys(&cfg).len();
+    let cf_ready = discover_cloudflare_creds(&cfg).is_some();
+    Json(json!({
+        "ok": true,
+        "provider": cfg.provider,
+        "api_url": cfg.api_url,
+        "model": cfg.model,
+        "has_api_key": !cfg.api_key.trim().is_empty(),
+        "api_key_masked": mask_key(&cfg.api_key),
+        "cf_model": cfg.cf_model,
+        "cf_account_id_masked": mask_key(&cfg.cf_account_id),
+        "has_cf_token": !cfg.cf_api_token.trim().is_empty(),
+        "gemini_env_keys_count": gem_keys,
+        "cloudflare_env_ready": cf_ready
+    }))
+}
+
+pub async fn api_rag_embed_config_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut cfg: EmbedConfig = load_embed_config(&state.paths.data_dir);
+    if let Some(p) = body.get("provider").and_then(|v| v.as_str()) {
+        let norm = match p.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto",
+            "gemini" => "gemini",
+            "cloudflare" => "cloudflare",
+            "cloud" => "cloud",
+            "local" => "local",
+            _ => "disabled",
+        };
+        cfg.provider = norm.to_string();
+    }
+    if let Some(u) = body.get("api_url").and_then(|v| v.as_str()) {
+        cfg.api_url = u.trim().to_string();
+    }
+    if let Some(m) = body.get("model").and_then(|v| v.as_str()) {
+        cfg.model = m.trim().to_string();
+    }
+    if let Some(cm) = body.get("cf_model").and_then(|v| v.as_str()) {
+        cfg.cf_model = cm.trim().to_string();
+    }
+    if body.get("clear_api_key").and_then(|v| v.as_bool()) == Some(true) {
+        cfg.api_key.clear();
+    } else if let Some(k) = body.get("api_key").and_then(|v| v.as_str()) {
+        if !k.trim().is_empty() {
+            cfg.api_key = k.trim().to_string();
+        }
+    }
+    if let Some(acc) = body.get("cf_account_id").and_then(|v| v.as_str()) {
+        if !acc.trim().is_empty() {
+            cfg.cf_account_id = acc.trim().to_string();
+        }
+    }
+    if let Some(tok) = body.get("cf_api_token").and_then(|v| v.as_str()) {
+        if !tok.trim().is_empty() {
+            cfg.cf_api_token = tok.trim().to_string();
+        }
+    }
+    match save_embed_config(&state.paths.data_dir, &cfg) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "provider": cfg.provider,
+            "api_url": cfg.api_url,
+            "model": cfg.model,
+            "has_api_key": !cfg.api_key.trim().is_empty(),
+            "api_key_masked": mask_key(&cfg.api_key),
+            "cf_model": cfg.cf_model,
+            "cf_account_id_masked": mask_key(&cfg.cf_account_id),
+            "has_cf_token": !cfg.cf_api_token.trim().is_empty(),
+            "gemini_env_keys_count": discover_gemini_keys(&cfg).len(),
+            "cloudflare_env_ready": discover_cloudflare_creds(&cfg).is_some()
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+pub async fn api_rag_embed_test(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(test_cloud_embeddings(&state.http, &state.paths.data_dir).await)
+}
+
+pub async fn api_rag_embed_control(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("stop");
+    match action {
+        "start" => {
+            let paths = state.paths.clone();
+            let sup = state.supervisor.clone();
+            let res = tokio::task::spawn_blocking(move || start_embedding_server(&paths, &sup))
+                .await
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            Json(res)
+        }
+        "stop" => {
+            let stopped = state.supervisor.stop_child("embed-server");
+            let running = tokio::task::spawn_blocking(|| port_open(DEFAULT_EMBED_PORT))
+                .await
+                .unwrap_or(false);
+            Json(json!({
+                "ok": true,
+                "stopped": stopped,
+                "embed_server_running": running,
+                "port": DEFAULT_EMBED_PORT
+            }))
+        }
+        _ => Json(json!({ "ok": false, "error": "Sadece start veya stop desteklenir." })),
+    }
+}
+
+pub async fn api_rag_ingest(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("inline.md");
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let chunks = chunk_text_smart(text, 900, 120);
+    let (neural_vecs, mode) = fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
+    let dim = neural_vecs.as_ref().and_then(|v| v.first()).map(|x| x.len()).unwrap_or(128);
+    let data_dir = state.paths.data_dir.clone();
+    let path_owned = path.to_string();
+    let text_owned = text.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let rag = RagStore::new(&data_dir);
+        rag.ingest_text(&path_owned, "api", &text_owned, now_ms(), neural_vecs.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(n) => Json(json!({ "ok": true, "chunks_added": n, "embedding_mode": mode, "embedding_dim": dim })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+pub async fn api_rag_search(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let limit = (body.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize).clamp(1, 50);
+    let (mut q_vecs, mode) = if !q.trim().is_empty() {
+        fetch_embeddings_smart(&state.http, &state.paths.data_dir, &[q.to_string()]).await
+    } else {
+        (None, "fts5_hash")
+    };
+    let q_emb = q_vecs.as_mut().and_then(|v| v.pop());
+    let dim = q_emb.as_ref().map(|v| v.len()).unwrap_or(128);
+    let data_dir = state.paths.data_dir.clone();
+    let q_owned = q.to_string();
+    let hits = tokio::task::spawn_blocking(move || {
+        let rag = RagStore::new(&data_dir);
+        rag.search_hybrid(&q_owned, q_emb.as_deref(), limit)
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "embedding_mode": mode,
+        "embedding_dim": dim,
+        "hits": hits
+    }))
+}
+
+pub async fn api_rag_sync_folder(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let dir = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let rag = RagStore::new(&state.paths.data_dir);
+    match rag.sync_folder_async(&PathBuf::from(dir), &state.http).await {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_key;
+
+    #[test]
+    fn mask_key_handles_empty_short_and_multibyte_utf8() {
+        assert_eq!(mask_key("   "), "");
+        assert_eq!(mask_key("kısa123"), "••••");
+        assert_eq!(mask_key("şğüöçİıAB123456"), "şğüö••••3456");
+        assert_eq!(mask_key("AIzaSy1234567890"), "AIza••••7890");
+    }
+}

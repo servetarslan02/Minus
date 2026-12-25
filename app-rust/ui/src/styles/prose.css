@@ -1,0 +1,282 @@
+/* Refined Markdown prose (theme-aware) */
+.prose-minus {
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  color: var(--text-primary);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+.prose-minus > *:first-child {
+  margin-top: 0;
+}
+.prose-minus > *:last-child {
+  margin-bottom: 0;
+}
+.prose-minus p {
+  margin: 0 0 0.85rem;
+}
+.prose-minus h1 {
+  font-size: 1.35rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 1.4rem 0 0.6rem;
+  color: var(--text-primary);
+}
+.prose-minus h2 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 1.2rem 0 0.5rem;
+  color: var(--text-primary);
+}
+.prose-minus h3 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 1rem 0 0.4rem;
+  color: var(--text-primary);
+}
+.prose-minus ul,
+.prose-minus ol {
+  margin: 0.4rem 0 0.9rem 1.35rem;
+  padding: 0;
+}
+.prose-minus ul {
+  list-style-type: disc;
+}
+.prose-minus ol {
+  list-style-type: decimal;
+}
+.prose-minus li {
+  margin-bottom: 0.3rem;
+}
+.prose-minus li::marker {
+  color: var(--text-muted);
+}
+.prose-minus strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.prose-minus em {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+.prose-minus blockquote {
+  border-left: 3px solid var(--accent);
+  padding: 0.55rem 1rem;
+  margin: 0.95rem 0;
+  color: var(--text-secondary);
+  background: linear-gradient(135deg, rgba(91, 124, 250, 0.11) 0%, rgba(24, 25, 32, 0.82) 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 0 0.75rem 0.75rem 0;
+}
+[data-theme="light"] .prose-minus blockquote {
+  background: linear-gradient(135deg, rgba(59, 91, 219, 0.08) 0%, rgba(255, 255, 255, 0.90) 100%);
+  border-top: 1px solid rgba(24, 24, 27, 0.08);
+  border-right: 1px solid rgba(24, 24, 27, 0.07);
+  border-bottom: 1px solid rgba(24, 24, 27, 0.07);
+}
+.prose-minus table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 1rem 0;
+  font-size: 0.85rem;
+  background: rgba(24, 25, 32, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 0.85rem;
+  overflow: hidden;
+  display: block;
+  overflow-x: auto;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+[data-theme="light"] .prose-minus table {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(24, 24, 27, 0.1);
+  box-shadow: inset 0 1px 0 #ffffff, 0 2px 10px -4px rgba(24, 24, 27, 0.06);
+}
+.prose-minus th,
+.prose-minus td {
+  padding: 0.6rem 0.85rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.prose-minus tr:last-child td {
+  border-bottom: none;
+}
+.prose-minus tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.03);
+}
+[data-theme="light"] .prose-minus tbody tr:hover td {
+  background: rgba(24, 24, 27, 0.025);
+}
+.prose-minus th {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 0.78rem;
+}
+[data-theme="light"] .prose-minus th {
+  background: rgba(24, 24, 27, 0.04);
+}
+.prose-minus td {
+  color: var(--text-secondary);
+}
+.prose-minus a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.prose-minus hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.25rem 0;
+}
+
+/* Camsı sohbet & yazışma bileşenleri (RAM dostu: nested backdrop-filter olmadan parlak katmanlı yüzey) */
+.glass-user-bubble {
+  background: linear-gradient(
+    145deg,
+    rgba(91, 124, 250, 0.22) 0%,
+    rgba(48, 56, 86, 0.66) 45%,
+    rgba(28, 30, 42, 0.88) 100%
+  );
+  border: 1px solid rgba(133, 160, 255, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 8px 22px -8px rgba(0, 0, 0, 0.42);
+}
+[data-theme="light"] .glass-user-bubble {
+  background: linear-gradient(
+    145deg,
+    rgba(59, 91, 219, 0.13) 0%,
+    rgba(255, 255, 255, 0.94) 65%,
+    rgba(244, 246, 255, 0.92) 100%
+  );
+  border: 1px solid rgba(59, 91, 219, 0.24);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 6px 18px -8px rgba(59, 91, 219, 0.13);
+}
+
+.glass-reasoning-card {
+  background: linear-gradient(
+    160deg,
+    rgba(240, 180, 76, 0.095) 0%,
+    rgba(26, 26, 33, 0.86) 42%,
+    rgba(18, 19, 25, 0.84) 100%
+  );
+  border: 1px solid rgba(240, 180, 76, 0.26);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 224, 160, 0.12),
+    0 6px 18px -8px rgba(0, 0, 0, 0.36);
+}
+[data-theme="light"] .glass-reasoning-card {
+  background: linear-gradient(
+    160deg,
+    rgba(200, 132, 22, 0.095) 0%,
+    rgba(255, 255, 255, 0.93) 55%,
+    rgba(250, 248, 244, 0.90) 100%
+  );
+  border: 1px solid rgba(200, 132, 22, 0.25);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 4px 14px -6px rgba(200, 132, 22, 0.10);
+}
+
+.glass-tool-card {
+  background: linear-gradient(
+    160deg,
+    rgba(32, 34, 44, 0.88) 0%,
+    rgba(20, 21, 28, 0.84) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 6px 18px -8px rgba(0, 0, 0, 0.36);
+}
+[data-theme="light"] .glass-tool-card {
+  background: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.94) 0%,
+    rgba(246, 245, 242, 0.90) 100%
+  );
+  border: 1px solid rgba(24, 24, 27, 0.11);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 4px 14px -6px rgba(24, 24, 27, 0.08);
+}
+
+.glass-code-block {
+  background: linear-gradient(
+    170deg,
+    rgba(17, 18, 24, 0.94) 0%,
+    rgba(12, 13, 18, 0.96) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 8px 24px -10px rgba(0, 0, 0, 0.5);
+}
+[data-theme="light"] .glass-code-block {
+  background: linear-gradient(
+    170deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(246, 245, 242, 0.93) 100%
+  );
+  border: 1px solid rgba(24, 24, 27, 0.11);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 8px 20px -10px rgba(24, 24, 27, 0.1);
+}
+.glass-code-header {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.065) 0%,
+    rgba(255, 255, 255, 0.025) 100%
+  );
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+[data-theme="light"] .glass-code-header {
+  background: linear-gradient(
+    180deg,
+    rgba(24, 24, 27, 0.04) 0%,
+    rgba(24, 24, 27, 0.015) 100%
+  );
+  border-bottom: 1px solid rgba(24, 24, 27, 0.08);
+}
+
+.glass-metrics-bar {
+  background: linear-gradient(180deg, rgba(30, 32, 42, 0.86) 0%, rgba(22, 23, 30, 0.82) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+[data-theme="light"] .glass-metrics-bar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(247, 246, 242, 0.86) 100%);
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  box-shadow: inset 0 1px 0 #ffffff;
+}
+
+.glass-action-pill {
+  background: linear-gradient(180deg, rgba(34, 35, 45, 0.90) 0%, rgba(22, 23, 30, 0.86) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 4px 12px -4px rgba(0, 0, 0, 0.4);
+}
+[data-theme="light"] .glass-action-pill {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.95) 0%, rgba(247, 246, 242, 0.90) 100%);
+  border: 1px solid rgba(24, 24, 27, 0.11);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 4px 12px -4px rgba(24, 24, 27, 0.1);
+}
+
+/* Uzun listelerde ekran dışı satırların layout/paint maliyetini atla */
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}

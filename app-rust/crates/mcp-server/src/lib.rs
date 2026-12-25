@@ -1,0 +1,396 @@
+//! Jarvis MCP Sunucu Modu (`minus-mcp-server`) & Gelişmiş MCP İzin Matrisi:
+//! - JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) ile hafıza, RAG ve notları dış MCP istemcilerine açar
+//! - `${NAME}`, `${NAME:-default}`, `${env:NAME}` ortam değişkeni çözümleme
+//! - İzin Matrisi (`AskBeforeChanges` / `AlwaysAsk` / `AlwaysAllow`): yıkıcı ön ekler (`send_`, `create_`, `delete_`, `remove_`, `write_`) `readOnly` işaretini ezer!
+//! - Çoklu-IDE MCP yapılandırma içe aktarıcı (`claude mcp add ...` veya JSON)
+
+pub mod importer;
+pub use importer::{import_mcp_config, run_mcp_stdio_loop};
+
+use minus_memory::{
+    add_memory, build_session_start_context, list_memories, list_notes, list_skills,
+    query_memory_edges, read_note, upsert_memory_edge, LibraryStore,
+};
+use minus_rag::RagStore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{env, path::Path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPermissionMode {
+    AskBeforeChanges,
+    AlwaysAsk,
+    AlwaysAllow,
+}
+
+const DESTRUCTIVE_PREFIXES: &[&str] = &[
+    "send_", "create_", "delete_", "remove_", "write_", "update_", "exec_", "run_", "post_",
+];
+
+/// Yıkıcı ön ekli araçlar `readOnly: true` olarak beyan edilse bile onay gerektirir.
+pub fn requires_user_approval(
+    mode: McpPermissionMode,
+    tool_name: &str,
+    declared_read_only: bool,
+) -> bool {
+    let low = tool_name.to_ascii_lowercase();
+    let is_destructive = DESTRUCTIVE_PREFIXES.iter().any(|p| low.starts_with(p));
+    match mode {
+        McpPermissionMode::AlwaysAllow => false,
+        McpPermissionMode::AlwaysAsk => true,
+        McpPermissionMode::AskBeforeChanges => is_destructive || !declared_read_only,
+    }
+}
+
+/// `${NAME}`, `${NAME:-default}` ve `${env:NAME}` kalıplarını çözümler.
+pub fn expand_env_placeholders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let expr = &after[..end];
+        let val = if let Some(name) = expr.strip_prefix("env:") {
+            env::var(name).unwrap_or_default()
+        } else if let Some((name, def)) = expr.split_once(":-") {
+            env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| def.to_string())
+        } else {
+            env::var(expr).unwrap_or_default()
+        };
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// JSON-RPC 2.0 MCP isteğini (araçlar + geriye dönük uyumlu) işler.
+pub fn handle_mcp_jsonrpc(
+    req: &Value,
+    memory_db: &Path,
+    notes_dir: &Path,
+    rag: &RagStore,
+) -> Value {
+    let data_dir = memory_db.parent().and_then(|p| p.parent()).unwrap_or(notes_dir);
+    let skills_dir = data_dir.join("skills");
+    handle_mcp_jsonrpc_full(req, data_dir, memory_db, notes_dir, &skills_dir, rag)
+}
+
+/// MCP 2026-07-28 tam özellikli JSON-RPC 2.0 işleyici (`tools`, `resources`, `prompts`, bi-temporal graph).
+pub fn handle_mcp_jsonrpc_full(
+    req: &Value,
+    data_dir: &Path,
+    memory_db: &Path,
+    notes_dir: &Path,
+    skills_dir: &Path,
+    rag: &RagStore,
+) -> Value {
+    let id = req.get("id").cloned().unwrap_or(json!(1));
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2026-07-28",
+                "serverInfo": { "name": "minus-mcp", "version": "0.2.0" },
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
+                }
+            }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "resources/list" => {
+            let mut resources = vec![json!({
+                "uri": "jarvis://memory/summary",
+                "name": "Jarvis Çekirdek Hafıza Özeti",
+                "mimeType": "text/markdown"
+            })];
+            for n in list_notes(notes_dir) {
+                if let Some(name) = n.get("name").and_then(|v| v.as_str()) {
+                    resources.push(json!({
+                        "uri": format!("jarvis://notes/{name}"),
+                        "name": format!("Not: {name}"),
+                        "mimeType": "text/markdown"
+                    }));
+                }
+            }
+            for s in list_skills(skills_dir) {
+                if let Some(name) = s.get("name").and_then(|v| v.as_str()) {
+                    resources.push(json!({
+                        "uri": format!("jarvis://skills/{name}"),
+                        "name": format!("Beceri: {name}"),
+                        "mimeType": "text/markdown"
+                    }));
+                }
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": resources }
+            })
+        }
+        "resources/read" => {
+            let uri = req.pointer("/params/uri").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let text_res = if uri == "jarvis://memory/summary" {
+                Ok(build_session_start_context(memory_db))
+            } else if let Some(name) = uri.strip_prefix("jarvis://notes/") {
+                read_note(notes_dir, name).map_err(|e| e.to_string())
+            } else if let Some(name) = uri.strip_prefix("jarvis://skills/") {
+                match minus_core::safe_resolve_under(skills_dir, name) {
+                    Some(dir) => std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string()),
+                    None => Err("Geçersiz beceri URI".to_string()),
+                }
+            } else {
+                Err(format!("Desteklenmeyen resource URI: {uri}"))
+            };
+            match text_res {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
+                    }
+                }),
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32002, "message": msg }
+                }),
+            }
+        }
+        "prompts/list" => {
+            let mut prompts: Vec<Value> = Vec::new();
+            let lib = LibraryStore::new(data_dir);
+            for tpl in lib.list_templates() {
+                let title = tpl.get("title").and_then(|v| v.as_str()).unwrap_or("template");
+                let cat = tpl.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
+                prompts.push(json!({
+                    "name": format!("template:{title}"),
+                    "description": format!("Jarvis şablonu ({cat})")
+                }));
+            }
+            for s in list_skills(skills_dir) {
+                if let Some(name) = s.get("name").and_then(|v| v.as_str()) {
+                    prompts.push(json!({
+                        "name": format!("skill:{name}"),
+                        "description": format!("Jarvis becerisi: {name}")
+                    }));
+                }
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": prompts }
+            })
+        }
+        "prompts/get" => {
+            let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let found = if let Some(title) = name.strip_prefix("template:") {
+                let lib = LibraryStore::new(data_dir);
+                lib.list_templates()
+                    .into_iter()
+                    .find(|t| t.get("title").and_then(|v| v.as_str()) == Some(title))
+                    .and_then(|t| t.get("content").and_then(|v| v.as_str()).map(String::from))
+                    .map(|c| (format!("Şablon: {title}"), c))
+            } else if let Some(sname) = name.strip_prefix("skill:") {
+                minus_core::safe_resolve_under(skills_dir, sname)
+                    .and_then(|dir| std::fs::read_to_string(dir.join("SKILL.md")).ok())
+                    .map(|c| (format!("Beceri: {sname}"), c))
+            } else {
+                None
+            };
+            match found {
+                Some((desc, text)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "description": desc,
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": text }
+                        }]
+                    }
+                }),
+                None => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("Prompt bulunamadı: {name}") }
+                }),
+            }
+        }
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "rag_search",
+                        "description": "Jarvis hibrit vektör + BM25 RAG deposunda arama yapar.",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" },
+                                "limit": { "type": "integer" }
+                            },
+                            "required": ["query"]
+                        }
+                    },
+                    {
+                        "name": "memory_search",
+                        "description": "Jarvis SQLite hafızasında arama yapar.",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "query": { "type": "string" } }
+                        }
+                    },
+                    {
+                        "name": "memory_add",
+                        "description": "Jarvis SQLite hafızasına tekilleştirilmiş kayıt ekler.",
+                        "annotations": { "readOnlyHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "category": { "type": "string" },
+                                "keywords": { "type": "string" },
+                                "importance": { "type": "number" }
+                            },
+                            "required": ["content"]
+                        }
+                    },
+                    {
+                        "name": "memory_graph_add",
+                        "description": "Çift-zamanlı bilgi grafına ilişki ekler; çelişen eski ilişkiyi superseded işaretler.",
+                        "annotations": { "readOnlyHint": false },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "subject": { "type": "string" },
+                                "predicate": { "type": "string" },
+                                "object": { "type": "string" },
+                                "confidence": { "type": "number" }
+                            },
+                            "required": ["subject", "predicate", "object"]
+                        }
+                    },
+                    {
+                        "name": "memory_graph_query",
+                        "description": "Çift-zamanlı bilgi grafında aktif (veya geçmiş dahil) ilişkileri arar.",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" },
+                                "include_history": { "type": "boolean" },
+                                "limit": { "type": "integer" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "notes_list",
+                        "description": "Jarvis notlarını listeler.",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "note_read",
+                        "description": "Belirtilen Jarvis notunu okur.",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" } },
+                            "required": ["name"]
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = req.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let result_val = match name {
+                "rag_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                    json!(rag.search_hybrid(q, None, lim))
+                }
+                "memory_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    json!(list_memories(memory_db, q, "", 20))
+                }
+                "memory_add" => {
+                    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if content.is_empty() {
+                        json!({ "error": "content gerekli" })
+                    } else {
+                        let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
+                        let keywords = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
+                        let importance = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.7);
+                        match add_memory(memory_db, content, category, keywords, importance) {
+                            Ok(id) => json!({ "ok": true, "id": id }),
+                            Err(e) => json!({ "error": e }),
+                        }
+                    }
+                }
+                "memory_graph_add" => {
+                    let s = args.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                    let p = args.get("predicate").and_then(|v| v.as_str()).unwrap_or("");
+                    let o = args.get("object").and_then(|v| v.as_str()).unwrap_or("");
+                    let conf = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85);
+                    match upsert_memory_edge(memory_db, s, p, o, conf) {
+                        Ok((id, superseded)) => json!({ "ok": true, "id": id, "superseded": superseded }),
+                        Err(e) => json!({ "error": e }),
+                    }
+                }
+                "memory_graph_query" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let hist = args.get("include_history").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                    json!(query_memory_edges(memory_db, q, hist, lim))
+                }
+                "notes_list" => json!(list_notes(notes_dir)),
+                "note_read" => {
+                    let n = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    match read_note(notes_dir, n) {
+                        Ok(txt) => json!({ "name": n, "content": txt }),
+                        Err(e) => json!({ "error": e }),
+                    }
+                }
+                other => json!({ "error": format!("Bilinmeyen MCP aracı: {other}") }),
+            };
+            let is_err = result_val.get("error").is_some();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&result_val).unwrap_or_default() }],
+                    "isError": is_err
+                }
+            })
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Bilinmeyen metod: {other}") }
+        }),
+    }
+}
+
+/// `mcp_servers.db` — dış MCP sunucu profilleri ve izin politikaları deposu.
+pub mod registry;
+pub use registry::McpRegistryStore;

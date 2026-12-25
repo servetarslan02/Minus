@@ -1,0 +1,446 @@
+use crate::model_scan::{
+    collect_files_recursive, detect_quant_from_name, find_hf_hub_dir, parse_gguf_shard_name, round2,
+};
+use crate::sys_stats::{
+    query_cpu_stats, query_disk_stats, query_gpu_stats_cached, query_system_ram,
+};
+use axum::{
+    body::Body,
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use minus_agent::{
+    clear_old_tool_results, estimate_messages_tokens, estimate_tokens, extract_healed_tool_calls,
+    generate_summary_via_llm, heal_tool_arguments, is_read_only_tool, load_instruction_files,
+    micro_compact_tool_results, needs_compaction, offload_large_tool_output, pipe_job_response,
+    send_llama_chat_stream, start_agent_api, start_llama_server, stop_agent_api, stop_llama_server,
+    trim_head_tail, AppState, GenerationRunStore, LiveMetrics, PrefixStablePrompt, RepetitionGuard,
+    StreamJob, StreamJobInner, ThinkingStreamSplitter,
+};
+use minus_engine::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
+use minus_rag::{
+    chunk_text_smart, fetch_embeddings_smart, find_local_embedding_gguf, start_embedding_server,
+    RagStore, DEFAULT_EMBED_PORT,
+};
+use minus_scheduler::tick_due_tasks;
+use minus_mcp_server::McpRegistryStore;
+use minus_core::{
+    find_available_port, find_blocking_pid_windows, now_ms, parse_ini_sections, port_open,
+    read_active_model_from_yaml, safe_resolve_under, write_ini_sections, AppPaths, PidLock,
+    ProcessSupervisor,
+};
+use minus_memory::{
+    add_memory, backup_memory_db, build_auto_context, build_prompt_context,
+    build_prompt_context_hybrid, build_session_start_context, build_skill_catalog,
+    clean_old_images, delete_memory, delete_skill, list_memories, list_notes, list_skills,
+    load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
+    retention_clean_sessions, resolve_skill_mentions, save_global_summary, save_note, save_skill,
+    save_web_metrics, supersede_memory, upsert_memory_edge, with_db_write,
+};
+use minus_tools::{
+    audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client,
+    read_text_file_safe, screen_capture, screen_policy, search_tools_with_root, todos, tool_cache,
+    unity_bridge, web_search, write_text_file_safe,
+};
+use reqwest::Client;
+use rusqlite::params;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Notify;
+use tower_http::cors::CorsLayer;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
+
+
+mod agent_mcp_bridge;
+mod agent_schema;
+mod agent_tools_exec;
+mod bg_jobs;
+mod chat;
+mod config_api;
+mod ops_api;
+mod routes;
+mod skills_api;
+mod tools_fs;
+mod tools_memory;
+mod workspace_api;
+mod lifecycle;
+mod memory_api;
+mod models;
+mod models_cfg;
+mod sessions;
+mod sessions_ops;
+mod slots;
+mod status;
+mod tools_cache_api;
+mod tools_dispatch;
+
+use agent_mcp_bridge::*;
+use agent_schema::*;
+use bg_jobs::*;
+use agent_tools_exec::*;
+use chat::*;
+use config_api::*;
+use ops_api::*;
+use routes::build_api_router;
+use skills_api::*;
+use tools_fs::*;
+use tools_memory::*;
+use workspace_api::*;
+pub use lifecycle::shutdown_all_processes;
+use lifecycle::{hiz_child_slot, pid_lock_slot, supervisor_slot};
+use memory_api::*;
+use models::*;
+use models_cfg::*;
+use sessions::*;
+use sessions_ops::*;
+use slots::*;
+use status::*;
+use tools_cache_api::*;
+use tools_dispatch::*;
+
+async fn api_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if port_open(state.paths.strata_port) {
+        if let Some(m) = fetch_strata_monitor_json_fresh(&state.http, state.paths.strata_port, false).await {
+            return Json(m);
+        }
+        if let Some(m) = fetch_strata_metrics_json(&state.http).await {
+            return Json(m);
+        }
+    }
+    let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Json(json!({
+        "totals": {
+            "prompt_tokens": lm.prompt_tokens,
+            "output_tokens": lm.output_tokens,
+            "prompt_ms": lm.prompt_ms,
+            "decode_ms": lm.decode_ms
+        },
+        "active": lm.active,
+        "phase": lm.phase,
+        "prompt_tokens_seconds": lm.prompt_tps,
+        "predicted_tokens_seconds": lm.decode_tps
+    }))
+}
+
+pub fn start_backend_thread() -> String {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .max_blocking_threads(8)
+            .enable_all()
+            .build()
+            .expect("Tokio runtime baslatilamadi");
+        rt.block_on(async move {
+            let paths = AppPaths::from_env();
+            let http = Client::builder()
+                .pool_max_idle_per_host(8)
+                .build()
+                .expect("reqwest client olusturulamadi");
+
+            let supervisor = ProcessSupervisor::new();
+            if let Ok(mut skg) = crate::v4::system::global_self_kill_guard().lock() {
+                for port in [paths.llama_port, paths.strata_port] {
+                    if let Some(pid) = minus_core::find_blocking_pid_windows(port) {
+                        skg.protect_pid(pid);
+                    }
+                }
+            }
+            if let Ok(mut slot) = supervisor_slot().lock() {
+                *slot = Some(supervisor.clone());
+            }
+            if let Ok(lock) = PidLock::acquire(&paths.logs_dir.join("minus.pid")) {
+                if let Ok(mut pl) = pid_lock_slot().lock() {
+                    *pl = Some(lock);
+                }
+            }
+
+            if paths.arac_index_db.exists() {
+                let _ = with_db_write(&paths.arac_index_db, |c| {
+                    let _ = c.execute("DELETE FROM araclar WHERE ns = 'ekran'", []);
+                    Ok(())
+                });
+            }
+
+            let state = Arc::new(AppState {
+                paths: paths.clone(),
+                http,
+                metrics_lock: Mutex::new(()),
+                supervisor,
+                agent_proc: Mutex::new(None),
+                llama_proc: Mutex::new(None),
+                active_streams: Mutex::new(HashMap::new()),
+                live_metrics: Mutex::new(LiveMetrics::default()),
+            });
+
+            // docker-agent.exe (18090) artık varsayılan olarak otomatik başlatılmıyor; yalnızca JARVIS_WEB_AUTO_AGENT=1 ise açılır.
+            if env::var("JARVIS_WEB_AUTO_AGENT").unwrap_or_default() == "1" {
+                let st = state.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let _ = start_agent_api(&st);
+                });
+            }
+
+            let hiz_paths = state.paths.clone();
+
+            // Yerel GGUF embedding sunucusu varsayılan olarak kapalıdır (CPU/RAM tasarrufu);
+            // yalnızca JARVIS_AUTO_EMBED=1 ile veya arayüzden manuel başlatıldığında açılır.
+            if env::var("JARVIS_AUTO_EMBED").unwrap_or_default() == "1" {
+                let st_emb = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        start_embedding_server(&st_emb.paths, &st_emb.supervisor)
+                    })
+                    .await;
+                });
+            }
+
+            if env::var("JARVIS_WEB_NO_AUTO_LLAMA").unwrap_or_default() != "1" {
+                let st_auto = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let (active_model, _, _) =
+                        read_active_model_from_yaml(&st_auto.paths.qwen_yaml);
+                    let active_low = active_model.to_ascii_lowercase();
+                    let yaml_raw = fs::read_to_string(&st_auto.paths.qwen_yaml).unwrap_or_default();
+                    let mut yaml_provider = String::new();
+                    {
+                        let mut in_models = false;
+                        let mut in_active = false;
+                        for line in yaml_raw.lines() {
+                            let trim = line.trim();
+                            if trim.is_empty() || trim.starts_with('#') {
+                                continue;
+                            }
+                            if !line.starts_with(' ') && !line.starts_with('\t') {
+                                in_models = trim.starts_with("models:");
+                                in_active = false;
+                                continue;
+                            }
+                            if !in_models {
+                                continue;
+                            }
+                            let indent = line.len() - line.trim_start().len();
+                            if indent == 2 && trim.ends_with(':') {
+                                let key = trim.trim_end_matches(':').trim().trim_matches('"').trim_matches('\'');
+                                in_active = key.eq_ignore_ascii_case(&active_model);
+                                continue;
+                            }
+                            if in_active && trim.starts_with("provider:") {
+                                yaml_provider = trim["provider:".len()..]
+                                    .trim()
+                                    .trim_matches('"')
+                                    .trim_matches('\'')
+                                    .to_ascii_lowercase();
+                                break;
+                            }
+                        }
+                    }
+                    let ini_raw = fs::read_to_string(&st_auto.paths.modeller_ini).unwrap_or_default();
+                    let ini_sections = parse_ini_sections(&ini_raw);
+                    let active_ini_model_path = ini_sections
+                        .iter()
+                        .find(|(sec, _)| sec.eq_ignore_ascii_case(&active_model))
+                        .and_then(|(_, kv)| kv.get("model"))
+                        .map(|s| s.to_ascii_lowercase().replace('/', "\\"))
+                        .unwrap_or_default();
+                    let ini_points_to_strata_dir = active_ini_model_path.contains("\\hub\\models\\")
+                        || active_ini_model_path.starts_with("http://127.0.0.1:47831");
+                    let is_llama_ini = !ini_points_to_strata_dir
+                        && ini_sections.iter().any(|(sec, _)| {
+                            sec != "*"
+                                && !sec.eq_ignore_ascii_case("strata")
+                                && !sec.eq_ignore_ascii_case("global")
+                                && sec.eq_ignore_ascii_case(&active_model)
+                        });
+                    let is_strata_model = yaml_provider == "strata"
+                        || ini_points_to_strata_dir
+                        || (!is_llama_ini
+                            && (active_low.contains("strata")
+                                || active_low.contains("gsq-rco")
+                                || active_low.contains("abliterated")
+                                || active_low.is_empty()));
+
+                    let log_dir = st_auto.paths.logs_dir.clone();
+                    let _ = fs::create_dir_all(&log_dir);
+                    let log_file = log_dir.join("strata-headless.log");
+                    let append_log = |msg: &str| {
+                        use std::io::Write;
+                        if let Ok(mut f) = fs::File::options().create(true).append(true).open(&log_file) {
+                            let _ = writeln!(f, "{}", msg);
+                        }
+                    };
+                    append_log(&format!(
+                        "[auto-start] active_model='{}' yaml_provider='{}' ini_strata_dir={} is_llama_ini={} is_strata_model={}",
+                        active_model, yaml_provider, ini_points_to_strata_dir, is_llama_ini, is_strata_model
+                    ));
+
+                    if is_strata_model {
+                        let s = st_auto.clone();
+                        let log_file_bg = log_file.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            use std::io::Write;
+                            let write_log = |msg: &str| {
+                                if let Ok(mut f) = fs::File::options()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&log_file_bg)
+                                {
+                                    let _ = writeln!(f, "{}", msg);
+                                }
+                            };
+
+                            if port_open(s.paths.strata_port) {
+                                write_log(&format!(
+                                    "[strata] port {} acik, dogrudan baglaniliyor.",
+                                    s.paths.strata_port
+                                ));
+                            } else {
+                                write_log(&format!(
+                                    "[strata] port {} kapali; headless baslatma devre disi. Strata acildiginda dogrudan baglanilacak.",
+                                    s.paths.strata_port
+                                ));
+                            }
+                        })
+                        .await;
+                    } else {
+                        let _ = tokio::task::spawn_blocking({
+                            let s = st_auto.clone();
+                            move || start_llama_server(&s)
+                        })
+                        .await;
+                        if port_open(st_auto.paths.llama_port) && !active_model.is_empty() {
+                            let _ = st_auto
+                                .http
+                                .post(format!("{}/models/load", st_auto.paths.llama_base()))
+                                .json(&json!({ "model": active_model }))
+                                .timeout(Duration::from_secs(180))
+                                .send()
+                                .await;
+                        }
+                    }
+                });
+            }
+
+            // Arka plan cron + otomatik disk/WAL/log/temp bakım döngüsü
+            {
+                let cron_paths = state.paths.clone();
+                let cron_data_dir = state.paths.data_dir.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let init_paths = cron_paths.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::v4::system::run_auto_maintenance(&init_paths)
+                    })
+                    .await;
+
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    let mut tick_count: u64 = 0;
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        tick_count += 1;
+                        let adm = crate::v4::engine::global_admission().clone();
+                        if adm.should_preempt_low() {
+                            continue;
+                        }
+                        let _permit = adm.acquire_low().await;
+                        let dir = cron_data_dir.clone();
+                        let m_paths = cron_paths.clone();
+                        let run_maint = tick_count % 360 == 0;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if run_maint {
+                                let _ = crate::v4::system::run_auto_maintenance(&m_paths);
+                            }
+                            tick_due_tasks(&dir, |task| {
+                                if task.action_kind == "rag_sync" {
+                                    let root = serde_json::from_str::<Value>(&task.payload_json)
+                                        .ok()
+                                        .and_then(|v| v.get("root").and_then(|r| r.as_str()).map(String::from))
+                                        .unwrap_or_else(|| dir.join("notlar").to_string_lossy().to_string());
+                                    let rag = RagStore::new(&dir);
+                                    let res = rag.sync_folder(&PathBuf::from(root))?;
+                                    Ok(res.to_string())
+                                } else {
+                                    Ok(format!("Tetiklendi: {} ({})", task.name, task.action_kind))
+                                }
+                            });
+                        })
+                        .await;
+                    }
+                });
+            }
+
+            let app = build_api_router(state);
+
+            let chosen_port = find_available_port(hiz_paths.web_port, 50).unwrap_or(0);
+            if chosen_port != hiz_paths.web_port {
+                let blocker = find_blocking_pid_windows(hiz_paths.web_port);
+                eprintln!(
+                    "[minus] tercih edilen port {} dolu (engelleyen PID: {:?}), yedek port {} kullaniliyor.",
+                    hiz_paths.web_port, blocker, chosen_port
+                );
+            }
+            let bind_addr = format!("127.0.0.1:{chosen_port}");
+            let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+                Ok(l) => l,
+                Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("Yerel port baglanamadi"),
+            };
+            let port = listener.local_addr().expect("Port okunamadi").port();
+            if env::var("JARVIS_AUTO_HIZ").unwrap_or_default() == "1" {
+                let p_clone = hiz_paths.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let hiz_exe = p_clone.root.join("qwen4-hiz-rust.exe");
+                    if hiz_exe.exists() {
+                        let log_file = p_clone.logs_dir.join("strata-server.log");
+                        let target_port = if port_open(p_clone.strata_port) {
+                            p_clone.strata_port
+                        } else {
+                            port
+                        };
+                        let parent_pid = std::process::id().to_string();
+                        if let Ok(child) = Command::new(&hiz_exe)
+                            .args([
+                                "--port",
+                                &target_port.to_string(),
+                                "--parent-pid",
+                                &parent_pid,
+                                &log_file.to_string_lossy(),
+                            ])
+                            .current_dir(&p_clone.root)
+                            .spawn()
+                        {
+                            if let Ok(mut guard) = hiz_child_slot().lock() {
+                                *guard = Some(child);
+                            }
+                        }
+                    }
+                });
+            }
+            let _ = tx.send(format!("http://127.0.0.1:{port}/"));
+            let _ = axum::serve(listener, app).await;
+        });
+    });
+    rx.recv().expect("Backend baslatilamadi")
+}
+
+#[cfg(test)]
+mod tests;

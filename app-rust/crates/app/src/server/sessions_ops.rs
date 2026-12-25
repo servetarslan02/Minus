@@ -1,0 +1,260 @@
+use super::*;
+pub(super) async fn api_stream_reattach(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+) -> Response {
+    let maybe_job = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned();
+    match maybe_job {
+        Some(job) if !job.inner.lock().unwrap_or_else(|e| e.into_inner()).done => pipe_job_response(job),
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+pub(super) async fn api_stop_stream(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+) -> Json<Value> {
+    let maybe_job = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned();
+    if let Some(job) = maybe_job {
+        job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
+        job.notify.notify_waiters();
+        return Json(json!({ "ok": true, "cancelled": true }));
+    }
+    Json(json!({ "ok": true, "cancelled": false }))
+}
+
+pub(super) async fn api_star_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let starred = body.get("starred").and_then(|v| v.as_bool()).unwrap_or(true);
+    let _ = with_db_write(&state.paths.session_db, |conn| {
+        conn.execute(
+            "UPDATE sessions SET starred = ?1 WHERE id = ?2",
+            params![if starred { 1 } else { 0 }, sid],
+        )
+    });
+    Json(json!({ "ok": true, "starred": starred }))
+}
+
+pub(super) async fn api_rename_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if title.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Başlık boş olamaz" }))).into_response();
+    }
+    let clipped: String = title.chars().take(160).collect();
+    let _ = with_db_write(&state.paths.session_db, |conn| {
+        conn.execute(
+            "UPDATE sessions SET title = ?1 WHERE id = ?2",
+            params![clipped, sid],
+        )
+    });
+    Json(json!({ "ok": true, "title": clipped })).into_response()
+}
+
+pub(super) async fn api_truncate_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(job) = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned() {
+        job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
+        job.notify.notify_waiters();
+    }
+    if !state.paths.session_db.exists() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "web-session.db bulunamadı" }))).into_response();
+    }
+    let include_user = body.get("include_user").and_then(|v| v.as_bool()).unwrap_or(true);
+    let init_target_pos = body.get("position").and_then(|v| v.as_i64());
+    let uidx_opt = body.get("user_turn_index").and_then(|v| v.as_i64());
+
+    let outcome = with_db_write(&state.paths.session_db, |conn| {
+        let mut target_pos = init_target_pos;
+        if target_pos.is_none() {
+            if let Some(uidx) = uidx_opt {
+                let mut user_positions = Vec::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT position, message_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![sid], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                    }) {
+                        for row in rows.flatten() {
+                            if let Some(raw) = row.1 {
+                                if let Ok(m) = serde_json::from_str::<Value>(&raw) {
+                                    if m.get("role").and_then(|v| v.as_str()) == Some("user")
+                                        && (m
+                                            .get("content")
+                                            .map(|v| match v {
+                                                Value::String(s) => !s.is_empty(),
+                                                Value::Array(a) => !a.is_empty(),
+                                                _ => false,
+                                            })
+                                            .unwrap_or(false)
+                                            || m.get("multi_content").is_some())
+                                    {
+                                        user_positions.push(row.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if uidx >= 0 && (uidx as usize) < user_positions.len() {
+                    target_pos = Some(if include_user {
+                        user_positions[uidx as usize]
+                    } else {
+                        user_positions[uidx as usize] + 1
+                    });
+                } else if uidx >= 0 {
+                    // Mesaj henüz DB'ye yazılmamışsa (örn. iptal/hata sonrası Tekrarla),
+                    // zaten silinecek satır yoktur; mevcut durumu koruyup başarıyla dön.
+                    target_pos = Some(i64::MAX);
+                }
+            }
+        }
+
+        let Some(tpos) = target_pos else {
+            return Ok(None);
+        };
+
+        let deleted = if tpos == i64::MAX {
+            0
+        } else {
+            conn.execute(
+                "DELETE FROM session_items WHERE session_id = ?1 AND position >= ?2",
+                params![sid, tpos],
+            )?
+        };
+
+        let mut rem_assistant = 0usize;
+        let mut new_ctx = 0i64;
+        let mut remaining = 0usize;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT message_json, usage_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![sid], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    remaining += 1;
+                    if let Some(u_raw) = row.1 {
+                        if let Ok(lu) = serde_json::from_str::<Value>(&u_raw) {
+                            let cv = lu
+                                .get("context_length")
+                                .or_else(|| lu.get("input_tokens"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            if cv > 0 {
+                                new_ctx = cv;
+                            }
+                        }
+                    }
+                    if let Some(m_raw) = row.0 {
+                        if let Ok(m) = serde_json::from_str::<Value>(&m_raw) {
+                            if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                                rem_assistant += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Some((deleted, remaining, new_ctx, rem_assistant)))
+    });
+
+    let (deleted, remaining, new_ctx, rem_assistant) = match outcome {
+        Ok(Some(res)) => res,
+        Ok(None) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçerli position veya user_turn_index gerekli" }))).into_response();
+        }
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Veritabanı açılamadı" }))).into_response();
+        }
+    };
+
+    {
+        let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut metrics = load_web_metrics(&state.paths.web_metrics_json);
+        if let Some(entry) = metrics.get_mut(&sid).and_then(|v| v.as_object_mut()) {
+            if let Some(turns) = entry.get_mut("turns").and_then(|v| v.as_array_mut()) {
+                turns.truncate(rem_assistant);
+            }
+            entry.insert("context_len".to_string(), json!(new_ctx));
+            save_web_metrics(&state.paths.web_metrics_json, &metrics);
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "remaining": remaining,
+        "context_len": new_ctx,
+        "assistant_turns": rem_assistant
+    }))
+    .into_response()
+}
+
+pub(super) async fn api_session_metrics(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let turn_index = body.get("turn_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let meta = body
+        .get("meta")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let ctx_len = {
+        let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = load_web_metrics(&state.paths.web_metrics_json);
+        let entry = all
+            .entry(sid)
+            .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
+        if let Some(obj) = entry.as_object_mut() {
+            if !obj.contains_key("turns") || !obj["turns"].is_array() {
+                obj.insert("turns".into(), json!([]));
+            }
+            if let Some(turns) = obj.get_mut("turns").and_then(|v| v.as_array_mut()) {
+                if let Some(ti) = turn_index {
+                    if ti <= 10_000 {
+                        while turns.len() <= ti {
+                            turns.push(json!({}));
+                        }
+                        let mut merged = turns[ti].as_object().cloned().unwrap_or_default();
+                        for (k, v) in &meta {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                        turns[ti] = Value::Object(merged);
+                    }
+                } else {
+                    turns.push(Value::Object(meta.clone()));
+                }
+            }
+            let cl = meta
+                .get("contextLen")
+                .or_else(|| meta.get("inputTokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if cl > 0 {
+                obj.insert("context_len".into(), json!(cl));
+            }
+        }
+        let cl = entry.get("context_len").and_then(|v| v.as_i64()).unwrap_or(0);
+        save_web_metrics(&state.paths.web_metrics_json, &all);
+        cl
+    };
+    Json(json!({ "ok": true, "context_len": ctx_len }))
+}
+

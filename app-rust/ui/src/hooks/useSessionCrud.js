@@ -1,0 +1,333 @@
+import { api } from "../api.js";
+import { appendBlock, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
+
+export function useSessionCrud({
+  sessionId, setSessionId, sessions, setSessions,
+  messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
+  setTokenMeta, setStreaming, setEditingIdx, setEditDraft,
+  setRenamingId, setRenameDraft, setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
+  abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
+  resetTurnMetrics, loadSessions, sendMessageRef, toast, askConfirm, renameDraft,
+}) {
+  const newChat = () => {
+    if (streamingRef.current) {
+      abortRef.current?.abort();
+      if (activeSessionRef.current) {
+        api(`/api/sessions/${encodeURIComponent(activeSessionRef.current)}/stop`, {
+          method: "POST",
+        }).catch(() => {});
+      }
+      setStreaming(false);
+    }
+    resetTurnMetrics();
+    activeSessionRef.current = null;
+    setSessionId(null);
+    try {
+      localStorage.removeItem("minus-last-session");
+    } catch {}
+    setMessages([]);
+    setEditingIdx(null);
+    setEditDraft("");
+    setAttachUrl("");
+    setAttachedDocs([]);
+    setQueuedItems([]);
+    setAtOpen(false);
+    setTokenMeta("");
+    atBottomRef.current = true;
+    setTimeout(() => inputRef.current?.focus(), 40);
+  };
+
+  const openSession = async (id) => {
+    if (streamingRef.current && activeSessionRef.current !== id) {
+      abortRef.current?.abort();
+      setStreaming(false);
+    }
+    resetTurnMetrics();
+    activeSessionRef.current = id;
+    setSessionId(id);
+    try {
+      localStorage.setItem("minus-last-session", id);
+    } catch {}
+    setEditingIdx(null);
+    setEditDraft("");
+    setAttachUrl("");
+    setAttachedDocs([]);
+    setAtOpen(false);
+    setTokenMeta("");
+    api(`/api/queue/${encodeURIComponent(id)}`)
+      .then((q) => {
+        if (activeSessionRef.current === id) {
+          setQueuedItems(Array.isArray(q?.items) ? q.items : []);
+        }
+      })
+      .catch(() => {
+        if (activeSessionRef.current === id) setQueuedItems([]);
+      });
+    try {
+      const d = await api(`/api/sessions/${encodeURIComponent(id)}?limit=250`);
+      if (activeSessionRef.current !== id) return;
+      const savedTurns = Array.isArray(d.turn_metrics) ? d.turn_metrics : [];
+      const usedSavedIdx = new Set();
+      const parsed = [];
+      let lastCtx = Number(d.context_len || 0);
+      let assistantIdx = 0;
+
+      for (const item of d.messages || []) {
+        const u = item.usage;
+        if (u && typeof u === "object") {
+          const ctxVal = u.context_length || u.input_tokens || 0;
+          if (ctxVal > lastCtx) lastCtx = ctxVal;
+        }
+        const m = item.message;
+        if (!m) continue;
+
+        if (m.role === "user") {
+          let t = m.content || "";
+          if (!t && Array.isArray(m.multi_content)) {
+            t = m.multi_content.map((p) => (p.type === "text" ? p.text : "[Görsel]")).join("\n");
+          }
+          if (t) parsed.push({ role: "user", content: t, dbPosition: item.position });
+        } else if (m.role === "assistant") {
+          const prevMsg = parsed.length > 0 ? parsed[parsed.length - 1] : null;
+          const mergeIntoPrev = prevMsg && prevMsg.role === "assistant";
+          let blocks = mergeIntoPrev ? [...(prevMsg.blocks || [])] : [];
+          if (m.reasoning_content) {
+            blocks = appendBlock(blocks, "reasoning", m.reasoning_content);
+          }
+          if (m.content) {
+            blocks = appendBlock(blocks, "text", m.content);
+          }
+          for (const tc of m.tool_calls || []) {
+            blocks = upsertToolBlock(blocks, {
+              id: tc.id || "",
+              name: tc.function?.name || tc.id || "tool",
+              argsReplace:
+                typeof tc.function?.arguments === "string"
+                  ? tc.function.arguments
+                  : JSON.stringify(tc.function?.arguments || {}, null, 2),
+              done: false,
+            });
+          }
+          const usageMeta = u
+            ? {
+                inputTokens: u.input_tokens || 0,
+                outputTokens: u.output_tokens || 0,
+                contextLen: u.context_length || 0,
+                contextLimit: u.context_limit || 0,
+                cachedInput: u.last_message?.cached_input_tokens || 0,
+              }
+            : {};
+          // web_metrics.json'daki turn_index birleştirilmiş görünür asistan turunu sayar
+          // (assistantTurnIndex = startingList.filter(m => m.role === "assistant").length).
+          let savedMeta = {};
+          if (!mergeIntoPrev) {
+            const rawSaved = savedTurns[assistantIdx];
+            if (rawSaved && typeof rawSaved === "object" && Object.keys(rawSaved).length > 0) {
+              savedMeta = rawSaved;
+              usedSavedIdx.add(assistantIdx);
+            }
+            assistantIdx += 1;
+          }
+          const nextMeta = {
+            ...(mergeIntoPrev ? prevMsg.meta || {} : {}),
+            ...savedMeta,
+            ...Object.fromEntries(
+              Object.entries(usageMeta).filter(([, v]) => Number(v) > 0)
+            ),
+          };
+          if (mergeIntoPrev) {
+            parsed[parsed.length - 1] = {
+              ...prevMsg,
+              dbPosition: item.position,
+              blocks,
+              meta: nextMeta,
+            };
+          } else {
+            parsed.push({
+              role: "assistant",
+              dbPosition: item.position,
+              blocks,
+              meta: nextMeta,
+            });
+          }
+        } else if (
+          m.role === "tool" &&
+          parsed.length > 0 &&
+          parsed[parsed.length - 1].role === "assistant"
+        ) {
+          const last = parsed[parsed.length - 1];
+          const tm = m.tool_meta && typeof m.tool_meta === "object" ? m.tool_meta : {};
+          last.blocks = upsertToolBlock(last.blocks, {
+            id: m.tool_call_id || "",
+            name: m.name || "",
+            result: String(m.content || "").slice(0, 4000),
+            stdout: tm.stdout !== undefined ? String(tm.stdout).slice(0, 4000) : undefined,
+            stderr: tm.stderr !== undefined ? String(tm.stderr).slice(0, 4000) : undefined,
+            exitCode: tm.exit_code !== undefined ? tm.exit_code : undefined,
+            isError: tm.is_error !== undefined ? !!tm.is_error : undefined,
+            durationMs: tm.duration_ms !== undefined ? tm.duration_ms : undefined,
+            cached: tm.cached !== undefined ? !!tm.cached : undefined,
+            offloadedPath: tm.offloaded_path || "",
+            done: true,
+          });
+        }
+      }
+
+      if (parsed.length > 0) {
+        let lastAsstIdx = -1;
+        for (let i = parsed.length - 1; i >= 0; i--) {
+          if (parsed[i].role === "assistant") {
+            lastAsstIdx = i;
+            break;
+          }
+        }
+        if (lastAsstIdx >= 0) {
+          const lastMeta = parsed[lastAsstIdx].meta || {};
+          if (!lastMeta.durMs && !lastMeta.measuredWriteSpeed) {
+            for (let j = savedTurns.length - 1; j >= 0; j--) {
+              if (
+                !usedSavedIdx.has(j) &&
+                savedTurns[j] &&
+                typeof savedTurns[j] === "object" &&
+                Object.keys(savedTurns[j]).length > 0
+              ) {
+                parsed[lastAsstIdx] = {
+                  ...parsed[lastAsstIdx],
+                  meta: { ...savedTurns[j], ...lastMeta },
+                };
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      setMessages(parsed);
+      setLatestCheckpoint(d.latest_checkpoint || null);
+      setSessionCtxById((prev) => ({ ...prev, [id]: lastCtx }));
+      atBottomRef.current = true;
+
+      if (d.active_stream) {
+        const uText = String(d.stream_user_text || "").trim();
+        let base = [...parsed];
+        if (uText) {
+          let matchIdx = -1;
+          for (let i = base.length - 1; i >= 0; i--) {
+            if (base[i].role === "user" && String(base[i].content || "").trim() === uText) {
+              matchIdx = i;
+              break;
+            }
+          }
+          if (matchIdx >= 0) {
+            base = base.slice(0, matchIdx + 1);
+          } else {
+            base.push({ role: "user", content: uText });
+          }
+        } else if (base.length && base[base.length - 1].role === "assistant") {
+          base = base.slice(0, base.length - 1);
+        }
+        sendMessageRef.current(undefined, base, {
+          sid: id,
+          startTs: Number(d.stream_start_ts || Date.now()),
+          userText: uText,
+        });
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const deleteSession = async (id) => {
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      setSessionCtxById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      if (activeSessionRef.current === id || sessionId === id) newChat();
+      loadSessions();
+      toast("Sohbet silindi.", "ok");
+    } catch (e) {
+      toast(e.message || "Sohbet silinemedi.", "err");
+    }
+  };
+
+  const requestDeleteSession = async (s) => {
+    const ok = await askConfirm({
+      title: "Sohbeti Sil",
+      description: `"${s.title || "Yeni sohbet"}" sohbeti ve içindeki mesajlar kalıcı olarak silinecek.`,
+      confirmText: "Sohbeti Sil",
+      cancelText: "Vazgeç",
+      tone: "danger",
+      icon: "trash",
+    });
+    if (ok) deleteSession(s.id);
+  };
+
+  const toggleStarSession = async (s) => {
+    try {
+      await api(`/api/sessions/${encodeURIComponent(s.id)}/star`, {
+        method: "POST",
+        body: JSON.stringify({ starred: !s.starred }),
+      });
+      loadSessions();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const startRenameSession = (s) => {
+    setRenamingId(s.id);
+    setRenameDraft(s.title || "");
+  };
+
+  const cancelRenameSession = () => {
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+
+  const commitRenameSession = async (s) => {
+    const trimmed = renameDraft.trim();
+    setRenamingId(null);
+    if (!trimmed || trimmed === (s.title || "")) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(s.id)}/rename`, {
+        method: "POST",
+        body: JSON.stringify({ title: trimmed }),
+      });
+      loadSessions();
+      toast("Sohbet yeniden adlandırıldı.");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const exportChatMarkdown = () => {
+    if (!messages.length) return;
+    const activeSess = sessions.find((s) => s.id === sessionId);
+    const title = activeSess?.title || "Minus Sohbet";
+    const lines = [`# ${title}`, ""];
+    for (const m of messages) {
+      if (m.role === "user") {
+        lines.push("## Kullanıcı", "", String(m.content || ""), "");
+      } else {
+        const body = extractPlainText(m);
+        lines.push("## Minus", "", body || "(Boş yanıt)", "");
+      }
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = localDateStr();
+    a.href = url;
+    a.download = `minus-sohbet-${stamp}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Sohbet Markdown olarak indirildi.");
+  };
+
+  return { newChat, openSession, deleteSession, requestDeleteSession, toggleStarSession, startRenameSession, cancelRenameSession, commitRenameSession, exportChatMarkdown };
+}

@@ -1,0 +1,354 @@
+use super::{active_backend_base_async, global_api_monitor, sse_response};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use minus_agent::AppState;
+use minus_core::{now_ms, port_open, read_active_model_from_yaml};
+use minus_engine::{attach_stream_usage_option, UsageTelemetry};
+use minus_proxy::{
+    anthropic_to_openai_request, chat_to_responses_output, openai_to_anthropic_response,
+    responses_to_chat_request, AnthropicSseState, ApiTraceEntry, ResponsesSseState,
+};
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+pub async fn v1_responses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let t0 = Instant::now();
+    let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut chat_req = responses_to_chat_request(&body, &active_model);
+    chat_req["stream"] = json!(want_stream);
+    attach_stream_usage_option(&mut chat_req);
+    let model = chat_req["model"].as_str().unwrap_or(&active_model).to_string();
+    let client_name = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("codex-responses")
+        .to_string();
+
+    let (_backend, base_url, api_key) = active_backend_base_async(&state).await;
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut req = state
+        .http
+        .post(format!("{base_trimmed}/v1/chat/completions"))
+        .json(&chat_req)
+        .timeout(Duration::from_secs(300));
+    if let Some(k) = api_key {
+        req = req.bearer_auth(k);
+    }
+
+    match req.send().await {
+        Ok(resp) if want_stream && resp.status().is_success() => {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+            tokio::spawn(async move {
+                let mut stream = resp.bytes_stream();
+                let mut raw_buf: Vec<u8> = Vec::new();
+                let mut sse = ResponsesSseState::new(model.clone());
+                let mut telem = UsageTelemetry::default();
+                while let Some(Ok(chunk)) = stream.next().await {
+                    raw_buf.extend_from_slice(&chunk);
+                    while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim) {
+                            if d != "[DONE]" {
+                                if let Ok(v) = serde_json::from_str::<Value>(d) {
+                                    telem.ingest_chunk(&v);
+                                    let frame = sse.push_openai_chunk(&v);
+                                    if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !raw_buf.is_empty() {
+                    let line = String::from_utf8_lossy(&raw_buf);
+                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim) {
+                        if d != "[DONE]" {
+                            if let Ok(v) = serde_json::from_str::<Value>(d) {
+                                telem.ingest_chunk(&v);
+                                let frame = sse.push_openai_chunk(&v);
+                                if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                let end_frame = sse.finish();
+                let _ = tx.send(Ok(Bytes::from(end_frame))).await;
+                global_api_monitor().record(ApiTraceEntry {
+                    id: format!("resp_sse_{}", now_ms()),
+                    ts_ms: now_ms(),
+                    protocol: "openai_responses_sse".into(),
+                    endpoint: "/v1/responses".into(),
+                    client: client_name,
+                    model,
+                    status: 200,
+                    prompt_tokens: telem.prompt_tokens,
+                    cached_tokens: telem.cached_tokens,
+                    completion_tokens: telem.completion_tokens,
+                    cache_hit_pct: telem.cache_hit_pct(),
+                    ttft_ms: telem.ttft_ms,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    healed_tools: 0,
+                    error: None,
+                    replay_payload: Some(body),
+                });
+            });
+            sse_response(rx)
+        }
+        Ok(resp) if resp.status().is_success() => {
+            let val = resp.json::<Value>().await.unwrap_or(json!({}));
+            let mut telem = UsageTelemetry::default();
+            telem.ingest_chunk(&val);
+            let (out, healed) = chat_to_responses_output(&val, &model);
+            global_api_monitor().record(ApiTraceEntry {
+                id: format!("resp_{}", now_ms()),
+                ts_ms: now_ms(),
+                protocol: "openai_responses".into(),
+                endpoint: "/v1/responses".into(),
+                client: client_name,
+                model,
+                status: 200,
+                prompt_tokens: telem.prompt_tokens,
+                cached_tokens: telem.cached_tokens,
+                completion_tokens: telem.completion_tokens,
+                cache_hit_pct: telem.cache_hit_pct(),
+                ttft_ms: telem.ttft_ms,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                healed_tools: healed,
+                error: None,
+                replay_payload: Some(body),
+            });
+            Json(out).into_response()
+        }
+        Ok(resp) => {
+            let code = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            (code, Json(json!({ "error": txt }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+pub async fn v1_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let t0 = Instant::now();
+    let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut chat_req = anthropic_to_openai_request(&body, &active_model);
+    chat_req["stream"] = json!(want_stream);
+    attach_stream_usage_option(&mut chat_req);
+    let model = chat_req["model"].as_str().unwrap_or(&active_model).to_string();
+    let client_name = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("anthropic-client")
+        .to_string();
+
+    let (_backend, base_url, api_key) = active_backend_base_async(&state).await;
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut req = state
+        .http
+        .post(format!("{base_trimmed}/v1/chat/completions"))
+        .json(&chat_req)
+        .timeout(Duration::from_secs(300));
+    if let Some(k) = api_key {
+        req = req.bearer_auth(k);
+    }
+
+    match req.send().await {
+        Ok(resp) if want_stream && resp.status().is_success() => {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+            tokio::spawn(async move {
+                let mut stream = resp.bytes_stream();
+                let mut raw_buf: Vec<u8> = Vec::new();
+                let mut sse = AnthropicSseState::new(model.clone());
+                let mut telem = UsageTelemetry::default();
+                while let Some(Ok(chunk)) = stream.next().await {
+                    raw_buf.extend_from_slice(&chunk);
+                    while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim) {
+                            if d != "[DONE]" {
+                                if let Ok(v) = serde_json::from_str::<Value>(d) {
+                                    telem.ingest_chunk(&v);
+                                    let frame = sse.push_openai_chunk(&v);
+                                    if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !raw_buf.is_empty() {
+                    let line = String::from_utf8_lossy(&raw_buf);
+                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim) {
+                        if d != "[DONE]" {
+                            if let Ok(v) = serde_json::from_str::<Value>(d) {
+                                telem.ingest_chunk(&v);
+                                let frame = sse.push_openai_chunk(&v);
+                                if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                let end_frame = sse.finish();
+                let _ = tx.send(Ok(Bytes::from(end_frame))).await;
+                global_api_monitor().record(ApiTraceEntry {
+                    id: format!("msg_sse_{}", now_ms()),
+                    ts_ms: now_ms(),
+                    protocol: "anthropic_messages_sse".into(),
+                    endpoint: "/v1/messages".into(),
+                    client: client_name,
+                    model,
+                    status: 200,
+                    prompt_tokens: telem.prompt_tokens,
+                    cached_tokens: telem.cached_tokens,
+                    completion_tokens: telem.completion_tokens,
+                    cache_hit_pct: telem.cache_hit_pct(),
+                    ttft_ms: telem.ttft_ms,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    healed_tools: 0,
+                    error: None,
+                    replay_payload: Some(body),
+                });
+            });
+            sse_response(rx)
+        }
+        Ok(resp) if resp.status().is_success() => {
+            let val = resp.json::<Value>().await.unwrap_or(json!({}));
+            let mut telem = UsageTelemetry::default();
+            telem.ingest_chunk(&val);
+            let (out, healed) = openai_to_anthropic_response(&val, &model);
+            global_api_monitor().record(ApiTraceEntry {
+                id: format!("msg_{}", now_ms()),
+                ts_ms: now_ms(),
+                protocol: "anthropic_messages".into(),
+                endpoint: "/v1/messages".into(),
+                client: client_name,
+                model,
+                status: 200,
+                prompt_tokens: telem.prompt_tokens,
+                cached_tokens: telem.cached_tokens,
+                completion_tokens: telem.completion_tokens,
+                cache_hit_pct: telem.cache_hit_pct(),
+                ttft_ms: telem.ttft_ms,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                healed_tools: healed,
+                error: None,
+                replay_payload: Some(body),
+            });
+            Json(out).into_response()
+        }
+        Ok(resp) => {
+            let code = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            (code, Json(json!({ "type": "error", "error": { "message": txt } }))).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "type": "error", "error": { "message": e.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn v1_embeddings(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let inputs: Vec<String> = match body.get("input") {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let model_label = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("auto")
+        .to_string();
+
+    if !inputs.is_empty() {
+        let (vecs_opt, mode) =
+            minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &inputs).await;
+        if let Some(vecs) = vecs_opt {
+            let data: Vec<Value> = vecs
+                .into_iter()
+                .enumerate()
+                .map(|(i, emb)| {
+                    json!({
+                        "object": "embedding",
+                        "index": i,
+                        "embedding": emb
+                    })
+                })
+                .collect();
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "object": "list",
+                    "data": data,
+                    "model": model_label,
+                    "provider_mode": mode
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let embed_up = tokio::task::spawn_blocking(|| port_open(minus_rag::DEFAULT_EMBED_PORT))
+        .await
+        .unwrap_or(false);
+    let (base_url, api_key) = if embed_up {
+        (minus_rag::embed_base_url(), None)
+    } else {
+        let (_b, u, k) = active_backend_base_async(&state).await;
+        (u, k)
+    };
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut req = state
+        .http
+        .post(format!("{base_trimmed}/v1/embeddings"))
+        .json(&body)
+        .timeout(Duration::from_secs(60));
+    if let Some(k) = api_key {
+        req = req.bearer_auth(k);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            (status, [(header::CONTENT_TYPE, "application/json")], txt).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
