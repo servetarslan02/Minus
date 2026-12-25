@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { api, getAuthHeaders } from "../api.js";
 import { appendBlock } from "../utils/chatHelpers.js";
 import { readSseStream } from "../utils/sseReader.js";
@@ -15,6 +16,8 @@ export function useChatStream({
   abortRef, streamingRef, activeSessionRef, atBottomRef, autoSpeakRef, turnRef, inputRef, sendMessageRef,
   resetTurnMetrics, loadSessions, toast, runBuiltinSlashCommand,
 }) {
+  const pendingSteerRef = useRef(null);
+
   const sendMessage = async (overrideText, baseMessages, reattachOpts = null) => {
     const isReattach = Boolean(reattachOpts);
     if (!isReattach && (streaming || streamingRef?.current)) return;
@@ -212,31 +215,34 @@ export function useChatStream({
         turnMeta.status = "Tamamlandı";
       }
       // Akış bittiği anda önbelleği atlayarak (?fresh=1) Strata'nın bu tura ait kesinleşmiş `last` değerini birebir oku.
-      try {
-        let sd = null;
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const sr = await fetch("/api/slots?fresh=1", { headers: getAuthHeaders() });
-          if (!sr.ok) break;
-          sd = await sr.json();
-          const newId = sd?.strata_last?.id ?? null;
-          const idChanged = startStrataLastId === null || (newId !== null && newId !== startStrataLastId);
-          if (!sd?.is_processing && idChanged) break;
-          await new Promise((r) => setTimeout(r, 150));
+      const isSteeringNow = Boolean(pendingSteerRef.current && pendingSteerRef.current.sid === sid);
+      if (!isSteeringNow) {
+        try {
+          let sd = null;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const sr = await fetch("/api/slots?fresh=1", { headers: getAuthHeaders() });
+            if (!sr.ok) break;
+            sd = await sr.json();
+            const newId = sd?.strata_last?.id ?? null;
+            const idChanged = startStrataLastId === null || (newId !== null && newId !== startStrataLastId);
+            if (!sd?.is_processing && idChanged) break;
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          const sl = sd?.strata_last;
+          if (sl?.id !== undefined && sl?.id !== null) {
+            turnRef.current.lastStrataId = sl.id;
+          }
+          const exactRead = Number(sl?.prefill_tok_s || sd?.log_metrics?.read_tps || 0);
+          const exactWrite = Number(sl?.decode_tok_s || sd?.log_metrics?.write_tps || 0);
+          if (exactRead > 0 && exactRead < 50000) {
+            turnMeta.measuredReadSpeed = exactRead;
+          }
+          if (exactWrite > 0 && exactWrite < 2000) {
+            turnMeta.measuredWriteSpeed = exactWrite;
+          }
+        } catch {
+          /* yoksay */
         }
-        const sl = sd?.strata_last;
-        if (sl?.id !== undefined && sl?.id !== null) {
-          turnRef.current.lastStrataId = sl.id;
-        }
-        const exactRead = Number(sl?.prefill_tok_s || sd?.log_metrics?.read_tps || 0);
-        const exactWrite = Number(sl?.decode_tok_s || sd?.log_metrics?.write_tps || 0);
-        if (exactRead > 0 && exactRead < 50000) {
-          turnMeta.measuredReadSpeed = exactRead;
-        }
-        if (exactWrite > 0 && exactWrite < 2000) {
-          turnMeta.measuredWriteSpeed = exactWrite;
-        }
-      } catch {
-        /* yoksay */
       }
       if (!reattachNoStream && (turnMeta.durMs > 0 || turnMeta.contextLen > 0 || turnMeta.inputTokens > 0)) {
         api(`/api/sessions/${encodeURIComponent(sid)}/metrics`, {
@@ -273,7 +279,16 @@ export function useChatStream({
         if (streamingRef) streamingRef.current = false;
         setStreaming(false);
         abortRef.current = null;
-        if (turnMeta.status !== "İptal") {
+        if (pendingSteerRef.current && pendingSteerRef.current.sid === sid) {
+          const nextSteer = pendingSteerRef.current;
+          pendingSteerRef.current = null;
+          toast("Mesaj hemen yönlendiriliyor…");
+          setTimeout(() => {
+            if (activeSessionRef.current === sid) {
+              sendMessageRef?.current?.(nextSteer.content);
+            }
+          }, 180);
+        } else if (turnMeta.status !== "İptal") {
           api(`/api/queue/${encodeURIComponent(sid)}/pop`, { method: "POST" })
             .then((qRes) => {
               if (activeSessionRef.current !== sid) return;
@@ -306,5 +321,30 @@ export function useChatStream({
       }).catch(() => {});
   };
 
-  return { sendMessage, stopStream };
+  const steerMessage = (text, queuedItemId = null) => {
+    const clean = String(text ?? "").trim();
+    if (!clean) return;
+    const sid = activeSessionRef.current || sessionId;
+    if (queuedItemId !== null && queuedItemId !== undefined) {
+      setQueuedItems((prev) => prev.filter((it) => it.id !== queuedItemId));
+      if (sid) {
+        api(`/api/queue/${encodeURIComponent(sid)}/${encodeURIComponent(queuedItemId)}`, {
+          method: "DELETE",
+        }).catch(() => {});
+      }
+    } else {
+      setInput("");
+      if (inputRef.current) inputRef.current.style.height = "auto";
+    }
+    if (!streaming && !streamingRef?.current) {
+      sendMessageRef?.current?.(clean);
+      return;
+    }
+    if (sid) {
+      pendingSteerRef.current = { sid, content: clean };
+    }
+    stopStream();
+  };
+
+  return { sendMessage, stopStream, steerMessage };
 }

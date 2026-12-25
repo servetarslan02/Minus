@@ -1,6 +1,6 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { FileCode2, X } from "lucide-react";
+import { CornerDownRight, FileCode2, X } from "lucide-react";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ComposerPopups({ ctx }) {
@@ -8,7 +8,7 @@ export default function ComposerPopups({ ctx }) {
     atFiles, atIdx, atOpen, cancelQueuedPrompt, filteredCommands,
     inputRef, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand,
     setAtIdx, setInput, setSlashIdx, setSlashOpen, slashIdx,
-    slashNavByKeyRef, slashOpen, slashPopRef,
+    slashNavByKeyRef, slashOpen, slashPopRef, steerMessage,
   } = ctx;
   return (
     <>
@@ -119,7 +119,7 @@ export default function ComposerPopups({ ctx }) {
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 4 }}
                   transition={SPRING_SNAPPY}
-                  className="mb-2 flex flex-wrap items-center gap-1.5"
+                  className="mb-2 flex flex-wrap items-center justify-end gap-1.5"
                 >
                   <span className="text-[10.5px] font-mono uppercase tracking-wider text-[var(--text-muted)] px-1">
                     Kuyruk ({queuedItems.length}):
@@ -127,13 +127,22 @@ export default function ComposerPopups({ ctx }) {
                   {queuedItems.map((it) => (
                     <span
                       key={it.id}
-                      className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] max-w-[260px]"
+                      className="glass-btn inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl text-[11px] max-w-[360px]"
                     >
                       <span className="truncate text-[var(--text-secondary)]">{it.content}</span>
                       <button
                         type="button"
+                        onClick={() => steerMessage?.(it.content, it.id)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0 transition"
+                        title="Mevcut işlemi durdurup bu mesajı hemen gönder"
+                      >
+                        <CornerDownRight className="w-3 h-3" />
+                        <span>Mesajı yönlendir</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => cancelQueuedPrompt(it.id)}
-                        className="text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer shrink-0"
+                        className="text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer shrink-0 p-0.5"
                         title="Kuyruktan çıkar"
                       >
                         <X className="w-3 h-3" />

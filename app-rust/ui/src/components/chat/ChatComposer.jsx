@@ -1,14 +1,14 @@
 import ComposerPopups from "./ComposerPopups.jsx";
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Plus, ArrowUp, ArrowDown, Square, X, Mic, MicOff } from "lucide-react";
+import { Plus, ArrowUp, ArrowDown, CornerDownRight, Square, X, Mic, MicOff } from "lucide-react";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { EffortToggle } from "./ChatWidgets.jsx";
 import ContextRing from "./ContextRing.jsx";
 import TodoDock from "./TodoDock.jsx";
 
 export default function ChatComposer({ ctx }) {
-  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, messages, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, stopStream, streaming, todos, toggleMic, tokenMeta } = ctx;
+  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, messages, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, todos, toggleMic, tokenMeta } = ctx;
   return (
     <>
         <div className="px-4 pb-3.5 pt-2 shrink-0 composer-fade relative z-20">
@@ -298,6 +298,25 @@ export default function ChatComposer({ ctx }) {
                   >
                     {listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
                   </button>
+                  {streaming && input.trim() && (
+                    <motion.button
+                      key="steer-now-btn"
+                      type="button"
+                      initial={{ opacity: 0, scale: 0.9 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.9 }}
+                      whileHover={{ scale: 1.03 }}
+                      whileTap={{ scale: 0.95 }}
+                      transition={SPRING_SNAPPY}
+                      onClick={() => steerMessage?.(input)}
+                      style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
+                      className="h-8 px-2.5 rounded-full inline-flex items-center gap-1 text-[11.5px] font-medium hover:brightness-110 cursor-pointer shrink-0 transition"
+                      title="Mevcut işlemi durdurup bu mesajı hemen gönder"
+                    >
+                      <CornerDownRight className="w-3.5 h-3.5" />
+                      <span>Mesajı yönlendir</span>
+                    </motion.button>
+                  )}
                   <AnimatePresence mode="wait" initial={false}>
                     {streaming ? (
                       <motion.button
