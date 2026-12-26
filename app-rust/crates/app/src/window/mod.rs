@@ -50,6 +50,28 @@ fn persistent_webview_profile_dir() -> std::path::PathBuf {
     dir
 }
 
+pub(crate) fn is_webview_url_allowed(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "about:blank" {
+        return true;
+    }
+    if minus_browser::WebAccessPolicy::default().check_url(&low).is_err() {
+        return false;
+    }
+    // Yerel kritik LLM motor portlarına (18081, 47831) doğrudan tarayıcı gezintisini tam port eşleşmesiyle engelle
+    let after_scheme = low.split("://").nth(1).unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+            && matches!(port_str, "18081" | "47831")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn build_child_tab(
     window: &tao::window::Window,
     web_context: &mut wry::WebContext,
@@ -58,7 +80,7 @@ fn build_child_tab(
     rect: wry::Rect,
     visible: bool,
 ) -> Option<NativeTab> {
-    let clean_url = if url.trim().is_empty() {
+    let clean_url = if url.trim().is_empty() || !is_webview_url_allowed(url) {
         DEFAULT_HOME_URL
     } else {
         url.trim()
@@ -69,6 +91,9 @@ fn build_child_tab(
         .with_visible(visible)
         .with_initialization_script(COOKIE_CONSENT_AUTO_DISMISS_JS)
         .with_navigation_handler(move |nav_url| {
+            if !is_webview_url_allowed(&nav_url) {
+                return false;
+            }
             set_tab_loading_in_snapshot(id, true);
             update_tab_url_in_snapshot(id, &nav_url);
             send_window_cmd(WindowCmd::TabNavigated { id, url: nav_url });
@@ -375,4 +400,22 @@ pub fn run_window(url: String) -> wry::Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod webview_url_policy_tests {
+    use super::is_webview_url_allowed;
+
+    #[test]
+    fn webview_url_policy_blocks_dangerous_schemes_and_exact_engine_ports_only() {
+        assert!(!is_webview_url_allowed("http://127.0.0.1:18081/v1/chat"));
+        assert!(!is_webview_url_allowed("http://localhost:47831/v1/models"));
+        assert!(!is_webview_url_allowed("http://[::1]:18081/"));
+        assert!(!is_webview_url_allowed("JAVASCRIPT:alert(1)"));
+        assert!(!is_webview_url_allowed("file:///C:/Windows/win.ini"));
+        assert!(is_webview_url_allowed("about:blank"));
+        assert!(is_webview_url_allowed("http://127.0.0.1:180810/"));
+        assert!(is_webview_url_allowed("http://127.0.0.1:8765/?port=18081"));
+        assert!(is_webview_url_allowed("https://docs.rs/axum"));
+    }
 }

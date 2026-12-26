@@ -2,6 +2,7 @@ pub mod runtime;
 pub use runtime::{
     pipe_job_response, start_agent_api, start_llama_server, stop_agent_api, stop_llama_server,
 };
+pub mod cloud;
 pub mod context;
 pub mod healing;
 

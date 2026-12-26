@@ -13,7 +13,8 @@ pub use audio::{api_audio_stt, api_audio_stt_status, api_audio_tts, api_audio_tt
 pub use browser_live::{
     api_browser_live_action, api_browser_live_frame, api_browser_live_start, api_browser_live_state,
     api_browser_live_stop, api_browser_native_action, api_browser_native_extract,
-    api_browser_native_layout, api_browser_native_state, api_cdp_open, api_cdp_tabs,
+    api_browser_native_layout, api_browser_native_rag_save, api_browser_native_state,
+    api_browser_parallel_fetch, api_cdp_open, api_cdp_tabs, parallel_fetch_pages,
     record_live_browser_action,
 };
 pub use library_queue::{

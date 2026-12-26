@@ -29,16 +29,30 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             if url.is_empty() {
                 return Err("url gerekli".into());
             }
-            cdp_dispatch_action(ws_url, "navigate", &json!({ "url": url }))
+            crate::WebAccessPolicy::default().check_url(url)?;
+            let nav_res = cdp_dispatch_action(ws_url, "navigate", &json!({ "url": url }))?;
+            let _ = eval_js("window.__minusWaitIdle ? window.__minusWaitIdle(240, 2000) : true");
+            Ok(nav_res)
         }
         "browser_snapshot" | "snapshot" | "read" => {
-            let js = r#"(() => {
+            let js = r#"(async () => {
+                if (window.__minusWaitIdle) { try { await window.__minusWaitIdle(180, 1400); } catch {} }
                 const text = (document.body?.innerText || '').replace(/\s+\n/g, '\n').trim().slice(0, 5500);
-                document.querySelectorAll('[data-jarvis-ref]').forEach(el => el.removeAttribute('data-jarvis-ref'));
+                const selection = (window.getSelection?.()?.toString() || '').trim().slice(0, 1800);
                 const q = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"]';
+                const allNodes = [];
+                const walk = (root) => {
+                  try {
+                    root.querySelectorAll('[data-jarvis-ref]').forEach(el => el.removeAttribute('data-jarvis-ref'));
+                    root.querySelectorAll(q).forEach(el => allNodes.push(el));
+                    root.querySelectorAll('*').forEach(el => { if (el.shadowRoot) walk(el.shadowRoot); });
+                  } catch {}
+                };
+                walk(document);
                 const elements = [];
                 const seen = new Set();
-                for (const el of document.querySelectorAll(q)) {
+                const sigCounts = new Map();
+                for (const el of allNodes) {
                   if (seen.has(el)) continue;
                   seen.add(el);
                   const r = el.getBoundingClientRect();
@@ -51,6 +65,10 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     el.getAttribute('aria-label') || el.title || el.name || el.id || ''
                   ).replace(/\s+/g, ' ').trim().slice(0, 72);
                   if (!label && tag === 'a') continue;
+                  const sig = `${tag}:${String(el.className || '').slice(0, 32)}`;
+                  const sc = (sigCounts.get(sig) || 0) + 1;
+                  sigCounts.set(sig, sc);
+                  if (sc > 12 && tag === 'a') continue;
                   const refId = elements.length + 1;
                   el.setAttribute('data-jarvis-ref', String(refId));
                   const item = { ref: refId, role: tag === 'a' ? 'link' : (el.getAttribute('role') || tag) };
@@ -63,7 +81,9 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                   elements.push(item);
                   if (elements.length >= 60) break;
                 }
-                return { url: location.href, title: document.title, text, elements };
+                const consoleErrs = (window.__jarvisConsoleLog || []).filter(x => x.level !== 'warn').slice(-12);
+                const netErrs = (window.__jarvisNetLog || []).slice(-12);
+                return { url: location.href, title: document.title, text, selection, console_errors: consoleErrs, net_errors: netErrs, elements };
             })()"#;
             eval_js(js)
         }
@@ -100,7 +120,15 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     const refId = {ref_js};
                     const sel = {sel_js};
                     const txt = {txt_js}.toLowerCase();
-                    let el = refId ? document.querySelector(`[data-jarvis-ref="${{refId}}"]`) : null;
+                    const findRefDeep = (root, id) => {{
+                      let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
+                      if (hit) return hit;
+                      for (const n of root.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{ hit = findRefDeep(n.shadowRoot, id); if (hit) return hit; }}
+                      }}
+                      return null;
+                    }};
+                    let el = refId ? findRefDeep(document, refId) : null;
                     if (!el && sel) el = document.querySelector(sel);
                     if (!el && txt) {{
                         const cand = Array.from(document.querySelectorAll('a, button, input[type="submit"], [role="button"], [role="link"]'));
@@ -137,7 +165,15 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     r#"(() => {{
                         const refId = {ref_js};
                         const sel = {sel_js};
-                        let el = refId ? document.querySelector(`[data-jarvis-ref="${{refId}}"]`) : null;
+                        const findRefDeep = (root, id) => {{
+                      let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
+                      if (hit) return hit;
+                      for (const n of root.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{ hit = findRefDeep(n.shadowRoot, id); if (hit) return hit; }}
+                      }}
+                      return null;
+                    }};
+                    let el = refId ? findRefDeep(document, refId) : null;
                         if (!el && sel) el = document.querySelector(sel);
                         if (!el) return false;
                         el.scrollIntoView({{ block: 'center' }});
@@ -192,7 +228,15 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     const refId = {ref_js};
                     const sel = {sel_js};
                     const target = {val_js}.toLowerCase();
-                    let el = refId ? document.querySelector(`[data-jarvis-ref="${{refId}}"]`) : null;
+                    const findRefDeep = (root, id) => {{
+                      let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
+                      if (hit) return hit;
+                      for (const n of root.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{ hit = findRefDeep(n.shadowRoot, id); if (hit) return hit; }}
+                      }}
+                      return null;
+                    }};
+                    let el = refId ? findRefDeep(document, refId) : null;
                     if (!el && sel) el = document.querySelector(sel);
                     if (!el || el.tagName !== 'SELECT') return {{ ok: false, error: 'Select öğesi bulunamadı' }};
                     const opt = Array.from(el.options).find(o => o.value.toLowerCase() === target || (o.text || '').trim().toLowerCase().includes(target));

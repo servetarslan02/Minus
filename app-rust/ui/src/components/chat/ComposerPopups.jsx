@@ -1,6 +1,6 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { CornerDownRight, FileCode2, X } from "lucide-react";
+import { CornerDownRight, FileCode2, Pencil, X } from "lucide-react";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ComposerPopups({ ctx }) {
@@ -138,6 +138,18 @@ export default function ComposerPopups({ ctx }) {
                       >
                         <CornerDownRight className="w-3 h-3" />
                         <span>Mesajı yönlendir</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cancelQueuedPrompt(it.id);
+                          setInput(it.content);
+                          setTimeout(() => inputRef.current?.focus(), 20);
+                        }}
+                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 p-0.5"
+                        title="Düzenle"
+                      >
+                        <Pencil className="w-3 h-3" />
                       </button>
                       <button
                         type="button"

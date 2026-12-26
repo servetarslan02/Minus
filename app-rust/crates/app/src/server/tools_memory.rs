@@ -5,7 +5,8 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         "hafiza_ara" | "hafiza_baglam" => {
             let q = args.get("sorgu").or_else(|| args.get("query")).and_then(|v| v.as_str()).unwrap_or("");
             let cat = args.get("kategori").or_else(|| args.get("category")).and_then(|v| v.as_str()).unwrap_or("");
-            let rows = list_memories(&state.paths.memory_db, q, cat, 20);
+            let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+            let rows = list_memories_scoped(&state.paths.memory_db, q, cat, ws, 20);
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "hafiza_durum" => {
@@ -25,10 +26,11 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         "hafiza_ekle" => {
             let icerik = args.get("icerik").or_else(|| args.get("content")).and_then(|v| v.as_str()).unwrap_or("").trim();
             let cat = args.get("kategori").or_else(|| args.get("category")).and_then(|v| v.as_str()).unwrap_or("not");
+            let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
             if icerik.is_empty() {
                 return Some("Hata: icerik boş".to_string());
             }
-            match add_memory(&state.paths.memory_db, icerik, cat, "", 0.7) {
+            match add_memory_scoped(&state.paths.memory_db, icerik, cat, "", 0.7, ws) {
                 Ok(id) => format!("Hafızaya eklendi (id={id}, kategori={cat})."),
                 Err(e) => format!("Hafıza hatası: {e}"),
             }

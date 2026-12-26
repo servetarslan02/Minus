@@ -292,6 +292,8 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       saveIniRaw={saveIniRaw}
                       svcAction={svcAction}
                       isBusy={isBusy}
+                      toast={toast}
+                      onRefreshStatus={onRefreshStatus}
                     />
                   )}
 

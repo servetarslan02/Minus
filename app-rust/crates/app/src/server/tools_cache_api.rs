@@ -298,7 +298,7 @@ pub(super) fn invalidate_agent_tool_cache_on_write(state: &AppState, name: &str,
 
 pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> String {
     if server.is_empty() {
-        let configured = load_mcps(state);
+        let configured: Vec<Value> = load_mcps(state).into_iter().filter(mcp_is_enabled).collect();
         let summary = json!({
             "configured": configured,
             "builtin_local": ["unity", "sculta", "shadcn", "playwright", "chrome-devtools", "context7"]
@@ -321,6 +321,9 @@ pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> Str
             .map(|s| s.eq_ignore_ascii_case(server))
             .unwrap_or(false)
     }) {
+        if !mcp_is_enabled(mcp_cfg) {
+            return format!("'{server}' MCP sunucusu devre dışı (enable: false).");
+        }
         let url = mcp_cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !url.is_empty() {
             let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
@@ -341,22 +344,11 @@ pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> Str
         }
         let cmd = mcp_cfg.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !cmd.is_empty() {
-            let args_vec: Vec<String> = if let Some(arr) = mcp_cfg.get("args_list").and_then(|v| v.as_array()) {
-                arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
-            } else if let Some(arr) = mcp_cfg.get("args").and_then(|v| v.as_array()) {
-                arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
-            } else {
-                mcp_cfg
-                    .get("args")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.split_whitespace().map(String::from).collect())
-                    .unwrap_or_default()
-            };
+            let args_vec = extract_mcp_args(mcp_cfg);
             let ns_owned = server.to_string();
             return match tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-                let mut cli = mcp_client::McpClient::spawn(&ns_owned, &cmd, &refs)?;
-                cli.list_tools()
+                mcp_client::list_tools_pooled(&ns_owned, &cmd, &refs)
             })
             .await
             {
@@ -370,8 +362,7 @@ pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> Str
         let ns_owned = server.to_string();
         return match tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-            let mut cli = mcp_client::McpClient::spawn(&ns_owned, &program, &refs)?;
-            cli.list_tools()
+            mcp_client::list_tools_pooled(&ns_owned, &program, &refs)
         })
         .await
         {
@@ -399,7 +390,7 @@ pub(super) async fn api_mcp_call(Json(body): Json<Value>) -> Response {
     let tool_bg = tool.clone();
     let call_res = tokio::task::spawn_blocking(move || {
         let arg_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-        mcp_client::McpClient::spawn(&ns, &command, &arg_refs).and_then(|mut c| c.call_tool(&tool_bg, tool_args))
+        mcp_client::call_tool_pooled(&ns, &command, &arg_refs, &tool_bg, tool_args)
     })
     .await
     .unwrap_or_else(|e| Err(format!("MCP çağrı görev hatası: {e}")));

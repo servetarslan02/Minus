@@ -22,6 +22,7 @@ import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
 import { EmptyState, SearchInput } from "./StudioPrimitives.jsx";
 import ModelTelemetryDeck from "./ModelTelemetryDeck.jsx";
 import ModelAdvancedCard from "./ModelAdvancedCard.jsx";
+import CloudProvidersCard from "./CloudProvidersCard.jsx";
 
 const CTX_PRESETS = [
   { label: "16K", val: "16384" },
@@ -59,10 +60,13 @@ export default function ModelsTab({
   saveIniRaw,
   svcAction,
   isBusy,
+  toast,
+  onRefreshStatus,
 }) {
   const [modelSearch, setModelSearch] = useState("");
   const [iniRawMode, setIniRawMode] = useState(false);
   const [showAdvModel, setShowAdvModel] = useState(false);
+  const [modelView, setModelView] = useState("local");
 
   const gpu = status?.hardware?.gpu;
   const ram = status?.hardware?.ram;
@@ -118,7 +122,32 @@ export default function ModelsTab({
         setIniRawMode={setIniRawMode}
       />
 
-      {iniRawMode ? (
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <SegmentedControl
+          value={modelView}
+          onChange={setModelView}
+          options={[
+            { value: "local", label: "Yerel Modeller & Context" },
+            { value: "cloud", label: "Bulut API Geçidi (Gemini · OpenAI · Claude · CF)" },
+          ]}
+        />
+        {status?.active?.cloud_provider && (
+          <Badge tone="accent">
+            Bulut Aktif: {status.active.cloud_name || status.active.cloud_provider} ({status.active.model})
+          </Badge>
+        )}
+      </div>
+
+      {modelView === "cloud" ? (
+        <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
+          <CloudProvidersCard
+            onActivated={() => {
+              onRefreshStatus?.();
+            }}
+            toast={toast}
+          />
+        </div>
+      ) : iniRawMode ? (
         <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 flex items-center justify-between shrink-0">
             <span className="font-mono text-[13px] font-semibold">modeller.ini</span>

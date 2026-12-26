@@ -108,6 +108,25 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 return "Hata: tool adı gerekli (ör. browser_navigate, browser_snapshot).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+            if tool == "parallel_fetch" {
+                let urls: Vec<String> = t_args
+                    .get("urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if urls.is_empty() {
+                    return "Hata: parallel_fetch için 'urls' dizisi gerekli.".to_string();
+                }
+                let http = state.http.clone();
+                let pages = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(crate::v4::extras::parallel_fetch_pages(&http, &urls))
+                });
+                return truncate_utf8_chars(
+                    &serde_json::to_string_pretty(&json!({ "ok": true, "pages": pages })).unwrap_or_default(),
+                    12000,
+                );
+            }
             call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, tool, &t_args)
         }
         "sculta_cagir" => {
@@ -125,6 +144,80 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
             call_terminator_mcp_persistent(&state.paths.root, tool, &t_args)
+        }
+        "proje_analiz" => {
+            let target = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| state.paths.root.clone());
+            let v = minus_tools::project_intel::analyze_project(&target);
+            truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000)
+        }
+        "ast_ara" => {
+            let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
+            let target = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from);
+            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            match minus_tools::project_intel::run_ast_grep(
+                &state.paths.root,
+                pat,
+                lang,
+                target.as_deref(),
+                lim,
+            ) {
+                Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
+                Err(e) => format!("AST arama hatası: {e}"),
+            }
+        }
+        "beceri_olustur" => {
+            let raw_name = args.get("ad").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let desc = args.get("aciklama").or_else(|| args.get("description")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = args.get("icerik").or_else(|| args.get("content")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let slug: String = raw_name
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            if slug.is_empty() || body.is_empty() {
+                return "Hata: beceri_olustur için 'ad' ve 'icerik' gerekli.".to_string();
+            }
+            let dir = state.paths.skills_dir.join(&slug);
+            let _ = fs::create_dir_all(&dir);
+            let md_path = dir.join("SKILL.md");
+            let next_ver = if let Ok(existing) = fs::read_to_string(&md_path) {
+                let mut cur_minor = 0u32;
+                for line in existing.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("version:") {
+                        let v_str = rest.trim().trim_matches('"').trim_matches('\'');
+                        if let Some((_, m)) = v_str.split_once('.') {
+                            cur_minor = m.parse::<u32>().unwrap_or(0);
+                        }
+                    }
+                }
+                format!("1.{}", cur_minor + 1)
+            } else {
+                "1.0".to_string()
+            };
+            let full_md = if body.starts_with("---") {
+                body.to_string()
+            } else {
+                format!(
+                    "---\nname: {slug}\ndescription: {}\nmetadata:\n  version: \"{next_ver}\"\n---\n\n{body}\n",
+                    if desc.is_empty() { &slug } else { desc }
+                )
+            };
+            match fs::write(&md_path, full_md) {
+                Ok(()) => json!({ "ok": true, "skill": slug, "version": next_ver, "path": md_path.display().to_string() }).to_string(),
+                Err(e) => format!("Beceri yazma hatası: {e}"),
+            }
         }
         "ekran_ayar" => {
             "Devre dışı: Eski ekran aracı çift başlılığı önlemek için kapatıldı. Tüm Windows masaüstü ve ekran işlemleri için doğrudan masaustu_kontrol (Terminator MCP) kullan.".to_string()

@@ -6,6 +6,7 @@ pub(super) struct PreparedChat {
     pub(super) use_strata: bool,
     pub(super) backend_base: String,
     pub(super) request_model: String,
+    pub(super) cloud_provider: Option<minus_agent::cloud::CloudProviderConfig>,
 }
 
 pub(super) async fn prepare_chat_context(
@@ -87,7 +88,7 @@ pub(super) async fn prepare_chat_context(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let tool_inst = "Çekirdek araçlar: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, dosya_oku, dosya_duzenle, dosya_yaz, dosya_ara, dizin_listele, web_search, web_fetch_content, tarayici_kontrol, masaustu_kontrol, rag_search, hafiza_ara, hafiza_ekle, arac_bul, beceri_oku, todo_yonet. Uzman araçlar (uzman_arac_cagir ile çağır — şema sabit tutulur, KV-cache korunur): sculta_cagir, unity_araclar, unity_cagir, mcp_listele, mcp_cagir, hafiza_guncelle, hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum, not_listele, not_oku, not_yaz, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, tarayici_ac, arac_yukle, beceri_ara. 3+ adımlı işlerde önce todo_yonet(islem='toplu_olustur', gorevler=[...]) ile ekranda görev listesi oluştur ve adımlar ilerledikçe todo_yonet(islem='guncelle', id, durum='devam'|'bitti') ile güncelle. Uzun süren komutlar ve sunucular için run_background_job / view_background_job / list_background_jobs / stop_background_job kullan. Windows masaüstü/uygulama kontrolünde daima masaustu_kontrol (Terminator MCP) kullan. Mevcut dosyaları değiştirirken dosya_duzenle, ararken dosya_ara kullan. Geçici dosyaları $env:TEMP\\minus klasörüne kaydet.";
+            let tool_inst = "Çekirdek araçlar: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, dosya_oku, dosya_duzenle, dosya_yaz, dosya_ara, dizin_listele, web_search, web_fetch_content, tarayici_kontrol, masaustu_kontrol, rag_search, hafiza_ara, hafiza_ekle, arac_bul, beceri_oku, todo_yonet. Uzman araçlar (uzman_arac_cagir ile çağır — şema sabit tutulur, KV-cache korunur): proje_analiz, ast_ara, beceri_olustur, sculta_cagir, unity_araclar, unity_cagir, mcp_listele, mcp_cagir, hafiza_guncelle, hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum, not_listele, not_oku, not_yaz, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, tarayici_ac, arac_yukle, beceri_ara. 3+ adımlı işlerde önce todo_yonet(islem='toplu_olustur', gorevler=[...]) ile ekranda görev listesi oluştur ve adımlar ilerledikçe todo_yonet(islem='guncelle', id, durum='devam'|'bitti') ile güncelle. Uzun süren komutlar ve sunucular için run_background_job / view_background_job / list_background_jobs / stop_background_job kullan. Windows masaüstü/uygulama kontrolünde daima masaustu_kontrol (Terminator MCP) kullan. Mevcut dosyaları değiştirirken dosya_duzenle, ararken dosya_ara veya ast_ara kullan. Geçici dosyaları $env:TEMP\\minus klasörüne kaydet.";
             // Prefix-Stable Prompt Caching: sabit önek system'de kalır; dinamik prompt_ctx, @skill ve fast-RAG blokları prefix_boundary sonrasına eklenir.
             let prompt_bundle = PrefixStablePrompt::build(
                 &rules_txt,
@@ -117,13 +118,21 @@ pub(super) async fn prepare_chat_context(
             }
 
             let est_tokens = estimate_messages_tokens(&messages) as u64;
-            let use_strata = port_open(state_bg.paths.strata_port);
-            let backend_base = if use_strata {
+            let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&state_bg.paths.data_dir);
+            let prefer_strata = active_model.starts_with("strata-")
+                || active_model.eq_ignore_ascii_case("strata")
+                || !port_open(state_bg.paths.llama_port);
+            let use_strata = cloud_provider.is_none() && prefer_strata && port_open(state_bg.paths.strata_port);
+            let backend_base = if let Some(ref cp) = cloud_provider {
+                cp.resolved_base_url()
+            } else if use_strata {
                 state_bg.paths.strata_base()
             } else {
                 state_bg.paths.llama_base()
             };
-            let request_model = if use_strata {
+            let request_model = if let Some(ref cp) = cloud_provider {
+                cp.resolved_model()
+            } else if use_strata {
                 active_model.to_string()
             } else {
                 let ini_raw = fs::read_to_string(&state_bg.paths.modeller_ini).unwrap_or_default();
@@ -144,5 +153,6 @@ pub(super) async fn prepare_chat_context(
         use_strata,
         backend_base,
         request_model,
+        cloud_provider,
     }
 }

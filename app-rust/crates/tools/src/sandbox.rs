@@ -1,0 +1,309 @@
+//! Windows OS Sandbox (`Low/Medium/High`), `file_history` (undo/diff),
+//! Git entegrasyonu ve Computer Use politika katmanı (adım bütçesi + acil durdurma).
+
+use minus_core::now_ms;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Mutex,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SandboxPolicy {
+    pub mode: SandboxMode,
+    pub allowed_write_root: Option<PathBuf>,
+    pub allow_egress: bool,
+    pub timeout_secs: u64,
+    pub max_memory_mb: usize,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::Medium,
+            allowed_write_root: None,
+            allow_egress: true,
+            timeout_secs: 60,
+            max_memory_mb: 2048,
+        }
+    }
+}
+
+fn resolve_normalized_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    // 1. Önce bileşen düzeyinde `.` ve `..` normalizasyonu yap (böylece `yeni_alt\..`
+    // gibi var olmayan klasör + `..` yolları `file_name() == None` yüzünden canonicalize dışı kalmaz).
+    let mut lexical = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !lexical.pop() {
+                    lexical.push(comp.as_os_str());
+                }
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    // 2. Mevcut en derin ata klasörü bulup canonicalize et (Windows \\?\ uyumu için),
+    // kalan bileşenleri üzerine ekle.
+    let mut existing = lexical;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = if existing.exists() {
+        fs::canonicalize(&existing).unwrap_or(existing)
+    } else {
+        existing
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+/// Yüksek sandbox modunda yalnızca izinli çalışma klasörüne yazmaya izin verir.
+pub fn validate_write_path(policy: &SandboxPolicy, target: &Path) -> Result<(), String> {
+    if policy.mode != SandboxMode::High {
+        return Ok(());
+    }
+    let Some(root) = &policy.allowed_write_root else {
+        return Err("Yüksek sandbox modunda izinli çalışma klasörü tanımlı değil.".into());
+    };
+    let root_canon = resolve_normalized_path(root);
+    let target_canon = resolve_normalized_path(target);
+    if !target_canon.starts_with(&root_canon) {
+        return Err(format!(
+            "Sandbox ihlali: '{}' izinli klasör ('{}') dışında.",
+            target.display(),
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Her araç düzenlemesinden önce zstd-sıkıştırılmış anlık görüntü alır ve tek tıkla geri alma (`undo`) sağlar.
+/// Bellek sınırları: dosya başına en fazla 2 MiB ham boyut, 10 sürüm, toplamda en fazla 64 takip edilen dosya.
+#[derive(Default)]
+pub struct FileHistory {
+    snapshots: Mutex<HashMap<PathBuf, Vec<(i64, Vec<u8>)>>>,
+}
+
+const FILE_HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const FILE_HISTORY_MAX_VERSIONS: usize = 10;
+const FILE_HISTORY_MAX_FILES: usize = 64;
+
+impl FileHistory {
+    pub fn snapshot_before_edit(&self, path: &Path) -> Result<bool, String> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        if meta.len() > FILE_HISTORY_MAX_BYTES {
+            return Ok(false);
+        }
+        let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let compressed = zstd::bulk::compress(content.as_bytes(), 3).map_err(|e| e.to_string())?;
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(path) && map.len() >= FILE_HISTORY_MAX_FILES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, vers)| vers.last().map(|(ts, _)| *ts).unwrap_or(0))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let entry = map.entry(path.to_path_buf()).or_default();
+        if entry.len() >= FILE_HISTORY_MAX_VERSIONS {
+            entry.remove(0);
+        }
+        entry.push((now_ms(), compressed));
+        Ok(true)
+    }
+
+    pub fn undo_last_edit(&self, path: &Path) -> Result<bool, String> {
+        let prev = {
+            let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let item = map.get_mut(path).and_then(|v| v.pop());
+            if map.get(path).map(|v| v.is_empty()).unwrap_or(false) {
+                map.remove(path);
+            }
+            item
+        };
+        if let Some((_ts, compressed)) = prev {
+            let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| e.to_string())?;
+            fs::write(path, raw).map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn snapshot_count(&self, path: &Path) -> usize {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+
+    pub fn list_snapshots(&self) -> Vec<Value> {
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<(i64, Value)> = map
+            .iter()
+            .filter_map(|(path, vers)| {
+                let last_ts = vers.last()?.0;
+                Some((
+                    last_ts,
+                    json!({
+                        "path": path.to_string_lossy(),
+                        "count": vers.len(),
+                        "last_ts_ms": last_ts
+                    }),
+                ))
+            })
+            .collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.into_iter().map(|(_, v)| v).collect()
+    }
+}
+
+/// Proje klasörü için güvenli Git yardımcıları (`status`, `diff`, `log`, `branch`).
+pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(repo_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(out) => json!({
+            "ok": out.status.success(),
+            "exit_code": out.status.code(),
+            "stdout": String::from_utf8_lossy(&out.stdout).to_string(),
+            "stderr": String::from_utf8_lossy(&out.stderr).to_string(),
+        }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+/// Computer Use politika katmanı: adım bütçesi + anında acil durdurma kilidi.
+pub struct ComputerUsePolicy {
+    max_steps: u32,
+    used_steps: AtomicU32,
+    emergency_stopped: AtomicBool,
+}
+
+impl ComputerUsePolicy {
+    pub fn new(max_steps: u32) -> Self {
+        Self {
+            max_steps: max_steps.max(1),
+            used_steps: AtomicU32::new(0),
+            emergency_stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn trigger_emergency_stop(&self) {
+        self.emergency_stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reset(&self) {
+        self.used_steps.store(0, Ordering::SeqCst);
+        self.emergency_stopped.store(false, Ordering::SeqCst);
+    }
+
+    pub fn consume_step(&self, action: &str) -> Result<u32, String> {
+        if self.emergency_stopped.load(Ordering::SeqCst) {
+            return Err("Computer Use acil durdurma ile kesildi.".into());
+        }
+        let next = self.used_steps.fetch_add(1, Ordering::SeqCst) + 1;
+        if next > self.max_steps {
+            return Err(format!(
+                "Computer Use adım bütçesi ({}) aşıldı ('{action}' engellendi).",
+                self.max_steps
+            ));
+        }
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_sandbox_blocks_writes_outside_working_dir() {
+        let root = std::env::temp_dir().join(format!("jarvis_sbx_{}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        let policy = SandboxPolicy {
+            mode: SandboxMode::High,
+            allowed_write_root: Some(root.clone()),
+            ..Default::default()
+        };
+        assert!(validate_write_path(&policy, &root.join("ok.txt")).is_ok());
+        assert!(validate_write_path(&policy, &root.join("yeni_alt").join("ic").join("ok.txt")).is_ok());
+        assert!(validate_write_path(&policy, &root.join("yeni_alt").join("..").join("ok.txt")).is_ok());
+        assert!(validate_write_path(&policy, &root.join("yeni_alt").join("..").join("..").join("kacis.txt")).is_err());
+        assert!(validate_write_path(&policy, Path::new("C:\\Windows\\System32\\bad.txt")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_history_snapshots_and_restores_original() {
+        let p = std::env::temp_dir().join(format!("jarvis_hist_{}.txt", std::process::id()));
+        let original = "eski icerik ".repeat(200);
+        fs::write(&p, &original).unwrap();
+        let hist = FileHistory::default();
+        assert!(hist.snapshot_before_edit(&p).unwrap());
+        {
+            let map = hist.snapshots.lock().unwrap();
+            let comp_len = map.get(&p).unwrap()[0].1.len();
+            assert!(comp_len < original.len() / 5, "zstd must shrink repeated text ({comp_len} vs {})", original.len());
+        }
+        fs::write(&p, "yeni icerik").unwrap();
+        assert!(hist.undo_last_edit(&p).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), original);
+        assert_eq!(hist.snapshot_count(&p), 0);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn computer_use_enforces_step_budget_and_emergency_stop() {
+        let pol = ComputerUsePolicy::new(2);
+        assert_eq!(pol.consume_step("click").unwrap(), 1);
+        assert_eq!(pol.consume_step("type").unwrap(), 2);
+        assert!(pol.consume_step("click").is_err());
+        pol.reset();
+        pol.trigger_emergency_stop();
+        assert!(pol.consume_step("click").is_err());
+    }
+}

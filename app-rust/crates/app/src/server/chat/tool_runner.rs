@@ -8,6 +8,7 @@ pub(super) async fn run_round_tools(
     backend_base: &str,
     request_model: &str,
     use_strata: bool,
+    cloud_provider: Option<&minus_agent::cloud::CloudProviderConfig>,
     ctx_usage_pct: u64,
     calls_to_run: Vec<(String, String, Value, Option<String>)>,
     round_text: &str,
@@ -182,25 +183,36 @@ pub(super) async fn run_round_tools(
                                     { "role": "user", "content": task }
                                 ]
                             });
-                            let mut sub_req = state_bg
-                                .http
-                                .post(format!("{}/v1/chat/completions", backend_base.trim_end_matches('/')))
-                                .json(&sub_payload)
-                                .timeout(Duration::from_secs(90));
-                            if use_strata {
-                                if let Some(k) = minus_agent::get_strata_api_key() {
-                                    sub_req = sub_req.bearer_auth(k);
+                            let out = if let Some(cfg) = cloud_provider {
+                                match minus_agent::cloud::send_cloud_chat_once(&state_bg.http, cfg, &sub_payload).await {
+                                    Ok(v) => v
+                                        .pointer("/choices/0/message/content")
+                                        .and_then(|c| c.as_str())
+                                        .map(String::from)
+                                        .unwrap_or_else(|| "Alt-ajan boş yanıt döndü.".into()),
+                                    Err(e) => format!("Alt-ajan hatası: {e}"),
                                 }
-                            }
-                            let out = match sub_req.send().await {
-                                Ok(r) if r.status().is_success() => r
-                                    .json::<Value>()
-                                    .await
-                                    .ok()
-                                    .and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(String::from))
-                                    .unwrap_or_else(|| "Alt-ajan boş yanıt döndü.".into()),
-                                Ok(r) => format!("Alt-ajan HTTP {}", r.status()),
-                                Err(e) => format!("Alt-ajan hatası: {e}"),
+                            } else {
+                                let mut sub_req = state_bg
+                                    .http
+                                    .post(format!("{}/v1/chat/completions", backend_base.trim_end_matches('/')))
+                                    .json(&sub_payload)
+                                    .timeout(Duration::from_secs(90));
+                                if use_strata {
+                                    if let Some(k) = minus_agent::get_strata_api_key() {
+                                        sub_req = sub_req.bearer_auth(k);
+                                    }
+                                }
+                                match sub_req.send().await {
+                                    Ok(r) if r.status().is_success() => r
+                                        .json::<Value>()
+                                        .await
+                                        .ok()
+                                        .and_then(|v| v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(String::from))
+                                        .unwrap_or_else(|| "Alt-ajan boş yanıt döndü.".into()),
+                                    Ok(r) => format!("Alt-ajan HTTP {}", r.status()),
+                                    Err(e) => format!("Alt-ajan hatası: {e}"),
+                                }
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
                         }
@@ -302,6 +314,21 @@ pub(super) async fn run_round_tools(
                             let t_args = parsed_args.get("args").cloned().unwrap_or_else(|| json!({}));
                             let out = if tool_name.is_empty() {
                                 "Hata: tool adı gerekli (browser_navigate, browser_snapshot, browser_click, browser_type, browser_scroll, browser_eval, browser_new_tab, browser_tabs, browser_home).".to_string()
+                            } else if tool_name == "parallel_fetch" {
+                                let urls: Vec<String> = t_args
+                                    .get("urls")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                                    .unwrap_or_default();
+                                if urls.is_empty() {
+                                    "Hata: parallel_fetch için 'urls' dizisi gerekli.".to_string()
+                                } else {
+                                    let pages = crate::v4::extras::parallel_fetch_pages(&state_bg.http, &urls).await;
+                                    truncate_utf8_chars(
+                                        &serde_json::to_string_pretty(&json!({ "ok": true, "pages": pages })).unwrap_or_default(),
+                                        12000,
+                                    )
+                                }
                             } else {
                                 // Sağdaki 60 FPS yerel WebView2 panelini canlı izleme için aç (idempotent)
                                 let ev_open = json!({

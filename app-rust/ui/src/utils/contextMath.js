@@ -28,7 +28,7 @@ export function computeContextRingState({
   messages = [],
   cachedTokens = 0,
 }) {
-  const activeLimit = Number(slots?.n_ctx || 0) || maxCtx || 0;
+  const activeLimit = maxCtx > 0 ? maxCtx : (Number(slots?.n_ctx || 0) || 0);
   const livePast = streaming ? Number(slots?.n_past || 0) : 0;
   const livePrompt = streaming ? Number(slots?.n_prompt_tokens || 0) : 0;
   const liveDecoded = streaming ? Number(slots?.n_decoded || 0) : 0;

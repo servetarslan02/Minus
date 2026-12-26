@@ -322,7 +322,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "tarayici_kontrol",
-                "description": "Sağdaki 60 FPS canlı gömülü tarayıcıyı doğrudan kontrol eder. Araçlar: browser_navigate(url), browser_snapshot() [numaralı ref listesi], browser_click(ref|selector|text|x,y), browser_type(ref|selector?,text,submit?), browser_select(ref|selector,value|label), browser_wait_for(text|selector,timeout_ms?), browser_console(), browser_network(), browser_screenshot(badges?), browser_scroll(deltaY), browser_back(), browser_forward(), browser_reload(), browser_press_key(key), browser_eval(code), browser_new_tab(url?), browser_tabs(), browser_switch_tab(id), browser_close_tab(id), browser_home().",
+                "description": "Sağdaki 60 FPS canlı gömülü tarayıcıyı doğrudan kontrol eder. Araçlar: browser_navigate(url), browser_snapshot() [numaralı ref listesi], browser_click(ref|selector|text|x,y), browser_type(ref|selector?,text,submit?), browser_select(ref|selector,value|label), browser_wait_for(text|selector,timeout_ms?), browser_console(), browser_network(), browser_screenshot(badges?), browser_scroll(deltaY), browser_back(), browser_forward(), browser_reload(), browser_press_key(key), browser_eval(code), browser_new_tab(url?), browser_tabs(), browser_switch_tab(id), browser_close_tab(id), browser_home(), parallel_fetch(urls).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -443,7 +443,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "uzman_arac_cagir",
-                "description": "Uzman araçları şema şişirmeden çalıştırır: sculta_cagir, unity_araclar, unity_cagir, mcp_listele, mcp_cagir, hafiza_guncelle, hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum, not_listele, not_oku, not_yaz, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, tarayici_ac, arac_yukle, beceri_ara.",
+                "description": "Uzman araçları şema şişirmeden çalıştırır: proje_analiz, ast_ara, beceri_olustur, sculta_cagir, unity_araclar, unity_cagir, mcp_listele, mcp_cagir, hafiza_guncelle, hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum, not_listele, not_oku, not_yaz, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, tarayici_ac, arac_yukle, beceri_ara.",
                 "parameters": {
                     "type": "object",
                     "properties": {

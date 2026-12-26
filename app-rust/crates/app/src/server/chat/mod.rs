@@ -50,12 +50,14 @@ pub(super) async fn api_send_message(
     if content.is_empty() && image_data_url.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Mesaj boş" }))).into_response();
     }
+    let cloud_active = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir).is_some();
     let strata_up = port_open(state.paths.strata_port);
     let llama_up = port_open(state.paths.llama_port);
     let direct_llama = body
         .get("direct_llama")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+        || cloud_active
         || strata_up
         || llama_up;
 
@@ -141,8 +143,11 @@ pub(super) async fn api_send_message(
             let use_strata = prep.use_strata;
             let backend_base = prep.backend_base;
             let request_model = prep.request_model;
-            // Canlı Strata context.maxTokens değeri varsa statik YAML limitine tercih edilir.
-            let ctx_size = if use_strata {
+            let cloud_provider = prep.cloud_provider;
+            // Canlı Strata context.maxTokens veya bulut sağlayıcı context limiti kullanılır.
+            let ctx_size = if let Some(ref cp) = cloud_provider {
+                cp.context_size.max(8192)
+            } else if use_strata {
                 fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, false)
                     .await
                     .and_then(|m| m.pointer("/context/maxTokens").and_then(|v| v.as_u64()))
@@ -152,9 +157,16 @@ pub(super) async fn api_send_message(
                 ctx_size
             };
             let tools_schema = builtin_agent_tools_schema();
+            let engine_label = if let Some(ref cp) = cloud_provider {
+                format!("cloud-{}", cp.provider)
+            } else if use_strata {
+                "rust-direct-strata".to_string()
+            } else {
+                "rust-direct-llama".to_string()
+            };
             let meta = json!({
                 "type": "agent_meta",
-                "engine": if use_strata { "rust-direct-strata" } else { "rust-direct-llama" },
+                "engine": engine_label,
                 "model": request_model,
                 "estimated_tokens": est_tokens,
                 "ctx_size": ctx_size,
@@ -329,6 +341,7 @@ pub(super) async fn api_send_message(
                     &job_bg,
                     &backend_base,
                     &request_model,
+                    cloud_provider.as_ref(),
                     &messages,
                     &tools_schema,
                     &reasoning_effort_bg,
@@ -406,6 +419,7 @@ pub(super) async fn api_send_message(
                     &backend_base,
                     &request_model,
                     use_strata,
+                    cloud_provider.as_ref(),
                     ctx_usage_pct,
                     calls_to_run,
                     &round_text,

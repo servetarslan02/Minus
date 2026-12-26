@@ -5,7 +5,7 @@ use axum::{
 use minus_agent::AppState;
 use minus_browser::{
     cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_list_tabs, cdp_open_tab,
-    cdp_set_viewport, launch_cdp_browser, WebAccessPolicy,
+    cdp_set_viewport, html_to_markdown, launch_cdp_browser, WebAccessPolicy,
 };
 use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
@@ -303,13 +303,22 @@ pub async fn api_browser_native_state() -> Json<Value> {
     let cdp_ready = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
         .await
         .unwrap_or(false);
+    let now = now_ms();
+    let last_agent_action = list_live_browser_actions()
+        .into_iter()
+        .next()
+        .filter(|a| {
+            let ts = a.get("ts_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+            now.saturating_sub(ts) < 8000
+        });
     Json(json!({
         "ok": true,
         "visible": crate::window::native_browser_visible(),
         "url": crate::window::native_browser_url(),
         "active_id": active_id,
         "tabs": tabs,
-        "cdp_ready": cdp_ready
+        "cdp_ready": cdp_ready,
+        "last_agent_action": last_agent_action
     }))
 }
 
@@ -335,10 +344,104 @@ pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> J
             "ok": true,
             "url": snap.get("url").and_then(|v| v.as_str()).unwrap_or(""),
             "title": snap.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-            "text": snap.get("text").and_then(|v| v.as_str()).unwrap_or("")
+            "text": snap.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            "selection": snap.get("selection").and_then(|v| v.as_str()).unwrap_or(""),
+            "console_errors": snap.get("console_errors").cloned().unwrap_or_else(|| json!([])),
+            "net_errors": snap.get("net_errors").cloned().unwrap_or_else(|| json!([]))
         })),
         Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// Görsel tarayıcı sekmesini bozmadan en fazla 5 URL'yi paralel çekip temiz Markdown özeti döner.
+pub async fn parallel_fetch_pages(http: &reqwest::Client, urls: &[String]) -> Vec<Value> {
+    let pol = WebAccessPolicy::default();
+    let mut join = tokio::task::JoinSet::new();
+    for raw in urls.iter().take(5) {
+        let u = raw.trim().to_string();
+        if let Err(err) = pol.check_url(&u) {
+            join.spawn(async move { json!({ "url": u, "ok": false, "error": err }) });
+            continue;
+        }
+        let client = http.clone();
+        join.spawn(async move {
+            match client.get(&u).timeout(Duration::from_secs(12)).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let md: String = html_to_markdown(&body).chars().take(3500).collect();
+                    json!({ "url": u, "ok": status < 400, "status": status, "markdown": md })
+                }
+                Err(e) => json!({ "url": u, "ok": false, "error": format!("{e}") }),
+            }
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(res) = join.join_next().await {
+        if let Ok(v) = res {
+            out.push(v);
+        }
+    }
+    out
+}
+
+pub async fn api_browser_parallel_fetch(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let urls: Vec<String> = body
+        .get("urls")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if urls.is_empty() {
+        return Json(json!({ "ok": false, "error": "urls dizisi gerekli" }));
+    }
+    let pages = parallel_fetch_pages(&state.http, &urls).await;
+    Json(json!({ "ok": true, "count": pages.len(), "pages": pages }))
+}
+
+pub async fn api_browser_native_rag_save(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let skip_extract = body.get("no_extract").and_then(|v| v.as_bool()).unwrap_or(false);
+    if text.is_empty() && !skip_extract {
+        if let Ok(target) = cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
+            let ws_url = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !ws_url.is_empty() {
+                if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
+                    minus_browser::cdp_run_agent_tool(&ws_url, "browser_snapshot", &json!({}))
+                }).await {
+                    if url.is_empty() { url = snap.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(); }
+                    if title.is_empty() { title = snap.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(); }
+                    text = snap.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return Json(json!({ "ok": false, "error": "Kaydedilecek sayfa metni boş." }));
+    }
+    let doc_path = if url.is_empty() { format!("web/{title}") } else { url.clone() };
+    let full_text = if title.is_empty() { text } else { format!("# {title}\nKaynak: {url}\n\n{text}") };
+    let chunks = minus_rag::chunk_text_smart(&full_text, 750, 100);
+    let (vecs, mode) = minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = minus_rag::RagStore::new(&data_dir);
+        store.ingest_text(&doc_path, "web", &full_text, now_ms(), vecs.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    match res {
+        Ok(n) => Json(json!({ "ok": true, "chunks_added": n, "embedding_mode": mode, "url": url })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
 

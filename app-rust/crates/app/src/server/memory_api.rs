@@ -156,7 +156,8 @@ pub(super) async fn api_memory_add(
     let category = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
     let keywords = body.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
     let importance = body.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.8);
-    match add_memory(&state.paths.memory_db, content, category, keywords, importance) {
+    let workspace = body.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+    match add_memory_scoped(&state.paths.memory_db, content, category, keywords, importance, workspace) {
         Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }

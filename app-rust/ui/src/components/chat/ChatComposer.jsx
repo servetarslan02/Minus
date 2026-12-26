@@ -1,7 +1,7 @@
 import ComposerPopups from "./ComposerPopups.jsx";
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Plus, ArrowUp, ArrowDown, CornerDownRight, Square, X, Mic, MicOff } from "lucide-react";
+import { Plus, ArrowUp, ArrowDown, Square, X, Mic, MicOff } from "lucide-react";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { EffortToggle } from "./ChatWidgets.jsx";
 import ContextRing from "./ContextRing.jsx";
@@ -300,7 +300,7 @@ export default function ChatComposer({ ctx }) {
                   </button>
                   {streaming && input.trim() && (
                     <motion.button
-                      key="steer-now-btn"
+                      key="queue-send-btn"
                       type="button"
                       initial={{ opacity: 0, scale: 0.9 }}
                       animate={{ opacity: 1, scale: 1 }}
@@ -308,13 +308,13 @@ export default function ChatComposer({ ctx }) {
                       whileHover={{ scale: 1.03 }}
                       whileTap={{ scale: 0.95 }}
                       transition={SPRING_SNAPPY}
-                      onClick={() => steerMessage?.(input)}
+                      onClick={() => sendMessage()}
                       style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
                       className="h-8 px-2.5 rounded-full inline-flex items-center gap-1 text-[11.5px] font-medium hover:brightness-110 cursor-pointer shrink-0 transition"
-                      title="Mevcut işlemi durdurup bu mesajı hemen gönder"
+                      title="Mesajı kuyruğa gönder (oradan yönlendirebilirsin)"
                     >
-                      <CornerDownRight className="w-3.5 h-3.5" />
-                      <span>Mesajı yönlendir</span>
+                      <ArrowUp className="w-3.5 h-3.5" />
+                      <span>Gönder</span>
                     </motion.button>
                   )}
                   <AnimatePresence mode="wait" initial={false}>

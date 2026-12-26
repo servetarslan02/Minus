@@ -1,5 +1,6 @@
-import React from "react";
-import { Globe, Plus, Plug, Server, Terminal, Trash2 } from "lucide-react";
+﻿import React, { useCallback, useEffect, useState } from "react";
+import { Globe, Plus, Plug, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
+import { getAuthHeaders } from "../../api.js";
 import { Badge, Button, SegmentedControl, StatusDot } from "../ui.jsx";
 import { BulkBar, Checkbox, EmptyState } from "./StudioPrimitives.jsx";
 
@@ -7,6 +8,42 @@ export default function ToolsMcpSubTab({
   mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
   mcpTransport, setMcpTransport, saveMcp, deleteMcp, bulkDeleteMcps, isBusy,
 }) {
+  const [poolMap, setPoolMap] = useState({});
+  const [resetting, setResetting] = useState("");
+
+  const refreshPool = useCallback(async () => {
+    try {
+      const r = await fetch("/api/mcps/pool", { headers: getAuthHeaders() });
+      const d = await r.json();
+      if (d?.ok && Array.isArray(d.pool)) {
+        const next = {};
+        for (const item of d.pool) {
+          if (item?.name) next[String(item.name).toLowerCase()] = item;
+        }
+        setPoolMap(next);
+      }
+    } catch {
+      // aÄŸ geÃ§ici hatasÄ± sessizce geÃ§ilir
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshPool();
+  }, [refreshPool, mcps.length]);
+
+  const resetPoolItem = async (name) => {
+    setResetting(name);
+    try {
+      await fetch("/api/mcps/pool/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ name }),
+      });
+      await refreshPool();
+    } finally {
+      setResetting("");
+    }
+  };
   return (
         <div className="space-y-4">
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden">
@@ -100,6 +137,7 @@ export default function ToolsMcpSubTab({
               {mcps.map((m) => {
                 const checked = selectedMcps.includes(m.name);
                 const isHttp = Boolean(m.url);
+                const warmInfo = poolMap[String(m.name || "").toLowerCase()] || null;
                 const cmdText =
                   m.url ||
                   `${m.command || ""} ${Array.isArray(m.args) ? m.args.join(" ") : m.args || ""}`.trim();
@@ -136,15 +174,34 @@ export default function ToolsMcpSubTab({
                                 {m.source === "registry_db" ? "DB" : "JSON"}
                               </Badge>
                             )}
+                            {!isHttp && m.enabled !== false && m.enable !== false && (
+                              <Badge tone={warmInfo ? "accent" : "neutral"}>
+                                {warmInfo ? `Sıcak (${warmInfo.call_count || 0})` : "Soğuk"}
+                              </Badge>
+                            )}
                             {(m.enabled === false || m.enable === false) && (
+
                               <Badge tone="warn">Pasif</Badge>
                             )}
                           </div>
                         </div>
                       </div>
-                      <Button size="xs" variant="danger" onClick={() => deleteMcp(m.name)}>
-                        <Trash2 className="w-3 h-3" />
-                      </Button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {warmInfo && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            title="SÄ±cak MCP baÄŸlantÄ±sÄ±nÄ± sÄ±fÄ±rla"
+                            disabled={resetting === m.name}
+                            onClick={() => resetPoolItem(m.name)}
+                          >
+                            <RotateCw className={`w-3 h-3 ${resetting === m.name ? "animate-spin" : ""}`} />
+                          </Button>
+                        )}
+                        <Button size="xs" variant="danger" onClick={() => deleteMcp(m.name)}>
+                          <Trash2 className="w-3 h-3" />
+                        </Button>
+                      </div>
                     </div>
                     <div className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--text-secondary)] truncate">
                       {cmdText || "(komut belirtilmedi)"}

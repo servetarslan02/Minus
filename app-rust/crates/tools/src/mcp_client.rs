@@ -1,0 +1,455 @@
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub struct McpClient {
+        pub ns: String,
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+        next_id: AtomicU64,
+    }
+
+    impl McpClient {
+        pub fn spawn(ns: &str, program: &str, args: &[&str]) -> Result<Self, String> {
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("{ns} başlatılamadı: {e}"))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("{ns} stdin kanalı açılamadı"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("{ns} stdout kanalı açılamadı"))?;
+            let mut client = Self {
+                ns: ns.to_string(),
+                child,
+                stdin,
+                stdout: BufReader::new(stdout),
+                next_id: AtomicU64::new(1),
+            };
+            client.initialize()?;
+            Ok(client)
+        }
+
+        fn next_rpc_id(&self) -> u64 {
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        }
+
+        pub fn send_request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            let id = self.next_rpc_id();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            });
+            let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+            writeln!(self.stdin, "{line}")
+                .and_then(|_| self.stdin.flush())
+                .map_err(|e| format!("{} yazma hatası: {e}", self.ns))?;
+
+            const MAX_SKIPPED_LINES: usize = 4096;
+            let mut skipped = 0usize;
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                let n = self
+                    .stdout
+                    .read_line(&mut buf)
+                    .map_err(|e| format!("{} okuma hatası: {e}", self.ns))?;
+                if n == 0 {
+                    return Err(format!("{} sunucusu beklenmedik şekilde kapandı", self.ns));
+                }
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    skipped += 1;
+                    if skipped >= MAX_SKIPPED_LINES {
+                        return Err(format!("{} yanıt vermeden aşırı boş satır üretti", self.ns));
+                    }
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    skipped += 1;
+                    if skipped >= MAX_SKIPPED_LINES {
+                        return Err(format!("{} yanıt vermeden aşırı geçersiz çıktı üretti", self.ns));
+                    }
+                    continue;
+                };
+                if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                    if let Some(err) = msg.get("error") {
+                        return Err(format!(
+                            "HATA: {}",
+                            err.get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("bilinmeyen JSON-RPC hatası")
+                        ));
+                    }
+                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+                skipped += 1;
+                if skipped >= MAX_SKIPPED_LINES {
+                    return Err(format!("{} beklenen istek kimliği ({id}) için yanıt dönmedi", self.ns));
+                }
+            }
+        }
+
+        fn send_notification(&mut self, method: &str) -> Result<(), String> {
+            let req = json!({ "jsonrpc": "2.0", "method": method });
+            let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+            writeln!(self.stdin, "{line}")
+                .and_then(|_| self.stdin.flush())
+                .map_err(|e| format!("{} bildirim hatası: {e}", self.ns))
+        }
+
+        fn initialize(&mut self) -> Result<(), String> {
+            let _ = self.send_request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "jarvis-rust-kopru", "version": "1.0" }
+                }),
+            )?;
+            self.send_notification("notifications/initialized")
+        }
+
+        pub fn list_tools(&mut self) -> Result<Vec<Value>, String> {
+            let res = self.send_request("tools/list", json!({}))?;
+            Ok(res
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
+            self.send_request("tools/call", json!({ "name": name, "arguments": args }))
+        }
+    }
+
+    impl Drop for McpClient {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Kalıcı Sıcak MCP Bağlantı Havuzu (McpConnectionPool)
+    // -------------------------------------------------------------------------
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const MCP_POOL_IDLE_TTL: Duration = Duration::from_secs(600);
+
+    struct McpPoolEntry {
+        client: McpClient,
+        program: String,
+        args: Vec<String>,
+        created_at: Instant,
+        last_used: Instant,
+        call_count: u64,
+    }
+
+    impl McpPoolEntry {
+        fn is_alive(&mut self) -> bool {
+            matches!(self.client.child.try_wait(), Ok(None))
+        }
+
+        fn matches(&self, program: &str, args: &[&str]) -> bool {
+            self.program == program
+                && self.args.len() == args.len()
+                && self.args.iter().zip(args.iter()).all(|(a, b)| a == b)
+        }
+    }
+
+    type McpSlot = Arc<Mutex<Option<McpPoolEntry>>>;
+
+    static MCP_POOL: OnceLock<Mutex<HashMap<String, McpSlot>>> = OnceLock::new();
+
+    fn pool() -> &'static Mutex<HashMap<String, McpSlot>> {
+        MCP_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn slot_for(ns: &str) -> Result<McpSlot, String> {
+        let key = ns.to_ascii_lowercase();
+        let mut map = pool().lock().map_err(|_| "MCP havuz kilidi bozuldu".to_string())?;
+        Ok(map
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone())
+    }
+
+    /// Ortak havuz işlemi: sunucu bazlı (`McpSlot`) kilit altında sıcak MCP istemcisini alır
+    /// (yoksa/ölüyse/TTL dolduysa/komut değiştiyse başlatır); iletişim kopmasında tek seferlik yeniden dener.
+    fn with_pooled_client<T, F>(ns: &str, program: &str, args: &[&str], mut op: F) -> Result<T, String>
+    where
+        F: FnMut(&mut McpClient) -> Result<T, String>,
+    {
+        let slot = slot_for(ns)?;
+        let mut guard = slot
+            .lock()
+            .map_err(|_| format!("'{ns}' MCP slot kilidi bozuldu"))?;
+
+        let need_respawn = match guard.as_mut() {
+            Some(e) => {
+                e.last_used.elapsed() >= MCP_POOL_IDLE_TTL
+                    || !e.matches(program, args)
+                    || !e.is_alive()
+            }
+            None => true,
+        };
+        if need_respawn {
+            *guard = None;
+            let client = McpClient::spawn(ns, program, args)?;
+            let now = Instant::now();
+            *guard = Some(McpPoolEntry {
+                client,
+                program: program.to_string(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                created_at: now,
+                last_used: now,
+                call_count: 0,
+            });
+        }
+
+        let res = {
+            let e = guard.as_mut().unwrap();
+            match op(&mut e.client) {
+                Ok(val) => Ok(val),
+                Err(err) if !err.starts_with("HATA:") && !e.is_alive() => {
+                    *guard = None;
+                    let client = McpClient::spawn(ns, program, args)?;
+                    let now = Instant::now();
+                    *guard = Some(McpPoolEntry {
+                        client,
+                        program: program.to_string(),
+                        args: args.iter().map(|s| (*s).to_string()).collect(),
+                        created_at: now,
+                        last_used: now,
+                        call_count: 0,
+                    });
+                    op(&mut guard.as_mut().unwrap().client)
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        let transport_broken = matches!(&res, Err(e) if !e.starts_with("HATA:"));
+        if transport_broken {
+            *guard = None;
+        } else if let Some(e) = guard.as_mut() {
+            e.last_used = Instant::now();
+            e.call_count += 1;
+            if !e.is_alive() {
+                *guard = None;
+            }
+        }
+        res
+    }
+
+    /// Havuzdaki sıcak MCP istemcisi üzerinden araç çağırır (soğuk başlatmayı ortadan kaldırır).
+    pub fn call_tool_pooled(
+        ns: &str,
+        program: &str,
+        args: &[&str],
+        tool_name: &str,
+        tool_args: Value,
+    ) -> Result<Value, String> {
+        with_pooled_client(ns, program, args, |c| c.call_tool(tool_name, tool_args.clone()))
+    }
+
+    /// Havuzdaki sıcak MCP istemcisi üzerinden araç listesini alır.
+    pub fn list_tools_pooled(ns: &str, program: &str, args: &[&str]) -> Result<Vec<Value>, String> {
+        with_pooled_client(ns, program, args, |c| c.list_tools())
+    }
+
+    /// Havuzdaki tüm sıcak MCP bağlantılarının durumunu döndürür.
+    pub fn pool_status() -> Vec<Value> {
+        let slots: Vec<McpSlot> = {
+            let Ok(map) = pool().lock() else {
+                return Vec::new();
+            };
+            map.values().cloned().collect()
+        };
+        let mut items: Vec<Value> = Vec::new();
+        for slot in slots {
+            let Ok(mut guard) = slot.lock() else {
+                continue;
+            };
+            if let Some(e) = guard.as_mut() {
+                if e.last_used.elapsed() >= MCP_POOL_IDLE_TTL || !e.is_alive() {
+                    *guard = None;
+                    continue;
+                }
+                items.push(json!({
+                    "name": e.client.ns,
+                    "warm": true,
+                    "alive": true,
+                    "pid": e.client.child.id(),
+                    "call_count": e.call_count,
+                    "idle_secs": e.last_used.elapsed().as_secs(),
+                    "uptime_secs": e.created_at.elapsed().as_secs(),
+                    "program": e.program,
+                }));
+            }
+        }
+        items.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
+        items
+    }
+
+    /// Belirtilen MCP'yi (veya `None` ise tüm havuzu) sıfırlar/kapatır.
+    pub fn pool_reset(ns: Option<&str>) -> usize {
+        let targets: Vec<McpSlot> = {
+            let Ok(mut map) = pool().lock() else {
+                return 0;
+            };
+            match ns.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Some(target) => map
+                    .remove(&target.to_ascii_lowercase())
+                    .into_iter()
+                    .collect(),
+                None => map.drain().map(|(_, v)| v).collect(),
+            }
+        };
+        let mut closed = 0usize;
+        for slot in targets {
+            if let Ok(mut guard) = slot.lock() {
+                if guard.take().is_some() {
+                    closed += 1;
+                }
+            }
+        }
+        closed
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn ps_mock_mcp_script() -> &'static str {
+            r#"
+$ErrorActionPreference = 'Stop'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $msg = $line | ConvertFrom-Json
+  if ($null -eq $msg.id) { continue }
+  if ($msg.method -eq 'initialize') {
+    $resp = @{ jsonrpc='2.0'; id=$msg.id; result=@{ protocolVersion='2024-11-05'; serverInfo=@{ name='mock'; version='1.0' } } } | ConvertTo-Json -Compress -Depth 6
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  } elseif ($msg.method -eq 'tools/list') {
+    $resp = @{ jsonrpc='2.0'; id=$msg.id; result=@{ tools=@(@{ name='echo_pid' }) } } | ConvertTo-Json -Compress -Depth 6
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  } elseif ($msg.method -eq 'tools/call') {
+    if ($msg.params.name -eq 'die_now') { [Environment]::Exit(42) }
+    $resp = @{ jsonrpc='2.0'; id=$msg.id; result=@{ pid=$PID; tool=$msg.params.name } } | ConvertTo-Json -Compress -Depth 6
+    [Console]::Out.WriteLine($resp)
+    [Console]::Out.Flush()
+  }
+}
+"#
+        }
+
+        #[test]
+        fn pool_reuses_same_pid_and_resets_cleanly() {
+            let script = ps_mock_mcp_script();
+            let args = ["-NoProfile", "-Command", script];
+
+            let r1 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
+            let r2 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
+            let r3 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
+            let pid1 = r1["pid"].as_u64().unwrap();
+            assert_eq!(pid1, r2["pid"].as_u64().unwrap(), "2. çağrı aynı sıcak PID'i kullanmalı");
+            assert_eq!(pid1, r3["pid"].as_u64().unwrap(), "3. çağrı aynı sıcak PID'i kullanmalı");
+
+            let st = pool_status();
+            let entry = st.iter().find(|x| x["name"] == "test_warm_reuse").unwrap();
+            assert_eq!(entry["call_count"], json!(3));
+
+            assert_eq!(pool_reset(Some("test_warm_reuse")), 1);
+            assert!(pool_status().iter().all(|x| x["name"] != "test_warm_reuse"));
+
+            let r4 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
+            assert_ne!(pid1, r4["pid"].as_u64().unwrap(), "Reset sonrası yeni PID başlamalı");
+            let _ = pool_reset(Some("test_warm_reuse"));
+        }
+
+        #[test]
+        fn pool_recovers_from_mid_call_crash_and_args_change() {
+            let script = ps_mock_mcp_script();
+            let args1 = ["-NoProfile", "-Command", script];
+            let r1 = call_tool_pooled("test_crash_rec", "powershell.exe", &args1, "echo_pid", json!({})).unwrap();
+            let pid1 = r1["pid"].as_u64().unwrap();
+
+            // Süreci zorla öldüren çağrı -> otomatik tek seferlik yeniden başlatma ile die_now yine ölse bile hata dönmeli,
+            // sonraki normal çağrı ise temiz toparlanmalı
+            let crash_err = call_tool_pooled("test_crash_rec", "powershell.exe", &args1, "die_now", json!({}));
+            assert!(crash_err.is_err(), "Ölen süreç hata dönmeli");
+
+            let r2 = call_tool_pooled("test_crash_rec", "powershell.exe", &args1, "echo_pid", json!({})).unwrap();
+            let pid2 = r2["pid"].as_u64().unwrap();
+            assert_ne!(pid1, pid2, "Çökme sonrası yeni süreç başlatılmalı");
+
+            // Argüman değişince eski süreç bırakılıp yenisi açılmalı
+            let script2 = format!("{script}\n# v2");
+            let args2 = ["-NoProfile", "-Command", script2.as_str()];
+            let r3 = call_tool_pooled("test_crash_rec", "powershell.exe", &args2, "echo_pid", json!({})).unwrap();
+            assert_ne!(pid2, r3["pid"].as_u64().unwrap(), "Argüman değişiminde yeni PID başlatılmalı");
+            let _ = pool_reset(Some("test_crash_rec"));
+        }
+
+        #[test]
+        fn pool_handles_concurrent_hammer_without_duplicate_or_panic() {
+            let script = ps_mock_mcp_script();
+            let pids: Vec<u64> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for _ in 0..6 {
+                    handles.push(s.spawn(|| {
+                        let args = ["-NoProfile", "-Command", script];
+                        let r = call_tool_pooled("test_hammer", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
+                        r["pid"].as_u64().unwrap()
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(pids.iter().all(|&p| p == pids[0]), "Eşzamanlı 6 çağrı aynı tek sıcak PID'i paylaşmalı: {pids:?}");
+            let st = pool_status();
+            let entry = st.iter().find(|x| x["name"] == "test_hammer").unwrap();
+            assert_eq!(entry["call_count"], json!(6));
+            let _ = pool_reset(Some("test_hammer"));
+        }
+
+        #[test]
+        fn client_rejects_garbage_and_immediate_eof_without_hang() {
+            let err = McpClient::spawn(
+                "test_garbage",
+                "powershell.exe",
+                &["-NoProfile", "-Command", "Write-Output 'not json'; exit 0"],
+            );
+            assert!(err.is_err(), "Geçersiz çıktı + ani kapanma temiz hata dönmeli");
+            assert_eq!(pool_reset(Some("nonexistent_xyz")), 0);
+        }
+    }

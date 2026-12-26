@@ -219,6 +219,39 @@ pub(super) async fn dispatch_universal_tool(
             }
             return Ok(json!({ "todos": todos::load_todos(&todos_path) }));
         }
+        if tool_name == "proje_analiz" {
+            let target = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| state.paths.root.clone());
+            return Ok(minus_tools::project_intel::analyze_project(&target));
+        }
+        if tool_name == "ast_ara" {
+            let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
+            let target = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from);
+            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            return minus_tools::project_intel::run_ast_grep(
+                &state.paths.root,
+                pat,
+                lang,
+                target.as_deref(),
+                lim,
+            );
+        }
+        if tool_name == "beceri_olustur" {
+            let out = super::execute_agent_tool(&state, "beceri_olustur", args);
+            if out.is_error {
+                return Err(out.combined);
+            }
+            return Ok(serde_json::from_str::<Value>(&out.combined).unwrap_or_else(|_| json!({ "text": out.combined })));
+        }
         if is_builtin {
             return dispatch_builtin_tool(
                 &state.paths.root,
@@ -358,6 +391,9 @@ pub(super) async fn dispatch_universal_tool(
         .iter()
         .find(|m| m.get("name").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case(ns)).unwrap_or(false))
     {
+        if !mcp_is_enabled(mcp_cfg) {
+            return Err(format!("'{ns}' MCP sunucusu devre dışı (enable: false)."));
+        }
         let url = mcp_cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !url.is_empty() {
             let rpc_req = json!({
@@ -382,26 +418,13 @@ pub(super) async fn dispatch_universal_tool(
         }
         let cmd = mcp_cfg.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !cmd.is_empty() {
-            let args_vec: Vec<String> = if let Some(arr) = mcp_cfg.get("args_list").and_then(|v| v.as_array()) {
-                arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
-            } else if let Some(arr) = mcp_cfg.get("args").and_then(|v| v.as_array()) {
-                arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
-            } else {
-                mcp_cfg
-                    .get("args")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .map(String::from)
-                    .collect()
-            };
+            let args_vec = extract_mcp_args(mcp_cfg);
             let ns_owned = ns.to_string();
             let tool_owned = tool_name.to_string();
             let args_owned = args.clone();
             return tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-                mcp_client::McpClient::spawn(&ns_owned, &cmd, &refs)
-                    .and_then(|mut c| c.call_tool(&tool_owned, args_owned))
+                mcp_client::call_tool_pooled(&ns_owned, &cmd, &refs, &tool_owned, args_owned)
             })
             .await
             .map_err(|e| format!("MCP görev hatası: {e}"))?;
@@ -415,8 +438,7 @@ pub(super) async fn dispatch_universal_tool(
         let args_owned = args.clone();
         return tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-            mcp_client::McpClient::spawn(&ns_owned, &program, &refs)
-                .and_then(|mut c| c.call_tool(&tool_owned, args_owned))
+            mcp_client::call_tool_pooled(&ns_owned, &program, &refs, &tool_owned, args_owned)
         })
         .await
         .map_err(|e| format!("MCP görev hatası: {e}"))?;

@@ -13,6 +13,7 @@ pub(super) async fn run_stream_round(
     job_bg: &Arc<StreamJob>,
     backend_base: &str,
     request_model: &str,
+    cloud_provider: Option<&minus_agent::cloud::CloudProviderConfig>,
     messages: &[Value],
     tools_schema: &Value,
     reasoning_effort_bg: &str,
@@ -74,9 +75,25 @@ pub(super) async fn run_stream_round(
                     std::collections::BTreeMap::new();
                 let mut round_error = false;
 
-                match send_llama_chat_stream(&state_bg.http, &backend_base, &llama_payload).await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let mut stream = resp.bytes_stream();
+                let stream_outcome: Result<minus_agent::cloud::ChatByteStream, (u16, String)> =
+                    if let Some(cfg) = cloud_provider {
+                        minus_agent::cloud::send_cloud_chat_stream(&state_bg.http, cfg, &llama_payload)
+                            .await
+                            .map_err(|e| (502, e))
+                    } else {
+                        match send_llama_chat_stream(&state_bg.http, &backend_base, &llama_payload).await {
+                            Ok(resp) if resp.status().is_success() => Ok(Box::pin(resp.bytes_stream())),
+                            Ok(resp) => {
+                                let code = resp.status().as_u16();
+                                let txt = resp.text().await.unwrap_or_default();
+                                Err((code, txt))
+                            }
+                            Err(e) => Err((502, e)),
+                        }
+                    };
+
+                match stream_outcome {
+                    Ok(mut stream) => {
                         let mut raw_buf: Vec<u8> = Vec::new();
                         while let Some(item) = stream.next().await {
                             if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
@@ -253,24 +270,17 @@ pub(super) async fn run_stream_round(
                             }
                         }
                     }
-                    Ok(resp) => {
-                        let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        if can_retry_overflow && is_context_overflow_error(code, &txt) {
+                    Err((code, txt)) => {
+                        if code != 502 && can_retry_overflow && is_context_overflow_error(code, &txt) {
                             context_overflow = true;
                             round_error = true;
                         } else {
-                            let msg = json!({ "type": "error", "error": format!("HTTP {code}: {txt}") });
+                            let err_text = if code == 502 { txt } else { format!("HTTP {code}: {txt}") };
+                            let msg = json!({ "type": "error", "error": err_text });
                             push(Bytes::from(format!("data: {msg}\n\n")));
                             *sent_stopped = true;
                             round_error = true;
                         }
-                    }
-                    Err(e) => {
-                        let msg = json!({ "type": "error", "error": e });
-                        push(Bytes::from(format!("data: {msg}\n\n")));
-                        *sent_stopped = true;
-                        round_error = true;
                     }
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);

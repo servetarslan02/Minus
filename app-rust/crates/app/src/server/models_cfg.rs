@@ -243,6 +243,9 @@ pub(super) async fn api_models_configure(
     let mmproj = body.get("mmproj").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let activate = body.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
     let load_vram = body.get("load_vram").and_then(|v| v.as_bool()).unwrap_or(false);
+    if activate {
+        let _ = minus_agent::cloud::deactivate_all_cloud_providers(&state.paths.data_dir);
+    }
     let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
     let is_strata_id = id.starts_with("strata-")
         || id.eq_ignore_ascii_case("strata")
@@ -317,6 +320,17 @@ pub(super) async fn api_models_configure(
     let mut load_triggered = false;
     let mut load_error: Option<String> = None;
 
+    if activate && !id.is_empty() && is_strata_id {
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_llama_server(&st)).await;
+        if port_open(state.paths.strata_port) {
+            load_triggered = true;
+            load_ok = true;
+        } else {
+            load_error = Some("Strata (:47831) kapalı. Önce Strata sunucusunu başlatın.".to_string());
+        }
+    }
+
     if (activate || load_vram) && !id.is_empty() && !is_strata_id {
         if !port_open(state.paths.llama_port) {
             let st = state.clone();
@@ -343,14 +357,40 @@ pub(super) async fn api_models_configure(
                 .send()
                 .await;
             match res {
-                Ok(r) => {
-                    load_ok = r.status().is_success();
-                    if !load_ok {
-                        load_error = Some(format!("HTTP {}", r.status()));
-                    }
+                Ok(r) if r.status().is_success() => {
+                    load_ok = true;
                 }
-                Err(e) => {
-                    load_error = Some(e.to_string());
+                _ => {
+                    // Tekli llama-server modunda /models/load başarısızsa sunucuyu yeni modeller.ini ile yeniden başlat
+                    let st = state.clone();
+                    let restart_res = tokio::task::spawn_blocking(move || {
+                        let _ = stop_llama_server(&st);
+                        std::thread::sleep(Duration::from_millis(350));
+                        start_llama_server(&st)
+                    })
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+                    if port_open(state.paths.llama_port) {
+                        started_server = true;
+                        let r2 = state
+                            .http
+                            .post(format!("{}/models/load", state.paths.llama_base()))
+                            .json(&json!({ "model": id }))
+                            .timeout(Duration::from_secs(120))
+                            .send()
+                            .await;
+                        match r2 {
+                            Ok(r) if r.status().is_success() => load_ok = true,
+                            Ok(r) => load_error = Some(format!("HTTP {}", r.status())),
+                            Err(e) => load_error = Some(e.to_string()),
+                        }
+                    } else {
+                        load_error = restart_res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .or_else(|| Some("llama-server yeniden başlatılamadı".to_string()));
+                    }
                 }
             }
         }

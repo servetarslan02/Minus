@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   X, ArrowLeft, ArrowRight, RotateCw, Home, Plus, Code2, FileText, Loader2,
   Star, Copy, Check, BookOpen, Search, Maximize2, Minimize2, ZoomIn, ZoomOut, Globe, MoreHorizontal,
+  Bug, Database,
 } from "lucide-react";
 import { getAuthHeaders } from "../api.js";
 
@@ -43,6 +44,10 @@ export default function AgentBrowserDrawer({
   const [zoomPct, setZoomPct] = useState(100);
   const [expanded, setExpanded] = useState(false);
   const [urlFocused, setUrlFocused] = useState(false);
+  const [agentAction, setAgentAction] = useState(null);
+  const [savingRag, setSavingRag] = useState(false);
+  const [ragSavedMsg, setRagSavedMsg] = useState("");
+  const closedTabsRef = useRef([]);
   const [engine, setEngine] = useState(() => {
     try { return localStorage.getItem("minus-search-engine") || "ddg"; } catch { return "ddg"; }
   });
@@ -107,6 +112,7 @@ export default function AgentBrowserDrawer({
         const act = d.tabs.find((x) => x.active);
         if (act?.url && !act.url.includes("/browser-home")) recordHistory(act.url, act.title);
       }
+      setAgentAction(d.last_agent_action || null);
     } catch {}
   }, [recordHistory]);
 
@@ -222,10 +228,62 @@ export default function AgentBrowserDrawer({
       const r = await fetch("/api/browser/native/extract", { method: "POST", headers: getAuthHeaders() });
       if (r.ok) {
         const d = await r.json();
-        if (d.ok) onSendPageToChat(d);
+        if (d.ok) {
+          const preferred = d.selection ? `[Seçili Metin]\n${d.selection}` : d.text;
+          onSendPageToChat({ ...d, text: preferred });
+        }
       }
     } catch {}
     finally { setExtracting(false); }
+  };
+
+  const handleSendErrorsToChat = async () => {
+    if (extracting || !onSendPageToChat) return;
+    setExtracting(true);
+    setMoreOpen(false);
+    try {
+      const r = await fetch("/api/browser/native/extract", { method: "POST", headers: getAuthHeaders() });
+      if (r.ok) {
+        const d = await r.json();
+        const cErrs = Array.isArray(d.console_errors) ? d.console_errors : [];
+        const nErrs = Array.isArray(d.net_errors) ? d.net_errors : [];
+        const lines = [];
+        if (cErrs.length > 0) {
+          lines.push("Konsol Hataları:");
+          for (const e of cErrs) lines.push(`- [${e.level || "error"}] ${e.text || ""}`);
+        }
+        if (nErrs.length > 0) {
+          lines.push("Ağ Hataları (HTTP >= 400 / Bağlantı):");
+          for (const e of nErrs) lines.push(`- [${e.status ?? 0}] ${e.url || ""} ${e.error || ""}`.trim());
+        }
+        const report = lines.length > 0
+          ? lines.join("\n")
+          : "Bu sayfada şu ana kadar konsol veya ağ hatası yakalanmadı.";
+        onSendPageToChat({ url: d.url || currentUrl, title: `${d.title || "Sayfa"} — Hata Raporu`, text: report });
+      }
+    } catch {}
+    finally { setExtracting(false); }
+  };
+
+  const handleSaveToRag = async () => {
+    if (savingRag) return;
+    setSavingRag(true);
+    setRagSavedMsg("");
+    try {
+      const r = await fetch("/api/browser/native/rag-save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ url: currentUrl, title: activeTab?.title || "" }),
+      });
+      const d = await r.json();
+      setRagSavedMsg(d?.ok ? `RAG +${d.chunks_added || 0}` : "Hata");
+      schedule(() => setRagSavedMsg(""), 2400);
+    } catch {
+      setRagSavedMsg("Hata");
+      schedule(() => setRagSavedMsg(""), 2400);
+    } finally {
+      setSavingRag(false);
+    }
   };
 
   const toggleBookmark = () => {
@@ -267,8 +325,16 @@ export default function AgentBrowserDrawer({
     const onKey = (e) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       const k = String(e.key || "").toLowerCase();
-      if (k === "t") { e.preventDefault(); sendAction({ action: "new_tab" }); }
-      else if (k === "w" && activeTabId) { e.preventDefault(); sendAction({ action: "close_tab", id: activeTabId }); }
+      if (k === "t" && e.shiftKey) {
+        e.preventDefault();
+        const prevUrl = closedTabsRef.current.pop();
+        if (prevUrl) sendAction({ action: "new_tab", url: prevUrl });
+      } else if (k === "t") { e.preventDefault(); sendAction({ action: "new_tab" }); }
+      else if (k === "w" && activeTabId) {
+        e.preventDefault();
+        if (activeTab?.url && !activeTab.url.includes("/browser-home")) closedTabsRef.current.push(activeTab.url);
+        sendAction({ action: "close_tab", id: activeTabId });
+      }
       else if (k === "l") { e.preventDefault(); urlInputRef.current?.focus(); urlInputRef.current?.select(); }
       else if (k === "f") {
         e.preventDefault();
@@ -340,6 +406,15 @@ export default function AgentBrowserDrawer({
           })}
         </div>
 
+        {agentAction?.tool && (
+          <span
+            className="h-6 px-2 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10.5px] font-medium text-[var(--accent-text)] inline-flex items-center gap-1 shrink-0 animate-pulse"
+            title={`Ajan şu anda çalışıyor: ${agentAction.tool}`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
+            <span>Ajan: {agentAction.tool.replace("browser_", "")}</span>
+          </span>
+        )}
         {tabs.length > 1 && (
           <span className="h-6 px-1.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[10.5px] font-mono text-[var(--text-secondary)] inline-flex items-center justify-center shrink-0">
             {tabs.length}
@@ -433,26 +508,49 @@ export default function AgentBrowserDrawer({
 
       {/* Satır içi Sayfa Araçları Şeridi (Win32 WebView2 tarafından asla kapatılmaz) */}
       {moreOpen && (
-        <div className="h-9 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-1.5">
+        <div className="h-9 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => { setMoreOpen(false); setFindOpen(true); schedule(() => findInputRef.current?.focus(), 40); }}
-              className="h-6.5 px-2.5 rounded-lg glass-btn inline-flex items-center gap-1.5 text-[11px] text-[var(--text-primary)] cursor-pointer"
+              className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0"
+              title="Sayfada bul (Ctrl+F)"
             >
-              <Search className="w-3 h-3 text-[var(--accent-text)]" />
-              <span>Bul (Ctrl+F)</span>
+              <Search className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
+              <span>Bul</span>
             </button>
             <button
               type="button"
               onClick={() => { setMoreOpen(false); sendAction({ action: "reader_mode" }); }}
-              className="h-6.5 px-2.5 rounded-lg glass-btn inline-flex items-center gap-1.5 text-[11px] text-[var(--text-primary)] cursor-pointer"
+              className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0"
+              title="Okuma Modu"
             >
-              <BookOpen className="w-3 h-3 text-[var(--accent-text)]" />
-              <span>Okuma Modu</span>
+              <BookOpen className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
+              <span>Okuma</span>
+            </button>
+            {onSendPageToChat && (
+              <button
+                type="button"
+                onClick={handleSendErrorsToChat}
+                className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0"
+                title="Konsol ve 4xx/5xx ağ hatalarını sohbete gönder"
+              >
+                <Bug className="w-3 h-3 text-amber-400 shrink-0" />
+                <span>Hatalar</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={savingRag}
+              onClick={handleSaveToRag}
+              className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+              title="Açık sayfayı kalıcı RAG bilgi tabanına kaydet"
+            >
+              {savingRag ? <Loader2 className="w-3 h-3 animate-spin shrink-0" /> : <Database className="w-3 h-3 text-emerald-400 shrink-0" />}
+              <span>{ragSavedMsg || "RAG"}</span>
             </button>
           </div>
-          <div className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+          <div className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)] shrink-0">
             <button type="button" onClick={() => adjustZoom(-10)} className="w-6 h-6 rounded-md glass-btn inline-flex items-center justify-center cursor-pointer" title="Uzaklaştır"><ZoomOut className="w-3 h-3" /></button>
             <span className="w-10 text-center font-mono text-[10.5px]">{zoomPct}%</span>
             <button type="button" onClick={() => adjustZoom(10)} className="w-6 h-6 rounded-md glass-btn inline-flex items-center justify-center cursor-pointer" title="Yakınlaştır"><ZoomIn className="w-3 h-3" /></button>

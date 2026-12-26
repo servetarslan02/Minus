@@ -86,6 +86,8 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/browser/native/action", post(extras::api_browser_native_action))
         .route("/api/browser/native/state", get(extras::api_browser_native_state))
         .route("/api/browser/native/extract", post(extras::api_browser_native_extract))
+        .route("/api/browser/native/rag-save", post(extras::api_browser_native_rag_save))
+        .route("/api/browser/parallel-fetch", post(extras::api_browser_parallel_fetch))
         .route("/api/memory/graph", get(extras::api_memory_graph_list).post(extras::api_memory_graph_add))
         .route("/api/memory/graph/{id}", delete(extras::api_memory_graph_delete))
         .route("/api/memory/auto-extract/config", get(extras::api_memory_auto_extract_config_get).post(extras::api_memory_auto_extract_config_post))

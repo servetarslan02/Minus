@@ -1,0 +1,857 @@
+use axum::http::header;
+use bytes::Bytes;
+use futures_util::{stream, Stream, StreamExt};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    pin::Pin,
+    time::Duration,
+};
+
+pub type ChatByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudProviderConfig {
+    pub id: String,
+    pub provider: String, // "gemini" | "openai" | "anthropic" | "cloudflare" | "custom"
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_ctx")]
+    pub context_size: u64,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+fn default_ctx() -> u64 {
+    128_000
+}
+
+pub fn mask_secret(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_string();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}••••{tail}")
+}
+
+pub fn default_base_url(provider: &str, account_id: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+        "openai" => "https://api.openai.com/v1".to_string(),
+        "anthropic" => "https://api.anthropic.com/v1".to_string(),
+        "cloudflare" => {
+            let acc = account_id.trim();
+            if acc.is_empty() {
+                "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1".to_string()
+            } else {
+                format!("https://api.cloudflare.com/client/v4/accounts/{acc}/ai/v1")
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn default_model_for(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gemini" => "gemini-3.5-flash-lite",
+        "openai" => "gpt-4o",
+        "anthropic" => "claude-sonnet-4-20250514",
+        "cloudflare" => "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        _ => "gpt-4o-mini",
+    }
+}
+
+impl CloudProviderConfig {
+    pub fn resolved_base_url(&self) -> String {
+        let b = self.base_url.trim().trim_end_matches('/');
+        if !b.is_empty() && !b.contains("{account_id}") {
+            return b.to_string();
+        }
+        default_base_url(&self.provider, &self.account_id)
+    }
+
+    pub fn resolved_model(&self) -> String {
+        let m = self.model.trim();
+        if m.is_empty() {
+            default_model_for(&self.provider).to_string()
+        } else {
+            m.to_string()
+        }
+    }
+
+    pub fn to_public_json(&self, env_detected: bool) -> Value {
+        json!({
+            "id": self.id,
+            "provider": self.provider,
+            "name": self.name,
+            "base_url": self.resolved_base_url(),
+            "has_key": !self.api_key.trim().is_empty(),
+            "api_key_masked": mask_secret(&self.api_key),
+            "account_id_masked": mask_secret(&self.account_id),
+            "has_account_id": !self.account_id.trim().is_empty(),
+            "model": self.resolved_model(),
+            "context_size": self.context_size,
+            "enabled": self.enabled,
+            "active": self.active,
+            "env_detected": env_detected,
+        })
+    }
+}
+
+fn cloud_providers_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("cloud-providers.json")
+}
+
+fn seed_defaults() -> Vec<CloudProviderConfig> {
+    vec![
+        CloudProviderConfig {
+            id: "gemini".into(),
+            provider: "gemini".into(),
+            name: "Google Gemini".into(),
+            base_url: default_base_url("gemini", ""),
+            api_key: String::new(),
+            account_id: String::new(),
+            model: default_model_for("gemini").into(),
+            context_size: 1_000_000,
+            enabled: false,
+            active: false,
+        },
+        CloudProviderConfig {
+            id: "openai".into(),
+            provider: "openai".into(),
+            name: "OpenAI".into(),
+            base_url: default_base_url("openai", ""),
+            api_key: String::new(),
+            account_id: String::new(),
+            model: default_model_for("openai").into(),
+            context_size: 128_000,
+            enabled: false,
+            active: false,
+        },
+        CloudProviderConfig {
+            id: "anthropic".into(),
+            provider: "anthropic".into(),
+            name: "Anthropic Claude".into(),
+            base_url: default_base_url("anthropic", ""),
+            api_key: String::new(),
+            account_id: String::new(),
+            model: default_model_for("anthropic").into(),
+            context_size: 200_000,
+            enabled: false,
+            active: false,
+        },
+        CloudProviderConfig {
+            id: "cloudflare".into(),
+            provider: "cloudflare".into(),
+            name: "Cloudflare Workers AI".into(),
+            base_url: String::new(),
+            api_key: String::new(),
+            account_id: String::new(),
+            model: default_model_for("cloudflare").into(),
+            context_size: 128_000,
+            enabled: false,
+            active: false,
+        },
+    ]
+}
+
+fn env_key_for(provider: &str) -> (String, String) {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gemini" => (
+            std::env::var("GEMINI_API_KEY")
+                .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            String::new(),
+        ),
+        "openai" => (
+            std::env::var("OPENAI_API_KEY").unwrap_or_default().trim().to_string(),
+            String::new(),
+        ),
+        "anthropic" => (
+            std::env::var("ANTHROPIC_API_KEY").unwrap_or_default().trim().to_string(),
+            String::new(),
+        ),
+        "cloudflare" => (
+            std::env::var("CLOUDFLARE_API_TOKEN")
+                .or_else(|_| std::env::var("CF_API_TOKEN"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            std::env::var("CLOUDFLARE_ACCOUNT_ID")
+                .or_else(|_| std::env::var("CF_ACCOUNT_ID"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        ),
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// `data/cloud-providers.json` dosyasını yükler; boş anahtarları ortam değişkenleri ile doldurur.
+pub fn load_cloud_providers(data_dir: &Path) -> Vec<(CloudProviderConfig, bool)> {
+    let p = cloud_providers_path(data_dir);
+    let mut list: Vec<CloudProviderConfig> = fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<CloudProviderConfig>>(&s).ok())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(seed_defaults);
+
+    for def in seed_defaults() {
+        if !list.iter().any(|x| x.id == def.id) {
+            list.push(def);
+        }
+    }
+
+    list.into_iter()
+        .map(|mut cfg| {
+            let (ek, eacc) = env_key_for(&cfg.provider);
+            let mut env_used = false;
+            if cfg.api_key.trim().is_empty() && !ek.is_empty() {
+                cfg.api_key = ek;
+                env_used = true;
+            }
+            if cfg.account_id.trim().is_empty() && !eacc.is_empty() {
+                cfg.account_id = eacc;
+            }
+            (cfg, env_used)
+        })
+        .collect()
+}
+
+pub fn save_cloud_providers(data_dir: &Path, items: &[CloudProviderConfig]) -> Result<(), String> {
+    let p = cloud_providers_path(data_dir);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json_str = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    fs::write(&p, json_str).map_err(|e| e.to_string())
+}
+
+pub fn get_active_cloud_provider(data_dir: &Path) -> Option<CloudProviderConfig> {
+    load_cloud_providers(data_dir)
+        .into_iter()
+        .map(|(c, _)| c)
+        .find(|c| c.active && c.enabled && !c.api_key.trim().is_empty())
+}
+
+pub fn deactivate_all_cloud_providers(data_dir: &Path) -> Result<(), String> {
+    let p = cloud_providers_path(data_dir);
+    if !p.exists() {
+        return Ok(());
+    }
+    let mut raw: Vec<CloudProviderConfig> = fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    for item in &mut raw {
+        if item.active {
+            item.active = false;
+            changed = true;
+        }
+    }
+    if changed {
+        save_cloud_providers(data_dir, &raw)?;
+    }
+    Ok(())
+}
+
+/// Bulut OpenAI uyumlu uçlar için yerel llama.cpp alanlarını (`cache_prompt`, `chat_template_kwargs`) temizler,
+/// destekleyen modellerde `reasoning_effort` aktarır ve Gemini 3.x için eksik `thought_signature` alanlarını tamamlar.
+pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
+    let effort = payload
+        .pointer("/chat_template_kwargs/reasoning_effort")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let model_low = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mut out = payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("cache_prompt");
+        obj.remove("chat_template_kwargs");
+        obj.remove("stream_options");
+        let mapped_effort = match effort.as_str() {
+            "low" => Some("low"),
+            "high" => Some("medium"),
+            "xhigh" => Some("high"),
+            _ => None,
+        };
+        if let Some(eff) = mapped_effort {
+            let supports_effort = provider.eq_ignore_ascii_case("gemini")
+                || (provider.eq_ignore_ascii_case("openai")
+                    && (model_low.starts_with("o1")
+                        || model_low.starts_with("o3")
+                        || model_low.starts_with("o4")
+                        || model_low.starts_with("gpt-5")));
+            if supports_effort {
+                obj.insert("reasoning_effort".to_string(), json!(eff));
+            }
+        }
+        if provider.eq_ignore_ascii_case("gemini") {
+            if let Some(msgs) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) {
+                for m in msgs {
+                    if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                        if let Some(tcs) = m.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                            for tc in tcs {
+                                let has_sig = tc
+                                    .pointer("/extra_content/google/thought_signature")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| !s.is_empty())
+                                    .unwrap_or(false);
+                                if !has_sig {
+                                    tc["extra_content"] = json!({
+                                        "google": { "thought_signature": "skip_thought_signature_validator" }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// OpenAI Chat Completions isteğini Anthropic `/v1/messages` biçimine dönüştürür.
+pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
+    let model = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("claude-sonnet-4-20250514");
+    let stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let effort = payload
+        .pointer("/chat_template_kwargs/reasoning_effort")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let thinking_budget: Option<u64> = match effort.as_str() {
+        "low" => Some(1024),
+        "high" => Some(4096),
+        "xhigh" => Some(8192),
+        _ => None,
+    };
+    let mut max_tokens = payload
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8192);
+    if let Some(b) = thinking_budget {
+        if max_tokens <= b {
+            max_tokens = b + 4096;
+        }
+    }
+
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut anth_msgs: Vec<Value> = Vec::new();
+
+    if let Some(msgs) = payload.get("messages").and_then(|v| v.as_array()) {
+        for m in msgs {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "system" {
+                let txt = extract_text_value(m.get("content"));
+                if !txt.is_empty() {
+                    sys_parts.push(txt);
+                }
+                continue;
+            }
+            if role == "tool" {
+                let tool_use_id = m
+                    .get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool_0");
+                let content = extract_text_value(m.get("content"));
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": content
+                });
+                if let Some(last) = anth_msgs.last_mut() {
+                    if last.get("role").and_then(|v| v.as_str()) == Some("user") {
+                        if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                            arr.push(block);
+                            continue;
+                        }
+                    }
+                }
+                anth_msgs.push(json!({ "role": "user", "content": [block] }));
+                continue;
+            }
+            if role == "assistant" {
+                let mut blocks: Vec<Value> = Vec::new();
+                let txt = extract_text_value(m.get("content"));
+                if !txt.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": txt }));
+                }
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc_1");
+                        let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+                        let args_raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        let input: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": input
+                        }));
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                anth_msgs.push(json!({ "role": "assistant", "content": blocks }));
+                continue;
+            }
+            // user message (supports multimodal image_url data URI)
+            let content = match m.get("content") {
+                Some(Value::Array(parts)) => {
+                    let mut out_parts: Vec<Value> = Vec::new();
+                    for p in parts {
+                        let pt = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if pt == "text" {
+                            let t = p.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if !t.is_empty() {
+                                out_parts.push(json!({ "type": "text", "text": t }));
+                            }
+                        } else if pt == "image_url" {
+                            let url = p.pointer("/image_url/url").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(rest) = url.strip_prefix("data:") {
+                                if let Some((meta, b64)) = rest.split_once(";base64,") {
+                                    out_parts.push(json!({
+                                        "type": "image",
+                                        "source": { "type": "base64", "media_type": meta, "data": b64 }
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    Value::Array(out_parts)
+                }
+                other => json!(extract_text_value(other)),
+            };
+            anth_msgs.push(json!({ "role": "user", "content": content }));
+        }
+    }
+
+    let mut req = json!({
+        "model": model,
+        "max_tokens": max_tokens,
+        "stream": stream,
+        "messages": anth_msgs
+    });
+    if let Some(budget) = thinking_budget {
+        req["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+    }
+    if !sys_parts.is_empty() {
+        req["system"] = json!(sys_parts.join("\n\n"));
+    }
+    if let Some(tools) = payload.get("tools").and_then(|v| v.as_array()) {
+        let anth_tools: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let f = t.get("function")?;
+                Some(json!({
+                    "name": f.get("name")?.as_str()?,
+                    "description": f.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                    "input_schema": f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                }))
+            })
+            .collect();
+        if !anth_tools.is_empty() {
+            req["tools"] = Value::Array(anth_tools);
+        }
+    }
+    req
+}
+
+fn extract_text_value(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Anthropic SSE akışını OpenAI `/v1/chat/completions` SSE chunk biçimine çevirir.
+fn anthropic_sse_to_openai_stream(upstream: ChatByteStream) -> ChatByteStream {
+    struct State {
+        upstream: ChatByteStream,
+        buf: Vec<u8>,
+        tool_idx_by_block: std::collections::HashMap<usize, usize>,
+        next_tool_idx: usize,
+        done_sent: bool,
+    }
+    let st = State {
+        upstream,
+        buf: Vec::new(),
+        tool_idx_by_block: std::collections::HashMap::new(),
+        next_tool_idx: 0,
+        done_sent: false,
+    };
+
+    Box::pin(stream::unfold(st, |mut st| async move {
+        loop {
+            while let Some(nl) = st.buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = st.buf.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match ev_type {
+                    "content_block_start" => {
+                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        if ev.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
+                            let tc_idx = st.next_tool_idx;
+                            st.next_tool_idx += 1;
+                            st.tool_idx_by_block.insert(idx, tc_idx);
+                            let id = ev.pointer("/content_block/id").and_then(|v| v.as_str()).unwrap_or("tc_0");
+                            let name = ev.pointer("/content_block/name").and_then(|v| v.as_str()).unwrap_or("");
+                            let chunk = json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": tc_idx,
+                                            "id": id,
+                                            "type": "function",
+                                            "function": { "name": name, "arguments": "" }
+                                        }]
+                                    }
+                                }]
+                            });
+                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
+                        }
+                    }
+                    "content_block_delta" => {
+                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let dtype = ev.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
+                        if dtype == "text_delta" {
+                            let txt = ev.pointer("/delta/text").and_then(|v| v.as_str()).unwrap_or("");
+                            let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": txt } }] });
+                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
+                        } else if dtype == "thinking_delta" {
+                            let txt = ev.pointer("/delta/thinking").and_then(|v| v.as_str()).unwrap_or("");
+                            let chunk = json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": txt } }] });
+                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
+                        } else if dtype == "input_json_delta" {
+                            let part = ev.pointer("/delta/partial_json").and_then(|v| v.as_str()).unwrap_or("");
+                            let tc_idx = *st.tool_idx_by_block.get(&idx).unwrap_or(&0);
+                            let chunk = json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": tc_idx,
+                                            "function": { "arguments": part }
+                                        }]
+                                    }
+                                }]
+                            });
+                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
+                        }
+                    }
+                    "message_stop" => {
+                        st.done_sent = true;
+                        return Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), st));
+                    }
+                    _ => {}
+                }
+            }
+            if st.done_sent {
+                return None;
+            }
+            match st.upstream.next().await {
+                Some(Ok(bytes)) => st.buf.extend_from_slice(&bytes),
+                Some(Err(e)) => return Some((Err(e), st)),
+                None => {
+                    st.done_sent = true;
+                    return Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), st));
+                }
+            }
+        }
+    }))
+}
+
+/// Seçili bulut sağlayıcıya streaming sohbet isteği gönderir (tüm sağlayıcılar OpenAI SSE akışı döndürür).
+pub async fn send_cloud_chat_stream(
+    http: &Client,
+    cfg: &CloudProviderConfig,
+    payload: &Value,
+) -> Result<ChatByteStream, String> {
+    let base = cfg.resolved_base_url();
+    if base.is_empty() || base.contains("{account_id}") {
+        return Err(format!("{} için geçerli Base URL / Account ID gerekli.", cfg.name));
+    }
+    if cfg.api_key.trim().is_empty() {
+        return Err(format!("{} için API anahtarı tanımlı değil.", cfg.name));
+    }
+
+    if cfg.provider.eq_ignore_ascii_case("anthropic") {
+        let anth_payload = openai_to_anthropic_payload(payload);
+        let resp = http
+            .post(format!("{base}/messages"))
+            .header("x-api-key", cfg.api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .header(header::ACCEPT, "text/event-stream")
+            .json(&anth_payload)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|e| format!("Anthropic bağlantı hatası: {e}"))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("Anthropic HTTP {st}: {body}"));
+        }
+        return Ok(anthropic_sse_to_openai_stream(Box::pin(resp.bytes_stream())));
+    }
+
+    let clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
+    let resp = http
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(cfg.api_key.trim())
+        .header(header::ACCEPT, "text/event-stream")
+        .json(&clean)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| format!("{} bağlantı hatası: {e}", cfg.name))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("{} HTTP {st}: {body}", cfg.name));
+    }
+    Ok(Box::pin(resp.bytes_stream()))
+}
+
+/// Tek seferlik (non-streaming) bulut sohbet tamamlama (alt-ajan, özetleme ve canlı bağlantı testi için).
+pub async fn send_cloud_chat_once(
+    http: &Client,
+    cfg: &CloudProviderConfig,
+    payload: &Value,
+) -> Result<Value, String> {
+    let base = cfg.resolved_base_url();
+    if base.is_empty() || base.contains("{account_id}") {
+        return Err(format!("{} için geçerli Base URL / Account ID gerekli.", cfg.name));
+    }
+    if cfg.api_key.trim().is_empty() {
+        return Err(format!("{} için API anahtarı tanımlı değil.", cfg.name));
+    }
+
+    if cfg.provider.eq_ignore_ascii_case("anthropic") {
+        let mut anth_payload = openai_to_anthropic_payload(payload);
+        anth_payload["stream"] = json!(false);
+        let resp = http
+            .post(format!("{base}/messages"))
+            .header("x-api-key", cfg.api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .json(&anth_payload)
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| format!("Anthropic bağlantı hatası: {e}"))?;
+        let st = resp.status();
+        let val = resp.json::<Value>().await.map_err(|e| format!("Anthropic JSON hatası: {e}"))?;
+        if !st.is_success() {
+            return Err(format!("Anthropic HTTP {st}: {val}"));
+        }
+        let text = val
+            .get("content")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        return Ok(json!({ "choices": [{ "message": { "role": "assistant", "content": text } }] }));
+    }
+
+    let mut clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
+    clean["stream"] = json!(false);
+    let resp = http
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(cfg.api_key.trim())
+        .json(&clean)
+        .timeout(Duration::from_secs(90))
+        .send()
+        .await
+        .map_err(|e| format!("{} bağlantı hatası: {e}", cfg.name))?;
+    let st = resp.status();
+    let val = resp.json::<Value>().await.map_err(|e| format!("{} JSON hatası: {e}", cfg.name))?;
+    if !st.is_success() {
+        return Err(format!("{} HTTP {st}: {val}", cfg.name));
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_to_anthropic_converts_system_tools_and_tool_results() {
+        let openai_req = json!({
+            "model": "claude-sonnet-4-20250514",
+            "stream": true,
+            "messages": [
+                { "role": "system", "content": "Kurallar" },
+                { "role": "user", "content": "Dosyayı oku" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "dosya_oku", "arguments": "{\"path\":\"a.txt\"}" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "merhaba" }
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "dosya_oku",
+                    "description": "Dosya okur",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }
+            }]
+        });
+        let anth = openai_to_anthropic_payload(&openai_req);
+        assert_eq!(anth["system"], json!("Kurallar"));
+        assert_eq!(anth["tools"][0]["name"], json!("dosya_oku"));
+        assert!(anth["tools"][0]["input_schema"].is_object());
+        assert_eq!(anth["messages"][1]["content"][0]["type"], json!("tool_use"));
+        assert_eq!(anth["messages"][2]["content"][0]["type"], json!("tool_result"));
+    }
+
+    #[test]
+    fn sanitize_gemini_adds_thought_signature_fallback_and_preserves_existing() {
+        let payload = json!({
+            "model": "gemini-3.5-flash-lite",
+            "cache_prompt": true,
+            "chat_template_kwargs": { "enable_thinking": true },
+            "messages": [
+                { "role": "user", "content": "test" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "todo_yonet", "arguments": "{}" }
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": { "name": "dosya_oku", "arguments": "{}" },
+                            "extra_content": { "google": { "thought_signature": "real_sig_abc" } }
+                        }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_2", "content": "ok" }
+            ]
+        });
+        let out = sanitize_openai_cloud_payload(&payload, "gemini");
+        assert!(out.get("cache_prompt").is_none());
+        assert!(out.get("chat_template_kwargs").is_none());
+        assert_eq!(
+            out["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            json!("skip_thought_signature_validator")
+        );
+        assert_eq!(
+            out["messages"][1]["tool_calls"][1]["extra_content"]["google"]["thought_signature"],
+            json!("real_sig_abc")
+        );
+
+        let high_gem = json!({
+            "model": "gemini-3.5-flash-lite",
+            "chat_template_kwargs": { "reasoning_effort": "xhigh" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        assert_eq!(
+            sanitize_openai_cloud_payload(&high_gem, "gemini")["reasoning_effort"],
+            json!("high")
+        );
+
+        let gpt4o = json!({
+            "model": "gpt-4o",
+            "chat_template_kwargs": { "reasoning_effort": "xhigh" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        assert!(sanitize_openai_cloud_payload(&gpt4o, "openai").get("reasoning_effort").is_none());
+
+        let anth_think = openai_to_anthropic_payload(&json!({
+            "model": "claude-sonnet-4-20250514",
+            "chat_template_kwargs": { "reasoning_effort": "xhigh" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }));
+        assert_eq!(anth_think["thinking"]["budget_tokens"], json!(8192));
+        assert!(anth_think["max_tokens"].as_u64().unwrap() > 8192);
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_adapter_emits_openai_text_thinking_and_tool_calls() {
+        let raw_sse = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"dusunce\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Selam\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"dosya_oku\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let upstream: ChatByteStream = Box::pin(stream::iter(vec![Ok(Bytes::from(raw_sse))]));
+        let mut out_stream = anthropic_sse_to_openai_stream(upstream);
+        let mut collected = String::new();
+        while let Some(Ok(b)) = out_stream.next().await {
+            collected.push_str(&String::from_utf8_lossy(&b));
+        }
+        assert!(collected.contains("\"reasoning_content\":\"dusunce\""));
+        assert!(collected.contains("\"content\":\"Selam\""));
+        assert!(collected.contains("\"name\":\"dosya_oku\""));
+        assert!(collected.contains("data: [DONE]"));
+    }
+}

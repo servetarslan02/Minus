@@ -79,7 +79,20 @@ pub fn list_notes(notes_dir: &Path) -> Vec<Value> {
 
 pub fn read_note(notes_dir: &Path, name: &str) -> Result<String, &'static str> {
     let p = safe_resolve_under(notes_dir, name).ok_or("Geçersiz not")?;
-    Ok(fs::read_to_string(&p).unwrap_or_default())
+    if p.is_file() {
+        return Ok(fs::read_to_string(&p).unwrap_or_default());
+    }
+    let trimmed = name.trim();
+    if !trimmed.ends_with(".md") && !trimmed.ends_with(".txt") {
+        for ext in [".md", ".txt"] {
+            if let Some(alt) = safe_resolve_under(notes_dir, &format!("{trimmed}{ext}")) {
+                if alt.is_file() {
+                    return Ok(fs::read_to_string(&alt).unwrap_or_default());
+                }
+            }
+        }
+    }
+    Ok(String::new())
 }
 
 pub fn save_note(notes_dir: &Path, raw_name: &str, content: &str) -> Result<String, String> {

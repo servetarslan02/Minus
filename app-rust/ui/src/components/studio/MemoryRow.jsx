@@ -30,6 +30,13 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
       <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <Badge tone="accent">{m.category || "genel"}</Badge>
+          {m.workspace ? (
+            <span title={m.workspace}>
+              <Badge tone="info">
+                {String(m.workspace).split(/[\\/]/).filter(Boolean).pop() || m.workspace}
+              </Badge>
+            </span>
+          ) : null}
           {tags.map((t, i) => (
             <span
               key={`${m.id}-tag-${i}`}

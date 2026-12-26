@@ -254,6 +254,25 @@ pub fn add_memory_scoped(
 ) -> Result<i64, String> {
     let ws_clean = workspace.trim();
     with_db_write(db_path, |conn| {
+        if !table_exists(conn, "memory_items") && !table_exists(conn, "memories") {
+            let _ = conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS memory_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_type TEXT NOT NULL DEFAULT 'semantic',
+                    category TEXT NOT NULL DEFAULT 'genel',
+                    content TEXT NOT NULL,
+                    normalized_content TEXT NOT NULL DEFAULT '',
+                    keywords TEXT NOT NULL DEFAULT '',
+                    importance REAL NOT NULL DEFAULT 0.7,
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    workspace TEXT NOT NULL DEFAULT '',
+                    valid_from TEXT NOT NULL DEFAULT (datetime('now')),
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );",
+            );
+        }
         if table_exists(conn, "memory_items") {
             ensure_memory_workspace_column(conn);
             let norm = normalize_tr_lower(content.trim());

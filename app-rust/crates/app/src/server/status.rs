@@ -155,9 +155,13 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     };
     let model_backend = if strata_up { "strata" } else { "llama" };
 
+    let active_cloud = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir);
+    let active_model_disp = active_cloud.as_ref().map(|c| c.resolved_model()).unwrap_or(model);
+    let active_ctx_disp = active_cloud.as_ref().map(|c| c.context_size).unwrap_or(ctx);
+
     Json(json!({
         "ok": true,
-        "engine": "rust",
+        "engine": if active_cloud.is_some() { "cloud" } else { "rust" },
         "root_dir": state.paths.root.to_string_lossy(),
         "hardware": {
             "gpu": gpu,
@@ -166,7 +170,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             "disk": disk
         },
         "services": {
-            "agent_api": { "running": agent_up || model_up, "direct_rust": true, "external_running": agent_up, "port": state.paths.agent_api_port },
+            "agent_api": { "running": agent_up || model_up || active_cloud.is_some(), "direct_rust": true, "external_running": agent_up, "port": state.paths.agent_api_port },
             "strata": { "running": strata_up, "port": state.paths.strata_port },
             "llama_server": { "running": model_up, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
             "llama": { "running": llama_up, "port": state.paths.llama_port },
@@ -174,10 +178,12 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             "gemini": { "running": gem_up, "port": state.paths.gemini_port }
         },
         "active": {
-            "model": model,
+            "model": active_model_disp,
             "agent": agent_name,
-            "context_size": ctx,
-            "ctx_size": ctx,
+            "context_size": active_ctx_disp,
+            "ctx_size": active_ctx_disp,
+            "cloud_provider": active_cloud.as_ref().map(|c| c.id.clone()),
+            "cloud_name": active_cloud.as_ref().map(|c| c.name.clone()),
             "commands": {}
         },
         "llama_models": models_json

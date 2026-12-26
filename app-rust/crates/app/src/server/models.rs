@@ -91,24 +91,20 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 continue;
             }
             main_ggufs.sort_by_key(|(p, _)| p.to_string_lossy().to_string());
+            let model_bytes: u64 = main_ggufs.iter().map(|(_, sz)| *sz).sum();
             let primary_name = main_ggufs
                 .iter()
-                .find(|(p, _)| p.to_string_lossy().to_ascii_lowercase().contains("iq3"))
-                .or_else(|| main_ggufs.first())
+                .max_by_key(|(_, sz)| *sz)
                 .map(|(p, _)| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string())
                 .unwrap_or_else(|| folder_name.clone());
             let quant = detect_quant_from_name(&primary_name);
-            let active_match = active_model.to_ascii_lowercase().contains(&folder_name.to_ascii_lowercase());
-            let display_name = if active_match {
-                format!("Strata — {active_model}")
-            } else {
-                format!("Strata — {folder_name}")
-            };
-            let id = if active_match {
-                active_model.clone()
-            } else {
-                format!("strata-{folder_name}")
-            };
+            let active_low = active_model.to_ascii_lowercase();
+            let folder_low = folder_name.to_ascii_lowercase();
+            let active_match = active_low == format!("strata-{folder_low}")
+                || (active_low == folder_low)
+                || (strata_running && !llama_running && active_low.contains(&folder_low));
+            let display_name = format!("Strata — {folder_name}");
+            let id = format!("strata-{folder_name}");
             let shard_cnt = main_ggufs.len().max(1);
             let mut shard_ok = !main_ggufs.is_empty();
             // Strata karışık önekli shard'ları (ör. GSQ-RCO-...-00001-of-00002 + UD-Q6_K_XL-...-00002-of-00002)
@@ -137,10 +133,10 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "path": dir.to_string_lossy(),
                 "missing_on_disk": false,
                 "is_complete": shard_ok,
-                "size_gb": round2(total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                "size_gb": round2(model_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                 "shards": format!("{shard_cnt}/{shard_cnt}"),
                 "kind": "strata",
-                "active_strata": active_match && strata_running,
+                "active_strata": active_match && strata_running && !llama_running,
                 "ini_config": { "ctx-size": "262144", "provider": "strata" }
             }));
         }

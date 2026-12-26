@@ -11,9 +11,30 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
   if (window.__jarvisCookieShield) return;
   window.__jarvisCookieShield = true;
 
-  // Pasif konsol & ağ hata tamponu (browser_console / browser_network için, 0 ek süreç)
+  // Pasif konsol & ağ hata tamponu + SPA/DOM sessizlik izleyicisi (0 ek süreç)
   window.__jarvisConsoleLog = window.__jarvisConsoleLog || [];
   window.__jarvisNetLog = window.__jarvisNetLog || [];
+  window.__minusPendingNet = window.__minusPendingNet || 0;
+  window.__minusLastMutTs = Date.now();
+  if (!window.__minusMutObs && typeof MutationObserver === 'function') {
+    try {
+      window.__minusMutObs = new MutationObserver(() => { window.__minusLastMutTs = Date.now(); });
+      window.__minusMutObs.observe(document.documentElement || document, { childList: true, subtree: true, attributes: false });
+    } catch {}
+  }
+  window.__minusWaitIdle = (quietMs = 240, maxMs = 2000) => new Promise((resolve) => {
+    const start = Date.now();
+    const tick = () => {
+      const elapsed = Date.now() - start;
+      const quiet = Date.now() - (window.__minusLastMutTs || start);
+      if (elapsed >= maxMs || ((window.__minusPendingNet || 0) <= 0 && quiet >= quietMs)) {
+        resolve({ elapsed, pending: window.__minusPendingNet || 0 });
+        return;
+      }
+      setTimeout(tick, 50);
+    };
+    setTimeout(tick, 40);
+  });
   const pushLog = (arr, item) => {
     arr.push(item);
     if (arr.length > 40) arr.shift();
@@ -38,6 +59,7 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
     const origFetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+      window.__minusPendingNet = (window.__minusPendingNet || 0) + 1;
       try {
         const res = await origFetch(...args);
         if (res.status >= 400) pushLog(window.__jarvisNetLog, { kind: 'fetch', status: res.status, url: String(url).slice(0, 220), ts: Date.now() });
@@ -45,7 +67,28 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
       } catch (err) {
         pushLog(window.__jarvisNetLog, { kind: 'fetch_err', status: 0, url: String(url).slice(0, 220), error: String(err?.message || err).slice(0, 140), ts: Date.now() });
         throw err;
+      } finally {
+        window.__minusPendingNet = Math.max(0, (window.__minusPendingNet || 1) - 1);
       }
+    };
+  }
+  if (typeof XMLHttpRequest === 'function' && !XMLHttpRequest.prototype.__minusWrapped) {
+    XMLHttpRequest.prototype.__minusWrapped = true;
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(m, u, ...rest) {
+      this.__minusUrl = String(u || '').slice(0, 220);
+      return origOpen.call(this, m, u, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function(...args) {
+      window.__minusPendingNet = (window.__minusPendingNet || 0) + 1;
+      this.addEventListener('loadend', () => {
+        window.__minusPendingNet = Math.max(0, (window.__minusPendingNet || 1) - 1);
+        if (this.status >= 400 || this.status === 0) {
+          pushLog(window.__jarvisNetLog, { kind: 'xhr', status: this.status, url: this.__minusUrl || '', ts: Date.now() });
+        }
+      }, { once: true });
+      return origSend.apply(this, args);
     };
   }
 

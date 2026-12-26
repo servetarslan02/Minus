@@ -3,6 +3,34 @@ pub(super) fn mcps_json_path(state: &AppState) -> PathBuf {
     state.paths.data_dir.join("mcps.json")
 }
 
+/// Bir MCP kaydının etkin olup olmadığını döndürür (`enable` ve `enabled` alanlarını destekler; yoksa varsayılan `true`).
+pub(super) fn mcp_is_enabled(m: &Value) -> bool {
+    if let Some(b) = m.get("enable").and_then(|v| v.as_bool()) {
+        return b;
+    }
+    if let Some(b) = m.get("enabled").and_then(|v| v.as_bool()) {
+        return b;
+    }
+    true
+}
+
+/// MCP yapılandırmasından `args_list` / `args` argüman listesini çıkarır.
+pub(super) fn extract_mcp_args(mcp_cfg: &Value) -> Vec<String> {
+    if let Some(arr) = mcp_cfg.get("args_list").and_then(|v| v.as_array()) {
+        arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+    } else if let Some(arr) = mcp_cfg.get("args").and_then(|v| v.as_array()) {
+        arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+    } else {
+        mcp_cfg
+            .get("args")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .split_whitespace()
+            .map(String::from)
+            .collect()
+    }
+}
+
 pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
     let p = mcps_json_path(state);
     let mut items: Vec<Value> = fs::read_to_string(&p)
@@ -35,7 +63,33 @@ pub(super) fn save_mcps(state: &AppState, items: &[Value]) -> Result<(), String>
 
 pub(super) async fn api_mcps_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mcps = load_mcps(&state);
-    Json(json!({ "ok": true, "mcps": mcps }))
+    let pool = tokio::task::spawn_blocking(mcp_client::pool_status)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "mcps": mcps, "pool": pool }))
+}
+
+pub(super) async fn api_mcps_pool_get() -> Json<Value> {
+    let pool = tokio::task::spawn_blocking(mcp_client::pool_status)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "pool": pool }))
+}
+
+pub(super) async fn api_mcps_pool_reset(Json(body): Json<Value>) -> Json<Value> {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (closed, pool) = tokio::task::spawn_blocking(move || {
+        let closed = mcp_client::pool_reset(name.as_deref());
+        let pool = mcp_client::pool_status();
+        (closed, pool)
+    })
+    .await
+    .unwrap_or((0, Vec::new()));
+    Json(json!({ "ok": true, "closed": closed, "pool": pool }))
 }
 
 pub(super) async fn api_mcps_add(
@@ -60,6 +114,8 @@ pub(super) async fn api_mcps_add(
         "enable": enable
     });
     items.push(entry.clone());
+    let name_for_reset = name.clone();
+    let _ = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset))).await;
     match save_mcps(&state, &items) {
         Ok(()) => Json(json!({ "ok": true, "mcp": entry, "mcps": items })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -87,6 +143,8 @@ pub(super) async fn api_mcps_delete(
     if !removed_json && !removed_db {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "MCP bulunamadı" }))).into_response();
     }
+    let name_for_reset = name.clone();
+    let _ = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset))).await;
     let items = load_mcps(&state);
     Json(json!({ "ok": true, "deleted": name, "mcps": items })).into_response()
 }

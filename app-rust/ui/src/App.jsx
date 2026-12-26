@@ -1,4 +1,36 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+
+/** Lazy modal/çekmece yükleme hatalarının tüm uygulamayı çökertmesini önleyen sınır. */
+class UiErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: "" };
+  }
+  static getDerivedStateFromError(err) {
+    return { hasError: true, message: err?.message || String(err || "Bilinmeyen hata") };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-red-500/40 bg-zinc-900/95 p-3 text-xs text-zinc-100 shadow-xl">
+          <div className="font-semibold text-red-400">Panel yüklenemedi</div>
+          <div className="mt-1 text-zinc-300">{this.state.message}</div>
+          <button
+            type="button"
+            onClick={() => {
+              this.props.onRecover?.();
+              this.setState({ hasError: false, message: "" });
+            }}
+            className="mt-2 rounded-md bg-zinc-800 px-2.5 py-1 text-[11px] font-medium hover:bg-zinc-700"
+          >
+            Kapat ve Yeniden Dene
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 import { buildSidebarTools, BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { AnimatePresence, motion } from "framer-motion";
 import { api, fmtCtx } from "./api.js";
@@ -435,13 +467,17 @@ export default function App() {
 
   const activeSession = sessions.find((s) => s.id === sessionId) || null;
   const activeModel = status?.active?.model || "Model yükleniyor…";
-  const activeCtx = Number(slots?.n_ctx || 0) || status?.active?.context_size || 262144;
+  const activeCtx = status?.active?.cloud_provider
+    ? (Number(status?.active?.context_size || 0) || 128000)
+    : (Number(slots?.n_ctx || 0) || status?.active?.context_size || 262144);
   const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;
   const agentUp = Boolean(status?.services?.agent_api?.running);
   const llamaUp = Boolean(status?.services?.llama_server?.running);
   const strataUp = Boolean(status?.services?.strata?.running);
   const modelUp = llamaUp || strataUp;
-  const activeEngineLabel = strataUp ? "Strata" : llamaUp ? "GGUF" : "";
+  const activeEngineLabel = status?.active?.cloud_provider
+    ? (status.active.cloud_name || status.active.cloud_provider)
+    : (strataUp ? "Strata" : llamaUp ? "GGUF" : "");
   const activeMissing = (modelsData?.models || []).some(
     (m) => m.in_ini === activeModel && m.missing_on_disk
   );
@@ -533,6 +569,14 @@ export default function App() {
       </main>
 
       {/* ================= STUDIO MODAL (Lazy) ================= */}
+      <UiErrorBoundary
+        onRecover={() => {
+          setStudioOpen(false);
+          setCmdOpen(false);
+          setBrowserOpen(false);
+          setPreviewArtifact(null);
+        }}
+      >
       <Suspense fallback={null}>
         {studioOpen && (
           <StudioModal
@@ -614,6 +658,7 @@ export default function App() {
           />
         )}
       </Suspense>
+      </UiErrorBoundary>
 
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
