@@ -87,12 +87,21 @@ where
             continue;
         }
         if cron_matches_utc(&task.schedule, min, hr, day, mon, dow) {
-            match on_due(&task) {
-                Ok(out) => {
-                    let _ = store.record_run(task.id, true, &out);
-                }
-                Err(err) => {
-                    let _ = store.record_run(task.id, false, &err);
+            let mut attempt = 0;
+            loop {
+                match on_due(&task) {
+                    Ok(out) => {
+                        let _ = store.record_run(task.id, true, &out);
+                        break;
+                    }
+                    Err(_err) if attempt == 0 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    Err(err) => {
+                        let _ = store.record_run(task.id, false, &err);
+                        break;
+                    }
                 }
             }
             ran += 1;
@@ -139,5 +148,43 @@ mod tests {
         store.delete(id).unwrap();
         assert!(store.list().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tick_due_tasks_retries_once_on_transient_error() {
+        let tmp = std::env::temp_dir().join(format!("minus_sched_retry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = ScheduledTaskStore::new(&tmp);
+        let id = store
+            .create("RetryGorev", "* * * * *", "noop", &serde_json::json!({}))
+            .unwrap();
+        let mut attempts = 0usize;
+        let ran = tick_due_tasks(&tmp, |_t| {
+            attempts += 1;
+            if attempts == 1 {
+                Err("gecici ag hatasi".to_string())
+            } else {
+                Ok("ikinci denemede basarili".to_string())
+            }
+        });
+        assert_eq!(ran, 1);
+        assert_eq!(attempts, 2);
+        let tasks = store.list();
+        assert_eq!(tasks[0].last_status, "ok");
+        store.delete(id).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cron_matcher_rejects_malformed_and_handles_lists_and_epoch() {
+        assert!(!cron_matches_utc("* * *", 0, 0, 1, 1, 1));
+        assert!(!cron_matches_utc("* * * * * *", 0, 0, 1, 1, 1));
+        assert!(!cron_matches_utc("*/0 * * * *", 0, 0, 1, 1, 1));
+        assert!(!cron_matches_utc("abc * * * *", 0, 0, 1, 1, 1));
+        assert!(cron_matches_utc("0,15,30,45 8,20 * * 0", 30, 20, 10, 5, 0));
+        assert!(!cron_matches_utc("0,15,30,45 8,20 * * 0", 31, 20, 10, 5, 0));
+
+        // Unix epoch 0 = 1970-01-01 00:00 UTC (Perşembe = dow 4)
+        assert_eq!(unix_to_utc_parts(0), (0, 0, 1, 1, 4));
     }
 }
