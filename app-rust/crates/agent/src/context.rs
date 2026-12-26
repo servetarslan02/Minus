@@ -317,13 +317,13 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
 
     // 2) Sistem mesajı (index 0) hariç aşırı büyük metin içeriklerini baş+son korumalı kırp.
     let last_idx = messages.len().saturating_sub(1);
-    for (idx, msg) in messages.iter_mut().enumerate() {
-        if idx == 0 {
-            continue;
-        }
+    for idx in 1..messages.len() {
         let limit_chars = if idx == last_idx { 3200 } else { 1400 };
-        if let Some(content) = msg.get("content").and_then(|v| v.as_str()) {
-            if content.chars().count() > limit_chars {
+        let trimmed_opt = messages[idx]
+            .get("content")
+            .and_then(|v| v.as_str())
+            .filter(|c| c.chars().count() > limit_chars)
+            .map(|content| {
                 let offloaded_line = content
                     .lines()
                     .rev()
@@ -336,9 +336,11 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
                         trimmed.push_str(&line);
                     }
                 }
-                msg["content"] = json!(trimmed);
-                changes += 1;
-            }
+                trimmed
+            });
+        if let Some(trimmed) = trimmed_opt {
+            messages[idx]["content"] = json!(trimmed);
+            changes += 1;
         }
         if estimate_messages_tokens(messages) <= target_tokens {
             return changes;
