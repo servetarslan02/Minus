@@ -258,3 +258,19 @@ pub(super) async fn api_session_metrics(
     Json(json!({ "ok": true, "context_len": ctx_len }))
 }
 
+/// Ajan turu ortasında, iptalde veya kapanmada güncel `context_len` değerini kalıcı olarak kaydeder.
+pub(super) fn persist_session_context_len(state: &Arc<AppState>, sid: &str, ctx_len: u64) {
+    if sid.is_empty() || ctx_len == 0 {
+        return;
+    }
+    let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load_web_metrics(&state.paths.web_metrics_json);
+    let entry = all
+        .entry(sid.to_string())
+        .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("context_len".into(), json!(ctx_len as i64));
+    }
+    save_web_metrics(&state.paths.web_metrics_json, &all);
+}
+

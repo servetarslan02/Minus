@@ -89,7 +89,47 @@ pub(super) async fn api_slots(
                 .pointer("/context/maxTokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let max_ctx = if ctx_size > 0 { ctx_size } else { mon_ctx };
+            // Canlı Strata bağlam tavanı (context.maxTokens) statik YAML değerinden daha güvenilirdir.
+            let max_ctx = if mon_ctx > 0 { mon_ctx } else { ctx_size };
+
+            let mut cached_tokens = m
+                .pointer("/prompt/cached")
+                .or_else(|| m.pointer("/prompt/reused"))
+                .or_else(|| m.pointer("/context/cachedTokens"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    last_done
+                        .and_then(|r| r.get("cachedTokens").or_else(|| r.get("reused")))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0);
+            let mut hit_rate = last_done
+                .and_then(|r| r.get("hitRate").or_else(|| r.get("hit_rate")))
+                .and_then(|v| v.as_f64());
+
+            if cached_tokens == 0 || hit_rate.is_none() {
+                if let Some(sm) = fetch_strata_metrics_json_fresh(&state.http, false).await {
+                    let sm_live = sm.get("live").unwrap_or(&Value::Null);
+                    let sm_last = sm
+                        .get("last")
+                        .or_else(|| sm.get("requests").and_then(|r| r.as_array()).and_then(|a| a.first()))
+                        .unwrap_or(&Value::Null);
+                    if cached_tokens == 0 {
+                        cached_tokens = sm_live
+                            .get("reused")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&x| x > 0)
+                            .or_else(|| sm_last.get("reused").and_then(|v| v.as_u64()))
+                            .unwrap_or(0);
+                    }
+                    if hit_rate.is_none() {
+                        hit_rate = sm_last.get("hit_rate").and_then(|v| v.as_f64());
+                    }
+                }
+            }
+            if hit_rate.is_none() && prompt_total > 0 && cached_tokens > 0 {
+                hit_rate = Some((cached_tokens as f64 / prompt_total as f64).min(1.0));
+            }
 
             return Json(json!({
                 "ok": true,
@@ -102,8 +142,8 @@ pub(super) async fn api_slots(
                 "n_ctx": max_ctx,
                 "n_past": prompt_total.saturating_add(generated),
                 "n_prompt_tokens": prompt_total,
-                "n_prompt_tokens_cache": 0,
-                "n_prompt_tokens_processed": if prompt_done > 0 { prompt_done } else { prompt_total },
+                "n_prompt_tokens_cache": cached_tokens,
+                "n_prompt_tokens_processed": if prompt_done > 0 { prompt_done } else { prompt_total.saturating_sub(cached_tokens) },
                 "n_decoded": generated,
                 "metrics": Value::Null,
                 "log_metrics": {
@@ -118,12 +158,15 @@ pub(super) async fn api_slots(
                     "prefill_tok_s": live_read,
                     "prompt_done": prompt_done,
                     "prompt_total": prompt_total,
+                    "reused": cached_tokens,
                     "generated": generated
                 },
                 "strata_last": {
                     "id": last_done.and_then(|r| r.get("id")),
                     "duration_ms": last_done.and_then(|r| r.get("durationMs")),
                     "prompt_tokens": last_done.and_then(|r| r.get("tokensIn")),
+                    "reused": cached_tokens,
+                    "hit_rate": hit_rate,
                     "output_tokens": last_done.and_then(|r| r.get("tokensOut")),
                     "decode_tok_s": last_write,
                     "prefill_tok_s": last_read

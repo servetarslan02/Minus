@@ -374,6 +374,68 @@ pub(super) async fn api_compact_session(
     }
 }
 
+/// Otomatik Kademe-2 sıkıştırmasını `session.db` içine kalıcı olarak yazar;
+/// böylece sonraki turlarda eski şişkin mesajlar geri yüklenmez ve KV-cache korunur.
+pub(super) fn persist_compacted_summary_to_db(
+    session_db: &Path,
+    sid: &str,
+    agent_name: &str,
+    active_model: &str,
+    keep_recent: usize,
+    summary: &str,
+) -> Result<usize, String> {
+    if !session_db.exists() || summary.trim().is_empty() {
+        return Ok(0);
+    }
+    let rows: Vec<i64> = {
+        let conn = open_sqlite_ro(session_db).map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT position FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_map(params![sid], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect()
+    };
+    if rows.len() <= keep_recent {
+        return Ok(0);
+    }
+    let split_idx = rows.len() - keep_recent;
+    let first_kept_pos = rows[split_idx];
+    let summary_text = format!("[Otomatik Bağlam Sıkıştırma Özeti]\n\n{summary}");
+    let summary_msg = json!({ "role": "assistant", "content": summary_text });
+    let summary_pos = (first_kept_pos - 1).max(0);
+
+    with_db_write(session_db, |conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_items WHERE session_id = ?1 AND position < ?2",
+            params![sid, first_kept_pos],
+        )?;
+        if first_kept_pos <= 0 {
+            tx.execute(
+                "UPDATE session_items SET position = position + 1 WHERE session_id = ?1",
+                params![sid],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, '')",
+            params![
+                sid,
+                summary_pos,
+                agent_name,
+                summary_msg.to_string(),
+                summary,
+                active_model
+            ],
+        )?;
+        tx.commit()
+    })?;
+    Ok(split_idx)
+}
+
 pub(super) async fn api_sessions_compact_preview(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,

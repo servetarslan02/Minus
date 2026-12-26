@@ -288,6 +288,97 @@ pub fn estimate_messages_tokens(messages: &[Value]) -> u64 {
         .sum::<usize>() as u64
 }
 
+/// Bağlam doluluk yüzdesine göre araç çıktısı offload eşiğini ve önizleme tavanını dinamik belirler.
+/// Dönen değer: `(threshold_chars, preview_chars)`.
+pub fn dynamic_offload_limits(ctx_usage_pct: u64) -> (usize, usize) {
+    if ctx_usage_pct >= 80 {
+        (1200, 600)
+    } else if ctx_usage_pct >= 60 {
+        (2400, 1200)
+    } else {
+        (4500, 2200)
+    }
+}
+
+/// Kademe 3 — Acil Taşma Bariyeri (Hard Context Clamp):
+/// Sistem öneki (`messages[0]`) ve son mesajı koruyarak bağlamı `target_tokens` altına çeker.
+/// Az mesajda dev içerik (`messages.len() <= 8`) veya Kademe 2 sonrası hâlâ taşan durumlarda çalışır.
+pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usize {
+    if target_tokens == 0 || messages.len() <= 1 || estimate_messages_tokens(messages) <= target_tokens {
+        return 0;
+    }
+    let mut changes = 0usize;
+
+    // 1) Önce son 2 mesaj hariç tüm eski araç çıktılarını ve düşünme bloklarını temizle.
+    changes += clear_old_tool_results(messages, 2, 400);
+    if estimate_messages_tokens(messages) <= target_tokens {
+        return changes;
+    }
+
+    // 2) Sistem mesajı (index 0) hariç aşırı büyük metin içeriklerini baş+son korumalı kırp.
+    let last_idx = messages.len().saturating_sub(1);
+    for (idx, msg) in messages.iter_mut().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let limit_chars = if idx == last_idx { 3200 } else { 1400 };
+        if let Some(content) = msg.get("content").and_then(|v| v.as_str()) {
+            if content.chars().count() > limit_chars {
+                let offloaded_line = content
+                    .lines()
+                    .rev()
+                    .find(|l| l.contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:"))
+                    .map(|s| s.to_string());
+                let mut trimmed = trim_head_tail(content, limit_chars);
+                if let Some(line) = offloaded_line {
+                    if !trimmed.contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:") {
+                        trimmed.push('\n');
+                        trimmed.push_str(&line);
+                    }
+                }
+                msg["content"] = json!(trimmed);
+                changes += 1;
+            }
+        }
+        if estimate_messages_tokens(messages) <= target_tokens {
+            return changes;
+        }
+    }
+
+    // 3) Hâlâ tavanın üzerindeyse sistem (0) + son 2 mesajı koruyarak en eski ara mesajları düşür.
+    let mut dropped = 0usize;
+    while messages.len() > 3 && estimate_messages_tokens(messages) > target_tokens {
+        messages.remove(1);
+        dropped += 1;
+        changes += 1;
+    }
+    if dropped > 0 {
+        messages.insert(
+            1,
+            json!({
+                "role": "user",
+                "content": format!("[ACİL BAĞLAM BARİYERİ: Taşmayı önlemek için {dropped} eski mesaj bağlamdan çıkarıldı.]")
+            }),
+        );
+    }
+    changes
+}
+
+/// Strata / llama.cpp / OpenAI uyumlu backend'den dönen HTTP hatasının bağlam taşması olup olmadığını tespit eder.
+pub fn is_context_overflow_error(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 413 | 422 | 500) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("exceeds the available context")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || (lower.contains("n_ctx") && (lower.contains("exceed") || lower.contains("overflow") || lower.contains("limit")))
+}
+
 /// `chat_generation_runs.db` — Prompt Queue + ajan turu Checkpoint/Resume deposu.
 #[derive(Clone, Debug)]
 pub struct GenerationRunStore {

@@ -8,6 +8,7 @@ pub(super) async fn run_round_tools(
     backend_base: &str,
     request_model: &str,
     use_strata: bool,
+    ctx_usage_pct: u64,
     calls_to_run: Vec<(String, String, Value, Option<String>)>,
     round_text: &str,
     messages: &mut Vec<Value>,
@@ -458,8 +459,9 @@ pub(super) async fn run_round_tools(
                         }
                     }
                     let result_txt = exec_res.combined.clone();
+                    let (offload_thresh, offload_preview) = dynamic_offload_limits(ctx_usage_pct);
                     let (ctx_result_txt, offloaded_path) =
-                        offload_large_tool_output(&nm, &call_id, &result_txt, 4500, 2200);
+                        offload_large_tool_output(&nm, &call_id, &result_txt, offload_thresh, offload_preview);
                     let offloaded_str = offloaded_path.map(|p| p.to_string_lossy().to_string());
                     let tq = crate::v4::system::global_tool_tasks();
                     tq.append_output(&call_id, &truncate_utf8_chars(&result_txt, 500));

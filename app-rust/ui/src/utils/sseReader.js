@@ -44,7 +44,12 @@ export async function readSseStream(reader, applyEventBatch) {
     try {
       const ev = JSON.parse(p);
       pendingEvents.push(ev);
-      return ev.type === "stream_stopped" || ev.type === "error" || ev.type === "token_usage";
+      return (
+        ev.type === "stream_stopped" ||
+        ev.type === "error" ||
+        ev.type === "token_usage" ||
+        ev.type === "context_compacted"
+      );
     } catch {
       return false;
     }

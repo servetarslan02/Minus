@@ -4,6 +4,7 @@ pub(super) struct StreamRoundOutcome {
     pub(super) round_text: String,
     pub(super) calls_to_run: Vec<(String, String, Value, Option<String>)>,
     pub(super) should_break: bool,
+    pub(super) context_overflow: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17,6 +18,7 @@ pub(super) async fn run_stream_round(
     reasoning_effort_bg: &str,
     _round: usize,
     round_prompt_tok: u64,
+    can_retry_overflow: bool,
     full_text: &mut String,
     full_reasoning: &mut String,
     total_gen_tok: &mut u64,
@@ -29,6 +31,7 @@ pub(super) async fn run_stream_round(
 ) -> StreamRoundOutcome {
     let push = |b: Bytes| push_sse_event(job_bg, b);
     let mut should_break = false;
+    let mut context_overflow = false;
     let chat_template_kwargs = if reasoning_effort_bg == "off" {
                     json!({
                         "enable_thinking": false,
@@ -259,10 +262,15 @@ pub(super) async fn run_stream_round(
                     Ok(resp) => {
                         let code = resp.status().as_u16();
                         let txt = resp.text().await.unwrap_or_default();
-                        let msg = json!({ "type": "error", "error": format!("HTTP {code}: {txt}") });
-                        push(Bytes::from(format!("data: {msg}\n\n")));
-                        *sent_stopped = true;
-                        round_error = true;
+                        if can_retry_overflow && is_context_overflow_error(code, &txt) {
+                            context_overflow = true;
+                            round_error = true;
+                        } else {
+                            let msg = json!({ "type": "error", "error": format!("HTTP {code}: {txt}") });
+                            push(Bytes::from(format!("data: {msg}\n\n")));
+                            *sent_stopped = true;
+                            round_error = true;
+                        }
                     }
                     Err(e) => {
                         let msg = json!({ "type": "error", "error": e });
@@ -272,9 +280,12 @@ pub(super) async fn run_stream_round(
                     }
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
+                if context_overflow {
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true };
+                }
                 if *sent_stopped || round_error {
                     should_break = true;
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false };
                 }
 
                 // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
@@ -376,5 +387,6 @@ pub(super) async fn run_stream_round(
         round_text,
         calls_to_run,
         should_break,
+        context_overflow: false,
     }
 }

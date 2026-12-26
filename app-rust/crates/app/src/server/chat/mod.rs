@@ -141,6 +141,16 @@ pub(super) async fn api_send_message(
             let use_strata = prep.use_strata;
             let backend_base = prep.backend_base;
             let request_model = prep.request_model;
+            // Canlı Strata context.maxTokens değeri varsa statik YAML limitine tercih edilir.
+            let ctx_size = if use_strata {
+                fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, false)
+                    .await
+                    .and_then(|m| m.pointer("/context/maxTokens").and_then(|v| v.as_u64()))
+                    .filter(|&c| c > 0)
+                    .unwrap_or(ctx_size)
+            } else {
+                ctx_size
+            };
             let tools_schema = builtin_agent_tools_schema();
             let meta = json!({
                 "type": "agent_meta",
@@ -175,49 +185,116 @@ pub(super) async fn api_send_message(
             let run_store = GenerationRunStore::new(&state_bg.paths.data_dir);
             let run_id = format!("run_{}_{}", sid_bg, now_ms());
             let mut completed_rounds: u32 = 0;
+            let mut calibration_ratio: f64 = 1.0;
+            let mut overflow_retried = false;
+            let mut last_persisted_ctx: u64 = est_tokens;
 
             for _round in 0..40 {
                 completed_rounds = (_round + 1) as u32;
                 if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                    persist_session_context_len(&state_bg, &sid_bg, last_persisted_ctx);
                     push(Bytes::from_static(
                         b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
                     ));
                     sent_stopped = true;
                     break;
                 }
-                let round_prompt_tok = estimate_messages_tokens(&messages) as u64;
+                let raw_est_tok = estimate_messages_tokens(&messages);
+                let mut round_prompt_tok = ((raw_est_tok as f64) * calibration_ratio).round().max(1.0) as u64;
                 // Kademe 0.5: Anthropic Tool Result Clearing & eski düşünme bloklarını temizleme (bağlam ≥ %55)
                 if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(55) {
-                    let _ = clear_old_tool_results(&mut messages, 10, 1200);
+                    if clear_old_tool_results(&mut messages, 10, 1200) > 0 {
+                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                    }
                 }
                 // Kademe 1: Micro-Compaction (bağlam ≥ %70)
                 if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(70) {
-                    let _ = micro_compact_tool_results(&mut messages, 8, 2500);
+                    if micro_compact_tool_results(&mut messages, 8, 2500) > 0 {
+                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                    }
                 }
-                // Kademe 2: Bağlam ≥ %85 ise otomatik yapılandırılmış LLM compaction
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(85) && messages.len() > 8 {
-                    let split_at = messages.len().saturating_sub(6);
-                    let old_slice = messages[1..split_at].to_vec();
-                    let (summary, _src) = generate_summary_via_llm(
-                        &state_bg.http,
-                        &backend_base,
-                        Some(&request_model),
-                        &old_slice,
-                        2400,
-                    )
-                    .await;
-                    let mut compacted = Vec::with_capacity(8);
-                    compacted.push(messages[0].clone());
-                    compacted.push(json!({ "role": "user", "content": format!("[OTOMATIK COMPACTION OZETI]\n{summary}") }));
-                    compacted.extend_from_slice(&messages[split_at..]);
-                    messages = compacted;
+                // Kademe 2: Bağlam ≥ %85 ise kalıcı otomatik LLM compaction (az mesajda acil budama)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(85) {
+                    let before_tok = round_prompt_tok;
+                    if messages.len() > 8 {
+                        let split_at = messages.len().saturating_sub(6);
+                        let old_slice = messages[1..split_at].to_vec();
+                        let (summary, _src) = generate_summary_via_llm(
+                            &state_bg.http,
+                            &backend_base,
+                            Some(&request_model),
+                            &old_slice,
+                            2400,
+                        )
+                        .await;
+                        let mut compacted = Vec::with_capacity(8);
+                        compacted.push(messages[0].clone());
+                        compacted.push(json!({ "role": "user", "content": format!("[OTOMATIK COMPACTION OZETI]\n{summary}") }));
+                        compacted.extend_from_slice(&messages[split_at..]);
+                        messages = compacted;
+                        let persisted = persist_compacted_summary_to_db(
+                            &state_bg.paths.session_db,
+                            &sid_bg,
+                            &agent_name,
+                            &active_model,
+                            6,
+                            &summary,
+                        )
+                        .map(|n| n > 0)
+                        .unwrap_or(false);
+                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                        let ev_c = json!({
+                            "type": "context_compacted",
+                            "tier": 2,
+                            "before_tokens": before_tok,
+                            "after_tokens": round_prompt_tok,
+                            "persisted": persisted
+                        });
+                        push(Bytes::from(format!("data: {ev_c}\n\n")));
+                    } else {
+                        let target_75 = ctx_size.saturating_mul(75) / 100;
+                        let target_raw = ((target_75 as f64) / calibration_ratio.max(0.75)).round() as u64;
+                        if hard_clamp_context(&mut messages, target_raw) > 0 {
+                            round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                            let ev_c = json!({
+                                "type": "context_compacted",
+                                "tier": 2,
+                                "before_tokens": before_tok,
+                                "after_tokens": round_prompt_tok,
+                                "persisted": false
+                            });
+                            push(Bytes::from(format!("data: {ev_c}\n\n")));
+                        }
+                    }
                 }
+                // Kademe 3: Acil Taşma Bariyeri (bağlam hâlâ ≥ %92 ise deterministik tavan)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(92) {
+                    let before_tok = round_prompt_tok;
+                    let target_80 = ctx_size.saturating_mul(80) / 100;
+                    let target_raw = ((target_80 as f64) / calibration_ratio.max(0.75)).round() as u64;
+                    if hard_clamp_context(&mut messages, target_raw) > 0 {
+                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                        let ev_c = json!({
+                            "type": "context_compacted",
+                            "tier": 3,
+                            "before_tokens": before_tok,
+                            "after_tokens": round_prompt_tok,
+                            "persisted": false
+                        });
+                        push(Bytes::from(format!("data: {ev_c}\n\n")));
+                    }
+                }
+                let round_raw_before_call = estimate_messages_tokens(&messages).max(1);
                 let _ = run_store.save_checkpoint(
                     &run_id,
                     &sid_bg,
                     _round as u32,
                     "running",
-                    &json!({ "model": request_model, "messages": messages.len() }),
+                    &json!({
+                        "model": request_model,
+                        "messages": messages.len(),
+                        "context_len": round_prompt_tok
+                    }),
                 );
                 let outcome = run_stream_round(
                     &state_bg,
@@ -229,6 +306,7 @@ pub(super) async fn api_send_message(
                     &reasoning_effort_bg,
                     _round,
                     round_prompt_tok,
+                    !overflow_retried,
                     &mut full_text,
                     &mut full_reasoning,
                     &mut total_gen_tok,
@@ -240,6 +318,43 @@ pub(super) async fn api_send_message(
                     &mut total_tool_errors,
                 )
                 .await;
+                if outcome.context_overflow && !overflow_retried {
+                    overflow_retried = true;
+                    let before_tok = round_prompt_tok;
+                    let target_70 = if ctx_size > 0 {
+                        ctx_size.saturating_mul(70) / 100
+                    } else {
+                        round_raw_before_call.saturating_mul(65) / 100
+                    };
+                    let _ = hard_clamp_context(&mut messages, target_70.max(2048));
+                    let after_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                    let ev_c = json!({
+                        "type": "context_compacted",
+                        "tier": 3,
+                        "reason": "overflow_retry",
+                        "before_tokens": before_tok,
+                        "after_tokens": after_tok,
+                        "persisted": false
+                    });
+                    push(Bytes::from(format!("data: {ev_c}\n\n")));
+                    continue;
+                }
+                // Gerçek Strata/llama prompt token sayısına göre sonraki turları kalibre et
+                if turn_telem.prompt_tokens > 0 {
+                    let measured_ratio = (turn_telem.prompt_tokens as f64) / (round_raw_before_call as f64);
+                    if measured_ratio.is_finite() && measured_ratio > 0.2 {
+                        calibration_ratio = measured_ratio.clamp(0.75, 1.50);
+                    }
+                }
+                let round_live_ctx = if turn_telem.prompt_tokens > 0 {
+                    turn_telem.prompt_tokens.saturating_add(turn_telem.completion_tokens.max(total_gen_tok))
+                } else {
+                    round_prompt_tok.saturating_add(total_gen_tok)
+                };
+                if round_live_ctx > 0 {
+                    last_persisted_ctx = round_live_ctx;
+                    persist_session_context_len(&state_bg, &sid_bg, round_live_ctx);
+                }
                 if outcome.should_break {
                     break;
                 }
@@ -250,6 +365,11 @@ pub(super) async fn api_send_message(
                     final_round_text = round_text.clone();
                     break;
                 }
+                let ctx_usage_pct = if ctx_size > 0 {
+                    round_live_ctx.saturating_mul(100) / ctx_size
+                } else {
+                    0
+                };
                 run_round_tools(
                     &state_bg,
                     &job_bg,
@@ -257,6 +377,7 @@ pub(super) async fn api_send_message(
                     &backend_base,
                     &request_model,
                     use_strata,
+                    ctx_usage_pct,
                     calls_to_run,
                     &round_text,
                     &mut messages,
@@ -274,12 +395,14 @@ pub(super) async fn api_send_message(
             }
             let actual_in = if turn_telem.prompt_tokens > 0 { turn_telem.prompt_tokens } else { p_tok };
             let actual_out = if turn_telem.completion_tokens > 0 { turn_telem.completion_tokens } else { total_gen_tok };
+            let final_ctx_len = actual_in.saturating_add(actual_out);
+            persist_session_context_len(&state_bg, &sid_bg, final_ctx_len);
             let ev_usage = json!({
                 "type": "token_usage",
                 "usage": {
                     "input_tokens": actual_in,
                     "output_tokens": actual_out,
-                    "context_length": actual_in.saturating_add(actual_out),
+                    "context_length": final_ctx_len,
                     "context_limit": ctx_size,
                     "last_message": {
                         "cached_input_tokens": turn_telem.cached_tokens

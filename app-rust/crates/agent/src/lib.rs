@@ -6,7 +6,8 @@ pub mod context;
 pub mod healing;
 
 pub use context::{
-    clear_old_tool_results, estimate_messages_tokens, is_read_only_tool, load_instruction_files,
+    clear_old_tool_results, dynamic_offload_limits, estimate_messages_tokens, hard_clamp_context,
+    is_context_overflow_error, is_read_only_tool, load_instruction_files,
     micro_compact_tool_results, offload_large_tool_output, GenerationRunStore, PrefixStablePrompt,
     QueuedPrompt,
 };

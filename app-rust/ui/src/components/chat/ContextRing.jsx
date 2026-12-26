@@ -34,7 +34,7 @@ export default function ContextRing({
     };
   }, [pinned]);
 
-  const activeLimit = maxCtx || slots?.n_ctx || 0;
+  const activeLimit = Number(slots?.n_ctx || 0) || maxCtx || 0;
   const livePast = streaming ? Number(slots?.n_past || 0) : 0;
   const livePrompt = streaming ? Number(slots?.n_prompt_tokens || 0) : 0;
   const liveDecoded = streaming ? Number(slots?.n_decoded || 0) : 0;
@@ -42,6 +42,22 @@ export default function ContextRing({
   const rawCtx = streaming ? Math.max(liveCtx, sessionCtx || 0) : (sessionCtx || 0);
   const currentCtx = activeLimit > 0 ? Math.min(rawCtx, activeLimit) : rawCtx;
   if (activeLimit <= 0) return null;
+
+  const effectiveCached = Math.max(
+    Number(cachedTokens || 0),
+    Number(slots?.n_prompt_tokens_cache || 0),
+    Number(slots?.strata_live?.reused || 0)
+  );
+  const rawHitRate = slots?.strata_last?.hit_rate;
+  const cacheHitPct =
+    typeof rawHitRate === "number" && Number.isFinite(rawHitRate) && rawHitRate > 0
+      ? Math.min(100, Math.round(rawHitRate <= 1 ? rawHitRate * 100 : rawHitRate))
+      : effectiveCached > 0 && livePrompt > 0
+        ? Math.min(100, Math.round((effectiveCached / livePrompt) * 100))
+        : 0;
+  const isReading = streaming && slots?.phase === "reading";
+  const prefillDone = Number(slots?.strata_live?.prompt_done || slots?.n_prompt_tokens_processed || 0);
+  const prefillTotal = Number(slots?.strata_live?.prompt_total || slots?.n_prompt_tokens || 0);
 
   // Mesaj geçmişinden gerçek kategori harcamalarını hesapla (yaklaşık 3.6 karakter/token)
   let userChars = 0;
@@ -251,11 +267,28 @@ export default function ContextRing({
               </div>
             </div>
 
-            {cachedTokens > 0 && (
+            {isReading && prefillTotal > 0 && (
+              <div className="space-y-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)]/75 border border-[var(--border-subtle)]">
+                <div className="flex items-center justify-between text-[10.5px] font-mono tabular text-[var(--text-secondary)]">
+                  <span>Okunuyor (Prefill)</span>
+                  <span className="text-[var(--text-primary)] font-semibold">
+                    {fmtCtx(Math.min(prefillDone, prefillTotal))} / {fmtCtx(prefillTotal)}
+                  </span>
+                </div>
+                <div className="h-1 w-full rounded-full bg-[var(--bg-sidebar)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#56b4e9] transition-all duration-200"
+                    style={{ width: `${Math.min(100, Math.round((prefillDone / prefillTotal) * 100))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {effectiveCached > 0 && (
               <div className="flex items-center justify-between text-[10.5px] font-mono tabular px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)]/75 border border-[var(--border-subtle)] text-[var(--text-secondary)]">
                 <span>KV Önbellek (Cache)</span>
                 <span className="text-[var(--success-text)] font-semibold">
-                  {fmtCtx(cachedTokens)} tok
+                  {fmtCtx(effectiveCached)} tok{cacheHitPct > 0 ? ` (%${cacheHitPct})` : ""}
                 </span>
               </div>
             )}

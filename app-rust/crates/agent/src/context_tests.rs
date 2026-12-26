@@ -106,3 +106,42 @@ use serde_json::json;
         // 1 (string) + 2 (text) + 256 (image) + tool_calls > 260
         assert!(total > 260, "multimodal + tool_calls tokenları sayılmalı, bulunan: {total}");
     }
+
+    #[test]
+    fn dynamic_offload_limits_tightens_as_context_fills() {
+        assert_eq!(dynamic_offload_limits(25), (4500, 2200));
+        assert_eq!(dynamic_offload_limits(65), (2400, 1200));
+        assert_eq!(dynamic_offload_limits(85), (1200, 600));
+    }
+
+    #[test]
+    fn hard_clamp_context_handles_few_huge_messages_and_many_messages() {
+        let huge = "a".repeat(20_000);
+        let mut few_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "tool", "name": "dosya_oku", "content": huge}),
+            json!({"role": "user", "content": "devam et"}),
+        ];
+        let changed = hard_clamp_context(&mut few_msgs, 1500);
+        assert!(changed > 0);
+        assert!(estimate_messages_tokens(&few_msgs) <= 1500);
+        assert_eq!(few_msgs[0]["role"], "system");
+
+        let mut many_msgs = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..12 {
+            many_msgs.push(json!({"role": "user", "content": format!("mesaj {i}: {}", "b".repeat(800))}));
+        }
+        let changed_many = hard_clamp_context(&mut many_msgs, 700);
+        assert!(changed_many > 0);
+        assert!(estimate_messages_tokens(&many_msgs) <= 700);
+        assert_eq!(many_msgs[0]["role"], "system");
+    }
+
+    #[test]
+    fn is_context_overflow_error_detects_strata_and_llama_errors() {
+        assert!(is_context_overflow_error(400, "request (140000 tokens) exceeds the available context size (131072 tokens)"));
+        assert!(is_context_overflow_error(400, "{\"error\":{\"code\":\"context_length_exceeded\"}}"));
+        assert!(is_context_overflow_error(413, "prompt is too long for model"));
+        assert!(!is_context_overflow_error(503, "model loading"));
+        assert!(!is_context_overflow_error(400, "invalid json payload"));
+    }

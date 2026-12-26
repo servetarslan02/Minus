@@ -187,6 +187,15 @@ export function createApplyEventBatch({
           Object.assign(turnMeta, meta);
           if (ctxLen > 0) nextCtxLen = ctxLen;
           nextTokenMeta = `${(u.input_tokens || 0).toLocaleString()} giriş · ${(u.output_tokens || 0).toLocaleString()} çıkış token`;
+        } else if (t === "context_compacted") {
+          const before = Number(ev.before_tokens || 0);
+          const after = Number(ev.after_tokens || 0);
+          const note =
+            ev.reason === "overflow_retry"
+              ? `\n\n> **Bağlam taşması önlendi:** ${before.toLocaleString()} → ${after.toLocaleString()} token (otomatik yeniden deneniyor)\n\n`
+              : `\n\n> **Bağlam otomatik sıkıştırıldı (Kademe ${ev.tier || 2}):** ${before.toLocaleString()} → ${after.toLocaleString()} token${ev.persisted ? " · kalıcı kaydedildi" : ""}\n\n`;
+          blocks = appendBlock(blocks, "text", note);
+          if (after > 0) nextCtxLen = after;
         }
       }
 
