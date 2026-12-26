@@ -36,9 +36,9 @@ use minus_core::{
     ProcessSupervisor,
 };
 use minus_memory::{
-    add_memory, backup_memory_db, build_auto_context, build_prompt_context,
+    add_memory, add_memory_scoped, backup_memory_db, build_auto_context, build_prompt_context,
     build_prompt_context_hybrid, build_session_start_context, build_skill_catalog,
-    clean_old_images, delete_memory, delete_skill, list_memories, list_notes, list_skills,
+    clean_old_images, delete_memory, delete_skill, list_memories, list_memories_scoped, list_notes, list_skills,
     load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
     retention_clean_sessions, resolve_skill_mentions, save_global_summary, save_note, save_skill,
     save_web_metrics, supersede_memory, upsert_memory_edge, with_db_write,
@@ -75,6 +75,7 @@ mod ops_api;
 mod routes;
 mod skills_api;
 mod tools_fs;
+pub(crate) use tools_fs::is_protected_windows_path;
 mod tools_memory;
 mod workspace_api;
 mod lifecycle;
@@ -172,6 +173,18 @@ pub fn start_backend_thread() -> String {
             if paths.arac_index_db.exists() {
                 let _ = with_db_write(&paths.arac_index_db, |c| {
                     let _ = c.execute("DELETE FROM araclar WHERE ns = 'ekran'", []);
+                    for (ad, baslik, aciklama) in [
+                        ("proje_analiz", "Proje Analizi", "Çalışma klasörünü tarayıp teknoloji yığını, manifest ve dosya dağılımını çıkarır."),
+                        ("ast_ara", "AST Kod Arama", "ast-grep.exe ile yapısal AST kod araması yapar (pattern, lang, path)."),
+                        ("beceri_olustur", "Beceri Oluştur", "data/beceriler altında sürümlü SKILL.md becerisi oluşturur/günceller."),
+                        ("masaustu_kontrol", "Masaüstü Kontrolü", "Terminator Rust MCP ile Windows uygulamalarını ve UI öğelerini kontrol eder."),
+                        ("tarayici_kontrol", "Canlı Tarayıcı Kontrolü", "Sağdaki 60 FPS canlı WebView2 tarayıcıyı ref numaralarıyla kontrol eder."),
+                    ] {
+                        let _ = c.execute(
+                            "INSERT OR IGNORE INTO araclar (ns, ad, baslik, aciklama, kategori) VALUES ('cekirdek', ?1, ?2, ?3, 'cekirdek')",
+                            rusqlite::params![ad, baslik, aciklama],
+                        );
+                    }
                     Ok(())
                 });
             }

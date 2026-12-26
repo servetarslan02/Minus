@@ -277,3 +277,38 @@ test("mergeSessionContextsFromServer clears stale ghost context after truncate/c
   const afterStop = mergeSessionContextsFromServer(next, [{ id: "s_stream", context_len: 0 }], "s_stream", false);
   assert.equal(afterStop.s_stream, 0);
 });
+
+import { formatDuration, extractPlainText, localDateStr } from "./chatHelpers.js";
+
+test("chatHelpers handles edge-case tool updates, null/negative durations, and mixed block extraction", () => {
+  // 1. Background job tespiti + artımlı argsDelta/resultDelta + partial->done geçişi
+  let blocks = [];
+  blocks = upsertToolBlock(blocks, { id: "bg1", name: "run_background_job", argsDelta: '{"cmd":"echo ', partial: true });
+  blocks = upsertToolBlock(blocks, { id: "bg1", argsDelta: 'ok"}', resultDelta: "satir1\n" });
+  blocks = upsertToolBlock(blocks, { id: "bg1", resultDelta: "satir2", done: true, partial: false, exitCode: 0 });
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].isBackground, true);
+  assert.equal(blocks[0].args, '{"cmd":"echo ok"}');
+  assert.equal(blocks[0].result, "satir1\nsatir2");
+  assert.equal(blocks[0].done, true);
+
+  // 2. formatDuration sınır durumları
+  assert.equal(formatDuration(0), "");
+  assert.equal(formatDuration(-50), "");
+  assert.equal(formatDuration(null), "");
+  assert.equal(formatDuration(450), "450ms");
+  assert.equal(formatDuration(2350), "2.4sn");
+
+  // 3. extractPlainText yalnızca text bloklarını birleştirir, tool/reasoning gürültüsünü dışlar
+  const plain = extractPlainText({
+    blocks: [
+      { type: "reasoning", text: "iç düşünce" },
+      { type: "text", text: "İlk paragraf" },
+      { type: "tool", name: "dosya_oku", result: "ham çıktı" },
+      { type: "text", text: "İkinci paragraf" },
+    ],
+  });
+  assert.equal(plain, "İlk paragraf\n\nİkinci paragraf");
+  assert.equal(extractPlainText({ content: "Düz mesaj" }), "Düz mesaj");
+  assert.match(localDateStr(new Date(2026, 11, 26)), /^2026-12-26$/);
+});

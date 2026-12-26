@@ -1738,3 +1738,757 @@ async fn disabled_mcp_is_blocked_in_dispatch_and_list_and_args_extract_works() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn disabled_mcp_blocks_builtin_fallback_and_pool_http_endpoints_survive_hammer() {
+    let (state, dir) = make_test_state("disabled_fallback_and_pool");
+    let mcps_file = state.paths.data_dir.join("mcps.json");
+    fs::write(
+        &mcps_file,
+        serde_json::to_string_pretty(&json!([
+            { "name": "playwright", "command": "cmd.exe", "args": "/c npx -y @playwright/mcp@latest", "enabled": false }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Yerleşik NPM fallback ('playwright') olsa bile 'enabled: false' mutlaka engellemeli
+    let err = dispatch_universal_tool(
+        &state,
+        "playwright",
+        "browser_navigate",
+        &json!({ "url": "https://example.com" }),
+    )
+    .await
+    .expect_err("enabled: false olan playwright yerleşik fallback'e düşmemeli");
+    assert!(err.contains("devre dışı"), "Beklenen devre dışı hatası: {err}");
+
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    let mut futs = Vec::new();
+    for i in 0..8 {
+        let c = client.clone();
+        let b = base.clone();
+        futs.push(tokio::spawn(async move {
+            let g: Value = c.get(format!("{b}/api/mcps/pool")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(g["ok"], json!(true));
+            let r: Value = c
+                .post(format!("{b}/api/mcps/pool/reset"))
+                .json(&json!({ "name": if i % 2 == 0 { "" } else { "olmayan_mcp" } }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(r["ok"], json!(true));
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_security_origin_csp_and_workspace_traversal_hardening() {
+    let (state, dir) = make_test_state("sec_hardening");
+    fs::write(dir.join("safe.txt"), "merhaba_guvenli_icerik").unwrap();
+    fs::write(dir.join("not_image.txt"), "bu bir gorsel degil").unwrap();
+
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Düşmanca Origin başlığı 403 FORBIDDEN dönmeli + güvenlik başlıkları eklenmeli
+    let evil_origin = client
+        .get(format!("{base}/api/status"))
+        .header("Origin", "http://evil-attacker.invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(evil_origin.headers().get("content-security-policy").is_some());
+    assert_eq!(
+        evil_origin.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 2. /api/workspace/file traversal ve korumalı Windows yolu engellenmeli (Bug #6 regresyon)
+    for bad_path in [r"C:\Windows\win.ini", r"..\..\Windows\win.ini", "../disari.txt"] {
+        let r: Value = client
+            .get(format!("{base}/api/workspace/file"))
+            .query(&[("path", bad_path)])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["ok"], json!(false), "Korumalı/traversal dosya okunmamalı: {bad_path} -> {r}");
+    }
+
+    // Geçerli çalışma dizini dosyası okunabilmeli
+    let ok_ws: Value = client
+        .get(format!("{base}/api/workspace/file"))
+        .query(&[("path", "safe.txt")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_ws["ok"], json!(true));
+    assert!(ok_ws["text"].as_str().unwrap_or("").contains("merhaba_guvenli_icerik"));
+
+    // 3. /api/workspace/files korumalı Windows dizinini listeleyememeli
+    let evil_root: Value = client
+        .get(format!("{base}/api/workspace/files"))
+        .query(&[("root", r"C:\Windows\System32")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(evil_root["ok"], json!(false), "C:\\Windows\\System32 listelenmemeli: {evil_root}");
+
+    // 4. /api/local-image görsel olmayan dosyayı 403 ile engellemeli
+    let non_img = client
+        .get(format!("{base}/api/local-image"))
+        .query(&[("path", "not_image.txt")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_img.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 5. /api/logs ve /api/hooks traversal engeli
+    let evil_log = client
+        .get(format!("{base}/api/logs/..%2F..%2FWindows%2Fwin.ini"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_log.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let evil_hook = client
+        .get(format!("{base}/api/hooks/..%2F..%2FWindows%2Fwin.ini"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_hook.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_skills_notes_todos_and_config_full_lifecycle_and_traversal() {
+    let (state, dir) = make_test_state("skills_notes_todos");
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Skills: traversal reddi + oluştur/listele/sil/404
+    let bad_skill = client
+        .post(format!("{base}/api/skills/..%2F..%2Fevil"))
+        .json(&json!({ "content": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_skill.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let save_sk: Value = client
+        .post(format!("{base}/api/skills/test-beceri"))
+        .json(&json!({ "content": "---\nname: test-beceri\ndescription: Türkçe test\n---\nMerhaba ğüşöçıİ" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save_sk["ok"], json!(true));
+
+    let list_sk: Value = client
+        .get(format!("{base}/api/skills"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list_sk.to_string().contains("test-beceri"));
+
+    let del_sk = client
+        .delete(format!("{base}/api/skills/test-beceri"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_sk.status(), reqwest::StatusCode::OK);
+
+    let del_sk2 = client
+        .delete(format!("{base}/api/skills/test-beceri"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_sk2.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. Notes: kaydet, oku, traversal engeli
+    let save_note: Value = client
+        .post(format!("{base}/api/notes"))
+        .json(&json!({ "name": "mimari-notu", "content": "Türkçe içerik: İÖÜŞĞÇ" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save_note["ok"], json!(true));
+    let saved_name = save_note["name"].as_str().unwrap().to_string();
+
+    let got_note: Value = client
+        .get(format!("{base}/api/notes/{saved_name}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(got_note["content"].as_str().unwrap_or("").contains("İÖÜŞĞÇ"));
+
+    let bad_note = client
+        .get(format!("{base}/api/notes/..%2F..%2FWindows%2Fwin.ini"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_note.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Todos: ekle, listele, güncelle, sil, temizle
+    let add_td: Value = client
+        .post(format!("{base}/api/todos"))
+        .json(&json!({ "aciklama": "Yıkıcı testleri tamamla", "session_id": "s_todo_1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_td["ok"], json!(true));
+
+    let list_td: Value = client
+        .get(format!("{base}/api/todos"))
+        .query(&[("session_id", "s_todo_1")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let todos = list_td["todos"].as_array().expect("todos dizisi olmalı");
+    assert!(!todos.is_empty());
+    let tid = todos[0]["id"].clone();
+
+    let upd_td: Value = client
+        .post(format!("{base}/api/todos/update"))
+        .json(&json!({ "id": tid, "durum": "tamamlandi", "session_id": "s_todo_1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd_td["ok"], json!(true));
+
+    let clr_td: Value = client
+        .post(format!("{base}/api/todos/clear"))
+        .json(&json!({ "session_id": "s_todo_1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clr_td["ok"], json!(true));
+
+    // 4. Config GET/POST
+    let cfg_get: Value = client
+        .get(format!("{base}/api/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cfg_get.is_object());
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_scheduled_tasks_queue_checkpoint_and_maintenance_full_cycle() {
+    let (state, dir) = make_test_state("sched_queue_maint");
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Scheduled tasks CRUD + toggle
+    let created: Value = client
+        .post(format!("{base}/api/scheduled-tasks"))
+        .json(&json!({
+            "name": "Gece Yedeği",
+            "cron": "0 3 * * *",
+            "prompt": "Sistem sağlığını kontrol et",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], json!(true), "Zamanlanmış görev oluşmalı: {created}");
+    let task_id = created["task"]["id"]
+        .as_str()
+        .map(|s| s.to_string())
+        .or_else(|| created["id"].as_str().map(|s| s.to_string()))
+        .or_else(|| created["id"].as_i64().map(|n| n.to_string()))
+        .or_else(|| created["task"]["id"].as_i64().map(|n| n.to_string()))
+        .unwrap_or_else(|| panic!("task_id bulunamadı: {created}"));
+
+    let toggled: Value = client
+        .post(format!("{base}/api/scheduled-tasks/{task_id}/toggle"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled["ok"], json!(true));
+
+    let del_task: Value = client
+        .delete(format!("{base}/api/scheduled-tasks/{task_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_task["ok"], json!(true));
+
+    // 2. Follow-up Queue FIFO sırası + silme + boş pop
+    let sid = "s_queue_test";
+    for msg in ["Birinci mesaj", "İkinci mesaj", "Üçüncü mesaj"] {
+        let enq: Value = client
+            .post(format!("{base}/api/queue/{sid}"))
+            .json(&json!({ "content": msg }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(enq["ok"], json!(true), "Kuyruğa ekleme başarılı olmalı: {enq}");
+    }
+    let qlist: Value = client
+        .get(format!("{base}/api/queue/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = qlist["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let mid_id = items[1]["id"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| items[1]["id"].as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| panic!("queue item id bulunamadı: {items:?}"));
+
+    let del_q: Value = client
+        .delete(format!("{base}/api/queue/{sid}/{mid_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_q["ok"], json!(true));
+
+    let pop1: Value = client.post(format!("{base}/api/queue/{sid}/pop")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pop1["item"]["content"], json!("Birinci mesaj"));
+    let pop2: Value = client.post(format!("{base}/api/queue/{sid}/pop")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pop2["item"]["content"], json!("Üçüncü mesaj"));
+    let pop_empty: Value = client.post(format!("{base}/api/queue/{sid}/pop")).send().await.unwrap().json().await.unwrap();
+    assert!(pop_empty["item"].is_null(), "Boş kuyruk pop null dönmeli: {pop_empty}");
+
+    // 3. Checkpoint + Maintenance (backup-all, auto-clean, rotate-logs)
+    let cp: Value = client
+        .get(format!("{base}/api/sessions/{sid}/checkpoint"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cp.is_object());
+
+    let bak: Value = client
+        .post(format!("{base}/api/maintenance/backup-all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bak["ok"], json!(true), "backup-all başarılı olmalı: {bak}");
+
+    let clean: Value = client
+        .post(format!("{base}/api/maintenance/auto-clean"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clean["ok"], json!(true));
+
+    let rot: Value = client
+        .post(format!("{base}/api/maintenance/rotate-logs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rot["ok"], json!(true));
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_memory_graph_bitemporal_backup_prune_and_hooks() {
+    let (state, dir) = make_test_state("mem_graph_ops");
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Bi-temporal knowledge graph: ekle + supersede + listele + sil
+    let e1: Value = client
+        .post(format!("{base}/api/memory/graph"))
+        .json(&json!({ "subject": "Minus", "predicate": "motor", "object": "llama-cpp-v1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e1["ok"], json!(true), "İlk graf kenarı eklenmeli: {e1}");
+
+    let e2: Value = client
+        .post(format!("{base}/api/memory/graph"))
+        .json(&json!({ "subject": "Minus", "predicate": "motor", "object": "strata-v2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e2["ok"], json!(true));
+
+    let glist: Value = client
+        .get(format!("{base}/api/memory/graph"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(glist["ok"], json!(true));
+    assert!(glist.to_string().contains("strata-v2"));
+
+    if let Some(eid) = e2["id"].as_i64().or_else(|| e2["edge"]["id"].as_i64()) {
+        let gdel: Value = client
+            .delete(format!("{base}/api/memory/graph/{eid}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gdel["ok"], json!(true));
+    }
+
+    // 2. Memory backup, session-start, prompt-hook, auto-extract config, retention, clean-images
+    let mbak: Value = client.post(format!("{base}/api/memory/backup")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mbak["ok"], json!(true));
+
+    let sstart: Value = client.get(format!("{base}/api/memory/session-start")).send().await.unwrap().json().await.unwrap();
+    assert!(sstart.is_object());
+
+    let phook: Value = client
+        .post(format!("{base}/api/memory/prompt-hook"))
+        .json(&json!({ "prompt": "Minus motoru hangisi?" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(phook.is_object());
+
+    let ae_post: Value = client
+        .post(format!("{base}/api/memory/auto-extract/config"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ae_post["ok"], json!(true));
+
+    let ret: Value = client
+        .post(format!("{base}/api/sessions/retention"))
+        .json(&json!({ "days": 365 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ret.is_object());
+
+    let cimg: Value = client
+        .post(format!("{base}/api/sessions/clean-images"))
+        .json(&json!({ "max_age_hours": 48 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cimg.is_object());
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_direct_shell_tools_call_cache_undo_and_attachment_chaos() {
+    let (state, dir) = make_test_state("shell_undo_attach");
+    let orig_path = dir.join("undo_hedef.txt");
+    fs::write(&orig_path, "ORIJINAL_ICERIK_V1").unwrap();
+
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. /api/shell SelfKillGuard engeli + gerçek PowerShell çalıştırma
+    let sh_block: Value = client
+        .post(format!("{base}/api/shell"))
+        .json(&json!({ "command": "taskkill /F /IM Minus.exe" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sh_block["ok"], json!(false), "Shell self-kill engellenmeli: {sh_block}");
+
+    let sh_ok: Value = client
+        .post(format!("{base}/api/shell"))
+        .json(&json!({ "command": "Write-Output 'DIRECT_SHELL_OK_TURKCE'" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        sh_ok.to_string().contains("DIRECT_SHELL_OK_TURKCE"),
+        "Gerçek PowerShell çıktısı dönmeli: {sh_ok}"
+    );
+
+    // 2. /api/file üzerine yazma + /api/file-history + /api/file-history/undo ile geri alma
+    let w_resp: Value = client
+        .post(format!("{base}/api/file"))
+        .json(&json!({ "path": "undo_hedef.txt", "content": "DEGISTIRILMIS_V2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(w_resp["ok"], json!(true));
+    assert_eq!(fs::read_to_string(&orig_path).unwrap(), "DEGISTIRILMIS_V2");
+
+    let hist: Value = client.get(format!("{base}/api/file-history")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(hist["ok"], json!(true));
+    assert!(hist["snapshot_count"].as_u64().unwrap_or(0) >= 1);
+
+    let undo: Value = client
+        .post(format!("{base}/api/file-history/undo"))
+        .json(&json!({ "path": orig_path.to_string_lossy().to_string() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo["ok"], json!(true), "Undo başarılı olmalı: {undo}");
+    assert_eq!(fs::read_to_string(&orig_path).unwrap(), "ORIJINAL_ICERIK_V1");
+
+    // 3. /api/tools/cache/stats & clear
+    let cstats: Value = client.get(format!("{base}/api/tools/cache/stats")).send().await.unwrap().json().await.unwrap();
+    assert!(cstats.is_object());
+    let cclear: Value = client.post(format!("{base}/api/tools/cache/clear")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(cclear["ok"], json!(true));
+
+    // 4. /api/chat/extract-attachment geçerli base64 + bozuk base64
+    // "Merhaba İÖÜ" UTF-8 base64 = "TWVyaGFiYSDEsMOWw5w="
+    let att_ok: Value = client
+        .post(format!("{base}/api/chat/extract-attachment"))
+        .json(&json!({ "filename": "../../evil_rapor.txt", "content_base64": "TWVyaGFiYSDEsMOWw5w=" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(att_ok["ok"], json!(true), "Geçerli UTF-8 ek çıkarılmalı: {att_ok}");
+    assert!(att_ok["text"].as_str().unwrap_or("").contains("Merhaba"));
+
+    let att_bad: Value = client
+        .post(format!("{base}/api/chat/extract-attachment"))
+        .json(&json!({ "filename": "bozuk.txt", "content_base64": "@@@gecersiz_base64@@@" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(att_bad["ok"], json!(false), "Bozuk base64 reddedilmeli: {att_bad}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_engine_offload_capabilities_metrics_library_characters_and_eval() {
+    let (state, dir) = make_test_state("engine_caps_eval");
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Engine route + offload-plan (0 VRAM sınır durumu dahil)
+    let eroute: Value = client
+        .get(format!("{base}/api/engine/route"))
+        .query(&[("task", "deep_reasoning")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eroute["ok"], json!(true));
+
+    let oplan: Value = client
+        .post(format!("{base}/api/engine/offload-plan"))
+        .json(&json!({ "model": "Qwen4-35B-A3B", "model_size_mib": 24000, "vram_total_mib": 0, "vram_free_mib": 0, "ram_free_mib": 32768 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(oplan["ok"], json!(true));
+
+    // 2. Capabilities, Health, Prometheus /metrics
+    let caps: Value = client.get(format!("{base}/api/capabilities")).send().await.unwrap().json().await.unwrap();
+    assert!(caps.is_object());
+
+    let health: Value = client.get(format!("{base}/api/health")).send().await.unwrap().json().await.unwrap();
+    assert!(health.is_object());
+
+    let prom_resp = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(prom_resp.status(), reqwest::StatusCode::OK);
+    let prom_txt = prom_resp.text().await.unwrap();
+    assert!(!prom_txt.is_empty());
+
+    // 3. Library templates + Characters + Eval run
+    let lib_add: Value = client
+        .post(format!("{base}/api/library/templates"))
+        .json(&json!({ "title": "Kod İnceleme", "category": "dev", "prompt": "Güvenlik açıklarını bul" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lib_add["ok"], json!(true));
+
+    let char_add: Value = client
+        .post(format!("{base}/api/characters"))
+        .json(&json!({ "name": "Denetçi", "system_prompt": "Sadece kanıtlı konuş" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(char_add["ok"], json!(true));
+
+    let eval_res: Value = client.get(format!("{base}/api/eval/run")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(eval_res["ok"], json!(true), "Core eval suite HTTP üzerinden geçmeli: {eval_res}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}

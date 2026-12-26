@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn is_protected_windows_path(path: &Path) -> bool {
+pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
     use std::path::Component;
     let mut norm = PathBuf::new();
     for comp in path.components() {

@@ -31,6 +31,11 @@ pub async fn api_workspace_files(
         .unwrap_or(25)
         .clamp(1, 60);
 
+    if let Some(ref r) = req_root {
+        if crate::server::is_protected_windows_path(r) {
+            return Json(json!({ "ok": false, "error": "Korumalı sistem dizini listelenemez." }));
+        }
+    }
     let res = tokio::task::spawn_blocking(move || {
         let root = req_root.filter(|p| p.is_dir()).unwrap_or(default_root);
         let ignored: HashSet<&str> = [
@@ -115,14 +120,34 @@ pub async fn api_workspace_files(
 }
 
 pub async fn api_workspace_file_read(
+    State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let path_str = q.get("path").map(|s| s.as_str()).unwrap_or("").trim().to_string();
     if path_str.is_empty() {
         return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
     }
+    let root = state.paths.root.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let p = PathBuf::from(&path_str);
+        let raw_p = PathBuf::from(&path_str);
+        let p = if raw_p.is_absolute() {
+            if crate::server::is_protected_windows_path(&raw_p) {
+                return json!({ "ok": false, "error": "Korumalı sistem dosyası okunamaz." });
+            }
+            raw_p
+        } else {
+            match minus_core::safe_resolve_under(&root, &path_str) {
+                Some(resolved) => resolved,
+                None => {
+                    return json!({ "ok": false, "error": "Geçersiz veya çalışma dizini dışına taşan yol." });
+                }
+            }
+        };
+        if let Ok(canon) = std::fs::canonicalize(&p) {
+            if crate::server::is_protected_windows_path(&canon) {
+                return json!({ "ok": false, "error": "Korumalı sistem dosyası okunamaz." });
+            }
+        }
         if !p.is_file() {
             return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
         }

@@ -49,6 +49,13 @@ pub(super) async fn api_local_image(
     let Ok(canon) = std::fs::canonicalize(&resolved) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "görsel bulunamadı" }))).into_response();
     };
+    if is_protected_windows_path(&canon) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "korumalı sistem dizininden görsel okunamaz" })),
+        )
+            .into_response();
+    }
     let ext = canon
         .extension()
         .and_then(|e| e.to_str())
