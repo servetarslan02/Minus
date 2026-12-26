@@ -9,6 +9,19 @@ pub(super) async fn api_list_sessions(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(120);
     let res = tokio::task::spawn_blocking(move || {
+    let running_ids: std::collections::HashSet<String> = {
+        let map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter_map(|(sid, job)| {
+                let inner = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !inner.done {
+                    Some(sid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
     let mut out = Vec::new();
     if state.paths.session_db.exists() {
         let metrics_map = {
@@ -53,6 +66,7 @@ pub(super) async fn api_list_sessions(
                         }
                     }
 
+                    let is_running = running_ids.contains(&id);
                     Ok(json!({
                         "id": id,
                         "title": title,
@@ -65,7 +79,8 @@ pub(super) async fn api_list_sessions(
                         "safety_policy": safety_policy,
                         "origin": origin,
                         "item_count": item_count,
-                        "context_len": ctx_len
+                        "context_len": ctx_len,
+                        "running": is_running
                     }))
                 };
                 if query.is_empty() {

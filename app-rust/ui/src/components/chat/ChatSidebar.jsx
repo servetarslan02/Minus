@@ -6,7 +6,7 @@ import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ChatSidebar({ ctx }) {
   const renameEscRef = useRef(false);
-  const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, requestDeleteSession, sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, toggleStarSession, visibleSessions } = ctx;
+  const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, requestDeleteSession, sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, streaming, toggleStarSession, visibleSessions } = ctx;
   return (
     <>
       <motion.aside
@@ -137,6 +137,7 @@ export default function ChatSidebar({ ctx }) {
                   <div className="space-y-0.5">
                     {list.map((s) => {
                       const active = sessionId === s.id;
+                      const isRunning = Boolean(s.running) || (active && Boolean(streaming));
                       const isRenaming = renamingId === s.id;
                       const sCtx = sessionCtxById[s.id] || s.context_len || 0;
                       const sCtxLabel =
@@ -148,12 +149,15 @@ export default function ChatSidebar({ ctx }) {
                       return (
                         <div
                           key={s.id}
+                          data-session-running={isRunning ? "true" : "false"}
                           onClick={() => {
                             if (!isRenaming) openSession(s.id);
                           }}
                           className={`group relative flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg cursor-pointer text-[12.5px] border transition ${
                             active
                               ? "bg-[var(--bg-active)] border-[var(--border)] text-[var(--text-primary)] font-medium"
+                              : isRunning
+                              ? "bg-[var(--accent-soft)]/50 border-[var(--accent-border)]/60 text-[var(--text-primary)]"
                               : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           }`}
                         >
@@ -193,21 +197,56 @@ export default function ChatSidebar({ ctx }) {
                           ) : (
                             <>
                               <span className="truncate flex-1 flex items-center gap-1.5">
-                                <MessageSquare
-                                  className={`w-3 h-3 shrink-0 ${
-                                    active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]/70"
-                                  }`}
-                                />
+                                {isRunning ? (
+                                  <span
+                                    className="relative inline-flex items-center justify-center w-3.5 h-3.5 shrink-0"
+                                    title="Model bu sohbette çalışıyor"
+                                  >
+                                    <svg
+                                      viewBox="0 0 20 20"
+                                      className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]"
+                                      fill="none"
+                                    >
+                                      <circle
+                                        cx="10"
+                                        cy="10"
+                                        r="7.5"
+                                        stroke="currentColor"
+                                        strokeOpacity="0.22"
+                                        strokeWidth="2.2"
+                                      />
+                                      <path
+                                        d="M10 2.5a7.5 7.5 0 0 1 7.5 7.5"
+                                        stroke="currentColor"
+                                        strokeWidth="2.2"
+                                        strokeLinecap="round"
+                                      />
+                                    </svg>
+                                  </span>
+                                ) : (
+                                  <MessageSquare
+                                    className={`w-3 h-3 shrink-0 ${
+                                      active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]/70"
+                                    }`}
+                                  />
+                                )}
                                 <span className="truncate">{s.title || "Yeni sohbet"}</span>
                               </span>
-                              {sCtxLabel && (
+                              {isRunning ? (
+                                <span
+                                  className="text-[9.5px] font-medium text-[var(--accent-text)] shrink-0 group-hover:hidden animate-pulse"
+                                  title="Model yanıt üretiyor"
+                                >
+                                  Çalışıyor
+                                </span>
+                              ) : sCtxLabel ? (
                                 <span
                                   className="text-[10px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
                                   title={`Son context: ${sCtx.toLocaleString()} token`}
                                 >
                                   {sCtxLabel}
                                 </span>
-                              )}
+                              ) : null}
                               <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
                                 <button
                                   type="button"
