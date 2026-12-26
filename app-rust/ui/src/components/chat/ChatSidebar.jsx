@@ -123,12 +123,30 @@ export default function ChatSidebar({ ctx }) {
                 ? "Eşleşen sohbet yok"
                 : "Henüz sohbet yok"}
             </div>
-          ) : (
-            Object.entries(groups).map(([label, list]) =>
-              list.length ? (
+          ) : (() => {
+            const isSessRunning = (s) =>
+              Boolean(s.running) ||
+              runningSessionIds.includes(s.id) ||
+              (sessionId === s.id && Boolean(streaming));
+            const isSessUnread = (s) =>
+              !isSessRunning(s) && sessionId !== s.id && completedUnreadIds.includes(s.id);
+            const activeTop = visibleSessions.filter((s) => isSessRunning(s) || isSessUnread(s));
+            const activeTopIds = new Set(activeTop.map((s) => s.id));
+            const displayGroups = [];
+            if (activeTop.length > 0) {
+              displayGroups.push(["Aktif", activeTop]);
+            }
+            for (const [lbl, arr] of Object.entries(groups)) {
+              const filtered = activeTopIds.size ? arr.filter((s) => !activeTopIds.has(s.id)) : arr;
+              if (filtered.length > 0) displayGroups.push([lbl, filtered]);
+            }
+            return displayGroups.map(([label, list]) => (
                 <div key={label}>
                   <div className="px-2.5 pb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     <span className="inline-flex items-center gap-1">
+                      {label === "Aktif" && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+                      )}
                       {label === "Yıldızlı" && (
                         <Star className="w-2.5 h-2.5 fill-[var(--warning)] text-[var(--warning)]" />
                       )}
@@ -139,8 +157,8 @@ export default function ChatSidebar({ ctx }) {
                   <div className="space-y-0.5">
                     {list.map((s) => {
                       const active = sessionId === s.id;
-                      const isRunning = Boolean(s.running) || runningSessionIds.includes(s.id) || (active && Boolean(streaming));
-                      const isCompletedUnread = !isRunning && !active && completedUnreadIds.includes(s.id);
+                      const isRunning = isSessRunning(s);
+                      const isCompletedUnread = isSessUnread(s);
                       const isRenaming = renamingId === s.id;
                       const sCtx = sessionCtxById[s.id] || s.context_len || 0;
                       const sCtxLabel =
@@ -304,9 +322,8 @@ export default function ChatSidebar({ ctx }) {
                     })}
                   </div>
                 </div>
-              ) : null
-            )
-          )}
+              ));
+          })()}
         </div>
 
         <KaggleJobsWidget toast={toast} />
@@ -319,14 +336,23 @@ export default function ChatSidebar({ ctx }) {
           <div className="rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] p-1 space-y-0.5">
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
+                let target = "calismalar";
+                if (sessionId) {
+                  try {
+                    const sb = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/sandbox`, {
+                      headers: getAuthHeaders(),
+                    }).then((r) => r.json());
+                    if (sb?.exists && sb?.path) target = sb.path;
+                  } catch {}
+                }
                 fetch("/api/reveal-file", {
                   method: "POST",
                   headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-                  body: JSON.stringify({ path: "calismalar" }),
+                  body: JSON.stringify({ path: target }),
                 }).catch(() => {});
               }}
-              title="Modelin oluşturduğu tüm düzenli çalışmaları (calismalar/) Explorer'da aç"
+              title="Aktif sohbetin sandbox klasörünü (yoksa tüm calismalar/ klasörünü) Explorer'da aç"
               className="group w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5 text-amber-400/80 group-hover:text-amber-300 transition shrink-0" />

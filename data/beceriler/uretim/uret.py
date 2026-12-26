@@ -40,7 +40,8 @@ from datetime import date
 KLASOR = os.path.dirname(os.path.abspath(__file__))
 # Kaggle'a gonderilip ciktisi henuz inmemis isler; OyunStudyo\ajan\yonet\yeniden.py okur
 BEKLEYEN = os.path.join(os.path.dirname(os.path.dirname(KLASOR)), "veri", "uretim-bekleyen")
-KAGGLE = shutil.which("kaggle") or r"C:\Users\serve\Jarvis\araclar\uv\bin\kaggle.exe"
+_MINUS_KAGGLE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(KLASOR))), "tools", "kaggle-venv", "Scripts", "kaggle.cmd")
+KAGGLE = _MINUS_KAGGLE if os.path.isfile(_MINUS_KAGGLE) else (shutil.which("kaggle") or "kaggle")
 TURLER = {
     "muzik": {"sablon": "muzik.py", "lisans": "ACE-Step 1.5 (MIT); cikti kullaniciya aittir"},
     "gorsel": {"sablon": "gorsel.py", "lisans": "Z-Image-Turbo (Apache-2.0); cikti kullaniciya aittir"},

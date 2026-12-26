@@ -12,12 +12,26 @@ const ALLOWED_KAGGLE_KINDS: &[&str] = &[
     "video",
 ];
 
-fn find_kaggle_exe() -> String {
-    let jarvis_kaggle = r"C:\Users\serve\Jarvis\araclar\uv\bin\kaggle.exe";
-    if Path::new(jarvis_kaggle).exists() {
-        return jarvis_kaggle.to_string();
+fn build_kaggle_cmd(root_dir: &Path, args: &[&str]) -> StdCommand {
+    let venv_py = root_dir
+        .join("tools")
+        .join("kaggle-venv")
+        .join("Scripts")
+        .join("python.exe");
+    let mut cmd = if venv_py.exists() {
+        let mut c = StdCommand::new(venv_py);
+        c.args(["-c", "from kaggle.cli import main; main()"]);
+        c
+    } else {
+        StdCommand::new("kaggle")
+    };
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
-    "kaggle".to_string()
+    cmd
 }
 
 fn find_python_exe() -> String {
@@ -50,6 +64,7 @@ pub(super) async fn api_kaggle_pending(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let live = q.get("live").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let root_dir = state.paths.root.clone();
     let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
     let res = tokio::task::spawn_blocking(move || {
         let mut jobs = Vec::new();
@@ -60,7 +75,6 @@ pub(super) async fn api_kaggle_pending(
                 .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
                 .collect();
             files.sort();
-            let kaggle_exe = find_kaggle_exe();
             for path in files {
                 let kind = path
                     .file_stem()
@@ -87,13 +101,7 @@ pub(super) async fn api_kaggle_pending(
                 let mut status = "PENDING".to_string();
                 let mut status_raw = String::new();
                 if live && !kimlik.is_empty() {
-                    let mut cmd = StdCommand::new(&kaggle_exe);
-                    cmd.args(["kernels", "status", &kimlik]);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
-                    }
+                    let mut cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
                     if let Ok(out) = cmd.output() {
                         let txt = format!(
                             "{}{}",
@@ -172,16 +180,11 @@ pub(super) async fn api_kaggle_resume(
         .and_then(|v| v.get("kimlik").and_then(|x| x.as_str()).map(|x| x.to_string()))
         .unwrap_or_default();
 
+    let root_dir = state.paths.root.clone();
     let kind_owned = kind.clone();
     let res = tokio::task::spawn_blocking(move || {
         if !kimlik.is_empty() {
-            let mut st_cmd = StdCommand::new(find_kaggle_exe());
-            st_cmd.args(["kernels", "status", &kimlik]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                st_cmd.creation_flags(0x0800_0000);
-            }
+            let mut st_cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
             if let Ok(out) = st_cmd.output() {
                 let txt = format!(
                     "{}{}",
