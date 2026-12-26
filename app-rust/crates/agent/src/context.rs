@@ -368,13 +368,18 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
         }
     }
     if dropped > 0 {
-        messages.insert(
-            1,
-            json!({
-                "role": "user",
-                "content": format!("[ACİL BAĞLAM BARİYERİ: Taşmayı önlemek için {dropped} eski mesaj bağlamdan çıkarıldı.]")
-            }),
+        let notice = format!(
+            "[ACİL BAĞLAM BARİYERİ: Taşmayı önlemek için {dropped} eski mesaj bağlamdan çıkarıldı.]"
         );
+        // Sıradaki mesaj zaten string `user` ise ayrı bir `user` mesajı eklemek yerine başına birleştir
+        // (katı rol-dönüşümlü Jinja şablonlarında ardışık user hatasını önler).
+        if messages.get(1).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
+            if let Some(existing) = messages[1].get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                messages[1]["content"] = json!(format!("{notice}\n\n{existing}"));
+                return changes;
+            }
+        }
+        messages.insert(1, json!({ "role": "user", "content": notice }));
     }
     changes
 }

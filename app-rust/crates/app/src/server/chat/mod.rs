@@ -235,8 +235,27 @@ pub(super) async fn api_send_message(
                         .await;
                         let mut compacted = Vec::with_capacity(8);
                         compacted.push(messages[0].clone());
-                        compacted.push(json!({ "role": "user", "content": format!("[OTOMATIK COMPACTION OZETI]\n{summary}") }));
-                        compacted.extend_from_slice(&messages[split_at..]);
+                        let summary_block = format!("[OTOMATIK COMPACTION OZETI]\n{summary}");
+                        let mut tail = messages[split_at..].to_vec();
+                        if tail
+                            .first()
+                            .and_then(|m| m.get("role"))
+                            .and_then(|v| v.as_str())
+                            == Some("user")
+                        {
+                            if let Some(existing) = tail[0]
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                            {
+                                tail[0]["content"] = json!(format!("{summary_block}\n\n{existing}"));
+                            } else {
+                                compacted.push(json!({ "role": "user", "content": summary_block }));
+                            }
+                        } else {
+                            compacted.push(json!({ "role": "user", "content": summary_block }));
+                        }
+                        compacted.extend(tail);
                         messages = compacted;
                         let persisted = persist_compacted_summary_to_db(
                             &state_bg.paths.session_db,

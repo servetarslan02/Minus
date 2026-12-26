@@ -115,3 +115,33 @@ test("appendBlock and upsertToolBlock preserve block order and update in place",
   assert.equal(blocks[1].result, "ok");
   assert.equal(blocks[1].done, true);
 });
+
+test("createApplyEventBatch handles context_compacted and updates sessionCtxById", () => {
+  let messages = [{ role: "assistant", blocks: [], meta: {} }];
+  let ctxMap = { s1: 120000 };
+  const applyBatch = createApplyEventBatch({
+    sid: "s1",
+    isReattach: false,
+    startTs: 1000,
+    turnMeta: {},
+    turnRef: { current: { decoded: 0, reasonTokens: 0 } },
+    autoSpeakRef: { current: false },
+    setMessages: (updater) => {
+      messages = updater(messages);
+    },
+    setTokenMeta: () => {},
+    setSessionCtxById: (updater) => {
+      ctxMap = updater(ctxMap);
+    },
+    setBrowserOpen: () => {},
+    setBrowserRefreshTick: () => {},
+  });
+
+  applyBatch([
+    { type: "context_compacted", tier: 2, before_tokens: 120000, after_tokens: 34000, persisted: true },
+  ]);
+
+  assert.equal(ctxMap.s1, 34000);
+  assert.equal(messages[0].blocks.length, 1);
+  assert.match(messages[0].blocks[0].text, /Bağlam otomatik sıkıştırıldı/);
+});
