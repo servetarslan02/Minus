@@ -101,6 +101,138 @@ pub(super) async fn api_local_image(
     }
 }
 
+pub(super) async fn api_local_media(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let raw = q.get("path").map(|s| s.as_str()).unwrap_or("").trim();
+    if raw.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
+    }
+    let cleaned = if let Some(rest) = raw.strip_prefix("file:") {
+        rest.trim_start_matches('/')
+    } else {
+        raw
+    };
+    let candidate = std::path::PathBuf::from(cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        state.paths.root.join(candidate)
+    };
+    let Ok(canon) = std::fs::canonicalize(&resolved) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "medya dosyası bulunamadı" }))).into_response();
+    };
+    if is_protected_windows_path(&canon) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "korumalı sistem dizininden dosya okunamaz" })),
+        )
+            .into_response();
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "fbx" => "application/octet-stream",
+        "obj" => "text/plain; charset=utf-8",
+        "stl" => "model/stl",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": format!("desteklenmeyen medya uzantısı: .{ext}") })),
+            )
+                .into_response();
+        }
+    };
+    const MAX_MEDIA_BYTES: u64 = 250 * 1024 * 1024;
+    let Ok(meta) = tokio::fs::metadata(&canon).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "dosya bilgisi okunamadı" }))).into_response();
+    };
+    let total_len = meta.len();
+    if total_len > MAX_MEDIA_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "medya 250 MB sınırını aşıyor" }))).into_response();
+    }
+
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_val.strip_prefix("bytes=") {
+            let mut parts = spec.splitn(2, '-');
+            let start_s = parts.next().unwrap_or("").trim();
+            let end_s = parts.next().unwrap_or("").trim();
+            let start: u64 = start_s.parse().unwrap_or(0);
+            let max_chunk: u64 = 4 * 1024 * 1024;
+            let end: u64 = if end_s.is_empty() {
+                start.saturating_add(max_chunk - 1).min(total_len.saturating_sub(1))
+            } else {
+                end_s.parse::<u64>().unwrap_or(total_len.saturating_sub(1)).min(total_len.saturating_sub(1))
+            };
+            if start < total_len && start <= end {
+                let len = (end - start + 1) as usize;
+                if let Ok(mut f) = tokio::fs::File::open(&canon).await {
+                    if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                        let mut buf = vec![0u8; len];
+                        if f.read_exact(&mut buf).await.is_ok() {
+                            return (
+                                StatusCode::PARTIAL_CONTENT,
+                                [
+                                    (header::CONTENT_TYPE, mime.to_string()),
+                                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                                    (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}")),
+                                    (header::CONTENT_LENGTH, len.to_string()),
+                                    (header::CACHE_CONTROL, "no-cache".to_string()),
+                                ],
+                                buf,
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match tokio::fs::read(&canon).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_DISPOSITION, "inline".to_string()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("medya okunamadı: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) async fn api_file_write(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,

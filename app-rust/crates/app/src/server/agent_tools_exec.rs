@@ -1,5 +1,28 @@
 use super::*;
 pub(super) fn execute_agent_tool(state: &AppState, name: &str, args: &Value) -> ToolExecResult {
+    execute_agent_tool_impl(None, Some(state), None, name, args)
+}
+
+pub(super) fn execute_agent_tool_with_ctx(
+    state_arc: &Arc<AppState>,
+    sid: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> ToolExecResult {
+    execute_agent_tool_impl(Some(state_arc), Some(state_arc.as_ref()), sid, name, args)
+}
+
+fn execute_agent_tool_impl(
+    state_arc: Option<&Arc<AppState>>,
+    state_ref: Option<&AppState>,
+    sid: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> ToolExecResult {
+    let state = match state_arc.map(|a| a.as_ref()).or(state_ref) {
+        Some(s) => s,
+        None => return ToolExecResult::error_only("AppState eksik".to_string(), 0),
+    };
     let started = std::time::Instant::now();
     if name == "powershell" || name == "shell" {
         let cmd_str = args
@@ -30,47 +53,139 @@ pub(super) fn execute_agent_tool(state: &AppState, name: &str, args: &Value) -> 
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| state.paths.root.clone());
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(1, 60);
         let full_cmd = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd_str}");
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full_cmd])
-            .current_dir(&cwd);
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        return match cmd.output() {
-            Ok(out) => {
-                let duration_ms = started.elapsed().as_millis() as u64;
-                let exit_code = out.status.code();
-                let stdout_raw = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-                let stderr_raw = hooks::strip_ps_error_noise(String::from_utf8_lossy(&out.stderr).trim_end());
-                let is_error = exit_code.unwrap_or(-1) != 0 || !stderr_raw.trim().is_empty();
-                let mut combined = String::new();
-                if !stdout_raw.trim().is_empty() {
-                    combined.push_str(&stdout_raw);
-                }
-                if !stderr_raw.trim().is_empty() {
-                    if !combined.is_empty() {
-                        combined.push_str("\n[STDERR]\n");
+        let started_ms = now_ms();
+        return match cmd.spawn() {
+            Ok(mut child) => {
+                use std::io::Read;
+                let shared_out = Arc::new(Mutex::new(String::new()));
+                let stdout_buf = Arc::new(Mutex::new(String::new()));
+                let stderr_buf = Arc::new(Mutex::new(String::new()));
+                let out_pipe = child.stdout.take();
+                let err_pipe = child.stderr.take();
+                let out_handle = out_pipe.map(|mut r| {
+                    let s_all = shared_out.clone();
+                    let s_out = stdout_buf.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = r.read(&mut buf) {
+                            if n == 0 { break; }
+                            let txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                            bg_jobs::append_shared_output(&s_all, &txt);
+                            bg_jobs::append_shared_output(&s_out, &txt);
+                        }
+                    })
+                });
+                let err_handle = err_pipe.map(|mut r| {
+                    let s_all = shared_out.clone();
+                    let s_err = stderr_buf.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let mut first = true;
+                        while let Ok(n) = r.read(&mut buf) {
+                            if n == 0 { break; }
+                            let raw = String::from_utf8_lossy(&buf[..n]);
+                            let cleaned = hooks::strip_ps_error_noise(&raw);
+                            if !cleaned.trim().is_empty() {
+                                if first {
+                                    bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
+                                    first = false;
+                                }
+                                bg_jobs::append_shared_output(&s_all, &cleaned);
+                                bg_jobs::append_shared_output(&s_err, &cleaned);
+                            }
+                        }
+                    })
+                });
+
+                let deadline = started + std::time::Duration::from_secs(timeout_secs);
+                let mut exited_code: Option<Option<i32>> = None;
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        exited_code = Some(st.code());
+                        break;
                     }
-                    combined.push_str(&stderr_raw);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
                 }
-                if combined.is_empty() {
-                    combined = format!("(exit code: {})", exit_code.unwrap_or(-1));
-                }
-                ToolExecResult {
-                    stdout: trim_head_tail(&stdout_raw, 12000),
-                    stderr: trim_head_tail(&stderr_raw, 6000),
-                    exit_code,
-                    is_error,
-                    duration_ms,
-                    combined: trim_head_tail(&combined, 12000),
-                    cached: false,
+
+                if let Some(exit_code) = exited_code {
+                    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                    while std::time::Instant::now() < drain_deadline {
+                        let out_done = out_handle.as_ref().map(|h| h.is_finished()).unwrap_or(true);
+                        let err_done = err_handle.as_ref().map(|h| h.is_finished()).unwrap_or(true);
+                        if out_done && err_done {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if let Some(h) = out_handle { if h.is_finished() { let _ = h.join(); } }
+                    if let Some(h) = err_handle { if h.is_finished() { let _ = h.join(); } }
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    let stdout_raw = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
+                    let stderr_raw = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
+                    let is_error = exit_code.unwrap_or(-1) != 0 || !stderr_raw.trim().is_empty();
+                    let mut combined = String::new();
+                    if !stdout_raw.trim().is_empty() {
+                        combined.push_str(&stdout_raw);
+                    }
+                    if !stderr_raw.trim().is_empty() {
+                        if !combined.is_empty() {
+                            combined.push_str("\n[STDERR]\n");
+                        }
+                        combined.push_str(&stderr_raw);
+                    }
+                    if combined.is_empty() {
+                        combined = format!("(exit code: {})", exit_code.unwrap_or(-1));
+                    }
+                    ToolExecResult {
+                        stdout: trim_head_tail(&stdout_raw, 12000),
+                        stderr: trim_head_tail(&stderr_raw, 6000),
+                        exit_code,
+                        is_error,
+                        duration_ms,
+                        combined: trim_head_tail(&combined, 12000),
+                        cached: false,
+                    }
+                } else {
+                    let (job_id, pid) = bg_jobs::promote_child_to_bg_job(
+                        state_arc,
+                        sid,
+                        cmd_str,
+                        &cwd,
+                        child,
+                        shared_out.clone(),
+                        started_ms,
+                    );
+                    let partial = shared_out.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
+                    let msg = if partial.is_empty() {
+                        format!("Komut {} sn sınırını aştığı için iptal edilmeden arka plan işine ({}) dönüştürüldü (PID: {}). İş bitince sonuç kendiliğinden bildirilecektir.", timeout_secs, job_id, pid)
+                    } else {
+                        format!("Komut {} sn sınırını aştığı için iptal edilmeden arka plan işine ({}) dönüştürüldü (PID: {}). İş bitince sonuç kendiliğinden bildirilecektir.\nŞu ana kadarki çıktı:\n{}", timeout_secs, job_id, pid, trim_head_tail(&partial, 4000))
+                    };
+                    ToolExecResult::from_text(msg, started.elapsed().as_millis() as u64)
                 }
             }
             Err(e) => ToolExecResult::error_only(format!("Çalıştırma hatası: {e}"), started.elapsed().as_millis() as u64),
         };
+    }
+    if let Some(res) = bg_jobs::try_exec_bg_job_tool_with_ctx(state_arc, Some(state), sid, name, args) {
+        return ToolExecResult::from_text(res, started.elapsed().as_millis() as u64);
     }
     let txt = execute_agent_tool_inner(state, name, args);
     ToolExecResult::from_text(txt, started.elapsed().as_millis() as u64)
@@ -82,23 +197,61 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
     if let Some(res) = try_exec_memory_tool(state, name, args) { return res; }
     match name {
         "tarayici_ac" => {
-            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return "Hata: Geçerli bir http:// veya https:// URL gerekli.".to_string();
+            let raw_url = args
+                .get("url")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_url.is_empty() {
+                return "Hata: Geçerli bir http(s) URL veya yerel medya/3B/PDF dosya yolu gerekli.".to_string();
             }
-            crate::v4::extras::record_live_browser_action("tarayici_ac", &json!({ "url": url }));
-            if crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(url.to_string())) {
-                return format!("Canlı gömülü tarayıcıda açıldı: {url}");
+            let target_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                raw_url.to_string()
+            } else {
+                let low = raw_url.to_ascii_lowercase();
+                if low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("data:") {
+                    return "Hata: Geçerli bir http:// veya https:// URL ya da desteklenen yerel medya dosyası gerekli.".to_string();
+                }
+                let cleaned = raw_url.strip_prefix("file:").map(|s| s.trim_start_matches('/')).unwrap_or(raw_url);
+                let ext = std::path::Path::new(cleaned)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_supported_media = matches!(
+                    ext.as_str(),
+                    "glb" | "gltf" | "fbx" | "obj" | "stl"
+                        | "wav" | "mp3" | "ogg" | "m4a" | "flac"
+                        | "mp4" | "webm" | "pdf"
+                        | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
+                );
+                if !is_supported_media {
+                    return "Hata: Geçerli bir http:// veya https:// URL ya da desteklenen medya/3B/PDF dosyası gerekli.".to_string();
+                }
+                let mut encoded = String::with_capacity(cleaned.len() * 2);
+                for b in cleaned.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        encoded.push(*b as char);
+                    } else {
+                        encoded.push_str(&format!("%{:02X}", b));
+                    }
+                }
+                format!("http://127.0.0.1:{}/?media_viewer={}", state.paths.web_port, encoded)
+            };
+            crate::v4::extras::record_live_browser_action("tarayici_ac", &json!({ "url": target_url }));
+            if crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(target_url.clone())) {
+                return format!("Canlı gömülü tarayıcıda açıldı: {target_url}");
             }
             let mut cmd = Command::new("cmd.exe");
-            cmd.args(["/C", "start", "", url]);
+            cmd.args(["/C", "start", "", &target_url]);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000);
             }
             match cmd.spawn() {
-                Ok(_) => format!("Tarayıcıda açıldı: {url}"),
+                Ok(_) => format!("Tarayıcıda açıldı: {target_url}"),
                 Err(e) => format!("Tarayıcı açma hatası: {e}"),
             }
         }

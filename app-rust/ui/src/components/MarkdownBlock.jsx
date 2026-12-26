@@ -1,8 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Highlight, themes } from "prism-react-renderer";
-import { Check, Copy, Eye, Terminal } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, FileAudio, FileText, FileVideo, Terminal } from "lucide-react";
+import { getAuthHeaders } from "../api.js";
+import { detectMediaKind, basenameOf } from "./MediaViewerPage.jsx";
+
+const Model3DViewer = lazy(() => import("./Model3DViewer.jsx"));
 
 const REMARK_PLUGINS = [remarkGfm];
 
@@ -129,17 +133,61 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
   );
 });
 
-function resolveMarkdownImageSrc(rawSrc) {
+function decodeSafe(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function markdownUrlTransform(url, key) {
+  const s = String(url || "").trim();
+  if (!s) return "";
+  if (key === "src" || key === "href") {
+    if (/^(https?:|blob:|\/|#)/i.test(s)) return s;
+    if (key === "src" && /^data:image\//i.test(s)) return s;
+    if (/^(file:|[a-zA-Z]:(?:[\\/]|%5c|%2f))/i.test(s)) return s;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return s;
+    if (/^(mailto|tel):/i.test(s)) return s;
+    return "";
+  }
+  if (/^(javascript|vbscript|data):/i.test(s)) return "";
+  return s;
+}
+
+function resolveLocalMediaUrl(rawSrc, kind) {
   const src = String(rawSrc || "").trim();
   if (!src) return "";
   if (/^(https?:|data:|blob:|\/)/i.test(src)) return src;
-  return `/api/local-image?path=${encodeURIComponent(src)}`;
+  const decoded = decodeSafe(src);
+  if (kind === "image") {
+    return `/api/local-image?path=${encodeURIComponent(decoded)}`;
+  }
+  return `/api/local-media?path=${encodeURIComponent(decoded)}`;
 }
 
-const InlineImage = React.memo(function InlineImage({ src, alt }) {
+function openMediaInRightBrowser(rawSrc) {
+  const decoded = decodeSafe(rawSrc);
+  if (!decoded) return;
+  const viewerUrl = `${window.location.origin}/?media_viewer=${encodeURIComponent(decoded)}`;
+  window.dispatchEvent(new CustomEvent("minus:open-browser", { detail: { url: viewerUrl } }));
+  fetch("/api/browser/native/action", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+    body: JSON.stringify({ action: "navigate", url: viewerUrl }),
+  }).catch(() => {});
+}
+
+const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
   const [zoomed, setZoomed] = useState(false);
   const [failed, setFailed] = useState(false);
-  const resolved = resolveMarkdownImageSrc(src);
+  const decoded = decodeSafe(src);
+  const { kind, ext } = detectMediaKind(decoded);
+  const fileName = alt || basenameOf(decoded) || "medya";
+  const resolved = resolveLocalMediaUrl(src, kind === "unknown" ? "image" : kind);
 
   useEffect(() => {
     if (!zoomed) return;
@@ -149,6 +197,100 @@ const InlineImage = React.memo(function InlineImage({ src, alt }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [zoomed]);
+
+  if (kind === "3d" && resolved) {
+    return (
+      <Suspense
+        fallback={
+          <div className="my-3 h-[320px] rounded-2xl border border-[var(--border-strong)] bg-[#0b1020] flex items-center justify-center text-xs font-mono text-sky-300">
+            3B görüntüleyici yükleniyor…
+          </div>
+        }
+      >
+        <Model3DViewer
+          mediaUrl={resolved}
+          fileName={fileName}
+          ext={ext}
+          onOpenInBrowser={() => openMediaInRightBrowser(src)}
+        />
+      </Suspense>
+    );
+  }
+
+  if (kind === "audio" && resolved) {
+    return (
+      <div
+        className="my-3 w-full max-w-[520px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-canvas)]/80 p-3 shadow-sm"
+        data-testid="inline-audio-card"
+      >
+        <div className="flex items-center justify-between gap-2 mb-2 text-xs font-mono">
+          <span className="inline-flex items-center gap-1.5 min-w-0 text-emerald-300">
+            <FileAudio className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{fileName}</span>
+            <span className="uppercase text-[10px] text-[var(--text-muted)]">.{ext}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => openMediaInRightBrowser(src)}
+            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <ExternalLink className="w-3 h-3" /> Tarayıcı
+          </button>
+        </div>
+        <audio src={resolved} controls className="w-full h-9" />
+      </div>
+    );
+  }
+
+  if (kind === "video" && resolved) {
+    return (
+      <div
+        className="my-3 w-full max-w-[640px] rounded-2xl border border-[var(--border-strong)] bg-black/90 overflow-hidden shadow-md"
+        data-testid="inline-video-card"
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-xs font-mono">
+          <span className="inline-flex items-center gap-1.5 min-w-0 text-violet-300">
+            <FileVideo className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{fileName}</span>
+            <span className="uppercase text-[10px] text-[var(--text-muted)]">.{ext}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => openMediaInRightBrowser(src)}
+            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <ExternalLink className="w-3 h-3" /> Tarayıcı
+          </button>
+        </div>
+        <video src={resolved} controls playsInline className="w-full max-h-[420px] bg-black" />
+      </div>
+    );
+  }
+
+  if (kind === "pdf" && resolved) {
+    return (
+      <div
+        className="my-3 w-full max-w-[720px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-canvas)]/90 overflow-hidden shadow-md"
+        data-testid="inline-pdf-card"
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-xs font-mono">
+          <span className="inline-flex items-center gap-1.5 min-w-0 text-rose-300">
+            <FileText className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{fileName}</span>
+            <span className="uppercase text-[10px] text-[var(--text-muted)]">.pdf</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => openMediaInRightBrowser(src)}
+            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <ExternalLink className="w-3 h-3" /> Tarayıcı
+          </button>
+        </div>
+        <iframe src={resolved} title={fileName} className="w-full h-[440px] border-0 bg-white" />
+      </div>
+    );
+  }
 
   if (!resolved || failed) {
     return (
@@ -196,25 +338,37 @@ function MarkdownBlock({ content, theme = "dark", onPreview }) {
   const components = useMemo(
     () => ({
       code: (props) => <CodeBlock {...props} theme={theme} onPreview={onPreview} />,
-      img: ({ src, alt }) => <InlineImage src={src} alt={alt} />,
-      a: ({ href, children, ...props }) => (
-        <a
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[var(--accent-text)] underline underline-offset-2 hover:opacity-80 transition"
-          {...props}
-        >
-          {children}
-        </a>
-      ),
+      img: ({ src, alt }) => <InlineMedia src={src} alt={alt} />,
+      a: ({ href, children, ...props }) => {
+        const decodedHref = decodeSafe(href);
+        const { kind } = detectMediaKind(decodedHref);
+        if (["3d", "audio", "video", "pdf"].includes(kind)) {
+          const label = typeof children === "string" ? children : basenameOf(decodedHref);
+          return <InlineMedia src={href} alt={label} />;
+        }
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[var(--accent-text)] underline underline-offset-2 hover:opacity-80 transition"
+            {...props}
+          >
+            {children}
+          </a>
+        );
+      },
     }),
     [theme, onPreview]
   );
 
   return (
     <div className="prose-minus">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={markdownUrlTransform}
+        components={components}
+      >
         {content}
       </ReactMarkdown>
     </div>

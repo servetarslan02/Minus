@@ -108,7 +108,7 @@ export function useMessageActions({
       }
     }
     if (prevUserIdx < 0) {
-      toast("Yeniden üretmek için önceki kullanıcı mesajı bulunamadı.", "err");
+      toast("Bu yanıt sıkıştırma öncesi bir tura ait olduğu için yeniden üretilemiyor.", "err");
       return;
     }
     const promptText = String(messages[prevUserIdx].content || "");

@@ -30,6 +30,7 @@ pub(super) async fn run_round_tools(
                     let mut js = tokio::task::JoinSet::new();
                     for (idx, (_, nm, parsed_args, _)) in calls_to_run.iter().enumerate() {
                         let st_p = state_bg.clone();
+                        let sid_p = session_id.to_string();
                         let nm_p = nm.clone();
                         let args_p = parsed_args.clone();
                         js.spawn(async move {
@@ -62,9 +63,12 @@ pub(super) async fn run_round_tools(
                                 ToolExecResult::from_text(out, t0.elapsed().as_millis() as u64)
                             } else {
                                 let st_exec = st_p.clone();
+                                let sid_exec = sid_p.clone();
                                 let nm_exec = nm_p.clone();
                                 let args_exec = args_p.clone();
-                                tokio::task::spawn_blocking(move || execute_agent_tool(&st_exec, &nm_exec, &args_exec))
+                                tokio::task::spawn_blocking(move || {
+                                    execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec)
+                                })
                                     .await
                                     .unwrap_or_else(|e| ToolExecResult::error_only(format!("Paralel araç hatası: {e}"), 0))
                             };
@@ -458,8 +462,9 @@ pub(super) async fn run_round_tools(
                                     obj.insert("_session_id".to_string(), json!(session_id));
                                 }
                             }
+                            let sid_exec = session_id.to_string();
                             tokio::task::spawn_blocking(move || {
-                                execute_agent_tool(&st_exec, &nm_exec, &args_exec)
+                                execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec)
                             })
                             .await
                             .unwrap_or_else(|e| ToolExecResult::error_only(format!("Araç çalıştırma hatası: {e}"), 0))

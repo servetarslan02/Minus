@@ -61,6 +61,14 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
   const now = Date.now();
   if (idx >= 0) {
     const prev = next[idx];
+    const nextResult =
+      result !== undefined
+        ? result
+        : resultDelta
+        ? (prev.result || "") + resultDelta
+        : prev.result;
+    const bgMatch = String(nextResult || "").match(/"job_id"\s*:\s*"(job_\d+)"|arka plan işine \((job_\d+)\)/i);
+    const nextBgJobId = (bgMatch && (bgMatch[1] || bgMatch[2])) || prev.bgJobId || "";
     next[idx] = {
       ...prev,
       id: id || prev.id,
@@ -71,12 +79,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
           : argsDelta
           ? (prev.args || "") + argsDelta
           : prev.args,
-      result:
-        result !== undefined
-          ? result
-          : resultDelta
-          ? (prev.result || "") + resultDelta
-          : prev.result,
+      result: nextResult,
       stdout: stdout !== undefined ? stdout : prev.stdout,
       stderr: stderr !== undefined ? stderr : prev.stderr,
       exitCode: exitCode !== undefined ? exitCode : prev.exitCode,
@@ -87,15 +90,19 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
       done: done !== undefined ? done : prev.done,
       partial: partial !== undefined ? partial : prev.partial,
       endedAt: done ? now : prev.endedAt,
-      isBackground: prev.isBackground || isBg,
+      bgJobId: nextBgJobId,
+      isBackground: prev.isBackground || isBg || Boolean(nextBgJobId),
     };
   } else {
+    const initResult = result !== undefined ? result : "";
+    const bgMatch = String(initResult || "").match(/"job_id"\s*:\s*"(job_\d+)"|arka plan işine \((job_\d+)\)/i);
+    const initBgJobId = (bgMatch && (bgMatch[1] || bgMatch[2])) || "";
     next.push({
       type: "tool",
       id: id || "",
       name: name || "tool",
       args: argsReplace !== undefined ? argsReplace : argsDelta || "",
-      result: result !== undefined ? result : "",
+      result: initResult,
       stdout: stdout !== undefined ? stdout : "",
       stderr: stderr !== undefined ? stderr : "",
       exitCode: exitCode !== undefined ? exitCode : null,
@@ -107,7 +114,8 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
       partial: !!partial,
       startedAt: now,
       endedAt: done ? now : 0,
-      isBackground: isBg,
+      bgJobId: initBgJobId,
+      isBackground: isBg || Boolean(initBgJobId),
     });
   }
   return next;

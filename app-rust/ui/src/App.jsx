@@ -113,6 +113,14 @@ export default function App() {
   };
   const [queuedItems, setQueuedItems] = useState([]);
   const [compacting, setCompacting] = useState(false);
+  useEffect(() => {
+    const onOpenBrowser = () => {
+      setBrowserOpen(true);
+      setBrowserRefreshTick((t) => t + 1);
+    };
+    window.addEventListener("minus:open-browser", onOpenBrowser);
+    return () => window.removeEventListener("minus:open-browser", onOpenBrowser);
+  }, []);
   const [previewArtifact, setPreviewArtifact] = useState(null);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserRefreshTick, setBrowserRefreshTick] = useState(0);

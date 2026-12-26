@@ -19,6 +19,7 @@ pub(super) async fn run_stream_round(
     reasoning_effort_bg: &str,
     _round: usize,
     round_prompt_tok: u64,
+    prev_cached_ctx: u64,
     can_retry_overflow: bool,
     full_text: &mut String,
     full_reasoning: &mut String,
@@ -57,15 +58,27 @@ pub(super) async fn run_stream_round(
                     "chat_template_kwargs": chat_template_kwargs
                 });
                 let req_start = std::time::Instant::now();
+                let tools_tok = if tools_schema.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    estimate_tokens(&tools_schema.to_string()) as u64
+                } else {
+                    0
+                };
+                let est_total_prompt_tok = round_prompt_tok.saturating_add(tools_tok).max(1);
+                let uncached_prompt_tok = if prev_cached_ctx > 0 {
+                    est_total_prompt_tok.saturating_sub(prev_cached_ctx).max(256)
+                } else {
+                    est_total_prompt_tok
+                };
                 let mut first_tok_at: Option<std::time::Instant> = None;
                 let mut last_decode_ms: f64 = 0.0;
                 let mut gen_chars: usize = 0;
+                let mut gen_chunks: u64 = 0;
                 let mut last_gen_tok_est: u64 = 0;
                 {
                     let mut lm = state_bg.live_metrics.lock().unwrap_or_else(|e| e.into_inner());
                     lm.active = 1;
                     lm.phase = "reading".to_string();
-                    lm.prompt_tokens = round_prompt_tok.max(1);
+                    lm.prompt_tokens = est_total_prompt_tok;
                     lm.output_tokens = 0;
                 }
 
@@ -138,7 +151,8 @@ pub(super) async fn run_stream_round(
                                                                 .sum::<usize>()
                                                         });
                                                     gen_chars = gen_chars.saturating_add(added_chars);
-                                                    let new_tok_est = (((gen_chars + 3) / 4).max(1)) as u64;
+                                                    gen_chunks = gen_chunks.saturating_add(1);
+                                                    let new_tok_est = gen_chunks.max(((gen_chars + 3) / 4) as u64).max(1);
                                                     last_gen_tok_est = new_tok_est;
 
                                                     let now_i = std::time::Instant::now();
@@ -149,7 +163,7 @@ pub(super) async fn run_stream_round(
                                                         let p_ms = now_i.duration_since(req_start).as_secs_f64() * 1000.0;
                                                         lm.prompt_ms += p_ms;
                                                         if p_ms >= 50.0 {
-                                                            let raw_p = (round_prompt_tok.max(1) as f64) / (p_ms / 1000.0);
+                                                            let raw_p = (uncached_prompt_tok as f64) / (p_ms / 1000.0);
                                                             if raw_p < 20000.0 {
                                                                 lm.prompt_tps = raw_p;
                                                             }
@@ -164,14 +178,10 @@ pub(super) async fn run_stream_round(
                                                         lm.prompt_tokens = turn_telem.prompt_tokens;
                                                     }
                                                     lm.decode_ms += delta_ms;
-                                                    if d_ms >= 150.0 {
+                                                    if d_ms >= 350.0 {
                                                         let raw_g = (new_tok_est as f64) / (d_ms / 1000.0);
                                                         if raw_g < 1000.0 {
-                                                            lm.decode_tps = if lm.decode_tps > 0.0 {
-                                                                lm.decode_tps * 0.7 + raw_g * 0.3
-                                                            } else {
-                                                                raw_g
-                                                            };
+                                                            lm.decode_tps = raw_g;
                                                         }
                                                     }
                                                 }

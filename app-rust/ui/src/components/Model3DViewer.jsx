@@ -1,0 +1,318 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Box, ExternalLink, Maximize2, Minimize2, RotateCcw, RefreshCw, Grid3X3 } from "lucide-react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { FBXLoader } from "three/examples/jsm/loaders/FBXLoader.js";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
+
+function fitCameraToObject(camera, controls, object) {
+  const box = new THREE.Box3().setFromObject(object);
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+  const scale = 2.4 / maxDim;
+  object.scale.multiplyScalar(scale);
+  object.position.sub(center.multiplyScalar(scale));
+
+  const box2 = new THREE.Box3().setFromObject(object);
+  const minY = box2.min.y;
+  object.position.y -= minY;
+
+  const box3 = new THREE.Box3().setFromObject(object);
+  const c3 = box3.getCenter(new THREE.Vector3());
+  controls.target.copy(c3);
+  camera.position.set(c3.x + 2.8, c3.y + 1.9, c3.z + 3.2);
+  camera.near = 0.01;
+  camera.far = 200;
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+export default function Model3DViewer({
+  mediaUrl,
+  fileName = "model",
+  ext = "glb",
+  fullHeight = false,
+  onOpenInBrowser,
+}) {
+  const mountRef = useRef(null);
+  const controlsRef = useRef(null);
+  const cameraRef = useRef(null);
+  const rootObjRef = useRef(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  const [autoRotate, setAutoRotate] = useState(true);
+  const [wireframe, setWireframe] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [stats, setStats] = useState({ meshes: 0, tris: 0 });
+
+  useEffect(() => {
+    if (controlsRef.current) {
+      controlsRef.current.autoRotate = autoRotate;
+    }
+  }, [autoRotate]);
+
+  useEffect(() => {
+    if (!rootObjRef.current) return;
+    rootObjRef.current.traverse((child) => {
+      if (child.isMesh && child.material) {
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        for (const m of mats) {
+          if ("wireframe" in m) m.wireframe = wireframe;
+        }
+      }
+    });
+  }, [wireframe]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container || !mediaUrl) return;
+    let disposed = false;
+    let rafId = 0;
+
+    setLoading(true);
+    setErr("");
+
+    const width = Math.max(container.clientWidth || 480, 260);
+    const height = Math.max(container.clientHeight || (fullHeight ? 600 : 320), 220);
+
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(width, height);
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.1;
+      container.innerHTML = "";
+      container.appendChild(renderer.domElement);
+    } catch (e) {
+      setErr(`WebGL başlatılamadı: ${e?.message || e}`);
+      setLoading(false);
+      return;
+    }
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, width / height, 0.01, 200);
+    camera.position.set(2.8, 1.9, 3.2);
+    cameraRef.current = camera;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.autoRotate = autoRotate;
+    controls.autoRotateSpeed = 1.6;
+    controlsRef.current = controls;
+
+    // 3-nokta stüdyo aydınlatması
+    scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 1.15));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+    keyLight.position.set(4, 7, 5);
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.65);
+    rimLight.position.set(-5, 3, -4);
+    scene.add(rimLight);
+
+    const grid = new THREE.GridHelper(10, 20, 0x3b82f6, 0x1e293b);
+    grid.material.opacity = 0.32;
+    grid.material.transparent = true;
+    scene.add(grid);
+
+    const onLoaded = (obj) => {
+      if (disposed) return;
+      let meshes = 0;
+      let tris = 0;
+      obj.traverse((child) => {
+        if (child.isMesh) {
+          meshes += 1;
+          if (!child.material) {
+            child.material = new THREE.MeshStandardMaterial({
+              color: 0x60a5fa,
+              metalness: 0.25,
+              roughness: 0.45,
+            });
+          }
+          const g = child.geometry;
+          if (g) {
+            if (!g.attributes.normal) g.computeVertexNormals();
+            tris += g.index ? Math.round(g.index.count / 3) : Math.round((g.attributes.position?.count || 0) / 3);
+          }
+        }
+      });
+      rootObjRef.current = obj;
+      scene.add(obj);
+      fitCameraToObject(camera, controls, obj);
+      setStats({ meshes, tris });
+      setLoading(false);
+    };
+
+    const onError = (e) => {
+      if (disposed) return;
+      setErr(`3B model yüklenemedi: ${e?.message || String(e || "Bilinmeyen hata")}`);
+      setLoading(false);
+    };
+
+    const lowExt = String(ext || "").toLowerCase();
+    if (lowExt === "glb" || lowExt === "gltf") {
+      new GLTFLoader().load(mediaUrl, (gltf) => onLoaded(gltf.scene), undefined, onError);
+    } else if (lowExt === "fbx") {
+      new FBXLoader().load(mediaUrl, (fbx) => onLoaded(fbx), undefined, onError);
+    } else if (lowExt === "obj") {
+      new OBJLoader().load(mediaUrl, (obj) => onLoaded(obj), undefined, onError);
+    } else if (lowExt === "stl") {
+      new STLLoader().load(
+        mediaUrl,
+        (geom) => {
+          const mat = new THREE.MeshStandardMaterial({
+            color: 0x60a5fa,
+            metalness: 0.22,
+            roughness: 0.38,
+          });
+          const mesh = new THREE.Mesh(geom, mat);
+          const group = new THREE.Group();
+          group.add(mesh);
+          onLoaded(group);
+        },
+        undefined,
+        onError
+      );
+    } else {
+      onError(new Error(`Desteklenmeyen 3B formatı: .${lowExt}`));
+    }
+
+    const ro = new ResizeObserver(() => {
+      if (disposed || !container) return;
+      const w = Math.max(container.clientWidth || 320, 200);
+      const h = Math.max(container.clientHeight || 240, 200);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+    ro.observe(container);
+
+    const animate = () => {
+      if (disposed) return;
+      rafId = requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+      controls.dispose();
+      renderer.dispose();
+      rootObjRef.current = null;
+    };
+  }, [mediaUrl, ext, fullHeight, expanded]);
+
+  const handleReset = () => {
+    if (cameraRef.current && controlsRef.current && rootObjRef.current) {
+      fitCameraToObject(cameraRef.current, controlsRef.current, rootObjRef.current);
+    }
+  };
+
+  const wrapperClass = expanded
+    ? "fixed inset-4 z-[110] flex flex-col rounded-2xl border border-[var(--border-strong)] bg-[#0b1020] shadow-2xl overflow-hidden"
+    : fullHeight
+    ? "w-full h-full flex flex-col bg-[#0b1020] overflow-hidden"
+    : "my-3 w-full max-w-[680px] rounded-2xl border border-[var(--border-strong)] bg-[#0b1020]/95 shadow-lg overflow-hidden";
+
+  return (
+    <div className={wrapperClass} data-testid="model-3d-viewer">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-[11px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <Box className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          <span className="font-mono font-semibold text-sky-300 uppercase shrink-0">.{ext}</span>
+          <span className="truncate text-[var(--text-secondary)] font-mono">{fileName}</span>
+          {stats.tris > 0 && (
+            <span className="text-[10px] text-[var(--text-muted)] font-mono hidden sm:inline">
+              {stats.meshes} mesh · {stats.tris.toLocaleString()} üçgen
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setAutoRotate((v) => !v)}
+            className={`px-2 py-1 rounded-lg border text-[10.5px] inline-flex items-center gap-1 cursor-pointer transition ${
+              autoRotate
+                ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                : "border-white/10 bg-white/5 text-[var(--text-secondary)]"
+            }`}
+            title="Otomatik döndürme"
+          >
+            <RefreshCw className="w-3 h-3" /> Döndür
+          </button>
+          <button
+            type="button"
+            onClick={() => setWireframe((v) => !v)}
+            className={`px-2 py-1 rounded-lg border text-[10.5px] inline-flex items-center gap-1 cursor-pointer transition ${
+              wireframe
+                ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                : "border-white/10 bg-white/5 text-[var(--text-secondary)]"
+            }`}
+            title="Tel kafes görünümü"
+          >
+            <Grid3X3 className="w-3 h-3" /> Tel
+          </button>
+          <button
+            type="button"
+            onClick={handleReset}
+            className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white cursor-pointer"
+            title="Kamerayı sıfırla"
+          >
+            <RotateCcw className="w-3 h-3" />
+          </button>
+          {onOpenInBrowser && !fullHeight && (
+            <button
+              type="button"
+              onClick={onOpenInBrowser}
+              className="px-2 py-1 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+              title="Sağdaki tarayıcıda aç"
+            >
+              <ExternalLink className="w-3 h-3" /> Tarayıcı
+            </button>
+          )}
+          {!fullHeight && (
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white cursor-pointer"
+              title={expanded ? "Küçült" : "Tam ekran"}
+            >
+              {expanded ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        className={`relative w-full ${
+          expanded || fullHeight ? "flex-1 min-h-[380px]" : "h-[320px]"
+        } bg-[radial-gradient(circle_at_50%_35%,rgba(56,189,248,0.12),rgba(11,16,32,0.98))]`}
+      >
+        <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+        {loading && (
+          <div className="absolute inset-0 flex items-center justify-center bg-[#0b1020]/70 text-xs text-sky-300 font-mono">
+            3B model yükleniyor…
+          </div>
+        )}
+        {err && (
+          <div className="absolute inset-0 flex items-center justify-center p-4 bg-[#0b1020]/90 text-xs text-red-300 font-mono text-center">
+            {err}
+          </div>
+        )}
+        {!loading && !err && (
+          <div className="pointer-events-none absolute bottom-2 left-3 text-[10px] font-mono text-white/45">
+            Sol tık: Döndür · Sağ tık: Kaydır · Tekerlek: Yakınlaştır
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

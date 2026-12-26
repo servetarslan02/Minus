@@ -228,6 +228,20 @@ test("ContextRing isolates stale Strata slots when idle and handles corrupted/Na
   // Boştayken başka oturumun canlı n_past (99000) veya cache (80000) verisi sızmamalı
   assert.equal(idleRing.currentCtx, 1200);
   assert.equal(idleRing.effectiveCached, 0);
+
+  // Bulut sağlayıcı aktifken yerel slots.n_ctx (32768) yerine bulut maxCtx (1000000) baskın gelmeli
+  const cloudRing = computeContextRingState({
+    streaming: true,
+    slots: { n_ctx: 32768, n_past: 9000, n_prompt_tokens_cache: 5000 },
+    sessionCtx: 4200,
+    maxCtx: 1_000_000,
+    cloudActive: true,
+    messages: [{ role: "user", content: "Bulut testi" }],
+    cachedTokens: 0,
+  });
+  assert.equal(cloudRing.activeLimit, 1_000_000);
+  assert.equal(cloudRing.currentCtx, 4200);
+  assert.equal(cloudRing.effectiveCached, 0);
   assert.equal(idleRing.cacheHitPct, 0);
   assert.ok(
     estimateTextTokens("Türkçe ğüşöçıİ") > estimateTextTokens("English abcdef"),
@@ -279,6 +293,33 @@ test("mergeSessionContextsFromServer clears stale ghost context after truncate/c
 });
 
 import { formatDuration, extractPlainText, localDateStr } from "./chatHelpers.js";
+
+test("sseEventBatch preserves Strata token_usage speeds when stream_stopped arrives after token_usage", () => {
+  const messagesRef = { current: [{ role: "assistant", live: true, blocks: [], meta: {} }] };
+  let captured = null;
+  const setMessages = (updater) => {
+    captured = updater(messagesRef.current);
+    messagesRef.current = captured;
+  };
+  const applyBatch = createApplyEventBatch({
+    sid: "s1",
+    activeSessionRef: { current: "s1" },
+    setMessages,
+    setSessionCtxById: () => {},
+    setTokenMeta: () => {},
+    turnRef: { current: { readSpeed: 552.4, writeSpeed: 29.9, startTs: 1000, firstTokenTs: 1500 } },
+    turnMeta: {},
+    atBottomRef: { current: true },
+    scrollToBottom: () => {},
+  });
+  applyBatch([
+    { type: "token_usage", usage: { input_tokens: 6463, output_tokens: 937, context_length: 7400, prompt_tps: 1126.0, decode_tps: 31.9 } },
+    { type: "stream_stopped", reason: "completed" },
+  ]);
+  const m = captured[0].meta;
+  assert.equal(m.measuredReadSpeed, 1126.0);
+  assert.equal(m.measuredWriteSpeed, 31.9);
+});
 
 test("chatHelpers handles edge-case tool updates, null/negative durations, and mixed block extraction", () => {
   // 1. Background job tespiti + artımlı argsDelta/resultDelta + partial->done geçişi

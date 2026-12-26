@@ -17,7 +17,7 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
-const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; frame-ancestors 'self'";
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss:; font-src 'self' data:; frame-ancestors 'self'";
 
 fn auth_config_path() -> PathBuf {
     AppPaths::from_env().data_dir.join("auth.json")

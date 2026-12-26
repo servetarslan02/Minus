@@ -150,12 +150,13 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "powershell",
-                "description": "Windows PowerShell 5.1 komutu çalıştırır.",
+                "description": "Windows PowerShell 5.1 komutu çalıştırır. 60 saniyeyi aşan komutlar iptal edilmez, otomatik arka plan işine (job_id) dönüşür ve bitince sonucu kendiliğinden bildirir.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": { "type": "string", "description": "PowerShell komutu" },
-                        "cwd": { "type": "string", "description": "Çalışma klasörü" }
+                        "cwd": { "type": "string", "description": "Çalışma klasörü" },
+                        "timeout_secs": { "type": "integer", "description": "Otomatik arka plana geçiş süresi (sn, varsayılan 60)" }
                     },
                     "required": ["command"]
                 }
@@ -165,7 +166,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "run_background_job",
-                "description": "Uzun süren PowerShell komutunu (dev sunucu, derleme, indirme vb.) arka planda başlatır ve job_id döndürür.",
+                "description": "Uzun süren PowerShell komutunu (dev sunucu, derleme, indirme vb.) arka planda başlatır ve job_id döndürür. recall: true aktiftir; iş bitince sonuç kendiliğinden bildirilir, sürekli beklemene gerek yoktur.",
                 "parameters": {
                     "type": "object",
                     "properties": {

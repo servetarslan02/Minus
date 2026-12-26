@@ -398,6 +398,45 @@ async fn fetch_strata_control_token(http: &Client, strata_port: u16, force_refre
     Some(tok)
 }
 
+pub(super) async fn fetch_strata_loaded_ctx(http: &Client, strata_port: u16) -> Option<u64> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static CTX_CACHE: OnceLock<Mutex<Option<(Instant, Option<u64>)>>> = OnceLock::new();
+    let cell = CTX_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((ts, val)) = *guard {
+            if ts.elapsed() < Duration::from_secs(2) {
+                return val;
+            }
+        }
+    }
+    let mut req = http
+        .get(format!("http://127.0.0.1:{strata_port}/v1/models"))
+        .timeout(Duration::from_millis(600));
+    if let Some(key) = minus_agent::get_strata_api_key() {
+        req = req.bearer_auth(key);
+    }
+    let out = match req.send().await {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| {
+            let arr = v.get("data")?.as_array()?;
+            let loaded = arr
+                .iter()
+                .find(|m| m.pointer("/status/value").and_then(|s| s.as_str()) == Some("loaded"))
+                .or_else(|| arr.first())?;
+            loaded
+                .pointer("/meta/n_ctx")
+                .or_else(|| loaded.get("context_length"))
+                .and_then(|x| x.as_u64())
+                .filter(|&x| x > 0)
+        }),
+        _ => None,
+    };
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), out));
+    }
+    out
+}
+
 pub(super) async fn fetch_strata_monitor_json_fresh(
     http: &Client,
     strata_port: u16,

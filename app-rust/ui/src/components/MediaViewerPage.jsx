@@ -1,0 +1,100 @@
+import React, { Suspense, lazy } from "react";
+import { FileAudio, FileText, FileVideo, Image as ImageIcon } from "lucide-react";
+
+const Model3DViewer = lazy(() => import("./Model3DViewer.jsx"));
+
+export function detectMediaKind(rawPath) {
+  const clean = String(rawPath || "").split(/[?#]/)[0].trim();
+  const m = clean.match(/\.([a-zA-Z0-9]+)$/);
+  const ext = m ? m[1].toLowerCase() : "";
+  if (["glb", "gltf", "fbx", "obj", "stl"].includes(ext)) return { kind: "3d", ext };
+  if (["wav", "mp3", "ogg", "m4a", "flac"].includes(ext)) return { kind: "audio", ext };
+  if (["mp4", "webm"].includes(ext)) return { kind: "video", ext };
+  if (ext === "pdf") return { kind: "pdf", ext };
+  if (["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(ext)) return { kind: "image", ext };
+  return { kind: "unknown", ext };
+}
+
+export function basenameOf(rawPath) {
+  const clean = String(rawPath || "").split(/[?#]/)[0];
+  const parts = clean.split(/[\\/]/);
+  return parts[parts.length - 1] || clean;
+}
+
+export default function MediaViewerPage({ rawPath }) {
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(String(rawPath || "").trim());
+    } catch {
+      return String(rawPath || "").trim();
+    }
+  })();
+  const { kind, ext } = detectMediaKind(decoded);
+  const fileName = basenameOf(decoded);
+  const mediaUrl = `/api/local-media?path=${encodeURIComponent(decoded)}`;
+
+  return (
+    <div className="w-screen h-screen bg-[#0b1020] text-slate-100 flex flex-col overflow-hidden">
+      {kind === "3d" ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center text-xs font-mono text-sky-300">
+              3B görüntüleyici hazırlanıyor…
+            </div>
+          }
+        >
+          <Model3DViewer mediaUrl={mediaUrl} fileName={fileName} ext={ext} fullHeight />
+        </Suspense>
+      ) : kind === "pdf" ? (
+        <div className="flex-1 flex flex-col">
+          <div className="px-3 py-2 border-b border-white/10 bg-white/[0.03] flex items-center gap-2 text-xs font-mono">
+            <FileText className="w-4 h-4 text-rose-400" />
+            <span className="truncate">{fileName}</span>
+          </div>
+          <iframe
+            src={mediaUrl}
+            title={fileName}
+            className="flex-1 w-full border-0 bg-white"
+          />
+        </div>
+      ) : kind === "video" ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-4 gap-3">
+          <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
+            <FileVideo className="w-4 h-4 text-violet-400" />
+            <span>{fileName}</span>
+          </div>
+          <video
+            src={mediaUrl}
+            controls
+            playsInline
+            className="max-w-full max-h-[85vh] rounded-xl border border-white/15 bg-black shadow-2xl"
+          />
+        </div>
+      ) : kind === "audio" ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 gap-4">
+          <div className="flex items-center gap-2 text-sm font-mono text-emerald-300">
+            <FileAudio className="w-5 h-5" />
+            <span>{fileName}</span>
+          </div>
+          <audio src={mediaUrl} controls className="w-full max-w-md" />
+        </div>
+      ) : kind === "image" ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-4 gap-2">
+          <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
+            <ImageIcon className="w-4 h-4 text-sky-400" />
+            <span>{fileName}</span>
+          </div>
+          <img
+            src={mediaUrl}
+            alt={fileName}
+            className="max-w-full max-h-[88vh] rounded-xl object-contain shadow-2xl"
+          />
+        </div>
+      ) : (
+        <div className="flex-1 flex items-center justify-center text-sm font-mono text-rose-300 p-6">
+          Desteklenmeyen medya türü: {fileName || "(boş)"}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -4,6 +4,17 @@ pub(super) async fn api_slots(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let fresh = q.get("fresh").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let active_stream_sessions: Vec<String> = state
+        .active_streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(sid, job)| {
+            let is_done = job.inner.lock().map(|g| g.done).unwrap_or(true);
+            if !is_done { Some(sid.clone()) } else { None }
+        })
+        .collect();
+    let (bg_jobs_running, bg_recall_seq, bg_jobs_list) = crate::server::bg_jobs::bg_telemetry_snapshot();
     let strata_port = state.paths.strata_port;
     let llama_port = state.paths.llama_port;
     let qwen_yaml = state.paths.qwen_yaml.clone();
@@ -21,21 +32,46 @@ pub(super) async fn api_slots(
     .unwrap_or((false, false, 0));
     if strata_up {
         if let Some(m) = fetch_strata_monitor_json_fresh(&state.http, strata_port, fresh).await {
+            let (lm_active, lm_phase, lm_read_tps, lm_write_tps, lm_out_tok, lm_in_tok) = {
+                let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    lm.active,
+                    lm.phase.clone(),
+                    lm.prompt_tps,
+                    lm.decode_tps,
+                    lm.output_tokens as u64,
+                    lm.prompt_tokens as u64,
+                )
+            };
+            let reqs = m.get("requests").and_then(|v| v.as_array());
+            let has_active_req = reqs
+                .map(|arr| {
+                    arr.iter().any(|r| {
+                        matches!(
+                            r.get("state").and_then(|s| s.as_str()),
+                            Some("generating" | "queued" | "reading" | "prefill")
+                        )
+                    })
+                })
+                .unwrap_or(false);
             let phase_raw = m.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
             let is_read = matches!(phase_raw, "reading" | "prefill" | "prefilling" | "prompt");
             let is_gen = matches!(phase_raw, "generating" | "thinking" | "writing" | "decoding");
             let running = m.pointer("/queue/running").and_then(|v| v.as_u64()).unwrap_or(0);
             let waiting = m.pointer("/queue/waiting").and_then(|v| v.as_u64()).unwrap_or(0);
-            let is_processing = is_read || is_gen || running > 0 || waiting > 0;
+            let is_processing =
+                is_read || is_gen || running > 0 || waiting > 0 || lm_active > 0 || has_active_req;
             let phase = if is_read {
                 "reading"
             } else if is_gen {
                 "writing"
+            } else if lm_active > 0 && (lm_phase == "reading" || lm_phase == "writing") {
+                if lm_phase == "reading" { "reading" } else { "writing" }
+            } else if has_active_req {
+                "writing"
             } else {
                 "idle"
             };
-
-            let reqs = m.get("requests").and_then(|v| v.as_array());
             let last_done = reqs.and_then(|arr| {
                 arr.iter()
                     .find(|r| r.get("state").and_then(|s| s.as_str()) == Some("done"))
@@ -45,11 +81,13 @@ pub(super) async fn api_slots(
             let live_write = m
                 .get("outputTps")
                 .and_then(|v| v.as_f64())
-                .filter(|&x| x.is_finite() && x > 0.0);
+                .filter(|&x| x.is_finite() && x > 0.0)
+                .or_else(|| (lm_active > 0 && lm_write_tps.is_finite() && lm_write_tps > 0.0).then_some(lm_write_tps));
             let live_read = m
                 .get("promptTps")
                 .and_then(|v| v.as_f64())
-                .filter(|&x| x.is_finite() && x > 0.0);
+                .filter(|&x| x.is_finite() && x > 0.0)
+                .or_else(|| (lm_active > 0 && lm_read_tps.is_finite() && lm_read_tps > 0.0).then_some(lm_read_tps));
             let last_write = last_done
                 .and_then(|r| r.get("tps"))
                 .and_then(|v| v.as_f64())
@@ -59,14 +97,15 @@ pub(super) async fn api_slots(
                 .and_then(|v| v.as_f64())
                 .filter(|&x| x.is_finite() && x > 0.0);
 
-            let speed = if is_gen {
-                live_write.or(last_write)
+            let is_live_turn = lm_active > 0 || has_active_req;
+            let speed = if is_live_turn {
+                live_write
             } else {
                 last_write.or(live_write)
             }
             .unwrap_or(0.0);
-            let prefill = if is_read || is_gen {
-                live_read.or(last_read)
+            let prefill = if is_live_turn {
+                live_read
             } else {
                 last_read.or(live_read)
             }
@@ -81,17 +120,20 @@ pub(super) async fn api_slots(
                 .pointer("/prompt/total")
                 .and_then(|v| v.as_u64())
                 .filter(|&x| x > 0)
-                .or_else(|| last_done.and_then(|r| r.get("tokensIn")).and_then(|v| v.as_u64()))
+                .or_else(|| if is_live_turn { None } else { last_done.and_then(|r| r.get("tokensIn")).and_then(|v| v.as_u64()) })
                 .unwrap_or(0);
             let prompt_total = if prompt_only > 0 {
                 prompt_only
+            } else if lm_active > 0 && lm_in_tok > 0 {
+                lm_in_tok
             } else {
                 context_used.unwrap_or(0)
             };
             let generated = m
                 .pointer("/generation/done")
                 .and_then(|v| v.as_u64())
-                .or_else(|| last_done.and_then(|r| r.get("tokensOut")).and_then(|v| v.as_u64()))
+                .filter(|&x| x > 0)
+                .or_else(|| if is_live_turn { Some(lm_out_tok) } else { last_done.and_then(|r| r.get("tokensOut")).and_then(|v| v.as_u64()) })
                 .unwrap_or(0);
             // Strata /context/usedTokens toplam bağlamı verir; üstüne generated eklenerek çift sayım yapılmaz.
             let n_past = match context_used {
@@ -102,8 +144,18 @@ pub(super) async fn api_slots(
                 .pointer("/context/maxTokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            // Canlı Strata bağlam tavanı (context.maxTokens) statik YAML değerinden daha güvenilirdir.
-            let max_ctx = if mon_ctx > 0 { mon_ctx } else { ctx_size };
+            let model_ctx = fetch_strata_loaded_ctx(&state.http, strata_port)
+                .await
+                .unwrap_or(0);
+            // Strata /v1/models (`meta.n_ctx` / `context_length`) gerçek yüklü bağlamı (ör. 262144) verir;
+            // /api/monitor boşta 32768'e düşebildiği için daha büyük/gerçek değeri tercih et.
+            let max_ctx = if model_ctx > 0 {
+                model_ctx.max(mon_ctx)
+            } else if mon_ctx > 0 {
+                mon_ctx
+            } else {
+                ctx_size
+            };
 
             let mut cached_tokens = m
                 .pointer("/prompt/cached")
@@ -183,7 +235,11 @@ pub(super) async fn api_slots(
                     "output_tokens": last_done.and_then(|r| r.get("tokensOut")),
                     "decode_tok_s": last_write,
                     "prefill_tok_s": last_read
-                }
+                },
+                "active_stream_sessions": active_stream_sessions,
+                "bg_jobs_running": bg_jobs_running,
+                "bg_recall_seq": bg_recall_seq,
+                "bg_jobs": bg_jobs_list
             }));
         }
 
@@ -331,7 +387,11 @@ pub(super) async fn api_slots(
                     "decode_ms": last.get("decode_ms"),
                     "prefill_tok_s": last_pre,
                     "hit_rate": last.get("hit_rate")
-                }
+                },
+                "active_stream_sessions": active_stream_sessions,
+                "bg_jobs_running": bg_jobs_running,
+                "bg_recall_seq": bg_recall_seq,
+                "bg_jobs": bg_jobs_list
             }));
         }
 
@@ -364,7 +424,11 @@ pub(super) async fn api_slots(
             "n_prompt_tokens_processed": lm.prompt_tokens,
             "n_decoded": lm.output_tokens,
             "metrics": metrics_val,
-            "log_metrics": log_metrics
+            "log_metrics": log_metrics,
+            "active_stream_sessions": active_stream_sessions,
+            "bg_jobs_running": bg_jobs_running,
+            "bg_recall_seq": bg_recall_seq,
+            "bg_jobs": bg_jobs_list
         }));
     }
     if !llama_up {
@@ -382,7 +446,11 @@ pub(super) async fn api_slots(
             "n_prompt_tokens_processed": 0,
             "n_decoded": 0,
             "metrics": Value::Null,
-            "log_metrics": Value::Null
+            "log_metrics": Value::Null,
+            "active_stream_sessions": active_stream_sessions,
+            "bg_jobs_running": bg_jobs_running,
+            "bg_recall_seq": bg_recall_seq,
+            "bg_jobs": bg_jobs_list
         }));
     }
     let worker_port = find_llama_worker_port(&state.paths.logs_dir);
@@ -511,7 +579,11 @@ pub(super) async fn api_slots(
         "n_prompt_tokens_processed": n_prompt_tokens_processed,
         "n_decoded": n_decoded,
         "metrics": metrics_val,
-        "log_metrics": log_metrics
+        "log_metrics": log_metrics,
+        "active_stream_sessions": active_stream_sessions,
+        "bg_jobs_running": bg_jobs_running,
+        "bg_recall_seq": bg_recall_seq,
+        "bg_jobs": bg_jobs_list
     }))
 }
 

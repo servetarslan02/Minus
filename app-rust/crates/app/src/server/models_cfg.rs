@@ -124,7 +124,11 @@ pub(super) fn update_model_in_yaml(
     let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
     let mut changed = false;
 
-    // 1. Update fields under models.<model_id> if present
+    // 1. Update fields under models.<model_id> if present (strata-<folder> için klasör eşleşmesi destekli)
+    let folder_hint = model_id
+        .strip_prefix("strata-")
+        .unwrap_or(model_id)
+        .to_ascii_lowercase();
     let mut in_models = false;
     let mut in_target = false;
     for line in &mut lines {
@@ -139,7 +143,9 @@ pub(super) fn update_model_in_yaml(
             continue;
         }
         if in_models && indent == 2 && t.ends_with(':') {
-            in_target = t.trim_end_matches(':').trim() == model_id;
+            let sec = t.trim_end_matches(':').trim().to_ascii_lowercase();
+            in_target = sec == model_id.to_ascii_lowercase()
+                || (model_id.starts_with("strata-") && sec.contains(&folder_hint));
             continue;
         }
         if in_models && in_target && indent >= 4 {

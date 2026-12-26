@@ -1,4 +1,47 @@
 use super::*;
+
+fn read_strata_model_opts_from_yaml(yaml_path: &Path, folder_low: &str) -> Value {
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("provider".into(), json!("strata"));
+    cfg.insert("ctx-size".into(), json!("262144"));
+    let Ok(raw) = fs::read_to_string(yaml_path) else {
+        return Value::Object(cfg);
+    };
+    let mut in_models = false;
+    let mut in_target = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_models = t == "models:";
+            in_target = false;
+            continue;
+        }
+        if in_models && indent == 2 && t.ends_with(':') {
+            let sec = t.trim_end_matches(':').trim().to_ascii_lowercase();
+            in_target = sec == format!("strata-{folder_low}") || sec.contains(folder_low);
+            continue;
+        }
+        if in_target {
+            if let Some((k, v)) = t.split_once(':') {
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                match k.trim() {
+                    "context_size" => { cfg.insert("ctx-size".into(), json!(val)); }
+                    "temperature" => { cfg.insert("temp".into(), json!(val)); }
+                    "top_p" => { cfg.insert("top-p".into(), json!(val)); }
+                    "top_k" => { cfg.insert("top-k".into(), json!(val)); }
+                    "reasoning_effort" => { cfg.insert("reasoning-effort".into(), json!(val)); }
+                    "max_tokens" => { cfg.insert("max_tokens".into(), json!(val)); }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Value::Object(cfg)
+}
 pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let state_scan = state.clone();
     let (
@@ -94,7 +137,11 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             let model_bytes: u64 = main_ggufs.iter().map(|(_, sz)| *sz).sum();
             let primary_name = main_ggufs
                 .iter()
-                .max_by_key(|(_, sz)| *sz)
+                .find(|(p, _)| {
+                    let s = p.to_string_lossy().to_ascii_lowercase();
+                    s.contains("00001-of-")
+                })
+                .or_else(|| main_ggufs.first())
                 .map(|(p, _)| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string())
                 .unwrap_or_else(|| folder_name.clone());
             let quant = detect_quant_from_name(&primary_name);
@@ -105,6 +152,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 || (strata_running && !llama_running && active_low.contains(&folder_low));
             let display_name = format!("Strata — {folder_name}");
             let id = format!("strata-{folder_name}");
+            let strata_yaml_cfg = read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &folder_low);
             let shard_cnt = main_ggufs.len().max(1);
             let mut shard_ok = !main_ggufs.is_empty();
             // Strata karışık önekli shard'ları (ör. GSQ-RCO-...-00001-of-00002 + UD-Q6_K_XL-...-00002-of-00002)
@@ -137,7 +185,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "shards": format!("{shard_cnt}/{shard_cnt}"),
                 "kind": "strata",
                 "active_strata": active_match && strata_running && !llama_running,
-                "ini_config": { "ctx-size": "262144", "provider": "strata" }
+                "ini_config": strata_yaml_cfg
             }));
         }
     }

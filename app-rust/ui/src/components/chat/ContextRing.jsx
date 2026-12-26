@@ -9,6 +9,7 @@ export default function ContextRing({
   slots,
   sessionCtx,
   maxCtx,
+  cloudActive = false,
   messages = [],
   cachedTokens = 0,
   onCompact,
@@ -17,6 +18,7 @@ export default function ContextRing({
 }) {
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
+  const [compactFeedback, setCompactFeedback] = useState(null);
   const wrapRef = useRef(null);
 
   useEffect(() => {
@@ -40,6 +42,7 @@ export default function ContextRing({
     slots,
     sessionCtx,
     maxCtx,
+    cloudActive,
     messages,
     cachedTokens,
   });
@@ -237,13 +240,47 @@ export default function ContextRing({
               </div>
             )}
 
+            {compactFeedback && (
+              <div
+                className={`px-2.5 py-2 rounded-xl border text-[11px] leading-snug ${
+                  compactFeedback.tone === "ok"
+                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                    : compactFeedback.tone === "err"
+                    ? "bg-red-500/10 border-red-500/30 text-red-300"
+                    : "bg-[var(--bg-hover)] border-[var(--border)] text-[var(--text-secondary)]"
+                }`}
+              >
+                {compactFeedback.text}
+              </div>
+            )}
+
             {onCompact && (
               <button
                 type="button"
                 disabled={streaming || compacting || !canCompact}
-                onClick={() => {
-                  setPinned(false);
-                  onCompact();
+                onClick={async () => {
+                  setPinned(true);
+                  const beforeTok = totalUsed;
+                  setCompactFeedback(null);
+                  const res = await onCompact();
+                  if (res?.ok && res.compacted) {
+                    const afterTok = Number(res.new_context_len || res.summary_tokens || 0);
+                    const prefix = res.token_source === "estimate" ? "~" : "";
+                    setCompactFeedback({
+                      tone: "ok",
+                      text: `✓ Sıkıştırıldı: ${res.removed_items} mesaj özetlendi (${fmtCtx(beforeTok)} → ${prefix}${fmtCtx(afterTok)}).`,
+                    });
+                  } else if (res?.ok) {
+                    setCompactFeedback({
+                      tone: "info",
+                      text: res.reason || "Sıkıştırılacak yeterli eski mesaj yok.",
+                    });
+                  } else if (res) {
+                    setCompactFeedback({
+                      tone: "err",
+                      text: `✕ ${res.error || "Bağlam sıkıştırılamadı."}`,
+                    });
+                  }
                 }}
                 className={`w-full h-8 px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-[11.5px] font-semibold transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   pct >= 75

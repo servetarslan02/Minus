@@ -25,13 +25,16 @@ export function computeContextRingState({
   slots = null,
   sessionCtx = 0,
   maxCtx = 0,
+  cloudActive = false,
   messages = [],
   cachedTokens = 0,
 }) {
-  const activeLimit = maxCtx > 0 ? maxCtx : (Number(slots?.n_ctx || 0) || 0);
-  const livePast = streaming ? Number(slots?.n_past || 0) : 0;
-  const livePrompt = streaming ? Number(slots?.n_prompt_tokens || 0) : 0;
-  const liveDecoded = streaming ? Number(slots?.n_decoded || 0) : 0;
+  const activeLimit = cloudActive
+    ? (maxCtx || Number(slots?.n_ctx || 0) || 0)
+    : (Number(slots?.n_ctx || 0) || maxCtx || 0);
+  const livePast = streaming && !cloudActive ? Number(slots?.n_past || 0) : 0;
+  const livePrompt = streaming && !cloudActive ? Number(slots?.n_prompt_tokens || 0) : 0;
+  const liveDecoded = streaming && !cloudActive ? Number(slots?.n_decoded || 0) : 0;
   const liveCtx = livePast > 0 ? livePast : livePrompt > 0 ? livePrompt + liveDecoded : 0;
   const rawCtx = streaming ? Math.max(liveCtx, sessionCtx || 0) : (sessionCtx || 0);
   const currentCtx = activeLimit > 0 ? Math.min(rawCtx, activeLimit) : rawCtx;
@@ -39,8 +42,8 @@ export function computeContextRingState({
   const effectiveCached = streaming
     ? Math.max(
         Number(cachedTokens || 0),
-        Number(slots?.n_prompt_tokens_cache || 0),
-        Number(slots?.strata_live?.reused || 0)
+        cloudActive ? 0 : Number(slots?.n_prompt_tokens_cache || 0),
+        cloudActive ? 0 : Number(slots?.strata_live?.reused || 0)
       )
     : currentCtx > 0
       ? Number(cachedTokens || 0)

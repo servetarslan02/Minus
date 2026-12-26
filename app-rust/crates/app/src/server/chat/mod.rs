@@ -144,15 +144,19 @@ pub(super) async fn api_send_message(
             let backend_base = prep.backend_base;
             let request_model = prep.request_model;
             let cloud_provider = prep.cloud_provider;
-            // Canlı Strata context.maxTokens veya bulut sağlayıcı context limiti kullanılır.
+            // Canlı Strata /v1/models (`meta.n_ctx`) veya monitor context.maxTokens değeri bulut dışında statik YAML limitine tercih edilir.
             let ctx_size = if let Some(ref cp) = cloud_provider {
                 cp.context_size.max(8192)
             } else if use_strata {
-                fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, false)
+                let model_ctx = fetch_strata_loaded_ctx(&state_bg.http, state_bg.paths.strata_port)
+                    .await
+                    .unwrap_or(0);
+                let mon_ctx = fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, false)
                     .await
                     .and_then(|m| m.pointer("/context/maxTokens").and_then(|v| v.as_u64()))
-                    .filter(|&c| c > 0)
-                    .unwrap_or(ctx_size)
+                    .unwrap_or(0);
+                let best = model_ctx.max(mon_ctx);
+                if best > 0 { best } else { ctx_size }
             } else {
                 ctx_size
             };
@@ -200,6 +204,14 @@ pub(super) async fn api_send_message(
             let mut calibration_ratio: f64 = 1.0;
             let mut overflow_retried = false;
             let mut last_persisted_ctx: u64 = est_tokens;
+            let mut prev_cached_ctx: u64 = {
+                let _g = state_bg.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+                load_web_metrics(&state_bg.paths.web_metrics_json)
+                    .get(&sid_bg)
+                    .and_then(|v| v.get("context_len"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            };
 
             for _round in 0..40 {
                 completed_rounds = (_round + 1) as u32;
@@ -210,6 +222,9 @@ pub(super) async fn api_send_message(
                     ));
                     sent_stopped = true;
                     break;
+                }
+                for recall_txt in crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg) {
+                    messages.push(json!({ "role": "user", "content": recall_txt }));
                 }
                 let raw_est_tok = estimate_messages_tokens(&messages);
                 let mut round_prompt_tok = ((raw_est_tok as f64) * calibration_ratio).round().max(1.0) as u64;
@@ -347,6 +362,7 @@ pub(super) async fn api_send_message(
                     &reasoning_effort_bg,
                     _round,
                     round_prompt_tok,
+                    prev_cached_ctx,
                     !overflow_retried,
                     &mut full_text,
                     &mut full_reasoning,
@@ -395,6 +411,9 @@ pub(super) async fn api_send_message(
                 };
                 if round_live_ctx > 0 {
                     last_persisted_ctx = round_live_ctx;
+                    if turn_telem.prompt_tokens > 0 {
+                        prev_cached_ctx = round_live_ctx;
+                    }
                     persist_session_context_len(&state_bg, &sid_bg, round_live_ctx);
                 }
                 if outcome.should_break {
@@ -404,6 +423,13 @@ pub(super) async fn api_send_message(
                 let calls_to_run = outcome.calls_to_run;
                 total_tool_calls = total_tool_calls.saturating_add(calls_to_run.len() as u32);
                 if calls_to_run.is_empty() {
+                    let pending_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
+                    if !pending_recalls.is_empty() {
+                        for recall_txt in pending_recalls {
+                            messages.push(json!({ "role": "user", "content": recall_txt }));
+                        }
+                        continue;
+                    }
                     final_round_text = round_text.clone();
                     break;
                 }
@@ -440,6 +466,45 @@ pub(super) async fn api_send_message(
             let actual_out = if turn_telem.completion_tokens > 0 { turn_telem.completion_tokens } else { total_gen_tok };
             let final_ctx_len = actual_in.saturating_add(actual_out);
             persist_session_context_len(&state_bg, &sid_bg, final_ctx_len);
+
+            let (strata_read_tps, strata_write_tps) = if use_strata {
+                let mut found = (0.0_f64, 0.0_f64);
+                for attempt in 0..15 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if let Some(sm) = fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, true).await {
+                        let req0 = sm.get("requests").and_then(|v| v.as_array()).and_then(|arr| arr.first());
+                        let req0_state = req0.and_then(|r| r.get("state")).and_then(|s| s.as_str()).unwrap_or("");
+                        if matches!(req0_state, "generating" | "queued" | "reading" | "prefill") {
+                            continue;
+                        }
+                        if req0_state == "done" {
+                            let r_tps = req0
+                                .and_then(|r| r.get("promptTps"))
+                                .and_then(|v| v.as_f64())
+                                .or_else(|| sm.get("promptTps").and_then(|v| v.as_f64()))
+                                .filter(|&x| x.is_finite() && x > 0.0)
+                                .unwrap_or(0.0);
+                            let w_tps = req0
+                                .and_then(|r| r.get("tps"))
+                                .and_then(|v| v.as_f64())
+                                .or_else(|| sm.get("outputTps").and_then(|v| v.as_f64()))
+                                .filter(|&x| x.is_finite() && x > 0.0)
+                                .unwrap_or(0.0);
+                            found = (r_tps, w_tps);
+                            break;
+                        }
+                    }
+                }
+                found
+            } else {
+                (0.0, 0.0)
+            };
+            if strata_write_tps > 0.0 {
+                turn_telem.decode_tps = strata_write_tps;
+            }
+
             let ev_usage = json!({
                 "type": "token_usage",
                 "usage": {
@@ -447,6 +512,8 @@ pub(super) async fn api_send_message(
                     "output_tokens": actual_out,
                     "context_length": final_ctx_len,
                     "context_limit": ctx_size,
+                    "prompt_tps": strata_read_tps,
+                    "decode_tps": if strata_write_tps > 0.0 { strata_write_tps } else { turn_telem.decode_tps },
                     "last_message": {
                         "cached_input_tokens": turn_telem.cached_tokens
                     }
@@ -583,6 +650,24 @@ pub(super) async fn api_send_message(
             if Arc::ptr_eq(cur, &job_bg) {
                 map.remove(&sid_bg);
             }
+        }
+        drop(map);
+        let trailing_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
+        if !trailing_recalls.is_empty() {
+            let url = format!(
+                "http://127.0.0.1:{}/api/sessions/{}/send",
+                state_bg.paths.web_port, sid_bg
+            );
+            let http = state_bg.http.clone();
+            let combined_recall = trailing_recalls.join("\n\n");
+            let payload = json!({
+                "content": combined_recall,
+                "web_enabled": false,
+                "reasoning_effort": "low"
+            });
+            tokio::spawn(async move {
+                let _ = http.post(&url).json(&payload).send().await;
+            });
         }
     });
 

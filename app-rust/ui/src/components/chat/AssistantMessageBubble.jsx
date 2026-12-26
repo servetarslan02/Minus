@@ -10,7 +10,7 @@ import { LiveElapsed, CopyBtn, AutoScrollPane } from "./ChatWidgets.jsx";
 const MemoMarkdownBlock = React.memo(MarkdownBlock);
 
 export default function AssistantMessageBubble({ m, idx, ctx }) {
-  const { liveMetrics, messages, regenerateFromAssistant, setPreviewArtifact, streaming, theme, toast } = ctx;
+  const { liveMetrics, messages, regenerateFromAssistant, setPreviewArtifact, slots, streaming, theme, toast } = ctx;
   return (
                   <motion.div
                     key={idx}
@@ -39,19 +39,38 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                       {/* Kronolojik bloklar — düşünme, metin, kod ve her araç çağrısı tek tek sırayla */}
                       {(m.blocks || []).map((b, bi) => {
                         const renderToolCard = (b, bi, keyPrefix = "t") => {
+                          const liveBgJob = b.bgJobId
+                            ? (slots?.bg_jobs || []).find((j) => j.job_id === b.bgJobId)
+                            : null;
+                          const isBgRunning = Boolean(liveBgJob && liveBgJob.status === "running");
+                          const isBgKilled = Boolean(liveBgJob && liveBgJob.status === "killed");
+                          const isBgFailed = Boolean(liveBgJob && liveBgJob.status === "failed");
+                          const isRunning = !b.done || isBgRunning;
                           const durMsVal =
-                            b.durationMs > 0
+                            liveBgJob && !isBgRunning && liveBgJob.elapsed_ms > 0
+                              ? liveBgJob.elapsed_ms
+                              : b.durationMs > 0
                               ? b.durationMs
                               : b.endedAt && b.startedAt
                               ? b.endedAt - b.startedAt
                               : 0;
-                          const dur = formatDuration(durMsVal);
+                          const dur = formatDuration(durMsVal) || (!isRunning && b.done ? "<1ms" : "");
                           const cmdPreview = summarizeToolArgs(b.args);
-                          const hasErr = !!b.isError;
+                          const hasErr = !!b.isError || isBgFailed || isBgKilled;
                           const hasSplitStreams = Boolean(b.stdout || b.stderr);
-                          const badgeTone = !b.done ? "warn" : hasErr ? "danger" : "success";
+                          const badgeTone = !b.done
+                            ? "warn"
+                            : isBgRunning
+                            ? "info"
+                            : hasErr
+                            ? "danger"
+                            : "success";
                           const badgeText = !b.done
                             ? "Çalışıyor"
+                            : isBgRunning
+                            ? "Arka Planda Çalışıyor"
+                            : isBgKilled
+                            ? "Durduruldu"
                             : hasErr
                             ? b.exitCode !== null && b.exitCode !== undefined
                               ? `Hata · ${b.exitCode}`
@@ -63,8 +82,8 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                               defaultOpen={false}
                               forceOpen={!!b.partial}
                               style={
-                                !b.done
-                                  ? { borderColor: "var(--warning-border)" }
+                                isRunning
+                                  ? { borderColor: isBgRunning ? "var(--info-border, var(--warning-border))" : "var(--warning-border)" }
                                   : hasErr
                                   ? { borderColor: "var(--danger-border)" }
                                   : undefined
@@ -76,8 +95,8 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                   <span className="flex items-center gap-2 min-w-0 flex-1">
                                     {chevron}
                                     <StatusDot
-                                      state={!b.done ? (b.isBackground ? "info" : "warn") : hasErr ? "err" : "on"}
-                                      pulse={!b.done}
+                                      state={isRunning ? (b.isBackground || isBgRunning ? "info" : "warn") : hasErr ? "err" : "on"}
+                                      pulse={isRunning}
                                       className="w-1.5 h-1.5 shrink-0"
                                     />
                                     <span className="text-[var(--text-primary)] font-medium shrink-0">
@@ -113,11 +132,15 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                     )}
                                   </span>
                                   <span className="flex items-center gap-2 shrink-0">
-                                    {dur && (
+                                    {isRunning ? (
+                                      <span className="text-[10.5px] font-mono tabular text-[var(--warning-text)]">
+                                        <LiveElapsed startTs={liveBgJob?.started_ms || b.startedAt || Date.now()} />
+                                      </span>
+                                    ) : dur ? (
                                       <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)]">
                                         {dur}
                                       </span>
-                                    )}
+                                    ) : null}
                                     <Badge tone={badgeTone}>{badgeText}</Badge>
                                   </span>
                                 </>
@@ -375,16 +398,18 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                           </div>
 
                           <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
-                            <button
-                              type="button"
-                              disabled={streaming}
-                              onClick={() => regenerateFromAssistant(idx)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
-                              title="Bu yanıtı yeniden üret"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              Tekrarla
-                            </button>
+                            {messages.slice(0, idx).some((x) => x.role === "user") && (
+                              <button
+                                type="button"
+                                disabled={streaming}
+                                onClick={() => regenerateFromAssistant(idx)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+                                title="Bu yanıtı yeniden üret"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Tekrarla
+                              </button>
+                            )}
                             {extractPlainText(m) && <CopyBtn text={extractPlainText(m)} />}
                           </div>
                         </div>

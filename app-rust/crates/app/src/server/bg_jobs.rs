@@ -13,25 +13,71 @@ struct BgJob {
     cwd: String,
     pid: u32,
     started_ms: i64,
+    session_id: Option<String>,
+    recall_notified: Mutex<bool>,
     finished_ms: Mutex<Option<i64>>,
     status: Mutex<String>,
     exit_code: Mutex<Option<i32>>,
-    output: Mutex<String>,
+    output: Arc<Mutex<String>>,
     child: Mutex<Option<Child>>,
 }
 
 static BG_JOBS: OnceLock<Mutex<HashMap<String, Arc<BgJob>>>> = OnceLock::new();
+static BG_RECALLS: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
 static BG_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+static BG_RECALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn bg_telemetry_snapshot() -> (usize, u64, Vec<Value>) {
+    let jobs: Vec<Arc<BgJob>> = jobs_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let mut running = 0usize;
+    let mut list = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        refresh_job_status(&j);
+        let st = j.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if st == "running" {
+            running += 1;
+        }
+        let exit_code = *j.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        let end_ms = j
+            .finished_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(now_ms);
+        let elapsed_ms = end_ms.saturating_sub(j.started_ms).max(0);
+        list.push(json!({
+            "job_id": j.id,
+            "status": st,
+            "started_ms": j.started_ms,
+            "elapsed_ms": elapsed_ms,
+            "exit_code": exit_code
+        }));
+    }
+    (running, BG_RECALL_SEQ.load(Ordering::Relaxed), list)
+}
 
 fn jobs_map() -> &'static Mutex<HashMap<String, Arc<BgJob>>> {
     BG_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn append_job_output(job: &BgJob, chunk: &str) {
+fn recalls_map() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    BG_RECALLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn take_pending_bg_recalls(sid: &str) -> Vec<String> {
+    let mut map = recalls_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(sid).unwrap_or_default()
+}
+
+pub(super) fn append_shared_output(buf: &Arc<Mutex<String>>, chunk: &str) {
     if chunk.is_empty() {
         return;
     }
-    let mut out = job.output.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = buf.lock().unwrap_or_else(|e| e.into_inner());
     out.push_str(chunk);
     if out.len() > MAX_BG_OUTPUT_BYTES {
         let mut cut = out.len() - MAX_BG_OUTPUT_BYTES;
@@ -40,6 +86,10 @@ fn append_job_output(job: &BgJob, chunk: &str) {
         }
         out.drain(..cut);
     }
+}
+
+fn append_job_output(job: &BgJob, chunk: &str) {
+    append_shared_output(&job.output, chunk);
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, job: Arc<BgJob>, is_stderr: bool) {
@@ -122,7 +172,138 @@ fn prune_finished_jobs(map: &mut HashMap<String, Arc<BgJob>>) {
     }
 }
 
+fn spawn_completion_watcher(job: Arc<BgJob>, state_opt: Option<Arc<AppState>>) {
+    let Some(sid) = job.session_id.clone() else { return };
+    let Some(state) = state_opt else { return };
+    std::thread::spawn(move || {
+        loop {
+            refresh_job_status(&job);
+            let st = job.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if st != "running" {
+                if st == "killed" {
+                    return;
+                }
+                let mut notified = job.recall_notified.lock().unwrap_or_else(|e| e.into_inner());
+                if *notified {
+                    return;
+                }
+                *notified = true;
+                drop(notified);
+
+                std::thread::sleep(Duration::from_millis(120));
+                let exit_code = *job.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+                let end_ms = job
+                    .finished_ms
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(now_ms);
+                let elapsed_ms = end_ms.saturating_sub(job.started_ms).max(0);
+                let raw_out = job.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let tail = tail_utf8_chars(raw_out.trim_end(), 4000);
+                let recall_msg = format!(
+                    "[Arka Plan İşi Tamamlandı: {}] durum={}, çıkış={:?}, süre={}ms\nKomut: {}\nÇıktı:\n{}",
+                    job.id, st, exit_code, elapsed_ms, job.command, tail
+                );
+
+                let is_streaming_now = state
+                    .active_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&sid)
+                    .map(|j| j.inner.lock().map(|g| !g.done).unwrap_or(false))
+                    .unwrap_or(false);
+
+                if is_streaming_now {
+                    let mut rmap = recalls_map().lock().unwrap_or_else(|e| e.into_inner());
+                    rmap.entry(sid).or_default().push(recall_msg);
+                    BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let url = format!(
+                        "http://127.0.0.1:{}/api/sessions/{}/send",
+                        state.paths.web_port, sid
+                    );
+                    let http = state.http.clone();
+                    let payload = json!({
+                        "content": recall_msg,
+                        "web_enabled": false,
+                        "reasoning_effort": "low"
+                    });
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = http.post(&url).json(&payload).send().await;
+                        });
+                    } else if let Ok(rt) = tokio::runtime::Runtime::new() {
+                        rt.block_on(async move {
+                            let _ = http.post(&url).json(&payload).send().await;
+                        });
+                    }
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+pub(super) fn promote_child_to_bg_job(
+    state_opt: Option<&Arc<AppState>>,
+    sid: Option<&str>,
+    cmd_str: &str,
+    cwd: &Path,
+    child: Child,
+    shared_output: Arc<Mutex<String>>,
+    started_ms: i64,
+) -> (String, u32) {
+    let pid = child.id();
+    let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("job_{seq}");
+    let job = Arc::new(BgJob {
+        id: job_id.clone(),
+        command: cmd_str.to_string(),
+        cwd: cwd.display().to_string(),
+        pid,
+        started_ms,
+        session_id: sid.map(String::from),
+        recall_notified: Mutex::new(false),
+        finished_ms: Mutex::new(None),
+        status: Mutex::new("running".to_string()),
+        exit_code: Mutex::new(None),
+        output: shared_output,
+        child: Mutex::new(Some(child)),
+    });
+    // Pipe okuyucuları zaten başlatılmış olabilir; yoksa al ve bağla
+    {
+        let mut cg = job.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ch) = cg.as_mut() {
+            if let Some(out_r) = ch.stdout.take() {
+                spawn_pipe_reader(out_r, job.clone(), false);
+            }
+            if let Some(err_r) = ch.stderr.take() {
+                spawn_pipe_reader(err_r, job.clone(), true);
+            }
+        }
+    }
+    let mut map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
+    prune_finished_jobs(&mut map);
+    map.insert(job_id.clone(), job.clone());
+    drop(map);
+    spawn_completion_watcher(job, state_opt.cloned());
+    (job_id, pid)
+}
+
 pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
+    try_exec_bg_job_tool_with_ctx(None, Some(state), None, name, args)
+}
+
+pub(super) fn try_exec_bg_job_tool_with_ctx(
+    state_arc: Option<&Arc<AppState>>,
+    state_ref: Option<&AppState>,
+    sid: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    let state = state_arc.map(|a| a.as_ref()).or(state_ref)?;
     match name {
         "run_background_job" => {
             let cmd_str = args
@@ -182,10 +363,12 @@ pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -
                         cwd: cwd.display().to_string(),
                         pid,
                         started_ms: now_ms(),
+                        session_id: sid.map(String::from),
+                        recall_notified: Mutex::new(false),
                         finished_ms: Mutex::new(None),
                         status: Mutex::new("running".to_string()),
                         exit_code: Mutex::new(None),
-                        output: Mutex::new(String::new()),
+                        output: Arc::new(Mutex::new(String::new())),
                         child: Mutex::new(Some(child)),
                     });
                     if let Some(out_r) = stdout_pipe {
@@ -196,13 +379,16 @@ pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -
                     }
                     let mut map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
                     prune_finished_jobs(&mut map);
-                    map.insert(job_id.clone(), job);
+                    map.insert(job_id.clone(), job.clone());
+                    drop(map);
+                    spawn_completion_watcher(job, state_arc.cloned());
                     Some(
                         json!({
                             "ok": true,
                             "job_id": job_id,
                             "pid": pid,
                             "status": "running",
+                            "recall": sid.is_some(),
                             "cwd": cwd.display().to_string(),
                             "command": cmd_str
                         })

@@ -33,13 +33,16 @@ export function useChatCommands({
         if (!activeSessionRef || activeSessionRef.current === targetSid) {
           await openSession(targetSid);
         }
+        loadSessions?.();
       } else if (res?.ok && res.reason) {
         toast(res.reason, "info");
       } else {
         toast(res?.error || "Bağlam sıkıştırılamadı.", "err");
       }
+      return res;
     } catch (e) {
       toast(`Sıkıştırma hatası: ${e.message}`, "err");
+      return { ok: false, compacted: false, error: e.message };
     } finally {
       setCompacting(false);
     }

@@ -134,34 +134,16 @@ export function createApplyEventBatch({
             second: "2-digit",
           });
           const tNow = turnRef.current;
-          let finalReadSpeed = tNow.readSpeed || 0;
-          let finalWriteSpeed = tNow.writeSpeed || 0;
-          if (tNow.metricsStart && tNow.metricsLast) {
-            if (!tNow.readFromLogMetrics) {
-              const dpTok = tNow.metricsLast.pTok - tNow.metricsStart.pTok;
-              const dpSec = tNow.metricsLast.pSec - tNow.metricsStart.pSec;
-              if (dpTok > 0 && dpSec >= 0.05) {
-                const rSpd = dpTok / dpSec;
-                if (rSpd > 0 && rSpd < 50000) finalReadSpeed = rSpd;
-              }
-            }
-            if (!tNow.writeFromLogMetrics) {
-              const dgTok = tNow.metricsLast.gTok - tNow.metricsStart.gTok;
-              const dgSec = tNow.metricsLast.gSec - tNow.metricsStart.gSec;
-              if (dgTok > 0 && dgSec >= 0.05) {
-                const wSpd = dgTok / dgSec;
-                if (wSpd > 0 && wSpd < 2000) finalWriteSpeed = wSpd;
-              }
-            }
-          }
+          const finalReadSpeed = tNow.readSpeed || 0;
+          const finalWriteSpeed = tNow.writeSpeed || 0;
           meta = {
             ...meta,
             durMs,
             writeMs,
             readMs,
             saat,
-            measuredReadSpeed: finalReadSpeed,
-            measuredWriteSpeed: finalWriteSpeed,
+            measuredReadSpeed: meta.measuredReadSpeed > 0 ? meta.measuredReadSpeed : finalReadSpeed,
+            measuredWriteSpeed: meta.measuredWriteSpeed > 0 ? meta.measuredWriteSpeed : finalWriteSpeed,
             status: ev.reason === "user_cancelled" ? "İptal" : "Tamamlandı",
           };
           Object.assign(turnMeta, meta);
@@ -176,6 +158,8 @@ export function createApplyEventBatch({
           const u = ev.usage || {};
           const lm = u.last_message || {};
           const ctxLen = u.context_length || u.input_tokens || 0;
+          const uReadTps = Number(u.prompt_tps || 0);
+          const uWriteTps = Number(u.decode_tps || 0);
           meta = {
             ...meta,
             inputTokens: u.input_tokens || 0,
@@ -183,6 +167,8 @@ export function createApplyEventBatch({
             contextLen: ctxLen,
             contextLimit: u.context_limit || 0,
             cachedInput: lm.cached_input_tokens || 0,
+            ...(uReadTps > 0 ? { measuredReadSpeed: uReadTps, readFromStrata: true } : {}),
+            ...(uWriteTps > 0 ? { measuredWriteSpeed: uWriteTps, writeFromStrata: true } : {}),
           };
           Object.assign(turnMeta, meta);
           if (ctxLen > 0) nextCtxLen = ctxLen;

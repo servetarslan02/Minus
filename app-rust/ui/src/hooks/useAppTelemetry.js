@@ -50,15 +50,19 @@ export function useAppTelemetry({
   };
 
   const wakeSlotsPollRef = useRef(null);
+  const bgRunningRef = useRef(0);
+  const lastRecallSeqRef = useRef(null);
+  const reattachInFlightRef = useRef(false);
 
-  // Tek merkezi /api/slots poller'ı (akışta 250ms, boştayken 5sn adaptif; akış başlayınca anında uyanır)
+  // Tek merkezi /api/slots poller'ı (akışta 250ms, arka plan işi varken 500ms, boştayken 5sn)
   useEffect(() => {
     let alive = true;
     let timer = null;
     const schedule = () => {
       if (!alive) return;
       if (timer) clearTimeout(timer);
-      timer = setTimeout(poll, streamingRef.current ? 250 : 5000);
+      const delay = streamingRef.current ? 250 : bgRunningRef.current > 0 ? 500 : 5000;
+      timer = setTimeout(poll, delay);
     };
     const poll = async () => {
       if (!alive) return;
@@ -82,7 +86,10 @@ export function useAppTelemetry({
           prev.n_prompt_tokens_processed === d.n_prompt_tokens_processed &&
           prev.n_decoded === d.n_decoded &&
           prev.strata_live?.prompt_done === d.strata_live?.prompt_done &&
-          prev.strata_last?.hit_rate === d.strata_last?.hit_rate
+          prev.strata_last?.hit_rate === d.strata_last?.hit_rate &&
+          prev.bg_jobs_running === d.bg_jobs_running &&
+          prev.bg_recall_seq === d.bg_recall_seq &&
+          JSON.stringify(prev.bg_jobs || []) === JSON.stringify(d.bg_jobs || [])
             ? prev
             : d
         );
@@ -91,6 +98,24 @@ export function useAppTelemetry({
           turnRef.current.lastStrataId = d.strata_last.id;
         }
         const sidNow = activeSessionRef?.current;
+        bgRunningRef.current = Number(d.bg_jobs_running || 0);
+        const recallSeq = Number(d.bg_recall_seq || 0);
+        const prevRecallSeq = lastRecallSeqRef.current;
+        lastRecallSeqRef.current = recallSeq;
+        const activeSids = Array.isArray(d.active_stream_sessions) ? d.active_stream_sessions : [];
+        if (
+          !streamingRef.current &&
+          !reattachInFlightRef.current &&
+          sidNow &&
+          (activeSids.includes(sidNow) || (prevRecallSeq !== null && recallSeq > prevRecallSeq))
+        ) {
+          reattachInFlightRef.current = true;
+          Promise.resolve(openSession?.(sidNow)).finally(() => {
+            setTimeout(() => {
+              reattachInFlightRef.current = false;
+            }, 600);
+          });
+        }
         const liveCtxNow =
           Number(d.n_past || 0) > 0
             ? Number(d.n_past || 0)
@@ -138,16 +163,16 @@ export function useAppTelemetry({
         let gotExactWrite = false;
 
         const isStrata = d.backend === "strata";
-        // Strata doğrudan kendi canlı/kesin hızını verir; EMA/delta ile bozmadan birebir al.
+        // Strata veya aktif motorun kendi hızını birebir al (ekstra EMA/delta karmaşası yok).
         if (lm) {
           const lr = Number(lm.read_tps || 0);
           const lw = Number(lm.write_tps || 0);
-          if (lr > 0 && lr < 50000) {
+          if (lr >= 0 && lr < 50000) {
             t.readSpeed = lr;
             t.readFromLogMetrics = true;
             gotExactRead = true;
           }
-          if (lw > 0 && lw < 2000) {
+          if (lw >= 0 && lw < 20000) {
             t.writeSpeed = lw;
             t.writeFromLogMetrics = true;
             gotExactWrite = true;
@@ -160,7 +185,7 @@ export function useAppTelemetry({
           gotExactWrite = true;
         }
 
-        if (m && !isStrata) {
+        if (m && !isStrata && (!gotExactRead || !gotExactWrite)) {
           const curM = {
             pTok: m.prompt_tokens_total || 0,
             pSec: m.prompt_seconds_total || 0,

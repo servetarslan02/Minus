@@ -298,13 +298,27 @@ pub(super) async fn api_compact_session(
         }));
     }
 
-    let split_idx = rows.len() - keep_recent;
-    let older = &rows[..split_idx];
-    let first_kept_pos = rows[split_idx].0;
+    let Some(plan) = plan_compact_split(&rows, keep_recent) else {
+        return Json(json!({
+            "ok": true,
+            "compacted": false,
+            "reason": format!("Sıkıştırılacak yeterli eski öğe yok ({} öğe).", rows.len())
+        }));
+    };
+    let (older_indices, kept_start_idx, preserved_user_idx) = match plan {
+        CompactPlan::SplitAt(idx) => ((0..idx).collect::<Vec<_>>(), idx, None),
+        CompactPlan::PreserveUser { user_idx, target } => (
+            (0..target).filter(|&i| i != user_idx).collect::<Vec<_>>(),
+            target,
+            Some(user_idx),
+        ),
+    };
+    let first_kept_pos = rows[kept_start_idx].0;
+    let preserved_user_pos = preserved_user_idx.map(|i| rows[i].0);
 
     let mut older_msgs: Vec<Value> = Vec::new();
-    for (_, raw) in older {
-        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+    for &idx in &older_indices {
+        if let Ok(v) = serde_json::from_str::<Value>(&rows[idx].1) {
             let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
             let content = extract_message_content_text(&v);
             if (role == "user" || role == "assistant") && !content.trim().is_empty() {
@@ -331,45 +345,74 @@ pub(super) async fn api_compact_session(
         generate_summary_via_llm(&state.http, &llm_base, model_opt.as_deref(), &older_msgs, max_chars).await;
     let summary_text = format!("[Bağlam Sıkıştırma Özeti]\n\n{summary}");
     let summary_msg = json!({ "role": "assistant", "content": summary_text });
-    let summary_pos = (first_kept_pos - 1).max(0);
     let est_tok = estimate_tokens(&summary_text);
-
-    let write_res = with_db_write(&state.paths.session_db, |conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM session_items WHERE session_id = ?1 AND position < ?2",
-            params![sid, first_kept_pos],
-        )?;
-        // Shift if summary_pos collides (e.g. first_kept_pos == 0)
-        if first_kept_pos <= 0 {
-            tx.execute(
-                "UPDATE session_items SET position = position + 1 WHERE session_id = ?1",
-                params![sid],
-            )?;
+    let mut measure_rows: Vec<&(i64, String)> = Vec::new();
+    if let Some(u_idx) = preserved_user_idx {
+        measure_rows.push(&rows[u_idx]);
+    }
+    let summary_row_pair = (0i64, summary_msg.to_string());
+    measure_rows.push(&summary_row_pair);
+    for r in &rows[kept_start_idx..] {
+        measure_rows.push(r);
+    }
+    let measure_msgs = build_measure_messages(&measure_rows);
+    let (new_context_len, token_source) = match measure_messages_tokens_via_llm(
+        &state.http,
+        &llm_base,
+        model_opt.as_deref(),
+        &measure_msgs,
+    )
+    .await
+    {
+        Some(real_tok) => (
+            real_tok,
+            if port_open(state.paths.strata_port) {
+                "strata"
+            } else {
+                "llama"
+            },
+        ),
+        None => {
+            let kept_tokens: usize = rows[kept_start_idx..]
+                .iter()
+                .chain(preserved_user_idx.map(|i| &rows[i]))
+                .map(|(_, raw)| {
+                    serde_json::from_str::<Value>(raw)
+                        .ok()
+                        .map(|v| estimate_tokens(&extract_message_content_text(&v)) + 8)
+                        .unwrap_or(0)
+                })
+                .sum();
+            ((est_tok + kept_tokens + 8) as u64, "estimate")
         }
-        tx.execute(
-            "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, '')",
-            params![
-                sid,
-                summary_pos,
-                agent_name,
-                summary_msg.to_string(),
-                summary,
-                active_model
-            ],
-        )?;
-        tx.commit()
-    });
+    };
+
+    let write_res = apply_compacted_summary_tx(
+        &state.paths.session_db,
+        &sid,
+        &agent_name,
+        &active_model,
+        &summary_msg.to_string(),
+        &summary,
+        first_kept_pos,
+        preserved_user_pos,
+    );
+
+    if write_res.is_ok() {
+        persist_session_context_len(&state, &sid, new_context_len);
+    }
 
     match write_res {
         Ok(()) => Json(json!({
             "ok": true,
             "compacted": true,
-            "removed_items": older.len(),
-            "kept_items": keep_recent,
+            "removed_items": older_indices.len(),
+            "kept_items": rows.len() - older_indices.len(),
             "source": source,
             "summary": summary,
-            "summary_tokens": est_tok
+            "summary_tokens": est_tok,
+            "new_context_len": new_context_len,
+            "token_source": token_source
         })),
         Err(e) => Json(json!({ "ok": false, "compacted": false, "error": e })),
     }
@@ -388,53 +431,45 @@ pub(super) fn persist_compacted_summary_to_db(
     if !session_db.exists() || summary.trim().is_empty() {
         return Ok(0);
     }
-    let rows: Vec<i64> = {
+    let rows: Vec<(i64, String)> = {
         let conn = open_sqlite_ro(session_db).map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT position FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position ASC",
+                "SELECT position, message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position ASC",
             )
             .map_err(|e| e.to_string())?;
-        stmt.query_map(params![sid], |r| r.get::<_, i64>(0))
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect()
+        stmt.query_map(params![sid], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect()
     };
     if rows.len() <= keep_recent {
         return Ok(0);
     }
-    let split_idx = rows.len() - keep_recent;
-    let first_kept_pos = rows[split_idx];
+    let Some(plan) = plan_compact_split(&rows, keep_recent) else {
+        return Ok(0);
+    };
+    let (kept_start_idx, preserved_user_pos, removed_count) = match plan {
+        CompactPlan::SplitAt(idx) => (idx, None, idx),
+        CompactPlan::PreserveUser { user_idx, target } => (target, Some(rows[user_idx].0), target - 1),
+    };
+    let first_kept_pos = rows[kept_start_idx].0;
     let summary_text = format!("[Otomatik Bağlam Sıkıştırma Özeti]\n\n{summary}");
     let summary_msg = json!({ "role": "assistant", "content": summary_text });
-    let summary_pos = (first_kept_pos - 1).max(0);
 
-    with_db_write(session_db, |conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM session_items WHERE session_id = ?1 AND position < ?2",
-            params![sid, first_kept_pos],
-        )?;
-        if first_kept_pos <= 0 {
-            tx.execute(
-                "UPDATE session_items SET position = position + 1 WHERE session_id = ?1",
-                params![sid],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, '')",
-            params![
-                sid,
-                summary_pos,
-                agent_name,
-                summary_msg.to_string(),
-                summary,
-                active_model
-            ],
-        )?;
-        tx.commit()
-    })?;
-    Ok(split_idx)
+    apply_compacted_summary_tx(
+        session_db,
+        sid,
+        agent_name,
+        active_model,
+        &summary_msg.to_string(),
+        summary,
+        first_kept_pos,
+        preserved_user_pos,
+    )?;
+    Ok(removed_count)
 }
 
 pub(super) async fn api_sessions_compact_preview(
@@ -463,11 +498,300 @@ pub(super) async fn api_sessions_compact_preview(
         .filter(|s| !s.is_empty())
         .or_else(|| if active_model.is_empty() { None } else { Some(active_model) });
     let (summary, source) = generate_summary_via_llm(&state.http, &llm_base, model_opt.as_deref(), &messages, max_chars).await;
+    let preview_msgs = [json!({ "role": "assistant", "content": &summary })];
+    let (tok_count, token_source) = match measure_messages_tokens_via_llm(
+        &state.http,
+        &llm_base,
+        model_opt.as_deref(),
+        &preview_msgs,
+    )
+    .await
+    {
+        Some(real_tok) => (
+            real_tok,
+            if port_open(state.paths.strata_port) {
+                "strata"
+            } else {
+                "llama"
+            },
+        ),
+        None => (estimate_tokens(&summary) as u64, "estimate"),
+    };
     Json(json!({
         "ok": true,
         "summary": summary,
         "source": source,
-        "estimated_tokens": estimate_tokens(&summary)
+        "estimated_tokens": tok_count,
+        "token_source": token_source
     }))
+}
+
+fn build_measure_messages(rows: &[&(i64, String)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen_tool_call_ids = std::collections::HashSet::<String>::new();
+    for (_, raw) in rows {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
+        let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        let content = extract_message_content_text(&v);
+        match role {
+            "user" => {
+                out.push(json!({ "role": "user", "content": content }));
+            }
+            "assistant" => {
+                let mut msg = json!({ "role": "assistant", "content": content });
+                if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    if !tcs.is_empty() {
+                        for tc in tcs {
+                            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                                seen_tool_call_ids.insert(id.to_string());
+                            }
+                        }
+                        msg["tool_calls"] = Value::Array(tcs.clone());
+                    }
+                }
+                out.push(msg);
+            }
+            "tool" => {
+                let tcid = v.get("tool_call_id").and_then(|x| x.as_str()).unwrap_or("");
+                if !tcid.is_empty() && seen_tool_call_ids.contains(tcid) {
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tcid,
+                        "content": content
+                    }));
+                } else if !content.trim().is_empty() {
+                    out.push(json!({ "role": "assistant", "content": content }));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+async fn measure_messages_tokens_via_llm(
+    http: &reqwest::Client,
+    llm_base: &str,
+    model_opt: Option<&str>,
+    messages: &[Value],
+) -> Option<u64> {
+    if messages.is_empty() {
+        return Some(0);
+    }
+    let mut payload = json!({
+        "messages": messages,
+        "max_tokens": 1,
+        "stream": false,
+        "temperature": 0.0
+    });
+    if let Some(m) = model_opt.filter(|s| !s.trim().is_empty()) {
+        payload["model"] = json!(m);
+    }
+    let url = format!("{}/v1/chat/completions", llm_base.trim_end_matches('/'));
+    let resp = http
+        .post(&url)
+        .json(&payload)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    body.pointer("/usage/prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompactPlan {
+    SplitAt(usize),
+    PreserveUser { user_idx: usize, target: usize },
+}
+
+fn is_user_message_json(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("role").and_then(|x| x.as_str()).map(|r| r == "user"))
+        .unwrap_or(false)
+}
+
+/// Sıkıştırma sınırını en yakın `user` mesajına hizalar; tek aktif kullanıcı turunda ise
+/// kullanıcı mesajını koruyup aradaki araç/asistan adımlarını sıkıştırır.
+fn plan_compact_split(rows: &[(i64, String)], keep_recent: usize) -> Option<CompactPlan> {
+    if rows.len() <= keep_recent || keep_recent == 0 {
+        return None;
+    }
+    let target = rows.len() - keep_recent;
+    if target > 0 && is_user_message_json(&rows[target].1) {
+        if (0..target).any(|j| is_user_message_json(&rows[j].1)) {
+            return Some(CompactPlan::SplitAt(target));
+        }
+    }
+    if let Some(prev_user) = (1..=target).rev().find(|&i| is_user_message_json(&rows[i].1)) {
+        if (0..prev_user).any(|j| is_user_message_json(&rows[j].1)) {
+            return Some(CompactPlan::SplitAt(prev_user));
+        }
+        if target > 1 || prev_user > 0 {
+            return Some(CompactPlan::PreserveUser {
+                user_idx: prev_user,
+                target,
+            });
+        }
+        return None;
+    }
+    if let Some(next_user) = ((target + 1)..rows.len()).find(|&i| is_user_message_json(&rows[i].1)) {
+        return Some(CompactPlan::SplitAt(next_user));
+    }
+    if is_user_message_json(&rows[0].1) {
+        return if target > 1 {
+            Some(CompactPlan::PreserveUser { user_idx: 0, target })
+        } else {
+            None
+        };
+    }
+    Some(CompactPlan::SplitAt(target))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_compacted_summary_tx(
+    session_db: &Path,
+    sid: &str,
+    agent_name: &str,
+    active_model: &str,
+    summary_msg_json: &str,
+    summary_text: &str,
+    first_kept_pos: i64,
+    preserved_user_pos: Option<i64>,
+) -> Result<(), String> {
+    with_db_write(session_db, |conn| {
+        let tx = conn.transaction()?;
+        if let Some(u_pos) = preserved_user_pos {
+            tx.execute(
+                "DELETE FROM session_items WHERE session_id = ?1 AND position < ?2 AND position != ?3",
+                params![sid, first_kept_pos, u_pos],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM session_items WHERE session_id = ?1 AND position < ?2",
+                params![sid, first_kept_pos],
+            )?;
+        }
+        tx.execute(
+            "UPDATE session_items SET usage_json = '' WHERE session_id = ?1 AND position >= ?2",
+            params![sid, first_kept_pos],
+        )?;
+        let summary_pos = if let Some(u_pos) = preserved_user_pos {
+            if first_kept_pos - 1 > u_pos {
+                first_kept_pos - 1
+            } else {
+                tx.execute(
+                    "UPDATE session_items SET position = position + 1 WHERE session_id = ?1 AND position >= ?2",
+                    params![sid, first_kept_pos],
+                )?;
+                u_pos + 1
+            }
+        } else if first_kept_pos <= 0 {
+            tx.execute(
+                "UPDATE session_items SET position = position + 1 WHERE session_id = ?1",
+                params![sid],
+            )?;
+            0
+        } else {
+            first_kept_pos - 1
+        };
+        tx.execute(
+            "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, '')",
+            params![
+                sid,
+                summary_pos,
+                agent_name,
+                summary_msg_json,
+                summary_text,
+                active_model
+            ],
+        )?;
+        tx.commit()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_compact_split, CompactPlan};
+
+    fn row(pos: i64, role: &str) -> (i64, String) {
+        (pos, format!(r#"{{"role":"{role}","content":"x"}}"#))
+    }
+
+    #[test]
+    fn compact_split_aligns_backward_to_user_turn() {
+        let rows = vec![
+            row(0, "user"),
+            row(1, "assistant"),
+            row(2, "user"),
+            row(3, "assistant"),
+            row(4, "tool"),
+            row(5, "assistant"),
+            row(6, "tool"),
+            row(7, "assistant"),
+            row(8, "assistant"),
+        ];
+        assert_eq!(plan_compact_split(&rows, 6), Some(CompactPlan::SplitAt(2)));
+    }
+
+    #[test]
+    fn compact_split_preserves_single_active_user_and_compacts_tool_bloat() {
+        let rows = vec![
+            row(0, "user"),
+            row(1, "assistant"),
+            row(2, "tool"),
+            row(3, "assistant"),
+            row(4, "tool"),
+            row(5, "assistant"),
+            row(6, "tool"),
+            row(7, "assistant"),
+            row(8, "assistant"),
+        ];
+        assert_eq!(
+            plan_compact_split(&rows, 6),
+            Some(CompactPlan::PreserveUser { user_idx: 0, target: 3 })
+        );
+    }
+
+    #[test]
+    fn compact_split_preserves_only_user_after_old_summary() {
+        let rows = vec![
+            row(0, "assistant"),
+            row(1, "user"),
+            row(2, "assistant"),
+            row(3, "tool"),
+            row(4, "assistant"),
+            row(5, "tool"),
+            row(6, "assistant"),
+            row(7, "tool"),
+            row(8, "assistant"),
+            row(9, "assistant"),
+        ];
+        assert_eq!(
+            plan_compact_split(&rows, 6),
+            Some(CompactPlan::PreserveUser { user_idx: 1, target: 4 })
+        );
+    }
+
+    #[test]
+    fn compact_split_aligns_forward_when_no_prior_user_after_zero() {
+        let rows = vec![
+            row(0, "user"),
+            row(1, "assistant"),
+            row(2, "tool"),
+            row(3, "assistant"),
+            row(4, "tool"),
+            row(5, "assistant"),
+            row(6, "user"),
+            row(7, "assistant"),
+        ];
+        assert_eq!(plan_compact_split(&rows, 6), Some(CompactPlan::SplitAt(6)));
+    }
 }
 

@@ -187,39 +187,21 @@ export function useChatStream({
           second: "2-digit",
         });
       }
-      if (!turnMeta.measuredReadSpeed) {
-        let fr = tNow.readSpeed || 0;
-        if (!tNow.readFromLogMetrics && tNow.metricsStart && tNow.metricsLast) {
-          const dpTok = tNow.metricsLast.pTok - tNow.metricsStart.pTok;
-          const dpSec = tNow.metricsLast.pSec - tNow.metricsStart.pSec;
-          if (dpTok > 0 && dpSec >= 0.05) {
-            const rSpd = dpTok / dpSec;
-            if (rSpd > 0 && rSpd < 50000) fr = rSpd;
-          }
-        }
-        if (fr > 0 && fr < 50000) turnMeta.measuredReadSpeed = fr;
+      if (!turnMeta.measuredReadSpeed && tNow.readSpeed > 0 && tNow.readSpeed < 50000) {
+        turnMeta.measuredReadSpeed = tNow.readSpeed;
       }
-      if (!turnMeta.measuredWriteSpeed) {
-        let fw = tNow.writeSpeed || 0;
-        if (!tNow.writeFromLogMetrics && tNow.metricsStart && tNow.metricsLast) {
-          const dgTok = tNow.metricsLast.gTok - tNow.metricsStart.gTok;
-          const dgSec = tNow.metricsLast.gSec - tNow.metricsStart.gSec;
-          if (dgTok > 0 && dgSec >= 0.05) {
-            const wSpd = dgTok / dgSec;
-            if (wSpd > 0 && wSpd < 2000) fw = wSpd;
-          }
-        }
-        if (fw > 0 && fw < 2000) turnMeta.measuredWriteSpeed = fw;
+      if (!turnMeta.measuredWriteSpeed && tNow.writeSpeed > 0 && tNow.writeSpeed < 20000) {
+        turnMeta.measuredWriteSpeed = tNow.writeSpeed;
       }
       if (!turnMeta.status) {
         turnMeta.status = "Tamamlandı";
       }
-      // Akış bittiği anda önbelleği atlayarak (?fresh=1) Strata'nın bu tura ait kesinleşmiş `last` değerini birebir oku.
+      // Yalnızca token_usage ile Strata hızı gelmediyse /api/slots?fresh=1 yedeğine bak.
       const isSteeringNow = Boolean(pendingSteerRef.current && pendingSteerRef.current.sid === sid);
-      if (!isSteeringNow) {
+      if (!isSteeringNow && (!turnMeta.readFromStrata || !turnMeta.writeFromStrata)) {
         try {
           let sd = null;
-          for (let attempt = 0; attempt < 5; attempt++) {
+          for (let attempt = 0; attempt < 6; attempt++) {
             const sr = await fetch("/api/slots?fresh=1", { headers: getAuthHeaders() });
             if (!sr.ok) break;
             sd = await sr.json();
@@ -232,13 +214,15 @@ export function useChatStream({
           if (sl?.id !== undefined && sl?.id !== null) {
             turnRef.current.lastStrataId = sl.id;
           }
-          const exactRead = Number(sl?.prefill_tok_s || sd?.log_metrics?.read_tps || 0);
-          const exactWrite = Number(sl?.decode_tok_s || sd?.log_metrics?.write_tps || 0);
-          if (exactRead > 0 && exactRead < 50000) {
+          const exactRead = Number(sl?.prefill_tok_s || 0);
+          const exactWrite = Number(sl?.decode_tok_s || 0);
+          if (!turnMeta.readFromStrata && exactRead > 0 && exactRead < 50000) {
             turnMeta.measuredReadSpeed = exactRead;
+            turnMeta.readFromStrata = true;
           }
-          if (exactWrite > 0 && exactWrite < 2000) {
+          if (!turnMeta.writeFromStrata && exactWrite > 0 && exactWrite < 20000) {
             turnMeta.measuredWriteSpeed = exactWrite;
+            turnMeta.writeFromStrata = true;
           }
         } catch {
           /* yoksay */

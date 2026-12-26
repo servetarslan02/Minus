@@ -2820,7 +2820,11 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
         }
     }
     expected_skills.sort();
-    assert_eq!(expected_skills.len(), 17, "Gerçek diskteki 17 skill'in tamamı kopyalanmalı: {expected_skills:?}");
+    assert!(
+        expected_skills.len() >= 28,
+        "Gerçek diskteki en az 28 skill'in tamamı kopyalanmalı (bulunan {}): {expected_skills:?}",
+        expected_skills.len()
+    );
 
     // Sahte yerel LLM (spawn_subagent doğrulaması için) + yerel web sayfası (web_fetch_content doğrulaması için)
     let mock_http = Router::new()

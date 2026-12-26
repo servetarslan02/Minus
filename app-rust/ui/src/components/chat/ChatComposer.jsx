@@ -276,6 +276,7 @@ export default function ChatComposer({ ctx }) {
                     slots={slots}
                     sessionCtx={currentSessionCtx}
                     maxCtx={activeCtx}
+                    cloudActive={Boolean(ctx?.status?.active?.cloud_provider)}
                     messages={messages}
                     cachedTokens={liveMetrics.cached || 0}
                     onCompact={runCompactSession}
