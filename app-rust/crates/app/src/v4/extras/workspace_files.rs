@@ -184,7 +184,7 @@ pub async fn api_workspace_file_read(
     Json(res)
 }
 
-pub(super) fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
     let cleaned: Vec<u8> = input
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())

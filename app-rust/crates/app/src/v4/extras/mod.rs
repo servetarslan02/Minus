@@ -32,4 +32,4 @@ pub use research_battle::{
 pub use workspace_files::{
     api_chat_extract_attachment, api_workspace_file_read, api_workspace_files,
 };
-use workspace_files::decode_base64_simple;
+pub(crate) use workspace_files::decode_base64_simple;

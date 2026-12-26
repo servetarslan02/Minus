@@ -152,6 +152,8 @@ pub(super) async fn api_local_media(
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "pdf" => "application/pdf",
+        "csv" => "text/csv; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
@@ -231,6 +233,89 @@ pub(super) async fn api_local_media(
         )
             .into_response(),
     }
+}
+
+pub(super) async fn api_reveal_file(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
+    }
+    let cleaned = raw.strip_prefix("file:").map(|s| s.trim_start_matches('/')).unwrap_or(raw);
+    let candidate = std::path::PathBuf::from(cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        state.paths.root.join(candidate)
+    };
+    let Ok(canon) = std::fs::canonicalize(&resolved) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "dosya bulunamadı" }))).into_response();
+    };
+    if is_protected_windows_path(&canon) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "korumalı sistem dizini" }))).into_response();
+    }
+    let display = canon.display().to_string();
+    let clean_win = display.strip_prefix(r"\\?\").unwrap_or(&display).to_string();
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer.exe");
+        cmd.arg(format!("/select,\"{clean_win}\""));
+        match cmd.spawn() {
+            Ok(_) => return Json(json!({ "ok": true, "path": clean_win })).into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        }
+    }
+    #[cfg(not(windows))]
+    Json(json!({ "ok": true, "path": clean_win })).into_response()
+}
+
+pub(super) async fn api_upload_drop(
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_name = body.get("filename").and_then(|v| v.as_str()).unwrap_or("dosya.bin").trim();
+    let b64_raw = body.get("content_base64").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if b64_raw.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "content_base64 boş" }))).into_response();
+    }
+    let b64_clean = b64_raw.split_once(',').map(|(_, d)| d).unwrap_or(b64_raw);
+    let Ok(bytes) = crate::v4::extras::decode_base64_simple(b64_clean) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "geçersiz base64" }))).into_response();
+    };
+    if bytes.len() > 100 * 1024 * 1024 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "ok": false, "error": "dosya 100 MB sınırını aşıyor" }))).into_response();
+    }
+    let safe_name: String = std::path::Path::new(raw_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dosya.bin")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let drop_dir = std::env::temp_dir().join("minus").join("drops");
+    if let Err(e) = std::fs::create_dir_all(&drop_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response();
+    }
+    let ts = now_ms();
+    let out_name = format!("{ts}_{safe_name}");
+    let out_path = drop_dir.join(&out_name);
+    if let Err(e) = tokio::fs::write(&out_path, &bytes).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response();
+    }
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "path": out_path.display().to_string(),
+        "filename": safe_name,
+        "ext": ext,
+        "size": bytes.len()
+    }))
+    .into_response()
 }
 
 pub(super) async fn api_file_write(
