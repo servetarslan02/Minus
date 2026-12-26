@@ -261,7 +261,11 @@ pub(super) async fn api_reveal_file(
     #[cfg(windows)]
     {
         let mut cmd = Command::new("explorer.exe");
-        cmd.arg(format!("/select,\"{clean_win}\""));
+        if canon.is_dir() {
+            cmd.arg(&clean_win);
+        } else {
+            cmd.arg(format!("/select,\"{clean_win}\""));
+        }
         match cmd.spawn() {
             Ok(_) => return Json(json!({ "ok": true, "path": clean_win })).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
@@ -489,96 +493,149 @@ pub(super) async fn api_workspace_symbols(
         return Json(json!({ "ok": true, "symbols": [] }));
     }
     let symbols = tokio::task::spawn_blocking(move || {
-        const SKIP_DIRS: &[&str] = &[
-            ".git", "target", "node_modules", "dist", "build", "ui-dist", "_arsiv", ".venv", "__pycache__", ".next",
-        ];
-        const EXTS: &[&str] = &["rs", "js", "jsx", "ts", "tsx", "py", "cs"];
-        let mut stack = vec![base.clone()];
-        let mut out: Vec<Value> = Vec::new();
-        let mut scanned_files = 0usize;
+        use std::sync::{Mutex, OnceLock};
+        #[derive(Clone)]
+        struct CachedSym {
+            name: String,
+            name_lower: String,
+            kind: &'static str,
+            rel: String,
+            rel_lower: String,
+            path: String,
+            line: usize,
+            preview: String,
+        }
+        static SYM_CACHE: OnceLock<Mutex<HashMap<PathBuf, (i64, Vec<CachedSym>)>>> = OnceLock::new();
+        let cache = SYM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let now = now_ms();
+        let cached_all: Option<Vec<CachedSym>> = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, (ts, _)| now - *ts <= 30_000);
+            guard.get(&base).map(|(_, list)| list.clone())
+        };
 
-        while let Some(dir) = stack.pop() {
-            if out.len() >= limit || scanned_files >= 350 {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                if out.len() >= limit || scanned_files >= 350 {
+        let all_syms = if let Some(list) = cached_all {
+            list
+        } else {
+            const SKIP_DIRS: &[&str] = &[
+                ".git", "target", "node_modules", "dist", "build", "ui-dist", "_arsiv",
+                ".venv", "__pycache__", ".next", "araclar", "yedekler", "cdp-profile",
+                "Minus.exe.WebView2", "veri",
+            ];
+            const EXTS: &[&str] = &["rs", "js", "jsx", "ts", "tsx", "py", "cs"];
+            let mut stack = vec![base.clone()];
+            let mut built: Vec<CachedSym> = Vec::new();
+            let mut scanned_files = 0usize;
+
+            while let Some(dir) = stack.pop() {
+                if scanned_files >= 400 || built.len() >= 2500 {
                     break;
                 }
-                let p = entry.path();
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if p.is_dir() {
-                    if !SKIP_DIRS.iter().any(|s| fname.eq_ignore_ascii_case(s)) {
-                        stack.push(p);
-                    }
-                    continue;
-                }
-                let ext = p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-                if !EXTS.contains(&ext.as_str()) {
-                    continue;
-                }
-                scanned_files += 1;
-                let Ok(content) = std::fs::read_to_string(&p) else { continue };
-                let rel = p.strip_prefix(&base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                for (idx, line) in content.lines().enumerate() {
-                    if out.len() >= limit {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for entry in entries.flatten() {
+                    if scanned_files >= 400 || built.len() >= 2500 {
                         break;
                     }
-                    let tr = line.trim();
-                    let parsed: Option<(&str, &str)> = if let Some(rest) = tr
-                        .strip_prefix("pub async fn ")
-                        .or_else(|| tr.strip_prefix("pub(super) async fn "))
-                        .or_else(|| tr.strip_prefix("pub fn "))
-                        .or_else(|| tr.strip_prefix("pub(super) fn "))
-                        .or_else(|| tr.strip_prefix("async fn "))
-                        .or_else(|| tr.strip_prefix("fn "))
-                    {
-                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
-                    } else if let Some(rest) = tr
-                        .strip_prefix("pub struct ")
-                        .or_else(|| tr.strip_prefix("struct "))
-                    {
-                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("struct", n))
-                    } else if let Some(rest) = tr
-                        .strip_prefix("export default function ")
-                        .or_else(|| tr.strip_prefix("export async function "))
-                        .or_else(|| tr.strip_prefix("export function "))
-                        .or_else(|| tr.strip_prefix("async function "))
-                        .or_else(|| tr.strip_prefix("function "))
-                        .or_else(|| tr.strip_prefix("def "))
-                    {
-                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
-                    } else if let Some(rest) = tr
-                        .strip_prefix("export class ")
-                        .or_else(|| tr.strip_prefix("public class "))
-                        .or_else(|| tr.strip_prefix("class "))
-                    {
-                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("class", n))
-                    } else {
-                        None
-                    };
-                    if let Some((kind, name)) = parsed {
-                        if name.len() < 2 {
-                            continue;
+                    let p = entry.path();
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if p.is_dir() {
+                        if !SKIP_DIRS.iter().any(|s| fname.eq_ignore_ascii_case(s)) {
+                            stack.push(p);
                         }
-                        if !query.is_empty()
-                            && !name.to_lowercase().contains(&query)
-                            && !rel.to_lowercase().contains(&query)
+                        continue;
+                    }
+                    let ext = p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                    if !EXTS.contains(&ext.as_str()) {
+                        continue;
+                    }
+                    if std::fs::metadata(&p).map(|m| m.len() > 262_144).unwrap_or(true) {
+                        continue;
+                    }
+                    scanned_files += 1;
+                    let Ok(content) = std::fs::read_to_string(&p) else { continue };
+                    let rel = p.strip_prefix(&base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    let rel_lower = rel.to_lowercase();
+                    let path_str = p.display().to_string();
+                    for (idx, line) in content.lines().enumerate() {
+                        if built.len() >= 2500 {
+                            break;
+                        }
+                        let tr = line.trim();
+                        let parsed: Option<(&'static str, &str)> = if let Some(rest) = tr
+                            .strip_prefix("pub async fn ")
+                            .or_else(|| tr.strip_prefix("pub(super) async fn "))
+                            .or_else(|| tr.strip_prefix("pub fn "))
+                            .or_else(|| tr.strip_prefix("pub(super) fn "))
+                            .or_else(|| tr.strip_prefix("async fn "))
+                            .or_else(|| tr.strip_prefix("fn "))
                         {
-                            continue;
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
+                        } else if let Some(rest) = tr
+                            .strip_prefix("pub struct ")
+                            .or_else(|| tr.strip_prefix("struct "))
+                        {
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("struct", n))
+                        } else if let Some(rest) = tr
+                            .strip_prefix("export default function ")
+                            .or_else(|| tr.strip_prefix("export async function "))
+                            .or_else(|| tr.strip_prefix("export function "))
+                            .or_else(|| tr.strip_prefix("async function "))
+                            .or_else(|| tr.strip_prefix("function "))
+                            .or_else(|| tr.strip_prefix("def "))
+                        {
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
+                        } else if let Some(rest) = tr
+                            .strip_prefix("export class ")
+                            .or_else(|| tr.strip_prefix("public class "))
+                            .or_else(|| tr.strip_prefix("class "))
+                        {
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("class", n))
+                        } else {
+                            None
+                        };
+                        if let Some((kind, name)) = parsed {
+                            if name.len() < 2 {
+                                continue;
+                            }
+                            built.push(CachedSym {
+                                name: name.to_string(),
+                                name_lower: name.to_lowercase(),
+                                kind,
+                                rel: rel.clone(),
+                                rel_lower: rel_lower.clone(),
+                                path: path_str.clone(),
+                                line: idx + 1,
+                                preview: truncate_utf8_chars(tr, 90),
+                            });
                         }
-                        out.push(json!({
-                            "name": name,
-                            "kind": kind,
-                            "rel": rel,
-                            "path": p.display().to_string(),
-                            "line": idx + 1,
-                            "preview": truncate_utf8_chars(tr, 90)
-                        }));
                     }
                 }
             }
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, (ts, _)| now - *ts <= 30_000);
+            if guard.len() >= 3 {
+                guard.clear();
+            }
+            guard.insert(base.clone(), (now, built.clone()));
+            built
+        };
+
+        let mut out: Vec<Value> = Vec::with_capacity(limit);
+        for s in all_syms {
+            if out.len() >= limit {
+                break;
+            }
+            if !query.is_empty() && !s.name_lower.contains(&query) && !s.rel_lower.contains(&query) {
+                continue;
+            }
+            out.push(json!({
+                "name": s.name,
+                "kind": s.kind,
+                "rel": s.rel,
+                "path": s.path,
+                "line": s.line,
+                "preview": s.preview
+            }));
         }
         out
     })

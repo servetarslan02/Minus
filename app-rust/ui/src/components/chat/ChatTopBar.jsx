@@ -7,7 +7,8 @@ import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import ContextRing from "./ContextRing.jsx";
 
 export default function ChatTopBar({ ctx }) {
-  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, setBrowserOpen, setCmdOpen, setCompareOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
+  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, previewArtifact, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, setBrowserOpen, setCmdOpen, setCompareOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
+  const rightSplitOpen = Boolean(browserOpen || diffFile || previewArtifact);
   return (
     <>
         <AnimatePresence>
@@ -59,10 +60,10 @@ export default function ChatTopBar({ ctx }) {
                 className="inline-flex items-center gap-2 h-8 pl-2.5 pr-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] hover:border-[var(--border)] transition cursor-pointer max-w-full min-w-0"
               >
                 <StatusDot state={modelUp ? "on" : "off"} className="w-1.5 h-1.5 shrink-0" />
-                <span className={`text-[12.5px] font-medium text-[var(--text-primary)] truncate ${browserOpen ? "max-w-[110px]" : "max-w-[180px]"}`}>
+                <span className={`text-[12.5px] font-medium text-[var(--text-primary)] truncate ${rightSplitOpen ? "max-w-[96px]" : "max-w-[180px]"}`}>
                   {activeModel}
                 </span>
-                {!browserOpen && (
+                {!rightSplitOpen && (
                   <span className="hidden sm:inline-flex items-center gap-1 text-[10.5px] font-mono tabular text-[var(--text-muted)] px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] leading-none shrink-0">
                     {activeEngineLabel && <span className="text-[var(--accent-text)]">{activeEngineLabel}</span>}
                     {activeEngineLabel && <span className="opacity-40">·</span>}
@@ -145,7 +146,7 @@ export default function ChatTopBar({ ctx }) {
               </AnimatePresence>
             </div>
 
-            {activeSession && (
+            {!rightSplitOpen && activeSession && (
               <div className="hidden md:flex items-center gap-2 min-w-0 pl-2 ml-1 border-l border-[var(--border)]">
                 <span className="text-[12.5px] text-[var(--text-secondary)] truncate max-w-[240px]">
                   {activeSession.title || "Yeni sohbet"}
@@ -168,7 +169,7 @@ export default function ChatTopBar({ ctx }) {
 
           <div className="flex items-center gap-2 shrink-0">
             {/* Workspace Switcher */}
-            {!browserOpen && (
+            {!rightSplitOpen && (
             <div ref={wsPopRef} className="relative hidden lg:block">
               <button
                 type="button"
@@ -383,7 +384,7 @@ export default function ChatTopBar({ ctx }) {
               title="İki modeli yan yana karşılaştır (Arena)"
             >
               <Columns2 className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Karşılaştır</span>
+              {!rightSplitOpen && <span className="hidden lg:inline">Karşılaştır</span>}
             </Button>
 
             <Button

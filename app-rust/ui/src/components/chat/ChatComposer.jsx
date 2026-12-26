@@ -9,7 +9,7 @@ import TodoDock from "./TodoDock.jsx";
 import FileChangesDock from "./FileChangesDock.jsx";
 
 export default function ChatComposer({ ctx }) {
-  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
+  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, diffDismissedBySession, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, onAcceptOrDismissDiff, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
   return (
     <>
         <div className="px-4 pb-3.5 pt-2 shrink-0 composer-fade relative z-20">
@@ -36,12 +36,15 @@ export default function ChatComposer({ ctx }) {
             </AnimatePresence>
             <TodoDock todos={todos} streaming={streaming} />
             <FileChangesDock
+              sessionId={sessionId}
               messages={messages}
               streaming={streaming}
               diffFile={diffFile}
               onOpenDiff={openDiffDrawer}
               revertedPaths={revertedPaths}
               onMarkReverted={markPathsReverted}
+              dismissedSig={diffDismissedBySession?.[sessionId || "__none__"] || ""}
+              onAcceptOrDismiss={onAcceptOrDismissDiff}
               toast={toast}
             />
             <ComposerPopups ctx={ctx} />

@@ -1,12 +1,14 @@
 import React, { useRef } from "react";
 import { motion } from "framer-motion";
-import { PanelLeft, SquarePen, Search, ChevronRight, Trash2, X, Pencil, Star, MessageSquare } from "lucide-react";
+import { PanelLeft, SquarePen, Search, ChevronRight, Trash2, X, Pencil, Star, MessageSquare, FolderOpen } from "lucide-react";
+import { getAuthHeaders } from "../../api.js";
 import { MinusLogo, StatusDot } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
+import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
 export default function ChatSidebar({ ctx }) {
   const renameEscRef = useRef(false);
-  const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, requestDeleteSession, sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, streaming, toggleStarSession, visibleSessions } = ctx;
+  const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, completedUnreadIds = [], groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, requestDeleteSession, runningSessionIds = [], sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, streaming, toast, toggleStarSession, visibleSessions } = ctx;
   return (
     <>
       <motion.aside
@@ -137,7 +139,8 @@ export default function ChatSidebar({ ctx }) {
                   <div className="space-y-0.5">
                     {list.map((s) => {
                       const active = sessionId === s.id;
-                      const isRunning = Boolean(s.running) || (active && Boolean(streaming));
+                      const isRunning = Boolean(s.running) || runningSessionIds.includes(s.id) || (active && Boolean(streaming));
+                      const isCompletedUnread = !isRunning && !active && completedUnreadIds.includes(s.id);
                       const isRenaming = renamingId === s.id;
                       const sCtx = sessionCtxById[s.id] || s.context_len || 0;
                       const sCtxLabel =
@@ -239,6 +242,14 @@ export default function ChatSidebar({ ctx }) {
                                 >
                                   Çalışıyor
                                 </span>
+                              ) : isCompletedUnread ? (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[9.5px] font-medium text-[var(--ok)] shrink-0 group-hover:hidden"
+                                  title="Arka plandaki yanıt hazır"
+                                >
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--ok)]" />
+                                  Hazır
+                                </span>
                               ) : sCtxLabel ? (
                                 <span
                                   className="text-[10px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
@@ -298,12 +309,29 @@ export default function ChatSidebar({ ctx }) {
           )}
         </div>
 
+        <KaggleJobsWidget toast={toast} />
+
         <div className="border-t border-[var(--border)] px-2.5 py-2 shrink-0">
           <div className="px-1.5 pb-1.5 pt-0.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             <span>Yönetim</span>
             <span className="font-mono text-[9.5px] opacity-70">Ctrl+K</span>
           </div>
           <div className="rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] p-1 space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                fetch("/api/reveal-file", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+                  body: JSON.stringify({ path: "calismalar" }),
+                }).catch(() => {});
+              }}
+              title="Modelin oluşturduğu tüm düzenli çalışmaları (calismalar/) Explorer'da aç"
+              className="group w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-amber-400/80 group-hover:text-amber-300 transition shrink-0" />
+              <span className="flex-1 text-left truncate">Çalışmalar Klasörü</span>
+            </button>
             {SIDEBAR_TOOLS.map((t) => {
               const Icon = t.icon;
               return (

@@ -81,6 +81,8 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/unity/tools", get(api_unity_tools))
                 .route("/api/unity/call", post(api_unity_call))
                 .route("/api/unity/check-script", post(api_unity_check_script))
+                .route("/api/kaggle/pending", get(api_kaggle_pending))
+                .route("/api/kaggle/resume", post(api_kaggle_resume))
                 .route("/api/memory/global-summary", post(api_memory_global_summary))
                 .fallback(serve_static)
                 .layer(axum::middleware::from_fn(crate::v4::auth_mw::remote_auth_middleware))

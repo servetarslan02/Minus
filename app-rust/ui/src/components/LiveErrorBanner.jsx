@@ -63,12 +63,15 @@ export default function LiveErrorBanner({ slots, onSendErrorToAgent }) {
 
   return (
     <div className="px-4 pt-2.5 shrink-0 z-20" data-testid="live-error-banner">
-      <div className="max-w-[760px] mx-auto px-3.5 py-2 rounded-xl border border-rose-500/35 bg-rose-950/55 text-rose-100 flex items-center justify-between gap-3 shadow-md">
-        <div className="flex items-center gap-2 min-w-0">
-          <AlertOctagon className="w-4 h-4 text-rose-400 shrink-0" />
-          <div className="min-w-0 text-xs">
-            <span className="font-semibold text-rose-200">{liveErr.source}:</span>{" "}
-            <span className="text-rose-100/90 truncate">{liveErr.title}</span>
+      <div className="max-w-[760px] mx-auto px-3 py-2 rounded-2xl border border-rose-400/25 bg-gradient-to-r from-rose-950/75 via-rose-950/55 to-[#160b14]/75 backdrop-blur-xl text-rose-100 flex items-center justify-between gap-3 shadow-[0_8px_24px_-8px_rgba(244,63,94,0.35)]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-6.5 h-6.5 rounded-lg bg-rose-500/20 border border-rose-400/30 flex items-center justify-center text-rose-300 shrink-0">
+            <AlertOctagon className="w-3.5 h-3.5" />
+          </div>
+          <div className="min-w-0 text-[11.5px] leading-snug">
+            <span className="font-semibold text-rose-200">{liveErr.source}</span>
+            <span className="mx-1.5 text-rose-400/60">·</span>
+            <span className="text-rose-100/85 truncate font-mono">{liveErr.title}</span>
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -76,15 +79,15 @@ export default function LiveErrorBanner({ slots, onSendErrorToAgent }) {
             type="button"
             onClick={sendToAgent}
             data-testid="send-error-to-agent-btn"
-            className="px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/40 text-[11px] font-semibold text-rose-100 inline-flex items-center gap-1 cursor-pointer transition"
+            className="h-7 px-2.5 rounded-xl bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/35 text-[11px] font-semibold text-rose-50 inline-flex items-center gap-1.5 cursor-pointer transition"
           >
             <Send className="w-3 h-3" />
-            <span>Hatayı Ajana Gönder</span>
+            <span>Ajana Gönder</span>
           </button>
           <button
             type="button"
             onClick={dismiss}
-            className="p-1 rounded-lg hover:bg-white/10 text-rose-200/70 hover:text-white cursor-pointer"
+            className="w-7 h-7 rounded-xl hover:bg-white/10 text-rose-200/70 hover:text-white inline-flex items-center justify-center cursor-pointer transition"
             title="Kapat"
           >
             <X className="w-3.5 h-3.5" />

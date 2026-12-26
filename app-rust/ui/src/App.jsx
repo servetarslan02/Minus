@@ -34,8 +34,8 @@ class UiErrorBoundary extends React.Component {
 import { buildSidebarTools, BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { AnimatePresence, motion } from "framer-motion";
 import LiveErrorBanner from "./components/LiveErrorBanner.jsx";
-const CompareModal = lazy(() => import("./components/CompareModal.jsx"));
-const DiffDrawer = lazy(() => import("./components/DiffDrawer.jsx"));
+import CompareModal from "./components/CompareModal.jsx";
+import DiffDrawer from "./components/DiffDrawer.jsx";
 import { api, fmtCtx } from "./api.js";
 const StudioModal = lazy(() => import("./components/StudioModal.jsx"));
 const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
@@ -138,16 +138,24 @@ export default function App() {
   }, []);
   const [previewArtifact, setPreviewArtifact] = useState(null);
   const [diffFile, setDiffFile] = useState(null);
+  const [diffMode, setDiffMode] = useState("diff");
   const [diffAllFiles, setDiffAllFiles] = useState([]);
   const [revertedPaths, setRevertedPaths] = useState(() => new Set());
+  const [diffDismissedBySession, setDiffDismissedBySession] = useState({});
   const [compareOpen, setCompareOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
 
-  const openDiffDrawer = (file, allFiles = []) => {
+  const openDiffDrawer = (file, allFiles = [], mode = "diff") => {
     setBrowserOpen(false);
     setPreviewArtifact(null);
+    setDiffMode(mode);
     setDiffFile(file);
     if (Array.isArray(allFiles) && allFiles.length > 0) setDiffAllFiles(allFiles);
+  };
+  const onAcceptOrDismissDiff = (sig) => {
+    const key = sessionId || "__none__";
+    setDiffDismissedBySession((prev) => ({ ...prev, [key]: sig }));
+    setDiffFile(null);
   };
   const markPathsReverted = (paths) => {
     if (!Array.isArray(paths) || !paths.length) return;
@@ -218,6 +226,8 @@ export default function App() {
     });
   };
   const [streaming, setStreaming] = useState(false);
+  const [runningSessionIds, setRunningSessionIds] = useState([]);
+  const [completedUnreadIds, setCompletedUnreadIds] = useState([]);
   const [tokenMeta, setTokenMeta] = useState("");
   const [modelPopOpen, setModelPopOpen] = useState(false);
   const [svcPopOpen, setSvcPopOpen] = useState(false);
@@ -260,6 +270,11 @@ export default function App() {
 
   streamingRef.current = streaming;
   activeSessionRef.current = sessionId;
+
+  useEffect(() => {
+    if (!sessionId) return;
+    setCompletedUnreadIds((prev) => (prev.includes(sessionId) ? prev.filter((x) => x !== sessionId) : prev));
+  }, [sessionId]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -352,6 +367,7 @@ export default function App() {
   } = useAppTelemetry({
     sbSearch, setStatus, setSessions, setModelsData,
     setSlots, setLiveMetrics, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
+    setRunningSessionIds, setCompletedUnreadIds, toast,
     activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
     scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
     svcPopOpen, setSvcPopOpen, svcPopRef, wsPopOpen, setWsPopOpen, wsPopRef,
@@ -572,7 +588,7 @@ export default function App() {
     }
   };
 
-  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, compareOpen, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, diffAllFiles, diffFile, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, forkFromMessage, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, markPathsReverted, mediaRecRef, messages, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, openDiffDrawer, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, revertedPaths, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setCompareOpen, setConfirmDialog, setDiffAllFiles, setDiffFile, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRevertedPaths, setRightPaneWidth, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, steerMessage, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
+  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, compareOpen, completedUnreadIds, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, diffAllFiles, diffDismissedBySession, diffFile, diffMode, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, forkFromMessage, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, markPathsReverted, mediaRecRef, messages, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, onAcceptOrDismissDiff, openDiffDrawer, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, revertedPaths, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, runningSessionIds, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setCompareOpen, setCompletedUnreadIds, setConfirmDialog, setDiffAllFiles, setDiffFile, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRevertedPaths, setRightPaneWidth, setRunningSessionIds, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, steerMessage, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
   return (
     <div className="flex h-screen w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
       <AnimatePresence>
@@ -740,6 +756,7 @@ export default function App() {
         {diffFile && (
           <DiffDrawer
             file={diffFile}
+            initialMode={diffMode}
             allFiles={diffAllFiles}
             onSelectFile={(f) => setDiffFile(f)}
             onClose={() => setDiffFile(null)}

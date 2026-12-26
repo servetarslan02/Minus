@@ -94,6 +94,16 @@ export function useAttachments({
     r.readAsDataURL(file);
   };
 
+  // Çalışma klasörü değiştiğinde sembol ve dosya önbelleğini arka planda ısıt
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const rootEnc = encodeURIComponent(workDir || "");
+      api(`/api/workspace/symbols?root=${rootEnc}&q=&limit=1`).catch(() => {});
+      api(`/api/workspace/files?root=${rootEnc}&q=&limit=1`).catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [workDir]);
+
   useEffect(() => {
     if (!atOpen) return;
     let cancelled = false;
@@ -119,7 +129,7 @@ export function useAttachments({
       } catch {
         if (!cancelled) setAtFiles([]);
       }
-    }, 120);
+    }, 25);
     return () => {
       cancelled = true;
       clearTimeout(t);

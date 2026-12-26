@@ -12,7 +12,7 @@ use tabs::{
 const ICON_RGBA_48: &[u8] = include_bytes!("../minus-icon-48.rgba");
 
 pub fn apply_webview2_memory_flags() {
-    // Mevcut kullanıcı tanımı yoksa WebView2'yi hem düşük RAM hem de canlı CDP (:9222) ile yapılandır
+    // Mevcut kullanıcı tanımı yoksa WebView2'yi yüksek görsel kalite + 144 FPS akıcılık + dengeli RAM ve canlı CDP (:9222) ile yapılandır
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         let flags = [
             "--remote-debugging-port=9222",
@@ -26,11 +26,10 @@ pub fn apply_webview2_memory_flags() {
             "--disable-breakpad",
             "--disable-domain-reliability",
             "--disable-spell-checking",
-            "--disable-gpu-shader-disk-cache",
-            "--disk-cache-size=4194304",
-            "--media-cache-size=1048576",
-            "--disable-features=Translate,OptimizationHints,MediaRouter,msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,AutofillServerCommunication,DialMediaRouteProvider,InterestFeedContentSuggestions,Spellcheck",
-            "--js-flags=\"--optimize-for-size --max-old-space-size=192\"",
+            "--disk-cache-size=16777216",
+            "--media-cache-size=4194304",
+            "--disable-features=BackForwardCache,Translate,OptimizationHints,MediaRouter,msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,AutofillServerCommunication,DialMediaRouteProvider,InterestFeedContentSuggestions,Spellcheck",
+            "--js-flags=\"--max-old-space-size=256\"",
         ]
         .join(" ");
         unsafe {

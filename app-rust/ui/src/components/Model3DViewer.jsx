@@ -255,8 +255,23 @@ export default function Model3DViewer({
       disposed = true;
       cancelAnimationFrame(rafId);
       ro.disconnect();
+      try { mixerRef.current?.stopAllAction(); } catch {}
+      try {
+        scene.traverse((obj) => {
+          if (obj.geometry) obj.geometry.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+          for (const mat of mats) {
+            for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap", "envMap"]) {
+              if (mat[key] && typeof mat[key].dispose === "function") mat[key].dispose();
+            }
+            if (typeof mat.dispose === "function") mat.dispose();
+          }
+        });
+      } catch {}
       controls.dispose();
       renderer.dispose();
+      try { renderer.forceContextLoss(); } catch {}
+      try { container.innerHTML = ""; } catch {}
       rendererRef.current = null;
       mixerRef.current = null;
       animClipsRef.current = [];

@@ -5,6 +5,7 @@ import { mergeSessionContextsFromServer } from "../utils/contextMath.js";
 export function useAppTelemetry({
   sbSearch, setStatus, setSessions, setModelsData,
   setSlots, setLiveMetrics, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
+  setRunningSessionIds, setCompletedUnreadIds, toast,
   activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
   scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
   svcPopOpen, setSvcPopOpen, svcPopRef, wsPopOpen, setWsPopOpen, wsPopRef,
@@ -51,17 +52,19 @@ export function useAppTelemetry({
 
   const wakeSlotsPollRef = useRef(null);
   const bgRunningRef = useRef(0);
+  const activeStreamsCountRef = useRef(0);
+  const prevActiveSidsRef = useRef([]);
   const lastRecallSeqRef = useRef(null);
   const reattachInFlightRef = useRef(false);
 
-  // Tek merkezi /api/slots poller'ı (akışta 250ms, arka plan işi varken 500ms, boştayken 5sn)
+  // Tek merkezi /api/slots poller'ı (akışta 250ms, arka plan işi/sohbeti varken 500ms, boştayken 5sn)
   useEffect(() => {
     let alive = true;
     let timer = null;
     const schedule = () => {
       if (!alive) return;
       if (timer) clearTimeout(timer);
-      const delay = streamingRef.current ? 250 : bgRunningRef.current > 0 ? 500 : 5000;
+      const delay = streamingRef.current ? 250 : (bgRunningRef.current > 0 || activeStreamsCountRef.current > 0) ? 500 : 5000;
       timer = setTimeout(poll, delay);
     };
     const poll = async () => {
@@ -103,6 +106,27 @@ export function useAppTelemetry({
         const prevRecallSeq = lastRecallSeqRef.current;
         lastRecallSeqRef.current = recallSeq;
         const activeSids = Array.isArray(d.active_stream_sessions) ? d.active_stream_sessions : [];
+        activeStreamsCountRef.current = activeSids.length;
+        const prevSids = prevActiveSidsRef.current;
+        if (prevSids.join(",") !== activeSids.join(",")) {
+          setRunningSessionIds?.(activeSids);
+          const finishedOthers = prevSids.filter((id) => !activeSids.includes(id) && id !== sidNow);
+          if (finishedOthers.length > 0) {
+            setCompletedUnreadIds?.((prev) => {
+              const merged = [...prev];
+              for (const fid of finishedOthers) {
+                if (!merged.includes(fid)) merged.push(fid);
+              }
+              return merged;
+            });
+            toast?.("Arka plandaki sohbet yanıtı hazır.");
+            if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted" && document.hidden) {
+              try { new Notification("Minus", { body: "Arka plandaki sohbet yanıtı hazır." }); } catch {}
+            }
+            loadSessions?.();
+          }
+          prevActiveSidsRef.current = activeSids;
+        }
         if (
           !streamingRef.current &&
           !reattachInFlightRef.current &&

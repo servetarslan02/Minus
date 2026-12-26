@@ -192,8 +192,8 @@ export default function DataTableCard({
     <div
       className={
         fullHeight
-          ? "w-full h-full flex flex-col bg-[#0b1020] text-slate-100 overflow-hidden"
-          : "my-3 w-full max-w-[780px] rounded-2xl border border-[var(--border-strong)] bg-[#0b1020]/95 overflow-hidden shadow-md"
+          ? "w-full h-full flex flex-col bg-gradient-to-b from-[#0d1324] to-[#080c17] text-slate-100 overflow-hidden"
+          : "my-3 w-full max-w-[780px] rounded-2xl border border-white/[0.08] bg-gradient-to-b from-[#0e1528]/95 to-[#090d1a]/95 overflow-hidden shadow-[0_12px_36px_-12px_rgba(0,0,0,0.55)]"
       }
       data-testid="data-table-card"
     >
