@@ -186,13 +186,14 @@ pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(128);
     tokio::spawn(async move {
         let mut idx = 0usize;
+        let mut saw_stopped = false;
         loop {
             // Kilitten önce Notify kaydını etkinleştir: notify_waiters() çağrısı
             // kilit bırakma ile await arasında asla kaybolmaz (1 sn takılmayı önler).
             let notified = job.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (chunk, is_done) = {
+            let (chunk, is_done, is_cancelled) = {
                 let g = job.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let c = if idx < g.events.len() {
                     g.events[idx..].to_vec()
@@ -200,15 +201,28 @@ pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
                     Vec::new()
                 };
                 idx += c.len();
-                (c, (g.done || g.cancelled) && idx >= g.events.len())
+                (c, (g.done || g.cancelled) && idx >= g.events.len(), g.cancelled)
             };
             let had_chunk = !chunk.is_empty();
             for bytes in chunk {
+                if bytes.windows(14).any(|w| w == b"stream_stopped") {
+                    saw_stopped = true;
+                }
                 if tx.send(Ok(bytes)).await.is_err() {
                     return;
                 }
             }
             if is_done {
+                // İptal yarışı koruması: arka plan görevi henüz stream_stopped yazmadan
+                // cancelled=true ile kapanıyorsak istemciye kesin user_cancelled + [DONE] ilet.
+                if is_cancelled && !saw_stopped {
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
+                        )))
+                        .await;
+                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                }
                 break;
             }
             if !had_chunk {

@@ -146,81 +146,37 @@ test("createApplyEventBatch handles context_compacted and updates sessionCtxById
   assert.match(messages[0].blocks[0].text, /Bağlam otomatik sıkıştırıldı/);
 });
 
-test("createApplyEventBatch handles full tool lifecycle, offloaded_path, token_usage, and todos_updated", () => {
-  let messages = [{ role: "assistant", blocks: [], meta: {} }];
-  let ctxMap = {};
-  let lastTokenMeta = "";
-  let latestTodos = [];
-  let todoOpen = false;
-  const turnMeta = {};
+import { computeContextRingState, estimateTextTokens } from "./contextMath.js";
 
-  const applyBatch = createApplyEventBatch({
-    sid: "s2",
-    isReattach: false,
-    startTs: 1000,
-    turnMeta,
-    turnRef: { current: { decoded: 0, reasonTokens: 0 } },
-    autoSpeakRef: { current: false },
-    setMessages: (updater) => {
-      messages = updater(messages);
-    },
-    setTokenMeta: (v) => {
-      lastTokenMeta = v;
-    },
-    setSessionCtxById: (updater) => {
-      ctxMap = updater(ctxMap);
-    },
-    setBrowserOpen: () => {},
-    setBrowserRefreshTick: () => {},
-    setTodos: (t) => {
-      latestTodos = t;
-    },
-    setTodoOpen: (v) => {
-      todoOpen = v;
-    },
-  });
-
-  applyBatch([
-    { type: "stream_started" },
-    { type: "tool_call", tool_call: { id: "tc1", function: { name: "dosya_oku", arguments: '{"path":"src/main.rs"}' } } },
-    { type: "tool_call_output", tool_call_id: "tc1", name: "dosya_oku", output: "satır 1\n" },
-    {
+test("real UI pipeline: sseEventBatch offloadedPath feeds ContextRing without blowing up token estimate", async () => {
+  // Gerçekçi uçtan uca UI zinciri: readSseStream -> createApplyEventBatch -> computeContextRingState
+  // Bu test daha önce ContextRing.jsx'te bulunan `offloaded_path` vs `offloadedPath` (camelCase) bug'ını yakalar.
+  const hugeOut = "satir_verisi_1234567890\n".repeat(400); // ~9600 karakter
+  const sseLines = [
+    `data: ${JSON.stringify({ type: "stream_started" })}\n`,
+    `data: ${JSON.stringify({ type: "tool_call", tool_call: { id: "t1", function: { name: "dosya_oku", arguments: '{"path":"big.log"}' } } })}\n`,
+    `data: ${JSON.stringify({
       type: "tool_call_response",
-      tool_call_id: "tc1",
+      tool_call_id: "t1",
       name: "dosya_oku",
-      response: "tam çıktı özeti",
-      exit_code: 0,
-      is_error: false,
-      duration_ms: 42,
-      offloaded_path: "C:\\temp\\offload_1.txt",
-    },
-    {
+      response: hugeOut,
+      stdout: hugeOut,
+      stderr: "",
+      offloaded_path: "C:\\temp\\offload_big.txt",
+    })}\n`,
+    `data: ${JSON.stringify({
       type: "token_usage",
-      usage: { input_tokens: 4200, output_tokens: 180, context_length: 4380, context_limit: 262144, last_message: { cached_input_tokens: 3100 } },
-    },
-    { type: "todos_updated", session_id: "s2", todos: [{ id: "1", aciklama: "Test yaz", durum: "devam" }] },
-  ]);
+      usage: { input_tokens: 4500, output_tokens: 120, context_length: 4620, context_limit: 262144, last_message: { cached_input_tokens: 3000 } },
+    })}\n`,
+  ];
 
-  assert.equal(ctxMap.s2, 4380);
-  assert.equal(turnMeta.cachedInput, 3100);
-  assert.match(lastTokenMeta, /4[.,]200.*180/);
-  assert.equal(latestTodos.length, 1);
-  assert.equal(todoOpen, true);
-
-  const toolBlock = messages[0].blocks.find((b) => b.type === "tool");
-  assert.ok(toolBlock);
-  assert.equal(toolBlock.done, true);
-  assert.equal(toolBlock.offloadedPath, "C:\\temp\\offload_1.txt");
-  assert.equal(toolBlock.durationMs, 42);
-});
-
-test("createApplyEventBatch handles overflow_retry, error, and user_cancelled stream_stopped", () => {
-  let messages = [{ role: "assistant", blocks: [], meta: {} }];
-  let ctxMap = { s3: 130000 };
-  let lastTokenMeta = "";
-
+  let messages = [
+    { role: "user", content: "Büyük log dosyasını incele" },
+    { role: "assistant", blocks: [], meta: {} },
+  ];
+  let ctxMap = {};
   const applyBatch = createApplyEventBatch({
-    sid: "s3",
+    sid: "live_1",
     isReattach: false,
     startTs: 1000,
     turnMeta: {},
@@ -229,9 +185,7 @@ test("createApplyEventBatch handles overflow_retry, error, and user_cancelled st
     setMessages: (updater) => {
       messages = updater(messages);
     },
-    setTokenMeta: (v) => {
-      lastTokenMeta = v;
-    },
+    setTokenMeta: () => {},
     setSessionCtxById: (updater) => {
       ctxMap = updater(ctxMap);
     },
@@ -239,38 +193,66 @@ test("createApplyEventBatch handles overflow_retry, error, and user_cancelled st
     setBrowserRefreshTick: () => {},
   });
 
-  applyBatch([
-    { type: "context_compacted", reason: "overflow_retry", before_tokens: 130000, after_tokens: 45000 },
-    { type: "error", error: "Bağlantı kesildi" },
-    { type: "stream_stopped", reason: "user_cancelled" },
-  ]);
+  await readSseStream(makeChunkReader(sseLines), applyBatch);
 
-  assert.equal(ctxMap.s3, 45000);
-  assert.equal(lastTokenMeta, "İptal edildi");
-  assert.equal(messages[0].meta.status, "İptal");
-  assert.match(messages[0].blocks[0].text, /Bağlam taşması önlendi/);
-  assert.match(messages[0].blocks[0].text, /Bağlantı kesildi/);
+  const ring = computeContextRingState({
+    streaming: true,
+    slots: { n_ctx: 262144, n_past: 4620, n_decoded: 120, n_prompt_tokens_cache: 3000, strata_last: { hit_rate: 0.66 } },
+    sessionCtx: ctxMap.live_1,
+    maxCtx: 131072,
+    messages,
+    cachedTokens: 3000,
+  });
+
+  // 1) Canlı Strata n_ctx (262144) statik maxCtx (131072) üzerine baskın gelmeli
+  assert.equal(ring.activeLimit, 262144);
+  // 2) n_past üzerine n_decoded tekrar eklenmemeli
+  assert.equal(ring.currentCtx, 4620);
+  // 3) Offload edilen 9600 karakterlik çıktı 2400 karaktere kırpıldığı ve stdout ile çift sayılmadığı için estTool < 1500 olmalı
+  assert.ok(ring.tokTool < 1500, `Offload kırpması çalışmalı, bulunan tokTool=${ring.tokTool}`);
+  // 4) Sistem & Araç şeması payı sıfırlanmamalı
+  assert.ok(ring.tokSystem > 2000, `Sistem payı korunmalı, bulunan tokSystem=${ring.tokSystem}`);
+  assert.equal(ring.cacheHitPct, 66);
 });
 
-test("readSseStream immediately flushes critical events and decodes split multi-byte Turkish UTF-8", async () => {
-  const full = 'data: {"type":"message_chunk","content":"Türkçe ğüşöçıİ"}\ndata: {"type":"context_compacted","tier":2,"before_tokens":50000,"after_tokens":12000}\n';
-  const bytes = new TextEncoder().encode(full);
-  // UTF-8 çok baytlı karakterin ortasından böl
-  const cut = bytes.indexOf(0xc3) > 0 ? bytes.indexOf(0xc3) + 1 : 40;
-  const rawChunks = [bytes.slice(0, cut), bytes.slice(cut)];
-  let idx = 0;
+test("ContextRing isolates stale Strata slots when idle and handles corrupted/NaN values", () => {
+  const idleRing = computeContextRingState({
+    streaming: false,
+    slots: { n_ctx: 262144, n_past: 99000, n_prompt_tokens_cache: 80000, strata_last: { hit_rate: Number.NaN } },
+    sessionCtx: 1200,
+    maxCtx: 131072,
+    messages: [{ role: "user", content: "Türkçe karakter ağırlığı testi: ğüşöçıİ" }],
+    cachedTokens: 0,
+  });
+
+  // Boştayken başka oturumun canlı n_past (99000) veya cache (80000) verisi sızmamalı
+  assert.equal(idleRing.currentCtx, 1200);
+  assert.equal(idleRing.effectiveCached, 0);
+  assert.equal(idleRing.cacheHitPct, 0);
+  assert.ok(
+    estimateTextTokens("Türkçe ğüşöçıİ") > estimateTextTokens("English abcdef"),
+    "Türkçe non-ASCII karakterler daha yüksek BPE token tahmini üretmeli"
+  );
+});
+
+test("readSseStream survives corrupt JSON frames and mid-character Turkish UTF-8 splits", async () => {
+  const payload =
+    'data: {bozuk_json\n' +
+    'data: {"type":"message_chunk","content":"İstanbul çağrı: ğüşöçıİ"}\n' +
+    'data: {"type":"context_compacted","reason":"overflow_retry","before_tokens":130000,"after_tokens":42000}\n';
+  const bytes = new TextEncoder().encode(payload);
+  const splitIdx = bytes.indexOf(0xc4) > 0 ? bytes.indexOf(0xc4) + 1 : 35;
+  const rawChunks = [bytes.slice(0, splitIdx), bytes.slice(splitIdx)];
+  let i = 0;
   const reader = {
     async read() {
-      if (idx < rawChunks.length) return { value: rawChunks[idx++], done: false };
+      if (i < rawChunks.length) return { value: rawChunks[i++], done: false };
       return { value: undefined, done: true };
     },
   };
-
-  const batches = [];
-  await readSseStream(reader, (b) => batches.push(b));
-  const flat = batches.flat();
-  assert.equal(flat.length, 2);
-  assert.equal(flat[0].content, "Türkçe ğüşöçıİ");
-  assert.equal(flat[1].type, "context_compacted");
-  assert.equal(flat[1].after_tokens, 12000);
+  const events = [];
+  await readSseStream(reader, (b) => events.push(...b));
+  assert.equal(events.length, 2);
+  assert.equal(events[0].content, "İstanbul çağrı: ğüşöçıİ");
+  assert.equal(events[1].reason, "overflow_retry");
 });

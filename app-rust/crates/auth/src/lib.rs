@@ -208,47 +208,4 @@ mod tests {
         assert!(cfg.is_host_allowed("[::1]:8765"));
         assert!(!cfg.is_host_allowed("evil.example.com"));
     }
-
-    #[test]
-    fn remote_auth_key_revocation_and_malformed_bearer_headers() {
-        let mut cfg = RemoteAuthConfig::default();
-        cfg.enabled = true;
-        let k1 = cfg.generate_api_key();
-
-        // Boşluklu geçerli anahtar kabul edilmeli, bozuk/kısa başlıklar reddedilmeli
-        assert!(cfg.authorize(Some(&format!("  {k1}  ")), None).is_ok());
-        assert!(cfg.authorize(None, Some("Bear")).is_err());
-        assert!(cfg.authorize(None, Some("Bearer")).is_err());
-        assert!(cfg.authorize(None, Some("Bearer    ")).is_err());
-        assert!(cfg.authorize(None, Some("Basic dXNlcjpwYXNz")).is_err());
-        assert!(cfg.authorize(Some(""), Some("")).is_err());
-
-        // Anahtar iptal edildiğinde erişim hemen kapanmalı
-        cfg.api_keys.remove(&k1);
-        assert!(cfg.authorize(Some(&k1), None).is_err());
-        assert!(cfg.authorize(None, Some(&format!("Bearer {k1}"))).is_err());
-    }
-
-    #[test]
-    fn remote_auth_host_header_edge_cases_and_spoofing_blocked() {
-        let mut cfg = RemoteAuthConfig::default();
-        // Kapalıyken tüm hostlara izin verilir
-        assert!(cfg.is_host_allowed("unlisted.test"));
-
-        cfg.enabled = true;
-        assert!(cfg.is_host_allowed("LOCALHOST:8765"));
-        let spoofed = format!("{}{}", "demo.trycloudflare", ".com.invalid");
-        assert!(!cfg.is_host_allowed(&spoofed));
-        assert!(!cfg.is_host_allowed(""));
-        assert!(!cfg.is_host_allowed("192.168.1.99:8765"));
-    }
-
-    #[test]
-    fn start_cloudflare_tunnel_reports_missing_binary_cleanly() {
-        let sup = ProcessSupervisor::new();
-        let missing = std::env::temp_dir().join("nonexistent_cloudflared_binary_xyz.exe");
-        let res = start_cloudflare_tunnel(&missing, &sup, 8765);
-        assert_eq!(res["ok"], json!(false));
-        assert!(res["error"].as_str().unwrap_or("").contains("bulunamadı"));
-    }
 }

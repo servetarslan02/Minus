@@ -1,0 +1,147 @@
+// BPE-duyarlı token tahmini (ASCII ~4 krk/tok, kod/JSON ~2.4 krk/tok, Türkçe/UTF-8 ~1.9 krk/tok)
+export function estimateTextTokens(text) {
+  if (!text) return 0;
+  let units = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code > 127) {
+      units += 52;
+    } else if (
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 32
+    ) {
+      units += 25;
+    } else {
+      units += 42;
+    }
+  }
+  return Math.ceil(units / 100);
+}
+
+export function computeContextRingState({
+  streaming = false,
+  slots = null,
+  sessionCtx = 0,
+  maxCtx = 0,
+  messages = [],
+  cachedTokens = 0,
+}) {
+  const activeLimit = Number(slots?.n_ctx || 0) || maxCtx || 0;
+  const livePast = streaming ? Number(slots?.n_past || 0) : 0;
+  const livePrompt = streaming ? Number(slots?.n_prompt_tokens || 0) : 0;
+  const liveDecoded = streaming ? Number(slots?.n_decoded || 0) : 0;
+  const liveCtx = livePast > 0 ? livePast : livePrompt > 0 ? livePrompt + liveDecoded : 0;
+  const rawCtx = streaming ? Math.max(liveCtx, sessionCtx || 0) : (sessionCtx || 0);
+  const currentCtx = activeLimit > 0 ? Math.min(rawCtx, activeLimit) : rawCtx;
+
+  const effectiveCached = streaming
+    ? Math.max(
+        Number(cachedTokens || 0),
+        Number(slots?.n_prompt_tokens_cache || 0),
+        Number(slots?.strata_live?.reused || 0)
+      )
+    : currentCtx > 0
+      ? Number(cachedTokens || 0)
+      : 0;
+  const rawHitRate = streaming ? slots?.strata_last?.hit_rate : null;
+  const cacheHitPct =
+    typeof rawHitRate === "number" && Number.isFinite(rawHitRate) && rawHitRate > 0
+      ? Math.min(100, Math.round(rawHitRate <= 1 ? rawHitRate * 100 : rawHitRate))
+      : effectiveCached > 0 && (livePrompt > 0 || currentCtx > 0)
+        ? Math.min(100, Math.round((effectiveCached / (livePrompt || currentCtx)) * 100))
+        : 0;
+  const isReading = streaming && slots?.phase === "reading";
+  const prefillDone = Number(slots?.strata_live?.prompt_done || slots?.n_prompt_tokens_processed || 0);
+  const prefillTotal = Number(slots?.strata_live?.prompt_total || slots?.n_prompt_tokens || 0);
+
+  let estUser = 0;
+  let estAssistant = 0;
+  let estThink = 0;
+  let estTool = 0;
+  for (const m of messages) {
+    if (m.role === "user") {
+      estUser += 4 + estimateTextTokens(m.content || "") + (m.image ? 256 : 0);
+    } else if (m.role === "assistant") {
+      estAssistant += 4;
+      if (Array.isArray(m.blocks) && m.blocks.length > 0) {
+        for (const b of m.blocks) {
+          if (b.type === "text") {
+            estAssistant += estimateTextTokens(b.text || "");
+          } else if (b.type === "reasoning" || b.type === "think") {
+            estThink += estimateTextTokens(b.text || "");
+          } else if (b.type === "tool") {
+            const argsStr =
+              typeof b.args === "string" ? b.args : JSON.stringify(b.args || {});
+            // b.result zaten stdout+stderr birleşimidir; çift sayımı önlemek için yalnızca biri alınır.
+            const rawOut =
+              b.result || [b.stdout, b.stderr, b.out].filter(Boolean).join("\n");
+            // Canlı akışta sseEventBatch `offloadedPath` (camelCase), DB yüklemede `offloaded_path` gelebilir.
+            const isOffloaded = Boolean(b.offloadedPath || b.offloaded_path);
+            const ctxOut =
+              isOffloaded && rawOut.length > 2400
+                ? rawOut.slice(0, 2400)
+                : rawOut;
+            estTool +=
+              16 +
+              estimateTextTokens(b.name || "") +
+              estimateTextTokens(argsStr) +
+              estimateTextTokens(ctxOut);
+          }
+        }
+      } else {
+        estAssistant += estimateTextTokens(m.content || "");
+      }
+    }
+  }
+  const estChatSum = estUser + estAssistant + estThink + estTool;
+
+  let tokSystem = 0;
+  let tokUser = estUser;
+  let tokAssistant = estAssistant;
+  let tokThink = estThink;
+  let tokTool = estTool;
+
+  if (currentCtx > 0) {
+    if (estChatSum === 0) {
+      tokSystem = currentCtx;
+    } else if (currentCtx > estChatSum) {
+      tokSystem = currentCtx - estChatSum;
+    } else {
+      const sysFloor = currentCtx >= 800 ? Math.min(Math.round(currentCtx * 0.16), 3200) : 0;
+      tokSystem = sysFloor;
+      const chatBudget = Math.max(0, currentCtx - sysFloor);
+      const scale = chatBudget / estChatSum;
+      tokUser = Math.round(estUser * scale);
+      tokAssistant = Math.round(estAssistant * scale);
+      tokThink = Math.round(estThink * scale);
+      tokTool = Math.max(0, chatBudget - tokUser - tokAssistant - tokThink);
+    }
+  }
+
+  const totalUsed = currentCtx > 0 ? currentCtx : estChatSum;
+  const pct = activeLimit > 0 ? Math.min(100, Math.round((totalUsed / activeLimit) * 100)) : 0;
+  const remaining = Math.max(0, activeLimit - totalUsed);
+
+  return {
+    activeLimit,
+    currentCtx,
+    effectiveCached,
+    cacheHitPct,
+    isReading,
+    prefillDone,
+    prefillTotal,
+    estChatSum,
+    tokSystem,
+    tokUser,
+    tokAssistant,
+    tokThink,
+    tokTool,
+    totalUsed,
+    pct,
+    remaining,
+    isDanger: pct >= 85,
+    isWarn: pct >= 65 && pct < 85,
+  };
+}
