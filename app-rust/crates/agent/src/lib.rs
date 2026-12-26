@@ -81,9 +81,22 @@ pub struct AppState {
     pub live_metrics: Mutex<LiveMetrics>,
 }
 
-/// Token tahmini ve compaction eşiği (Aşama 6.3).
+/// BPE-duyarlı token tahmini (ASCII ~4 krk/tok, kod/noktalama ~2.4 krk/tok, Türkçe/UTF-8 ~1.9 krk/tok).
 pub fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() + 3) / 4
+    if text.is_empty() {
+        return 0;
+    }
+    let mut units: usize = 0;
+    for ch in text.chars() {
+        if !ch.is_ascii() {
+            units += 52;
+        } else if ch.is_ascii_alphanumeric() || ch == ' ' {
+            units += 25;
+        } else {
+            units += 42;
+        }
+    }
+    (units + 99) / 100
 }
 
 pub fn needs_compaction(used_tokens: u64, ctx_size: u64) -> bool {

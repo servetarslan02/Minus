@@ -63,39 +63,66 @@ export default function ContextRing({
   const prefillDone = Number(slots?.strata_live?.prompt_done || slots?.n_prompt_tokens_processed || 0);
   const prefillTotal = Number(slots?.strata_live?.prompt_total || slots?.n_prompt_tokens || 0);
 
-  // Mesaj geçmişinden gerçek kategori harcamalarını hesapla (yaklaşık 3.6 karakter/token)
-  let userChars = 0;
-  let assistantChars = 0;
-  let thinkChars = 0;
-  let toolChars = 0;
+  // BPE-duyarlı token tahmini (ASCII ~4 krk/tok, kod/JSON ~2.4 krk/tok, Türkçe/UTF-8 ~1.9 krk/tok)
+  const estimateTextTokens = (text) => {
+    if (!text) return 0;
+    let units = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code > 127) {
+        units += 52;
+      } else if (
+        (code >= 48 && code <= 57) ||
+        (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) ||
+        code === 32
+      ) {
+        units += 25;
+      } else {
+        units += 42;
+      }
+    }
+    return Math.ceil(units / 100);
+  };
+
+  let estUser = 0;
+  let estAssistant = 0;
+  let estThink = 0;
+  let estTool = 0;
   for (const m of messages) {
     if (m.role === "user") {
-      userChars += (m.content || "").length + (m.image ? 1024 : 0);
+      estUser += 4 + estimateTextTokens(m.content || "") + (m.image ? 256 : 0);
     } else if (m.role === "assistant") {
+      estAssistant += 4;
       if (Array.isArray(m.blocks) && m.blocks.length > 0) {
         for (const b of m.blocks) {
-          if (b.type === "text") assistantChars += (b.text || "").length;
-          else if (b.type === "reasoning" || b.type === "think") thinkChars += (b.text || "").length;
-          else if (b.type === "tool") {
-            toolChars +=
-              (b.name || "").length +
-              (typeof b.args === "string" ? b.args.length : JSON.stringify(b.args || {}).length) +
-              (b.result || "").length +
-              (b.stdout || "").length +
-              (b.stderr || "").length +
-              (b.out || "").length;
+          if (b.type === "text") {
+            estAssistant += estimateTextTokens(b.text || "");
+          } else if (b.type === "reasoning" || b.type === "think") {
+            estThink += estimateTextTokens(b.text || "");
+          } else if (b.type === "tool") {
+            const argsStr =
+              typeof b.args === "string" ? b.args : JSON.stringify(b.args || {});
+            // b.result zaten stdout+stderr birleşimidir; çift sayımı önlemek için yalnızca biri alınır.
+            const rawOut =
+              b.result || [b.stdout, b.stderr, b.out].filter(Boolean).join("\n");
+            // Offload edilen dev çıktılar LLM bağlamına yalnızca ~2400 karakter önizleme olarak girer.
+            const ctxOut =
+              b.offloaded_path && rawOut.length > 2400
+                ? rawOut.slice(0, 2400)
+                : rawOut;
+            estTool +=
+              16 +
+              estimateTextTokens(b.name || "") +
+              estimateTextTokens(argsStr) +
+              estimateTextTokens(ctxOut);
           }
         }
       } else {
-        assistantChars += (m.content || "").length;
+        estAssistant += estimateTextTokens(m.content || "");
       }
     }
   }
-
-  const estUser = Math.round(userChars / 3.6);
-  const estAssistant = Math.round(assistantChars / 3.6);
-  const estThink = Math.round(thinkChars / 3.6);
-  const estTool = Math.round(toolChars / 3.6);
   const estChatSum = estUser + estAssistant + estThink + estTool;
 
   let tokSystem = 0;
@@ -107,15 +134,18 @@ export default function ContextRing({
   if (currentCtx > 0) {
     if (estChatSum === 0) {
       tokSystem = currentCtx;
-    } else if (currentCtx >= estChatSum) {
+    } else if (currentCtx > estChatSum) {
       tokSystem = currentCtx - estChatSum;
     } else {
-      const scale = currentCtx / estChatSum;
+      // Sıkıştırma/pencere sonrası estChatSum > currentCtx olsa bile sistem + araç şeması asla 0 değildir.
+      const sysFloor = currentCtx >= 800 ? Math.min(Math.round(currentCtx * 0.16), 3200) : 0;
+      tokSystem = sysFloor;
+      const chatBudget = Math.max(0, currentCtx - sysFloor);
+      const scale = chatBudget / estChatSum;
       tokUser = Math.round(estUser * scale);
       tokAssistant = Math.round(estAssistant * scale);
       tokThink = Math.round(estThink * scale);
-      tokTool = Math.max(0, currentCtx - tokUser - tokAssistant - tokThink);
-      tokSystem = 0;
+      tokTool = Math.max(0, chatBudget - tokUser - tokAssistant - tokThink);
     }
   }
 

@@ -257,12 +257,14 @@ pub fn offload_large_tool_output(
     (compact, Some(file_path))
 }
 
-/// Mesaj dizisinin tahmini toplam token sayısı (string + multimodal array + tool_calls).
+/// Mesaj dizisinin tahmini toplam token sayısı (string + multimodal array + reasoning + tool_calls + şablon çerçevesi).
 pub fn estimate_messages_tokens(messages: &[Value]) -> u64 {
     messages
         .iter()
         .map(|m| {
-            let mut t = match m.get("content") {
+            // Her mesajın chat şablonu başlık/kapanış maliyeti (~4 token)
+            let mut t: usize = 4;
+            t += match m.get("content") {
                 Some(Value::String(s)) => estimate_tokens(s),
                 Some(Value::Array(arr)) => arr
                     .iter()
@@ -280,6 +282,9 @@ pub fn estimate_messages_tokens(messages: &[Value]) -> u64 {
                     .sum(),
                 _ => 0,
             };
+            if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                t += estimate_tokens(rc);
+            }
             if let Some(tcs) = m.get("tool_calls") {
                 t += estimate_tokens(&tcs.to_string());
             }
