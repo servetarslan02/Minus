@@ -145,3 +145,24 @@ use serde_json::json;
         assert!(!is_context_overflow_error(503, "model loading"));
         assert!(!is_context_overflow_error(400, "invalid json payload"));
     }
+
+    #[test]
+    fn hard_clamp_context_never_leaves_orphaned_tool_message_after_drop() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "assistant", "content": "x".repeat(900), "tool_calls": [{"id": "c1", "function": {"name": "dosya_oku", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "dosya_oku", "content": "y".repeat(900)}),
+            json!({"role": "user", "content": "z".repeat(900)}),
+            json!({"role": "assistant", "content": "devam"}),
+            json!({"role": "user", "content": "son soru"}),
+        ];
+        let _ = hard_clamp_context(&mut msgs, 250);
+        // İlk iki mesajdan sonra (system + acil bariyer notu) sıradaki mesaj asla yetim `tool` olmamalı.
+        let first_kept_role = msgs
+            .iter()
+            .skip(1)
+            .find(|m| !m["content"].as_str().unwrap_or("").starts_with("[ACİL BAĞLAM BARİYERİ"))
+            .and_then(|m| m["role"].as_str())
+            .unwrap_or("");
+        assert_ne!(first_kept_role, "tool", "yetim tool mesajı kalmamalı: {msgs:?}");
+    }

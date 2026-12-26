@@ -346,11 +346,24 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
     }
 
     // 3) Hâlâ tavanın üzerindeyse sistem (0) + son 2 mesajı koruyarak en eski ara mesajları düşür.
+    // OpenAI/Strata şablonları yetim `tool` mesajını HTTP 400 ile reddettiği için
+    // bir `assistant(tool_calls)` mesajı düştüğünde peşindeki `tool` yanıtlarını da birlikte düşür.
     let mut dropped = 0usize;
     while messages.len() > 3 && estimate_messages_tokens(messages) > target_tokens {
         messages.remove(1);
         dropped += 1;
         changes += 1;
+        while messages.len() > 2
+            && messages
+                .get(1)
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+                == Some("tool")
+        {
+            messages.remove(1);
+            dropped += 1;
+            changes += 1;
+        }
     }
     if dropped > 0 {
         messages.insert(

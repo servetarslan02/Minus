@@ -43,17 +43,21 @@ export default function ContextRing({
   const currentCtx = activeLimit > 0 ? Math.min(rawCtx, activeLimit) : rawCtx;
   if (activeLimit <= 0) return null;
 
-  const effectiveCached = Math.max(
-    Number(cachedTokens || 0),
-    Number(slots?.n_prompt_tokens_cache || 0),
-    Number(slots?.strata_live?.reused || 0)
-  );
-  const rawHitRate = slots?.strata_last?.hit_rate;
+  const effectiveCached = streaming
+    ? Math.max(
+        Number(cachedTokens || 0),
+        Number(slots?.n_prompt_tokens_cache || 0),
+        Number(slots?.strata_live?.reused || 0)
+      )
+    : currentCtx > 0
+      ? Number(cachedTokens || 0)
+      : 0;
+  const rawHitRate = streaming ? slots?.strata_last?.hit_rate : null;
   const cacheHitPct =
     typeof rawHitRate === "number" && Number.isFinite(rawHitRate) && rawHitRate > 0
       ? Math.min(100, Math.round(rawHitRate <= 1 ? rawHitRate * 100 : rawHitRate))
-      : effectiveCached > 0 && livePrompt > 0
-        ? Math.min(100, Math.round((effectiveCached / livePrompt) * 100))
+      : effectiveCached > 0 && (livePrompt > 0 || currentCtx > 0)
+        ? Math.min(100, Math.round((effectiveCached / (livePrompt || currentCtx)) * 100))
         : 0;
   const isReading = streaming && slots?.phase === "reading";
   const prefillDone = Number(slots?.strata_live?.prompt_done || slots?.n_prompt_tokens_processed || 0);

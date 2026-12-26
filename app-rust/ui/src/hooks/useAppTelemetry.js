@@ -93,7 +93,7 @@ export function useAppTelemetry({
           Number(d.n_past || 0),
           Number(d.n_prompt_tokens || 0) + Number(d.n_decoded || 0)
         );
-        if (streamingRef.current && sidNow && liveCtxNow > 0) {
+        if (streamingRef.current && d.is_processing && sidNow && liveCtxNow > 0) {
           setSessionCtxById((prev) => {
             const cur = prev[sidNow] || 0;
             return liveCtxNow > cur ? { ...prev, [sidNow]: liveCtxNow } : prev;

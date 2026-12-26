@@ -217,7 +217,13 @@ pub(super) async fn api_send_message(
                 if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(85) {
                     let before_tok = round_prompt_tok;
                     if messages.len() > 8 {
-                        let split_at = messages.len().saturating_sub(6);
+                        let mut split_at = messages.len().saturating_sub(6);
+                        // Bölme noktası bir `tool` mesajının ortasına denk gelmesin (yetim tool koruması)
+                        while split_at < messages.len().saturating_sub(1)
+                            && messages[split_at].get("role").and_then(|v| v.as_str()) == Some("tool")
+                        {
+                            split_at += 1;
+                        }
                         let old_slice = messages[1..split_at].to_vec();
                         let (summary, _src) = generate_summary_via_llm(
                             &state_bg.http,
@@ -242,6 +248,7 @@ pub(super) async fn api_send_message(
                         )
                         .map(|n| n > 0)
                         .unwrap_or(false);
+                        turn_telem.prompt_tokens = 0;
                         round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
                         let ev_c = json!({
                             "type": "context_compacted",
@@ -255,6 +262,7 @@ pub(super) async fn api_send_message(
                         let target_75 = ctx_size.saturating_mul(75) / 100;
                         let target_raw = ((target_75 as f64) / calibration_ratio.max(0.75)).round() as u64;
                         if hard_clamp_context(&mut messages, target_raw) > 0 {
+                            turn_telem.prompt_tokens = 0;
                             round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
                             let ev_c = json!({
                                 "type": "context_compacted",
@@ -273,6 +281,7 @@ pub(super) async fn api_send_message(
                     let target_80 = ctx_size.saturating_mul(80) / 100;
                     let target_raw = ((target_80 as f64) / calibration_ratio.max(0.75)).round() as u64;
                     if hard_clamp_context(&mut messages, target_raw) > 0 {
+                        turn_telem.prompt_tokens = 0;
                         round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
                         let ev_c = json!({
                             "type": "context_compacted",
@@ -327,6 +336,7 @@ pub(super) async fn api_send_message(
                         round_raw_before_call.saturating_mul(65) / 100
                     };
                     let _ = hard_clamp_context(&mut messages, target_70.max(2048));
+                    turn_telem.prompt_tokens = 0;
                     let after_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
                     let ev_c = json!({
                         "type": "context_compacted",
