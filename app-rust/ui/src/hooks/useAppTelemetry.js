@@ -33,7 +33,10 @@ export function useAppTelemetry({
       setSessionCtxById((prev) => {
         const next = { ...prev };
         for (const s of list) {
-          if (s.context_len > 0) next[s.id] = Math.max(next[s.id] || 0, s.context_len);
+          if (s.context_len > 0) {
+            const isActiveStreaming = streamingRef.current && activeSessionRef.current === s.id;
+            next[s.id] = isActiveStreaming ? Math.max(next[s.id] || 0, s.context_len) : s.context_len;
+          }
         }
         return next;
       });
@@ -77,10 +80,15 @@ export function useAppTelemetry({
         setSlots((prev) =>
           prev &&
           prev.is_processing === d.is_processing &&
+          prev.phase === d.phase &&
           prev.n_ctx === d.n_ctx &&
           prev.n_past === d.n_past &&
           prev.n_prompt_tokens === d.n_prompt_tokens &&
-          prev.n_decoded === d.n_decoded
+          prev.n_prompt_tokens_cache === d.n_prompt_tokens_cache &&
+          prev.n_prompt_tokens_processed === d.n_prompt_tokens_processed &&
+          prev.n_decoded === d.n_decoded &&
+          prev.strata_live?.prompt_done === d.strata_live?.prompt_done &&
+          prev.strata_last?.hit_rate === d.strata_last?.hit_rate
             ? prev
             : d
         );
@@ -89,10 +97,10 @@ export function useAppTelemetry({
           turnRef.current.lastStrataId = d.strata_last.id;
         }
         const sidNow = activeSessionRef?.current;
-        const liveCtxNow = Math.max(
-          Number(d.n_past || 0),
-          Number(d.n_prompt_tokens || 0) + Number(d.n_decoded || 0)
-        );
+        const liveCtxNow =
+          Number(d.n_past || 0) > 0
+            ? Number(d.n_past || 0)
+            : Number(d.n_prompt_tokens || 0) + Number(d.n_decoded || 0);
         if (streamingRef.current && d.is_processing && sidNow && liveCtxNow > 0) {
           setSessionCtxById((prev) => {
             const cur = prev[sidNow] || 0;
