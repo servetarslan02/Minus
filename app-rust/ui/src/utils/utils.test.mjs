@@ -146,7 +146,7 @@ test("createApplyEventBatch handles context_compacted and updates sessionCtxById
   assert.match(messages[0].blocks[0].text, /Bağlam otomatik sıkıştırıldı/);
 });
 
-import { computeContextRingState, estimateTextTokens } from "./contextMath.js";
+import { computeContextRingState, estimateTextTokens, mergeSessionContextsFromServer } from "./contextMath.js";
 
 test("real UI pipeline: sseEventBatch offloadedPath feeds ContextRing without blowing up token estimate", async () => {
   // Gerçekçi uçtan uca UI zinciri: readSseStream -> createApplyEventBatch -> computeContextRingState
@@ -255,4 +255,25 @@ test("readSseStream survives corrupt JSON frames and mid-character Turkish UTF-8
   assert.equal(events.length, 2);
   assert.equal(events[0].content, "İstanbul çağrı: ğüşöçıİ");
   assert.equal(events[1].reason, "overflow_retry");
+});
+
+test("mergeSessionContextsFromServer clears stale ghost context after truncate/compact while protecting active stream", () => {
+  // Daha önce useAppTelemetry.js `if (s.context_len > 0)` kontrolü yüzünden truncate sonrası 0 olan bağlamı silmiyordu.
+  const prev = { s_trunc: 48000, s_stream: 12000, s_other: 9000 };
+  const serverList = [
+    { id: "s_trunc", context_len: 0 },
+    { id: "s_stream", context_len: 4000 },
+    { id: "s_other", context_len: 3200 },
+  ];
+
+  // s_stream aktif akıştayken sunucunun eski 4000 değeri canlı 12000 değerini düşürmemeli,
+  // ama boşta olan s_trunc 0'a sıfırlanmalı ve s_other 3200'e inmeli.
+  const next = mergeSessionContextsFromServer(prev, serverList, "s_stream", true);
+  assert.equal(next.s_trunc, 0, "Truncate sonrası 0 dönen oturumda hayalet bağlam kalmamalı");
+  assert.equal(next.s_stream, 12000, "Aktif stream oturumunun canlı bağlamı sunucu eski değeriyle geriye sarılmamalı");
+  assert.equal(next.s_other, 3200, "Boştaki oturum sıkıştırma sonrası yeni küçük değere düşebilmeli");
+
+  // Stream bittiğinde s_stream de sunucudan gelen kesin değere (0 dahil) güncellenmeli
+  const afterStop = mergeSessionContextsFromServer(next, [{ id: "s_stream", context_len: 0 }], "s_stream", false);
+  assert.equal(afterStop.s_stream, 0);
 });

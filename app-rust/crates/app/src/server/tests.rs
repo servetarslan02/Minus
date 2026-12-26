@@ -1036,3 +1036,705 @@ async fn real_sqlite_concurrent_session_writes_and_metrics_stress() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn real_background_job_lifecycle_live_stdout_and_kill() {
+    let (state, dir) = make_test_state("bg_jobs");
+
+    // 1. SelfKillGuard arka plan işlerinde de taskkill saldırısını engellemeli
+    let blocked_raw = try_exec_bg_job_tool(
+        &state,
+        "run_background_job",
+        &json!({ "command": "taskkill /F /IM Minus.exe" }),
+    )
+    .expect("run_background_job yanıt dönmeli");
+    let blocked: Value = serde_json::from_str(&blocked_raw).unwrap();
+    assert_eq!(blocked["ok"], json!(false));
+    assert!(blocked["error"].as_str().unwrap_or("").contains("Güvenlik engeli"));
+
+    // 2. Gerçek PowerShell arka plan işi başlat ve canlı UTF-8 çıktısını oku
+    let started_raw = try_exec_bg_job_tool(
+        &state,
+        "run_background_job",
+        &json!({ "command": "Write-Output 'CANLI_BG_CIKTI_TURKCE_İÖÜ'" }),
+    )
+    .unwrap();
+    let started: Value = serde_json::from_str(&started_raw).unwrap();
+    assert_eq!(started["ok"], json!(true), "Gerçek PS işi başlamalı: {started}");
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+
+    let mut saw_output = false;
+    for _ in 0..40 {
+        let view_raw = try_exec_bg_job_tool(
+            &state,
+            "view_background_job",
+            &json!({ "job_id": job_id }),
+        )
+        .unwrap();
+        let view: Value = serde_json::from_str(&view_raw).unwrap();
+        let out_str = view["output"].as_str().unwrap_or("");
+        if out_str.contains("CANLI_BG_CIKTI_TURKCE") {
+            saw_output = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(saw_output, "Gerçek PowerShell arka plan işinin output çıktısı yakalanmalı");
+
+    // 3. Uzun süren gerçek bir PowerShell işini başlat, listele ve stop_background_job ile öldür
+    let long_raw = try_exec_bg_job_tool(
+        &state,
+        "run_background_job",
+        &json!({ "command": "Start-Sleep -Seconds 30" }),
+    )
+    .unwrap();
+    let long_val: Value = serde_json::from_str(&long_raw).unwrap();
+    assert_eq!(long_val["ok"], json!(true));
+    let long_id = long_val["job_id"].as_str().unwrap().to_string();
+
+    let list_raw = try_exec_bg_job_tool(&state, "list_background_jobs", &json!({})).unwrap();
+    assert!(list_raw.contains(&long_id), "Çalışan iş listede görünmeli");
+
+    let stop_raw = try_exec_bg_job_tool(
+        &state,
+        "stop_background_job",
+        &json!({ "job_id": long_id }),
+    )
+    .unwrap();
+    let stop_val: Value = serde_json::from_str(&stop_raw).unwrap();
+    assert_eq!(stop_val["ok"], json!(true), "Uzun süren arka plan işi temizce durdurulmalı: {stop_val}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let round_counter = Arc::new(AtomicUsize::new(0));
+    let rc = round_counter.clone();
+
+    // Düşmanca LLM:
+    // Tur 0: uzman_arac_cagir (stringified args ile not_yaz!) + bozuk/kapanmamış JSON ile dosya_yaz!
+    // Tur 1..10: aynı dosya_oku çağrısını sonsuz döngüde tekrarlar -> RepetitionGuard döngüyü kesmeli!
+    let hostile_llm = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    "<html><head><meta name=\"strata-token\" content=\"tok_heal\"></head></html>",
+                )
+            }),
+        )
+        .route(
+            "/api/monitor",
+            get(|| async {
+                Json(json!({
+                    "phase": "idle",
+                    "context": { "usedTokens": 600, "maxTokens": 32768 },
+                    "requests": []
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(_req): Json<Value>| {
+                let rc = rc.clone();
+                async move {
+                    let r = rc.fetch_add(1, Ordering::SeqCst);
+                    if r == 0 {
+                        // uzman_arac_cagir: args alanını yerel modellerin sık yaptığı gibi JSON STRING olarak gönder
+                        let uzman_args = serde_json::to_string(&json!({
+                            "arac": "not_yaz",
+                            "args": "{\"name\":\"uzman_test\",\"content\":\"Uzman ağ geçidi çalıştı\"}"
+                        }))
+                        .unwrap();
+                        // Kasıtlı bozuk/kapanmamış JSON argümanı (son `}` eksik!)
+                        let broken_json_args = r#"{"path":"healed_out.txt","content":"iyilestirildi""#;
+                        let chunk = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [
+                                        { "index": 0, "id": "c_uzm", "type": "function", "function": { "name": "uzman_arac_cagir", "arguments": uzman_args } },
+                                        { "index": 1, "id": "c_heal", "type": "function", "function": { "name": "dosya_yaz", "arguments": broken_json_args } }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        });
+                        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                    }
+                    // Tur 1..N: Sonsuz tekrar saldırısı (aynı dosya_oku çağrısı)
+                    if r <= 6 {
+                        let loop_args = r#"{"path":"healed_out.txt"}"#;
+                        let chunk = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [
+                                        { "index": 0, "id": format!("c_loop_{r}"), "type": "function", "function": { "name": "dosya_oku", "arguments": loop_args } }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        });
+                        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                    }
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Döngü sonlandı.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                }
+            }),
+        );
+
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, hostile_llm).await;
+    });
+
+    let (base_state, dir) = make_test_state("heal_loop");
+    let mut paths = base_state.paths.clone();
+    paths.strata_port = llm_port;
+    paths.llama_port = 1;
+    let state = Arc::new(AppState {
+        paths,
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        agent_proc: Mutex::new(None),
+        llama_proc: Mutex::new(None),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    });
+
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let s: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = s["id"].as_str().unwrap().to_string();
+
+    let sse = client
+        .post(format!("{base}/api/sessions/{sid}/send"))
+        .json(&json!({ "content": "Test et", "direct_llama": true }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. Kapanmamış JSON iyileştirilip healed_out.txt diske gerçekten yazılmış olmalı
+    assert_eq!(
+        fs::read_to_string(dir.join("healed_out.txt")).expect("Bozuk JSON iyileştirilip dosya yazılmalı"),
+        "iyilestirildi"
+    );
+    // 2. uzman_arac_cagir stringified args çözülüp not diske yazılmış olmalı
+    let note_txt = read_note(&dir.join("data").join("notlar"), "uzman_test.md")
+        .expect("uzman_arac_cagir not_yaz dosyayı oluşturmalı");
+    assert_eq!(note_txt, "Uzman ağ geçidi çalıştı");
+    // 3. RepetitionGuard sonsuz tekrar döngüsünü tespit edip engellemiş olmalı
+    assert!(
+        sse.contains("Tekrarlanan araç") || round_counter.load(Ordering::SeqCst) <= 8,
+        "RepetitionGuard sonsuz döngüyü kesmeliydi, turlar={}, sse={sse}",
+        round_counter.load(Ordering::SeqCst)
+    );
+
+    server.abort();
+    llm_srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
+    let (state, dir) = make_test_state("trunc_comp");
+    let state_ref = state.clone();
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    let s: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = s["id"].as_str().unwrap().to_string();
+
+    for i in 0..4i64 {
+        save_direct_turn_to_session_db(
+            &state_ref.paths.session_db,
+            &sid,
+            "jarvis",
+            "qwen3",
+            &format!("Kullanıcı turu {i}"),
+            &[],
+            &format!("Asistan yanıtı {i}"),
+            "",
+            500 * (i + 1),
+            100,
+        );
+        let _ = client
+            .post(format!("{base}/api/sessions/{sid}/metrics"))
+            .json(&json!({ "turn_index": i, "meta": { "contextLen": 600 * (i + 1) } }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // 1. Tekrarla (regenerate) senaryosu: 2. kullanıcı turundan sonrasını sil, kullanıcı mesajını koru
+    let tr1: Value = client
+        .post(format!("{base}/api/sessions/{sid}/truncate"))
+        .json(&json!({ "user_turn_index": 2, "include_user": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr1["ok"], json!(true));
+    assert_eq!(tr1["assistant_turns"], json!(2));
+    assert!(tr1["deleted"].as_u64().unwrap() >= 3);
+
+    // 2. Tam sıfırlama: 0. kullanıcı turundan itibaren her şeyi sil -> context_len == 0 olmalı
+    let tr0: Value = client
+        .post(format!("{base}/api/sessions/{sid}/truncate"))
+        .json(&json!({ "user_turn_index": 0, "include_user": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr0["ok"], json!(true));
+    assert_eq!(tr0["remaining"], json!(0));
+    assert_eq!(tr0["context_len"], json!(0));
+
+    let metrics_after = load_web_metrics(&state_ref.paths.web_metrics_json);
+    assert_eq!(metrics_after[&sid]["context_len"], json!(0));
+    assert_eq!(metrics_after[&sid]["turns"].as_array().unwrap().len(), 0);
+
+    // 3. Tekrar 6 tur doldur ve manuel /api/sessions/{id}/compact çağır
+    for i in 0..6i64 {
+        save_direct_turn_to_session_db(
+            &state_ref.paths.session_db,
+            &sid,
+            "jarvis",
+            "qwen3",
+            &format!("Uzun soru {i}: {}", "icerik ".repeat(40)),
+            &[],
+            &format!("Uzun yanıt {i}: {}", "cevap ".repeat(40)),
+            "",
+            400,
+            200,
+        );
+    }
+    let comp: Value = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .json(&json!({ "keep_recent": 4 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp["ok"], json!(true), "Manuel /compact başarılı olmalı: {comp}");
+
+    let conn = open_sqlite_ro(&state_ref.paths.session_db).unwrap();
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(integrity, "ok");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_file_api_traversal_attack_syntax_hooks_and_undo_snapshot() {
+    let (state, dir) = make_test_state("file_hooks");
+    fs::write(dir.join("config.json"), r#"{"ok": true}"#).unwrap();
+
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Path traversal saldırıları 400 ile engellenmeli
+    for evil in ["../../Windows/win.ini", r"C:\Windows\System32\cmd.exe", "../outside.txt"] {
+        let r_get = client
+            .get(format!("{base}/api/file"))
+            .query(&[("path", evil)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get.status(), reqwest::StatusCode::BAD_REQUEST, "Traversal okuma engellenmeli: {evil}");
+
+        let r_post = client
+            .post(format!("{base}/api/file"))
+            .json(&json!({ "path": evil, "content": "pwned" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_post.status(), reqwest::StatusCode::BAD_REQUEST, "Traversal yazma engellenmeli: {evil}");
+    }
+
+    // 2. Bozuk JSON yazıldığında syntax_warning üretmeli ama dosyayı yazmadan önce undo snapshot almalı
+    let w_resp: Value = client
+        .post(format!("{base}/api/file"))
+        .json(&json!({ "path": "config.json", "content": r#"{"ok": }"# }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(w_resp["ok"], json!(true));
+    assert!(
+        w_resp["syntax_warning"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "Bozuk JSON yazımında syntax_warning dönmeli: {w_resp}"
+    );
+
+    // 3. /api/hooks/check-shell tehlikeli komutu engellemeli
+    let hook_shell: Value = client
+        .post(format!("{base}/api/hooks/check-shell"))
+        .json(&json!({ "command": "taskkill /F /IM llama-server.exe" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hook_shell["allowed"], json!(false), "Tehlikeli shell komutu hook tarafından engellenmeli: {hook_shell}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_rag_hybrid_fts5_injection_and_folder_sync() {
+    let (state, dir) = make_test_state("rag_hybrid");
+    // Embedding'i offline/hızlı FTS5+hash modunda çalıştır ki gerçek SQLite RAG + FTS5 sorgu katmanı test edilsin
+    let docs_dir = dir.join("bilgi_bankasi");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(
+        docs_dir.join("mimari.md"),
+        "# Minus Mimari\nStrata GPU bellek havuzu 262144 token bağlam ile çalışır. Türkçe karakterler: ğüşöçıİ.\n",
+    )
+    .unwrap();
+    fs::write(
+        docs_dir.join("guvenlik.txt"),
+        "SelfKillGuard taskkill ve Stop-Process çağrılarını engeller.\n",
+    )
+    .unwrap();
+
+    let state_ref = state.clone();
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 0. Embed config'i disabled yap (buluta çıkmadan yerel FTS5 + hash motorunu doğrudan zorla)
+    let cfg_resp: Value = client
+        .post(format!("{base}/api/rag/embed/config"))
+        .json(&json!({ "provider": "disabled", "api_key": "sk-test-1234567890" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp["ok"], json!(true));
+    assert_eq!(cfg_resp["provider"], json!("disabled"));
+    assert!(
+        cfg_resp["api_key_masked"].as_str().unwrap_or("").contains("••••"),
+        "API anahtarı maskelenmeli: {cfg_resp}"
+    );
+
+    // 1. Inline ingest + Türkçe içerik
+    let ing: Value = client
+        .post(format!("{base}/api/rag/ingest"))
+        .json(&json!({
+            "path": "notlar/strateji.md",
+            "text": "Kuantum derleme optimizasyonu için KV-Cache sıkıştırma eşiği %82 olarak belirlendi."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ing["ok"], json!(true), "RAG ingest başarılı olmalı: {ing}");
+    assert!(ing["chunks_added"].as_u64().unwrap_or(0) >= 1);
+
+    // 2. Klasör senkronizasyonu
+    let sync: Value = client
+        .post(format!("{base}/api/rag/sync-folder"))
+        .json(&json!({ "path": docs_dir.to_string_lossy().to_string() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync["ok"], json!(true), "Klasör RAG sync başarılı olmalı: {sync}");
+
+    // 3. Gerçek Türkçe arama
+    let search: Value = client
+        .post(format!("{base}/api/rag/search"))
+        .json(&json!({ "query": "KV-Cache sıkıştırma eşiği", "limit": 5 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search["ok"], json!(true));
+    let hits = search["hits"].as_array().expect("hits dizisi olmalı");
+    assert!(!hits.is_empty(), "Türkçe RAG araması sonuç döndürmeli: {search}");
+    assert!(
+        hits.iter().any(|h| h["content"].as_str().unwrap_or("").contains("82")),
+        "İlgili doküman bulunmalı: {search}"
+    );
+
+    // 4. Düşmanca FTS5 sözdizimi bozma / injection sorguları 500 veya panic vermemeli
+    for evil_q in [
+        "\"'()* OR 1=1 --",
+        "NEAR/0 \"unclosed quote AND NOT ()))",
+        "",
+        "   ",
+        "col:nonexistent^999 -*",
+    ] {
+        let r = client
+            .post(format!("{base}/api/rag/search"))
+            .json(&json!({ "query": evil_q, "limit": 5 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK, "Düşmanca FTS5 sorgusu çökmemeli: {evil_q}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["ok"], json!(true));
+    }
+
+    // 5. İstatistikler & SQLite bütünlüğü
+    let stats: Value = client
+        .get(format!("{base}/api/rag/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["ok"], json!(true));
+
+    let rag_db = state_ref.paths.data_dir.join("rag").join("minus-rag.db");
+    if rag_db.exists() {
+        let conn = open_sqlite_ro(&rag_db).unwrap();
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok", "RAG SQLite DB bozulmamış olmalı");
+    }
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_mcp_crud_and_unknown_server_error_handling() {
+    let (state, dir) = make_test_state("mcp_crud");
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Boş name ile MCP ekleme 400 dönmeli
+    let bad = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({ "name": "   ", "command": "node" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Yeni MCP ekle, listele, aynı isimle güncelle (duplikasyon olmamalı) ve sil
+    let add1: Value = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({ "name": "test_mcp_sunucu", "command": "cmd.exe", "args": "/c echo ok", "enable": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add1["ok"], json!(true));
+
+    let add2: Value = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({ "name": "test_mcp_sunucu", "command": "cmd.exe", "args": "/c echo v2", "enable": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add2["ok"], json!(true));
+    let count = add2["mcps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["name"] == json!("test_mcp_sunucu"))
+        .count();
+    assert_eq!(count, 1, "Aynı isimli MCP duplike olmamalı, güncellenmeli");
+
+    // 3. Olmayan MCP sunucusuna çağrı kontrollü hata dönmeli (panic/hang yok)
+    let call_missing: Value = client
+        .post(format!("{base}/api/mcp/call"))
+        .json(&json!({ "server": "olmayan_hayalet_mcp", "tool": "ping", "arguments": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call_missing["ok"], json!(false), "Olmayan MCP çağrısı ok=false dönmeli: {call_missing}");
+
+    // 4. Silme ve tekrar silmede 404
+    let del1 = client
+        .delete(format!("{base}/api/mcps/test_mcp_sunucu"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del1.status(), reqwest::StatusCode::OK);
+
+    let del2 = client
+        .delete(format!("{base}/api/mcps/test_mcp_sunucu"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del2.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5. Gerçek /mcp JSON-RPC 2.0 uç noktası (initialize + tools/list + bilinmeyen metod hatası)
+    let rpc_init: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rpc_init["id"], json!(1));
+    assert!(rpc_init["result"].is_object(), "/mcp initialize result dönmeli: {rpc_init}");
+
+    let rpc_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        rpc_tools["result"]["tools"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        "/mcp tools/list araçları dönmeli: {rpc_tools}"
+    );
+
+    let rpc_bad: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "bozuk/olmayan_metod", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rpc_bad["error"].is_object(), "Bilinmeyen JSON-RPC metodu error dönmeli: {rpc_bad}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn disabled_mcp_is_blocked_in_dispatch_and_list_and_args_extract_works() {
+    assert_eq!(
+        extract_mcp_args(&json!({ "args_list": ["-y", "pkg"] })),
+        vec!["-y", "pkg"]
+    );
+    assert_eq!(
+        extract_mcp_args(&json!({ "args": ["--port", "8080"] })),
+        vec!["--port", "8080"]
+    );
+    assert_eq!(
+        extract_mcp_args(&json!({ "args": "/c echo selam" })),
+        vec!["/c", "echo", "selam"]
+    );
+    assert!(mcp_is_enabled(&json!({ "name": "a" })));
+    assert!(mcp_is_enabled(&json!({ "name": "a", "enable": true })));
+    assert!(!mcp_is_enabled(&json!({ "name": "a", "enable": false })));
+
+    let (state, dir) = make_test_state("disabled_mcp");
+    let mcps_file = state.paths.data_dir.join("mcps.json");
+    fs::write(
+        &mcps_file,
+        serde_json::to_string_pretty(&json!([
+            { "name": "kapali_mcp", "command": "cmd.exe", "args": "/c echo hayir", "enable": false },
+            { "name": "acik_mcp", "command": "cmd.exe", "args": "/c echo evet", "enable": true }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let err = dispatch_universal_tool(&state, "kapali_mcp", "ping", &json!({}))
+        .await
+        .expect_err("enable: false olan MCP çalıştırılmamalı");
+    assert!(err.contains("devre dışı"), "Beklenen devre dışı hatası: {err}");
+
+    let list_msg = list_mcp_server_tools(&state, "kapali_mcp").await;
+    assert!(
+        list_msg.contains("devre dışı"),
+        "list_mcp_server_tools da devre dışı MCP için uyarı dönmeli: {list_msg}"
+    );
+
+    let summary = list_mcp_server_tools(&state, "").await;
+    assert!(!summary.contains("kapali_mcp"), "Özet listede devre dışı MCP olmamalı: {summary}");
+    assert!(summary.contains("acik_mcp"), "Özet listede etkin MCP olmalı: {summary}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

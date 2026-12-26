@@ -337,20 +337,24 @@ pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -
             };
 
             let pid = job.pid;
+            // Önce doğrudan Win32 TerminateProcess (child.kill) ile ana süreci anında durdur;
+            // ardından olası alt süreç ağacını temizlemek için taskkill /F /T'yi bloklamadan tetikle.
+            let mut child_guard = job.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut child) = child_guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            drop(child_guard);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 let mut tk = Command::new("taskkill");
                 tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .creation_flags(0x0800_0000);
-                let _ = tk.status();
-            }
-            let mut child_guard = job.child.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut child) = child_guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = tk.spawn();
             }
             *job.status.lock().unwrap_or_else(|e| e.into_inner()) = "killed".to_string();
             *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());

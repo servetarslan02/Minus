@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, getAuthHeaders } from "../api.js";
+import { mergeSessionContextsFromServer } from "../utils/contextMath.js";
 
 export function useAppTelemetry({
   sbSearch, setStatus, setSessions, setModelsData,
@@ -30,16 +31,9 @@ export function useAppTelemetry({
       const d = await api(`/api/sessions?limit=90&q=${encodeURIComponent(q)}`);
       const list = d.sessions || [];
       setSessions(list);
-      setSessionCtxById((prev) => {
-        const next = { ...prev };
-        for (const s of list) {
-          if (s.context_len > 0) {
-            const isActiveStreaming = streamingRef.current && activeSessionRef.current === s.id;
-            next[s.id] = isActiveStreaming ? Math.max(next[s.id] || 0, s.context_len) : s.context_len;
-          }
-        }
-        return next;
-      });
+      setSessionCtxById((prev) =>
+        mergeSessionContextsFromServer(prev, list, activeSessionRef.current, streamingRef.current)
+      );
       return list;
     } catch {
       return [];

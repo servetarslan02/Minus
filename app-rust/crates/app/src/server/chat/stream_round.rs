@@ -74,13 +74,7 @@ pub(super) async fn run_stream_round(
                     std::collections::BTreeMap::new();
                 let mut round_error = false;
 
-                match send_llama_chat_stream(
-                    &state_bg.http,
-                    &backend_base,
-                    &llama_payload,
-                )
-                .await
-                {
+                match send_llama_chat_stream(&state_bg.http, &backend_base, &llama_payload).await {
                     Ok(resp) if resp.status().is_success() => {
                         let mut stream = resp.bytes_stream();
                         let mut raw_buf: Vec<u8> = Vec::new();
@@ -373,11 +367,26 @@ pub(super) async fn run_stream_round(
                         if inner_name.is_empty() {
                             entry.3 = Some("Hata: uzman_arac_cagir için 'arac' adı gerekli.".to_string());
                         } else {
-                            let inner_args = entry
-                                .2
-                                .get("args")
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
+                            let mut inner_args = match entry.2.get("args") {
+                                Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim())
+                                    .unwrap_or_else(|_| json!({})),
+                                Some(v) if !v.is_null() => v.clone(),
+                                _ => {
+                                    // Model args nesnesi yerine parametreleri üst düzeyde verdiyse kurtar
+                                    let mut map = serde_json::Map::new();
+                                    if let Some(obj) = entry.2.as_object() {
+                                        for (k, v) in obj {
+                                            if !matches!(k.as_str(), "arac" | "tool" | "name" | "args") {
+                                                map.insert(k.clone(), v.clone());
+                                            }
+                                        }
+                                    }
+                                    Value::Object(map)
+                                }
+                            };
+                            if !inner_args.is_object() {
+                                inner_args = json!({});
+                            }
                             entry.1 = inner_name;
                             entry.2 = inner_args;
                         }

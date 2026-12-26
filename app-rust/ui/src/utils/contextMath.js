@@ -145,3 +145,18 @@ export function computeContextRingState({
     isWarn: pct >= 65 && pct < 85,
   };
 }
+
+export function mergeSessionContextsFromServer(prev, sessions, activeSessionId, isStreaming) {
+  const next = { ...(prev || {}) };
+  for (const s of sessions || []) {
+    if (!s || !s.id) continue;
+    const isActiveStreaming = Boolean(isStreaming) && activeSessionId === s.id;
+    const serverCtx = Number(s.context_len || 0);
+    if (isActiveStreaming) {
+      if (serverCtx > 0) next[s.id] = Math.max(next[s.id] || 0, serverCtx);
+    } else {
+      next[s.id] = serverCtx;
+    }
+  }
+  return next;
+}
