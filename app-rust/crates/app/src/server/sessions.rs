@@ -313,10 +313,72 @@ pub(super) async fn api_session_checkpoint(
     }))
 }
 
-pub(super) async fn api_delete_session(
+pub(super) fn session_sandbox_dir(root: &Path, sid: &str) -> Option<PathBuf> {
+    let clean = sid.trim();
+    if clean.is_empty()
+        || clean.len() > 96
+        || !clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    Some(root.join("calismalar").join("sohbetler").join(clean))
+}
+
+fn dir_stats_recursive(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                files += 1;
+                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    (files, bytes)
+}
+
+pub(super) async fn api_session_sandbox(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
 ) -> Json<Value> {
+    let Some(dir) = session_sandbox_dir(&state.paths.root, &sid) else {
+        return Json(json!({ "ok": false, "exists": false, "file_count": 0, "total_bytes": 0 }));
+    };
+    let dir_clone = dir.clone();
+    let (exists, file_count, total_bytes) = tokio::task::spawn_blocking(move || {
+        if dir_clone.is_dir() {
+            let (fc, tb) = dir_stats_recursive(&dir_clone);
+            (true, fc, tb)
+        } else {
+            (false, 0, 0)
+        }
+    })
+    .await
+    .unwrap_or((false, 0, 0));
+    Json(json!({
+        "ok": true,
+        "exists": exists,
+        "path": dir.display().to_string(),
+        "file_count": file_count,
+        "total_bytes": total_bytes
+    }))
+}
+
+pub(super) async fn api_delete_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let delete_files = q
+        .get("delete_files")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     {
         let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = load_web_metrics(&state.paths.web_metrics_json);
@@ -339,7 +401,15 @@ pub(super) async fn api_delete_session(
             Ok(())
         });
     }
-    Json(json!({ "ok": true }))
+    let mut deleted_files = false;
+    if delete_files {
+        if let Some(dir) = session_sandbox_dir(&state.paths.root, &sid) {
+            if dir.is_dir() && fs::remove_dir_all(&dir).is_ok() {
+                deleted_files = true;
+            }
+        }
+    }
+    Json(json!({ "ok": true, "deleted_files": deleted_files }))
 }
 
 pub(super) async fn api_fork_session(

@@ -237,9 +237,10 @@ export function useSessionCrud({
     }
   };
 
-  const deleteSession = async (id) => {
+  const deleteSession = async (id, deleteFiles = false) => {
     try {
-      await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const qs = deleteFiles ? "?delete_files=1" : "";
+      const res = await api(`/api/sessions/${encodeURIComponent(id)}${qs}`, { method: "DELETE" });
       setSessionCtxById((prev) => {
         const next = { ...prev };
         delete next[id];
@@ -247,13 +248,41 @@ export function useSessionCrud({
       });
       if (activeSessionRef.current === id || sessionId === id) newChat();
       loadSessions();
-      toast("Sohbet silindi.", "ok");
+      toast(
+        deleteFiles && res?.deleted_files
+          ? "Sohbet ve çalışma klasöründeki dosyalar silindi."
+          : "Sohbet silindi.",
+        "ok"
+      );
     } catch (e) {
       toast(e.message || "Sohbet silinemedi.", "err");
     }
   };
 
   const requestDeleteSession = async (s) => {
+    let sandbox = null;
+    try {
+      sandbox = await api(`/api/sessions/${encodeURIComponent(s.id)}/sandbox`);
+    } catch {}
+    const fileCount = Number(sandbox?.file_count || 0);
+    if (fileCount > 0) {
+      const kb = Math.max(1, Math.round(Number(sandbox?.total_bytes || 0) / 1024));
+      const choice = await askConfirm({
+        title: "Sohbeti ve Dosyaları Sil",
+        description: `"${s.title || "Yeni sohbet"}" sohbetine ait çalışma klasöründe ${fileCount} dosya (${kb} KB) bulunuyor. Dosyalar da silinsin mi?`,
+        confirmText: "Sohbet + Dosyaları Sil",
+        secondaryText: "Dosyalar Kalsın",
+        cancelText: "Vazgeç",
+        tone: "danger",
+        icon: "trash",
+      });
+      if (choice === true) {
+        deleteSession(s.id, true);
+      } else if (choice === "secondary") {
+        deleteSession(s.id, false);
+      }
+      return;
+    }
     const ok = await askConfirm({
       title: "Sohbeti Sil",
       description: `"${s.title || "Yeni sohbet"}" sohbeti ve içindeki mesajlar kalıcı olarak silinecek.`,
@@ -262,7 +291,7 @@ export function useSessionCrud({
       tone: "danger",
       icon: "trash",
     });
-    if (ok) deleteSession(s.id);
+    if (ok) deleteSession(s.id, false);
   };
 
   const toggleStarSession = async (s) => {

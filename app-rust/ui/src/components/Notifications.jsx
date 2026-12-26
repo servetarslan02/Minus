@@ -126,20 +126,32 @@ export function ConfirmDialog({ dialog, onResolve }) {
               </div>
             </div>
 
-            <div className="mt-5 flex items-center justify-end gap-2">
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
               <button
                 ref={cancelBtnRef}
                 type="button"
                 autoFocus={isDanger}
                 onClick={() => onResolve(false)}
+                data-testid="confirm-cancel-btn"
                 className="px-3.5 py-2 rounded-xl text-[12.5px] font-medium border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
               >
                 {dialog.cancelText || "Vazgeç"}
               </button>
+              {dialog.secondaryText && (
+                <button
+                  type="button"
+                  onClick={() => onResolve("secondary")}
+                  data-testid="confirm-secondary-btn"
+                  className="px-3.5 py-2 rounded-xl text-[12.5px] font-medium border border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 transition cursor-pointer"
+                >
+                  {dialog.secondaryText}
+                </button>
+              )}
               <button
                 type="button"
                 autoFocus={!isDanger}
                 onClick={() => onResolve(true)}
+                data-testid="confirm-primary-btn"
                 style={{
                   background: tone.btnBg,
                   color: tone.btnText,

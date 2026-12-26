@@ -19,19 +19,55 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
     stripped == "c:\\windows" || stripped.starts_with("c:\\windows\\")
 }
 
+fn sandbox_category_for_file(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "py" | "js" | "jsx" | "ts" | "tsx" | "rs" | "ps1" | "sh" | "cs" | "cpp" | "c" | "h" | "go" | "java" => "kodlar",
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "glb" | "gltf" | "fbx" | "obj" | "stl" | "mp4" | "webm" | "wav" | "mp3" | "ogg" => "medya",
+        "csv" | "json" | "tsv" | "xlsx" | "xml" | "yaml" | "yml" => "veriler",
+        _ => "belgeler",
+    }
+}
+
+fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_write: bool) -> PathBuf {
+    let target = std::path::PathBuf::from(p_str);
+    if target.is_absolute() {
+        return target;
+    }
+    let has_dir_sep = p_str.contains('/') || p_str.contains('\\');
+    if !has_dir_sep {
+        if let Some(sb_dir) = sid.and_then(|s| session_sandbox_dir(&state.paths.root, s)) {
+            let cat = sandbox_category_for_file(p_str);
+            let sb_path = sb_dir.join(cat).join(p_str);
+            if is_write || sb_path.exists() {
+                return sb_path;
+            }
+        }
+    }
+    state.paths.root.join(target)
+}
+
 pub(super) fn try_exec_fs_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
+    try_exec_fs_tool_with_sid(state, None, name, args)
+}
+
+pub(super) fn try_exec_fs_tool_with_sid(
+    state: &AppState,
+    sid: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
     let out = match name {
         "dosya_oku" | "read_file" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
             }
-            let target = std::path::PathBuf::from(p_str);
-            let abs = if target.is_absolute() {
-                target
-            } else {
-                state.paths.root.join(target)
-            };
+            let abs = resolve_fs_tool_path(state, sid, p_str, false);
             match fs::read_to_string(&abs) {
                 Ok(txt) => {
                     let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
@@ -67,12 +103,7 @@ pub(super) fn try_exec_fs_tool(state: &AppState, name: &str, args: &Value) -> Op
             if old_text.is_empty() {
                 return Some("Hata: old_text boş".to_string());
             }
-            let target = std::path::PathBuf::from(p_str);
-            let abs = if target.is_absolute() {
-                target
-            } else {
-                state.paths.root.join(target)
-            };
+            let abs = resolve_fs_tool_path(state, sid, p_str, false);
             if is_protected_windows_path(&abs) {
                 return Some("Güvenlik engeli: C:\\Windows altına yazılamaz.".to_string());
             }
@@ -214,12 +245,7 @@ pub(super) fn try_exec_fs_tool(state: &AppState, name: &str, args: &Value) -> Op
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
             }
-            let target = std::path::PathBuf::from(p_str);
-            let abs = if target.is_absolute() {
-                target
-            } else {
-                state.paths.root.join(target)
-            };
+            let abs = resolve_fs_tool_path(state, sid, p_str, true);
             if is_protected_windows_path(&abs) {
                 return Some("Güvenlik engeli: C:\\Windows altına yazılamaz.".to_string());
             }

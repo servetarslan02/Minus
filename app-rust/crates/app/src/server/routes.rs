@@ -9,6 +9,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/slots", get(api_slots))
                 .route("/api/sessions", get(api_list_sessions).post(api_create_session))
                 .route("/api/sessions/{id}", get(api_get_session).delete(api_delete_session))
+                .route("/api/sessions/{id}/sandbox", get(api_session_sandbox))
                 .route("/api/sessions/{id}/checkpoint", get(api_session_checkpoint))
                 .route("/api/sessions/{id}/send", post(api_send_message))
                 .route("/api/sessions/{id}/stream", get(api_stream_reattach))

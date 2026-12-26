@@ -323,7 +323,7 @@ export default function App() {
     const fn = confirmResolverRef.current;
     confirmResolverRef.current = null;
     setConfirmDialog(null);
-    if (fn) fn(Boolean(val));
+    if (fn) fn(typeof val === "string" ? val : Boolean(val));
   };
 
   const resetTurnMetrics = () => {

@@ -187,6 +187,9 @@ fn execute_agent_tool_impl(
     if let Some(res) = bg_jobs::try_exec_bg_job_tool_with_ctx(state_arc, Some(state), sid, name, args) {
         return ToolExecResult::from_text(res, started.elapsed().as_millis() as u64);
     }
+    if let Some(res) = try_exec_fs_tool_with_sid(state, sid, name, args) {
+        return ToolExecResult::from_text(res, started.elapsed().as_millis() as u64);
+    }
     let txt = execute_agent_tool_inner(state, name, args);
     ToolExecResult::from_text(txt, started.elapsed().as_millis() as u64)
 }

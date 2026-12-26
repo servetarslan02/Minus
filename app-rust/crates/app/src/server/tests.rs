@@ -735,8 +735,11 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
     assert!(sse.contains("\"offloaded_path\""), "SSE tool_call_response içinde offloaded_path olmalı");
     assert!(sse.contains("3 turlu ajan döngüsü tamamlandı."));
 
-    // Disk doğrulaması: big_real.log gerçekten yazılmış olmalı
-    assert_eq!(fs::read_to_string(dir.join("big_real.log")).unwrap(), huge_content);
+    // Disk doğrulaması: big_real.log aktif sohbetin sandbox/belgeler klasörüne gerçekten yazılmış olmalı
+    assert_eq!(
+        fs::read_to_string(dir.join("calismalar").join("sohbetler").join(&sid).join("belgeler").join("big_real.log")).unwrap(),
+        huge_content
+    );
 
     // Oturum bazlı todo gerçekten diske kaydedilmiş olmalı
     let todos_resp: Value = client
@@ -1240,9 +1243,10 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
         .await
         .unwrap();
 
-    // 1. Kapanmamış JSON iyileştirilip healed_out.txt diske gerçekten yazılmış olmalı
+    // 1. Kapanmamış JSON iyileştirilip healed_out.txt aktif sohbetin sandbox/belgeler klasörüne yazılmış olmalı
     assert_eq!(
-        fs::read_to_string(dir.join("healed_out.txt")).expect("Bozuk JSON iyileştirilip dosya yazılmalı"),
+        fs::read_to_string(dir.join("calismalar").join("sohbetler").join(&sid).join("belgeler").join("healed_out.txt"))
+            .expect("Bozuk JSON iyileştirilip dosya yazılmalı"),
         "iyilestirildi"
     );
     // 2. uzman_arac_cagir stringified args çözülüp not diske yazılmış olmalı
@@ -3141,5 +3145,58 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     assert!(ay_ns.contains("uzman") && ay_ns.contains("proje_analiz"));
 
     mock_srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_sandbox_enforces_bare_file_write_read_edit() {
+    let (state, dir) = make_test_state("sandbox_enforce");
+    let sid = "sohbet_test_42";
+
+    // 1. Çıplak belge adı -> calismalar/sohbetler/<sid>/belgeler/rapor.md
+    let w_doc = execute_agent_tool_with_ctx(
+        &state,
+        Some(sid),
+        "dosya_yaz",
+        &json!({ "path": "rapor.md", "content": "BASLIK\nESKI_SATIR\n" }),
+    );
+    assert!(w_doc.combined.contains("Yazıldı:"), "dosya_yaz başarılı olmalı: {}", w_doc.combined);
+    let expected_doc = dir.join("calismalar").join("sohbetler").join(sid).join("belgeler").join("rapor.md");
+    assert!(expected_doc.is_file(), "rapor.md sandbox/belgeler içine yazılmalı: {}", expected_doc.display());
+    assert!(!dir.join("rapor.md").exists(), "proje köküne yazılmamalı");
+
+    // 2. Çıplak kod adı -> calismalar/sohbetler/<sid>/kodlar/script.py
+    let w_code = execute_agent_tool_with_ctx(
+        &state,
+        Some(sid),
+        "dosya_yaz",
+        &json!({ "path": "script.py", "content": "print(1)\n" }),
+    );
+    assert!(w_code.combined.contains("Yazıldı:"));
+    assert!(dir.join("calismalar").join("sohbetler").join(sid).join("kodlar").join("script.py").is_file());
+
+    // 3. Aynı çıplak adla dosya_oku ve dosya_duzenle sorunsuz sandbox'taki dosyayı bulmalı
+    let r_doc = execute_agent_tool_with_ctx(&state, Some(sid), "dosya_oku", &json!({ "path": "rapor.md" }));
+    assert!(r_doc.combined.contains("ESKI_SATIR"), "dosya_oku sandbox dosyasını okumalı: {}", r_doc.combined);
+
+    let e_doc = execute_agent_tool_with_ctx(
+        &state,
+        Some(sid),
+        "dosya_duzenle",
+        &json!({ "path": "rapor.md", "old_text": "ESKI_SATIR", "new_text": "YENI_SATIR" }),
+    );
+    assert!(e_doc.combined.contains("Düzenlendi:"), "dosya_duzenle sandbox dosyasını düzenlemeli: {}", e_doc.combined);
+    assert!(fs::read_to_string(&expected_doc).unwrap().contains("YENI_SATIR"));
+
+    // 4. Açık klasör yolu verildiğinde kullanıcının belirttiği yere yazmalı
+    let w_explicit = execute_agent_tool_with_ctx(
+        &state,
+        Some(sid),
+        "dosya_yaz",
+        &json!({ "path": "ozel_klasor/dis.txt", "content": "OZEL" }),
+    );
+    assert!(w_explicit.combined.contains("Yazıldı:"));
+    assert!(dir.join("ozel_klasor").join("dis.txt").is_file());
+
     let _ = fs::remove_dir_all(&dir);
 }
