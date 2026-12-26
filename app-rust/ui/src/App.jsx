@@ -435,7 +435,7 @@ export default function App() {
 
   const activeSession = sessions.find((s) => s.id === sessionId) || null;
   const activeModel = status?.active?.model || "Model yükleniyor…";
-  const activeCtx = status?.active?.context_size || 262144;
+  const activeCtx = Number(slots?.n_ctx || 0) || status?.active?.context_size || 262144;
   const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;
   const agentUp = Boolean(status?.services?.agent_api?.running);
   const llamaUp = Boolean(status?.services?.llama_server?.running);

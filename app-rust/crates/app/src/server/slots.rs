@@ -73,18 +73,31 @@ pub(super) async fn api_slots(
             .unwrap_or(0.0);
 
             let prompt_done = m.pointer("/prompt/done").and_then(|v| v.as_u64()).unwrap_or(0);
-            let prompt_total = m
+            let context_used = m
                 .pointer("/context/usedTokens")
                 .and_then(|v| v.as_u64())
+                .filter(|&x| x > 0);
+            let prompt_only = m
+                .pointer("/prompt/total")
+                .and_then(|v| v.as_u64())
                 .filter(|&x| x > 0)
-                .or_else(|| m.pointer("/prompt/total").and_then(|v| v.as_u64()).filter(|&x| x > 0))
                 .or_else(|| last_done.and_then(|r| r.get("tokensIn")).and_then(|v| v.as_u64()))
                 .unwrap_or(0);
+            let prompt_total = if prompt_only > 0 {
+                prompt_only
+            } else {
+                context_used.unwrap_or(0)
+            };
             let generated = m
                 .pointer("/generation/done")
                 .and_then(|v| v.as_u64())
                 .or_else(|| last_done.and_then(|r| r.get("tokensOut")).and_then(|v| v.as_u64()))
                 .unwrap_or(0);
+            // Strata /context/usedTokens toplam bağlamı verir; üstüne generated eklenerek çift sayım yapılmaz.
+            let n_past = match context_used {
+                Some(used) => used,
+                None => prompt_total.saturating_add(generated),
+            };
             let mon_ctx = m
                 .pointer("/context/maxTokens")
                 .and_then(|v| v.as_u64())
@@ -140,7 +153,7 @@ pub(super) async fn api_slots(
                 "is_processing": is_processing,
                 "phase": phase,
                 "n_ctx": max_ctx,
-                "n_past": prompt_total.saturating_add(generated),
+                "n_past": n_past,
                 "n_prompt_tokens": prompt_total,
                 "n_prompt_tokens_cache": cached_tokens,
                 "n_prompt_tokens_processed": if prompt_done > 0 { prompt_done } else { prompt_total.saturating_sub(cached_tokens) },

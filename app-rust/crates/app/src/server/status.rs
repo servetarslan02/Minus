@@ -284,10 +284,10 @@ pub(super) fn find_llama_worker_port(logs_dir: &Path) -> Option<u16> {
     None
 }
 
-pub(super) fn load_strata_instance_info() -> Option<(u16, String)> {
+pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
     use std::sync::OnceLock;
-    use std::time::Instant;
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<(u16, String)>)>>> = OnceLock::new();
+    use std::time::{Instant, SystemTime};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(u16, String)>)>>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock() {
         if let Some((ts, ref val)) = *guard {
@@ -296,7 +296,7 @@ pub(super) fn load_strata_instance_info() -> Option<(u16, String)> {
             }
         }
     }
-    let mut found: Option<(u16, String)> = None;
+    let mut dated: Vec<(SystemTime, u16, String)> = Vec::new();
     if let Ok(home) = env::var("USERPROFILE") {
         let dir = PathBuf::from(home).join(".strata").join("data").join("native-instances");
         if let Ok(entries) = fs::read_dir(dir) {
@@ -305,6 +305,10 @@ pub(super) fn load_strata_instance_info() -> Option<(u16, String)> {
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
                 if let Ok(raw) = fs::read_to_string(&path) {
                     if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                         let p = v
@@ -319,12 +323,18 @@ pub(super) fn load_strata_instance_info() -> Option<(u16, String)> {
                             .trim()
                             .to_string();
                         if p > 0 {
-                            found = Some((p, key));
-                            break;
+                            dated.push((mtime, p, key));
                         }
                     }
                 }
             }
+        }
+    }
+    dated.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut found: Vec<(u16, String)> = Vec::new();
+    for (_, p, key) in dated {
+        if found.iter().all(|(ep, _)| *ep != p) {
+            found.push((p, key));
         }
     }
     if let Ok(mut guard) = cell.lock() {
@@ -476,7 +486,7 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
             candidates.push(prev.clone());
         }
     }
-    if let Some((inst_port, key)) = load_strata_instance_info() {
+    for (inst_port, key) in load_strata_instances() {
         if candidates.iter().all(|(cp, _)| *cp != inst_port) {
             candidates.push((inst_port, key));
         }
