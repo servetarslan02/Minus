@@ -4,6 +4,30 @@ export function createApplyEventBatch({
   sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
   setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos, setTodoOpen,
 }) {
+  let ttsBuf = "";
+  let serverTtsSeen = false;
+  const speakSentence = (raw) => {
+    const clean = String(raw || "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/[`*_#>\[\]()]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean || clean.length < 2) return;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      const u = new SpeechSynthesisUtterance(clean);
+      u.lang = "tr-TR";
+      window.speechSynthesis.speak(u);
+      window.dispatchEvent(new CustomEvent("minus:tts-state", { detail: { speaking: true, sentence: clean } }));
+    }
+  };
+  if (typeof window !== "undefined") {
+    const onBargeIn = () => {
+      ttsBuf = "";
+      try { window.speechSynthesis?.cancel(); } catch {}
+    };
+    window.addEventListener("minus:tts-barge-in", onBargeIn, { once: true });
+  }
+
   const applyEventBatch = (eventsToApply) => {
     if (!eventsToApply.length) return;
     let nextTokenMeta = null;
@@ -16,6 +40,14 @@ export function createApplyEventBatch({
       const t = ev.type || "";
       if (t === "agent_choice" || t === "message_chunk") {
         turnRef.current.decoded += 1;
+        if (autoSpeakRef?.current && !serverTtsSeen && ev.content) {
+          ttsBuf += ev.content;
+          const m = ttsBuf.match(/^([\s\S]*?[.!?…\n])(?:\s|$)([\s\S]*)$/);
+          if (m && m[1].trim().length >= 8) {
+            speakSentence(m[1]);
+            ttsBuf = m[2] || "";
+          }
+        }
       } else if (t === "agent_choice_reasoning" || t === "reasoning") {
         turnRef.current.reasonTokens += 1;
       } else if (t === "browser_event") {
@@ -25,11 +57,16 @@ export function createApplyEventBatch({
           latestTodos = ev.todos;
         }
       } else if (t === "tts_sentence") {
-        if (autoSpeakRef.current && ev.sentence && typeof window !== "undefined" && "speechSynthesis" in window) {
-          const u = new SpeechSynthesisUtterance(ev.sentence);
-          u.lang = "tr-TR";
-          window.speechSynthesis.speak(u);
+        serverTtsSeen = true;
+        ttsBuf = "";
+        if (autoSpeakRef?.current && ev.sentence) {
+          speakSentence(ev.sentence);
         }
+      } else if (t === "done" || t === "stream_stopped") {
+        if (autoSpeakRef?.current && !serverTtsSeen && ttsBuf.trim()) {
+          speakSentence(ttsBuf);
+        }
+        ttsBuf = "";
       }
     }
     if (sawBrowserEvent) {

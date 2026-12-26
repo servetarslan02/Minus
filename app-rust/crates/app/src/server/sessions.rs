@@ -327,3 +327,103 @@ pub(super) async fn api_delete_session(
     Json(json!({ "ok": true }))
 }
 
+pub(super) async fn api_fork_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let up_to = body.get("up_to_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+    static FORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = FORK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let new_sid = format!("fork-{:x}-{:x}-{:x}", now_ms(), std::process::id(), seq);
+    let db_path = state.paths.session_db.clone();
+    let default_wd = state.paths.root.to_string_lossy().to_string();
+    let sid_clone = sid.clone();
+    let new_sid_clone = new_sid.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
+        if !db_path.exists() {
+            return Err("Oturum veritabanı bulunamadı.".into());
+        }
+        with_db_write(&db_path, |conn| {
+            let (orig_title, orig_wd): (String, String) = conn
+                .query_row(
+                    "SELECT COALESCE(title, ''), COALESCE(working_dir, ?2) FROM sessions WHERE id = ?1",
+                    params![sid_clone, default_wd],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (String::new(), default_wd.clone()));
+            let base_title = orig_title.trim();
+            let fork_title = if base_title.is_empty() {
+                "[Dal] Yeni Sohbet".to_string()
+            } else if base_title.starts_with("[Dal]") {
+                base_title.to_string()
+            } else {
+                format!("[Dal] {base_title}")
+            };
+            conn.execute(
+                "INSERT INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3)",
+                params![new_sid_clone, fork_title, orig_wd],
+            )?;
+
+            let mut stmt = conn.prepare(
+                "SELECT item_type, message_json, summary_text, agent_name, model, usage_json, position FROM session_items WHERE session_id = ?1 ORDER BY position ASC, id ASC"
+            )?;
+            let rows: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, i64)> = stmt
+                .query_map(params![sid_clone], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?
+                .flatten()
+                .collect();
+
+            let take_count = if up_to >= 0 {
+                // UI'deki mesaj dizini user/assistant gruplamasına göre daha kısa olabileceğinden
+                // en az (up_to + 1) adet user+assistant dönüşünü kapsayacak şekilde kopyala
+                let mut ui_turns: i64 = -1;
+                let mut cutoff = rows.len();
+                for (i, (_, mjson, _, _, _, _, _)) in rows.iter().enumerate() {
+                    let role = mjson
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    if role == "user" || role == "assistant" {
+                        ui_turns += 1;
+                    }
+                    if ui_turns > up_to {
+                        cutoff = i;
+                        break;
+                    }
+                }
+                cutoff
+            } else {
+                rows.len()
+            };
+
+            let mut copied = 0usize;
+            for (pos, (itype, mjson, stxt, aname, mdl, ujson, _orig_pos)) in rows.into_iter().take(take_count).enumerate() {
+                conn.execute(
+                    "INSERT INTO session_items (session_id, item_type, message_json, summary_text, agent_name, model, usage_json, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![new_sid_clone, itype, mjson, stxt, aname, mdl, ujson, pos as i64],
+                )?;
+                copied += 1;
+            }
+            Ok((fork_title, copied))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    match res {
+        Ok((title, copied)) => Json(json!({
+            "ok": true,
+            "id": new_sid,
+            "title": title,
+            "copied": copied
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+

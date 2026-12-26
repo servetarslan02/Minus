@@ -163,6 +163,21 @@ impl FileHistory {
         }
     }
 
+    pub fn latest_snapshot(&self, path: &Path) -> Option<String> {
+        let compressed = {
+            let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(path)
+                .or_else(|| {
+                    let norm = resolve_normalized_path(path);
+                    map.get(&norm)
+                })
+                .and_then(|v| v.last())
+                .map(|(_, bytes)| bytes.clone())
+        }?;
+        let raw = zstd::stream::decode_all(&compressed[..]).ok()?;
+        String::from_utf8(raw).ok()
+    }
+
     pub fn snapshot_count(&self, path: &Path) -> usize {
         self.snapshots
             .lock()

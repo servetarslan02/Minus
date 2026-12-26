@@ -223,7 +223,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                     ext.as_str(),
                     "glb" | "gltf" | "fbx" | "obj" | "stl"
                         | "wav" | "mp3" | "ogg" | "m4a" | "flac"
-                        | "mp4" | "webm" | "pdf"
+                        | "mp4" | "webm" | "pdf" | "csv" | "json"
                         | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
                 );
                 if !is_supported_media {

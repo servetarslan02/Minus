@@ -33,6 +33,9 @@ class UiErrorBoundary extends React.Component {
 }
 import { buildSidebarTools, BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { AnimatePresence, motion } from "framer-motion";
+import LiveErrorBanner from "./components/LiveErrorBanner.jsx";
+const CompareModal = lazy(() => import("./components/CompareModal.jsx"));
+const DiffDrawer = lazy(() => import("./components/DiffDrawer.jsx"));
 import { api, fmtCtx } from "./api.js";
 const StudioModal = lazy(() => import("./components/StudioModal.jsx"));
 const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
@@ -118,11 +121,47 @@ export default function App() {
       setBrowserOpen(true);
       setBrowserRefreshTick((t) => t + 1);
     };
+    const onAttachImage = (ev) => {
+      const dataUrl = ev?.detail?.dataUrl;
+      if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+        setAttachUrl(dataUrl);
+        toast(`3B açıdan fotoğraf sohbete eklendi${ev?.detail?.name ? `: ${ev.detail.name}` : "."}`);
+        setTimeout(() => inputRef.current?.focus(), 40);
+      }
+    };
     window.addEventListener("minus:open-browser", onOpenBrowser);
-    return () => window.removeEventListener("minus:open-browser", onOpenBrowser);
+    window.addEventListener("minus:attach-image", onAttachImage);
+    return () => {
+      window.removeEventListener("minus:open-browser", onOpenBrowser);
+      window.removeEventListener("minus:attach-image", onAttachImage);
+    };
   }, []);
   const [previewArtifact, setPreviewArtifact] = useState(null);
+  const [diffFile, setDiffFile] = useState(null);
+  const [diffAllFiles, setDiffAllFiles] = useState([]);
+  const [revertedPaths, setRevertedPaths] = useState(() => new Set());
+  const [compareOpen, setCompareOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
+
+  const openDiffDrawer = (file, allFiles = []) => {
+    setBrowserOpen(false);
+    setPreviewArtifact(null);
+    setDiffFile(file);
+    if (Array.isArray(allFiles) && allFiles.length > 0) setDiffAllFiles(allFiles);
+  };
+  const markPathsReverted = (paths) => {
+    if (!Array.isArray(paths) || !paths.length) return;
+    setRevertedPaths((prev) => {
+      const next = new Set(prev);
+      for (const p of paths) next.add(p);
+      return next;
+    });
+  };
+  useEffect(() => {
+    setDiffFile(null);
+    setDiffAllFiles([]);
+    setRevertedPaths(new Set());
+  }, [sessionId]);
   const [browserRefreshTick, setBrowserRefreshTick] = useState(0);
   const [rightPaneWidth, setRightPaneWidth] = useState(520);
   const [atOpen, setAtOpen] = useState(false);
@@ -513,7 +552,27 @@ export default function App() {
 
   const SIDEBAR_TOOLS = buildSidebarTools(modelUp);
 
-  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, mediaRecRef, messages, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setConfirmDialog, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRightPaneWidth, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, steerMessage, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
+  const forkFromMessage = async (msgIdx) => {
+    const sid = activeSessionRef?.current || sessionId;
+    if (!sid || streaming) return;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(sid)}/fork`, {
+        method: "POST",
+        body: JSON.stringify({ up_to_index: msgIdx }),
+      });
+      if (res?.ok && res.id) {
+        await loadSessions();
+        await openSession(res.id);
+        toast(`Yeni sohbet dalı açıldı: ${res.title || "[Dal]"}`);
+      } else {
+        toast(res?.error || "Dallandırma başarısız.", "err");
+      }
+    } catch (e) {
+      toast(`Dallandırma hatası: ${e.message}`, "err");
+    }
+  };
+
+  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, compareOpen, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, diffAllFiles, diffFile, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, forkFromMessage, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, markPathsReverted, mediaRecRef, messages, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, openDiffDrawer, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, revertedPaths, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setCompareOpen, setConfirmDialog, setDiffAllFiles, setDiffFile, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRevertedPaths, setRightPaneWidth, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, steerMessage, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
   return (
     <div className="flex h-screen w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
       <AnimatePresence>
@@ -556,6 +615,14 @@ export default function App() {
         className="flex-1 flex flex-col min-w-0 h-screen relative"
       >
         <ChatTopBar ctx={ctx} />
+        <LiveErrorBanner
+          slots={slots}
+          onSendErrorToAgent={(report) => {
+            setInput(report);
+            toast("Canlı hata raporu mesaj kutusuna eklendi — Enter ile gönderebilirsin.");
+            setTimeout(() => inputRef.current?.focus(), 40);
+          }}
+        />
         <ChatOutline messages={messages} scrollRef={scrollRef} />
         {/* ================= CHAT STREAM ================= */}
         <div
@@ -630,7 +697,7 @@ export default function App() {
         {browserOpen && (
           <AgentBrowserDrawer
             open={browserOpen}
-            obstructed={Boolean(studioOpen || cmdOpen || previewArtifact || confirmDialog)}
+            obstructed={Boolean(studioOpen || cmdOpen || previewArtifact || confirmDialog || compareOpen)}
             width={rightPaneWidth}
             onResize={setRightPaneWidth}
             refreshTick={browserRefreshTick}
@@ -652,6 +719,33 @@ export default function App() {
               setTimeout(() => inputRef.current?.focus(), 40);
             }}
             onClose={() => setBrowserOpen(false)}
+          />
+        )}
+      </Suspense>
+
+      {/* ================= MODEL COMPARE ARENA MODAL (Lazy) ================= */}
+      <Suspense fallback={null}>
+        {compareOpen && (
+          <CompareModal
+            open={compareOpen}
+            onClose={() => setCompareOpen(false)}
+            activeModel={activeModel}
+            theme={theme}
+          />
+        )}
+      </Suspense>
+
+      {/* ================= RIGHT HALF-SCREEN DIFF DRAWER (Lazy) ================= */}
+      <Suspense fallback={null}>
+        {diffFile && (
+          <DiffDrawer
+            file={diffFile}
+            allFiles={diffAllFiles}
+            onSelectFile={(f) => setDiffFile(f)}
+            onClose={() => setDiffFile(null)}
+            revertedPaths={revertedPaths}
+            onMarkReverted={markPathsReverted}
+            toast={toast}
           />
         )}
       </Suspense>

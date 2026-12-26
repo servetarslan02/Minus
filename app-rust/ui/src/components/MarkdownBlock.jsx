@@ -2,11 +2,13 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "rea
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Highlight, themes } from "prism-react-renderer";
-import { Check, Copy, ExternalLink, Eye, FileAudio, FileText, FileVideo, Terminal } from "lucide-react";
+import { Check, Code2, Copy, ExternalLink, Eye, FileAudio, FileText, FileVideo, Table2, Terminal } from "lucide-react";
 import { getAuthHeaders } from "../api.js";
 import { detectMediaKind, basenameOf } from "./MediaViewerPage.jsx";
+import DataTableCard from "./DataTableCard.jsx";
 
 const Model3DViewer = lazy(() => import("./Model3DViewer.jsx"));
+const MermaidBlock = lazy(() => import("./MermaidBlock.jsx"));
 
 const REMARK_PLUGINS = [remarkGfm];
 
@@ -27,12 +29,16 @@ const PREVIEWABLE_LANGS = new Set(["html", "htm", "svg", "mermaid"]);
 
 const CodeBlock = React.memo(function CodeBlock({ inline, className, children, theme = "dark", onPreview, ...props }) {
   const [copied, setCopied] = useState(false);
+  const [inlineMode, setInlineMode] = useState("preview");
   const copyTimerRef = useRef(null);
   const text = String(children).replace(/\n$/, "");
   const match = /language-([\w+-]+)/.exec(className || "");
   const rawLang = match ? match[1].toLowerCase() : "";
   const lang = LANG_ALIASES[rawLang] || rawLang || "text";
   const canPreview = Boolean(onPreview && PREVIEWABLE_LANGS.has(rawLang));
+  const isInlineWeb = rawLang === "html" || rawLang === "htm" || rawLang === "svg";
+  const isInlineCsv = rawLang === "csv";
+  const isDiff = rawLang === "diff";
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
@@ -46,6 +52,43 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
       </code>
     );
   }
+
+  if (rawLang === "mermaid") {
+    return (
+      <Suspense
+        fallback={
+          <div className="my-3 p-4 rounded-2xl border border-[var(--border-strong)] bg-[#0b1020] text-xs font-mono text-sky-300">
+            Mermaid diyagramı çiziliyor…
+          </div>
+        }
+      >
+        <MermaidBlock code={text} />
+      </Suspense>
+    );
+  }
+
+  if (isInlineCsv && inlineMode === "preview") {
+    return (
+      <div className="my-3">
+        <div className="flex justify-end mb-1">
+          <button
+            type="button"
+            onClick={() => setInlineMode("code")}
+            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] font-mono text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Code2 className="w-3 h-3" /> Ham CSV
+          </button>
+        </div>
+        <DataTableCard rawText={text} fileName="veri.csv" ext="csv" />
+      </div>
+    );
+  }
+
+  const inlineSrcDoc = isInlineWeb
+    ? rawLang === "svg"
+      ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#0b1020;overflow:auto;padding:12px;">${text}</body></html>`
+      : text
+    : "";
 
   const copy = async () => {
     try {
@@ -81,6 +124,26 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
           </span>
         </span>
         <div className="flex items-center gap-1.5">
+          {isInlineWeb && (
+            <button
+              type="button"
+              onClick={() => setInlineMode((m) => (m === "preview" ? "code" : "preview"))}
+              className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {inlineMode === "preview" ? <Code2 className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+              <span>{inlineMode === "preview" ? "Kod" : "Canlı"}</span>
+            </button>
+          )}
+          {isInlineCsv && (
+            <button
+              type="button"
+              onClick={() => setInlineMode("preview")}
+              className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Table2 className="w-3 h-3" />
+              <span>Tablo</span>
+            </button>
+          )}
           {canPreview && (
             <button
               type="button"
@@ -89,7 +152,7 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
               title="Canlı önizleme çekmecesinde aç"
             >
               <Eye className="w-3 h-3" />
-              <span>Önizle</span>
+              <span>Panel</span>
             </button>
           )}
           <button
@@ -111,24 +174,53 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
           </button>
         </div>
       </div>
-      <div className="w-full overflow-x-auto">
-        <Highlight theme={prismTheme} code={text} language={lang}>
-          {({ style, tokens, getLineProps, getTokenProps }) => (
-            <pre
-              style={{ ...style, background: "transparent", margin: 0 }}
-              className="p-4 text-[13px] leading-relaxed font-mono min-w-0"
-            >
-              {tokens.map((line, i) => (
-                <div key={i} {...getLineProps({ line })}>
-                  {line.map((token, key) => (
-                    <span key={key} {...getTokenProps({ token })} />
-                  ))}
-                </div>
-              ))}
-            </pre>
-          )}
-        </Highlight>
-      </div>
+      {isInlineWeb && inlineMode === "preview" ? (
+        <div className="w-full bg-[#0b1020]" data-testid="inline-web-preview">
+          <iframe
+            srcDoc={inlineSrcDoc}
+            title={`Canlı ${rawLang.toUpperCase()} önizleme`}
+            sandbox="allow-scripts"
+            className="w-full h-[300px] border-0 bg-white/95"
+          />
+        </div>
+      ) : isDiff ? (
+        <div className="w-full overflow-x-auto p-3 font-mono text-[12px] leading-relaxed" data-testid="code-diff-view">
+          {text.split("\n").map((line, i) => {
+            const cls =
+              line.startsWith("+") && !line.startsWith("+++")
+                ? "bg-emerald-500/15 text-emerald-300 px-2 rounded"
+                : line.startsWith("-") && !line.startsWith("---")
+                ? "bg-rose-500/15 text-rose-300 px-2 rounded"
+                : line.startsWith("@@")
+                ? "text-sky-300 px-2"
+                : "text-[var(--text-secondary)] px-2";
+            return (
+              <div key={i} className={`whitespace-pre ${cls}`}>
+                {line || " "}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="w-full overflow-x-auto">
+          <Highlight theme={prismTheme} code={text} language={lang}>
+            {({ style, tokens, getLineProps, getTokenProps }) => (
+              <pre
+                style={{ ...style, background: "transparent", margin: 0 }}
+                className="p-4 text-[13px] leading-relaxed font-mono min-w-0"
+              >
+                {tokens.map((line, i) => (
+                  <div key={i} {...getLineProps({ line })}>
+                    {line.map((token, key) => (
+                      <span key={key} {...getTokenProps({ token })} />
+                    ))}
+                  </div>
+                ))}
+              </pre>
+            )}
+          </Highlight>
+        </div>
+      )}
     </div>
   );
 });
@@ -209,11 +301,24 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
       >
         <Model3DViewer
           mediaUrl={resolved}
+          rawPath={decoded}
           fileName={fileName}
           ext={ext}
           onOpenInBrowser={() => openMediaInRightBrowser(src)}
         />
       </Suspense>
+    );
+  }
+
+  if (kind === "table" && resolved) {
+    return (
+      <DataTableCard
+        mediaUrl={resolved}
+        rawPath={decoded}
+        fileName={fileName}
+        ext={ext}
+        onOpenInBrowser={() => openMediaInRightBrowser(src)}
+      />
     );
   }
 
@@ -342,7 +447,7 @@ function MarkdownBlock({ content, theme = "dark", onPreview }) {
       a: ({ href, children, ...props }) => {
         const decodedHref = decodeSafe(href);
         const { kind } = detectMediaKind(decodedHref);
-        if (["3d", "audio", "video", "pdf"].includes(kind)) {
+        if (["3d", "audio", "video", "pdf", "table"].includes(kind)) {
           const label = typeof children === "string" ? children : basenameOf(decodedHref);
           return <InlineMedia src={href} alt={label} />;
         }

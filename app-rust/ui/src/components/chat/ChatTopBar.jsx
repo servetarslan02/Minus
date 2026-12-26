@@ -1,13 +1,13 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, Folder } from "lucide-react";
+import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, Folder, Columns2 } from "lucide-react";
 import { fmtCtx } from "../../api.js";
 import { Badge, StatusDot, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import ContextRing from "./ContextRing.jsx";
 
 export default function ChatTopBar({ ctx }) {
-  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, setBrowserOpen, setCmdOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
+  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, setBrowserOpen, setCmdOpen, setCompareOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
   return (
     <>
         <AnimatePresence>
@@ -374,6 +374,17 @@ export default function ChatTopBar({ ctx }) {
                 )}
               </AnimatePresence>
             </div>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setCompareOpen(true)}
+              data-testid="open-compare-btn"
+              title="İki modeli yan yana karşılaştır (Arena)"
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Karşılaştır</span>
+            </Button>
 
             <Button
               size="sm"

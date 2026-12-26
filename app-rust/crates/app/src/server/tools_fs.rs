@@ -100,8 +100,21 @@ pub(super) fn try_exec_fs_tool(state: &AppState, name: &str, args: &Value) -> Op
                     let syntax_note = hooks::validate_file_syntax(p_str, &updated)
                         .map(|w| format!("\n[UYARI] {w}"))
                         .unwrap_or_default();
+                    let mut diff_lines: Vec<String> = Vec::new();
+                    for l in old_text.lines().take(60) {
+                        diff_lines.push(format!("- {l}"));
+                    }
+                    for l in new_text.lines().take(60) {
+                        diff_lines.push(format!("+ {l}"));
+                    }
+                    let diff_block = format!(
+                        "\n```diff\n--- {}\n+++ {}\n{}\n```",
+                        abs.display(),
+                        abs.display(),
+                        diff_lines.join("\n")
+                    );
                     format!(
-                        "Düzenlendi: {} ({replaced_count} değişiklik, {} bayt){syntax_note}",
+                        "Düzenlendi: {} ({replaced_count} değişiklik, {} bayt){syntax_note}{diff_block}",
                         abs.display(),
                         updated.len()
                     )

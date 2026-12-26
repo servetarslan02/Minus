@@ -1,6 +1,6 @@
 import React from "react";
 import { motion } from "framer-motion";
-import { Clock, Layers, RotateCcw, Sparkles, Zap } from "lucide-react";
+import { Clock, GitBranch, Layers, RotateCcw, Sparkles, Zap } from "lucide-react";
 import MarkdownBlock from "../MarkdownBlock.jsx";
 import { MinusLogo, Badge, StatusDot } from "../ui.jsx";
 import { AnimatedAccordionCard, EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
@@ -10,7 +10,7 @@ import { LiveElapsed, CopyBtn, AutoScrollPane } from "./ChatWidgets.jsx";
 const MemoMarkdownBlock = React.memo(MarkdownBlock);
 
 export default function AssistantMessageBubble({ m, idx, ctx }) {
-  const { liveMetrics, messages, regenerateFromAssistant, setPreviewArtifact, slots, streaming, theme, toast } = ctx;
+  const { forkFromMessage, liveMetrics, messages, regenerateFromAssistant, setPreviewArtifact, slots, streaming, theme, toast } = ctx;
   return (
                   <motion.div
                     key={idx}
@@ -197,13 +197,49 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                     <div className="p-3">
                                       <div className="flex items-center justify-between gap-2 mb-1.5">
                                         <span className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                                          Çıktı
+                                          {b.result.includes("```diff\n") ? "Kod Farkı (Diff)" : "Çıktı"}
                                         </span>
                                         <CopyBtn text={b.result} />
                                       </div>
-                                      <pre className="font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
-                                        {b.result}
-                                      </pre>
+                                      {b.result.includes("```diff\n") ? (
+                                        (() => {
+                                          const idx = b.result.indexOf("```diff\n");
+                                          const header = b.result.slice(0, idx).trim();
+                                          const rest = b.result.slice(idx + 8);
+                                          const endIdx = rest.lastIndexOf("```");
+                                          const diffBody = (endIdx >= 0 ? rest.slice(0, endIdx) : rest).replace(/\n$/, "");
+                                          return (
+                                            <div className="space-y-1.5" data-testid="tool-diff-view">
+                                              {header && (
+                                                <div className="font-mono text-[11px] text-[var(--text-secondary)]">
+                                                  {header}
+                                                </div>
+                                              )}
+                                              <div className="rounded-lg border border-white/10 bg-[#0b1020]/90 p-2 font-mono text-[11.5px] leading-relaxed overflow-x-auto">
+                                                {diffBody.split("\n").map((line, di) => {
+                                                  const cls =
+                                                    line.startsWith("+") && !line.startsWith("+++")
+                                                      ? "bg-emerald-500/18 text-emerald-300 px-1.5 rounded"
+                                                      : line.startsWith("-") && !line.startsWith("---")
+                                                      ? "bg-rose-500/18 text-rose-300 px-1.5 rounded"
+                                                      : line.startsWith("@@")
+                                                      ? "text-sky-300 px-1.5"
+                                                      : "text-slate-400 px-1.5";
+                                                  return (
+                                                    <div key={di} className={`whitespace-pre ${cls}`}>
+                                                      {line || " "}
+                                                    </div>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          );
+                                        })()
+                                      ) : (
+                                        <pre className="font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
+                                          {b.result}
+                                        </pre>
+                                      )}
                                     </div>
                                   ) : null}
                                 </AutoScrollPane>
@@ -398,6 +434,19 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                           </div>
 
                           <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
+                            {forkFromMessage && (
+                              <button
+                                type="button"
+                                disabled={streaming}
+                                onClick={() => forkFromMessage(idx)}
+                                data-testid="fork-msg-btn"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+                                title="Bu mesajdan yeni sohbet dalı aç (Fork)"
+                              >
+                                <GitBranch className="w-3 h-3" />
+                                Dallandır
+                              </button>
+                            )}
                             {messages.slice(0, idx).some((x) => x.role === "user") && (
                               <button
                                 type="button"

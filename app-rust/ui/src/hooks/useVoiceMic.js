@@ -116,6 +116,14 @@ export function useVoiceMic({
       return;
     }
 
+    // Barge-in (Araya Girme): kullanıcı konuşmaya başladığında devam eden TTS'i anında sustur
+    try {
+      if (typeof window !== "undefined") {
+        window.speechSynthesis?.cancel();
+        window.dispatchEvent(new CustomEvent("minus:tts-barge-in"));
+      }
+    } catch {}
+
     let stream = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
@@ -200,6 +208,12 @@ export function useVoiceMic({
             const rms = Math.sqrt(sumSq / data.length);
             const now = Date.now();
             if (rms > 0.015) {
+              if (!hasSpoken) {
+                try {
+                  window.speechSynthesis?.cancel();
+                  window.dispatchEvent(new CustomEvent("minus:tts-barge-in"));
+                } catch {}
+              }
               hasSpoken = true;
               lastSpeechTs = now;
             }

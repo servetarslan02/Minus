@@ -20,6 +20,10 @@ data/veri/slot-kv/
 data/veri/tarayici/
 data/veri/arac-ciktilar/
 data/veri/session-todos/
+data/veri/kaggle-tum-test/
+data/veri/uretim-bekleyen/
+__pycache__/
+*.pyc
 data/veri/*.db
 data/veri/*.db-wal
 data/veri/*.db-shm

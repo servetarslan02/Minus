@@ -1,11 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Box, ExternalLink, Maximize2, Minimize2, RotateCcw, RefreshCw, Grid3X3 } from "lucide-react";
+import {
+  Box, Camera, ExternalLink, FolderOpen, Grid3X3, Maximize2, Minimize2,
+  Pause, Play, RefreshCw, RotateCcw,
+} from "lucide-react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { FBXLoader } from "three/examples/jsm/loaders/FBXLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
+import { getAuthHeaders } from "../api.js";
 
 function fitCameraToObject(camera, controls, object) {
   const box = new THREE.Box3().setFromObject(object);
@@ -33,21 +37,36 @@ function fitCameraToObject(camera, controls, object) {
 
 export default function Model3DViewer({
   mediaUrl,
+  rawPath = "",
   fileName = "model",
   ext = "glb",
   fullHeight = false,
   onOpenInBrowser,
 }) {
   const mountRef = useRef(null);
+  const rendererRef = useRef(null);
   const controlsRef = useRef(null);
   const cameraRef = useRef(null);
   const rootObjRef = useRef(null);
+  const mixerRef = useRef(null);
+  const animClipsRef = useRef([]);
+  const activeActionRef = useRef(null);
+  const animPlayingRef = useRef(true);
+
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [autoRotate, setAutoRotate] = useState(true);
   const [wireframe, setWireframe] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [stats, setStats] = useState({ meshes: 0, tris: 0 });
+  const [animNames, setAnimNames] = useState([]);
+  const [selectedAnim, setSelectedAnim] = useState(0);
+  const [animPlaying, setAnimPlaying] = useState(true);
+  const [snapOk, setSnapOk] = useState(false);
+
+  useEffect(() => {
+    animPlayingRef.current = animPlaying;
+  }, [animPlaying]);
 
   useEffect(() => {
     if (controlsRef.current) {
@@ -68,6 +87,18 @@ export default function Model3DViewer({
   }, [wireframe]);
 
   useEffect(() => {
+    const mixer = mixerRef.current;
+    const clips = animClipsRef.current;
+    if (!mixer || !clips || clips.length === 0) return;
+    const clip = clips[selectedAnim] || clips[0];
+    if (!clip) return;
+    if (activeActionRef.current) activeActionRef.current.stop();
+    const action = mixer.clipAction(clip);
+    action.reset().play();
+    activeActionRef.current = action;
+  }, [selectedAnim, animNames]);
+
+  useEffect(() => {
     const container = mountRef.current;
     if (!container || !mediaUrl) return;
     let disposed = false;
@@ -75,6 +106,8 @@ export default function Model3DViewer({
 
     setLoading(true);
     setErr("");
+    setAnimNames([]);
+    setSelectedAnim(0);
 
     const width = Math.max(container.clientWidth || 480, 260);
     const height = Math.max(container.clientHeight || (fullHeight ? 600 : 320), 220);
@@ -88,6 +121,7 @@ export default function Model3DViewer({
       renderer.toneMappingExposure = 1.1;
       container.innerHTML = "";
       container.appendChild(renderer.domElement);
+      rendererRef.current = renderer;
     } catch (e) {
       setErr(`WebGL başlatılamadı: ${e?.message || e}`);
       setLoading(false);
@@ -106,7 +140,6 @@ export default function Model3DViewer({
     controls.autoRotateSpeed = 1.6;
     controlsRef.current = controls;
 
-    // 3-nokta stüdyo aydınlatması
     scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 1.15));
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
     keyLight.position.set(4, 7, 5);
@@ -120,7 +153,7 @@ export default function Model3DViewer({
     grid.material.transparent = true;
     scene.add(grid);
 
-    const onLoaded = (obj) => {
+    const onLoaded = (obj, clips = []) => {
       if (disposed) return;
       let meshes = 0;
       let tris = 0;
@@ -144,6 +177,19 @@ export default function Model3DViewer({
       rootObjRef.current = obj;
       scene.add(obj);
       fitCameraToObject(camera, controls, obj);
+      if (Array.isArray(clips) && clips.length > 0) {
+        const mixer = new THREE.AnimationMixer(obj);
+        mixerRef.current = mixer;
+        animClipsRef.current = clips;
+        const action = mixer.clipAction(clips[0]);
+        action.play();
+        activeActionRef.current = action;
+        setAnimNames(clips.map((c, i) => c.name || `Animasyon ${i + 1}`));
+      } else {
+        mixerRef.current = null;
+        animClipsRef.current = [];
+        activeActionRef.current = null;
+      }
       setStats({ meshes, tris });
       setLoading(false);
     };
@@ -156,11 +202,11 @@ export default function Model3DViewer({
 
     const lowExt = String(ext || "").toLowerCase();
     if (lowExt === "glb" || lowExt === "gltf") {
-      new GLTFLoader().load(mediaUrl, (gltf) => onLoaded(gltf.scene), undefined, onError);
+      new GLTFLoader().load(mediaUrl, (gltf) => onLoaded(gltf.scene, gltf.animations || []), undefined, onError);
     } else if (lowExt === "fbx") {
-      new FBXLoader().load(mediaUrl, (fbx) => onLoaded(fbx), undefined, onError);
+      new FBXLoader().load(mediaUrl, (fbx) => onLoaded(fbx, fbx.animations || []), undefined, onError);
     } else if (lowExt === "obj") {
-      new OBJLoader().load(mediaUrl, (obj) => onLoaded(obj), undefined, onError);
+      new OBJLoader().load(mediaUrl, (obj) => onLoaded(obj, []), undefined, onError);
     } else if (lowExt === "stl") {
       new STLLoader().load(
         mediaUrl,
@@ -173,7 +219,7 @@ export default function Model3DViewer({
           const mesh = new THREE.Mesh(geom, mat);
           const group = new THREE.Group();
           group.add(mesh);
-          onLoaded(group);
+          onLoaded(group, []);
         },
         undefined,
         onError
@@ -192,9 +238,14 @@ export default function Model3DViewer({
     });
     ro.observe(container);
 
+    const clock = new THREE.Clock();
     const animate = () => {
       if (disposed) return;
       rafId = requestAnimationFrame(animate);
+      const dt = clock.getDelta();
+      if (mixerRef.current && animPlayingRef.current) {
+        mixerRef.current.update(dt);
+      }
       controls.update();
       renderer.render(scene, camera);
     };
@@ -206,6 +257,10 @@ export default function Model3DViewer({
       ro.disconnect();
       controls.dispose();
       renderer.dispose();
+      rendererRef.current = null;
+      mixerRef.current = null;
+      animClipsRef.current = [];
+      activeActionRef.current = null;
       rootObjRef.current = null;
     };
   }, [mediaUrl, ext, fullHeight, expanded]);
@@ -216,6 +271,30 @@ export default function Model3DViewer({
     }
   };
 
+  const handleSnapshotToChat = () => {
+    const dom = rendererRef.current?.domElement;
+    if (!dom) return;
+    try {
+      const dataUrl = dom.toDataURL("image/png");
+      window.dispatchEvent(
+        new CustomEvent("minus:attach-image", {
+          detail: { dataUrl, name: `${fileName}_aci.png` },
+        })
+      );
+      setSnapOk(true);
+      setTimeout(() => setSnapOk(false), 1800);
+    } catch {}
+  };
+
+  const handleRevealInFolder = () => {
+    if (!rawPath) return;
+    fetch("/api/reveal-file", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+      body: JSON.stringify({ path: rawPath }),
+    }).catch(() => {});
+  };
+
   const wrapperClass = expanded
     ? "fixed inset-4 z-[110] flex flex-col rounded-2xl border border-[var(--border-strong)] bg-[#0b1020] shadow-2xl overflow-hidden"
     : fullHeight
@@ -224,18 +303,53 @@ export default function Model3DViewer({
 
   return (
     <div className={wrapperClass} data-testid="model-3d-viewer">
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
           <Box className="w-3.5 h-3.5 text-sky-400 shrink-0" />
           <span className="font-mono font-semibold text-sky-300 uppercase shrink-0">.{ext}</span>
-          <span className="truncate text-[var(--text-secondary)] font-mono">{fileName}</span>
+          <span className="truncate text-[var(--text-secondary)] font-mono max-w-[160px]">{fileName}</span>
           {stats.tris > 0 && (
             <span className="text-[10px] text-[var(--text-muted)] font-mono hidden sm:inline">
               {stats.meshes} mesh · {stats.tris.toLocaleString()} üçgen
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 shrink-0">
+          {animNames.length > 0 && (
+            <div className="inline-flex items-center gap-1 mr-1">
+              <button
+                type="button"
+                onClick={() => setAnimPlaying((v) => !v)}
+                className="p-1 rounded-lg border border-white/10 bg-white/5 text-sky-300 hover:text-white cursor-pointer"
+                title={animPlaying ? "Animasyonu duraklat" : "Animasyonu oynat"}
+              >
+                {animPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              </button>
+              <select
+                value={selectedAnim}
+                onChange={(e) => setSelectedAnim(Number(e.target.value))}
+                className="h-6 px-1.5 rounded-lg border border-white/10 bg-[#0f172a] text-[10.5px] text-slate-200 font-mono"
+                title="Animasyon seç"
+              >
+                {animNames.map((n, i) => (
+                  <option key={i} value={i}>{n}</option>
+                ))}
+              </select>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleSnapshotToChat}
+            data-testid="model-3d-snap-btn"
+            className={`px-2 py-1 rounded-lg border text-[10.5px] inline-flex items-center gap-1 cursor-pointer transition ${
+              snapOk
+                ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-300"
+                : "border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+            }`}
+            title="Bu açıdan fotoğraf çekip sohbete ekle"
+          >
+            <Camera className="w-3 h-3" /> {snapOk ? "Sohbete Eklendi ✓" : "Açıdan Çek"}
+          </button>
           <button
             type="button"
             onClick={() => setAutoRotate((v) => !v)}
@@ -268,6 +382,16 @@ export default function Model3DViewer({
           >
             <RotateCcw className="w-3 h-3" />
           </button>
+          {rawPath && (
+            <button
+              type="button"
+              onClick={handleRevealInFolder}
+              className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white cursor-pointer"
+              title="Klasörde göster"
+            >
+              <FolderOpen className="w-3 h-3" />
+            </button>
+          )}
           {onOpenInBrowser && !fullHeight && (
             <button
               type="button"

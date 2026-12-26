@@ -83,19 +83,20 @@ export default function ComposerPopups({ ctx }) {
                   <div className="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                     <span className="inline-flex items-center gap-1.5">
                       <FileCode2 className="w-3 h-3 text-[var(--accent-text)]" />
-                      Çalışma Klasörü Dosyaları (@)
+                      Sembol & Dosya Referansı (@)
                     </span>
                     <span className="font-mono opacity-75">Enter seç · Esc kapat</span>
                   </div>
                   {atFiles.length === 0 ? (
                     <div className="px-3 py-3 text-xs text-[var(--text-muted)] text-center">
-                      Eşleşen dosya bulunamadı.
+                      Eşleşen sembol veya dosya bulunamadı.
                     </div>
                   ) : (
                     atFiles.map((f, i) => (
                       <button
-                        key={f.path}
+                        key={f.isSymbol ? `sym:${f.path}:${f.line}:${f.name}` : f.path}
                         type="button"
+                        data-testid={f.isSymbol ? "at-symbol-item" : "at-file-item"}
                         onClick={() => pickWorkspaceFile(f)}
                         className={`w-full text-left px-3 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-mono cursor-pointer transition ${
                           i === atIdx
@@ -103,10 +104,27 @@ export default function ComposerPopups({ ctx }) {
                             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         }`}
                       >
-                        <span className="truncate">{f.rel}</span>
-                        <span className="text-[10px] opacity-65 shrink-0">
-                          {Math.max(1, Math.round((f.size || 0) / 1024))} KB
-                        </span>
+                        {f.isSymbol ? (
+                          <>
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9.5px] uppercase font-bold shrink-0">
+                                {f.kind}
+                              </span>
+                              <span className="font-semibold truncate">{f.name}</span>
+                              <span className="text-[10px] opacity-60 truncate">
+                                {f.rel}:{f.line}
+                              </span>
+                            </span>
+                            <span className="text-[10px] text-emerald-300/80 shrink-0">sembol</span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="truncate">{f.rel}</span>
+                            <span className="text-[10px] opacity-65 shrink-0">
+                              {Math.max(1, Math.round((f.size || 0) / 1024))} KB
+                            </span>
+                          </>
+                        )}
                       </button>
                     ))
                   )}

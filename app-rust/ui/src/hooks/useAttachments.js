@@ -1,5 +1,11 @@
 import { useEffect } from "react";
-import { api } from "../api.js";
+import { api, getAuthHeaders } from "../api.js";
+
+const RICH_DROP_EXTS = new Set([
+  "glb", "gltf", "fbx", "obj", "stl",
+  "mp4", "webm", "wav", "mp3", "ogg",
+  "pdf", "csv", "json",
+]);
 
 export function useAttachments({
   workDir, setWorkDir, setWsDraft, setWsPopOpen, setRecentDirs,
@@ -22,9 +28,47 @@ export function useAttachments({
       attachImageFile(file);
       return;
     }
+    const ext = (file.name || "").split(".").pop()?.toLowerCase() || "";
+    const isRichMedia = RICH_DROP_EXTS.has(ext);
     const r = new FileReader();
     r.onload = async () => {
       try {
+        if (isRichMedia) {
+          const res = await api("/api/upload-drop", {
+            method: "POST",
+            body: JSON.stringify({
+              filename: file.name,
+              content_base64: String(r.result || ""),
+            }),
+          });
+          if (res.ok && res.path) {
+            const docKey = res.path;
+            const infoText = `[Kullanıcı yerel dosya bıraktı — tam yol: ${res.path} (${res.size} bayt, .${res.ext}). Bu dosyayı doğrudan inceleyebilir, araçlarınla işleyebilir veya sohbette ![${res.filename}](${res.path}) şeklinde gösterebilirsin.]`;
+            setAttachedDocs((prev) => [
+              ...prev.filter((d) => (d.key || d.filename) !== docKey),
+              {
+                key: docKey,
+                filename: res.filename,
+                label: res.filename,
+                path: res.path,
+                text: infoText,
+                chars: infoText.length,
+                mediaPreview: true,
+              },
+            ]);
+            const viewerUrl = `${window.location.origin}/?media_viewer=${encodeURIComponent(res.path)}`;
+            window.dispatchEvent(new CustomEvent("minus:open-browser", { detail: { url: viewerUrl } }));
+            fetch("/api/browser/native/action", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+              body: JSON.stringify({ action: "navigate", url: viewerUrl }),
+            }).catch(() => {});
+            toast(`Dosya önizlendi ve ajana eklendi: ${res.filename}`);
+          } else {
+            toast(res.error || "Dosya yüklenemedi", "err");
+          }
+          return;
+        }
         const res = await api("/api/chat/extract-attachment", {
           method: "POST",
           body: JSON.stringify({
@@ -43,7 +87,7 @@ export function useAttachments({
           toast(res.error || "Belge okunamadı", "err");
         }
       } catch (e) {
-        toast(`Belge yükleme hatası: ${e.message}`, "err");
+        toast(`Dosya yükleme hatası: ${e.message}`, "err");
       }
     };
     r.onerror = () => toast(`Dosya okunamadı: ${file.name}`, "err");
@@ -55,11 +99,21 @@ export function useAttachments({
     let cancelled = false;
     const t = setTimeout(async () => {
       try {
-        const r = await api(
-          `/api/workspace/files?root=${encodeURIComponent(workDir || "")}&q=${encodeURIComponent(atQuery)}&limit=20`
-        );
+        const [rFiles, rSyms] = await Promise.all([
+          api(
+            `/api/workspace/files?root=${encodeURIComponent(workDir || "")}&q=${encodeURIComponent(atQuery)}&limit=14`
+          ).catch(() => ({ files: [] })),
+          api(
+            `/api/workspace/symbols?root=${encodeURIComponent(workDir || "")}&q=${encodeURIComponent(atQuery)}&limit=12`
+          ).catch(() => ({ symbols: [] })),
+        ]);
         if (!cancelled) {
-          setAtFiles(Array.isArray(r?.files) ? r.files : []);
+          const files = Array.isArray(rFiles?.files) ? rFiles.files : [];
+          const syms = (Array.isArray(rSyms?.symbols) ? rSyms.symbols : []).map((s) => ({
+            ...s,
+            isSymbol: true,
+          }));
+          setAtFiles([...syms, ...files]);
           setAtIdx(0);
         }
       } catch {
@@ -78,6 +132,32 @@ export function useAttachments({
     setAtQuery("");
     setInput((prev) => prev.replace(/@[^\s@]*$/, "").trimEnd() + " ");
     try {
+      if (fileObj.isSymbol) {
+        const r = await api(
+          `/api/workspace/symbol-body?path=${encodeURIComponent(fileObj.path)}&line=${encodeURIComponent(fileObj.line || 1)}&lines=45`
+        );
+        if (r?.ok) {
+          const symLabel = `${fileObj.kind} ${fileObj.name} (${fileObj.rel}:${fileObj.line})`;
+          const docKey = `sym:${fileObj.path}:${fileObj.line}`;
+          const symText = `[Sembol Referansı: ${symLabel}]\n${r.text}`;
+          setAttachedDocs((prev) => [
+            ...prev.filter((d) => (d.key || d.filename) !== docKey),
+            {
+              key: docKey,
+              filename: fileObj.name,
+              label: symLabel,
+              text: symText,
+              chars: symText.length,
+              path: r.path,
+            },
+          ]);
+          toast(`@sembol eklendi: ${symLabel} (${symText.length} krk)`);
+        } else {
+          toast(r?.error || "Sembol okunamadı.", "err");
+        }
+        setTimeout(() => inputRef.current?.focus(), 20);
+        return;
+      }
       const r = await api(`/api/workspace/file?path=${encodeURIComponent(fileObj.path)}`);
       if (r?.ok) {
         const docKey = r.path || fileObj.rel || r.filename;

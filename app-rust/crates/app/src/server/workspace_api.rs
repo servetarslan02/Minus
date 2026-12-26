@@ -318,6 +318,313 @@ pub(super) async fn api_upload_drop(
     .into_response()
 }
 
+pub(super) async fn api_undo_revert_files(
+    Json(body): Json<Value>,
+) -> Response {
+    let paths: Vec<String> = body
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Geri alınacak dosya listesi boş." }))).into_response();
+    }
+    let mut reverted = Vec::new();
+    let mut errors = Vec::new();
+    for p in paths {
+        let pb = PathBuf::from(&p);
+        if is_protected_windows_path(&pb) {
+            errors.push(format!("{p}: korumalı sistem yolu"));
+            continue;
+        }
+        match crate::v4::system::global_file_history().undo_last_edit(&pb) {
+            Ok(true) => reverted.push(p),
+            Ok(false) => errors.push(format!("{p}: geri alınacak snapshot yok")),
+            Err(e) => errors.push(format!("{p}: {e}")),
+        }
+    }
+    Json(json!({
+        "ok": !reverted.is_empty(),
+        "reverted": reverted,
+        "errors": errors
+    }))
+    .into_response()
+}
+
+pub(super) async fn api_file_history_diff(
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raw_path = q.get("path").map(|s| s.trim()).unwrap_or("");
+    if raw_path.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
+    }
+    let pb = PathBuf::from(raw_path);
+    if is_protected_windows_path(&pb) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Korumalı sistem yolu" }))).into_response();
+    }
+    let before = crate::v4::system::global_file_history().latest_snapshot(&pb);
+    let after = tokio::fs::read_to_string(&pb).await.ok();
+    let filename = pb
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_path)
+        .to_string();
+    Json(json!({
+        "ok": true,
+        "path": pb.display().to_string(),
+        "filename": filename,
+        "has_snapshot": before.is_some(),
+        "before": before.unwrap_or_default(),
+        "after": after.unwrap_or_default()
+    }))
+    .into_response()
+}
+
+pub(super) async fn api_chat_compare(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if prompt.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Karşılaştırma istemi boş." }))).into_response();
+    }
+    let targets = body
+        .get("targets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "En az 1 hedef model seçin." }))).into_response();
+    }
+    let cloud_providers = minus_agent::cloud::load_cloud_providers(&state.paths.data_dir);
+    let futs = targets.into_iter().take(2).map(|t| {
+        let state = state.clone();
+        let prompt = prompt.clone();
+        let cloud_providers = cloud_providers.clone();
+        async move {
+            let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("model").to_string();
+            let label = t.get("label").and_then(|v| v.as_str()).unwrap_or(&tid).to_string();
+            let kind = t.get("kind").and_then(|v| v.as_str()).unwrap_or("local").to_string();
+            let model = t.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let provider_id = t.get("provider_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let started = std::time::Instant::now();
+
+            if kind == "cloud" {
+                let Some((cp, _)) = cloud_providers.iter().find(|(p, _)| p.id.eq_ignore_ascii_case(&provider_id)) else {
+                    return json!({ "id": tid, "label": label, "model": model, "ok": false, "error": "Bulut sağlayıcı bulunamadı", "ms": started.elapsed().as_millis() as u64 });
+                };
+                let eff_model = if model.is_empty() { cp.resolved_model() } else { model.clone() };
+                let payload = json!({
+                    "model": eff_model,
+                    "messages": [{ "role": "user", "content": prompt }]
+                });
+                let res = minus_agent::cloud::send_cloud_chat_once(&state.http, cp, &payload).await;
+                let ms = started.elapsed().as_millis() as u64;
+                match res {
+                    Ok(val) => {
+                        let txt = val
+                            .pointer("/choices/0/message/content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        json!({ "id": tid, "label": label, "model": eff_model, "ok": true, "text": txt, "ms": ms })
+                    }
+                    Err(e) => json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": e, "ms": ms }),
+                }
+            } else {
+                let use_strata = port_open(state.paths.strata_port);
+                let base = if use_strata { state.paths.strata_base() } else { state.paths.llama_base() };
+                let eff_model = if model.is_empty() { "strata".to_string() } else { model.clone() };
+                let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
+                let res = state.http.post(&url)
+                    .timeout(Duration::from_secs(90))
+                    .json(&json!({
+                        "model": eff_model,
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": prompt }]
+                    }))
+                    .send()
+                    .await;
+                let ms = started.elapsed().as_millis() as u64;
+                match res {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                        if !status.is_success() {
+                            return json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": format!("HTTP {status}"), "ms": ms });
+                        }
+                        let txt = val.pointer("/choices/0/message/content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        json!({ "id": tid, "label": label, "model": eff_model, "ok": true, "text": txt, "ms": ms })
+                    }
+                    Err(e) => json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": e.to_string(), "ms": ms }),
+                }
+            }
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    Json(json!({ "ok": true, "results": results })).into_response()
+}
+
+pub(super) async fn api_workspace_symbols(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let root_raw = q.get("root").map(|s| s.trim()).unwrap_or("");
+    let query = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(20).clamp(1, 60);
+    let base = if root_raw.is_empty() {
+        state.paths.root.clone()
+    } else {
+        PathBuf::from(root_raw)
+    };
+    if is_protected_windows_path(&base) || !base.exists() {
+        return Json(json!({ "ok": true, "symbols": [] }));
+    }
+    let symbols = tokio::task::spawn_blocking(move || {
+        const SKIP_DIRS: &[&str] = &[
+            ".git", "target", "node_modules", "dist", "build", "ui-dist", "_arsiv", ".venv", "__pycache__", ".next",
+        ];
+        const EXTS: &[&str] = &["rs", "js", "jsx", "ts", "tsx", "py", "cs"];
+        let mut stack = vec![base.clone()];
+        let mut out: Vec<Value> = Vec::new();
+        let mut scanned_files = 0usize;
+
+        while let Some(dir) = stack.pop() {
+            if out.len() >= limit || scanned_files >= 350 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                if out.len() >= limit || scanned_files >= 350 {
+                    break;
+                }
+                let p = entry.path();
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if !SKIP_DIRS.iter().any(|s| fname.eq_ignore_ascii_case(s)) {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                let ext = p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                if !EXTS.contains(&ext.as_str()) {
+                    continue;
+                }
+                scanned_files += 1;
+                let Ok(content) = std::fs::read_to_string(&p) else { continue };
+                let rel = p.strip_prefix(&base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                for (idx, line) in content.lines().enumerate() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let tr = line.trim();
+                    let parsed: Option<(&str, &str)> = if let Some(rest) = tr
+                        .strip_prefix("pub async fn ")
+                        .or_else(|| tr.strip_prefix("pub(super) async fn "))
+                        .or_else(|| tr.strip_prefix("pub fn "))
+                        .or_else(|| tr.strip_prefix("pub(super) fn "))
+                        .or_else(|| tr.strip_prefix("async fn "))
+                        .or_else(|| tr.strip_prefix("fn "))
+                    {
+                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
+                    } else if let Some(rest) = tr
+                        .strip_prefix("pub struct ")
+                        .or_else(|| tr.strip_prefix("struct "))
+                    {
+                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("struct", n))
+                    } else if let Some(rest) = tr
+                        .strip_prefix("export default function ")
+                        .or_else(|| tr.strip_prefix("export async function "))
+                        .or_else(|| tr.strip_prefix("export function "))
+                        .or_else(|| tr.strip_prefix("async function "))
+                        .or_else(|| tr.strip_prefix("function "))
+                        .or_else(|| tr.strip_prefix("def "))
+                    {
+                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
+                    } else if let Some(rest) = tr
+                        .strip_prefix("export class ")
+                        .or_else(|| tr.strip_prefix("public class "))
+                        .or_else(|| tr.strip_prefix("class "))
+                    {
+                        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("class", n))
+                    } else {
+                        None
+                    };
+                    if let Some((kind, name)) = parsed {
+                        if name.len() < 2 {
+                            continue;
+                        }
+                        if !query.is_empty()
+                            && !name.to_lowercase().contains(&query)
+                            && !rel.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        out.push(json!({
+                            "name": name,
+                            "kind": kind,
+                            "rel": rel,
+                            "path": p.display().to_string(),
+                            "line": idx + 1,
+                            "preview": truncate_utf8_chars(tr, 90)
+                        }));
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "ok": true, "symbols": symbols }))
+}
+
+pub(super) async fn api_workspace_symbol_body(
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let raw_path = q.get("path").map(|s| s.trim()).unwrap_or("");
+    let line = q.get("line").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
+    let span = q.get("lines").and_then(|v| v.parse::<usize>().ok()).unwrap_or(45).clamp(10, 120);
+    if raw_path.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
+    }
+    let pb = PathBuf::from(raw_path);
+    if is_protected_windows_path(&pb) || !pb.is_file() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+    }
+    match tokio::fs::read_to_string(&pb).await {
+        Ok(content) => {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = line.saturating_sub(2);
+            let end = (start + span).min(lines.len());
+            let body = lines[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{:>4} | {l}", start + i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Json(json!({
+                "ok": true,
+                "path": pb.display().to_string(),
+                "line": start + 1,
+                "end_line": end,
+                "chars": body.chars().count(),
+                "text": body
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    }
+}
+
 pub(super) async fn api_file_write(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,

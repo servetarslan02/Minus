@@ -1,5 +1,6 @@
 import React, { Suspense, lazy } from "react";
 import { FileAudio, FileText, FileVideo, Image as ImageIcon } from "lucide-react";
+import DataTableCard from "./DataTableCard.jsx";
 
 const Model3DViewer = lazy(() => import("./Model3DViewer.jsx"));
 
@@ -11,6 +12,7 @@ export function detectMediaKind(rawPath) {
   if (["wav", "mp3", "ogg", "m4a", "flac"].includes(ext)) return { kind: "audio", ext };
   if (["mp4", "webm"].includes(ext)) return { kind: "video", ext };
   if (ext === "pdf") return { kind: "pdf", ext };
+  if (["csv", "json"].includes(ext)) return { kind: "table", ext };
   if (["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(ext)) return { kind: "image", ext };
   return { kind: "unknown", ext };
 }
@@ -43,8 +45,12 @@ export default function MediaViewerPage({ rawPath }) {
             </div>
           }
         >
-          <Model3DViewer mediaUrl={mediaUrl} fileName={fileName} ext={ext} fullHeight />
+          <Model3DViewer mediaUrl={mediaUrl} rawPath={decoded} fileName={fileName} ext={ext} fullHeight />
         </Suspense>
+      ) : kind === "table" ? (
+        <div className="flex-1 p-4 overflow-auto">
+          <DataTableCard mediaUrl={mediaUrl} rawPath={decoded} fileName={fileName} ext={ext} />
+        </div>
       ) : kind === "pdf" ? (
         <div className="flex-1 flex flex-col">
           <div className="px-3 py-2 border-b border-white/10 bg-white/[0.03] flex items-center gap-2 text-xs font-mono">

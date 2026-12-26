@@ -6,9 +6,10 @@ import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { EffortToggle } from "./ChatWidgets.jsx";
 import ContextRing from "./ContextRing.jsx";
 import TodoDock from "./TodoDock.jsx";
+import FileChangesDock from "./FileChangesDock.jsx";
 
 export default function ChatComposer({ ctx }) {
-  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, messages, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, todos, toggleMic, tokenMeta } = ctx;
+  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
   return (
     <>
         <div className="px-4 pb-3.5 pt-2 shrink-0 composer-fade relative z-20">
@@ -34,6 +35,15 @@ export default function ChatComposer({ ctx }) {
               )}
             </AnimatePresence>
             <TodoDock todos={todos} streaming={streaming} />
+            <FileChangesDock
+              messages={messages}
+              streaming={streaming}
+              diffFile={diffFile}
+              onOpenDiff={openDiffDrawer}
+              revertedPaths={revertedPaths}
+              onMarkReverted={markPathsReverted}
+              toast={toast}
+            />
             <ComposerPopups ctx={ctx} />
             <div className="composer-dock rounded-[22px] flex flex-col">
               <AnimatePresence>
