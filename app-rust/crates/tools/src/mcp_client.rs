@@ -129,11 +129,12 @@
 
         pub fn list_tools(&mut self) -> Result<Vec<Value>, String> {
             let res = self.send_request("tools/list", json!({}))?;
-            Ok(res
+            let raw = res
                 .get("tools")
                 .and_then(|v| v.as_array())
                 .cloned()
-                .unwrap_or_default())
+                .unwrap_or_default();
+            Ok(compact_mcp_tools(raw))
         }
 
         pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
@@ -146,6 +147,112 @@
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // MCP Şema Kısaltıcı (`kisalt_mcp.py` + `sema.py` yerel Rust karşılığı)
+    // -------------------------------------------------------------------------
+
+    const TOOL_DESC_MAX_CHARS: usize = 180;
+    const PARAM_DESC_MAX_CHARS: usize = 90;
+
+    fn trim_schema_text(text: &str, max_chars: usize) -> String {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.chars().count() <= max_chars {
+            return normalized;
+        }
+        let cut: String = normalized.chars().take(max_chars).collect();
+        let sentence_cut = cut.rfind(". ").or_else(|| cut.rfind("; "));
+        if let Some(pos) = sentence_cut {
+            if pos > cut.len() / 2 {
+                return cut[..=pos].to_string();
+            }
+        }
+        if let Some(space) = cut.rfind(' ') {
+            if space > cut.len() / 2 {
+                return format!("{}…", &cut[..space]);
+            }
+        }
+        format!("{cut}…")
+    }
+
+    fn compact_schema_node(node: Value) -> Value {
+        match node {
+            Value::Array(arr) => Value::Array(arr.into_iter().map(compact_schema_node).collect()),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if k == "default" && v.is_null() {
+                        continue;
+                    }
+                    if matches!(k.as_str(), "title" | "additionalProperties" | "examples")
+                        && !v.is_object()
+                    {
+                        continue;
+                    }
+                    out.insert(k, compact_schema_node(v));
+                }
+                if let Some(Value::Array(any_of)) = out.get("anyOf").cloned() {
+                    let filtered: Vec<Value> = any_of
+                        .into_iter()
+                        .filter(|s| s != &json!({"type": "null"}))
+                        .collect();
+                    if filtered.len() == 1 {
+                        if let Value::Object(single) = filtered.into_iter().next().unwrap() {
+                            out.remove("anyOf");
+                            for (sk, sv) in single {
+                                out.entry(sk).or_insert(sv);
+                            }
+                        }
+                    } else if !filtered.is_empty() {
+                        out.insert("anyOf".to_string(), Value::Array(filtered));
+                    }
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+
+    /// MCP `tools/list` çıktısındaki gereksiz şema meta verilerini atar ve uzun açıklamaları kısaltır.
+    /// Araç adı, parametre adları, tipler, `enum` ve `required` alanları değişmez.
+    pub fn compact_mcp_tools(tools: Vec<Value>) -> Vec<Value> {
+        tools
+            .into_iter()
+            .map(|mut tool| {
+                if let Some(obj) = tool.as_object_mut() {
+                    for noisy in ["outputSchema", "annotations", "_meta", "title"] {
+                        obj.remove(noisy);
+                    }
+                    if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
+                        obj.insert(
+                            "description".to_string(),
+                            Value::String(trim_schema_text(desc, TOOL_DESC_MAX_CHARS)),
+                        );
+                    }
+                    if let Some(schema) = obj.remove("inputSchema") {
+                        let mut compacted = compact_schema_node(schema);
+                        if let Some(s_obj) = compacted.as_object_mut() {
+                            s_obj.remove("$schema");
+                            if let Some(props) = s_obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+                                for (_, prop_val) in props.iter_mut() {
+                                    if let Some(p_obj) = prop_val.as_object_mut() {
+                                        if let Some(pdesc) = p_obj.get("description").and_then(|v| v.as_str()) {
+                                            p_obj.insert(
+                                                "description".to_string(),
+                                                Value::String(trim_schema_text(pdesc, PARAM_DESC_MAX_CHARS)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        obj.insert("inputSchema".to_string(), compacted);
+                    }
+                }
+                tool
+            })
+            .collect()
     }
 
     // -------------------------------------------------------------------------
@@ -451,5 +558,55 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             );
             assert!(err.is_err(), "Geçersiz çıktı + ani kapanma temiz hata dönmeli");
             assert_eq!(pool_reset(Some("nonexistent_xyz")), 0);
+        }
+
+        #[test]
+        fn compact_mcp_tools_trims_bloat_and_preserves_schema_contract() {
+            let long_desc = "This tool navigates a browser page to a target URL and waits for network idle. It supports multiple tabs, isolated profiles, custom headers, and returns a full accessibility tree snapshot for downstream automation agents.";
+            let long_param = "The absolute HTTP or HTTPS URL to navigate to, including optional query parameters and hash fragments for single-page apps.";
+            let raw = vec![json!({
+                "name": "browser_navigate",
+                "title": "Navigate",
+                "description": long_desc,
+                "outputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": false},
+                "_meta": {"internal": true},
+                "inputSchema": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["url"],
+                    "properties": {
+                        "url": {
+                            "title": "URL",
+                            "description": long_param,
+                            "default": null,
+                            "anyOf": [{"type": "string"}, {"type": "null"}]
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["fast", "full"]
+                        }
+                    }
+                }
+            })];
+            let out = compact_mcp_tools(raw);
+            assert_eq!(out.len(), 1);
+            let t = &out[0];
+            assert_eq!(t["name"], json!("browser_navigate"));
+            assert!(t.get("outputSchema").is_none());
+            assert!(t.get("annotations").is_none());
+            assert!(t.get("_meta").is_none());
+            assert!(t.get("title").is_none());
+            assert!(t["description"].as_str().unwrap().chars().count() <= TOOL_DESC_MAX_CHARS + 1);
+            let schema = &t["inputSchema"];
+            assert!(schema.get("$schema").is_none());
+            assert!(schema.get("additionalProperties").is_none());
+            assert_eq!(schema["required"], json!(["url"]));
+            assert_eq!(schema["properties"]["url"]["type"], json!("string"));
+            assert!(schema["properties"]["url"].get("anyOf").is_none());
+            assert!(schema["properties"]["url"].get("default").is_none());
+            assert!(schema["properties"]["url"]["description"].as_str().unwrap().chars().count() <= PARAM_DESC_MAX_CHARS + 1);
+            assert_eq!(schema["properties"]["mode"]["enum"], json!(["fast", "full"]));
         }
     }
