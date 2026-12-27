@@ -3474,3 +3474,202 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_delete_keep_vs_delete_all_files_end_to_end() {
+    let (state, dir) = make_test_state("strict_delete_e2e");
+    let app = build_api_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    async fn call_json(
+        client: &Client,
+        base: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (reqwest::StatusCode, Value) {
+        let url = format!("{base}{uri}");
+        let req = match method {
+            "GET" => client.get(&url),
+            "DELETE" => client.delete(&url),
+            "POST" => client.post(&url),
+            _ => panic!("unsupported method {method}"),
+        };
+        let req = if let Some(b) = body { req.json(&b) } else { req };
+        let resp = req.send().await.expect("http send");
+        let status = resp.status();
+        let val = resp.json::<Value>().await.unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    fn seed_session_full(state: &AppState, sid: &str, with_files: bool, empty_dir: bool) -> PathBuf {
+        with_db_write(&state.paths.session_db, |conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, created_at, title, working_dir) VALUES (?1, '2026-12-27T00:00:00Z', ?2, 'C:\\proj')",
+                params![sid, format!("Test {sid}")],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json) VALUES (?1, 0, 'message', '{\"role\":\"user\",\"content\":\"merhaba\"}')",
+                params![sid],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json) VALUES (?1, 1, 'message', '{\"role\":\"assistant\",\"content\":\"selam\"}')",
+                params![sid],
+            )?;
+            Ok(())
+        })
+        .expect("seed sessions.db");
+
+        let mut metrics = load_web_metrics(&state.paths.web_metrics_json);
+        metrics.insert(sid.to_string(), json!({ "context_len": 123, "turns": [{"durMs": 50}] }));
+        save_web_metrics(&state.paths.web_metrics_json, &metrics);
+
+        let store = GenerationRunStore::new(&state.paths.data_dir);
+        let _ = store.enqueue_prompt(sid, "kuyruk mesaji").expect("enqueue");
+        let run_db = state.paths.data_dir.join("veri").join("chat_generation_runs.db");
+        with_db_write(&run_db, |conn| {
+            conn.execute(
+                "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES (?1, ?2, 1, 'running', '{}', 100)",
+                params![format!("run_{sid}"), sid],
+            )?;
+            Ok(())
+        })
+        .expect("seed checkpoint");
+
+        let sb = state.paths.root.join("calismalar").join("sohbetler").join(sid);
+        if with_files {
+            let deep = sb.join("belgeler").join("alt_klasör_çğıöşü");
+            fs::create_dir_all(&deep).expect("mkdir deep");
+            fs::write(sb.join("yuklenen_dosya.txt"), b"yuklendi").expect("write root");
+            fs::write(deep.join("sıfır_bayt.log"), b"").expect("write zero");
+            let ro = deep.join("kilitli_rapor.md");
+            fs::write(&ro, b"salt okunur icerik").expect("write ro");
+            let mut perms = fs::metadata(&ro).expect("meta").permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&ro, perms).expect("set ro");
+        } else if empty_dir {
+            fs::create_dir_all(&sb).expect("mkdir empty");
+        }
+        sb
+    }
+
+    fn count_session_artifacts(state: &AppState, sid: &str) -> (i64, i64, bool, i64, i64) {
+        let conn = rusqlite::Connection::open(&state.paths.session_db).expect("open session_db");
+        let s_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![sid], |r| r.get(0))
+            .unwrap();
+        let i_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_items WHERE session_id = ?1", params![sid], |r| r.get(0))
+            .unwrap();
+        let has_metric = load_web_metrics(&state.paths.web_metrics_json).contains_key(sid);
+        let run_db = state.paths.data_dir.join("veri").join("chat_generation_runs.db");
+        let rconn = rusqlite::Connection::open(&run_db).expect("open run_db");
+        let q_cnt: i64 = rconn
+            .query_row("SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?1", params![sid], |r| r.get(0))
+            .unwrap();
+        let c_cnt: i64 = rconn
+            .query_row("SELECT COUNT(*) FROM run_checkpoints WHERE session_id = ?1", params![sid], |r| r.get(0))
+            .unwrap();
+        (s_cnt, i_cnt, has_metric, q_cnt, c_cnt)
+    }
+
+    // Sibling session that must SURVIVE EVERY SINGLE destructive operation below
+    let keep_sb = seed_session_full(&state, "keep-survivor", true, false);
+
+    // 1. "Sil" (delete_files omitted -> keep files)
+    let sb_keep = seed_session_full(&state, "del-only-chat", true, false);
+    let (st, info) = call_json(&client, &base, "GET", "/api/sessions/del-only-chat/sandbox", None).await;
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(info["exists"], true);
+    assert_eq!(info["file_count"], 3);
+
+    let (st, del_res) = call_json(&client, &base, "DELETE", "/api/sessions/del-only-chat", None).await;
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(del_res["ok"], true);
+    assert_eq!(del_res["deleted_files"], false);
+    assert!(del_res.get("delete_files_error").is_none());
+    assert_eq!(count_session_artifacts(&state, "del-only-chat"), (0, 0, false, 0, 0));
+    assert!(sb_keep.is_dir(), "Sil (dosyasız) klasörü korumalı");
+    assert!(sb_keep.join("yuklenen_dosya.txt").is_file(), "Sil (dosyasız) dosyaları korumalı");
+
+    // 2. "Hepsini Sil" (delete_files=1 -> wipe DB + metrics + queue + checkpoints + nested/UTF-8/0B/readonly files)
+    let sb_wipe = seed_session_full(&state, "del-all-chat", true, false);
+    let (st, info_w) = call_json(&client, &base, "GET", "/api/sessions/del-all-chat/sandbox", None).await;
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(info_w["exists"], true);
+    assert_eq!(info_w["file_count"], 3);
+    assert_eq!(info_w["total_bytes"], 8 + 0 + 18);
+
+    let (st, wipe_res) = call_json(&client, &base, "DELETE", "/api/sessions/del-all-chat?delete_files=1", None).await;
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(wipe_res["ok"], true);
+    assert_eq!(wipe_res["deleted_files"], true);
+    assert!(wipe_res.get("delete_files_error").is_none());
+    assert_eq!(count_session_artifacts(&state, "del-all-chat"), (0, 0, false, 0, 0));
+    assert!(!sb_wipe.exists(), "Hepsini Sil klasörü ve içindeki her şeyi silmeli");
+
+    let (_, info_after) = call_json(&client, &base, "GET", "/api/sessions/del-all-chat/sandbox", None).await;
+    assert_eq!(info_after["exists"], false);
+    assert_eq!(info_after["file_count"], 0);
+
+    // 3. "Hepsini Sil" (delete_files=true) on empty directory -> removes empty dir
+    let sb_empty = seed_session_full(&state, "del-empty-dir", false, true);
+    let (_, info_e) = call_json(&client, &base, "GET", "/api/sessions/del-empty-dir/sandbox", None).await;
+    assert_eq!(info_e["exists"], true);
+    assert_eq!(info_e["file_count"], 0);
+    let (_, empty_res) = call_json(&client, &base, "DELETE", "/api/sessions/del-empty-dir?delete_files=true", None).await;
+    assert_eq!(empty_res["ok"], true);
+    assert_eq!(empty_res["deleted_files"], true);
+    assert!(!sb_empty.exists(), "Boş klasör de Hepsini Sil ile kaldırılmalı");
+
+    // 4. "Hepsini Sil" when folder does NOT exist -> clean ok:true, deleted_files:false, no error
+    let _ = seed_session_full(&state, "del-no-dir", false, false);
+    let (_, nodir_res) = call_json(&client, &base, "DELETE", "/api/sessions/del-no-dir?delete_files=1", None).await;
+    assert_eq!(nodir_res["ok"], true);
+    assert_eq!(nodir_res["deleted_files"], false);
+    assert!(nodir_res.get("delete_files_error").is_none());
+    assert_eq!(count_session_artifacts(&state, "del-no-dir"), (0, 0, false, 0, 0));
+
+    // 5. Real traversal rejection on /sandbox and DELETE
+    let (_, bad_sb) = call_json(&client, &base, "GET", "/api/sessions/bad%20id/sandbox", None).await;
+    assert_eq!(bad_sb["ok"], false);
+    let (_, bad_del) = call_json(&client, &base, "DELETE", "/api/sessions/bad%20id?delete_files=1", None).await;
+    assert_eq!(bad_del["deleted_files"], false);
+    assert!(bad_del.get("delete_files_error").is_some(), "Geçersiz sid açık hata dönmeli");
+
+    // 6. Real Windows file-lock failure reporting (must NOT silently claim deleted_files=true!)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let sb_locked = seed_session_full(&state, "del-locked", true, false);
+        let locked_path = sb_locked.join("yuklenen_dosya.txt");
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0) // exclusive lock
+            .open(&locked_path)
+            .expect("lock file exclusively");
+        let (_, lock_res) = call_json(&client, &base, "DELETE", "/api/sessions/del-locked?delete_files=1", None).await;
+        assert_eq!(lock_res["deleted_files"], false);
+        assert!(lock_res.get("delete_files_error").is_some(), "Kilitli dosyada delete_files_error dönmeli");
+        drop(handle);
+        // After unlock, removing succeeds cleanly
+        assert!(remove_session_sandbox_dir(&state.paths.root, "del-locked").unwrap());
+        assert!(!sb_locked.exists());
+    }
+
+    // 7. Verify sibling survivor is 100% untouched after ALL 6 destructive tests
+    assert_eq!(count_session_artifacts(&state, "keep-survivor"), (1, 2, true, 1, 1));
+    assert!(keep_sb.join("yuklenen_dosya.txt").is_file());
+    assert!(keep_sb.join("belgeler").join("alt_klasör_çğıöşü").join("kilitli_rapor.md").is_file());
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}

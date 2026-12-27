@@ -130,7 +130,8 @@ const SPEC_PRESETS = [
 const SPEC_MIN_P_PRESETS = ["0.3", "0.45", "0.5", "0.6", "0.7"];
 const EXPERT_CACHE_PRESETS = ["auto", "0", "1024", "2048", "4096", "8192"];
 const VRAM_RESERVE_PRESETS = ["0", "256", "512", "700", "1024", "2048"];
-const RAM_KEEP_PRESETS = ["2", "4", "5", "6", "8", "12"];
+const RAM_KEEP_PRESETS = ["0", "1", "2", "4", "5", "8"];
+const IO_GUARD_PRESETS = ["200", "400", "600", "800", "1000"];
 const VISION_TOK_PRESETS = ["256", "512", "1024", "2048", "4096"];
 const VISION_MIN_TOK_PRESETS = ["0", "64", "128", "256"];
 const PARALLEL_PRESETS = ["1", "2", "4", "8"];
@@ -304,6 +305,61 @@ export default function ModelsTab({
   const [deleteProfileBusy, setDeleteProfileBusy] = useState(false);
   const [deleteProfileConfirm, setDeleteProfileConfirm] = useState(false);
   const [pickingKey, setPickingKey] = useState("");
+  const [ioGuard, setIoGuard] = useState(null);
+  const [ioGuardInput, setIoGuardInput] = useState("800");
+  const [ioGuardBusy, setIoGuardBusy] = useState(false);
+
+  const refreshIoGuard = async (syncInput = false) => {
+    try {
+      const res = await api("/api/strata/io-guard");
+      if (res?.ok) {
+        setIoGuard(res);
+        if (syncInput && res.config?.max_mb_s != null) {
+          setIoGuardInput(String(res.config.max_mb_s));
+        }
+      }
+    } catch {
+      // sessiz geç
+    }
+  };
+
+  const updateIoGuard = async (patch) => {
+    setIoGuardBusy(true);
+    try {
+      const res = await api("/api/strata/io-guard", {
+        method: "POST",
+        body: JSON.stringify(patch),
+      });
+      if (res?.ok) {
+        setIoGuard(res);
+        if (res.config?.max_mb_s != null) {
+          setIoGuardInput(String(res.config.max_mb_s));
+        }
+        if (Object.prototype.hasOwnProperty.call(patch, "enabled")) {
+          toast?.(patch.enabled ? `SSD koruması açıldı (${res.config?.max_mb_s || 800} MB/s).` : "SSD koruması kapatıldı.");
+        }
+      } else {
+        toast?.(res?.error || "SSD koruma ayarı kaydedilemedi.", "err");
+      }
+    } catch (e) {
+      toast?.(e?.message || "SSD koruma hatası.", "err");
+    } finally {
+      setIoGuardBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshIoGuard(true);
+  }, []);
+
+  useEffect(() => {
+    const running = Boolean(status?.strata_running || status?.llama_running || ioGuard?.config?.enabled);
+    if (!running) return;
+    const id = setInterval(() => {
+      refreshIoGuard(false);
+    }, 1500);
+    return () => clearInterval(id);
+  }, [status?.strata_running, status?.llama_running, ioGuard?.config?.enabled]);
   const [filePathsForm, setFilePathsForm] = useState({
     shard1: "",
     shard2: "",
@@ -1072,6 +1128,51 @@ export default function ModelsTab({
             </div>
           )}
 
+          {/* Canlı SSD Okuma / Yazma & Koruma Şeridi (her sekmede görünür) */}
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0 text-[12px]">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono">
+              <span className="inline-flex items-center gap-1.5 font-sans font-medium text-[var(--text-primary)]">
+                <HardDrive className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                SSD I/O
+                <Badge tone={ioGuard?.telemetry?.throttling ? "warn" : ioGuard?.config?.enabled ? "ok" : "muted"}>
+                  {ioGuard?.telemetry?.throttling
+                    ? "Frenleniyor"
+                    : ioGuard?.config?.enabled
+                    ? ioGuard?.telemetry?.active
+                      ? "Aktif"
+                      : "Hazır"
+                    : "Kapalı"}
+                </Badge>
+              </span>
+              <span className="text-[var(--text-muted)]">
+                Okuma: <strong className="text-[var(--text-primary)]">{Number(ioGuard?.telemetry?.read_mb_s || 0).toFixed(1)} MB/s</strong>
+              </span>
+              <span className="text-[var(--text-muted)]">
+                Yazma: <strong className="text-[var(--text-primary)]">{Number(ioGuard?.telemetry?.write_mb_s || 0).toFixed(1)} MB/s</strong>
+              </span>
+              <span className="text-[var(--text-muted)]">
+                Limit: <strong className="text-[var(--text-primary)]">{ioGuard?.config?.max_mb_s ?? 800} MB/s</strong>
+              </span>
+              <span className="text-[var(--text-muted)] hidden sm:inline">
+                Toplam: <strong className="text-[var(--text-primary)]">{Number(ioGuard?.telemetry?.total_read_gb || 0).toFixed(2)} GB</strong> oku · <strong className="text-[var(--text-primary)]">{Number(ioGuard?.telemetry?.total_write_gb || 0).toFixed(2)} GB</strong> yaz
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSettingsTab("memory")}
+                className="text-[11.5px] text-[var(--accent-text)] hover:underline cursor-pointer"
+              >
+                Ayarlar
+              </button>
+              <ToggleSwitch
+                checked={Boolean(ioGuard?.config?.enabled)}
+                disabled={ioGuardBusy}
+                onChange={(v) => updateIoGuard({ enabled: v })}
+              />
+            </div>
+          </div>
+
           {/* 2. Yatay Strata Model Kartları */}
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 shrink-0">
             {strataModels.length === 0 ? (
@@ -1442,22 +1543,132 @@ export default function ModelsTab({
 
                     <SettingRow
                       title="RAM Koruma (STRATA_RAM_KEEP_GIB)"
-                      desc="Windows'a ayrılan boş RAM; pagefile.sys ve SSD yazma yükünü azaltır."
+                      desc="Windows'a ayrılan boş RAM (en düşük pozitif değer 1 GiB; 0 kapalı)."
                     >
                       <PillGroup
-                        value={String(modelForm.strata_ram_keep_gib || "5")}
+                        value={String(modelForm.strata_ram_keep_gib ?? "5")}
                         onChange={(v) => setModelForm({ ...modelForm, strata_ram_keep_gib: v })}
                         options={RAM_KEEP_PRESETS}
                         mono
                       />
                       <input
-                        value={modelForm.strata_ram_keep_gib || ""}
+                        value={modelForm.strata_ram_keep_gib ?? ""}
                         onChange={(e) => setModelForm({ ...modelForm, strata_ram_keep_gib: e.target.value })}
-                        placeholder="5"
+                        placeholder="1"
                         className="w-16 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
                       />
                       <span className="text-[11.5px] font-mono text-[var(--text-muted)]">GiB</span>
                     </SettingRow>
+
+                    <SettingRow
+                      title="SSD Isınma Koruması (I/O Hız Limiti)"
+                      desc="Minus'un başlattığı motor süreçlerinin (Strata / llama.cpp) okuma+yazma hızını canlı ölçüp sınırlar; yeniden başlatma gerektirmez."
+                    >
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <Badge tone={ioGuard?.telemetry?.throttling ? "warn" : ioGuard?.config?.enabled ? "ok" : "muted"}>
+                          {ioGuard?.telemetry?.throttling
+                            ? "Frenleniyor"
+                            : ioGuard?.config?.enabled
+                            ? ioGuard?.telemetry?.active
+                              ? "Aktif"
+                              : "Hazır"
+                            : "Kapalı"}
+                        </Badge>
+                        <ToggleSwitch
+                          checked={Boolean(ioGuard?.config?.enabled)}
+                          disabled={ioGuardBusy}
+                          onChange={(v) => updateIoGuard({ enabled: v })}
+                        />
+                      </div>
+                    </SettingRow>
+
+                    <SettingRow
+                      title="SSD Maksimum Hız (MB/s)"
+                      desc="Model yüklenirken veya diskten uzman okurken SSD'nin ısınmasını önlemek için üst sınır (25–1200 MB/s, önerilen: 800 MB/s)."
+                    >
+                      <PillGroup
+                        value={String(ioGuard?.config?.max_mb_s || 800)}
+                        onChange={(v) => {
+                          setIoGuardInput(v);
+                          updateIoGuard({ max_mb_s: Number(v) });
+                        }}
+                        options={IO_GUARD_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={ioGuardInput}
+                        onChange={(e) => setIoGuardInput(e.target.value)}
+                        onBlur={() => {
+                          const n = Number(ioGuardInput);
+                          if (Number.isFinite(n) && n >= 25 && n <= 1200 && n !== ioGuard?.config?.max_mb_s) {
+                            updateIoGuard({ max_mb_s: Math.round(n) });
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            const n = Number(ioGuardInput);
+                            if (Number.isFinite(n) && n >= 25 && n <= 1200) {
+                              updateIoGuard({ max_mb_s: Math.round(n) });
+                            }
+                          }
+                        }}
+                        placeholder="800"
+                        className="w-20 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                      <span className="text-[11.5px] font-mono text-[var(--text-muted)]">MB/s</span>
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Düşük CPU & Disk Önceliği (Kasma Önleyici)"
+                      desc="SSD koruması açıkken motor sürecini BelowNormal + Düşük I/O önceliğine alır; Windows ve tarayıcı akıcı kalır."
+                    >
+                      <ToggleSwitch
+                        checked={ioGuard?.config?.low_priority ?? true}
+                        disabled={ioGuardBusy}
+                        onChange={(v) => updateIoGuard({ low_priority: v })}
+                      />
+                    </SettingRow>
+
+                    {ioGuard?.telemetry && (
+                      <div className="px-5 py-3 bg-[var(--bg-subtle)]/40 flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono text-[var(--text-muted)]">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                          <span>
+                            Okuma: <strong className="text-[var(--text)]">
+                              {Number(ioGuard.telemetry.read_mb_s || 0).toFixed(1)} MB/s
+                            </strong>
+                          </span>
+                          <span>
+                            Yazma: <strong className="text-[var(--text)]">
+                              {Number(ioGuard.telemetry.write_mb_s || 0).toFixed(1)} MB/s
+                            </strong>
+                          </span>
+                          <span>
+                            Tepe: <strong className="text-[var(--text)]">
+                              {Number(ioGuard.telemetry.peak_mb_s || 0).toFixed(1)} MB/s
+                            </strong>
+                          </span>
+                          <span>
+                            Toplam: <strong className="text-[var(--text)]">
+                              {Number(ioGuard.telemetry.total_read_gb || 0).toFixed(2)} GB okuma / {Number(ioGuard.telemetry.total_write_gb || 0).toFixed(2)} GB yazma
+                            </strong>
+                          </span>
+                          <span>
+                            Fren: <strong className="text-[var(--text)]">
+                              {ioGuard.telemetry.pause_count || 0}x ({((ioGuard.telemetry.pause_ms_total || 0) / 1000).toFixed(1)}s)
+                            </strong>
+                          </span>
+                        </div>
+                        {(ioGuard.telemetry.pause_count > 0 || ioGuard.telemetry.peak_mb_s > 0) && (
+                          <button
+                            type="button"
+                            onClick={() => updateIoGuard({ reset_stats: true })}
+                            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text)] underline"
+                          >
+                            Sıfırla
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </>
                 )}
 

@@ -80,6 +80,7 @@ pub fn start_llama_server(state: &AppState) -> Value {
             state
                 .supervisor
                 .register_child("llama-server", child, !keep_warm);
+            crate::io_guard::ensure_io_guard_for_state(state);
             for _ in 0..30 {
                 if port_open(state.paths.llama_port) {
                     return json!({ "ok": true, "started": true, "running": true });

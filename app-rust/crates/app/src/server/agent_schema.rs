@@ -11,6 +11,35 @@ pub(super) fn save_direct_turn_to_session_db(
     input_tokens: i64,
     output_tokens: i64,
 ) {
+    save_direct_turn_to_session_db_with_llm_user(
+        session_db,
+        sid,
+        agent_name,
+        model,
+        user_text,
+        user_text,
+        tool_history,
+        assistant_text,
+        reasoning_text,
+        input_tokens,
+        output_tokens,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_direct_turn_to_session_db_with_llm_user(
+    session_db: &std::path::Path,
+    sid: &str,
+    agent_name: &str,
+    model: &str,
+    user_text: &str,
+    llm_user_text: &str,
+    tool_history: &[Value],
+    assistant_text: &str,
+    reasoning_text: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) {
     let _ = with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
         let title_snippet: String = user_text
@@ -39,7 +68,11 @@ pub(super) fn save_direct_turn_to_session_db(
             );
         }
 
-        let user_msg = json!({ "role": "user", "content": user_text });
+        let user_msg = if !llm_user_text.is_empty() && llm_user_text != user_text {
+            json!({ "role": "user", "content": user_text, "llm_content": llm_user_text })
+        } else {
+            json!({ "role": "user", "content": user_text })
+        };
         let _ = tx.execute(
             "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', '', ?3, '', '', '')",
             params![sid, next_pos, user_msg.to_string()],
@@ -160,7 +193,12 @@ pub(super) fn load_recent_session_messages(
         match role {
             "user" => {
                 flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
-                let content = extract_message_content_text(&v);
+                let content = v
+                    .get("llm_content")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| extract_message_content_text(&v));
                 if !content.is_empty() {
                     out.push(json!({ "role": "user", "content": content }));
                 }

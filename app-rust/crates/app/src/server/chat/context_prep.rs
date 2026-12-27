@@ -1,7 +1,46 @@
 use super::*;
+use std::sync::OnceLock;
+
+const MAX_CACHED_SESSIONS: usize = 16;
+
+static SESSION_LIVE_PREFIX: OnceLock<Mutex<HashMap<String, Vec<Value>>>> = OnceLock::new();
+
+fn live_prefix_map() -> &'static Mutex<HashMap<String, Vec<Value>>> {
+    SESSION_LIVE_PREFIX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn snapshot_session_live_messages(sid: &str, messages: &[Value]) {
+    if sid.is_empty() || messages.is_empty() {
+        return;
+    }
+    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_CACHED_SESSIONS && !map.contains_key(sid) {
+        if let Some(first_k) = map.keys().next().cloned() {
+            map.remove(&first_k);
+        }
+    }
+    map.insert(sid.to_string(), messages.to_vec());
+}
+
+pub(crate) fn invalidate_session_prefix_cache(sid: &str) {
+    if sid.is_empty() {
+        return;
+    }
+    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(sid);
+}
+
+fn get_session_live_messages(sid: &str) -> Option<Vec<Value>> {
+    if sid.is_empty() {
+        return None;
+    }
+    let map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(sid).cloned().filter(|v| !v.is_empty())
+}
 
 pub(super) struct PreparedChat {
     pub(super) messages: Vec<Value>,
+    pub(super) llm_user_text: String,
     pub(super) est_tokens: u64,
     pub(super) use_strata: bool,
     pub(super) backend_base: String,
@@ -16,21 +55,28 @@ pub(super) async fn prepare_chat_context(
     image_data_url_bg: &str,
     active_model: &str,
 ) -> PreparedChat {
-            let mut messages: Vec<Value> = Vec::new();
-            let rules_txt = fs::read_to_string(&state_bg.paths.kurallar_md)
-                .map(|r| truncate_utf8_chars(r.trim(), 8000))
-                .unwrap_or_default();
-            let agents_md = load_instruction_files(&state_bg.paths.data_dir, Some(&state_bg.paths.root));
-            let start_ctx = build_session_start_context(&state_bg.paths.memory_db);
-            let skill_catalog = build_skill_catalog(&state_bg.paths.skills_dir, 1200);
-            let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => start_ctx,
-                (true, false) => skill_catalog,
-                (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
+            let live_cached = get_session_live_messages(sid_bg);
+            let has_live_cache = live_cached.is_some();
+            let mut messages: Vec<Value> = live_cached.unwrap_or_default();
+            let (rules_txt, agents_md, stable_start_ctx, history) = if has_live_cache {
+                (String::new(), String::new(), String::new(), Vec::new())
+            } else {
+                let rules_txt = fs::read_to_string(&state_bg.paths.kurallar_md)
+                    .map(|r| truncate_utf8_chars(r.trim(), 8000))
+                    .unwrap_or_default();
+                let agents_md = load_instruction_files(&state_bg.paths.data_dir, Some(&state_bg.paths.root));
+                let start_ctx = build_session_start_context(&state_bg.paths.memory_db);
+                let skill_catalog = build_skill_catalog(&state_bg.paths.skills_dir, 1200);
+                let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => start_ctx,
+                    (true, false) => skill_catalog,
+                    (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
+                };
+                let history = load_recent_session_messages(&state_bg.paths.session_db, &sid_bg, 400);
+                (rules_txt, agents_md, stable_start_ctx, history)
             };
-            let history = load_recent_session_messages(&state_bg.paths.session_db, &sid_bg, 400);
-            let auto_ctx_allowed = should_inject_auto_context(&content_bg, !history.is_empty());
+            let auto_ctx_allowed = should_inject_auto_context(&content_bg, has_live_cache || !history.is_empty());
             // TTFT-güvenli (450 ms zaman aşımı) hibrit vektör hafıza + 2-hop graf bağlamı
             let q_mem_emb: Option<Vec<f32>> = if auto_ctx_allowed {
                 tokio::time::timeout(
@@ -107,8 +153,12 @@ pub(super) async fn prepare_chat_context(
             let session_sandbox = session_sandbox_dir(&state_bg.paths.root, sid_bg)
                 .unwrap_or_else(|| calismalar_root.join("genel"));
             let session_sandbox_str = session_sandbox.display().to_string();
-            let tool_inst = format!("Core tools: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, read_file, edit_file, write_file, search_files, list_directory, web_search, web_fetch_content, browser_control, desktop_control, rag_search, memory_search, memory_add, find_tool, read_skill, manage_todos. Expert tools (invoke via call_expert_tool to keep schema fixed and preserve KV-cache): analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills. For 3+ step tasks, first create a checklist with manage_todos(action='batch_create', tasks=[...]) and update progress with manage_todos(action='update', id, status='in_progress'|'done'). Use run_background_job / view_background_job / list_background_jobs / stop_background_job for long-running commands and servers. PowerShell commands exceeding 60s are auto-promoted to a background job (job_id) with automatic recall; do not poll view_background_job in a loop. Always use desktop_control (Terminator MCP) for Windows desktop/app automation. Use edit_file when modifying existing files (UI shows inline diff cards) and search_files or ast_search for code search. SESSION SANDBOX RULE: Your session workspace is `{session_sandbox_str}`. Unless the user specifies another path, save all newly created files organized under `{session_sandbox_str}` (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `write_file` creates parent folders automatically). Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.");
-            // Prefix-Stable Prompt Caching: sabit önek system'de kalır; dinamik prompt_ctx, @skill ve fast-RAG blokları prefix_boundary sonrasına eklenir.
+            let tool_inst = if has_live_cache {
+                String::new()
+            } else {
+                format!("Core tools: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, read_file, edit_file, write_file, search_files, list_directory, web_search, web_fetch_content, browser_control, desktop_control, rag_search, memory_search, memory_add, find_tool, read_skill, manage_todos. Expert tools (invoke via call_expert_tool to keep schema fixed and preserve KV-cache): analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills. For 3+ step tasks, first create a checklist with manage_todos(action='batch_create', tasks=[...]) and update progress with manage_todos(action='update', id, status='in_progress'|'done'). Use run_background_job / view_background_job / list_background_jobs / stop_background_job for long-running commands and servers. PowerShell commands exceeding 60s are auto-promoted to a background job (job_id) with automatic recall; do not poll view_background_job in a loop. Always use desktop_control (Terminator MCP) for Windows desktop/app automation. Use edit_file when modifying existing files (UI shows inline diff cards) and search_files or ast_search for code search. SESSION SANDBOX RULE: Your session workspace is `{session_sandbox_str}`. Unless the user specifies another path, save all newly created files organized under `{session_sandbox_str}` (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `write_file` creates parent folders automatically). Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.")
+            };
+            // Prefix-Stable Prompt Caching: canlı oturumda önceki byte-identical prefix korunur; aksi halde sabit önek + DB geçmişi yüklenir.
             let prompt_bundle = PrefixStablePrompt::build(
                 &rules_txt,
                 &agents_md,
@@ -117,11 +167,13 @@ pub(super) async fn prepare_chat_context(
                 &prompt_ctx,
                 &dynamic_snippets,
             );
-            if !prompt_bundle.system_prefix.is_empty() {
-                messages.push(json!({ "role": "system", "content": prompt_bundle.system_prefix }));
-            }
-            for hm in history {
-                messages.push(hm);
+            if !has_live_cache {
+                if !prompt_bundle.system_prefix.is_empty() {
+                    messages.push(json!({ "role": "system", "content": prompt_bundle.system_prefix }));
+                }
+                for hm in history {
+                    messages.push(hm);
+                }
             }
             let wrapped_user = prompt_bundle.wrap_user_message(&content_bg);
             if !image_data_url_bg.is_empty() {
@@ -167,6 +219,7 @@ pub(super) async fn prepare_chat_context(
             };
     PreparedChat {
         messages,
+        llm_user_text: wrapped_user,
         est_tokens,
         use_strata,
         backend_base,

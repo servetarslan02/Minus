@@ -494,6 +494,7 @@ pub(super) async fn api_delete_session(
     AxumPath(sid): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    chat::invalidate_session_prefix_cache(&sid);
     let delete_files = q
         .get("delete_files")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

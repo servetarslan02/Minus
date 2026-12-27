@@ -536,16 +536,38 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       const totalShellLines = outLines.length + errLines.length;
                                       const shellLang = tName === "powershell" ? "powershell" : "bash";
                                       const showInnerCmd = Boolean(cmdLine && (b.partial || cmdLine.length > 72 || cmdLine.includes("\n") || (!outText && !errText)));
+                                      const cmdExpandKey = `scmd-${b.id || bi}`;
+                                      const isCmdExpanded = Boolean(expandedTools[cmdExpandKey]);
+                                      const isLongCmd = cmdLine.length > 140 || cmdLine.includes("\n");
                                       return (
-                                        <div className="p-2.5" data-testid="tool-shell-view">
-                                          <div className={`${vsBoxCls} font-mono text-[11.5px]`}>
+                                        <div className="p-2" data-testid="tool-shell-view">
+                                          <div className={`${vsBoxCls} font-mono text-[12.5px]`}>
                                             <div className={vsHeaderCls}>
                                               <div className="flex items-center gap-2 min-w-0 flex-1">
                                                 <span className="text-[#4ec9b0] font-bold select-none shrink-0">$</span>
-                                                {showInnerCmd ? (
+                                                <span className={`text-[11px] uppercase tracking-wider shrink-0 ${vs.mutedCls}`}>
+                                                  {tName === "powershell" ? "PowerShell" : "Terminal"}
+                                                </span>
+                                                {totalShellLines > 0 && (
+                                                  <span className={`text-[11px] shrink-0 ${vs.mutedCls}`}>
+                                                    · {outLines.length} satır{errLines.length > 0 ? ` · ${errLines.length} hata` : ""}
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <CopyBtn text={outText || errText || cmdLine} />
+                                            </div>
+                                            {showInnerCmd && (
+                                              <div
+                                                className={`px-3 py-1.5 border-b text-[12px] leading-[1.45] ${
+                                                  isLightTheme
+                                                    ? "border-[#e5e5e5] bg-[#f8f8f8]/80"
+                                                    : "border-[#2d2d2d] bg-[#1b1b1c]"
+                                                }`}
+                                              >
+                                                <div className={isLongCmd && !isCmdExpanded ? "line-clamp-2 break-words" : "whitespace-pre-wrap break-words"}>
                                                   <Highlight theme={prismTheme} code={cmdLine} language={shellLang}>
                                                     {({ tokens, getTokenProps }) => (
-                                                      <span className="whitespace-pre-wrap break-all min-w-0">
+                                                      <span>
                                                         {tokens.map((lineToks, li) => (
                                                           <React.Fragment key={li}>
                                                             {li > 0 && "\n"}
@@ -557,24 +579,18 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       </span>
                                                     )}
                                                   </Highlight>
-                                                ) : (
-                                                  <span className={`text-[10.5px] uppercase tracking-wider ${vs.mutedCls}`}>
-                                                    {tName === "powershell" ? "PowerShell" : "Terminal"}
-                                                  </span>
-                                                )}
-                                                {isLiveShell && (
-                                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px] animate-pulse shrink-0">
-                                                    Çalışıyor…
-                                                  </span>
-                                                )}
-                                                {totalShellLines > 0 && (
-                                                  <span className={`text-[10.5px] shrink-0 ${vs.mutedCls}`}>
-                                                    · {outLines.length} satır{errLines.length > 0 ? ` · ${errLines.length} hata` : ""}
-                                                  </span>
+                                                </div>
+                                                {isLongCmd && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => toggleToolExpand(cmdExpandKey)}
+                                                    className={`mt-1 text-[11px] hover:underline cursor-pointer ${vs.mutedCls}`}
+                                                  >
+                                                    {isCmdExpanded ? "Komutu daralt" : "Komutun tamamını gör"}
+                                                  </button>
                                                 )}
                                               </div>
-                                              <CopyBtn text={outText || errText || cmdLine} />
-                                            </div>
+                                            )}
                                             {outLines.length > 0 && (() => {
                                               const shellExpandKey = `s-${b.id || bi}`;
                                               const isShellExpanded = Boolean(expandedTools[shellExpandKey]);
@@ -584,16 +600,16 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                 ? outLines.slice(shellOffset)
                                                 : (isShellExpanded ? outLines : outLines.slice(0, shellLimit));
                                               return (
-                                                <div className={`py-1.5 leading-[1.6] overflow-x-auto ${isLiveShell ? "" : (isShellExpanded ? "max-h-[520px] overflow-y-auto" : "max-h-[260px] overflow-y-auto")}`}>
+                                                <div className={`py-1.5 leading-[1.55] overflow-x-auto ${isLiveShell ? "" : (isShellExpanded ? "max-h-[520px] overflow-y-auto" : "max-h-[280px] overflow-y-auto")}`}>
                                                   {shellOffset > 0 && (
-                                                    <div className={`px-3 pb-1 text-[10.5px] italic ${vs.mutedCls}`}>
+                                                    <div className={`px-3 pb-1 text-[11px] italic ${vs.mutedCls}`}>
                                                       … önceki {shellOffset} satır aktı (son {visibleShellOut.length} satır gösteriliyor)
                                                     </div>
                                                   )}
                                                   {visibleShellOut.map((ln, li) => (
-                                                    <div key={shellOffset + li} className={`flex px-2 ${vsRowHoverCls}`}>
+                                                    <div key={shellOffset + li} className={`flex px-2.5 ${vsRowHoverCls}`}>
                                                       <span className={vsGutterCls}>{shellOffset + li + 1}</span>
-                                                      <span className={`whitespace-pre-wrap break-words ${classifyTerminalLine(ln, isLightTheme)}`}>
+                                                      <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${classifyTerminalLine(ln, isLightTheme)}`}>
                                                         {ln || " "}
                                                         {isLiveShell && !errLines.length && li === visibleShellOut.length - 1 && (
                                                           <span className="inline-block w-1.5 h-3.5 bg-amber-400 animate-pulse ml-0.5 align-middle rounded-sm" />
@@ -602,7 +618,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                     </div>
                                                   ))}
                                                   {!isLiveShell && outLines.length > shellLimit && (
-                                                    <div className={`px-3 pt-1.5 pb-0.5 flex items-center justify-between gap-2 text-[10.5px] border-t ${isLightTheme ? "border-[#e5e5e5] text-[#6e6e6e]" : "border-[#2d2d2d] text-[#858585]"}`}>
+                                                    <div className={`px-3 pt-1.5 pb-0.5 flex items-center justify-between gap-2 text-[11px] border-t ${isLightTheme ? "border-[#e5e5e5] text-[#6e6e6e]" : "border-[#2d2d2d] text-[#858585]"}`}>
                                                       <span>
                                                         {isShellExpanded
                                                           ? `Tüm satırlar gösteriliyor (${outLines.length} satır)`
@@ -621,11 +637,11 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                               );
                                             })()}
                                             {errLines.length > 0 && (
-                                              <div className={`py-1.5 border-t border-rose-500/25 bg-rose-500/[0.08] leading-[1.6] overflow-x-auto ${isLiveShell ? "" : "max-h-[180px] overflow-y-auto"}`}>
+                                              <div className={`py-1.5 border-t border-rose-500/25 bg-rose-500/[0.08] leading-[1.55] overflow-x-auto ${isLiveShell ? "" : "max-h-[200px] overflow-y-auto"}`}>
                                                 {errLines.slice(isLiveShell ? -200 : 0).map((ln, li) => (
-                                                  <div key={li} className="flex px-2">
+                                                  <div key={li} className="flex px-2.5">
                                                     <span className={vsGutterCls}>{li + 1}</span>
-                                                    <span className="whitespace-pre-wrap break-words text-[#f48771]">
+                                                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[#f48771]">
                                                       {ln || " "}
                                                       {isLiveShell && li === Math.min(errLines.length, 200) - 1 && (
                                                         <span className="inline-block w-1.5 h-3.5 bg-rose-400 animate-pulse ml-0.5 align-middle rounded-sm" />

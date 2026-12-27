@@ -1215,6 +1215,8 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
             state
                 .supervisor
                 .register_child("strata-server", child, true);
+            crate::io_guard::ensure_io_guard_for_state(state);
+            crate::io_guard::ensure_io_guard_for_state(state);
             // İlk 4 saniyede hızlı çökme veya hızlı açılış kontrolü (35B ağırlık yüklemesi 25-60sn sürer)
             for _ in 0..8 {
                 if port_open(strata_port) {

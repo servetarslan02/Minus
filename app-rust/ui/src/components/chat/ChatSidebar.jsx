@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
-import { PanelLeft, SquarePen, Search, ChevronRight, Trash2, X, Pencil, Star, MessageSquare } from "lucide-react";
+import { createPortal } from "react-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import { PanelLeft, SquarePen, Search, ChevronRight, Trash2, X, Pencil, Star, MessageSquare, Check } from "lucide-react";
 import { api } from "../../api.js";
 import { MinusLogo, StatusDot } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
@@ -39,39 +40,78 @@ function fmtShortRelTime(s) {
 export default function ChatSidebar({ ctx }) {
   const renameEscRef = useRef(false);
   const confirmDelReqRef = useRef(0);
-  const [confirmDelId, setConfirmDelId] = useState(null);
-  const [confirmDelFiles, setConfirmDelFiles] = useState(0);
-  const [confirmDelChecking, setConfirmDelChecking] = useState(false);
+  const popoverRef = useRef(null);
+  const [delPop, setDelPop] = useState(null);
   const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, completedUnreadIds = [], deleteSession, groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, runningSessionIds = [], sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, streaming, toast, toggleStarSession, visibleSessions } = ctx;
 
+  const closeDelPop = () => {
+    confirmDelReqRef.current += 1;
+    setDelPop(null);
+  };
+
   useEffect(() => {
-    if (!confirmDelId) return;
+    if (!delPop) return;
     const onKey = (e) => {
-      if (e.key === "Escape") {
-        confirmDelReqRef.current += 1;
-        setConfirmDelId(null);
-        setConfirmDelChecking(false);
+      if (e.key === "Escape") closeDelPop();
+    };
+    const onPointerDown = (e) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target)) {
+        closeDelPop();
       }
     };
+    const onResize = () => closeDelPop();
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirmDelId]);
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [Boolean(delPop)]);
 
-  const askInlineDelete = async (s) => {
+  const openDelPopover = async (s, anchorEl) => {
+    if (delPop?.id === s.id) {
+      closeDelPop();
+      return;
+    }
+    const r = anchorEl?.getBoundingClientRect?.();
+    const popW = 240;
+    const popH = 152;
+    const left = r
+      ? Math.min(Math.max(12, r.right + 12), Math.max(12, window.innerWidth - popW - 12))
+      : 288;
+    const top = r
+      ? Math.min(Math.max(12, r.top - 12), Math.max(12, window.innerHeight - popH - 12))
+      : 120;
     const reqId = ++confirmDelReqRef.current;
-    setConfirmDelId(s.id);
-    setConfirmDelFiles(0);
-    setConfirmDelChecking(true);
+    setDelPop({
+      id: s.id,
+      title: s.title || "Yeni sohbet",
+      left,
+      top,
+      fileCount: 0,
+      totalBytes: 0,
+      exists: false,
+      checking: true,
+      deleteFiles: false,
+    });
     try {
       const sb = await api(`/api/sessions/${encodeURIComponent(s.id)}/sandbox`);
       if (confirmDelReqRef.current !== reqId) return;
-      const cnt = Number(sb?.file_count || 0);
-      setConfirmDelFiles(cnt);
+      const fileCount = Number(sb?.file_count || 0);
+      const totalBytes = Number(sb?.total_bytes || 0);
+      const exists = Boolean(sb?.exists);
+      setDelPop((prev) =>
+        prev && prev.id === s.id
+          ? { ...prev, fileCount, totalBytes, exists, checking: false }
+          : prev
+      );
     } catch {
       if (confirmDelReqRef.current !== reqId) return;
-      setConfirmDelFiles(0);
-    } finally {
-      if (confirmDelReqRef.current === reqId) setConfirmDelChecking(false);
+      setDelPop((prev) =>
+        prev && prev.id === s.id ? { ...prev, checking: false } : prev
+      );
     }
   };
   return (
@@ -179,7 +219,7 @@ export default function ChatSidebar({ ctx }) {
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-3">
+        <div onScroll={delPop ? closeDelPop : undefined} className="flex-1 overflow-y-auto px-2 pb-2 space-y-3">
           {visibleSessions.length === 0 ? (
             <div className="px-3 py-8 text-center text-[12px] text-[var(--text-muted)]">
               {sbFilter === "starred"
@@ -240,7 +280,9 @@ export default function ChatSidebar({ ctx }) {
                             if (!isRenaming) openSession(s.id);
                           }}
                           className={`group relative flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg cursor-pointer text-[12.5px] border transition ${
-                            active
+                            delPop?.id === s.id
+                              ? "bg-[var(--danger-soft)]/35 border-[var(--danger-border)] text-[var(--text-primary)]"
+                              : active
                               ? "bg-[var(--bg-active)] border-[var(--border)] text-[var(--text-primary)] font-medium"
                               : isRunning
                               ? "bg-[var(--accent-soft)]/50 border-[var(--accent-border)]/60 text-[var(--text-primary)]"
@@ -344,118 +386,52 @@ export default function ChatSidebar({ ctx }) {
                                   </span>
                                 ) : null;
                               })()}
-                              {confirmDelId === s.id ? (
-                                <div
-                                  className="flex items-center gap-1 shrink-0"
-                                  onClick={(e) => e.stopPropagation()}
+                              <div className={`${delPop?.id === s.id ? "flex" : "hidden group-hover:flex"} items-center gap-0.5 shrink-0`}>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleStarSession(s);
+                                  }}
+                                  className={`p-1 rounded-md transition cursor-pointer ${
+                                    s.starred
+                                      ? "text-[var(--warning)] hover:bg-[var(--bg-hover)]"
+                                      : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  }`}
+                                  aria-label={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
                                 >
-                                  {confirmDelChecking ? (
-                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium text-[var(--text-muted)] bg-[var(--bg-hover)]">
-                                      Kontrol…
-                                    </span>
-                                  ) : confirmDelFiles > 0 ? null : (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        confirmDelReqRef.current += 1;
-                                        setConfirmDelId(null);
-                                        deleteSession(s.id, false);
-                                      }}
-                                      className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
-                                    >
-                                      Sil
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      confirmDelReqRef.current += 1;
-                                      setConfirmDelId(null);
-                                      setConfirmDelChecking(false);
-                                    }}
-                                    className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
-                                  >
-                                    İptal
-                                  </button>
-                                </div>
-                              ) : (
-                                <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      toggleStarSession(s);
-                                    }}
-                                    className={`p-1 rounded-md transition cursor-pointer ${
-                                      s.starred
-                                        ? "text-[var(--warning)] hover:bg-[var(--bg-hover)]"
-                                        : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                    }`}
-                                    aria-label={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
-                                  >
-                                    <Star className={`w-3.5 h-3.5 ${s.starred ? "fill-current" : ""}`} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      startRenameSession(s);
-                                    }}
-                                    className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
-                                    aria-label="Yeniden adlandır"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      askInlineDelete(s);
-                                    }}
-                                    className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-text)] transition cursor-pointer"
-                                    aria-label="Sohbeti sil"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              )}
+                                  <Star className={`w-3.5 h-3.5 ${s.starred ? "fill-current" : ""}`} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startRenameSession(s);
+                                  }}
+                                  className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                                  aria-label="Yeniden adlandır"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openDelPopover(s, e.currentTarget);
+                                  }}
+                                  className={`p-1 rounded-md transition cursor-pointer ${
+                                    delPop?.id === s.id
+                                      ? "bg-[var(--danger-soft)] text-[var(--danger-text)]"
+                                      : "text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-text)]"
+                                  }`}
+                                  aria-label="Sohbeti sil"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </>
                           )}
                         </div>
-                        {confirmDelId === s.id && !confirmDelChecking && confirmDelFiles > 0 && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="mx-1.5 mt-0.5 mb-1 px-2 py-1.5 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)]/50 flex flex-col gap-1.5 text-[10.5px]"
-                          >
-                            <span className="text-[var(--text-secondary)] truncate">
-                              Çalışma klasöründe <strong className="text-[var(--text-primary)]">{confirmDelFiles}</strong> dosya var
-                            </span>
-                            <div className="flex items-center gap-1 flex-wrap">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  confirmDelReqRef.current += 1;
-                                  setConfirmDelId(null);
-                                  deleteSession(s.id, true);
-                                }}
-                                className="px-2 py-0.5 rounded-full font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
-                              >
-                                Hepsini Sil
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  confirmDelReqRef.current += 1;
-                                  setConfirmDelId(null);
-                                  deleteSession(s.id, false);
-                                }}
-                                className="px-2 py-0.5 rounded-full font-medium bg-[var(--bg-hover)] text-[var(--text-primary)] hover:brightness-105 transition cursor-pointer"
-                              >
-                                Dosyalar Kalsın
-                              </button>
-                            </div>
-                          </div>
-                        )}
                         </React.Fragment>
                       );
                     })}
@@ -515,6 +491,117 @@ export default function ChatSidebar({ ctx }) {
           <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
         </button>
       </motion.aside>
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {delPop && (
+              <motion.div
+                ref={popoverRef}
+                role="dialog"
+                aria-label="Sohbeti silme onayı"
+                initial={{ opacity: 0, scale: 0.94, x: -6 }}
+                animate={{ opacity: 1, scale: 1, x: 0 }}
+                exit={{ opacity: 0, scale: 0.94, x: -4 }}
+                transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                style={{
+                  position: "fixed",
+                  left: delPop.left,
+                  top: delPop.top,
+                  width: 240,
+                  zIndex: 1200,
+                }}
+                onClick={(e) => e.stopPropagation()}
+                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-2xl shadow-[0_14px_38px_rgba(0,0,0,0.28)] p-3 text-[12px]"
+              >
+                <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                  {delPop.title}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  Bu sohbet silinsin mi?
+                </div>
+
+                {(() => {
+                  const kb =
+                    delPop.totalBytes > 0
+                      ? Math.max(1, Math.round(delPop.totalBytes / 1024))
+                      : 0;
+                  const sub = delPop.checking
+                    ? "Klasör kontrol ediliyor…"
+                    : delPop.fileCount > 0
+                    ? `${delPop.fileCount} dosya · ${kb} KB`
+                    : delPop.exists
+                    ? "Klasör boş (0 dosya)"
+                    : "Klasörde dosya yok";
+                  return (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={Boolean(delPop.deleteFiles)}
+                      data-testid="delete-files-checkbox"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDelPop((prev) =>
+                          prev ? { ...prev, deleteFiles: !prev.deleteFiles } : prev
+                        );
+                      }}
+                      className={`mt-2.5 w-full flex items-start gap-2 px-2 py-1.5 rounded-xl border text-left transition cursor-pointer select-none active:scale-[0.98] ${
+                        delPop.deleteFiles
+                          ? "border-[var(--danger-border)] bg-[var(--danger-soft)]/55"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 w-4 h-4 rounded-[5px] border flex items-center justify-center shrink-0 transition ${
+                          delPop.deleteFiles
+                            ? "bg-[var(--danger)] border-[var(--danger)] text-white"
+                            : "border-[var(--border)] bg-[var(--bg-surface)]/80"
+                        }`}
+                      >
+                        {delPop.deleteFiles && <Check className="w-3 h-3 stroke-[3]" />}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-[11px] font-medium text-[var(--text-primary)] leading-tight">
+                          Dosyaları da sil
+                        </span>
+                        <span className="block text-[10px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
+                          {sub}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })()}
+
+                <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeDelPop();
+                    }}
+                    className="h-7 rounded-xl text-[11.5px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  >
+                    İptal
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="delete-confirm-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const targetId = delPop.id;
+                      const withFiles = Boolean(delPop.deleteFiles);
+                      closeDelPop();
+                      deleteSession(targetId, withFiles);
+                    }}
+                    className="h-7 rounded-xl text-[11.5px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
+                  >
+                    {delPop.deleteFiles ? "Hepsini Sil" : "Sil"}
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
     </>
   );
 }

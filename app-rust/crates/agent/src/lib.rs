@@ -2,6 +2,11 @@ pub mod runtime;
 pub use runtime::{
     pipe_job_response, start_agent_api, start_llama_server, stop_agent_api, stop_llama_server,
 };
+pub mod io_guard;
+pub use io_guard::{
+    ensure_io_guard_for_state, ensure_io_guard_started, get_io_guard_status,
+    update_io_guard_config, IoGuardConfig, IoGuardTelemetry,
+};
 pub mod strata_mgr;
 pub use strata_mgr::{
     adopt_strata_model_profile, apply_strata_update, check_strata_updates, delete_strata_profile,

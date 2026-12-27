@@ -16,15 +16,18 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use minus_agent::{
     adopt_strata_model_profile, apply_strata_update, check_strata_updates,
-    clear_old_tool_results, delete_strata_profile, dynamic_offload_limits, estimate_messages_tokens, estimate_tokens,
+    clear_old_tool_results, delete_strata_profile, dynamic_offload_limits,
+    estimate_messages_tokens, estimate_tokens,
     extract_healed_tool_calls, find_strata_config_for_model, find_strata_runtime,
-    generate_summary_via_llm, hard_clamp_context, heal_tool_arguments, is_context_overflow_error,
-    is_read_only_tool, is_strata_managed_by_minus, list_strata_native_configs, load_instruction_files,
-    needs_compaction, offload_large_tool_output, pipe_job_response, rollback_strata_engine,
+    generate_summary_via_llm, get_io_guard_status, hard_clamp_context, heal_tool_arguments,
+    is_context_overflow_error, is_read_only_tool, is_strata_managed_by_minus,
+    list_strata_native_configs, load_instruction_files, needs_compaction,
+    offload_large_tool_output, pipe_job_response, rollback_strata_engine,
     scan_strata_model_path, send_llama_chat_stream, start_agent_api, start_llama_server,
     start_strata_server, stop_agent_api, stop_llama_server, stop_strata_server, trim_head_tail,
-    update_strata_native_config, AppState, GenerationRunStore, LiveMetrics, PrefixStablePrompt,
-    RepetitionGuard, StreamJob, StreamJobInner, ThinkingStreamSplitter,
+    update_io_guard_config, update_strata_native_config, AppState, GenerationRunStore,
+    LiveMetrics, PrefixStablePrompt, RepetitionGuard, StreamJob, StreamJobInner,
+    ThinkingStreamSplitter,
 };
 use minus_engine::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
 use minus_rag::{

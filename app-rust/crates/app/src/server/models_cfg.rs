@@ -678,6 +678,17 @@ pub(super) async fn api_strata_update(
     Json(res)
 }
 
+pub(super) async fn api_io_guard_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(get_io_guard_status(&state))
+}
+
+pub(super) async fn api_io_guard_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    Json(update_io_guard_config(&state, &body))
+}
+
 pub(super) async fn api_dialog_pick(Json(body): Json<Value>) -> Json<Value> {
     let mode = body
         .get("mode")
@@ -726,13 +737,17 @@ pub(super) async fn api_dialog_pick(Json(body): Json<Value>) -> Json<Value> {
                 format!(
                     "Add-Type -AssemblyName System.Windows.Forms; \
                      $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost=$true;Opacity=0;ShowInTaskbar=$false;Width=1;Height=1}}; \
-                     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
-                     $dlg.Description = '{title}'; \
-                     $dlg.ShowNewFolderButton = $false; \
-                     $init = '{initial}'; if ($init -and (Test-Path $init -PathType Container)) {{ $dlg.SelectedPath = $init }}; \
+                     $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+                     $dlg.Title = '{title}'; \
+                     $dlg.ValidateNames = $false; \
+                     $dlg.CheckFileExists = $false; \
+                     $dlg.CheckPathExists = $true; \
+                     $dlg.FileName = 'Klasor Sec'; \
+                     $dlg.Filter = 'Klasörler|*.folder_pick_none|Model dosyaları (*.gguf;*.strata;*.safetensors;*.bin)|*.gguf;*.strata;*.safetensors;*.bin'; \
+                     $init = '{initial}'; if ($init -and (Test-Path $init)) {{ if (Test-Path $init -PathType Container) {{ $dlg.InitialDirectory = $init }} else {{ $dlg.InitialDirectory = Split-Path -Parent $init }} }}; \
                      $owner.Show(); $owner.Activate(); \
                      $r = $dlg.ShowDialog($owner); $owner.Close(); $owner.Dispose(); \
-                     if ($r -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dlg.SelectedPath) }}"
+                     if ($r -eq [System.Windows.Forms.DialogResult]::OK) {{ $sel = $dlg.FileName; if (-not (Test-Path $sel -PathType Container)) {{ $sel = Split-Path -Parent $sel }}; [Console]::Out.Write($sel) }}"
                 )
             };
             let mut cmd = std::process::Command::new("powershell.exe");

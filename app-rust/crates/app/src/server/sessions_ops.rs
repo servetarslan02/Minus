@@ -70,6 +70,7 @@ pub(super) async fn api_truncate_session(
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
     }
+    chat::invalidate_session_prefix_cache(&sid);
     if !state.paths.session_db.exists() {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "web-session.db bulunamadı" }))).into_response();
     }

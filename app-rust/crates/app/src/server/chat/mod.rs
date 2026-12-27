@@ -4,7 +4,8 @@ mod context_prep;
 mod stream_round;
 mod tool_runner;
 
-use context_prep::prepare_chat_context;
+pub(super) use context_prep::invalidate_session_prefix_cache;
+use context_prep::{prepare_chat_context, snapshot_session_live_messages};
 use stream_round::run_stream_round;
 use tool_runner::run_round_tools;
 
@@ -101,17 +102,19 @@ pub(super) async fn api_send_message(
         notify: Notify::new(),
     });
 
-    {
+    let prev_job: Option<Arc<StreamJob>> = {
         let mut map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = map.get(&sid) {
-            let mut pg = prev.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = map.get(&sid).cloned();
+        if let Some(ref p) = prev {
+            let mut pg = p.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !pg.done {
                 pg.cancelled = true;
-                prev.notify.notify_waiters();
+                p.notify.notify_waiters();
             }
         }
         map.insert(sid.clone(), job.clone());
-    }
+        prev
+    };
 
     let state_bg = state.clone();
     let job_bg = job.clone();
@@ -121,6 +124,18 @@ pub(super) async fn api_send_message(
     let reasoning_effort_bg = reasoning_effort.clone();
     let _web_enabled_bg = web_enabled;
     tokio::spawn(async move {
+        // Yönlendirme (steer) yarış koruması: önceki tur canlı KV prefix snapshot + DB kaydını bitirene kadar bekle.
+        if let Some(prev) = prev_job {
+            let _ = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    if prev.inner.lock().unwrap_or_else(|e| e.into_inner()).done {
+                        break;
+                    }
+                    prev.notify.notified().await;
+                }
+            })
+            .await;
+        }
         let _admit_guard = crate::v4::engine::global_admission().acquire_high().await;
         let push = |b: Bytes| {
             let mut g = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,6 +154,7 @@ pub(super) async fn api_send_message(
             )
             .await;
             let mut messages = prep.messages;
+            let llm_user_text_bg = prep.llm_user_text;
             let est_tokens = prep.est_tokens;
             let use_strata = prep.use_strata;
             let backend_base = prep.backend_base;
@@ -567,41 +583,59 @@ pub(super) async fn api_send_message(
                     "tool_calls": total_tool_calls
                 }),
             );
+            let assistant_to_save = if db_tool_history.is_empty() {
+                full_text.clone()
+            } else {
+                final_round_text.clone()
+            };
+            // Canlı KV-cache önbelleği: sonraki tur veya yönlendirme (steer) tam bu byte-identical prefix üzerinden devam etsin.
+            if !assistant_to_save.is_empty() {
+                let last_is_same_asst = messages
+                    .last()
+                    .map(|m| {
+                        m.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                            && m.get("content").and_then(|v| v.as_str()) == Some(assistant_to_save.as_str())
+                    })
+                    .unwrap_or(false);
+                if !last_is_same_asst {
+                    messages.push(json!({ "role": "assistant", "content": assistant_to_save }));
+                }
+            }
+            snapshot_session_live_messages(&sid_bg, &messages);
             if !full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty() {
-                let assistant_to_save = if db_tool_history.is_empty() {
-                    full_text.clone()
-                } else {
-                    final_round_text.clone()
-                };
                 if was_cancelled {
                     let db_path = state_bg.paths.session_db.clone();
                     let sid_save = sid_bg.clone();
                     let agent_save = agent_name.clone();
                     let model_save = active_model.clone();
                     let content_save = content_bg.clone();
+                    let llm_user_save = llm_user_text_bg.clone();
                     let tools_save = db_tool_history.clone();
                     let reasoning_save = full_reasoning.clone();
-                    tokio::task::spawn_blocking(move || {
-                        save_direct_turn_to_session_db(
+                    let _ = tokio::task::spawn_blocking(move || {
+                        save_direct_turn_to_session_db_with_llm_user(
                             &db_path,
                             &sid_save,
                             &agent_save,
                             &model_save,
                             &content_save,
+                            &llm_user_save,
                             &tools_save,
                             &assistant_to_save,
                             &reasoning_save,
                             actual_in as i64,
                             actual_out as i64,
                         );
-                    });
+                    })
+                    .await;
                 } else {
-                    save_direct_turn_to_session_db(
+                    save_direct_turn_to_session_db_with_llm_user(
                         &state_bg.paths.session_db,
                         &sid_bg,
                         &agent_name,
                         &active_model,
                         &content_bg,
+                        &llm_user_text_bg,
                         &db_tool_history,
                         &assistant_to_save,
                         &full_reasoning,

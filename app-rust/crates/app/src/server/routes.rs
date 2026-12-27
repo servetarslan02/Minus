@@ -30,6 +30,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/strata/profile/delete", post(api_strata_profile_delete))
                 .route("/api/strata/updates", get(api_strata_updates))
                 .route("/api/strata/update", post(api_strata_update))
+                .route("/api/strata/io-guard", get(api_io_guard_get).post(api_io_guard_post))
                 .route("/api/dialog/pick", post(api_dialog_pick))
                 .route("/api/cloud/providers", get(api_cloud_providers_list).post(api_cloud_providers_upsert))
                 .route("/api/cloud/providers/activate", post(api_cloud_providers_activate))

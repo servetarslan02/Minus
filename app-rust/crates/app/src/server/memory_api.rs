@@ -258,6 +258,7 @@ pub(super) async fn api_compact_session(
     AxumPath(sid): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Json<Value> {
+    chat::invalidate_session_prefix_cache(&sid);
     let keep_recent = body
         .as_ref()
         .and_then(|b| b.get("keep_recent"))
