@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { motion } from "framer-motion";
-import { AtSign, BookOpen, Check, Copy, FileText, Plus, Save, Trash2 } from "lucide-react";
+import { AtSign, BookOpen, Check, FileText, Plus, Save, Trash2 } from "lucide-react";
 import { Badge, Button } from "../ui.jsx";
-import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
 import { BulkBar, Checkbox, EmptyState, SearchInput } from "./StudioPrimitives.jsx";
 
 export default function SkillsTab({
@@ -27,6 +25,18 @@ export default function SkillsTab({
   const [copiedHandle, setCopiedHandle] = useState(false);
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
+
+  useEffect(() => {
+    if (!selectedSkill || creatingSkill) return;
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (!isBusy("saveSkill")) saveSkill?.();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedSkill, creatingSkill, isBusy, saveSkill]);
 
   const filteredSkills = useMemo(() => {
     const q = skillQ.trim().toLowerCase();
@@ -63,16 +73,17 @@ export default function SkillsTab({
       <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
         {/* Left Sidebar: Skill Catalog */}
         <div className="lg:col-span-4 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
-          <div className="p-3 border-b border-[var(--border-subtle)] flex items-center gap-2 shrink-0">
+          <div className="h-[52px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 shrink-0">
             <SearchInput
               value={skillQ}
               onChange={setSkillQ}
               placeholder="Beceri ara…"
-              className="flex-1"
+              className="flex-1 min-w-0"
             />
             <Button
-              size="xs"
+              size="sm"
               variant="primary"
+              className="!h-8 !rounded-xl shrink-0"
               onClick={() => {
                 setCreatingSkill(true);
                 setSelectedSkill(null);
@@ -107,7 +118,7 @@ export default function SkillsTab({
                     {active && (
                       <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
                     )}
-                    <div className="mt-0.5">
+                    <div className="mt-0.5 shrink-0">
                       <Checkbox
                         checked={checked}
                         onChange={(val) =>
@@ -119,7 +130,7 @@ export default function SkillsTab({
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-semibold truncate">@{s.name}</span>
+                        <span className="font-mono text-[12.5px] font-semibold truncate">@{s.name}</span>
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] line-clamp-2 mt-0.5 leading-snug">
                         {s.description || "Açıklama belirtilmedi"}
@@ -136,36 +147,38 @@ export default function SkillsTab({
         <div className="lg:col-span-8 min-h-0 flex flex-col">
           {creatingSkill ? (
             <>
-              <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Plus className="w-4 h-4 text-[var(--accent-text)]" />
-                  <span className="text-[13px] font-semibold">Yeni Beceri Oluştur</span>
+              <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
+                    <Plus className="w-4 h-4" />
+                  </span>
+                  <span className="text-[13.5px] font-semibold truncate">Yeni Beceri Oluştur</span>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <Button size="xs" variant="ghost" onClick={() => setCreatingSkill(false)}>
+                <div className="flex items-center gap-2 shrink-0">
+                  <Button size="sm" variant="ghost" className="!h-8 !rounded-xl" onClick={() => setCreatingSkill(false)}>
                     İptal
                   </Button>
-                  <Button size="xs" variant="primary" disabled={isBusy("saveSkill")} onClick={createSkill}>
-                    <Save className="w-3 h-3" />
+                  <Button size="sm" variant="primary" className="!h-8 !rounded-xl" disabled={isBusy("saveSkill")} onClick={createSkill}>
+                    <Save className="w-3.5 h-3.5" />
                     Oluştur
                   </Button>
                 </div>
               </div>
-              <div className="p-5 space-y-4 flex-1 flex flex-col">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="p-4 space-y-3.5 flex-1 min-h-0 flex flex-col">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
                   <div className="space-y-1">
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
                       Beceri Kimliği
                     </span>
                     <input
                       value={newSkillForm.name}
                       onChange={(e) => setNewSkillForm({ ...newSkillForm, name: e.target.value })}
                       placeholder="ör. unity-yardim"
-                      className="w-full ui-input font-mono text-xs"
+                      className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
                     />
                   </div>
                   <div className="space-y-1">
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
                       Kısa Açıklama
                     </span>
                     <input
@@ -174,73 +187,95 @@ export default function SkillsTab({
                         setNewSkillForm({ ...newSkillForm, description: e.target.value })
                       }
                       placeholder="Bu beceri ne zaman devreye girer?"
-                      className="w-full ui-input text-xs"
+                      className="w-full ui-input !h-9 !rounded-xl text-xs"
                     />
                   </div>
                 </div>
-                <div className="space-y-1.5 flex-1 flex flex-col">
-                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                <div className="space-y-1.5 flex-1 min-h-0 flex flex-col">
+                  <span className="text-[11.5px] font-medium text-[var(--text-secondary)] shrink-0">
                     SKILL.md Yönergesi
                   </span>
                   <textarea
                     value={newSkillForm.body}
                     onChange={(e) => setNewSkillForm({ ...newSkillForm, body: e.target.value })}
-                    rows={14}
                     placeholder="Adım adım beceri talimatlarını Markdown olarak yaz…"
-                    className="flex-1 w-full font-mono text-xs leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-4 outline-none focus:border-[var(--accent-border)]"
+                    className="flex-1 min-h-0 h-full w-full font-mono text-[12.5px] leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-4 outline-none focus:border-[var(--accent-border)] focus:shadow-[0_0_0_3px_var(--accent-soft)] transition resize-none"
                   />
                 </div>
               </div>
             </>
           ) : selectedSkill ? (
             <>
-              <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <FileText className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-                    <span className="text-[13px] font-semibold font-mono truncate">
+              <div className="min-h-[52px] px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
+                    <FileText className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold font-mono leading-tight truncate">
                       {selectedSkill.name}/SKILL.md
-                    </span>
-                    <Badge tone="neutral">{lines} satır · {words} kelime</Badge>
+                    </div>
+                    {selectedSkill.description && (
+                      <p className="text-[11px] text-[var(--text-muted)] leading-tight truncate mt-0.5">
+                        {selectedSkill.description}
+                      </p>
+                    )}
                   </div>
-                  {selectedSkill.description && (
-                    <p className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                      {selectedSkill.description}
-                    </p>
-                  )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <Button
-                    size="xs"
+                    size="sm"
                     variant="secondary"
+                    className="!h-8 !rounded-xl"
                     onClick={() => copyMention(selectedSkill.name)}
                     title="Sohbette kullanmak için @etiketi kopyala"
                   >
                     {copiedHandle ? (
-                      <Check className="w-3 h-3 text-[var(--success-text)]" />
+                      <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
                     ) : (
-                      <AtSign className="w-3 h-3" />
+                      <AtSign className="w-3.5 h-3.5" />
                     )}
-                    @{selectedSkill.name}
+                    <span className="max-w-[120px] truncate">{selectedSkill.name}</span>
                   </Button>
-                  <Button size="xs" variant="danger" onClick={() => deleteSkill(selectedSkill.name)}>
-                    <Trash2 className="w-3 h-3" />
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    className="!h-8 !rounded-xl"
+                    onClick={() => deleteSkill(selectedSkill.name)}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
                     Sil
                   </Button>
-                  <Button size="xs" variant="primary" disabled={isBusy("saveSkill")} onClick={saveSkill}>
-                    <Save className="w-3 h-3" />
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    className="!h-8 !rounded-xl"
+                    disabled={isBusy("saveSkill")}
+                    onClick={saveSkill}
+                  >
+                    <Save className="w-3.5 h-3.5" />
                     Kaydet
                   </Button>
                 </div>
               </div>
-              <div className="p-4 flex-1 flex flex-col">
+              <div className="p-4 flex-1 min-h-0 flex flex-col">
                 <textarea
                   value={skillContent}
                   onChange={(e) => setSkillContent(e.target.value)}
-                  rows={19}
                   spellCheck={false}
-                  className="flex-1 w-full font-mono text-xs leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-4 outline-none focus:border-[var(--accent-border)]"
+                  className="flex-1 min-h-0 h-full w-full font-mono text-[12.5px] leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-4 outline-none focus:border-[var(--accent-border)] focus:shadow-[0_0_0_3px_var(--accent-soft)] transition resize-none"
                 />
+              </div>
+              <div className="h-9 px-4 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 text-[11px] font-mono text-[var(--text-muted)] shrink-0">
+                <span className="tabular">
+                  {lines.toLocaleString("tr-TR")} satır · {words.toLocaleString("tr-TR")} kelime
+                </span>
+                <span className="flex items-center gap-2">
+                  <Badge tone="neutral">Markdown</Badge>
+                  <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                    Ctrl+S
+                  </span>
+                </span>
               </div>
             </>
           ) : (
@@ -250,8 +285,8 @@ export default function SkillsTab({
                 title="Bir beceri seç veya yeni oluştur"
                 desc="Beceriler sohbet sırasında @beceri-adi etiketiyle doğrudan modele enjekte edilir."
                 action={
-                  <Button size="xs" variant="primary" onClick={() => setCreatingSkill(true)}>
-                    <Plus className="w-3 h-3" />
+                  <Button size="sm" variant="primary" className="!h-8 !rounded-xl" onClick={() => setCreatingSkill(true)}>
+                    <Plus className="w-3.5 h-3.5" />
                     Yeni Beceri Ekle
                   </Button>
                 }

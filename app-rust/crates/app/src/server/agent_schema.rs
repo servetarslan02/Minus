@@ -117,46 +117,122 @@ pub(super) fn load_recent_session_messages(
     sid: &str,
     max_items: i64,
 ) -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut raw_msgs = Vec::new();
     let Ok(conn) = open_sqlite_ro(session_db) else {
-        return out;
+        return raw_msgs;
     };
     let Ok(mut stmt) = conn.prepare(
         "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position DESC LIMIT ?2",
     ) else {
-        return out;
+        return raw_msgs;
     };
     let Ok(rows) = stmt.query_map(params![sid, max_items], |r| r.get::<_, Option<String>>(0)) else {
-        return out;
+        return raw_msgs;
     };
     for row in rows.flatten().flatten() {
         if let Ok(v) = serde_json::from_str::<Value>(&row) {
-            let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
-            let content = extract_message_content_text(&v);
-            if (role == "user" || role == "assistant") && !content.is_empty() {
-                out.push(json!({ "role": role, "content": content }));
-            }
+            raw_msgs.push(v);
         }
     }
-    out.reverse();
+    raw_msgs.reverse();
+
+    // Tam bağlam + KV prefix cache koruması: user, assistant, assistant(tool_calls) ve tool sonuçlarını
+    // tool_runner.rs'nin canlı turda gönderdiği birebir formatta koru; yetim tool veya karşılıksız tool_calls'u temizle.
+    let mut out: Vec<Value> = Vec::with_capacity(raw_msgs.len());
+    let mut expected_tool_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active_tc_start_idx: Option<usize> = None;
+
+    let flush_incomplete_tc = |out: &mut Vec<Value>,
+                               expected: &mut std::collections::HashSet<String>,
+                               start_idx: &mut Option<usize>| {
+        if !expected.is_empty() {
+            if let Some(idx) = start_idx.take() {
+                out.truncate(idx);
+            }
+            expected.clear();
+        } else {
+            *start_idx = None;
+        }
+    };
+
+    for v in raw_msgs {
+        let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        match role {
+            "user" => {
+                flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
+                let content = extract_message_content_text(&v);
+                if !content.is_empty() {
+                    out.push(json!({ "role": "user", "content": content }));
+                }
+            }
+            "assistant" => {
+                flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
+                let content = extract_message_content_text(&v);
+                let tool_calls = v
+                    .get("tool_calls")
+                    .and_then(|x| x.as_array())
+                    .filter(|arr| !arr.is_empty());
+                if let Some(tcs) = tool_calls {
+                    active_tc_start_idx = Some(out.len());
+                    for tc in tcs {
+                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                            if !id.is_empty() {
+                                expected_tool_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": if content.is_empty() { Value::Null } else { json!(content) },
+                        "tool_calls": tcs
+                    }));
+                } else if !content.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": content }));
+                }
+            }
+            "tool" => {
+                let call_id = v
+                    .get("tool_call_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                if !call_id.is_empty() && expected_tool_ids.remove(call_id) {
+                    let content = v
+                        .get("content")
+                        .cloned()
+                        .unwrap_or_else(|| json!(""));
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": content
+                    }));
+                    if expected_tool_ids.is_empty() {
+                        active_tc_start_idx = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
     out
 }
 
 pub(super) fn builtin_agent_tools_schema() -> Value {
-    // KV-Cache-Safe Sabit Çekirdek Araç Şeması (14 çekirdek + 1 uzman_arac_cagir ağ geçidi):
-    // Oturum boyunca %100 byte-identical kalır; uzman araçlar şema şişirmeden ağ geçidiyle çağrılır.
+    // KV-Cache-Safe Fixed Core Tool Schema (20 core + 1 call_expert_tool gateway):
+    // Remains 100% byte-identical across turns; expert tools run via gateway without schema bloat.
     json!([
         {
             "type": "function",
             "function": {
                 "name": "powershell",
-                "description": "Windows PowerShell 5.1 komutu çalıştırır. 60 saniyeyi aşan komutlar iptal edilmez, otomatik arka plan işine (job_id) dönüşür ve bitince sonucu kendiliğinden bildirir.",
+                "description": "Runs a Windows PowerShell 5.1 command. Commands exceeding 60 seconds are automatically promoted to a background job (job_id) without cancellation and report results on completion.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "PowerShell komutu" },
-                        "cwd": { "type": "string", "description": "Çalışma klasörü" },
-                        "timeout_secs": { "type": "integer", "description": "Otomatik arka plana geçiş süresi (sn, varsayılan 60)" }
+                        "command": { "type": "string", "description": "PowerShell command to execute" },
+                        "cwd": { "type": "string", "description": "Working directory" },
+                        "timeout_secs": { "type": "integer", "description": "Auto-background promotion threshold in seconds (default 60)" }
                     },
                     "required": ["command"]
                 }
@@ -166,12 +242,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "run_background_job",
-                "description": "Uzun süren PowerShell komutunu (dev sunucu, derleme, indirme vb.) arka planda başlatır ve job_id döndürür. recall: true aktiftir; iş bitince sonuç kendiliğinden bildirilir, sürekli beklemene gerek yoktur.",
+                "description": "Starts a long-running PowerShell command (dev server, build, download, etc.) in the background and returns a job_id. Recall is enabled automatically on completion.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "Arka planda çalışacak PowerShell komutu" },
-                        "cwd": { "type": "string", "description": "Çalışma klasörü" }
+                        "command": { "type": "string", "description": "PowerShell command to run in background" },
+                        "cwd": { "type": "string", "description": "Working directory" }
                     },
                     "required": ["command"]
                 }
@@ -181,13 +257,13 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "view_background_job",
-                "description": "Arka plan işinin durumunu (running/done/failed/killed), çıkış kodunu ve canlı çıktısını okur.",
+                "description": "Reads status (running/done/failed/killed), exit code, and live output of a background job.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "job_id": { "type": "string", "description": "İş ID (ör. job_1)" },
-                        "wait_ms": { "type": "integer", "description": "Opsiyonel bekleme süresi (ms, en fazla 10000)" },
-                        "tail_chars": { "type": "integer", "description": "Çıktının son kaç karakteri dönsün (varsayılan 8000)" }
+                        "job_id": { "type": "string", "description": "Job ID (e.g. job_1)" },
+                        "wait_ms": { "type": "integer", "description": "Optional wait duration in ms (max 10000)" },
+                        "tail_chars": { "type": "integer", "description": "Number of trailing output characters to return (default 8000)" }
                     },
                     "required": ["job_id"]
                 }
@@ -197,7 +273,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "list_background_jobs",
-                "description": "Çalışan ve tamamlanan tüm arka plan işlerini listeler.",
+                "description": "Lists all running and completed background jobs.",
                 "parameters": {
                     "type": "object",
                     "properties": {}
@@ -208,11 +284,11 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "stop_background_job",
-                "description": "Çalışan bir arka plan işini ve alt süreçlerini sonlandırır.",
+                "description": "Terminates a running background job and its child processes.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "job_id": { "type": "string", "description": "Durdurulacak iş ID (ör. job_1)" }
+                        "job_id": { "type": "string", "description": "Job ID to stop (e.g. job_1)" }
                     },
                     "required": ["job_id"]
                 }
@@ -221,8 +297,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "dosya_oku",
-                "description": "Dosya okur. Büyük dosyalarda start_line/end_line kullan.",
+                "name": "read_file",
+                "description": "Reads a text file. Use start_line and end_line for large files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -237,8 +313,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "dosya_duzenle",
-                "description": "Mevcut dosyada tam eşleşmeli cerrahi düzenleme yapar (otomatik zstd geri alma yedeği).",
+                "name": "edit_file",
+                "description": "Applies an exact-match surgical edit to an existing file (with automatic zstd undo backup).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -254,8 +330,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "dosya_yaz",
-                "description": "Yeni dosya oluşturur veya dosyayı baştan yazar.",
+                "name": "write_file",
+                "description": "Creates a new file or overwrites an existing file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -269,8 +345,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "dosya_ara",
-                "description": "Çalışma alanında saf-Rust hızlı metin araması yapar.",
+                "name": "search_files",
+                "description": "Performs a fast pure-Rust text search across the workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -286,8 +362,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "dizin_listele",
-                "description": "Klasör içeriğini listeler.",
+                "name": "list_directory",
+                "description": "Lists the contents of a directory.",
                 "parameters": {
                     "type": "object",
                     "properties": { "path": { "type": "string" } },
@@ -299,7 +375,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "DuckDuckGo ile güncel web araması yapar.",
+                "description": "Searches the web via DuckDuckGo.",
                 "parameters": {
                     "type": "object",
                     "properties": { "query": { "type": "string" } },
@@ -311,7 +387,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_fetch_content",
-                "description": "HTTP/HTTPS web sayfasının temiz metin içeriğini okur.",
+                "description": "Fetches clean text content from an HTTP/HTTPS web page.",
                 "parameters": {
                     "type": "object",
                     "properties": { "url": { "type": "string" } },
@@ -322,8 +398,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "tarayici_kontrol",
-                "description": "Sağdaki 60 FPS canlı gömülü tarayıcıyı doğrudan kontrol eder. Araçlar: browser_navigate(url), browser_snapshot() [numaralı ref listesi], browser_click(ref|selector|text|x,y), browser_type(ref|selector?,text,submit?), browser_select(ref|selector,value|label), browser_wait_for(text|selector,timeout_ms?), browser_console(), browser_network(), browser_screenshot(badges?), browser_scroll(deltaY), browser_back(), browser_forward(), browser_reload(), browser_press_key(key), browser_eval(code), browser_new_tab(url?), browser_tabs(), browser_switch_tab(id), browser_close_tab(id), browser_home(), parallel_fetch(urls).",
+                "name": "browser_control",
+                "description": "Controls the live embedded 60 FPS WebView2 browser. Tools: browser_navigate(url), browser_snapshot() [numbered ref list], browser_click(ref|selector|text|x,y), browser_type(ref|selector?,text,submit?), browser_select(ref|selector,value|label), browser_wait_for(text|selector,timeout_ms?), browser_console(), browser_network(), browser_screenshot(badges?), browser_scroll(deltaY), browser_back(), browser_forward(), browser_reload(), browser_press_key(key), browser_eval(code), browser_new_tab(url?), browser_tabs(), browser_switch_tab(id), browser_close_tab(id), browser_home(), parallel_fetch(urls).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -337,13 +413,13 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "masaustu_kontrol",
-                "description": "Windows masaüstü uygulamalarını ve UI öğelerini saf-Rust Terminator MCP (UI Automation) ile yüksek hızda kontrol eder. Önce get_applications_and_windows_list veya get_window_tree ile öğeleri oku; sonra click_element, type_into_element, set_value, invoke_element, activate_element, select_option, scroll_element, press_key, press_key_global, open_application, highlight_element, stop_highlighting, execute_sequence veya gerekirse capture_screenshot kullan.",
+                "name": "desktop_control",
+                "description": "Controls Windows desktop applications and UI elements at high speed via pure-Rust Terminator MCP (UI Automation). Inspect first with get_applications_and_windows_list or get_window_tree; then use click_element, type_into_element, set_value, invoke_element, activate_element, select_option, scroll_element, press_key, press_key_global, open_application, highlight_element, stop_highlighting, execute_sequence, or capture_screenshot.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "description": "Terminator MCP araç adı (ör. get_applications_and_windows_list, get_window_tree, click_element, type_into_element)" },
-                        "args": { "type": "object", "description": "Araç parametreleri" }
+                        "tool": { "type": "string", "description": "Terminator MCP tool name (e.g. get_applications_and_windows_list, get_window_tree, click_element, type_into_element)" },
+                        "args": { "type": "object", "description": "Tool arguments" }
                     },
                     "required": ["tool"]
                 }
@@ -353,7 +429,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "rag_search",
-                "description": "Hibrit vektör + FTS5 RAG deposunda arama yapar.",
+                "description": "Searches the hybrid vector + FTS5 RAG knowledge store.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -367,91 +443,91 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "hafiza_ara",
-                "description": "Kalıcı hafızada kayıt arar.",
+                "name": "memory_search",
+                "description": "Searches persistent memory records.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "sorgu": { "type": "string" },
-                        "kategori": { "type": "string" }
+                        "query": { "type": "string" },
+                        "category": { "type": "string" }
                     },
-                    "required": ["sorgu"]
+                    "required": ["query"]
                 }
             }
         },
         {
             "type": "function",
             "function": {
-                "name": "hafiza_ekle",
-                "description": "Kalıcı hafızaya tekilleştirmeli bilgi ekler.",
+                "name": "memory_add",
+                "description": "Saves a deduplicated entry to persistent memory.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "icerik": { "type": "string" },
-                        "kategori": { "type": "string" }
+                        "content": { "type": "string" },
+                        "category": { "type": "string" }
                     },
-                    "required": ["icerik"]
+                    "required": ["content"]
                 }
             }
         },
         {
             "type": "function",
             "function": {
-                "name": "arac_bul",
-                "description": "Araç indeksinde uzman araç ve şema arar.",
+                "name": "find_tool",
+                "description": "Searches the tool index for specialized tools and schemas.",
                 "parameters": {
                     "type": "object",
-                    "properties": { "sorgu": { "type": "string" } },
-                    "required": ["sorgu"]
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
                 }
             }
         },
         {
             "type": "function",
             "function": {
-                "name": "beceri_oku",
-                "description": "3-kademeli beceri (SKILL.md veya references/scripts alt dosyası) okur.",
+                "name": "read_skill",
+                "description": "Reads a 3-tier skill (SKILL.md or references/scripts sub-file).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "ad": { "type": "string" },
-                        "dosya": { "type": "string" }
+                        "name": { "type": "string" },
+                        "file": { "type": "string" }
                     },
-                    "required": ["ad"]
+                    "required": ["name"]
                 }
             }
         },
         {
             "type": "function",
             "function": {
-                "name": "todo_yonet",
-                "description": "Ekrandaki canlı görev listesini (Todo) yönetir. Çok adımlı işlerde önce toplu_olustur veya ekle ile adımları oluştur, her adım ilerledikçe guncelle(id, durum: 'bekliyor'|'devam'|'bitti') ile işaretle.",
+                "name": "manage_todos",
+                "description": "Manages the live on-screen task checklist (Todo). For multi-step work, create steps with batch_create or add, then update each step with update(id, status: 'pending'|'in_progress'|'done').",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "islem": { "type": "string", "enum": ["listele", "ekle", "toplu_olustur", "guncelle", "sil", "temizle"] },
-                        "id": { "type": "string", "description": "Görev ID (ör. todo_1)" },
-                        "aciklama": { "type": "string", "description": "Yeni görev açıklaması" },
-                        "durum": { "type": "string", "enum": ["bekliyor", "devam", "bitti"] },
-                        "gorevler": { "type": "array", "items": { "type": "string" }, "description": "toplu_olustur için görev açıklamaları listesi" },
-                        "degistir": { "type": "boolean", "description": "toplu_olustur'da mevcut listeyi sıfırla" }
+                        "action": { "type": "string", "enum": ["list", "add", "batch_create", "update", "delete", "clear"] },
+                        "id": { "type": "string", "description": "Task ID (e.g. todo_1)" },
+                        "description": { "type": "string", "description": "Task description" },
+                        "status": { "type": "string", "enum": ["pending", "in_progress", "done"] },
+                        "tasks": { "type": "array", "items": { "type": "string" }, "description": "List of task descriptions for batch_create" },
+                        "replace": { "type": "boolean", "description": "Reset existing list on batch_create" }
                     },
-                    "required": ["islem"]
+                    "required": ["action"]
                 }
             }
         },
         {
             "type": "function",
             "function": {
-                "name": "uzman_arac_cagir",
-                "description": "Uzman araçları şema şişirmeden çalıştırır: proje_analiz, ast_ara, beceri_olustur, sculta_cagir, unity_araclar, unity_cagir, mcp_listele, mcp_cagir, hafiza_guncelle, hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum, not_listele, not_oku, not_yaz, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, tarayici_ac, arac_yukle, beceri_ara.",
+                "name": "call_expert_tool",
+                "description": "Invokes specialized tools without bloating the core schema: analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "arac": { "type": "string", "description": "Çağrılacak uzman araç adı" },
-                        "args": { "type": "object", "description": "Araç argümanları" }
+                        "tool": { "type": "string", "description": "Specialized tool name to invoke" },
+                        "args": { "type": "object", "description": "Tool arguments" }
                     },
-                    "required": ["arac"]
+                    "required": ["tool"]
                 }
             }
         }

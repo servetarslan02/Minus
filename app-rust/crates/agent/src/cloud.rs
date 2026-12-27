@@ -629,11 +629,11 @@ pub async fn send_cloud_chat_stream(
             .header("x-api-key", cfg.api_key.trim())
             .header("anthropic-version", "2023-06-01")
             .header(header::ACCEPT, "text/event-stream")
-            .json(&anth_payload)
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await
-            .map_err(|e| format!("Anthropic bağlantı hatası: {e}"))?;
+        .json(&anth_payload)
+        .timeout(Duration::from_secs(1800))
+        .send()
+        .await
+        .map_err(|e| format!("Anthropic bağlantı hatası: {e}"))?;
         if !resp.status().is_success() {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -648,7 +648,7 @@ pub async fn send_cloud_chat_stream(
         .bearer_auth(cfg.api_key.trim())
         .header(header::ACCEPT, "text/event-stream")
         .json(&clean)
-        .timeout(Duration::from_secs(300))
+        .timeout(Duration::from_secs(1800))
         .send()
         .await
         .map_err(|e| format!("{} bağlantı hatası: {e}", cfg.name))?;

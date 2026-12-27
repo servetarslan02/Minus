@@ -129,9 +129,13 @@ pub fn spawn_background_memory_extraction(
             .take(1200)
             .collect();
         let prompt = format!(
-            "Aşağıdaki tek sohbet turundan YALNIZCA kalıcı, gelecekte faydalı olacak kullanıcı tercihlerini, kararlarını, proje olgularını ve net (özne, ilişki, nesne) bilgilerini çıkar.\n\
-             Önemsiz selamlaşma, tek seferlik soru veya geçici çıktı varsa boş dizi döndür.\n\
-             SADECE şu JSON şemasını döndür: {{\"memories\":[{{\"content\":\"...\",\"category\":\"tercih|karar|proje|genel\",\"keywords\":\"k1,k2\",\"importance\":0.8}}],\"edges\":[{{\"subject\":\"...\",\"predicate\":\"...\",\"object\":\"...\",\"confidence\":0.9}}]}}\n\n\
+            "Aşağıdaki tek sohbet turundan YALNIZCA uzun vadede (haftalar/aylar sonra da) geçerli olacak kalıcı kullanıcı tercihlerini, donanım/sistem sabitlerini, kalıcı mimari kararları ve ana proje yollarını çıkar.\n\
+             KESİNLİKLE ÇIKARMA (boş dizi döndür):\n\
+             - Tek seferlik sohbet olayları/soruları (\"kullanıcı X sordu\", \"Y puanlattı\", \"Z tasarladı\", \"PC değil Minus'tan bahsediyor\")\n\
+             - Geçici todo/plan adımları, test komutları (Start-Sleep, job_1, test-note) ve anlık derleme/hata/audit bulguları\n\
+             - Sohbete özel geçici sandbox dosya yolları (calismalar\\sohbetler\\...) veya silinebilir demo klasörleri\n\
+             - Zaten bilinen bilgilerin tekrarı veya önemsiz selamlaşma\n\
+             SADECE şu JSON şemasını döndür: {{\"memories\":[{{\"content\":\"...\",\"category\":\"tercih|karar|proje|sistem\",\"keywords\":\"k1,k2\",\"importance\":0.85}}],\"edges\":[{{\"subject\":\"...\",\"predicate\":\"...\",\"object\":\"...\",\"confidence\":0.9}}]}}\n\n\
              KULLANICI: {safe_user}\nASİSTAN: {safe_asst}"
         );
 
@@ -150,7 +154,7 @@ pub fn spawn_background_memory_extraction(
                     "temperature": 0.1
                 }
             });
-            if let Ok(resp) = http.post(&url).json(&body).timeout(Duration::from_secs(15)).send().await {
+            if let Ok(resp) = http.post(&url).json(&body).timeout(Duration::from_secs(60)).send().await {
                 if resp.status().is_success() {
                     if let Ok(v) = resp.json::<Value>().await {
                         if let Some(t) = v.pointer("/candidates/0/content/parts/0/text").and_then(|x| x.as_str()) {
@@ -178,7 +182,7 @@ pub fn spawn_background_memory_extraction(
                     .post(&url)
                     .bearer_auth(token)
                     .json(&body)
-                    .timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(60))
                     .send()
                     .await
                 {
@@ -206,18 +210,41 @@ pub fn spawn_background_memory_extraction(
             return;
         };
 
+        let is_ephemeral_noise = |text: &str| -> bool {
+            let l = text.to_lowercase();
+            const NOISE_PATTERNS: &[&str] = &[
+                "calismalar\\sohbetler\\",
+                "calismalar/sohbetler/",
+                "jarvis-qwen4",
+                "start-sleep",
+                "arka_plan_tamam",
+                "job_1",
+                "job_2",
+                "job_3",
+                "puanlatmıştır",
+                "puanlatmistir",
+                "neden hala tamamlanmamış",
+                "henüz derlenmedi",
+                "test-note",
+            ];
+            NOISE_PATTERNS.iter().any(|p| l.contains(p))
+        };
+
         let mut mem_added = 0usize;
         let mut edges_added = 0usize;
         if let Some(mems) = parsed.get("memories").and_then(|v| v.as_array()) {
             for m in mems.iter().take(4) {
                 let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if content.chars().count() < 8 {
+                if content.chars().count() < 12 || is_ephemeral_noise(content) {
                     continue;
                 }
                 let cat = m.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
                 let kw = m.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
-                let raw_imp = m.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.75);
-                let imp = if raw_imp.is_finite() { raw_imp.clamp(0.1, 1.0) } else { 0.75 };
+                let raw_imp = m.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let imp = if raw_imp.is_finite() { raw_imp.clamp(0.1, 1.0) } else { 0.0 };
+                if imp < 0.75 {
+                    continue;
+                }
                 if let Ok(id) = add_memory(&memory_db, content, cat, kw, imp) {
                     mem_added += 1;
                     let (mut vecs, _) = fetch_embeddings_smart(&http, &data_dir, &[content.to_string()]).await;
@@ -232,11 +259,18 @@ pub fn spawn_background_memory_extraction(
                 let s = e.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let p = e.get("predicate").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let o = e.get("object").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let raw_conf = e.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85);
-                let conf = if raw_conf.is_finite() { raw_conf.clamp(0.0, 1.0) } else { 0.85 };
-                if !s.is_empty() && !p.is_empty() && !o.is_empty()
-                    && upsert_memory_edge(&memory_db, s, p, o, conf).is_ok()
+                let raw_conf = e.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let conf = if raw_conf.is_finite() { raw_conf.clamp(0.0, 1.0) } else { 0.0 };
+                if conf < 0.85
+                    || s.is_empty()
+                    || p.is_empty()
+                    || o.is_empty()
+                    || is_ephemeral_noise(s)
+                    || is_ephemeral_noise(o)
                 {
+                    continue;
+                }
+                if upsert_memory_edge(&memory_db, s, p, o, conf).is_ok() {
                     edges_added += 1;
                 }
             }

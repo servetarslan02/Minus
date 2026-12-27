@@ -393,10 +393,16 @@ pub async fn api_browser_parallel_fetch(
     let urls: Vec<String> = body
         .get("urls")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|u| !u.is_empty())
+                .take(20)
+                .collect()
+        })
         .unwrap_or_default();
     if urls.is_empty() {
-        return Json(json!({ "ok": false, "error": "urls dizisi gerekli" }));
+        return Json(json!({ "ok": false, "error": "urls array is required" }));
     }
     let pages = parallel_fetch_pages(&state.http, &urls).await;
     Json(json!({ "ok": true, "count": pages.len(), "pages": pages }))

@@ -1,6 +1,7 @@
 import React from "react";
 import { Check, Copy, Radio, Terminal } from "lucide-react";
 import { Badge, Button, FieldLabel, Panel } from "../ui.jsx";
+import VsCodeOutputBox from "./VsCodeOutputBox.jsx";
 
 export default function V4ProxyGatewayRow({
   endpoints,
@@ -17,13 +18,17 @@ export default function V4ProxyGatewayRow({
 }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-      <Panel className="lg:col-span-5 p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Radio className="w-4 h-4 text-[var(--accent-text)]" />
-            <h3 className="text-xs font-semibold">API Geçidi & Protokoller</h3>
+      <Panel className="lg:col-span-5 p-4 space-y-3.5">
+        <div className="flex items-center justify-between gap-2 min-h-[32px]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+              <Radio className="w-4 h-4 text-[var(--accent-text)]" />
+            </span>
+            <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+              API Geçidi & Protokoller
+            </h3>
           </div>
-          <Badge tone="success">Aktif</Badge>
+          <Badge tone="success" className="shrink-0">Aktif</Badge>
         </div>
         <div className="space-y-1.5">
           {endpoints.map((ep) => {
@@ -31,7 +36,7 @@ export default function V4ProxyGatewayRow({
             return (
               <div
                 key={ep.path}
-                className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)]"
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
@@ -45,13 +50,13 @@ export default function V4ProxyGatewayRow({
                 <button
                   type="button"
                   onClick={() => copyText(full, ep.path)}
-                  className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition"
                   title="Tam URL kopyala"
                 >
                   {copiedId === ep.path ? (
-                    <Check className="w-3 h-3 text-[var(--success-text)]" />
+                    <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
                   ) : (
-                    <Copy className="w-3 h-3" />
+                    <Copy className="w-3.5 h-3.5" />
                   )}
                 </button>
               </div>
@@ -59,11 +64,11 @@ export default function V4ProxyGatewayRow({
           })}
         </div>
         {caps?.features?.length > 0 && (
-          <div className="pt-1 flex flex-wrap gap-1">
+          <div className="pt-1 flex flex-wrap gap-1.5">
             {caps.features.map((f) => (
               <span
                 key={f}
-                className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-muted)]"
+                className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-muted)]"
               >
                 {f}
               </span>
@@ -72,12 +77,16 @@ export default function V4ProxyGatewayRow({
         )}
       </Panel>
 
-      <Panel className="lg:col-span-7 p-4 space-y-3 flex flex-col justify-between">
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-[var(--accent-text)]" />
-              <h3 className="text-xs font-semibold">Dış Ajan Başlatıcı</h3>
+      <Panel className="lg:col-span-7 p-4 space-y-3.5 flex flex-col justify-between">
+        <div className="space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+                <Terminal className="w-4 h-4 text-[var(--accent-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                Dış Ajan Başlatıcı
+              </h3>
             </div>
             <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
               <input
@@ -90,7 +99,7 @@ export default function V4ProxyGatewayRow({
             </label>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             {agents.map((a) => {
               const active = agent === a.id;
               return (
@@ -119,7 +128,7 @@ export default function V4ProxyGatewayRow({
           </div>
 
           <div>
-            <div className="flex items-center justify-between mb-1.5">
+            <div className="flex items-center justify-between mb-2">
               <FieldLabel>PowerShell Başlatma Komutu</FieldLabel>
               <Button
                 size="xs"
@@ -127,14 +136,18 @@ export default function V4ProxyGatewayRow({
                 onClick={() =>
                   copyText(profile?.powershell_command || profile?.powershell_snippet || "", "ps_snippet")
                 }
+                className="!h-8 !rounded-xl"
               >
-                {copiedId === "ps_snippet" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedId === "ps_snippet" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 Kopyala
               </Button>
             </div>
-            <pre className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap text-[var(--text-primary)]">
-              {profile?.powershell_command || profile?.powershell_snippet || "Profil yükleniyor…"}
-            </pre>
+            <VsCodeOutputBox
+              text={profile?.powershell_command || profile?.powershell_snippet || "Profil yükleniyor…"}
+              language="powershell"
+              label="PowerShell Komutu"
+              maxHeightClass="max-h-48"
+            />
           </div>
         </div>
         <div className="text-[10.5px] text-[var(--text-muted)]">

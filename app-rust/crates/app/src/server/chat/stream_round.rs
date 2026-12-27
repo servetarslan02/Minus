@@ -5,6 +5,7 @@ pub(super) struct StreamRoundOutcome {
     pub(super) calls_to_run: Vec<(String, String, Value, Option<String>)>,
     pub(super) should_break: bool,
     pub(super) context_overflow: bool,
+    pub(super) text_loop_warning: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -87,28 +88,56 @@ pub(super) async fn run_stream_round(
                 let mut tc_acc: std::collections::BTreeMap<usize, (String, String, String)> =
                     std::collections::BTreeMap::new();
                 let mut round_error = false;
+                let mut text_loop_warning: Option<String> = None;
 
-                let stream_outcome: Result<minus_agent::cloud::ChatByteStream, (u16, String)> =
-                    if let Some(cfg) = cloud_provider {
-                        minus_agent::cloud::send_cloud_chat_stream(&state_bg.http, cfg, &llama_payload)
-                            .await
-                            .map_err(|e| (502, e))
-                    } else {
-                        match send_llama_chat_stream(&state_bg.http, &backend_base, &llama_payload).await {
-                            Ok(resp) if resp.status().is_success() => Ok(Box::pin(resp.bytes_stream())),
-                            Ok(resp) => {
-                                let code = resp.status().as_u16();
-                                let txt = resp.text().await.unwrap_or_default();
-                                Err((code, txt))
+                let stream_outcome: Result<minus_agent::cloud::ChatByteStream, (u16, String)> = tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                                break;
                             }
-                            Err(e) => Err((502, e)),
+                            job_bg.notify.notified().await;
                         }
-                    };
+                    } => {
+                        push(Bytes::from_static(
+                            b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
+                        ));
+                        *sent_stopped = true;
+                        return StreamRoundOutcome {
+                            round_text,
+                            calls_to_run: Vec::new(),
+                            should_break: true,
+                            context_overflow: false,
+                            text_loop_warning: None,
+                        };
+                    }
+                    res = async {
+                        if let Some(cfg) = cloud_provider {
+                            minus_agent::cloud::send_cloud_chat_stream(&state_bg.http, cfg, &llama_payload)
+                                .await
+                                .map_err(|e| (502, e))
+                        } else {
+                            match send_llama_chat_stream(&state_bg.http, &backend_base, &llama_payload).await {
+                                Ok(resp) if resp.status().is_success() => {
+                                    let s: minus_agent::cloud::ChatByteStream = Box::pin(resp.bytes_stream());
+                                    Ok(s)
+                                }
+                                Ok(resp) => {
+                                    let code = resp.status().as_u16();
+                                    let txt = resp.text().await.unwrap_or_default();
+                                    Err((code, txt))
+                                }
+                                Err(e) => Err((502, e)),
+                            }
+                        }
+                    } => res
+                };
 
                 match stream_outcome {
                     Ok(mut stream) => {
                         let mut raw_buf: Vec<u8> = Vec::new();
-                        while let Some(item) = stream.next().await {
+                        loop {
                             if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
                                 push(Bytes::from_static(
                                     b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
@@ -116,6 +145,27 @@ pub(super) async fn run_stream_round(
                                 *sent_stopped = true;
                                 break;
                             }
+                            let next_item = tokio::select! {
+                                biased;
+                                _ = async {
+                                    loop {
+                                        if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                                            break;
+                                        }
+                                        job_bg.notify.notified().await;
+                                    }
+                                } => None,
+                                item = stream.next() => Some(item),
+                            };
+                            let Some(Some(item)) = next_item else {
+                                if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+                                    push(Bytes::from_static(
+                                        b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
+                                    ));
+                                    *sent_stopped = true;
+                                }
+                                break;
+                            };
                             match item {
                                 Ok(chunk) => {
                                     raw_buf.extend_from_slice(&chunk);
@@ -162,9 +212,13 @@ pub(super) async fn run_stream_round(
                                                         lm.phase = "writing".to_string();
                                                         let p_ms = now_i.duration_since(req_start).as_secs_f64() * 1000.0;
                                                         lm.prompt_ms += p_ms;
-                                                        if p_ms >= 50.0 {
+                                                        // Strata kendi gerçek promptTps değerini /api/monitor üzerinden verir;
+                                                        // burada uydurma (uncached / p_ms) bölmesi yapma.
+                                                        let use_strata = cloud_provider.is_none()
+                                                            && backend_base.contains(&format!(":{}", state_bg.paths.strata_port));
+                                                        if !use_strata && p_ms >= 200.0 && uncached_prompt_tok > 0 {
                                                             let raw_p = (uncached_prompt_tok as f64) / (p_ms / 1000.0);
-                                                            if raw_p < 20000.0 {
+                                                            if raw_p > 0.0 && raw_p < 3000.0 {
                                                                 lm.prompt_tps = raw_p;
                                                             }
                                                         }
@@ -213,10 +267,8 @@ pub(super) async fn run_stream_round(
                                                         push(Bytes::from(format!("data: {ev}\n\n")));
                                                         for s in sentence_buf.push(&ans_delta) {
                                                             if let Err(loop_err) = rep_guard.check_text_loop(&s) {
-                                                                let msg = json!({ "type": "error", "error": loop_err });
-                                                                push(Bytes::from(format!("data: {msg}\n\n")));
-                                                                *sent_stopped = true;
-                                                                round_error = true;
+                                                                rep_guard.clear_text_lines();
+                                                                text_loop_warning = Some(loop_err);
                                                                 break;
                                                             }
                                                             let ev_s = json!({
@@ -225,7 +277,7 @@ pub(super) async fn run_stream_round(
                                                             });
                                                             push(Bytes::from(format!("data: {ev_s}\n\n")));
                                                         }
-                                                        if round_error {
+                                                        if round_error || text_loop_warning.is_some() {
                                                             break;
                                                         }
                                                     }
@@ -269,6 +321,9 @@ pub(super) async fn run_stream_round(
                                             }
                                         }
                                     }
+                                    if text_loop_warning.is_some() {
+                                        break;
+                                    }
                                 }
                                 Err(e) => {
                                     let msg = json!({ "type": "error", "error": e.to_string() });
@@ -294,12 +349,15 @@ pub(super) async fn run_stream_round(
                     }
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
+                if let Some(warn) = text_loop_warning {
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, text_loop_warning: Some(warn) };
+                }
                 if context_overflow {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true, text_loop_warning: None };
                 }
                 if *sent_stopped || round_error {
                     should_break = true;
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false, text_loop_warning: None };
                 }
 
                 // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
@@ -372,27 +430,27 @@ pub(super) async fn run_stream_round(
                         ));
                     }
                 }
-                // KV-Cache-Safe uzman_arac_cagir ağ geçidi açma (unwrap)
+                // KV-Cache-Safe call_expert_tool (legacy: uzman_arac_cagir) gateway unwrap
                 for entry in calls_to_run.iter_mut() {
-                    if entry.1 == "uzman_arac_cagir" && entry.3.is_none() {
+                    if matches!(entry.1.as_str(), "call_expert_tool" | "uzman_arac_cagir") && entry.3.is_none() {
                         let inner_name = entry
                             .2
-                            .get("arac")
-                            .or_else(|| entry.2.get("tool"))
+                            .get("tool")
+                            .or_else(|| entry.2.get("arac"))
                             .or_else(|| entry.2.get("name"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .trim()
                             .to_string();
                         if inner_name.is_empty() {
-                            entry.3 = Some("Hata: uzman_arac_cagir için 'arac' adı gerekli.".to_string());
+                            entry.3 = Some("Error: call_expert_tool requires a 'tool' name.".to_string());
                         } else {
                             let mut inner_args = match entry.2.get("args") {
                                 Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim())
                                     .unwrap_or_else(|_| json!({})),
                                 Some(v) if !v.is_null() => v.clone(),
                                 _ => {
-                                    // Model args nesnesi yerine parametreleri üst düzeyde verdiyse kurtar
+                                    // Recover if model passed parameters at top level instead of inside `args`
                                     let mut map = serde_json::Map::new();
                                     if let Some(obj) = entry.2.as_object() {
                                         for (k, v) in obj {
@@ -407,7 +465,7 @@ pub(super) async fn run_stream_round(
                             if !inner_args.is_object() {
                                 inner_args = json!({});
                             }
-                            entry.1 = inner_name;
+                            entry.1 = minus_tools::canonical_tool_name(&inner_name).to_string();
                             entry.2 = inner_args;
                         }
                     }
@@ -417,5 +475,6 @@ pub(super) async fn run_stream_round(
         calls_to_run,
         should_break,
         context_overflow: false,
+        text_loop_warning: None,
     }
 }

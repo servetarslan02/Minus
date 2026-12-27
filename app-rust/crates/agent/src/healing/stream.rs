@@ -290,11 +290,15 @@ impl RepetitionGuard {
         *cnt += 1;
         if *cnt > self.max_same_tool_calls {
             return Err(format!(
-                "Tekrar koruması: '{name}' aracı aynı argümanlarla {} kez çağrıldı; döngü durduruldu.",
+                "Tekrar koruması: '{name}' aracını aynı argümanlarla {} kez çağırdın — tekrara girdin. Aynı çağrıyı yineleme; mevcut sonuçlarla ilerle veya farklı bir yaklaşım/araç dene.",
                 *cnt
             ));
         }
         Ok(())
+    }
+
+    pub fn clear_text_lines(&mut self) {
+        self.recent_lines.clear();
     }
 
     /// Çıktıda ardışık aynı uzun satırların (≥24 karakter) 5+ kez tekrarını yakalar.
@@ -306,7 +310,7 @@ impl RepetitionGuard {
             }
             let same = self.recent_lines.iter().filter(|l| l.as_str() == trimmed).count();
             if same >= 4 {
-                return Err("Tekrar koruması: model aynı satırı sonsuz döngüde tekrarlıyor.".into());
+                return Err("Tekrar koruması: aynı ifadeyi art arda tekrarlayarak döngüye girdin. Tekrarı bırak ve farklı bir ifadeyle kaldığın yerden devam et.".into());
             }
             if self.recent_lines.len() >= 12 {
                 self.recent_lines.pop_front();

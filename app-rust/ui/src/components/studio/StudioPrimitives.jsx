@@ -58,7 +58,7 @@ export function BulkBar({ count, total, onSelectAll, onClear, onDelete, busy }) 
               Temizle
             </button>
           </div>
-          <Button size="xs" variant="danger" disabled={busy} onClick={onDelete}>
+          <Button size="xs" variant="danger" disabled={busy} onClick={onDelete} className="!h-8 !rounded-xl shrink-0">
             <Trash2 className="w-3 h-3" />
             {busy ? "Siliniyor…" : `Seçilenleri Sil (${count})`}
           </Button>

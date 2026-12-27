@@ -1,6 +1,6 @@
 import React from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { Sparkles, X, ArrowRight, Image as ImageIcon } from "lucide-react";
+import { motion } from "framer-motion";
+import { Sparkles, ArrowRight } from "lucide-react";
 import { MinusLogo } from "../ui.jsx";
 import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
 import { QUICK_PROMPTS } from "./ChatWidgets.jsx";
@@ -13,7 +13,7 @@ export default function ChatWelcome({ ctx }) {
                 initial={{ opacity: 0, y: 14 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.34, ease: EASE_OUT_EXPO }}
-                className="my-auto flex flex-col items-center text-center py-8 px-2 relative"
+                className="my-auto flex flex-col items-center text-center py-10 px-4 relative"
               >
                 <div className="relative mb-5">
                   <div
@@ -23,7 +23,7 @@ export default function ChatWelcome({ ctx }) {
                     }}
                     className="pointer-events-none absolute -inset-10 rounded-full blur-2xl"
                   />
-                  <MinusLogo size={54} className="relative rounded-[16px] shadow-lg" />
+                  <MinusLogo size={56} className="relative rounded-[16px] shadow-lg" />
                 </div>
                 <div className="glass-btn-accent inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium mb-3">
                   <Sparkles className="w-3 h-3" />
@@ -33,12 +33,12 @@ export default function ChatWelcome({ ctx }) {
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.28, delay: 0.05, ease: EASE_OUT_EXPO }}
-                  className="glass-heading text-[30px] sm:text-[36px] font-semibold mb-8 leading-tight"
+                  className="glass-heading text-[30px] sm:text-[34px] font-semibold tracking-[-0.025em] mb-7 leading-tight"
                 >
                   Nasıl yardımcı olabilirim?
                 </motion.h1>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full max-w-[580px] text-left">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 w-full max-w-[680px] text-left">
                   {QUICK_PROMPTS.map((q, qi) => {
                     const Icon = q.icon;
                     const toneMap = {
@@ -78,7 +78,7 @@ export default function ChatWelcome({ ctx }) {
                           ease: EASE_OUT_EXPO,
                         }}
                         onClick={() => sendMessage(q.cmd)}
-                        className="group p-4 rounded-2xl surface-card cursor-pointer flex items-start gap-3.5"
+                        className="group h-full p-4 rounded-2xl surface-card cursor-pointer flex items-start gap-3.5"
                       >
                         <div
                           style={{
@@ -86,7 +86,7 @@ export default function ChatWelcome({ ctx }) {
                             borderColor: st.border,
                             color: st.color,
                           }}
-                          className="w-9 h-9 rounded-lg border flex items-center justify-center shrink-0"
+                          className="w-9 h-9 rounded-xl border flex items-center justify-center shrink-0"
                         >
                           <Icon className="w-4 h-4" />
                         </div>
@@ -100,7 +100,7 @@ export default function ChatWelcome({ ctx }) {
                           <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 truncate">
                             {q.desc}
                           </div>
-                          <div className="mt-2">
+                          <div className="mt-2.5">
                             <span className="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]">
                               {q.cmd}
                             </span>
@@ -109,21 +109,6 @@ export default function ChatWelcome({ ctx }) {
                       </motion.button>
                     );
                   })}
-                </div>
-
-                <div className="mt-7 flex flex-wrap items-center justify-center gap-2 text-[11px] text-[var(--text-muted)]">
-                  <span className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full">
-                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">/</span>
-                    Hızlı komutlar
-                  </span>
-                  <span className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full">
-                    <ImageIcon className="w-3 h-3 text-[var(--text-secondary)]" />
-                    Görsel sürükle veya yapıştır
-                  </span>
-                  <span className="glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full">
-                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">Ctrl+K</span>
-                    Stüdyo
-                  </span>
                 </div>
               </motion.div>
     </>

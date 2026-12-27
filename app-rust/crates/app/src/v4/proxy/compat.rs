@@ -45,7 +45,7 @@ pub async fn v1_responses(
         .http
         .post(format!("{base_trimmed}/v1/chat/completions"))
         .json(&chat_req)
-        .timeout(Duration::from_secs(300));
+        .timeout(Duration::from_secs(1800));
     if let Some(k) = api_key {
         req = req.bearer_auth(k);
     }
@@ -171,7 +171,7 @@ pub async fn v1_messages(
         .http
         .post(format!("{base_trimmed}/v1/chat/completions"))
         .json(&chat_req)
-        .timeout(Duration::from_secs(300));
+        .timeout(Duration::from_secs(1800));
     if let Some(k) = api_key {
         req = req.bearer_auth(k);
     }
@@ -338,7 +338,7 @@ pub async fn v1_embeddings(
         .http
         .post(format!("{base_trimmed}/v1/embeddings"))
         .json(&body)
-        .timeout(Duration::from_secs(60));
+        .timeout(Duration::from_secs(300));
     if let Some(k) = api_key {
         req = req.bearer_auth(k);
     }

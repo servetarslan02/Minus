@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { api, getAuthHeaders } from "../api.js";
 import { mergeSessionContextsFromServer } from "../utils/contextMath.js";
+import {
+  createScrollLatch,
+  onContainerScroll,
+  onContentGrowth,
+  onProgrammaticScrollToBottom,
+  onUserUpwardIntent,
+  onUserWheel,
+} from "../utils/scrollLatch.js";
 
 export function useAppTelemetry({
   sbSearch, setStatus, setSessions, setModelsData,
@@ -88,6 +96,20 @@ export function useAppTelemetry({
           prev.n_prompt_tokens_cache === d.n_prompt_tokens_cache &&
           prev.n_prompt_tokens_processed === d.n_prompt_tokens_processed &&
           prev.n_decoded === d.n_decoded &&
+          prev.context_fill?.source === d.context_fill?.source &&
+          prev.context_fill?.state === d.context_fill?.state &&
+          prev.context_fill?.used === d.context_fill?.used &&
+          prev.context_fill?.max_context === d.context_fill?.max_context &&
+          prev.context_fill?.pct === d.context_fill?.pct &&
+          prev.context_fill?.cached === d.context_fill?.cached &&
+          prev.context_fill?.reading === d.context_fill?.reading &&
+          prev.context_fill?.answer === d.context_fill?.answer &&
+          prev.strata_turn?.state === d.strata_turn?.state &&
+          prev.strata_turn?.read_done_tokens === d.strata_turn?.read_done_tokens &&
+          prev.strata_turn?.read_eta_s === d.strata_turn?.read_eta_s &&
+          prev.strata_turn?.output_tokens === d.strata_turn?.output_tokens &&
+          prev.strata_turn?.read_tps === d.strata_turn?.read_tps &&
+          prev.strata_turn?.write_tps === d.strata_turn?.write_tps &&
           prev.strata_live?.prompt_done === d.strata_live?.prompt_done &&
           prev.strata_last?.hit_rate === d.strata_last?.hit_rate &&
           prev.bg_jobs_running === d.bg_jobs_running &&
@@ -140,21 +162,61 @@ export function useAppTelemetry({
             }, 600);
           });
         }
-        const liveCtxNow =
-          Number(d.n_past || 0) > 0
-            ? Number(d.n_past || 0)
-            : Number(d.n_prompt_tokens || 0) + Number(d.n_decoded || 0);
-        if (streamingRef.current && d.is_processing && sidNow && liveCtxNow > 0) {
-          setSessionCtxById((prev) => {
-            const cur = prev[sidNow] || 0;
-            return liveCtxNow > cur ? { ...prev, [sidNow]: liveCtxNow } : prev;
-          });
+        const strataExactUsed =
+          d.context_fill?.source === "strata-metrics" ? Number(d.context_fill.used || 0) : null;
+        if (strataExactUsed !== null && sidNow && (streamingRef.current || d.is_processing)) {
+          setSessionCtxById((prev) =>
+            prev[sidNow] === strataExactUsed ? prev : { ...prev, [sidNow]: strataExactUsed }
+          );
+        } else {
+          const liveCtxNow =
+            Number(d.n_past || 0) > 0
+              ? Number(d.n_past || 0)
+              : Number(d.n_prompt_tokens || 0) + Number(d.n_decoded || 0);
+          if (streamingRef.current && d.is_processing && sidNow && liveCtxNow > 0) {
+            setSessionCtxById((prev) => {
+              const cur = prev[sidNow] || 0;
+              return liveCtxNow > cur ? { ...prev, [sidNow]: liveCtxNow } : prev;
+            });
+          }
         }
         if (!streamingRef.current) {
           return;
         }
 
         const t = turnRef.current;
+
+        // Tek kaynak kuralı: Strata /metrics verisi geliyorsa istemci tarafında hiçbir tahmin/toplama/EMA yapma.
+        if (d.strata_turn?.source === "strata-metrics") {
+          const st = d.strata_turn;
+          t.readTarget = Number(st.new_prompt_tokens || 0);
+          t.readDone = Number(st.read_done_tokens || 0);
+          t.cached = Number(st.cached_tokens || 0);
+          t.readSpeed = Number(st.read_tps || 0);
+          t.writeSpeed = Number(st.write_tps || 0);
+          t.readFromLogMetrics = true;
+          t.writeFromLogMetrics = true;
+          t.wasProcessing = !!d.is_processing;
+          setLiveMetrics({
+            fromStrata: true,
+            state: String(st.state || "idle"),
+            promptTokens: Number(st.prompt_tokens || 0),
+            outputTokens: Number(st.output_tokens || 0),
+            cacheHitPct: Number(st.cache_hit_pct || 0),
+            readTarget: t.readTarget,
+            readDone: t.readDone,
+            readRemaining: Number(st.read_remaining_tokens || 0),
+            readPct: Number(st.read_pct || 0),
+            readEtaSec: Number(st.read_eta_s || 0),
+            cached: t.cached,
+            readSpeed: t.readSpeed,
+            writeSpeed: t.writeSpeed,
+            decoded: Number(st.output_tokens || 0),
+            reasonTokens: 0,
+          });
+          return;
+        }
+
         const now = Date.now();
         const promptTotal = d.n_prompt_tokens || 0;
         const cached = d.n_prompt_tokens_cache || 0;
@@ -187,7 +249,6 @@ export function useAppTelemetry({
         let gotExactWrite = false;
 
         const isStrata = d.backend === "strata";
-        // Strata veya aktif motorun kendi hızını birebir al (ekstra EMA/delta karmaşası yok).
         if (lm) {
           const lr = Number(lm.read_tps || 0);
           const lw = Number(lm.write_tps || 0);
@@ -272,6 +333,10 @@ export function useAppTelemetry({
         slotSampleRef.current = { ts: now, processed: proc, decoded: decodedNow };
 
         setLiveMetrics({
+          fromStrata: false,
+          promptTokens: promptTotal,
+          outputTokens: decodedNow,
+          cacheHitPct: promptTotal > 0 ? Math.min(100, Math.round((t.cached / promptTotal) * 100)) : 0,
           readTarget: t.readTarget,
           readDone: t.readDone,
           cached: t.cached,
@@ -331,55 +396,103 @@ export function useAppTelemetry({
   }, [sbSearch]);
 
   const atBottomRef = useRef(true);
+  const scrollLatchRef = useRef(null);
+  if (!scrollLatchRef.current) {
+    scrollLatchRef.current = createScrollLatch();
+  }
   const [showScrollDown, setShowScrollDown] = useState(false);
+
+  const syncAtBottom = (val) => {
+    atBottomRef.current = val;
+    if (scrollLatchRef.current) {
+      scrollLatchRef.current.atBottom = val;
+      if (val) scrollLatchRef.current.upwardLockUntil = 0;
+    }
+  };
 
   const scrollToBottom = (behavior = "smooth") => {
     const el = scrollRef.current;
     if (!el) return;
-    atBottomRef.current = true;
+    syncAtBottom(true);
     setShowScrollDown(false);
     if (behavior === "smooth") {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      onProgrammaticScrollToBottom(scrollLatchRef.current, el.scrollHeight);
     } else {
       el.scrollTop = el.scrollHeight;
+      onProgrammaticScrollToBottom(scrollLatchRef.current, el.scrollTop);
     }
   };
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const SCROLL_THRESHOLD = 100;
-    const updateScrollState = () => {
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      const isAtBottom = dist <= SCROLL_THRESHOLD;
-      atBottomRef.current = isAtBottom;
-      setShowScrollDown(!isAtBottom && el.scrollHeight > el.clientHeight + 120);
+    const latch = scrollLatchRef.current;
+    latch.lastScrollTop = el.scrollTop;
+
+    const handleScroll = () => {
+      // Dışarıdan atBottomRef.current = true yapıldıysa (yeni mesaj / sohbet açılışı) eşitle
+      if (atBottomRef.current && !latch.atBottom && Date.now() >= latch.upwardLockUntil) {
+        latch.atBottom = true;
+      }
+      const res = onContainerScroll(latch, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+      atBottomRef.current = res.atBottom;
+      setShowScrollDown(res.showScrollDown);
     };
-    const onWheel = (e) => {
-      if (e.deltaY < 0) {
+
+    const handleWheel = (e) => {
+      if (onUserWheel(latch, e.deltaY)) {
         atBottomRef.current = false;
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
         if (dist > 40) setShowScrollDown(true);
       }
     };
-    el.addEventListener("scroll", updateScrollState, { passive: true });
-    el.addEventListener("wheel", onWheel, { passive: true });
+
+    let touchStartY = null;
+    const handleTouchStart = (e) => {
+      touchStartY = e.touches?.[0]?.clientY ?? null;
+    };
+    const handleTouchMove = (e) => {
+      const y = e.touches?.[0]?.clientY;
+      if (touchStartY !== null && y !== undefined && y > touchStartY + 4) {
+        onUserUpwardIntent(latch);
+        atBottomRef.current = false;
+      }
+    };
+
+    el.addEventListener("scroll", handleScroll, { passive: true });
+    el.addEventListener("wheel", handleWheel, { passive: true });
+    el.addEventListener("touchstart", handleTouchStart, { passive: true });
+    el.addEventListener("touchmove", handleTouchMove, { passive: true });
+
     const contentEl = chatContentRef.current;
     let ro = null;
     if (contentEl && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
-        if (atBottomRef.current) {
+        if (atBottomRef.current && latch.atBottom) {
           el.scrollTop = el.scrollHeight;
+          latch.lastScrollTop = el.scrollTop;
           setShowScrollDown(false);
         } else {
-          updateScrollState();
+          const { showScrollDown: nextShow } = onContentGrowth(latch, {
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          });
+          setShowScrollDown(nextShow);
         }
       });
       ro.observe(contentEl);
     }
     return () => {
-      el.removeEventListener("scroll", updateScrollState);
-      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("scroll", handleScroll);
+      el.removeEventListener("wheel", handleWheel);
+      el.removeEventListener("touchstart", handleTouchStart);
+      el.removeEventListener("touchmove", handleTouchMove);
       ro?.disconnect();
     };
   }, []);
@@ -387,12 +500,19 @@ export function useAppTelemetry({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    if (atBottomRef.current) {
+    const latch = scrollLatchRef.current;
+    if (atBottomRef.current && Date.now() >= latch.upwardLockUntil) {
+      latch.atBottom = true;
       el.scrollTop = el.scrollHeight;
+      latch.lastScrollTop = el.scrollTop;
       setShowScrollDown(false);
     } else {
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setShowScrollDown(dist > 100 && el.scrollHeight > el.clientHeight + 120);
+      const { showScrollDown: nextShow } = onContentGrowth(latch, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+      setShowScrollDown(nextShow);
     }
   }, [messages, streaming]);
 

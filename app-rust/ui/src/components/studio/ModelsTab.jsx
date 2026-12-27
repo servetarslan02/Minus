@@ -1,51 +1,277 @@
-import React, { useMemo, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  ChevronDown,
+  CheckCircle2,
   Cpu,
   Database,
+  FileCode2,
+  FolderOpen,
+  FolderPlus,
+  FolderSearch,
   Gauge,
   HardDrive,
   Layers,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
+  Server,
   Sliders,
   Sparkles,
   Square,
-  Thermometer,
+  Terminal,
+  Trash2,
+  Undo2,
+  X,
   Zap,
 } from "lucide-react";
+import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl, StatusDot } from "../ui.jsx";
-import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
-import { EmptyState, SearchInput } from "./StudioPrimitives.jsx";
-import ModelTelemetryDeck from "./ModelTelemetryDeck.jsx";
-import ModelAdvancedCard from "./ModelAdvancedCard.jsx";
+import { EmptyState } from "./StudioPrimitives.jsx";
 import CloudProvidersCard from "./CloudProvidersCard.jsx";
 
 const CTX_PRESETS = [
-  { label: "16K", val: "16384" },
+  { label: "8K", val: "8192" },
   { label: "32K", val: "32768" },
   { label: "64K", val: "65536" },
   { label: "128K", val: "131072" },
   { label: "256K", val: "262144" },
+  { label: "512K", val: "524288" },
+  { label: "1M", val: "1048576" },
 ];
 
-const EFFORT_OPTIONS = [
-  { value: "off", label: "Kapalı", sub: "Anında yanıt" },
-  { value: "low", label: "Düşük", sub: "Hızlı & hafif" },
-  { value: "high", label: "Yüksek", sub: "Derin analiz" },
-  { value: "xhigh", label: "Maksimum", sub: "Tam muhakeme" },
+const MAX_TOK_PRESETS = ["2048", "4096", "8192", "12288", "16384", "32768"];
+
+const RESOURCE_PROFILES = [
+  { value: "work", label: "Dengeli (work)" },
+  { value: "performance", label: "Performans" },
+  { value: "eco", label: "Tasarruf" },
 ];
+
+const QWEN4_EFFORT_OPTIONS = [
+  { value: "off", label: "Kapalı" },
+  { value: "low", label: "Düşük" },
+  { value: "high", label: "Yüksek" },
+  { value: "xhigh", label: "X-High" },
+];
+
+const GLIMMER_EFFORT_OPTIONS = [
+  { value: "off", label: "Kapalı" },
+  { value: "low", label: "Düşük" },
+  { value: "medium", label: "Orta" },
+  { value: "high", label: "Yüksek" },
+  { value: "xhigh", label: "X-High" },
+];
+
+const REASONING_BUDGET_PRESETS = [
+  { val: "0", label: "Sınırsız" },
+  { val: "1024", label: "1K" },
+  { val: "4096", label: "4K" },
+  { val: "8192", label: "8K" },
+  { val: "16384", label: "16K" },
+  { val: "32768", label: "32K" },
+];
+
+const EFFORT_POS_OPTIONS = [
+  { value: "start", label: "Başta (start)" },
+  { value: "end", label: "Sonda (end · KV dostu)" },
+];
+
+const ANTHROPIC_THINK_OPTIONS = [
+  { value: "model", label: "Model Varsayılanı" },
+  { value: "on_request", label: "Yalnızca İstekle" },
+];
+
+const QWEN4_KV_TYPES = ["int8", "fp8", "k8v4", "q4_0", "fp16"];
+const GLIMMER_KV_TYPES = ["auto", "fp16", "q8_0", "q5_0", "q4_1", "nvfp4", "q4_0"];
+
+const KV_HINTS = {
+  int8: "Varsayılan · fp16 ile aynı kalite, hızlı prefill (~10.5 KB/tok)",
+  fp8: "NVIDIA CUDA öncelikli · int8 ile benzer bellek (~10.5 KB/tok)",
+  k8v4: "Hibrit INT8 K + 4-bit V · uzun bağlamda düşük VRAM (~8.2 KB/tok)",
+  q4_0: "En düşük VRAM · 256K–1M uzun bağlam için ideal (~5.8 KB/tok)",
+  fp16: "Tam 16-bit referans hassasiyet · en yüksek VRAM (~20.5 KB/tok)",
+  auto: "Motor donanıma göre en uygun KV formatını otomatik seçer",
+  q8_0: "8-bit yüksek hassasiyetli KV önbellek",
+  q5_0: "5-bit dengeli KV önbellek",
+  q4_1: "4-bit yüksek doğruluklu KV önbellek",
+  nvfp4: "NVIDIA Blackwell/Hopper FP4 donanım hızlandırmalı KV",
+};
+
+const KV_RESIDENT_PRESETS = [
+  { val: "0", label: "Kapalı" },
+  { val: "16384", label: "16K" },
+  { val: "32768", label: "32K" },
+  { val: "49152", label: "48K" },
+  { val: "65536", label: "64K" },
+];
+
+const MTP_MODE_OPTIONS = [
+  { value: "auto", label: "Otomatik" },
+  { value: "on", label: "Açık" },
+  { value: "off", label: "Kapalı" },
+];
+
+const DRAFTING_OPTIONS = [
+  { value: "auto", label: "auto" },
+  { value: "mtp", label: "mtp" },
+  { value: "dflash2", label: "dflash2" },
+  { value: "off", label: "off" },
+];
+
+const PREFILL_PRESETS = ["auto", "2048", "4096", "6144", "8192", "auto:16384", "auto:32768"];
+const SPEC_PRESETS = [
+  { val: "0", label: "Kapalı" },
+  { val: "1", label: "1" },
+  { val: "2", label: "2" },
+  { val: "3", label: "3" },
+  { val: "4", label: "4" },
+];
+const SPEC_MIN_P_PRESETS = ["0.3", "0.45", "0.5", "0.6", "0.7"];
+const EXPERT_CACHE_PRESETS = ["auto", "0", "1024", "2048", "4096", "8192"];
+const VRAM_RESERVE_PRESETS = ["0", "256", "512", "700", "1024", "2048"];
+const RAM_KEEP_PRESETS = ["2", "4", "5", "6", "8", "12"];
+const VISION_TOK_PRESETS = ["256", "512", "1024", "2048", "4096"];
+const VISION_MIN_TOK_PRESETS = ["0", "64", "128", "256"];
+const PARALLEL_PRESETS = ["1", "2", "4", "8"];
+const IDLE_UNLOAD_PRESETS = [
+  { val: "0", label: "Asla" },
+  { val: "300", label: "5 dk" },
+  { val: "900", label: "15 dk" },
+  { val: "1800", label: "30 dk" },
+  { val: "3600", label: "1 sa" },
+];
+const SILENCE_PRESETS = [
+  { val: "0", label: "Bekle" },
+  { val: "60", label: "60s" },
+  { val: "180", label: "180s" },
+  { val: "300", label: "300s" },
+  { val: "600", label: "600s" },
+];
+const PENALTY_LAST_N_PRESETS = ["0", "64", "128", "256", "512"];
 
 const SAMPLING_PRESETS = [
-  { label: "Hassas (Kod)", temp: "0.2", topP: "0.85", topK: "40" },
-  { label: "Dengeli", temp: "0.7", topP: "0.95", topK: "64" },
-  { label: "Yaratıcı", temp: "1.0", topP: "0.98", topK: "80" },
+  { label: "Hassas · Kod", temp: "0.2", topP: "0.85", topK: "40", minP: "0.05", repPen: "1.0" },
+  { label: "Dengeli", temp: "0.7", topP: "0.95", topK: "64", minP: "0.0", repPen: "1.0" },
+  { label: "Yaratıcı", temp: "1.0", topP: "0.98", topK: "64", minP: "0.0", repPen: "1.05" },
 ];
 
-const KV_TYPES = ["f16", "q8_0", "q4_0"];
+function fmtCtxShort(n) {
+  const num = Number(n || 0);
+  if (!num) return "—";
+  if (num >= 1048576) return `${Math.round(num / 1048576)}M`;
+  if (num >= 1024) return `${Math.round(num / 1024)}K`;
+  return String(num);
+}
+
+function SettingRow({ title, desc, children }) {
+  return (
+    <div className="py-3.5 px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="min-w-0 max-w-md">
+        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">{title}</div>
+        {desc && <div className="text-[12px] text-[var(--text-muted)] mt-0.5 leading-snug">{desc}</div>}
+      </div>
+      <div className="shrink-0 flex items-center gap-2 flex-wrap">{children}</div>
+    </div>
+  );
+}
+
+function PillGroup({ value, onChange, options, mono = false }) {
+  return (
+    <div className="inline-flex flex-wrap items-center p-0.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border)]">
+      {options.map((opt) => {
+        const val = typeof opt === "string" ? opt : opt.value ?? opt.val;
+        const lbl = typeof opt === "string" ? opt : opt.label;
+        const active = String(value ?? "") === String(val);
+        return (
+          <button
+            key={String(val)}
+            type="button"
+            onClick={() => onChange(val)}
+            className={`h-7 px-2.5 rounded-[9px] text-[12px] transition cursor-pointer ${
+              mono ? "font-mono" : "font-medium"
+            } ${
+              active
+                ? "bg-[var(--accent-soft)] text-[var(--accent-text)] shadow-xs"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            {lbl}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ToggleSwitch({ checked, onChange, labelOn = "Açık", labelOff = "Kapalı" }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      onClick={() => onChange(!checked)}
+      className="inline-flex items-center gap-2.5 cursor-pointer group"
+    >
+      <span className="text-[12px] font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
+        {checked ? labelOn : labelOff}
+      </span>
+      <span
+        className={`relative inline-flex h-6 w-11 items-center rounded-full border transition-colors ${
+          checked
+            ? "bg-[var(--accent)] border-[var(--accent-border)]"
+            : "bg-[var(--bg-canvas)] border-[var(--border)]"
+        }`}
+      >
+        <span
+          className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
+            checked ? "translate-x-5" : "translate-x-1"
+          }`}
+        />
+      </span>
+    </button>
+  );
+}
+
+const ROLE_META = {
+  model: { label: "Ana Model", tone: "accent" },
+  shard1: { label: "Shard 1 (Model)", tone: "accent" },
+  shard2: { label: "Shard 2 / PLE", tone: "info" },
+  ple: { label: "PLE Katmanı", tone: "info" },
+  mmproj: { label: "Görsel (mmproj)", tone: "success" },
+  vision: { label: "Görsel (Vision)", tone: "success" },
+  mtp: { label: "MTP Taslak", tone: "warning" },
+  loop: { label: "Loop Adaptör", tone: "warning" },
+  other: { label: "Diğer", tone: "neutral" },
+};
+
+const STRATA_FAMILIES = [
+  { val: "", label: "Otomatik" },
+  { val: "qwen4-35b-a3b", label: "Qwen4-35B-A3B" },
+  { val: "glimmer", label: "Glimmer 1.5 30B" },
+  { val: "qwen", label: "Qwen3.8-Flash-Next" },
+  { val: "swift", label: "Swift 1.5" },
+  { val: "nemochonk", label: "Nemochonk 95B" },
+  { val: "ling-3.2-air", label: "Ling-3.2-Air" },
+  { val: "inkling-2-mini", label: "Inkling-2-Mini" },
+  { val: "hy4-flash", label: "HY4-Flash" },
+];
+
+const VISION_ADOPT_OPTS = [
+  { val: "", label: "Otomatik" },
+  { val: "yes", label: "Açık (Önerilen)" },
+  { val: "cpu", label: "CPU" },
+  { val: "gpu", label: "GPU" },
+  { val: "no", label: "Kapalı" },
+];
+
+function fmtBytesGb(bytes) {
+  const n = Number(bytes || 0);
+  if (!n) return "—";
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(0)} MB`;
+  return `${Math.round(n / 1024)} KB`;
+}
 
 export default function ModelsTab({
   status,
@@ -54,326 +280,1340 @@ export default function ModelsTab({
   modelForm,
   setModelForm,
   selectModelForEdit,
-  iniRaw,
-  setIniRaw,
   saveModelConfig,
-  saveIniRaw,
   svcAction,
   isBusy,
   toast,
   onRefreshStatus,
+  onReloadModels,
 }) {
-  const [modelSearch, setModelSearch] = useState("");
-  const [iniRawMode, setIniRawMode] = useState(false);
-  const [showAdvModel, setShowAdvModel] = useState(false);
-  const [modelView, setModelView] = useState("local");
+  const [engineTab, setEngineTab] = useState("strata");
+  const [settingsTab, setSettingsTab] = useState("general");
+  const [importOpen, setImportOpen] = useState(false);
+  const [importPath, setImportPath] = useState("");
+  const [scanBusy, setScanBusy] = useState(false);
+  const [adoptBusy, setAdoptBusy] = useState(false);
+  const [scanResult, setScanResult] = useState(null);
+  const [scanError, setScanError] = useState("");
+  const [showManualRoles, setShowManualRoles] = useState(false);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [rollbackConfirm, setRollbackConfirm] = useState(false);
+  const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
+  const [editFilesOpen, setEditFilesOpen] = useState(false);
+  const [filesBusy, setFilesBusy] = useState(false);
+  const [deleteProfileBusy, setDeleteProfileBusy] = useState(false);
+  const [deleteProfileConfirm, setDeleteProfileConfirm] = useState(false);
+  const [pickingKey, setPickingKey] = useState("");
+  const [filePathsForm, setFilePathsForm] = useState({
+    shard1: "",
+    shard2: "",
+    mmproj: "",
+    mtp: "",
+    loop: "",
+  });
+  const [adoptForm, setAdoptForm] = useState({
+    family: "",
+    model: "",
+    custom_label: "",
+    vision: "",
+    shard1: "",
+    shard2: "",
+    mmproj: "",
+    mtp: "",
+  });
+
+  const pickPath = async (mode, title, initialDir, onPicked, keyName) => {
+    setPickingKey(keyName || mode);
+    try {
+      const res = await api("/api/dialog/pick", {
+        method: "POST",
+        body: JSON.stringify({
+          mode,
+          title,
+          initial_dir: initialDir || "",
+        }),
+      });
+      if (!res?.ok) {
+        toast?.(res?.error || "Seçici pencere açılamadı.", "err");
+        return;
+      }
+      if (!res.cancelled && res.path) {
+        onPicked?.(res.path);
+      }
+    } catch (e) {
+      toast?.(e?.message || "Seçici pencere hatası.", "err");
+    } finally {
+      setPickingKey("");
+    }
+  };
+
+  const runCheckStrataUpdates = async () => {
+    if (updateCheckBusy) return;
+    setUpdateCheckBusy(true);
+    try {
+      const res = await api("/api/strata/updates");
+      if (res?.ok && res?.has_update) {
+        window.dispatchEvent(new CustomEvent("minus:strata-update-found", { detail: res }));
+        toast?.(res.summary || "Yeni Strata güncellemesi mevcut.");
+      } else if (res?.ok) {
+        toast?.("Strata bileşenleri güncel.");
+      } else {
+        toast?.(res?.error || "Güncelleme kontrolü başarısız.", "err");
+      }
+    } catch (e) {
+      toast?.(e?.message || "Güncelleme kontrol hatası.", "err");
+    } finally {
+      setUpdateCheckBusy(false);
+    }
+  };
+
+  const runRollbackStrata = async () => {
+    setRollbackConfirm(false);
+    setRollbackBusy(true);
+    try {
+      const res = await api("/api/strata/update", {
+        method: "POST",
+        body: JSON.stringify({ action: "rollback" }),
+      });
+      if (res?.ok) {
+        toast?.("Önceki Strata motor sürümüne dönüldü.");
+        onRefreshStatus?.();
+        runCheckStrataUpdates();
+      } else {
+        toast?.(res?.error || "Rollback başarısız oldu.", "err");
+      }
+    } catch (e) {
+      toast?.(e?.message || "Rollback hatası.", "err");
+    } finally {
+      setRollbackBusy(false);
+    }
+  };
+
+  const openEditFiles = (cfgObj) => {
+    const f = cfgObj?.files || {};
+    setFilePathsForm({
+      shard1: f.model || f.shard1 || cfgObj?.native_path || "",
+      shard2: f.ple || f.shard2 || "",
+      mmproj: f.mmproj || f.vision || "",
+      mtp: f.mtp || "",
+      loop: f.loop || "",
+    });
+    setDeleteProfileConfirm(false);
+    setEditFilesOpen((v) => !v);
+  };
+
+  const saveProfileFilePaths = async (modelObj, cfgObj) => {
+    if (!cfgObj?.config_path || !modelObj?.id) return;
+    setFilesBusy(true);
+    try {
+      const res = await api("/api/models/configure", {
+        method: "POST",
+        body: JSON.stringify({
+          id: modelObj.id,
+          strata_config_path: cfgObj.config_path,
+          file_roles: {
+            shard1: filePathsForm.shard1,
+            shard2: filePathsForm.shard2,
+            mmproj: filePathsForm.mmproj,
+            mtp: filePathsForm.mtp,
+            loop: filePathsForm.loop,
+          },
+        }),
+      });
+      if (!res?.ok) {
+        toast?.(res?.error || "Dosya yolları güncellenemedi.", "err");
+        return;
+      }
+      toast?.("Profil dosya yolları kaydedildi.");
+      setEditFilesOpen(false);
+      await onReloadModels?.();
+      onRefreshStatus?.();
+    } catch (e) {
+      toast?.(e?.message || "Dosya yolu kayıt hatası.", "err");
+    } finally {
+      setFilesBusy(false);
+    }
+  };
+
+  const deleteCurrentProfile = async (cfgObj) => {
+    if (!cfgObj?.config_path) return;
+    const label = cfgObj.shape_title || cfgObj.model_name || cfgObj.config_id || "profil";
+    setDeleteProfileConfirm(false);
+    setDeleteProfileBusy(true);
+    try {
+      const res = await api("/api/strata/profile/delete", {
+        method: "POST",
+        body: JSON.stringify({ config_path: cfgObj.config_path }),
+      });
+      if (!res?.ok) {
+        toast?.(res?.error || "Profil silinemedi.", "err");
+        return;
+      }
+      toast?.(`"${label}" profili silindi.`);
+      setEditFilesOpen(false);
+      await onReloadModels?.();
+      onRefreshStatus?.();
+    } catch (e) {
+      toast?.(e?.message || "Profil silme hatası.", "err");
+    } finally {
+      setDeleteProfileBusy(false);
+    }
+  };
+
+  const runScanPath = async (pathOverride) => {
+    const target = String(pathOverride ?? importPath).trim();
+    if (!target) {
+      toast?.("Taranacak klasör veya model dosyası yolunu girin.", "err");
+      return;
+    }
+    setImportPath(target);
+    setImportOpen(true);
+    setScanBusy(true);
+    setScanError("");
+    try {
+      const res = await api("/api/strata/scan", {
+        method: "POST",
+        body: JSON.stringify({ path: target }),
+      });
+      if (!res?.ok) {
+        setScanResult(null);
+        setScanError(res?.error || "Tarama başarısız oldu.");
+        return;
+      }
+      const scData = res.scan || {};
+      setScanResult(scData);
+      const firstBuild = Array.isArray(scData.builds) && scData.builds.length > 0 ? scData.builds[0] : null;
+      const files = Array.isArray(scData.files) ? scData.files : [];
+      const pickRole = (roles) => files.find((f) => roles.includes(String(f.role || "").toLowerCase()))?.path || "";
+      setAdoptForm((prev) => ({
+        ...prev,
+        family: firstBuild?.family || prev.family || "",
+        model: firstBuild?.model || prev.model || "",
+        shard1: pickRole(["shard1", "model"]),
+        shard2: pickRole(["shard2", "ple"]),
+        mmproj: pickRole(["mmproj", "vision"]),
+        mtp: pickRole(["mtp"]),
+      }));
+    } catch (e) {
+      setScanResult(null);
+      setScanError(e?.message || "Tarama hatası.");
+    } finally {
+      setScanBusy(false);
+    }
+  };
+
+  const runAdoptProfile = async () => {
+    const target = importPath.trim();
+    if (!target) {
+      toast?.("Model klasörü veya dosya yolu gerekli.", "err");
+      return;
+    }
+    setAdoptBusy(true);
+    try {
+      const payload = {
+        path: target,
+        port: Number(modelsData?.strata_port || 18500),
+      };
+      if (adoptForm.family.trim()) payload.family = adoptForm.family.trim();
+      if (adoptForm.model.trim()) payload.model = adoptForm.model.trim();
+      if (adoptForm.custom_label.trim()) payload.custom_label = adoptForm.custom_label.trim();
+      if (adoptForm.vision.trim()) payload.vision = adoptForm.vision.trim();
+      if (showManualRoles) {
+        const roles = {};
+        for (const k of ["shard1", "shard2", "mmproj", "mtp"]) {
+          if (adoptForm[k]?.trim()) roles[k] = adoptForm[k].trim();
+        }
+        if (Object.keys(roles).length > 0) payload.file_roles = roles;
+      }
+      const res = await api("/api/strata/adopt", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res?.ok) {
+        toast?.(res?.error || "Strata profili oluşturulamadı.", "err");
+        return;
+      }
+      toast?.("Strata profili oluşturuldu ve kullanıma hazır.");
+      setImportOpen(false);
+      await onReloadModels?.();
+      onRefreshStatus?.();
+    } catch (e) {
+      toast?.(e?.message || "Profil oluşturma hatası.", "err");
+    } finally {
+      setAdoptBusy(false);
+    }
+  };
 
   const gpu = status?.hardware?.gpu;
   const ram = status?.hardware?.ram;
-  const cpu = status?.hardware?.cpu;
   const disk = status?.hardware?.disk;
-  const llamaUp = status?.services?.llama_server?.running;
-  const agentUp = status?.services?.agent_api?.running;
-  const strataUp = status?.services?.strata?.running;
 
-  const vramPct = gpu?.vram_total_mb > 0 ? Math.min(100, Math.round((gpu.vram_used_mb / gpu.vram_total_mb) * 100)) : 0;
-  const gpuPct = gpu ? Math.min(100, Math.round(gpu.util_pct || 0)) : 0;
-  const gpuMemPct = gpu ? Math.min(100, Math.round(gpu.mem_util_pct || 0)) : 0;
+  const strataSvc = status?.services?.strata || {};
+  const strataUp = Boolean(strataSvc.running);
+  const strataStarting = Boolean(strataSvc.starting);
+  const strataReady = Boolean(strataSvc.ready);
+  const strataManaged = Boolean(strataSvc.managed_by_minus ?? modelsData?.strata_managed);
+  const strataPort = strataSvc.port || modelsData?.strata_port || 18500;
+  const strataLive = strataSvc.live || null;
+  const strataLogTail = Array.isArray(strataSvc.log_tail) ? strataSvc.log_tail : [];
+
+  const vramUsedGb = gpu ? (Number(gpu.vram_used_mb || 0) / 1024).toFixed(1) : null;
+  const vramTotalGb = gpu ? (Number(gpu.vram_total_mb || 0) / 1024).toFixed(0) : null;
+  const vramPct =
+    gpu?.vram_total_mb > 0 ? Math.min(100, Math.round((gpu.vram_used_mb / gpu.vram_total_mb) * 100)) : 0;
   const ramPct = ram?.total_gb > 0 ? Math.min(100, Math.round((ram.used_gb / ram.total_gb) * 100)) : 0;
-  const cpuPct = cpu ? Math.min(100, Math.round(cpu.util_pct || 0)) : 0;
   const diskPct = disk?.total_gb > 0 ? Math.min(100, Math.round((disk.used_gb / disk.total_gb) * 100)) : 0;
 
-  const filteredModels = useMemo(() => {
-    const q = modelSearch.trim().toLowerCase();
-    return (modelsData?.models || []).filter(
-      (m) =>
-        !q ||
-        (m.name || "").toLowerCase().includes(q) ||
-        (m.id || "").toLowerCase().includes(q) ||
-        (m.quant || "").toLowerCase().includes(q)
+  const strataModels = useMemo(() => {
+    const all = (modelsData?.models || []).filter(
+      (m) => m.provider === "strata" || m.kind === "strata"
     );
-  }, [modelsData, modelSearch]);
+    return [...all].sort((a, b) => {
+      const aScore = (a.active_strata ? 4 : 0) + (a.has_strata_config ? 2 : 0) + (a.is_complete ? 1 : 0);
+      const bScore = (b.active_strata ? 4 : 0) + (b.has_strata_config ? 2 : 0) + (b.is_complete ? 1 : 0);
+      return bScore - aScore;
+    });
+  }, [modelsData]);
+
+  const activeStrataModel =
+    selectedModel && (selectedModel.provider === "strata" || selectedModel.kind === "strata")
+      ? selectedModel
+      : strataModels[0] || null;
+
+  const sc = activeStrataModel?.strata_config || null;
+  const hasProfile = Boolean(activeStrataModel?.has_strata_config && sc);
+  const isGlimmer = /glimmer/i.test(`${activeStrataModel?.id || ""} ${activeStrataModel?.name || ""} ${sc?.arch || ""}`);
+  const kvOptions = isGlimmer ? GLIMMER_KV_TYPES : QWEN4_KV_TYPES;
+  const effortOptions = isGlimmer ? GLIMMER_EFFORT_OPTIONS : QWEN4_EFFORT_OPTIONS;
+
+  useEffect(() => {
+    setEditFilesOpen(false);
+    setDeleteProfileConfirm(false);
+    setRollbackConfirm(false);
+  }, [activeStrataModel?.id, sc?.config_path]);
+
+  const isDirty = useMemo(() => {
+    if (!sc) return false;
+    const normEffort = (v) => (v === "none" ? "off" : v || "high");
+    const samp = sc.sampling || {};
+    return (
+      String(modelForm["ctx-size"] || "") !== String(sc.max_context || "") ||
+      String(modelForm.strata_kv || "") !== String(sc.kv || "") ||
+      Boolean(modelForm.strata_kv_grow) !== Boolean(sc.kv_grow) ||
+      String(modelForm.strata_kv_resident || "0") !== String(sc.kv_resident || "0") ||
+      Boolean(modelForm.strata_prompt_cache_spread) !== Boolean(sc.prompt_cache_spread) ||
+      Boolean(modelForm.strata_vram_elastic) !== Boolean(sc.vram_elastic) ||
+      String(modelForm.strata_mtp_mode || "auto") !== String(sc.mtp_mode || "auto") ||
+      String(modelForm.strata_drafting || "auto") !== String(sc.drafting || "auto") ||
+      Boolean(modelForm.strata_batch_mtp) !== Boolean(sc.batch_mtp) ||
+      String(modelForm.strata_parallel || "1") !== String(sc.parallel || "1") ||
+      String(modelForm.strata_reasoning_budget_tokens || "0") !== String(sc.reasoning_budget_tokens || "0") ||
+      Boolean(modelForm.strata_fit_max_tokens) !== (sc.fit_max_tokens !== undefined ? Boolean(sc.fit_max_tokens) : true) ||
+      String(modelForm.strata_effort_position || "start") !== String(sc.effort_position || "start") ||
+      String(modelForm.strata_anthropic_thinking || "model") !== String(sc.anthropic_thinking || "model") ||
+      String(modelForm.strata_idle_unload_s || "0") !== String(sc.idle_unload_s || "0") ||
+      Boolean(modelForm.strata_lazy_load) !== Boolean(sc.lazy_load) ||
+      String(modelForm.strata_engine_silence_s || "300") !== String(sc.engine_silence_s || "300") ||
+      Boolean(modelForm.strata_api_monitor) !== Boolean(sc.api_monitor) ||
+      String(modelForm.strata_aliases || "") !== String(sc.aliases || "") ||
+      String(modelForm.strata_vision_tokens || "1024") !== String(sc.vision_tokens || "1024") ||
+      String(modelForm.strata_vision_min_tokens || "0") !== String(sc.vision_min_tokens || "0") ||
+      String(modelForm.strata_prefill || "") !== String(sc.prefill || "") ||
+      String(modelForm.strata_spec ?? "") !== String(sc.spec ?? "") ||
+      String(modelForm.strata_spec_min_p || "") !== String(sc.spec_min_p || "0.5") ||
+      String(modelForm.strata_expert_cache || "") !== String(sc.expert_cache || "auto") ||
+      String(modelForm.strata_vram_reserve || "") !== String(sc.vram_reserve_mib || "512") ||
+      String(modelForm.strata_ram_keep_gib || "") !== String(sc.ram_keep_gib || "5") ||
+      String(modelForm.strata_resource_profile || "work") !== String(sc.resource_profile || "work") ||
+      Boolean(modelForm.strata_vision) !== Boolean(sc.vision) ||
+      normEffort(modelForm["reasoning-effort"]) !== normEffort(sc.effort) ||
+      String(modelForm.strata_min_p ?? "0") !== String(samp.min_p ?? "0") ||
+      String(modelForm.strata_repetition_penalty ?? "1.0") !== String(samp.repetition_penalty ?? "1.0") ||
+      String(modelForm.strata_presence_penalty ?? "0") !== String(samp.presence_penalty ?? "0") ||
+      String(modelForm.strata_frequency_penalty ?? "0") !== String(samp.frequency_penalty ?? "0") ||
+      String(modelForm.strata_penalty_last_n ?? "64") !== String(samp.penalty_last_n ?? "64") ||
+      String(modelForm.strata_seed ?? "") !== String(samp.seed ?? "")
+    );
+  }, [modelForm, sc]);
 
   const tempVal = Math.min(2, Math.max(0, Number(modelForm.temp ?? 0.8) || 0));
   const topPVal = Math.min(1, Math.max(0.05, Number(modelForm["top-p"] ?? 0.95) || 0.95));
-  const topKVal = Math.min(200, Math.max(1, Number(modelForm["top-k"] ?? 64) || 64));
+  const topKVal = Math.min(64, Math.max(1, Number(modelForm["top-k"] ?? 64) || 64));
+  const minPVal = Math.min(1, Math.max(0, Number(modelForm.strata_min_p ?? 0) || 0));
+  const repPenVal = Math.min(2, Math.max(0.8, Number(modelForm.strata_repetition_penalty ?? 1.0) || 1.0));
+  const presPenVal = Math.min(2, Math.max(0, Number(modelForm.strata_presence_penalty ?? 0) || 0));
+  const freqPenVal = Math.min(2, Math.max(0, Number(modelForm.strata_frequency_penalty ?? 0) || 0));
+
+  const stateLabel = strataUp
+    ? strataLive?.state === "reading"
+      ? `Okuyor · ${Math.round(strataLive.prefill_tok_s || 0)} t/s`
+      : strataLive?.state === "generating"
+        ? `Yazıyor · ${(strataLive.tok_s || 0).toFixed(1)} t/s`
+        : strataReady
+          ? "Hazır"
+          : "Bağlı"
+    : strataStarting
+      ? "Yükleniyor…"
+      : "Kapalı";
+
+  const commandPreview = useMemo(() => {
+    const parts = [
+      `STRATA_RAM_KEEP_GIB=${modelForm.strata_ram_keep_gib || "5"}`,
+      `strata --serve --port ${strataPort}`,
+      `--max-context ${modelForm["ctx-size"] || "262144"}`,
+      `--kv ${modelForm.strata_kv || "int8"}`,
+    ];
+    if (modelForm.strata_kv_grow) parts.push("--kv-grow");
+    if (modelForm.strata_kv_resident && String(modelForm.strata_kv_resident) !== "0") {
+      parts.push(`--kv-resident ${modelForm.strata_kv_resident}`);
+    }
+    if (modelForm.strata_prompt_cache_spread) parts.push("--prompt-cache-spread");
+    if (modelForm.strata_vram_elastic) parts.push("--vram-elastic");
+    if (modelForm.strata_batch_mtp) parts.push("--batch-mtp");
+    if (Number(modelForm.strata_parallel || 1) > 1) parts.push(`--parallel ${modelForm.strata_parallel}`);
+    parts.push(
+      `--prefill ${modelForm.strata_prefill || "4096"}`,
+      `--expert-cache ${modelForm.strata_expert_cache || "auto"}`,
+      `--vram-reserve-mib ${modelForm.strata_vram_reserve || "512"}`,
+      `--spec ${modelForm.strata_spec ?? "3"}`,
+      `--spec-min-p ${modelForm.strata_spec_min_p || "0.5"}`
+    );
+    if (modelForm.strata_vision) parts.push("--vision");
+    return parts.join(" ");
+  }, [modelForm, strataPort]);
 
   return (
-    <div className="h-full min-h-0 flex flex-col gap-2.5">
-      {/* Hardware Telemetry & Service Control Deck */}
-      <ModelTelemetryDeck
-        modelsData={modelsData}
-        llamaUp={llamaUp}
-        agentUp={agentUp}
-        strataUp={strataUp}
-        gpu={gpu}
-        cpu={cpu}
-        ram={ram}
-        disk={disk}
-        vramPct={vramPct}
-        gpuPct={gpuPct}
-        gpuMemPct={gpuMemPct}
-        cpuPct={cpuPct}
-        ramPct={ramPct}
-        diskPct={diskPct}
-        isBusy={isBusy}
-        svcAction={svcAction}
-        iniRawMode={iniRawMode}
-        setIniRawMode={setIniRawMode}
-      />
+    <div className="h-full min-h-0 flex flex-col gap-3">
+      {/* 1. Tek Satırlık Üst Komut & Donanım Çubuğu */}
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 flex-wrap">
+          <SegmentedControl
+            value={engineTab}
+            onChange={setEngineTab}
+            options={[
+              { value: "strata", label: `Strata :${strataPort}` },
+              { value: "cloud", label: "Bulut API" },
+            ]}
+          />
 
-      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <SegmentedControl
-          value={modelView}
-          onChange={setModelView}
-          options={[
-            { value: "local", label: "Yerel Modeller & Context" },
-            { value: "cloud", label: "Bulut API Geçidi (Gemini · OpenAI · Claude · CF)" },
-          ]}
-        />
-        {status?.active?.cloud_provider && (
-          <Badge tone="accent">
-            Bulut Aktif: {status.active.cloud_name || status.active.cloud_provider} ({status.active.model})
-          </Badge>
+          {/* Kompakt Canlı Donanım Rozetleri */}
+          <div className="hidden xl:flex items-center gap-2 text-[11.5px] font-mono tabular text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+              <HardDrive className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+              VRAM {vramUsedGb ? `${vramUsedGb}/${vramTotalGb}G` : "—"}
+              <span className="text-[var(--text-muted)]">(%{vramPct})</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+              <Activity className="w-3.5 h-3.5 text-[var(--info-text)]" />
+              {gpu?.temp_c !== undefined ? `${Math.round(gpu.temp_c)}°C` : "—"}
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+              <Layers className="w-3.5 h-3.5 text-[var(--success-text)]" />
+              RAM {ram ? `${ram.used_gb}/${ram.total_gb}G` : "—"}
+              <span className="text-[var(--text-muted)]">(%{ramPct})</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+              <Database className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              {disk?.drive || "C:"} %{diskPct}
+            </span>
+          </div>
+        </div>
+
+        {/* Sağ: Canlı Motor Durumu + Güç Kontrolü */}
+        {engineTab === "strata" && (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex items-center gap-2 px-2.5 py-1 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+              <StatusDot
+                state={strataUp ? "on" : strataStarting ? "warn" : "off"}
+                pulse={strataUp || strataStarting}
+                className="w-2 h-2"
+              />
+              <span className="text-[12px] font-medium text-[var(--text-primary)]">{stateLabel}</span>
+              {strataUp && strataLive && strataLive.ctx_limit > 0 && (
+                <span className="hidden sm:inline text-[11.5px] font-mono text-[var(--text-muted)] pl-1 border-l border-[var(--border-subtle)]">
+                  {Number(strataLive.ctx_used || 0).toLocaleString("tr-TR")} / {fmtCtxShort(strataLive.ctx_limit)}
+                </span>
+              )}
+              {strataUp && (
+                <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                  {strataManaged ? "Minus" : "Harici"}
+                </span>
+              )}
+            </div>
+
+            {strataUp ? (
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="!h-8 !rounded-xl"
+                  disabled={isBusy("svc_strata")}
+                  onClick={() => svcAction("strata", "restart")}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Yenile
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  className="!h-8 !rounded-xl"
+                  disabled={isBusy("svc_strata")}
+                  onClick={() => svcAction("strata", "stop")}
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  Durdur
+                </Button>
+              </div>
+            ) : strataStarting ? (
+              <Button
+                size="sm"
+                variant="danger"
+                className="!h-8 !rounded-xl"
+                disabled={isBusy("svc_strata")}
+                onClick={() => svcAction("strata", "stop")}
+              >
+                <Square className="w-3 h-3 fill-current" />
+                İptal
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="primary"
+                className="!h-8 !rounded-xl"
+                disabled={isBusy("svc_strata") || !hasProfile}
+                onClick={() => svcAction("strata", "start")}
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                Başlat
+              </Button>
+            )}
+
+            <div className="flex items-center gap-1 pl-2 border-l border-[var(--border-subtle)]">
+              <Button
+                size="sm"
+                variant={updateCheckBusy ? "secondary" : "ghost"}
+                className="!h-8 !rounded-xl !px-2.5"
+                data-tip="Resmi Strata güncelleme feed'ini kontrol et"
+                disabled={updateCheckBusy}
+                onClick={runCheckStrataUpdates}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${updateCheckBusy ? "animate-spin text-[var(--accent-text)]" : ""}`} />
+                {updateCheckBusy ? "Denetleniyor…" : "Güncelleme Denetle"}
+              </Button>
+              {rollbackConfirm ? (
+                <div className="inline-flex items-center gap-1 rounded-full border border-[var(--warning-border)] bg-[var(--warning-soft)]/50 px-1 py-0.5">
+                  <button
+                    type="button"
+                    disabled={rollbackBusy}
+                    onClick={runRollbackStrata}
+                    className="h-6 px-2.5 rounded-full text-[11px] font-semibold bg-[var(--warning)] text-[#111318] hover:brightness-110 transition cursor-pointer disabled:opacity-50"
+                  >
+                    {rollbackBusy ? "Dönülüyor…" : "Geri Dön"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRollbackConfirm(false)}
+                    className="h-6 px-2 rounded-full text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  >
+                    İptal
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="!h-8 !rounded-xl !px-2.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  data-tip="Önceki Strata motor sürümüne dön"
+                  disabled={rollbackBusy || isBusy("svc_strata")}
+                  onClick={() => setRollbackConfirm(true)}
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  Rollback
+                </Button>
+              )}
+            </div>
+
+            <div className="pl-2 border-l border-[var(--border-subtle)]">
+              <Button
+                size="sm"
+                variant={importOpen ? "secondary" : "ghost"}
+                className="!h-8 !rounded-xl"
+                onClick={() => setImportOpen((v) => !v)}
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                Model Ekle
+              </Button>
+            </div>
+          </div>
         )}
       </div>
 
-      {modelView === "cloud" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
-          <CloudProvidersCard
-            onActivated={() => {
-              onRefreshStatus?.();
-            }}
-            toast={toast}
-          />
+      {/* Canlı Yükleme Log Şeridi */}
+      {engineTab === "strata" && strataStarting && strataLogTail.length > 0 && (
+        <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)]/35 px-4 py-2 flex items-center gap-2.5 text-[12px] font-mono text-[var(--text-primary)] shrink-0">
+          <StatusDot state="warn" pulse className="w-2 h-2 shrink-0" />
+          <span className="truncate">{strataLogTail[strataLogTail.length - 1]}</span>
         </div>
-      ) : iniRawMode ? (
-        <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 flex items-center justify-between shrink-0">
-            <span className="font-mono text-[13px] font-semibold">modeller.ini</span>
-            <Button size="sm" variant="primary" disabled={isBusy("saveIni")} onClick={saveIniRaw}>
-              <Save className="w-3.5 h-3.5" />
-              Kaydet ve Sunucuyu Yenile
-            </Button>
-          </div>
-          <div className="flex-1 min-h-0 p-3.5 flex flex-col">
-            <textarea
-              value={iniRaw}
-              onChange={(e) => setIniRaw(e.target.value)}
-              spellCheck={false}
-              className="flex-1 min-h-0 w-full h-full font-mono text-[13px] leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 outline-none focus:border-[var(--accent-border)] resize-none"
-            />
-          </div>
+      )}
+
+      {engineTab === "cloud" ? (
+        <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
+          <CloudProvidersCard onActivated={() => onRefreshStatus?.()} toast={toast} />
         </div>
       ) : (
-        /* Unified Framed Master-Detail Model Workbench */
-        <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-          {/* Left Pane: Model Library */}
-          <div className="lg:col-span-4 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
-            <div className="p-2.5 border-b border-[var(--border-subtle)] shrink-0">
-              <SearchInput
-                value={modelSearch}
-                onChange={setModelSearch}
-                placeholder="Model veya quant ara…"
-              />
-            </div>
-            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-subtle)]">
-              {filteredModels.length === 0 ? (
-                <div className="p-4">
-                  <EmptyState icon={Cpu} title="Model bulunamadı" desc="HF Hub taramasını yenile." />
+        <div className="flex-1 min-h-0 flex flex-col gap-3">
+          {/* Yeni Model Ekleme & Otomatik Dosya Rolü Tarayıcı */} 
+          {importOpen && (
+            <div className="rounded-2xl border border-[var(--accent-border)] bg-[var(--bg-surface)] p-4 space-y-3 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FolderSearch className="w-4 h-4 text-[var(--accent-text)]" />
+                  <span className="text-[13.5px] font-semibold">Yeni Strata Modeli Ekle · Otomatik & Manuel Rol Atama</span>
                 </div>
-              ) : (
-                filteredModels.map((m) => {
-                  const active = selectedModel?.id === m.id && selectedModel?.path === m.path;
-                  const isRunning = m.in_ini && m.in_ini === modelsData?.active?.model;
-                  return (
-                    <button
-                      key={`${m.id}-${m.path}`}
-                      type="button"
-                      onClick={() => selectModelForEdit(m)}
-                      className={`relative w-full text-left px-3.5 py-2.5 transition cursor-pointer ${
-                        active
-                          ? "bg-[var(--accent-soft)]/70"
-                          : "hover:bg-[var(--bg-hover)]/70"
-                      }`}
-                    >
-                      {active && (
-                        <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
-                      )}
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <StatusDot state={isRunning ? "on" : "off"} className="w-2 h-2 shrink-0" />
-                          <span className="text-[13.5px] font-semibold truncate">{m.name}</span>
-                        </div>
-                        {isRunning ? (
-                          <Badge tone="accent">Aktif</Badge>
-                        ) : m.missing_on_disk ? (
-                          <Badge tone="warn">Yok</Badge>
-                        ) : !m.is_complete ? (
-                          <Badge tone="danger">Eksik</Badge>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center gap-2 mt-1 text-[12px] font-mono text-[var(--text-muted)] pl-4">
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                          {m.quant}
-                        </span>
-                        <span>{m.size_gb} GB</span>
-                        <span>·</span>
-                        <span>{m.shards} parça</span>
-                      </div>
-                    </button>
-                  );
-                })
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  value={importPath}
+                  onChange={(e) => setImportPath(e.target.value)}
+                  placeholder="Model klasörü veya .gguf / .strata yolu (ör. C:\Users\...\models\qwen4-35b-a3b)"
+                  className="flex-1 ui-input !h-9 !rounded-xl font-mono text-[12px]"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="!h-9 !rounded-xl shrink-0"
+                  disabled={Boolean(pickingKey)}
+                  onClick={() =>
+                    pickPath(
+                      "folder",
+                      "Strata Model Klasörü Seç",
+                      importPath,
+                      (p) => {
+                        setImportPath(p);
+                        runScanPath(p);
+                      },
+                      "import_folder"
+                    )
+                  }
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  {pickingKey === "import_folder" ? "Açılıyor…" : "Klasör Seç"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="!h-9 !rounded-xl shrink-0"
+                  disabled={scanBusy || !importPath.trim()}
+                  onClick={() => runScanPath()}
+                >
+                  <FolderSearch className="w-3.5 h-3.5" />
+                  {scanBusy ? "Taranıyor…" : "Otomatik Tara"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  className="!h-9 !rounded-xl shrink-0"
+                  disabled={adoptBusy || !importPath.trim()}
+                  onClick={runAdoptProfile}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {adoptBusy ? "Oluşturuluyor…" : "Profil Oluştur"}
+                </Button>
+              </div>
+
+              <div className="text-[11.5px] text-[var(--text-muted)] leading-snug">
+                Strata yalnızca dosya başlıklarını (GGUF / .strata / safetensors) salt-okunur okuyarak <b>ana model, shard2/PLE, görsel (mmproj), MTP taslak ve Loop</b> dosyalarını otomatik tanır; dosyalarınızı kopyalamaz veya değiştirmez. Standart <code className="font-mono">.gguf</code> LoRA adaptörleri Strata motorunda desteklenmez (sonraki aşamada <code className="font-mono">llama.cpp :18081</code> altında yer alacak).
+              </div>
+
+              {scanError && (
+                <div className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-2 text-[12px] text-[var(--danger)]">
+                  {scanError}
+                </div>
               )}
-            </div>
-          </div>
 
-          {/* Right Pane: Redesigned Model Inspector */}
-          <div className="lg:col-span-8 min-h-0 flex flex-col">
-            {selectedModel ? (
-              <>
-                {/* Inspector Header */}
-                <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex flex-wrap items-center justify-between gap-2 shrink-0">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h3 className="text-[15.5px] font-semibold tracking-tight truncate">
-                        {selectedModel.name}
-                      </h3>
-                      <Badge tone="neutral">{selectedModel.quant}</Badge>
-                      <span className="hidden md:inline text-[12px] font-mono text-[var(--text-muted)] truncate">
-                        {modelForm.id} · {selectedModel.size_gb} GB
-                      </span>
+              {scanResult && (
+                <div className="space-y-2.5 pt-1 border-t border-[var(--border-subtle)]">
+                  {Array.isArray(scanResult.builds) && scanResult.builds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {scanResult.builds.map((b, i) => (
+                        <span
+                          key={`${b.family}-${b.model}-${i}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border)] text-[12px]"
+                        >
+                          <Badge tone={b.can_start ? "success" : "warning"}>
+                            {b.can_start ? "Başlatılabilir" : "Eksik Dosya"}
+                          </Badge>
+                          <span className="font-mono font-medium">{b.family} / {b.model}</span>
+                          {Array.isArray(b.missing) && b.missing.length > 0 && (
+                            <span className="text-[11px] text-[var(--warning)]">Eksik: {b.missing.join(", ")}</span>
+                          )}
+                        </span>
+                      ))}
                     </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={isBusy("saveModel")}
-                      onClick={() => saveModelConfig(false)}
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      Kaydet
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={isBusy("saveModel")}
-                      onClick={() => saveModelConfig(true)}
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      Aktifleştir
-                    </Button>
-                  </div>
-                </div>
+                  )}
 
-                {/* Inspector Body — dış ekrana uyumlu, rahat okunur düzen */}
-                <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-2.5">
-                  {/* Card 1: Context & Max Tokens */}
-                  <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Gauge className="w-4 h-4 text-[var(--accent-text)]" />
-                        <span className="text-[13.5px] font-semibold">Bağlam & Çıktı Sınırları</span>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {CTX_PRESETS.map((p) => {
-                          const sel = String(modelForm["ctx-size"] || "") === p.val;
-                          return (
-                            <button
-                              key={p.val}
-                              type="button"
-                              onClick={() => setModelForm({ ...modelForm, "ctx-size": p.val })}
-                              className={`px-2.5 py-1 rounded-md text-[12.5px] font-mono font-medium border transition cursor-pointer ${
-                                sel
-                                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-                                  : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {p.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[13px]">
-                          <span className="font-medium text-[var(--text-secondary)]">Özel Context (ctx-size)</span>
-                          <span className="text-[12px] font-mono text-[var(--text-muted)]">
-                            {Number(modelForm["ctx-size"] || 0).toLocaleString("tr-TR")} token
-                          </span>
-                        </div>
-                        <input
-                          value={modelForm["ctx-size"] || ""}
-                          onChange={(e) => setModelForm({ ...modelForm, "ctx-size": e.target.value })}
-                          className="w-full ui-input font-mono text-[14px] !py-1.5"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[13px]">
-                          <span className="font-medium text-[var(--text-secondary)]">Maks. Yanıt (max_tokens)</span>
-                          <span className="text-[12px] text-[var(--text-muted)]">üst sınır</span>
-                        </div>
-                        <input
-                          value={modelForm.max_tokens || ""}
-                          onChange={(e) => setModelForm({ ...modelForm, max_tokens: e.target.value })}
-                          className="w-full ui-input font-mono text-[14px] !py-1.5"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Card 2: Reasoning Effort (Tactile 4-Card Selector) */}
-                  <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] space-y-2">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-[var(--accent-text)]" />
-                      <span className="text-[13.5px] font-semibold">Düşünme Eforu (Qwen4 Reasoning)</span>
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {EFFORT_OPTIONS.map((opt) => {
-                        const active = (modelForm["reasoning-effort"] || "high") === opt.value;
+                  {Array.isArray(scanResult.files) && scanResult.files.length > 0 && (
+                    <div className="max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-subtle)]">
+                      {scanResult.files.map((f, idx) => {
+                        const rm = ROLE_META[String(f.role || "other").toLowerCase()] || ROLE_META.other;
                         return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() => setModelForm({ ...modelForm, "reasoning-effort": opt.value })}
-                            className={`px-3 py-2 rounded-lg border text-left transition cursor-pointer ${
-                              active
-                                ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
-                                : "bg-[var(--bg-surface)] border-[var(--border)] hover:bg-[var(--bg-hover)]"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span
-                                className={`text-[13.5px] font-semibold ${
-                                  active ? "text-[var(--accent-text)]" : "text-[var(--text-primary)]"
-                                }`}
-                              >
-                                {opt.label}
-                              </span>
-                              <span className="text-[11.5px] font-mono text-[var(--text-muted)]">
-                                {opt.value}
-                              </span>
+                          <div key={`${f.path}-${idx}`} className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Badge tone={rm.tone}>{rm.label}</Badge>
+                              <span className="font-mono truncate text-[var(--text-primary)]" title={f.path}>{f.name}</span>
                             </div>
-                            <div className="text-[12px] text-[var(--text-muted)] mt-0.5 truncate">
-                              {opt.sub}
+                            <div className="flex items-center gap-2 shrink-0 font-mono text-[var(--text-muted)]">
+                              {f.family && <span>{f.family}</span>}
+                              <span>{fmtBytesGb(f.bytes)}</span>
                             </div>
-                          </button>
+                          </div>
                         );
                       })}
                     </div>
-                  </div>
+                  )}
+                </div>
+              )}
 
-                  {/* Card 3: Sampling Sliders + Presets */}
-                  <div className="p-3.5 rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Sliders className="w-4 h-4 text-[var(--info-text)]" />
-                        <span className="text-[13.5px] font-semibold">Örnekleme (Sampling)</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowManualRoles((v) => !v)}
+                  className="text-[12px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                >
+                  {showManualRoles ? "− Manuel Rol ve Etiket Ayarlarını Gizle" : "+ Manuel Dosya Rolü & Özel Etiket Atama (Opsiyonel)"}
+                </button>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11.5px] text-[var(--text-muted)]">Görsel:</span>
+                  <PillGroup
+                    value={adoptForm.vision}
+                    onChange={(v) => setAdoptForm({ ...adoptForm, vision: v })}
+                    options={VISION_ADOPT_OPTS}
+                  />
+                </div>
+              </div>
+
+              {showManualRoles && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">Model Ailesi (--family)</label>
+                    <select
+                      value={adoptForm.family}
+                      onChange={(e) => setAdoptForm({ ...adoptForm, family: e.target.value })}
+                      className="w-full ui-input !h-8 !rounded-xl text-[12px]"
+                    >
+                      {STRATA_FAMILIES.map((f) => (
+                        <option key={f.val} value={f.val}>{f.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">Yapı / Boyut (--model) & Özel Etiket (--custom-label)</label>
+                    <div className="flex gap-1.5">
+                      <input
+                        value={adoptForm.model}
+                        onChange={(e) => setAdoptForm({ ...adoptForm, model: e.target.value })}
+                        placeholder="IQ3_XXS / Q4_K_XL"
+                        className="w-1/2 ui-input !h-8 !rounded-xl font-mono text-[12px]"
+                      />
+                      <input
+                        value={adoptForm.custom_label}
+                        onChange={(e) => setAdoptForm({ ...adoptForm, custom_label: e.target.value })}
+                        placeholder="Özel ad (opsiyonel)"
+                        className="w-1/2 ui-input !h-8 !rounded-xl font-mono text-[12px]"
+                      />
+                    </div>
+                  </div>
+                  {[
+                    { key: "shard1", label: "Shard 1 / Ana Model", ph: "Otomatik algılanır veya seçin" },
+                    { key: "shard2", label: "Shard 2 / PLE (Opsiyonel · tek dosyalıysa boş)", ph: "Yoksa boş bırakın" },
+                    { key: "mmproj", label: "Görsel Projektör (mmproj · Opsiyonel)", ph: "mmproj-*.gguf yolu" },
+                    { key: "mtp", label: "MTP Taslak Katmanı (Opsiyonel)", ph: "mtp dosyası (opsiyonel)" },
+                  ].map((row) => (
+                    <div key={row.key} className="space-y-1">
+                      <label className="text-[11px] text-[var(--text-muted)]">{row.label}</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          value={adoptForm[row.key]}
+                          onChange={(e) => setAdoptForm({ ...adoptForm, [row.key]: e.target.value })}
+                          placeholder={row.ph}
+                          className="flex-1 min-w-0 ui-input !h-8 !rounded-xl font-mono text-[11.5px]"
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          className="!h-8 !px-2.5 !rounded-xl shrink-0"
+                          disabled={Boolean(pickingKey)}
+                          data-tip="Dosya seç"
+                          onClick={() =>
+                            pickPath(
+                              "file",
+                              `${row.label} Seç`,
+                              adoptForm[row.key] || importPath || "",
+                              (p) => setAdoptForm((prev) => ({ ...prev, [row.key]: p })),
+                              `adopt_${row.key}`
+                            )
+                          }
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </Button>
                       </div>
-                      <div className="flex items-center gap-1">
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 2. Yatay Strata Model Kartları */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 shrink-0">
+            {strataModels.length === 0 ? (
+              <div className="col-span-full rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] p-6">
+                <EmptyState
+                  icon={Cpu}
+                  title="Strata modeli bulunamadı"
+                  desc="~/.cache/huggingface/hub/models altında Strata paketi yok."
+                />
+              </div>
+            ) : (
+              strataModels.map((m) => {
+                const isSel = activeStrataModel?.id === m.id && activeStrataModel?.path === m.path;
+                const cfg = m.strata_config || null;
+                const isRunning = Boolean(m.active_strata) || Boolean(strataUp && cfg && m.has_strata_config);
+                const cleanName = cfg?.shape_title || (m.name || "").replace(/^Strata\s*[—-]\s*/i, "");
+                return (
+                  <button
+                    key={`${m.id}-${m.path}`}
+                    type="button"
+                    onClick={() => selectModelForEdit(m)}
+                    className={`group text-left rounded-2xl border px-4 py-3 transition cursor-pointer ${
+                      isSel
+                        ? "bg-[var(--bg-surface)] border-[var(--accent-border)] ring-1 ring-[var(--accent)]/40"
+                        : "bg-[var(--bg-surface)]/70 border-[var(--border)] hover:bg-[var(--bg-surface)] hover:border-[var(--text-muted)]/40"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <StatusDot state={isRunning ? "on" : m.has_strata_config ? "accent" : "off"} className="w-2 h-2" />
+                        <span className="text-[13.5px] font-semibold truncate">{cleanName}</span>
+                      </div>
+                      {isRunning ? (
+                        <Badge tone="success">Çalışıyor</Badge>
+                      ) : m.has_strata_config ? (
+                        <Badge tone="accent">Hazır</Badge>
+                      ) : (
+                        <Badge tone="neutral">Profil Yok</Badge>
+                      )}
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[var(--text-muted)]">
+                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                        {m.quant}
+                      </span>
+                      <span>{m.size_gb} GB</span>
+                      {cfg && (
+                        <>
+                          <span>·</span>
+                          <span>{fmtCtxShort(cfg.max_context)}</span>
+                          <span>·</span>
+                          <span>KV {cfg.kv}</span>
+                          {cfg.vision && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[var(--accent-text)]">Vision</span>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {/* 3. Tam Genişlikli 4 Sekmeli Strata Ayar Çalışma Alanı */}
+          {activeStrataModel && (
+            <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] flex flex-col overflow-hidden">
+              {/* Ayar Alt Sekmeleri */}
+              <div className="px-5 h-12 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-1 overflow-x-auto">
+                  {[
+                    { id: "general", label: "Genel & Yanıtlar", icon: Gauge },
+                    { id: "memory", label: "Motor & Bellek", icon: Zap },
+                    { id: "serving", label: "Hız, Görsel & Sunucu", icon: Server },
+                    { id: "sampling", label: "Örnekleme & Komut", icon: Sliders },
+                  ].map((t) => {
+                    const Icon = t.icon;
+                    const active = settingsTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setSettingsTab(t.id)}
+                        className={`h-8 px-3 rounded-xl inline-flex items-center gap-1.5 text-[12.5px] font-medium whitespace-nowrap transition cursor-pointer ${
+                          active
+                            ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="hidden lg:inline text-[11.5px] font-mono text-[var(--text-muted)] truncate">
+                  {sc?.arch || "strata"} · 127.0.0.1:{strataPort}
+                </span>
+              </div>
+
+              {/* Kaydırılabilir Ayar Satırları */}
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                {!hasProfile && (
+                  <div className="px-5 py-3 bg-[var(--warning)]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-[12.5px] text-[var(--text-secondary)]">
+                    <span>
+                      Bu model için henüz hazır Strata profili yok. Klasördeki shard, mmproj ve MTP dosyalarını otomatik tarayıp tek tıkla profil oluşturabilirsiniz.
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      className="!h-8 !rounded-xl shrink-0"
+                      disabled={scanBusy || !activeStrataModel?.path}
+                      onClick={() => runScanPath(activeStrataModel?.path || "")}
+                    >
+                      <FolderSearch className="w-3.5 h-3.5" />
+                      Otomatik Tara & Profil Oluştur
+                    </Button>
+                  </div>
+                )}
+
+                {settingsTab === "general" && (
+                  <>
+                    <SettingRow
+                      title="Bağlam Penceresi (--max-context)"
+                      desc="Modelin tek oturumda bellekte tutabileceği maksimum token sayısı (8K–1M)."
+                    >
+                      <PillGroup
+                        value={modelForm["ctx-size"] || "262144"}
+                        onChange={(v) => setModelForm({ ...modelForm, "ctx-size": v })}
+                        options={CTX_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm["ctx-size"] || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, "ctx-size": e.target.value })}
+                        className="w-24 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Maksimum Yanıt (max_tokens)"
+                      desc="Tek bir asistan yanıtında üretilebilecek üst token sınırı."
+                    >
+                      <PillGroup
+                        value={modelForm.max_tokens || "12288"}
+                        onChange={(v) => setModelForm({ ...modelForm, max_tokens: v })}
+                        options={MAX_TOK_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.max_tokens || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, max_tokens: e.target.value })}
+                        className="w-20 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Çıktıyı Kalan Bağlama Sığdır (fit_max_tokens)"
+                      desc="Açıkken istenen max_tokens kalan bağlamı aşarsa otomatik kırpar; kapalıysa HTTP 400 döner."
+                    >
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_fit_max_tokens ?? true)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_fit_max_tokens: v })}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Kaynak Profili (ui_resource_profile)"
+                      desc="Strata'nın VRAM, RAM ve sistem önceliği dengesi."
+                    >
+                      <PillGroup
+                        value={modelForm.strata_resource_profile || "work"}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_resource_profile: v })}
+                        options={RESOURCE_PROFILES}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Düşünme & Muhakeme Eforu (effort)"
+                      desc="Kapalı doğrudan yanıt verir; Düşük / Yüksek / X-High adım adım derin akıl yürütme açar."
+                    >
+                      <PillGroup
+                        value={modelForm["reasoning-effort"] || "high"}
+                        onChange={(v) => setModelForm({ ...modelForm, "reasoning-effort": v })}
+                        options={effortOptions}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Düşünme Token Bütçesi (reasoning_budget_tokens)"
+                      desc="Her istekte düşünme bloğu için üst token sınırı (0 = sınırsız)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_reasoning_budget_tokens || "0")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_reasoning_budget_tokens: v })}
+                        options={REASONING_BUDGET_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.strata_reasoning_budget_tokens || "0"}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_reasoning_budget_tokens: e.target.value })}
+                        className="w-20 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Efor Konumu (effort_position)"
+                      desc="Sonda (end) seçildiğinde efor değişse bile sistem promptunun KV önbelleği bozulmaz."
+                    >
+                      <PillGroup
+                        value={modelForm.strata_effort_position || "start"}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_effort_position: v })}
+                        options={EFFORT_POS_OPTIONS}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Anthropic Düşünme Davranışı (anthropic_thinking)"
+                      desc="/v1/messages isteklerinde düşünme belirtilmediğinde uygulanacak kural."
+                    >
+                      <PillGroup
+                        value={modelForm.strata_anthropic_thinking || "model"}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_anthropic_thinking: v })}
+                        options={ANTHROPIC_THINK_OPTIONS}
+                      />
+                    </SettingRow>
+
+                    <div className="px-5 py-4 space-y-2">
+                      <div className="flex items-center justify-between text-[12.5px]">
+                        <span className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                          KV-Cache Dostu Bağlam Koruma Merdiveni
+                        </span>
+                        <span className="text-[11.5px] font-mono text-[var(--text-muted)]">
+                          0–87% Dokunulmaz
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono">
+                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--success-soft)] text-[var(--success-text)]">
+                          0–87% Tam Önbellek
+                        </div>
+                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--info-soft)] text-[var(--info-text)]">
+                          %88 Eski Araç Temizliği
+                        </div>
+                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--warning-soft)] text-[var(--warning-text)]">
+                          %95 Kalıcı Özet
+                        </div>
+                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger-text)]">
+                          %98 Acil Bariyer
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {settingsTab === "memory" && (
+                  <>
+                    <SettingRow
+                      title="KV Cache Formatı (--kv)"
+                      desc={KV_HINTS[modelForm.strata_kv] || "Bağlam belleğinin nicemleme hassasiyeti."}
+                    >
+                      <PillGroup
+                        value={modelForm.strata_kv || "int8"}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_kv: v })}
+                        options={kvOptions}
+                        mono
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Elastik KV Bellek (--kv-grow)"
+                      desc="Tüm bağlamı başlangıçta ayırmak yerine sohbet uzadıkça KV belleğini dinamik büyütür."
+                    >
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_kv_grow)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_kv_grow: v })}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="KV Resident Penceresi (--kv-resident)"
+                      desc="64K+ bağlamda VRAM'de sabit tutulacak dikkat penceresi; geri kalanı RAM'den akar."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_kv_resident || "0")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_kv_resident: v })}
+                        options={KV_RESIDENT_PRESETS}
+                        mono
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Prompt Cache Yayılımı (--prompt-cache-spread)"
+                      desc="Önbellek kontrol noktalarını sohbet boyunca yayar; ajan compaction sonrası yeniden okumayı hızlandırır."
+                    >
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_prompt_cache_spread)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_prompt_cache_spread: v })}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Elastik GPU Expert Cache (--vram-elastic)"
+                      desc="VRAM doluluk durumuna göre MoE uzman önbelleğini çalışma anında esnetir."
+                    >
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_vram_elastic)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_vram_elastic: v })}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Prefill Parça Boyutu (--prefill)"
+                      desc="Uzun bağlam okunurken tek adımda işlenen token bloğu (auto boş VRAM'e göre ayarlar)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_prefill || "4096")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_prefill: v })}
+                        options={PREFILL_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.strata_prefill || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_prefill: e.target.value })}
+                        placeholder="auto"
+                        className="w-24 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Expert Cache (--expert-cache)"
+                      desc="MoE uzman katmanları için VRAM önbellek boyutu (önerilen: auto)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_expert_cache || "auto")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_expert_cache: v })}
+                        options={EXPERT_CACHE_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.strata_expert_cache || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_expert_cache: e.target.value })}
+                        placeholder="auto"
+                        className="w-20 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="VRAM Rezerv (--vram-reserve-mib)"
+                      desc="Windows masaüstü ve tarayıcı için GPU belleğinde boş bırakılan güvenlik payı (MiB)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_vram_reserve || "512")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_vram_reserve: v })}
+                        options={VRAM_RESERVE_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.strata_vram_reserve || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_vram_reserve: e.target.value })}
+                        placeholder="512"
+                        className="w-20 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                      <span className="text-[11.5px] font-mono text-[var(--text-muted)]">MiB</span>
+                    </SettingRow>
+
+                    <SettingRow
+                      title="RAM Koruma (STRATA_RAM_KEEP_GIB)"
+                      desc="Windows'a ayrılan boş RAM; pagefile.sys ve SSD yazma yükünü azaltır."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_ram_keep_gib || "5")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_ram_keep_gib: v })}
+                        options={RAM_KEEP_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.strata_ram_keep_gib || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_ram_keep_gib: e.target.value })}
+                        placeholder="5"
+                        className="w-16 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                      <span className="text-[11.5px] font-mono text-[var(--text-muted)]">GiB</span>
+                    </SettingRow>
+                  </>
+                )}
+
+                {settingsTab === "serving" && (
+                  <>
+                    <SettingRow
+                      title="MTP Draft Katmanı & Drafter"
+                      desc="Çoklu token tahmini ile yazma hızını artırır; Kapalı mod ~1 GB VRAM boşaltır."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_mtp_mode || "auto")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_mtp_mode: v })}
+                        options={MTP_MODE_OPTIONS}
+                      />
+                      <PillGroup
+                        value={String(modelForm.strata_drafting || "auto")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_drafting: v })}
+                        options={DRAFTING_OPTIONS}
+                        mono
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Speculative Pencere (--spec) & Güven Eşiği (--spec-min-p)"
+                      desc="Adım başına tahmin token sayısı ve kabul olasılık eşiği (0.3–0.7)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_spec ?? "3")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_spec: v })}
+                        options={SPEC_PRESETS}
+                        mono
+                      />
+                      <PillGroup
+                        value={String(modelForm.strata_spec_min_p || "0.5")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_spec_min_p: v })}
+                        options={SPEC_MIN_P_PRESETS}
+                        mono
+                      />
+                      <input
+                        value={modelForm.strata_spec_min_p || "0.5"}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_spec_min_p: e.target.value })}
+                        className="w-16 ui-input !h-8 !rounded-xl font-mono text-[12.5px] text-center"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="İstek Başına MTP (--batch-mtp)"
+                      desc="Eşzamanlı birden fazla istek geldiğinde her slot için draft katmanını etkinleştirir."
+                    >
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_batch_mtp)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_batch_mtp: v })}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Görsel İşleme (--vision)"
+                      desc={
+                        sc?.has_vision_mmproj
+                          ? "mmproj hazır — ekran görüntüsü ve görselleri doğrudan modele iletir."
+                          : "Bu profilde mmproj tanımlı değil."
+                      }
+                    >
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_vision)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_vision: v })}
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Görsel Token Sınırları (vision_tokens / min)"
+                      desc="Bir görselin en fazla/en az kaç tokena dönüştürüleceği (yüksek = küçük yazıları daha iyi okur)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_vision_tokens || "1024")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_vision_tokens: v })}
+                        options={VISION_TOK_PRESETS}
+                        mono
+                      />
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">min</span>
+                      <PillGroup
+                        value={String(modelForm.strata_vision_min_tokens || "0")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_vision_min_tokens: v })}
+                        options={VISION_MIN_TOK_PRESETS}
+                        mono
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Eşzamanlı İstek Slotu (parallel)"
+                      desc="Aynı anda çözümlenecek istek sayısı (1–8; fazla slot VRAM tüketir)."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_parallel || "1")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_parallel: v })}
+                        options={PARALLEL_PRESETS}
+                        mono
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Boşta Kapatma (idle_unload_s) & İlk İstekte Yükle (lazy_load)"
+                      desc="Belirli süre istek gelmezse VRAM'i boşaltır; lazy_load ilk istekte modeli yükler."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_idle_unload_s || "0")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_idle_unload_s: v })}
+                        options={IDLE_UNLOAD_PRESETS}
+                      />
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_lazy_load)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_lazy_load: v })}
+                        labelOn="Lazy Açık"
+                        labelOff="Hemen Yükle"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Motor Zaman Aşımı (engine_silence_s) & API İzleme"
+                      desc="Motor sessiz kalırsa isteği sonlandırma süresi ve son 100 isteğin /api-monitor kaydı."
+                    >
+                      <PillGroup
+                        value={String(modelForm.strata_engine_silence_s || "300")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_engine_silence_s: v })}
+                        options={SILENCE_PRESETS}
+                        mono
+                      />
+                      <ToggleSwitch
+                        checked={Boolean(modelForm.strata_api_monitor)}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_api_monitor: v })}
+                        labelOn="İzleme Açık"
+                        labelOff="İzleme Kapalı"
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="API Model Takma Adları (aliases)"
+                      desc="İstemcilerin kullanabileceği ek model adları (virgülle ayırın)."
+                    >
+                      <input
+                        value={modelForm.strata_aliases || ""}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_aliases: e.target.value })}
+                        placeholder="qwen4, local-default"
+                        className="w-64 ui-input !h-8 !rounded-xl font-mono text-[12px]"
+                      />
+                    </SettingRow>
+                  </>
+                )}
+
+                {settingsTab === "sampling" && (
+                  <>
+                    <SettingRow
+                      title="Hızlı Örnekleme Profili"
+                      desc="Kod yazımı için düşük sıcaklık, sohbet için dengeli profil önerilir."
+                    >
+                      <div className="flex items-center gap-1.5">
                         {SAMPLING_PRESETS.map((pr) => (
                           <button
                             key={pr.label}
@@ -384,116 +1624,330 @@ export default function ModelsTab({
                                 temp: pr.temp,
                                 "top-p": pr.topP,
                                 "top-k": pr.topK,
+                                strata_min_p: pr.minP,
+                                strata_repetition_penalty: pr.repPen,
                               })
                             }
-                            className="px-2.5 py-1 rounded-md text-[12px] font-medium bg-[var(--bg-surface)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] transition cursor-pointer"
+                            className="h-8 px-3 rounded-xl text-[12px] font-medium border bg-[var(--bg-canvas)] border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] transition cursor-pointer"
                           >
                             {pr.label}
                           </button>
                         ))}
                       </div>
-                    </div>
+                    </SettingRow>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                      {/* Temperature */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[13px]">
-                          <span className="text-[var(--text-secondary)] font-medium">Temperature</span>
-                          <span className="font-mono font-semibold text-[var(--accent-text)] tabular">
-                            {tempVal.toFixed(2)}
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min="0"
-                          max="2"
-                          step="0.05"
-                          value={tempVal}
-                          onChange={(e) => setModelForm({ ...modelForm, temp: e.target.value })}
-                          className="w-full accent-[var(--accent)] cursor-pointer"
-                        />
-                      </div>
-
-                      {/* Top-P */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[13px]">
-                          <span className="text-[var(--text-secondary)] font-medium">Top-P</span>
-                          <span className="font-mono font-semibold text-[var(--accent-text)] tabular">
-                            {topPVal.toFixed(2)}
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min="0.05"
-                          max="1"
-                          step="0.01"
-                          value={topPVal}
-                          onChange={(e) => setModelForm({ ...modelForm, "top-p": e.target.value })}
-                          className="w-full accent-[var(--accent)] cursor-pointer"
-                        />
-                      </div>
-
-                      {/* Top-K */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[13px]">
-                          <span className="text-[var(--text-secondary)] font-medium">Top-K</span>
-                          <span className="font-mono font-semibold text-[var(--accent-text)] tabular">
-                            {topKVal}
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min="1"
-                          max="200"
-                          step="1"
-                          value={topKVal}
-                          onChange={(e) => setModelForm({ ...modelForm, "top-k": e.target.value })}
-                          className="w-full accent-[var(--accent)] cursor-pointer"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Card 4: Collapsible Advanced Hardware & KV Cache */}
-                  <div className="rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setShowAdvModel((v) => !v)}
-                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-[13px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
-                    >
-                      <span className="flex items-center gap-2">
-                        <Zap className="w-4 h-4 text-[var(--warning-text)]" />
-                        Gelişmiş Donanım & KV Cache
+                    <SettingRow title="Temperature" desc="0 = deterministik (greedy); yüksek değerler daha yaratıcı yanıt verir.">
+                      <input
+                        type="range"
+                        min="0"
+                        max="2"
+                        step="0.05"
+                        value={tempVal}
+                        onChange={(e) => setModelForm({ ...modelForm, temp: e.target.value })}
+                        className="w-44 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-12 text-right font-mono text-[12.5px] font-semibold text-[var(--accent-text)]">
+                        {tempVal.toFixed(2)}
                       </span>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11.5px] font-mono text-[var(--text-muted)]">
-                          GPU:{modelForm["n-gpu-layers"] || "auto"} · KV:{modelForm["cache-type-k"] || "q4_0"}/{modelForm["cache-type-v"] || "q4_0"}
-                        </span>
-                        <ChevronDown
-                          className={`w-4 h-4 transition-transform duration-200 ${
-                            showAdvModel ? "rotate-180" : ""
-                          }`}
+                    </SettingRow>
+
+                    <SettingRow title="Top-P (Nucleus) & Min-P" desc="Olasılık eşiği filtreleri (min_p: en yüksek olasılığa göre dinamik alt sınır).">
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">top_p</span>
+                      <input
+                        type="range"
+                        min="0.05"
+                        max="1"
+                        step="0.01"
+                        value={topPVal}
+                        onChange={(e) => setModelForm({ ...modelForm, "top-p": e.target.value })}
+                        className="w-28 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-10 text-right font-mono text-[12px] font-semibold text-[var(--accent-text)]">
+                        {topPVal.toFixed(2)}
+                      </span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">min_p</span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={minPVal}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_min_p: e.target.value })}
+                        className="w-28 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-10 text-right font-mono text-[12px] font-semibold text-[var(--accent-text)]">
+                        {minPVal.toFixed(2)}
+                      </span>
+                    </SettingRow>
+
+                    <SettingRow title="Top-K (Strata sınırı: 1–64)" desc="Her adımda değerlendirilecek en olası token sayısı.">
+                      <input
+                        type="range"
+                        min="1"
+                        max="64"
+                        step="1"
+                        value={topKVal}
+                        onChange={(e) => setModelForm({ ...modelForm, "top-k": e.target.value })}
+                        className="w-44 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-12 text-right font-mono text-[12.5px] font-semibold text-[var(--accent-text)]">
+                        {topKVal}
+                      </span>
+                    </SettingRow>
+
+                    <SettingRow title="Tekrar Cezaları (repetition / presence / frequency)" desc="Döngü ve kelime tekrarını azaltan Strata örnekleme cezaları.">
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">rep</span>
+                      <input
+                        type="range"
+                        min="0.8"
+                        max="2"
+                        step="0.05"
+                        value={repPenVal}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_repetition_penalty: e.target.value })}
+                        className="w-20 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-9 text-right font-mono text-[12px]">{repPenVal.toFixed(2)}</span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">pres</span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="2"
+                        step="0.05"
+                        value={presPenVal}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_presence_penalty: e.target.value })}
+                        className="w-20 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-9 text-right font-mono text-[12px]">{presPenVal.toFixed(2)}</span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">freq</span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="2"
+                        step="0.05"
+                        value={freqPenVal}
+                        onChange={(e) => setModelForm({ ...modelForm, strata_frequency_penalty: e.target.value })}
+                        className="w-20 accent-[var(--accent)] cursor-pointer"
+                      />
+                      <span className="w-9 text-right font-mono text-[12px]">{freqPenVal.toFixed(2)}</span>
+                    </SettingRow>
+
+                    <SettingRow title="Ceza Penceresi (penalty_last_n) & Tohum (seed)" desc="Tekrar cezasının bakacağı son token sayısı ve deterministik üretim için seed (boş = rastgele).">
+                      <PillGroup
+                        value={String(modelForm.strata_penalty_last_n || "64")}
+                        onChange={(v) => setModelForm({ ...modelForm, strata_penalty_last_n: v })}
+                        options={PENALTY_LAST_N_PRESETS}
+                        mono
+                      />
+                      <div className="inline-flex items-center gap-1.5 pl-2 border-l border-[var(--border-subtle)]">
+                        <span className="text-[11.5px] font-mono text-[var(--text-muted)]">seed</span>
+                        <input
+                          value={modelForm.strata_seed || ""}
+                          onChange={(e) => setModelForm({ ...modelForm, strata_seed: e.target.value })}
+                          placeholder="rastgele"
+                          className="w-24 ui-input !h-8 !rounded-xl font-mono text-[12px] text-center"
                         />
                       </div>
-                    </button>
-                    <AnimatePresence initial={false}>
-                      {showAdvModel && (
-                        <ModelAdvancedCard
-                          modelForm={modelForm}
-                          setModelForm={setModelForm}
-                          kvTypes={KV_TYPES}
-                        />
-                      )}
-                    </AnimatePresence>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className="p-8 flex-1 flex items-center justify-center">
-                <EmptyState icon={Cpu} title="Sol taraftan bir model seç" />
+                    </SettingRow>
+
+                    {hasProfile && (
+                      <div className="px-5 py-4 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                            <FileCode2 className="w-3.5 h-3.5" />
+                            Bağlı Model Dosyaları & Profil Yönetimi
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant={editFilesOpen ? "secondary" : "ghost"}
+                              className="!h-7 !rounded-full !px-3 !text-[11.5px]"
+                              onClick={() => openEditFiles(sc)}
+                            >
+                              {editFilesOpen ? "Vazgeç" : "Yolları Düzenle"}
+                            </Button>
+                            {deleteProfileConfirm ? (
+                              <div className="inline-flex items-center gap-1 rounded-full border border-[var(--danger-border)] bg-[var(--danger-soft)]/50 px-1 py-0.5">
+                                <button
+                                  type="button"
+                                  disabled={deleteProfileBusy}
+                                  onClick={() => deleteCurrentProfile(sc)}
+                                  className="h-6 px-2.5 rounded-full text-[11px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer disabled:opacity-50"
+                                >
+                                  {deleteProfileBusy ? "Siliniyor…" : "Evet, Sil"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteProfileConfirm(false)}
+                                  className="h-6 px-2 rounded-full text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                                >
+                                  İptal
+                                </button>
+                              </div>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                className="!h-7 !rounded-full !px-3 !text-[11.5px]"
+                                disabled={deleteProfileBusy || strataUp}
+                                data-tip={strataUp ? "Önce motoru durdurun" : "Yalnızca JSON profilini siler"}
+                                onClick={() => setDeleteProfileConfirm(true)}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Profili Sil
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+
+                        {editFilesOpen ? (
+                          <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--bg-canvas)] p-3 space-y-2.5">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                              {[
+                                { key: "shard1", label: "Shard 1 / Ana Model", ph: "Ana .gguf / .strata yolu", span: false },
+                                { key: "shard2", label: "Shard 2 / PLE (Opsiyonel · tek dosyalıysa boş)", ph: "Yoksa boş bırakın", span: false },
+                                { key: "mmproj", label: "Görsel (mmproj · Opsiyonel)", ph: "Yoksa boş bırakın", span: false },
+                                { key: "mtp", label: "MTP Taslak (Opsiyonel)", ph: "Yoksa boş bırakın", span: false },
+                                { key: "loop", label: "Loop Adaptör (Opsiyonel)", ph: "Yoksa boş bırakın", span: true },
+                              ].map((row) => (
+                                <div key={row.key} className={`space-y-1 ${row.span ? "md:col-span-2" : ""}`}>
+                                  <label className="text-[11px] text-[var(--text-muted)]">{row.label}</label>
+                                  <div className="flex gap-1.5">
+                                    <input
+                                      value={filePathsForm[row.key]}
+                                      onChange={(e) => setFilePathsForm({ ...filePathsForm, [row.key]: e.target.value })}
+                                      placeholder={row.ph}
+                                      className="flex-1 min-w-0 ui-input !h-8 !rounded-lg font-mono text-[11.5px]"
+                                    />
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      className="!h-8 !px-2.5 !rounded-lg shrink-0"
+                                      disabled={Boolean(pickingKey)}
+                                      data-tip="Dosya seç"
+                                      onClick={() =>
+                                        pickPath(
+                                          "file",
+                                          `${row.label} Seç`,
+                                          filePathsForm[row.key] || activeStrataModel?.path || "",
+                                          (p) => setFilePathsForm((prev) => ({ ...prev, [row.key]: p })),
+                                          `edit_${row.key}`
+                                        )
+                                      }
+                                    >
+                                      <FolderOpen className="w-3.5 h-3.5" />
+                                    </Button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                Tek dosyalı modellerde Shard 2 / opsiyonel alanlar boş kalabilir; yalnızca JSON profili güncellenir.
+                              </span>
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                className="!h-8 !rounded-full !px-3.5 shrink-0"
+                                disabled={filesBusy}
+                                onClick={() => saveProfileFilePaths(activeStrataModel, sc)}
+                              >
+                                <Save className="w-3.5 h-3.5" />
+                                {filesBusy ? "Kaydediliyor…" : "Yolları Kaydet"}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : sc?.files && Object.keys(sc.files).length > 0 ? (
+                          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-subtle)]">
+                            {Object.entries(sc.files).map(([roleKey, fpath]) => {
+                              const rm = ROLE_META[roleKey] || { label: roleKey, tone: "neutral" };
+                              return (
+                                <div key={roleKey} className="px-3 py-1.5 flex items-center justify-between gap-3 text-[11.5px]">
+                                  <Badge tone={rm.tone}>{rm.label}</Badge>
+                                  <span className="font-mono text-[var(--text-secondary)] truncate" title={String(fpath)}>
+                                    {String(fpath)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="text-[11.5px] text-[var(--text-muted)]">
+                            Henüz ek dosya yolu tanımlı değil.
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="px-5 py-4 space-y-2">
+                      <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                        <Terminal className="w-3.5 h-3.5" />
+                        Çalıştırma Bayrakları Önizlemesi
+                      </div>
+                      <pre className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[11.5px] font-mono text-[var(--text-secondary)] whitespace-pre-wrap break-all leading-relaxed">
+                        {commandPreview}
+                      </pre>
+                    </div>
+                  </>
+                )}
               </div>
-            )}
-          </div>
+
+              {/* Sabit Alt Aksiyon Çubuğu (Değişiklik Takibi) */}
+              <div className="px-5 h-14 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  {isDirty ? (
+                    <>
+                      <StatusDot state="warn" className="w-2 h-2" />
+                      <span className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
+                        Kaydedilmemiş değişiklikler var
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <StatusDot state={strataUp ? "on" : "off"} className="w-2 h-2" />
+                      <span className="text-[12px] text-[var(--text-muted)] truncate">
+                        {hasProfile ? `Profil senkronize · :${strataPort}` : "Profil bekleniyor"}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {isDirty && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="!h-9 !rounded-xl"
+                      disabled={isBusy("saveModel")}
+                      onClick={() => selectModelForEdit(activeStrataModel)}
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      Geri Al
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="!h-9 !rounded-xl"
+                    disabled={isBusy("saveModel") || !hasProfile}
+                    onClick={() => saveModelConfig(false, { restartStrata: false })}
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Kaydet
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    className="!h-9 !rounded-xl"
+                    disabled={isBusy("saveModel") || !hasProfile}
+                    onClick={() => saveModelConfig(true, { restartStrata: true })}
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    {strataUp ? "Kaydet & Motoru Yenile" : "Kaydet & Motoru Başlat"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

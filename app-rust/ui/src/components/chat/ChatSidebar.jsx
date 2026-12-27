@@ -1,14 +1,79 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { PanelLeft, SquarePen, Search, ChevronRight, Trash2, X, Pencil, Star, MessageSquare, FolderOpen } from "lucide-react";
-import { getAuthHeaders } from "../../api.js";
+import { PanelLeft, SquarePen, Search, ChevronRight, Trash2, X, Pencil, Star, MessageSquare } from "lucide-react";
+import { api } from "../../api.js";
 import { MinusLogo, StatusDot } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
+function fmtShortRelTime(s) {
+  let ms = 0;
+  if (Number(s?.updated_at_ms) > 0) {
+    ms = Number(s.updated_at_ms);
+  } else if (s?.updated_at) {
+    const p = Date.parse(s.updated_at);
+    if (!Number.isNaN(p)) ms = p;
+  } else if (s?.created_at) {
+    const p = Date.parse(s.created_at);
+    if (!Number.isNaN(p)) ms = p;
+  }
+  if (!ms) return { short: "", full: "" };
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  let short = "";
+  if (diffSec < 60) short = "şimdi";
+  else if (diffSec < 3600) short = `${Math.floor(diffSec / 60)}dk`;
+  else if (diffSec < 86400) short = `${Math.floor(diffSec / 3600)}sa`;
+  else if (diffSec < 86400 * 7) short = `${Math.floor(diffSec / 86400)}g`;
+  else if (diffSec < 86400 * 30) short = `${Math.floor(diffSec / (86400 * 7))}h`;
+  else short = `${Math.floor(diffSec / (86400 * 30))}ay`;
+  const full = new Date(ms).toLocaleString("tr-TR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return { short, full };
+}
+
 export default function ChatSidebar({ ctx }) {
   const renameEscRef = useRef(false);
-  const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, completedUnreadIds = [], groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, requestDeleteSession, runningSessionIds = [], sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, streaming, toast, toggleStarSession, visibleSessions } = ctx;
+  const confirmDelReqRef = useRef(0);
+  const [confirmDelId, setConfirmDelId] = useState(null);
+  const [confirmDelFiles, setConfirmDelFiles] = useState(0);
+  const [confirmDelChecking, setConfirmDelChecking] = useState(false);
+  const { activeEngineLabel, agentUp, cancelRenameSession, commitRenameSession, completedUnreadIds = [], deleteSession, groups, modelUp, newChat, openSession, openStudio, renameDraft, renamingId, runningSessionIds = [], sbFilter, sbOpen, sbSearch, sessionCtxById, sessionId, sessions, setRenameDraft, setSbFilter, setSbOpen, setSbSearch, SIDEBAR_TOOLS, starredCount, startRenameSession, streaming, toast, toggleStarSession, visibleSessions } = ctx;
+
+  useEffect(() => {
+    if (!confirmDelId) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        confirmDelReqRef.current += 1;
+        setConfirmDelId(null);
+        setConfirmDelChecking(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmDelId]);
+
+  const askInlineDelete = async (s) => {
+    const reqId = ++confirmDelReqRef.current;
+    setConfirmDelId(s.id);
+    setConfirmDelFiles(0);
+    setConfirmDelChecking(true);
+    try {
+      const sb = await api(`/api/sessions/${encodeURIComponent(s.id)}/sandbox`);
+      if (confirmDelReqRef.current !== reqId) return;
+      const cnt = Number(sb?.file_count || 0);
+      setConfirmDelFiles(cnt);
+    } catch {
+      if (confirmDelReqRef.current !== reqId) return;
+      setConfirmDelFiles(0);
+    } finally {
+      if (confirmDelReqRef.current === reqId) setConfirmDelChecking(false);
+    }
+  };
   return (
     <>
       <motion.aside
@@ -24,9 +89,9 @@ export default function ChatSidebar({ ctx }) {
         }}
         className="shrink-0 glass-sidebar border-r border-[var(--border)] flex flex-col overflow-hidden z-20"
       >
-        <div className="h-14 px-3.5 flex items-center justify-between gap-2 shrink-0">
+        <div className="h-[52px] px-3.5 flex items-center justify-between gap-2 shrink-0 border-b border-[var(--border-subtle)]">
           <div className="flex items-center gap-2.5 min-w-0">
-            <MinusLogo size={29} className="rounded-[9px]" />
+            <MinusLogo size={28} className="rounded-[9px]" />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <span className="glass-heading text-[14.5px] font-bold leading-none">
@@ -44,14 +109,14 @@ export default function ChatSidebar({ ctx }) {
           <button
             type="button"
             onClick={() => setSbOpen(false)}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+            className="w-8 h-8 rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
             title="Kenar çubuğunu gizle"
           >
             <PanelLeft className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="px-3 pb-2.5 space-y-2 shrink-0">
+        <div className="px-3 pt-2.5 pb-2.5 space-y-2 shrink-0">
           <button
             type="button"
             onClick={newChat}
@@ -168,8 +233,8 @@ export default function ChatSidebar({ ctx }) {
                           ? `${sCtx}`
                           : "";
                       return (
+                        <React.Fragment key={s.id}>
                         <div
-                          key={s.id}
                           data-session-running={isRunning ? "true" : "false"}
                           onClick={() => {
                             if (!isRenaming) openSession(s.id);
@@ -262,62 +327,136 @@ export default function ChatSidebar({ ctx }) {
                                 </span>
                               ) : isCompletedUnread ? (
                                 <span
-                                  className="inline-flex items-center gap-1 text-[9.5px] font-medium text-[var(--ok)] shrink-0 group-hover:hidden"
+                                  className="inline-flex items-center gap-1 text-[9.5px] font-medium text-[var(--success-text)] shrink-0 group-hover:hidden"
                                   title="Arka plandaki yanıt hazır"
                                 >
-                                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--ok)]" />
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
                                   Hazır
                                 </span>
-                              ) : sCtxLabel ? (
-                                <span
-                                  className="text-[10px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
-                                  title={`Son context: ${sCtx.toLocaleString()} token`}
+                              ) : (() => {
+                                const rel = fmtShortRelTime(s);
+                                return rel.short ? (
+                                  <span
+                                    className="text-[10px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
+                                    title={`Son çalışma: ${rel.full}`}
+                                  >
+                                    {rel.short}
+                                  </span>
+                                ) : null;
+                              })()}
+                              {confirmDelId === s.id ? (
+                                <div
+                                  className="flex items-center gap-1 shrink-0"
+                                  onClick={(e) => e.stopPropagation()}
                                 >
-                                  {sCtxLabel}
-                                </span>
-                              ) : null}
-                              <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleStarSession(s);
-                                  }}
-                                  className={`p-1 rounded-md transition cursor-pointer ${
-                                    s.starred
-                                      ? "text-[var(--warning)] hover:bg-[var(--bg-hover)]"
-                                      : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  }`}
-                                  title={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
-                                >
-                                  <Star className={`w-3.5 h-3.5 ${s.starred ? "fill-current" : ""}`} />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    startRenameSession(s);
-                                  }}
-                                  className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
-                                  title="Yeniden adlandır"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    requestDeleteSession(s);
-                                  }}
-                                  className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-text)] transition cursor-pointer"
-                                  title="Sohbeti sil"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                                  {confirmDelChecking ? (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium text-[var(--text-muted)] bg-[var(--bg-hover)]">
+                                      Kontrol…
+                                    </span>
+                                  ) : confirmDelFiles > 0 ? null : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        confirmDelReqRef.current += 1;
+                                        setConfirmDelId(null);
+                                        deleteSession(s.id, false);
+                                      }}
+                                      className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
+                                    >
+                                      Sil
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      confirmDelReqRef.current += 1;
+                                      setConfirmDelId(null);
+                                      setConfirmDelChecking(false);
+                                    }}
+                                    className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                                  >
+                                    İptal
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleStarSession(s);
+                                    }}
+                                    className={`p-1 rounded-md transition cursor-pointer ${
+                                      s.starred
+                                        ? "text-[var(--warning)] hover:bg-[var(--bg-hover)]"
+                                        : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    }`}
+                                    aria-label={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
+                                  >
+                                    <Star className={`w-3.5 h-3.5 ${s.starred ? "fill-current" : ""}`} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      startRenameSession(s);
+                                    }}
+                                    className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                                    aria-label="Yeniden adlandır"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      askInlineDelete(s);
+                                    }}
+                                    className="p-1 rounded-md text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-text)] transition cursor-pointer"
+                                    aria-label="Sohbeti sil"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              )}
                             </>
                           )}
                         </div>
+                        {confirmDelId === s.id && !confirmDelChecking && confirmDelFiles > 0 && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mx-1.5 mt-0.5 mb-1 px-2 py-1.5 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)]/50 flex flex-col gap-1.5 text-[10.5px]"
+                          >
+                            <span className="text-[var(--text-secondary)] truncate">
+                              Çalışma klasöründe <strong className="text-[var(--text-primary)]">{confirmDelFiles}</strong> dosya var
+                            </span>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  confirmDelReqRef.current += 1;
+                                  setConfirmDelId(null);
+                                  deleteSession(s.id, true);
+                                }}
+                                className="px-2 py-0.5 rounded-full font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
+                              >
+                                Hepsini Sil
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  confirmDelReqRef.current += 1;
+                                  setConfirmDelId(null);
+                                  deleteSession(s.id, false);
+                                }}
+                                className="px-2 py-0.5 rounded-full font-medium bg-[var(--bg-hover)] text-[var(--text-primary)] hover:brightness-105 transition cursor-pointer"
+                              >
+                                Dosyalar Kalsın
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        </React.Fragment>
                       );
                     })}
                   </div>
@@ -334,30 +473,6 @@ export default function ChatSidebar({ ctx }) {
             <span className="font-mono text-[9.5px] opacity-70">Ctrl+K</span>
           </div>
           <div className="rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] p-1 space-y-0.5">
-            <button
-              type="button"
-              onClick={async () => {
-                let target = "calismalar";
-                if (sessionId) {
-                  try {
-                    const sb = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/sandbox`, {
-                      headers: getAuthHeaders(),
-                    }).then((r) => r.json());
-                    if (sb?.exists && sb?.path) target = sb.path;
-                  } catch {}
-                }
-                fetch("/api/reveal-file", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-                  body: JSON.stringify({ path: target }),
-                }).catch(() => {});
-              }}
-              title="Aktif sohbetin sandbox klasörünü (yoksa tüm calismalar/ klasörünü) Explorer'da aç"
-              className="group w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition cursor-pointer"
-            >
-              <FolderOpen className="w-3.5 h-3.5 text-amber-400/80 group-hover:text-amber-300 transition shrink-0" />
-              <span className="flex-1 text-left truncate">Çalışmalar Klasörü</span>
-            </button>
             {SIDEBAR_TOOLS.map((t) => {
               const Icon = t.icon;
               return (

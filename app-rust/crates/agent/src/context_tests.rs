@@ -6,7 +6,12 @@ use serde_json::json;
         let p1 = PrefixStablePrompt::build("Kurallar", "AGENTS", "Çekirdek", "Araçlar", "Dinamik-1", "RAG-1");
         let p2 = PrefixStablePrompt::build("Kurallar", "AGENTS", "Çekirdek", "Araçlar", "Dinamik-2", "RAG-2");
         assert_eq!(p1.system_prefix, p2.system_prefix);
-        assert_ne!(p1.wrap_user_message("Soru 1"), p2.wrap_user_message("Soru 2"));
+        let w1 = p1.wrap_user_message("Soru 1");
+        let w2 = p2.wrap_user_message("Soru 2");
+        assert_ne!(w1, w2);
+        assert!(w1.starts_with("Soru 1"), "Kullanıcı mesajı en başta olmalı");
+        assert!(w1.contains("<sistem_arka_plan_baglami>"));
+        assert!(w1.contains("Dinamik-1"));
     }
 
     #[test]

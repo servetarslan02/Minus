@@ -1,18 +1,18 @@
 ---
 name: ekran-otomasyonu
-description: Windows masaustu uygulamalarini masaustu_kontrol (Terminator Rust MCP) ile hizli ve dogru yonetme rehberi.
+description: Windows masaustu uygulamalarini desktop_control (Terminator Rust MCP) ile hizli ve dogru yonetme rehberi.
 metadata:
   version: "2.0"
 ---
 
-# Masaustu & Ekran Otomasyonu (`masaustu_kontrol` — Terminator MCP)
+# Masaustu & Ekran Otomasyonu (`desktop_control` — Terminator MCP)
 
-> Eski `ekran.*` ve `ekran_ayar` araclari devre disidir. Tum masaustu isleri `masaustu_kontrol` (Terminator Rust UI Automation MCP) ile yapilir.
+> Eski `ekran.*` ve `screen_config` araclari devre disidir. Tum masaustu isleri `desktop_control` (Terminator Rust UI Automation MCP) ile yapilir.
 
 ## Dongu: UI Agacini Oku -> Davran -> Dogrula
 1. **Gozle (Gorselsiz, ~100 ms):**
-   - `masaustu_kontrol({ tool: "get_applications_and_windows_list", args: {} })` ile acik pencereleri ve PID/secicileri listele.
-   - Hedef pencerenin ogelerini okumak icin `masaustu_kontrol({ tool: "get_window_tree", args: { process: "<uygulama>" } })` cagir.
+   - `desktop_control({ tool: "get_applications_and_windows_list", args: {} })` ile acik pencereleri ve PID/secicileri listele.
+   - Hedef pencerenin ogelerini okumak icin `desktop_control({ tool: "get_window_tree", args: { process: "<uygulama>" } })` cagir.
 2. **Davran (UI Secicisi ile):**
    - Uygulama acmak: `open_application` (`{ app_name: "..." }`).
    - Tiklamak: `click_element` (`{ selector: "..." }`) veya `invoke_element` / `activate_element`.

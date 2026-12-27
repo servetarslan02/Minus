@@ -1,4 +1,66 @@
 use super::*;
+/// Strata'nın kendi `serve/web/app.js` (`contextParts`, satır 820–837) formülünün birebir Rust karşılığı.
+pub(super) fn compute_strata_context_fill(m: &Value) -> Option<Value> {
+    let live = m.get("live")?;
+    let eng = m.get("engine")?;
+    let last = m
+        .get("requests")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .or_else(|| m.get("last"));
+
+    let ctx = eng.get("max_context").and_then(|v| v.as_u64()).unwrap_or(0);
+    if ctx == 0 {
+        return None;
+    }
+    let state_str = live.get("state").and_then(|v| v.as_str()).unwrap_or("idle");
+    let mut cached: u64 = 0;
+    let mut reading: u64 = 0;
+    let mut answer: u64 = 0;
+
+    if state_str == "reading" || state_str == "generating" {
+        let p = live.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let reused = live.get("reused").and_then(|v| v.as_u64()).unwrap_or(0);
+        cached = reused.min(p);
+        if state_str == "generating" {
+            reading = p.saturating_sub(cached);
+            answer = live.get("generated").and_then(|v| v.as_u64()).unwrap_or(0);
+        } else {
+            let prompt_read = live.get("prompt_read").and_then(|v| v.as_u64()).unwrap_or(0);
+            reading = prompt_read.saturating_sub(cached).min(p.saturating_sub(cached));
+        }
+    } else if state_str == "idle" {
+        if let Some(l) = last {
+            let eng_gen = eng.get("gen").and_then(|v| v.as_u64());
+            let last_gen = l.get("gen").and_then(|v| v.as_u64());
+            let same_gen = match (eng_gen, last_gen) {
+                (Some(eg), Some(lg)) => eg == lg,
+                _ => true,
+            };
+            if same_gen {
+                let lp = l.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let lo = l.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                cached = lp.saturating_add(lo);
+            }
+        }
+    }
+
+    let used = cached.saturating_add(reading).saturating_add(answer);
+    let free = ctx.saturating_sub(used);
+    let pct = (((used as f64 / ctx as f64).min(1.0)) * 100.0).round() as u64;
+    Some(json!({
+        "source": "strata-metrics",
+        "state": state_str,
+        "max_context": ctx,
+        "used": used,
+        "pct": pct,
+        "cached": cached,
+        "reading": reading,
+        "answer": answer,
+        "free": free
+    }))
+}
+
 pub(super) async fn api_slots(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -31,7 +93,217 @@ pub(super) async fn api_slots(
     .await
     .unwrap_or((false, false, 0));
     if strata_up {
-        if let Some(m) = fetch_strata_monitor_json_fresh(&state.http, strata_port, fresh).await {
+        // Her iki kaynağı paralel çek: 18500/metrics gerçek context_fill verir, 47831/api/monitor kabuk yedeğidir.
+        let (mon_opt, metrics_opt) = tokio::join!(
+            fetch_strata_monitor_json_fresh(&state.http, strata_port, fresh),
+            fetch_strata_metrics_json_fresh(&state.http, fresh),
+        );
+
+        // Gerçek Strata motoru (/metrics) yanıt verdiyse birebir Strata Monitor formülüyle dön.
+        if let Some(m) = metrics_opt {
+            let live = m.get("live").unwrap_or(&Value::Null);
+            let totals = m.get("totals").unwrap_or(&Value::Null);
+            let last = m
+                .get("requests")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+                .or_else(|| m.get("last"))
+                .unwrap_or(&Value::Null);
+
+            let state_str = live.get("state").and_then(|v| v.as_str()).unwrap_or("idle");
+            let phase_str = live.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+            let is_read = state_str == "reading";
+            let is_gen = state_str == "generating" && phase_str != "generating an image";
+            let queued = live.get("queued").and_then(|v| v.as_u64()).unwrap_or(0);
+            let phase = if is_read {
+                "reading"
+            } else if is_gen {
+                "writing"
+            } else {
+                "idle"
+            };
+
+            let last_dec = last
+                .get("output_tokens")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 1)
+                .and_then(|_| {
+                    last.get("decode_tok_s")
+                        .and_then(|v| v.as_f64())
+                        .filter(|&x| x.is_finite() && x > 0.0)
+                });
+            // Tek kaynak kuralı: aktif istekte önceki isteğin veya ömür boyu ortalamanın hızı ASLA gösterilmez.
+            let speed = if is_gen {
+                live.get("tok_s")
+                    .and_then(|v| v.as_f64())
+                    .filter(|&x| x.is_finite() && x > 0.0)
+                    .or_else(|| live.get("tok_s_mean").and_then(|v| v.as_f64()).filter(|&x| x.is_finite() && x > 0.0))
+            } else if is_read {
+                None
+            } else {
+                last_dec
+            }
+            .unwrap_or(0.0);
+
+            let last_pre = strata_prefill_of(last);
+            let prefill = if is_read || is_gen {
+                live.get("prefill_tok_s")
+                    .or_else(|| live.get("prefill_tok_s_mean"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|&x| x.is_finite() && x > 0.0)
+            } else {
+                last_pre
+            }
+            .unwrap_or(0.0);
+
+            let ctx_fill = compute_strata_context_fill(&m);
+            let cf_used = ctx_fill.as_ref().and_then(|c| c.get("used")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cf_cached = ctx_fill.as_ref().and_then(|c| c.get("cached")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cf_reading = ctx_fill.as_ref().and_then(|c| c.get("reading")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cf_answer = ctx_fill.as_ref().and_then(|c| c.get("answer")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let cf_max = ctx_fill.as_ref().and_then(|c| c.get("max_context")).and_then(|v| v.as_u64()).unwrap_or(0);
+
+            let prompt_tokens = if is_read || is_gen {
+                live.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+            } else {
+                last.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+            };
+            let turn_cached = if is_read || is_gen {
+                cf_cached
+            } else {
+                last.get("reused").and_then(|v| v.as_u64()).unwrap_or(0).min(prompt_tokens)
+            };
+            let turn_output = if is_gen {
+                cf_answer
+            } else if is_read {
+                0
+            } else {
+                last.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+            };
+            let cache_hit_pct = if prompt_tokens > 0 {
+                (((turn_cached as f64 / prompt_tokens as f64).min(1.0)) * 100.0).round() as u64
+            } else {
+                0
+            };
+            let prompt_read = live
+                .get("prompt_read")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(cf_cached.saturating_add(cf_reading));
+            let prompt_total = live
+                .get("prompt_total")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(prompt_tokens);
+
+            let t_pt = totals.get("prompt_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t_reused = totals.get("reused").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t_ps = totals.get("prompt_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
+            let t_ot = totals.get("output_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t_ds = totals.get("decode_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
+
+            let max_ctx = if cf_max > 0 { cf_max } else { ctx_size };
+
+            let new_prompt_tokens = prompt_tokens.saturating_sub(turn_cached);
+            let read_done_tokens = if is_read {
+                cf_reading.min(new_prompt_tokens)
+            } else if is_gen {
+                new_prompt_tokens
+            } else {
+                0
+            };
+            let read_remaining_tokens = if is_read {
+                new_prompt_tokens.saturating_sub(read_done_tokens)
+            } else {
+                0
+            };
+            let read_pct = if is_read && new_prompt_tokens > 0 {
+                (((read_done_tokens as f64 / new_prompt_tokens as f64).min(1.0)) * 100.0).round() as u64
+            } else if is_gen {
+                100
+            } else {
+                0
+            };
+            let read_eta_s = if is_read && prefill > 0.0 && read_remaining_tokens > 0 {
+                ((read_remaining_tokens as f64 / prefill) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+
+            return Json(json!({
+                "ok": true,
+                "backend": "strata",
+                "strata_running": true,
+                "llama_running": llama_up,
+                "slots": [],
+                "is_processing": is_read || is_gen || queued > 0,
+                "phase": phase,
+                "n_ctx": max_ctx,
+                "n_past": cf_used,
+                "n_prompt_tokens": prompt_tokens,
+                "n_prompt_tokens_cache": turn_cached,
+                "n_prompt_tokens_processed": prompt_read,
+                "n_decoded": turn_output,
+                "context_fill": ctx_fill,
+                "strata_turn": {
+                    "source": "strata-metrics",
+                    "state": state_str,
+                    "prompt_tokens": prompt_tokens,
+                    "cached_tokens": turn_cached,
+                    "new_prompt_tokens": new_prompt_tokens,
+                    "read_done_tokens": read_done_tokens,
+                    "read_remaining_tokens": read_remaining_tokens,
+                    "read_pct": read_pct,
+                    "read_eta_s": read_eta_s,
+                    "output_tokens": turn_output,
+                    "cache_hit_pct": cache_hit_pct,
+                    "read_tps": prefill,
+                    "write_tps": speed
+                },
+                "metrics": {
+                    "prompt_tokens_total": (t_pt - t_reused).max(0.0),
+                    "prompt_tokens_cached_total": t_reused,
+                    "prompt_seconds_total": t_ps,
+                    "tokens_predicted_total": t_ot,
+                    "tokens_predicted_seconds_total": t_ds
+                },
+                "log_metrics": {
+                    "read_tps": prefill,
+                    "write_tps": speed,
+                    "write_tps_3s": speed,
+                    "n_gen": turn_output
+                },
+                "strata_live": {
+                    "state": state_str,
+                    "tok_s": live.get("tok_s"),
+                    "tok_s_mean": live.get("tok_s_mean"),
+                    "prefill_tok_s_mean": live.get("prefill_tok_s_mean"),
+                    "prompt_tokens": prompt_tokens,
+                    "prompt_done": prompt_read,
+                    "prompt_read": prompt_read,
+                    "prompt_total": prompt_total,
+                    "reused": turn_cached,
+                    "generated": turn_output,
+                    "elapsed_s": live.get("elapsed_s")
+                },
+                "strata_last": {
+                    "id": last.get("id"),
+                    "duration_s": last.get("duration_s"),
+                    "prompt_tokens": last.get("prompt_tokens"),
+                    "reused": last.get("reused"),
+                    "output_tokens": last.get("output_tokens"),
+                    "decode_tok_s": last.get("decode_tok_s"),
+                    "prompt_ms": last.get("prompt_ms"),
+                    "decode_ms": last.get("decode_ms"),
+                    "prefill_tok_s": last_pre,
+                    "hit_rate": last.get("hit_rate")
+                },
+                "active_stream_sessions": active_stream_sessions,
+                "bg_jobs_running": bg_jobs_running,
+                "bg_recall_seq": bg_recall_seq,
+                "bg_jobs": bg_jobs_list
+            }));
+        }
+
+        if let Some(m) = mon_opt {
             let (lm_active, lm_phase, lm_read_tps, lm_write_tps, lm_out_tok, lm_in_tok) = {
                 let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -135,7 +407,6 @@ pub(super) async fn api_slots(
                 .filter(|&x| x > 0)
                 .or_else(|| if is_live_turn { Some(lm_out_tok) } else { last_done.and_then(|r| r.get("tokensOut")).and_then(|v| v.as_u64()) })
                 .unwrap_or(0);
-            // Strata /context/usedTokens toplam bağlamı verir; üstüne generated eklenerek çift sayım yapılmaz.
             let n_past = match context_used {
                 Some(used) => used,
                 None => prompt_total.saturating_add(generated),
@@ -147,8 +418,6 @@ pub(super) async fn api_slots(
             let model_ctx = fetch_strata_loaded_ctx(&state.http, strata_port)
                 .await
                 .unwrap_or(0);
-            // Strata /v1/models (`meta.n_ctx` / `context_length`) gerçek yüklü bağlamı (ör. 262144) verir;
-            // /api/monitor boşta 32768'e düşebildiği için daha büyük/gerçek değeri tercih et.
             let max_ctx = if model_ctx > 0 {
                 model_ctx.max(mon_ctx)
             } else if mon_ctx > 0 {
@@ -157,7 +426,7 @@ pub(super) async fn api_slots(
                 ctx_size
             };
 
-            let mut cached_tokens = m
+            let cached_tokens = m
                 .pointer("/prompt/cached")
                 .or_else(|| m.pointer("/prompt/reused"))
                 .or_else(|| m.pointer("/context/cachedTokens"))
@@ -171,27 +440,6 @@ pub(super) async fn api_slots(
             let mut hit_rate = last_done
                 .and_then(|r| r.get("hitRate").or_else(|| r.get("hit_rate")))
                 .and_then(|v| v.as_f64());
-
-            if cached_tokens == 0 || hit_rate.is_none() {
-                if let Some(sm) = fetch_strata_metrics_json_fresh(&state.http, false).await {
-                    let sm_live = sm.get("live").unwrap_or(&Value::Null);
-                    let sm_last = sm
-                        .get("last")
-                        .or_else(|| sm.get("requests").and_then(|r| r.as_array()).and_then(|a| a.first()))
-                        .unwrap_or(&Value::Null);
-                    if cached_tokens == 0 {
-                        cached_tokens = sm_live
-                            .get("reused")
-                            .and_then(|v| v.as_u64())
-                            .filter(|&x| x > 0)
-                            .or_else(|| sm_last.get("reused").and_then(|v| v.as_u64()))
-                            .unwrap_or(0);
-                    }
-                    if hit_rate.is_none() {
-                        hit_rate = sm_last.get("hit_rate").and_then(|v| v.as_f64());
-                    }
-                }
-            }
             if hit_rate.is_none() && prompt_total > 0 && cached_tokens > 0 {
                 hit_rate = Some((cached_tokens as f64 / prompt_total as f64).min(1.0));
             }
@@ -235,158 +483,6 @@ pub(super) async fn api_slots(
                     "output_tokens": last_done.and_then(|r| r.get("tokensOut")),
                     "decode_tok_s": last_write,
                     "prefill_tok_s": last_read
-                },
-                "active_stream_sessions": active_stream_sessions,
-                "bg_jobs_running": bg_jobs_running,
-                "bg_recall_seq": bg_recall_seq,
-                "bg_jobs": bg_jobs_list
-            }));
-        }
-
-        if let Some(m) = fetch_strata_metrics_json_fresh(&state.http, fresh).await {
-            let live = m.get("live").unwrap_or(&Value::Null);
-            let totals = m.get("totals").unwrap_or(&Value::Null);
-            let last = m
-                .get("last")
-                .or_else(|| m.get("requests").and_then(|r| r.as_array()).and_then(|a| a.first()))
-                .unwrap_or(&Value::Null);
-
-            let state_str = live.get("state").and_then(|v| v.as_str()).unwrap_or("idle");
-            let phase_str = live.get("phase").and_then(|v| v.as_str()).unwrap_or("");
-            let is_read = state_str == "reading";
-            let is_gen = state_str == "generating" && phase_str != "generating an image";
-            let queued = live.get("queued").and_then(|v| v.as_u64()).unwrap_or(0);
-            let phase = if is_read {
-                "reading"
-            } else if is_gen {
-                "writing"
-            } else {
-                "idle"
-            };
-
-            let totals_avg = (|| {
-                let ot = totals.get("output_tokens").and_then(|v| v.as_f64())?;
-                let dm = totals.get("decode_ms").and_then(|v| v.as_f64())?;
-                let reqs = totals.get("requests").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                if dm > 0.0 && ot > reqs.max(1.0) {
-                    Some(ot * 1000.0 / dm)
-                } else {
-                    None
-                }
-            })();
-            let last_dec = last
-                .get("decode_tok_s")
-                .and_then(|v| v.as_f64())
-                .filter(|&x| x.is_finite() && x > 0.0);
-            let speed = if is_gen {
-                live.get("tok_s")
-                    .and_then(|v| v.as_f64())
-                    .filter(|&x| x.is_finite() && x > 0.0)
-                    .or_else(|| live.get("tok_s_mean").and_then(|v| v.as_f64()).filter(|&x| x.is_finite() && x > 0.0))
-                    .or(last_dec)
-                    .or(totals_avg)
-            } else {
-                last_dec.or(totals_avg)
-            }
-            .unwrap_or(0.0);
-
-            let totals_pre = strata_prefill_of(totals);
-            let last_pre = strata_prefill_of(last);
-            let prefill = if is_read || is_gen {
-                live.get("prefill_tok_s")
-                    .or_else(|| live.get("prefill_tok_s_mean"))
-                    .and_then(|v| v.as_f64())
-                    .filter(|&x| x.is_finite() && x > 0.0)
-                    .or(last_pre)
-                    .or(totals_pre)
-            } else {
-                last_pre.or(totals_pre)
-            }
-            .unwrap_or(0.0);
-
-            let prompt_tokens = live
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .or_else(|| last.get("prompt_tokens").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-            let reused = live
-                .get("reused")
-                .and_then(|v| v.as_u64())
-                .or_else(|| last.get("reused").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-            let prompt_read = live
-                .get("prompt_read")
-                .and_then(|v| v.as_u64())
-                .or_else(|| last.get("prompt_read").and_then(|v| v.as_u64()))
-                .unwrap_or(prompt_tokens.saturating_sub(reused));
-            let generated = live
-                .get("generated")
-                .and_then(|v| v.as_u64())
-                .or_else(|| last.get("output_tokens").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-
-            let t_pt = totals.get("prompt_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let t_reused = totals.get("reused").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let t_ps = totals.get("prompt_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-            let t_ot = totals.get("output_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let t_ds = totals.get("decode_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-
-            let max_ctx = m
-                .pointer("/engine/max_context")
-                .and_then(|v| v.as_u64())
-                .filter(|&c| c > 0)
-                .unwrap_or(ctx_size);
-
-            return Json(json!({
-                "ok": true,
-                "backend": "strata",
-                "strata_running": true,
-                "llama_running": llama_up,
-                "slots": [],
-                "is_processing": is_read || is_gen || queued > 0,
-                "phase": phase,
-                "n_ctx": max_ctx,
-                "n_past": prompt_tokens.saturating_add(generated),
-                "n_prompt_tokens": prompt_tokens,
-                "n_prompt_tokens_cache": reused,
-                "n_prompt_tokens_processed": prompt_read,
-                "n_decoded": generated,
-                "metrics": {
-                    "prompt_tokens_total": (t_pt - t_reused).max(0.0),
-                    "prompt_tokens_cached_total": t_reused,
-                    "prompt_seconds_total": t_ps,
-                    "tokens_predicted_total": t_ot,
-                    "tokens_predicted_seconds_total": t_ds
-                },
-                "log_metrics": {
-                    "read_tps": prefill,
-                    "write_tps": speed,
-                    "write_tps_3s": speed,
-                    "n_gen": generated
-                },
-                "strata_live": {
-                    "state": state_str,
-                    "tok_s": live.get("tok_s"),
-                    "tok_s_mean": live.get("tok_s_mean"),
-                    "prefill_tok_s_mean": live.get("prefill_tok_s_mean"),
-                    "prompt_tokens": prompt_tokens,
-                    "prompt_read": prompt_read,
-                    "prompt_total": live.get("prompt_total"),
-                    "reused": reused,
-                    "generated": generated,
-                    "elapsed_s": live.get("elapsed_s")
-                },
-                "strata_last": {
-                    "id": last.get("id"),
-                    "duration_s": last.get("duration_s"),
-                    "prompt_tokens": last.get("prompt_tokens"),
-                    "reused": last.get("reused"),
-                    "output_tokens": last.get("output_tokens"),
-                    "decode_tok_s": last.get("decode_tok_s"),
-                    "prompt_ms": last.get("prompt_ms"),
-                    "decode_ms": last.get("decode_ms"),
-                    "prefill_tok_s": last_pre,
-                    "hit_rate": last.get("hit_rate")
                 },
                 "active_stream_sessions": active_stream_sessions,
                 "bg_jobs_running": bg_jobs_running,

@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Activity, Check, Copy, ListTodo, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { EFFORT_OPTIONS } from "./ContextRing.jsx";
+import { formatDuration } from "../../utils/chatHelpers.js";
 export function EffortToggle({ value, onChange, disabled }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -178,11 +179,11 @@ export function EffortToggle({ value, onChange, disabled }) {
 export function LiveElapsed({ startTs }) {
   const [, tick] = useState(0);
   useEffect(() => {
-    const iv = setInterval(() => tick((n) => n + 1), 250);
+    const iv = setInterval(() => tick((n) => n + 1), 1000);
     return () => clearInterval(iv);
   }, []);
-  const elapsed = (Date.now() - (startTs || Date.now())) / 1000;
-  return <span>{elapsed.toFixed(1)}sn</span>;
+  const elapsedMs = Math.max(0, Date.now() - (startTs || Date.now()));
+  return <span>{formatDuration(elapsedMs, { showZero: true })}</span>;
 }
 
 export function CopyBtn({ text }) {
@@ -229,26 +230,32 @@ export function AutoScrollPane({ as: Tag = "div", contentKey, className = "", ch
   const paneRef = useRef(null);
   const stickRef = useRef(true);
   const lastTopRef = useRef(0);
+  const lockUntilRef = useRef(0);
 
   const handleScroll = () => {
     const el = paneRef.current;
     if (!el) return;
+    const now = Date.now();
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (el.scrollTop < lastTopRef.current - 2) {
+    if (el.scrollTop < lastTopRef.current - 1) {
       stickRef.current = false;
-    } else if (dist < 24) {
+      lockUntilRef.current = now + 280;
+    } else if (el.scrollTop > lastTopRef.current + 1 && dist <= 12 && now >= lockUntilRef.current) {
       stickRef.current = true;
     }
     lastTopRef.current = el.scrollTop;
   };
 
   const handleWheel = (e) => {
-    if (e.deltaY < 0) stickRef.current = false;
+    if (e.deltaY < 0) {
+      stickRef.current = false;
+      lockUntilRef.current = Date.now() + 280;
+    }
   };
 
   useEffect(() => {
     const el = paneRef.current;
-    if (el && stickRef.current) {
+    if (el && stickRef.current && Date.now() >= lockUntilRef.current) {
       el.scrollTop = el.scrollHeight;
       lastTopRef.current = el.scrollTop;
     }

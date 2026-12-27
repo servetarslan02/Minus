@@ -25,6 +25,15 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
       .catch(() => {});
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const options = [
@@ -77,23 +86,24 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
 
   return (
     <div
-      className="fixed inset-0 z-[90] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-[90] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
       data-testid="compare-modal"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[1060px] max-h-[88vh] rounded-3xl border border-white/[0.1] bg-gradient-to-b from-[#10172a]/98 to-[#090d19]/98 backdrop-blur-2xl flex flex-col overflow-hidden shadow-[0_24px_80px_rgba(0,0,0,0.65)]">
-        <div className="px-5 py-3.5 border-b border-white/[0.07] bg-white/[0.02] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300">
+      <div className="glass-panel w-full max-w-[1040px] max-h-[88vh] rounded-3xl border border-[var(--border)] bg-[var(--bg-canvas)] flex flex-col overflow-hidden">
+        {/* Başlık — sol ikon (32px) ve sağ kapatma butonu (32px) tam simetrik, 20px yatay hiza */}
+        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
               <Columns2 className="w-4 h-4" />
             </div>
-            <div>
-              <div className="text-[13.5px] font-semibold text-slate-100 leading-tight">
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] leading-tight truncate">
                 Yan Yana Model Karşılaştırma (Arena)
               </div>
-              <div className="text-[10.5px] text-slate-400">
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5 truncate">
                 Aynı istemi yerel ve bulut modellere paralel gönderip kıyasla
               </div>
             </div>
@@ -101,32 +111,38 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl hover:bg-white/[0.08] text-slate-400 hover:text-white inline-flex items-center justify-center cursor-pointer transition"
+            className="w-8 h-8 rounded-xl hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition shrink-0"
+            title="Kapat (Esc)"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 border-b border-white/[0.06] bg-white/[0.015] space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="flex flex-col gap-1 text-xs">
-              <span className="font-mono text-[10px] uppercase tracking-wider text-sky-300/80">Model A</span>
+        {/* Kontrol Alanı — 20px yatay hiza, eşit 2 sütunlu model seçici */}
+        <div className="px-5 py-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 space-y-3 shrink-0">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <label className="flex flex-col gap-1.5 min-w-0">
+              <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[var(--info-text)]">
+                Model A
+              </span>
               <select
                 value={targetA}
                 onChange={(e) => setTargetA(e.target.value)}
-                className="h-9 px-3 rounded-xl bg-[#0a0f1d] border border-white/[0.1] focus:border-sky-400/50 text-xs text-slate-100 focus:outline-none transition"
+                className="ui-input h-9 px-3 rounded-xl text-[12.5px] text-[var(--text-primary)] focus:outline-none transition"
               >
                 {options.map((o) => (
                   <option key={o.value} value={o.value}>{o.label}</option>
                 ))}
               </select>
             </label>
-            <label className="flex flex-col gap-1 text-xs">
-              <span className="font-mono text-[10px] uppercase tracking-wider text-violet-300/80">Model B</span>
+            <label className="flex flex-col gap-1.5 min-w-0">
+              <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[var(--accent-text)]">
+                Model B
+              </span>
               <select
                 value={targetB}
                 onChange={(e) => setTargetB(e.target.value)}
-                className="h-9 px-3 rounded-xl bg-[#0a0f1d] border border-white/[0.1] focus:border-violet-400/50 text-xs text-slate-100 focus:outline-none transition"
+                className="ui-input h-9 px-3 rounded-xl text-[12.5px] text-[var(--text-primary)] focus:outline-none transition"
               >
                 {options.map((o) => (
                   <option key={o.value} value={o.value}>{o.label}</option>
@@ -134,7 +150,7 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
               </select>
             </label>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <input
               type="text"
               value={prompt}
@@ -146,7 +162,7 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
                 }
               }}
               placeholder="İki modele aynı anda göndermek istediğin istemi yaz…"
-              className="flex-1 h-10 px-3.5 rounded-xl bg-[#0a0f1d] border border-white/[0.1] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400/60 transition"
+              className="ui-input flex-1 h-10 px-3.5 rounded-xl text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none transition"
               data-testid="compare-prompt-input"
             />
             <button
@@ -154,44 +170,61 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
               disabled={running || !prompt.trim()}
               onClick={runCompare}
               data-testid="compare-run-btn"
-              className="h-10 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer shadow-[0_6px_20px_-6px_rgba(56,189,248,0.6)] transition"
+              style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
+              className="h-10 px-4 rounded-xl hover:brightness-110 text-[12.5px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer shrink-0 transition"
             >
               {running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
               <span>Karşılaştır</span>
             </button>
           </div>
-          {error && <div className="text-xs text-rose-400 font-mono">{error}</div>}
+          {error && (
+            <div className="text-[11.5px] font-mono text-[var(--danger-text)] bg-[var(--danger-soft)] border border-[var(--danger-border)] px-3 py-2 rounded-xl">
+              {error}
+            </div>
+          )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* Sonuç Alanı — 20px yatay hiza, eşit 2 kolonlu kart ızgarası */}
+        <div className="flex-1 overflow-y-auto p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
           {results.length === 0 ? (
-            <div className="md:col-span-2 py-14 text-center text-xs text-slate-400 flex flex-col items-center gap-2.5">
-              <div className="w-10 h-10 rounded-2xl bg-sky-500/10 border border-sky-400/20 flex items-center justify-center text-sky-300">
+            <div className="md:col-span-2 py-14 text-center flex flex-col items-center justify-center gap-2.5">
+              <div className="w-11 h-11 rounded-2xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)]">
                 <Sparkles className="w-5 h-5" />
               </div>
-              <span>İstemini yazıp Karşılaştır&apos;a tıkladığında iki modelin yanıtı burada yan yana görünür.</span>
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                Paralel kıyaslamaya hazır
+              </div>
+              <div className="text-[11.5px] text-[var(--text-muted)] max-w-[420px]">
+                İstemini yazıp Karşılaştır&apos;a tıkladığında iki modelin yanıtı burada eşit sütunlarda yan yana görünür.
+              </div>
             </div>
           ) : (
             results.map((r, ri) => (
               <div
                 key={r.id}
                 data-testid={`compare-card-${r.id}`}
-                className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-4 flex flex-col gap-3 shadow-inner"
+                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3 min-w-0"
               >
-                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.07] text-xs font-mono">
-                  <span className={`font-semibold truncate ${ri === 0 ? "text-sky-300" : "text-violet-300"}`}>
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border-subtle)] text-xs font-mono">
+                  <span className={`font-semibold truncate ${ri === 0 ? "text-[var(--info-text)]" : "text-[var(--accent-text)]"}`}>
                     {r.label}
                   </span>
-                  <span className="px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/[0.07] text-[10px] text-slate-300 shrink-0">
+                  <span
+                    className={`px-2 py-0.5 rounded-lg border text-[10.5px] tabular shrink-0 ${
+                      r.ok
+                        ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success-text)]"
+                        : "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger-text)]"
+                    }`}
+                  >
                     {r.ms} ms · {r.ok ? "OK" : "Hata"}
                   </span>
                 </div>
                 {r.ok ? (
-                  <div className="text-xs leading-relaxed text-slate-200">
+                  <div className="text-[13px] leading-relaxed text-[var(--text-primary)] min-w-0">
                     <MarkdownBlock content={r.text || "(boş yanıt)"} theme={theme} />
                   </div>
                 ) : (
-                  <div className="text-xs font-mono text-rose-300 whitespace-pre-wrap">{r.error}</div>
+                  <div className="text-xs font-mono text-[var(--danger-text)] whitespace-pre-wrap">{r.error}</div>
                 )}
               </div>
             ))

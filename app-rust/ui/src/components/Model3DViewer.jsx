@@ -322,9 +322,9 @@ export default function Model3DViewer({
         <div className="flex items-center gap-2 min-w-0">
           <Box className="w-3.5 h-3.5 text-sky-400 shrink-0" />
           <span className="font-mono font-semibold text-sky-300 uppercase shrink-0">.{ext}</span>
-          <span className="truncate text-[var(--text-secondary)] font-mono max-w-[160px]">{fileName}</span>
+          <span className="truncate text-slate-200 font-mono max-w-[160px]">{fileName}</span>
           {stats.tris > 0 && (
-            <span className="text-[10px] text-[var(--text-muted)] font-mono hidden sm:inline">
+            <span className="text-[10px] text-slate-400 font-mono hidden sm:inline">
               {stats.meshes} mesh · {stats.tris.toLocaleString()} üçgen
             </span>
           )}
@@ -371,7 +371,7 @@ export default function Model3DViewer({
             className={`px-2 py-1 rounded-lg border text-[10.5px] inline-flex items-center gap-1 cursor-pointer transition ${
               autoRotate
                 ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
-                : "border-white/10 bg-white/5 text-[var(--text-secondary)]"
+                : "border-white/10 bg-white/5 text-slate-300 hover:text-white"
             }`}
             title="Otomatik döndürme"
           >
@@ -383,7 +383,7 @@ export default function Model3DViewer({
             className={`px-2 py-1 rounded-lg border text-[10.5px] inline-flex items-center gap-1 cursor-pointer transition ${
               wireframe
                 ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                : "border-white/10 bg-white/5 text-[var(--text-secondary)]"
+                : "border-white/10 bg-white/5 text-slate-300 hover:text-white"
             }`}
             title="Tel kafes görünümü"
           >
@@ -392,7 +392,7 @@ export default function Model3DViewer({
           <button
             type="button"
             onClick={handleReset}
-            className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white cursor-pointer"
+            className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-slate-300 hover:text-white cursor-pointer"
             title="Kamerayı sıfırla"
           >
             <RotateCcw className="w-3 h-3" />
@@ -401,7 +401,7 @@ export default function Model3DViewer({
             <button
               type="button"
               onClick={handleRevealInFolder}
-              className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white cursor-pointer"
+              className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-slate-300 hover:text-white cursor-pointer"
               title="Klasörde göster"
             >
               <FolderOpen className="w-3 h-3" />
@@ -411,7 +411,7 @@ export default function Model3DViewer({
             <button
               type="button"
               onClick={onOpenInBrowser}
-              className="px-2 py-1 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+              className="px-2 py-1 rounded-lg border border-white/10 bg-white/5 text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
               title="Sağdaki tarayıcıda aç"
             >
               <ExternalLink className="w-3 h-3" /> Tarayıcı
@@ -421,7 +421,7 @@ export default function Model3DViewer({
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-[var(--text-secondary)] hover:text-white cursor-pointer"
+              className="p-1.5 rounded-lg border border-white/10 bg-white/5 text-slate-300 hover:text-white cursor-pointer"
               title={expanded ? "Küçült" : "Tam ekran"}
             >
               {expanded ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}

@@ -168,15 +168,27 @@ pub fn query_memory_edges(
         return Vec::new();
     }
     const STOPWORDS: &[&str] = &[
-        "bir", "ve", "bu", "için", "icin", "ile", "olan", "var", "nasıl", "nasil",
-        "nedir", "daha", "çok", "cok", "gibi", "ama", "fakat", "the", "and", "for",
-        "with", "that", "this",
+        "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "su", "şunu", "sunu",
+        "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu", "olur", "olsun",
+        "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye",
+        "nerede", "kim", "kimi", "kaç", "kac", "daha", "çok", "cok", "gibi", "kadar",
+        "ama", "fakat", "lakin", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
+        "sen", "ben", "biz", "siz", "senin", "benim", "bizim", "sizin", "dedim", "dedin",
+        "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once", "sonra", "değil",
+        "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim", "aradın", "aradin",
+        "kafan", "gitti", "puan", "puanla", "verirsin", "hakkında", "hakkinda", "ilgili",
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "you", "your", "what", "how", "why", "who", "can", "not",
     ];
-    let tokens: Vec<String> = normalize_tr_lower(query)
+    let query_trimmed = query.trim();
+    let tokens: Vec<String> = normalize_tr_lower(query_trimmed)
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(w))
+        .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(w))
         .map(ToString::to_string)
         .collect();
+    if !query_trimmed.is_empty() && tokens.is_empty() {
+        return Vec::new();
+    }
     let sql = if include_history {
         "SELECT id, subject, predicate, object, norm_subject, norm_predicate, norm_object, confidence, status, valid_from, valid_until
          FROM memory_edges ORDER BY id DESC LIMIT 300"
@@ -216,7 +228,7 @@ pub fn query_memory_edges(
             for t in &tokens {
                 if ns == *t || np == *t || no == *t {
                     score += 3.0;
-                } else if ns.contains(t) || np.contains(t) || no.contains(t) {
+                } else if t.chars().count() >= 4 && (ns.contains(t) || np.contains(t) || no.contains(t)) {
                     score += 1.5;
                 }
             }

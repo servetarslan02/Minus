@@ -244,7 +244,13 @@ pub(super) async fn api_models_configure(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let id = body
+        .get("id")
+        .or_else(|| body.get("model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let mmproj = body.get("mmproj").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let activate = body.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -326,14 +332,91 @@ pub(super) async fn api_models_configure(
     let mut load_triggered = false;
     let mut load_error: Option<String> = None;
 
-    if activate && !id.is_empty() && is_strata_id {
-        let st = state.clone();
-        let _ = tokio::task::spawn_blocking(move || stop_llama_server(&st)).await;
-        if port_open(state.paths.strata_port) {
-            load_triggered = true;
-            load_ok = true;
-        } else {
-            load_error = Some("Strata (:47831) kapalı. Önce Strata sunucusunu başlatın.".to_string());
+    let mut strata_note: Option<String> = None;
+    let mut strata_cfg_updated: Option<Value> = None;
+    if !id.is_empty() && is_strata_id {
+        let explicit_cfg = get_str_field("strata_config_path")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        let resolved_cfg = explicit_cfg.or_else(|| {
+            find_strata_config_for_model(&id)
+                .and_then(|v| v.get("config_path").and_then(|x| x.as_str()).map(PathBuf::from))
+        });
+
+        if let Some(ref cfg_p) = resolved_cfg {
+            match update_strata_native_config(cfg_p, &body) {
+                Ok(updated) => {
+                    strata_cfg_updated = Some(updated);
+                }
+                Err(e) => {
+                    load_error = Some(e);
+                }
+            }
+        }
+
+        let restart_strata = body
+            .get("restart_strata")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if activate || restart_strata {
+            let st_stop = state.clone();
+            let _ = tokio::task::spawn_blocking(move || stop_llama_server(&st_stop)).await;
+            let cfg_str = resolved_cfg.as_ref().map(|p| p.to_string_lossy().to_string());
+            let strata_is_up = port_open(state.paths.strata_port);
+            let managed = is_strata_managed_by_minus(&state);
+
+            if !strata_is_up {
+                let st_start = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    start_strata_server(&st_start, cfg_str.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+                if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    started_server = true;
+                    load_triggered = true;
+                    load_ok = true;
+                    strata_note = res
+                        .get("output")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| Some("Strata motoru Minus tarafından başlatıldı.".to_string()));
+                } else {
+                    load_error = res
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| Some("Strata headless motoru başlatılamadı.".to_string()));
+                }
+            } else if restart_strata && managed {
+                let st_re = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _ = stop_strata_server(&st_re);
+                    std::thread::sleep(Duration::from_millis(500));
+                    start_strata_server(&st_re, cfg_str.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+                if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    started_server = true;
+                    load_triggered = true;
+                    load_ok = true;
+                    strata_note = Some("Strata ayarları kaydedildi ve motor Minus tarafından yeniden başlatıldı.".to_string());
+                } else {
+                    load_error = res.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+                }
+            } else {
+                load_triggered = true;
+                load_ok = true;
+                strata_note = Some(if managed {
+                    "Strata ayarları kaydedildi. Motor değişikliğinin uygulanması için Strata'yı yeniden başlatabilirsiniz.".to_string()
+                } else {
+                    "Strata ayarları doğrudan yapılandırmaya kaydedildi (harici Strata yeniden başlatıldığında geçerli olur).".to_string()
+                });
+            }
+        } else if strata_cfg_updated.is_some() {
+            strata_note = Some("Strata yapılandırması doğrudan güncellendi.".to_string());
         }
     }
 
@@ -412,14 +495,270 @@ pub(super) async fn api_models_configure(
         "load_error": load_error,
         "llama_running": port_open(state.paths.llama_port),
         "strata_running": port_open(state.paths.strata_port),
+        "strata_managed": is_strata_managed_by_minus(&state),
+        "strata_config": strata_cfg_updated,
         "agent_restarted": false,
-        "note": if is_strata_id {
-            Value::String("Strata ayarları doğrudan Strata uygulaması üzerinden yönetilir; modeller.ini dosyasına yazılmadı.".to_string())
-        } else {
-            Value::Null
-        },
+        "note": strata_note.map(Value::String).unwrap_or(Value::Null),
         "error": load_error
     }))
+}
+
+pub(super) async fn api_strata_server(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("start");
+    let config_path = body
+        .get("config_path")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            if !m.is_empty() {
+                find_strata_config_for_model(m)
+                    .and_then(|v| v.get("config_path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            } else {
+                None
+            }
+        });
+
+    match action {
+        "start" => {
+            let st = state.clone();
+            let res = tokio::task::spawn_blocking(move || start_strata_server(&st, config_path.as_deref()))
+                .await
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            Json(res)
+        }
+        "stop" => {
+            let st = state.clone();
+            let res = tokio::task::spawn_blocking(move || stop_strata_server(&st))
+                .await
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            Json(res)
+        }
+        "restart" => {
+            let st = state.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let stop_res = stop_strata_server(&st);
+                if stop_res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    return stop_res;
+                }
+                std::thread::sleep(Duration::from_millis(600));
+                start_strata_server(&st, config_path.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            Json(res)
+        }
+        _ => Json(json!({ "ok": false, "error": format!("Bilinmeyen Strata action: {action}") })),
+    }
+}
+
+pub(super) async fn api_strata_scan(Json(body): Json<Value>) -> Json<Value> {
+    let target = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let res = tokio::task::spawn_blocking(move || scan_strata_model_path(&target))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub(super) async fn api_strata_adopt(Json(body): Json<Value>) -> Json<Value> {
+    let res = tokio::task::spawn_blocking(move || adopt_strata_model_profile(&body))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub(super) async fn api_strata_profile_delete(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_path = body
+        .get("config_path")
+        .or_else(|| body.get("path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw_path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "config_path gerekli." })),
+        )
+            .into_response();
+    }
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || delete_strata_profile(&st, Path::new(&raw_path)))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mut res = tokio::task::spawn_blocking(check_strata_updates)
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "has_update": false, "error": e.to_string() }));
+
+    // Best-effort: GitHub releases/latest üzerinden kısa sürüm notlarını ekle (çevrimdışıysa sessizce geç)
+    if let Ok(resp) = state
+        .http
+        .get("https://api.github.com/repos/Niko1221/Strata/releases/latest")
+        .header("User-Agent", "Minus-App")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(rel) = resp.json::<Value>().await {
+                if let Some(obj) = res.as_object_mut() {
+                    if let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) {
+                        obj.insert("release_tag".into(), json!(tag));
+                    }
+                    if let Some(url) = rel.get("html_url").and_then(|v| v.as_str()) {
+                        obj.insert("release_url".into(), json!(url));
+                    }
+                    if let Some(body) = rel.get("body").and_then(|v| v.as_str()) {
+                        let short: Vec<String> = body
+                            .lines()
+                            .map(|l| l.trim())
+                            .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
+                            .take(4)
+                            .map(|l| {
+                                let clean = l.trim_start_matches(['#', '-', '*', ' ']).trim();
+                                if clean.chars().count() > 140 {
+                                    format!("{}…", clean.chars().take(139).collect::<String>())
+                                } else {
+                                    clean.to_string()
+                                }
+                            })
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        if !short.is_empty() {
+                            obj.insert("release_notes".into(), json!(short));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Json(res)
+}
+
+pub(super) async fn api_strata_update(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let action = body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("update")
+        .to_string();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || match action.as_str() {
+        "rollback" => rollback_strata_engine(&st),
+        "update" => apply_strata_update(&st),
+        other => json!({ "ok": false, "error": format!("Bilinmeyen Strata update action: {other}") }),
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
+}
+
+pub(super) async fn api_dialog_pick(Json(body): Json<Value>) -> Json<Value> {
+    let mode = body
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("folder")
+        .trim()
+        .to_ascii_lowercase();
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if mode == "file" {
+            "Dosya Seç"
+        } else {
+            "Model Klasörü Seç"
+        })
+        .replace('\'', "''");
+    let filter = body
+        .get("filter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Model dosyaları (*.gguf;*.strata;*.safetensors;*.bin)|*.gguf;*.strata;*.safetensors;*.bin|Tüm dosyalar (*.*)|*.*")
+        .replace('\'', "''");
+    let initial = body
+        .get("initial_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .replace('\'', "''");
+
+    let res = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let script = if mode == "file" {
+                format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; \
+                     $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost=$true;Opacity=0;ShowInTaskbar=$false;Width=1;Height=1}}; \
+                     $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+                     $dlg.Title = '{title}'; \
+                     $dlg.Filter = '{filter}'; \
+                     $init = '{initial}'; if ($init -and (Test-Path $init)) {{ if (Test-Path $init -PathType Container) {{ $dlg.InitialDirectory = $init }} else {{ $dlg.InitialDirectory = Split-Path -Parent $init }} }}; \
+                     $owner.Show(); $owner.Activate(); \
+                     $r = $dlg.ShowDialog($owner); $owner.Close(); $owner.Dispose(); \
+                     if ($r -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dlg.FileName) }}"
+                )
+            } else {
+                format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; \
+                     $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost=$true;Opacity=0;ShowInTaskbar=$false;Width=1;Height=1}}; \
+                     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                     $dlg.Description = '{title}'; \
+                     $dlg.ShowNewFolderButton = $false; \
+                     $init = '{initial}'; if ($init -and (Test-Path $init -PathType Container)) {{ $dlg.SelectedPath = $init }}; \
+                     $owner.Show(); $owner.Activate(); \
+                     $r = $dlg.ShowDialog($owner); $owner.Close(); $owner.Dispose(); \
+                     if ($r -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dlg.SelectedPath) }}"
+                )
+            };
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-Sta", "-ExecutionPolicy", "Bypass", "-Command", &script])
+                .creation_flags(0x0800_0000);
+            match cmd.output() {
+                Ok(out) => {
+                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if chosen.is_empty() {
+                        json!({ "ok": true, "cancelled": true, "path": "" })
+                    } else {
+                        json!({ "ok": true, "cancelled": false, "path": chosen })
+                    }
+                }
+                Err(e) => json!({ "ok": false, "error": format!("Dosya/klasör seçici açılamadı: {e}") }),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, title, filter, initial);
+            json!({ "ok": false, "error": "Yerel dosya seçici yalnızca Windows'ta desteklenir." })
+        }
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
 }
 
 pub(super) async fn api_gemini_control(Json(_body): Json<Value>) -> Json<Value> {

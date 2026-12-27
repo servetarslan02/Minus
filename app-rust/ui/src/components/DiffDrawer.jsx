@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { CheckCircle2, FileCode2, FolderOpen, Loader2, Undo2, X } from "lucide-react";
+import { Highlight } from "prism-react-renderer";
 import { api, getAuthHeaders } from "../api.js";
+import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
 
 /** Basit LCS tabanlı satır satır diff (önce -> sonra) */
 function computeLineDiff(beforeText, afterText) {
@@ -56,6 +58,7 @@ export default function DiffDrawer({
   onClose,
   revertedPaths,
   onMarkReverted,
+  theme = "dark",
   toast,
 }) {
   const [loading, setLoading] = useState(true);
@@ -92,6 +95,15 @@ export default function DiffDrawer({
 
   const diffRows = useMemo(() => {
     if (!data) return [];
+    // Bu oturumda sıfırdan oluşturulan dosya: tüm güncel satırlar eklenen (+) olarak tutarlı görünür
+    if (file?.createdInSession && data.after) {
+      return data.after.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").map((text, i) => ({
+        type: "add",
+        oldLine: null,
+        newLine: i + 1,
+        text,
+      }));
+    }
     if (data.has_snapshot) {
       return computeLineDiff(data.before, data.after);
     }
@@ -103,8 +115,8 @@ export default function DiffDrawer({
       });
     }
     return (data.after || "").replace(/\r\n/g, "\n").split("\n").map((text, i) => ({
-      type: "ctx",
-      oldLine: i + 1,
+      type: "add",
+      oldLine: null,
       newLine: i + 1,
       text,
     }));
@@ -113,11 +125,32 @@ export default function DiffDrawer({
   const stats = useMemo(() => {
     let add = 0;
     let del = 0;
+    let firstChanged = null;
+    let lastChanged = null;
     for (const r of diffRows) {
-      if (r.type === "add") add++;
-      else if (r.type === "del") del++;
+      if (r.type === "add") {
+        add++;
+        const ln = r.newLine ?? r.oldLine;
+        if (ln != null) {
+          if (firstChanged === null) firstChanged = ln;
+          lastChanged = ln;
+        }
+      } else if (r.type === "del") {
+        del++;
+        const ln = r.oldLine ?? r.newLine;
+        if (ln != null) {
+          if (firstChanged === null) firstChanged = ln;
+          lastChanged = ln;
+        }
+      }
     }
-    return { add, del };
+    const rangeLabel =
+      firstChanged !== null
+        ? firstChanged === lastChanged
+          ? `Satır ${firstChanged}`
+          : `Satır ${firstChanged}–${lastChanged}`
+        : "";
+    return { add, del, rangeLabel };
   }, [diffRows]);
 
   if (!file) return null;
@@ -157,25 +190,33 @@ export default function DiffDrawer({
   return (
     <aside
       data-testid="diff-drawer"
-      className="w-[48vw] min-w-[440px] max-w-[820px] h-screen border-l border-white/[0.08] bg-gradient-to-b from-[#0d1324] to-[#080c17] backdrop-blur-2xl flex flex-col shrink-0 z-30 shadow-[-12px_0_40px_rgba(0,0,0,0.45)]"
+      className="w-[48vw] min-w-[440px] max-w-[820px] h-screen border-l border-[var(--border)] bg-[var(--bg-sidebar)]/92 backdrop-blur-2xl flex flex-col shrink-0 z-30 shadow-[-12px_0_40px_rgba(0,0,0,0.35)]"
     >
       {/* Üst Başlık */}
-      <div className="h-12.5 px-3.5 border-b border-white/[0.07] bg-white/[0.02] flex items-center justify-between gap-2 shrink-0">
+      <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 flex items-center justify-between gap-2.5 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-sky-500/15 border border-sky-400/25 flex items-center justify-center text-sky-300 shrink-0">
-            <FileCode2 className="w-3.5 h-3.5" />
+          <div className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
+            <FileCode2 className="w-4 h-4" />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="text-[12.5px] font-mono font-semibold text-slate-100 truncate" title={file.path}>
+              <span className="text-[12.5px] font-mono font-semibold text-[var(--text-primary)] truncate" title={file.path}>
                 {file.name}
               </span>
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.06] text-[10.5px] font-mono shrink-0">
-                <span className="text-emerald-400">+{stats.add}</span>
-                <span className="text-rose-400">-{stats.del}</span>
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[10.5px] font-mono shrink-0 tabular">
+                <span className="text-[var(--success-text)]">+{stats.add}</span>
+                <span className="text-[var(--danger-text)]">-{stats.del}</span>
+              </span>
+              {stats.rangeLabel && (
+                <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10px] font-mono text-[var(--accent-text)] shrink-0">
+                  {stats.rangeLabel}
+                </span>
+              )}
+              <span className="text-[10.5px] font-mono text-[var(--text-muted)] shrink-0 tabular">
+                · {(mode === "full" ? (data?.after || "").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").length : diffRows.length)} satır
               </span>
             </div>
-            <div className="text-[10px] font-mono text-slate-400/80 truncate" title={file.path}>
+            <div className="text-[10px] font-mono text-[var(--text-muted)] truncate" title={file.path}>
               {file.path}
             </div>
           </div>
@@ -183,12 +224,14 @@ export default function DiffDrawer({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {/* Segmented pill toggle: Farklar | Tam Dosya */}
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.07] text-[10.5px] font-mono">
+          <div className="inline-flex items-center p-0.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border)] text-[10.5px] font-mono">
             <button
               type="button"
               onClick={() => setMode("diff")}
-              className={`px-2 py-0.5 rounded-md cursor-pointer transition ${
-                mode === "diff" ? "bg-sky-500/25 text-sky-200 font-semibold" : "text-slate-400 hover:text-slate-200"
+              className={`h-7 px-2.5 rounded-lg cursor-pointer transition ${
+                mode === "diff"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
               Farklar
@@ -196,8 +239,10 @@ export default function DiffDrawer({
             <button
               type="button"
               onClick={() => setMode("full")}
-              className={`px-2 py-0.5 rounded-md cursor-pointer transition ${
-                mode === "full" ? "bg-sky-500/25 text-sky-200 font-semibold" : "text-slate-400 hover:text-slate-200"
+              className={`h-7 px-2.5 rounded-lg cursor-pointer transition ${
+                mode === "full"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
               Tam Dosya
@@ -207,7 +252,7 @@ export default function DiffDrawer({
           <button
             type="button"
             onClick={handleReveal}
-            className="w-7 h-7 rounded-lg border border-white/[0.07] bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer transition"
+            className="w-8 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
             title="Klasörde göster"
           >
             <FolderOpen className="w-3.5 h-3.5" />
@@ -218,20 +263,20 @@ export default function DiffDrawer({
             disabled={undoing || isReverted}
             onClick={handleUndoFile}
             data-testid="diff-drawer-undo-btn"
-            className={`h-7 px-2.5 rounded-lg border text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+            className={`h-8 px-2.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
               isReverted
-                ? "border-emerald-400/30 bg-emerald-500/[0.14] text-emerald-300"
-                : "border-amber-400/30 bg-amber-500/[0.14] hover:bg-amber-500/[0.24] text-amber-200"
+                ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
+                : "border-[var(--warning-border)] bg-[var(--warning-soft)] hover:brightness-110 text-[var(--warning-text)]"
             }`}
           >
-            {isReverted ? <CheckCircle2 className="w-3 h-3" /> : <Undo2 className="w-3 h-3" />}
+            {isReverted ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Undo2 className="w-3.5 h-3.5" />}
             <span>{isReverted ? "Geri Alındı" : "Geri Al"}</span>
           </button>
 
           <button
             type="button"
             onClick={onClose}
-            className="w-7 h-7 rounded-lg hover:bg-white/[0.08] text-slate-400 hover:text-white inline-flex items-center justify-center cursor-pointer transition"
+            className="w-8 h-8 rounded-xl hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
             title="Kapat"
           >
             <X className="w-4 h-4" />
@@ -241,78 +286,101 @@ export default function DiffDrawer({
 
       {/* Çoklu dosya sekmeleri */}
       {allFiles.length > 1 && (
-        <div className="px-3 py-1.5 border-b border-white/[0.06] bg-white/[0.015] flex items-center gap-1.5 overflow-x-auto shrink-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className="px-4 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/25 flex items-center gap-1.5 overflow-x-auto shrink-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {allFiles.map((f) => (
             <button
               key={f.path}
               type="button"
               onClick={() => onSelectFile(f)}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-mono inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition ${
+              className={`h-7 px-2.5 rounded-lg text-[11px] font-mono inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition ${
                 f.path === file.path
-                  ? "bg-sky-500/20 border border-sky-400/35 text-sky-100"
-                  : "border border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]"
+                  ? "bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-text)] font-semibold"
+                  : "border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               }`}
             >
               <span>{f.name}</span>
-              {f.added > 0 && <span className="text-emerald-400">+{f.added}</span>}
-              {f.removed > 0 && <span className="text-rose-400">-{f.removed}</span>}
+              {f.added > 0 && <span className="text-[var(--success-text)]">+{f.added}</span>}
+              {f.removed > 0 && <span className="text-[var(--danger-text)]">-{f.removed}</span>}
             </button>
           ))}
         </div>
       )}
 
-      {/* Kod / Diff Gövdesi */}
-      <div className="flex-1 overflow-auto font-mono text-[12px] leading-[1.65]" data-testid="diff-drawer-body" data-mode={mode}>
-        {loading ? (
-          <div className="h-full flex items-center justify-center gap-2 text-xs text-sky-300">
-            <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Dosya farkı hazırlanıyor…</span>
-          </div>
-        ) : err ? (
-          <div className="p-4 text-xs text-rose-300">{err}</div>
-        ) : mode === "full" ? (
-          <div className="py-2">
-            {(data?.after || "").replace(/\r\n/g, "\n").split("\n").map((ln, idx) => (
-              <div key={idx} className="flex hover:bg-white/[0.025] px-2">
-                <span className="w-11 pr-3 mr-3 text-right select-none text-slate-500/80 border-r border-white/[0.06] shrink-0">
-                  {idx + 1}
-                </span>
-                <span className="whitespace-pre text-slate-200">{ln || " "}</span>
+      {/* Kod / Diff Gövdesi — VS Code Dark+ / Light+ */}
+      {(() => {
+        const vs = getVsCodeChrome(theme);
+        const prismLang = detectPrismLang(file.path || file.name);
+        const fullCode = (data?.after || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+        const diffCode = diffRows.map((r) => r.text || "").join("\n");
+        const numCls = vs.isLight
+          ? "w-9 pr-2 text-right select-none text-[#237893] text-[11px] shrink-0 tabular"
+          : "w-9 pr-2 text-right select-none text-[#858585] text-[11px] shrink-0 tabular";
+        const numBorderCls = vs.isLight ? "border-r border-[#e5e5e5]" : "border-r border-[#2d2d2d]";
+        return (
+          <div className={`flex-1 overflow-auto font-mono text-[12px] leading-[1.65] ${vs.bodyBgCls}`} data-testid="diff-drawer-body" data-mode={mode}>
+            {loading ? (
+              <div className="h-full flex items-center justify-center gap-2 text-xs text-sky-400">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Dosya farkı hazırlanıyor…</span>
               </div>
-            ))}
+            ) : err ? (
+              <div className="p-4 text-xs text-rose-400">{err}</div>
+            ) : mode === "full" ? (
+              <Highlight theme={vs.prismTheme} code={fullCode} language={prismLang}>
+                {({ tokens, getTokenProps }) => (
+                  <div className="py-2">
+                    {tokens.map((lineTokens, idx) => (
+                      <div key={idx} className={`flex px-2 ${vs.rowHoverCls}`}>
+                        <span className={vs.gutterCls}>{idx + 1}</span>
+                        <span className="whitespace-pre">
+                          {lineTokens.map((tok, ti) => (
+                            <span key={ti} {...getTokenProps({ token: tok })} />
+                          ))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Highlight>
+            ) : (
+              <Highlight theme={vs.prismTheme} code={diffCode} language={prismLang}>
+                {({ tokens, getTokenProps }) => (
+                  <div className="py-2">
+                    {diffRows.map((r, idx) => {
+                      const lineTokens = tokens[idx] || [];
+                      const rowCls =
+                        r.type === "add"
+                          ? (vs.isLight ? "bg-emerald-500/[0.12] border-l-2 border-emerald-500" : "bg-emerald-500/[0.13] border-l-2 border-emerald-400")
+                          : r.type === "del"
+                          ? (vs.isLight ? "bg-rose-500/[0.12] border-l-2 border-rose-500" : "bg-rose-500/[0.13] border-l-2 border-rose-400")
+                          : `border-l-2 border-transparent ${vs.rowHoverCls}`;
+                      const sign = r.type === "add" ? "+" : r.type === "del" ? "-" : " ";
+                      const signCls =
+                        r.type === "add"
+                          ? "text-emerald-400 font-bold"
+                          : r.type === "del"
+                          ? "text-rose-400 font-bold"
+                          : vs.mutedCls;
+                      return (
+                        <div key={idx} className={`flex px-2 ${rowCls}`}>
+                          <span className={numCls}>{r.oldLine ?? ""}</span>
+                          <span className={`${numCls} mr-2 ${numBorderCls}`}>{r.newLine ?? ""}</span>
+                          <span className={`w-4 select-none shrink-0 ${signCls}`}>{sign}</span>
+                          <span className="whitespace-pre">
+                            {lineTokens.length > 0
+                              ? lineTokens.map((tok, ti) => <span key={ti} {...getTokenProps({ token: tok })} />)
+                              : (r.text || " ")}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Highlight>
+            )}
           </div>
-        ) : (
-          <div className="py-2">
-            {diffRows.map((r, idx) => {
-              const rowCls =
-                r.type === "add"
-                  ? "bg-emerald-500/[0.12] text-emerald-100 border-l-2 border-emerald-400"
-                  : r.type === "del"
-                  ? "bg-rose-500/[0.12] text-rose-100 border-l-2 border-rose-400"
-                  : "text-slate-300/80 border-l-2 border-transparent hover:bg-white/[0.02]";
-              const sign = r.type === "add" ? "+" : r.type === "del" ? "-" : " ";
-              const signCls =
-                r.type === "add"
-                  ? "text-emerald-400 font-bold"
-                  : r.type === "del"
-                  ? "text-rose-400 font-bold"
-                  : "text-slate-600";
-              return (
-                <div key={idx} className={`flex px-2 ${rowCls}`}>
-                  <span className="w-8 pr-2 text-right select-none text-slate-500/75 text-[11px] shrink-0">
-                    {r.oldLine ?? ""}
-                  </span>
-                  <span className="w-8 pr-2 mr-2 text-right select-none text-slate-500/75 text-[11px] border-r border-white/[0.06] shrink-0">
-                    {r.newLine ?? ""}
-                  </span>
-                  <span className={`w-4 select-none shrink-0 ${signCls}`}>{sign}</span>
-                  <span className="whitespace-pre">{r.text || " "}</span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+        );
+      })()}
     </aside>
   );
 }

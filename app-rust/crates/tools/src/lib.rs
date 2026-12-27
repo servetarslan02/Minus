@@ -11,7 +11,9 @@ pub mod todos;
 pub mod unity_bridge;
 pub mod web_search;
 
-pub use builtin_dispatch::{dispatch_builtin_tool, load_unity_tools};
+pub use builtin_dispatch::{
+    canonical_namespace, canonical_tool_name, dispatch_builtin_tool, load_unity_tools,
+};
 pub use cache_store::tool_cache;
 use minus_core::safe_resolve_under;
 use minus_memory::open_sqlite_ro;

@@ -12,6 +12,11 @@ pub(super) fn pid_lock_slot() -> &'static Mutex<Option<PidLock>> {
 }
 
 pub fn shutdown_all_processes() {
+    static SHUTDOWN_DONE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if SHUTDOWN_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let keep_warm = env::var("JARVIS_KEEP_LLAMA_WARM").unwrap_or_default() == "1";
     if let Ok(guard) = supervisor_slot().lock() {
         if let Some(sup) = guard.as_ref() {
@@ -31,19 +36,23 @@ pub(super) fn hiz_child_slot() -> &'static Mutex<Option<std::process::Child>> {
 }
 
 pub fn stop_hiz_process() {
+    let mut had_child = false;
     if let Ok(mut guard) = hiz_child_slot().lock() {
         if let Some(mut child) = guard.take() {
+            had_child = true;
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", "qwen4-hiz-rust.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    if had_child || env::var("JARVIS_AUTO_HIZ").unwrap_or_default() == "1" {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("taskkill")
+                .args(["/F", "/IM", "qwen4-hiz-rust.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
     }
 }

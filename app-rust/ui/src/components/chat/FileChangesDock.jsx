@@ -12,10 +12,11 @@ export function extractSessionFileChanges(messages) {
     for (const b of m.blocks || []) {
       if (b?.type !== "tool" || !FILE_MUTATION_TOOLS.has(b.name)) continue;
       let p = "";
+      let parsedArgs = null;
       if (b.args) {
         try {
-          const parsed = typeof b.args === "string" ? JSON.parse(b.args) : b.args;
-          p = String(parsed?.dosya || parsed?.path || parsed?.file_path || "").trim();
+          parsedArgs = typeof b.args === "string" ? JSON.parse(b.args) : b.args;
+          p = String(parsedArgs?.dosya || parsedArgs?.path || parsedArgs?.file_path || "").trim();
         } catch {}
       }
       if (!p && typeof b.result === "string") {
@@ -37,15 +38,48 @@ export function extractSessionFileChanges(messages) {
           if (ln.startsWith("+") && !ln.startsWith("+++")) added += 1;
           else if (ln.startsWith("-") && !ln.startsWith("---")) removed += 1;
         }
+      } else if (
+        (b.name === "dosya_yaz" || b.name === "write_file") &&
+        parsedArgs &&
+        typeof parsedArgs.content === "string"
+      ) {
+        const norm = parsedArgs.content.replace(/\r\n/g, "\n");
+        const lineCnt = norm.length === 0 ? 0 : norm.replace(/\n$/, "").split("\n").length;
+        added += lineCnt;
       }
       const prev = map.get(p);
-      map.set(p, {
-        path: p,
-        name,
-        added: (prev?.added || 0) + added,
-        removed: (prev?.removed || 0) + removed,
-        toolDiff: toolDiff || prev?.toolDiff || "",
-      });
+      const isWriteTool = b.name === "dosya_yaz" || b.name === "write_file";
+      if (isWriteTool) {
+        // Yeni dosya yazıldıysa (veya baştan üzerine yazıldıysa) net satır sayısı yazılan içerik kadardır
+        map.set(p, {
+          path: p,
+          name,
+          added,
+          removed: 0,
+          createdInSession: true,
+          toolDiff: prev?.toolDiff || "",
+        });
+      } else if (prev?.createdInSession) {
+        // Bu oturumda sıfırdan yazılıp ardından düzenlenen dosya: net satır sayısını tutarlı hesapla
+        const netAdded = Math.max(0, (prev.added || 0) + added - removed);
+        map.set(p, {
+          path: p,
+          name,
+          added: netAdded,
+          removed: 0,
+          createdInSession: true,
+          toolDiff: toolDiff || prev.toolDiff || "",
+        });
+      } else {
+        map.set(p, {
+          path: p,
+          name,
+          added: (prev?.added || 0) + added,
+          removed: (prev?.removed || 0) + removed,
+          createdInSession: false,
+          toolDiff: toolDiff || prev?.toolDiff || "",
+        });
+      }
     }
   });
   return { files: Array.from(map.values()), signature: `${lastMutationMsgIdx}:${map.size}` };
@@ -100,7 +134,7 @@ export default function FileChangesDock({
     <div
       data-testid="file-changes-dock"
       data-session-id={sessionId || ""}
-      className="mb-2 h-10 px-2 rounded-2xl border border-white/[0.08] bg-[var(--bg-surface)]/75 backdrop-blur-xl flex items-center justify-between gap-2 shadow-[0_6px_24px_-8px_rgba(0,0,0,0.45)] overflow-hidden"
+      className="mb-2 h-10 px-2 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)]/90 backdrop-blur-xl flex items-center justify-between gap-2 shadow-[var(--shadow-card)] overflow-hidden"
     >
       {/* Sol: Tek satır yatay kaydırılabilir dosya rozetleri (çok dosya birikse bile taşmaz) */}
       <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -113,10 +147,10 @@ export default function FileChangesDock({
               data-testid="changed-file-pill"
               className={`inline-flex items-center rounded-xl border text-[11px] font-mono overflow-hidden shrink-0 transition-all ${
                 isSelected
-                  ? "border-sky-400/50 bg-sky-500/[0.14] text-sky-100 shadow-[0_0_0_1px_rgba(56,189,248,0.2)]"
+                  ? "border-[var(--info-border)] bg-[var(--info-soft)] text-[var(--info-text)]"
                   : isReverted
-                  ? "border-emerald-500/20 bg-emerald-500/[0.08] text-emerald-300/75 line-through"
-                  : "border-white/[0.08] bg-white/[0.03] hover:border-white/[0.16] text-[var(--text-primary)]"
+                  ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)] opacity-80 line-through"
+                  : "border-[var(--border)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
               }`}
             >
               <button
@@ -124,9 +158,9 @@ export default function FileChangesDock({
                 onClick={() => onOpenDiff(f, files, "full")}
                 data-testid="changed-file-name-btn"
                 title={`${f.path} — dosyanın tamamını sağ panelde aç`}
-                className="inline-flex items-center gap-1.5 pl-2 pr-1.5 h-6.5 hover:bg-white/[0.06] cursor-pointer transition"
+                className="inline-flex items-center gap-1.5 pl-2 pr-1.5 h-6.5 hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
-                <FileCode2 className="w-3 h-3 text-sky-400 shrink-0" />
+                <FileCode2 className="w-3 h-3 text-[var(--info-text)] shrink-0" />
                 <span className="font-medium truncate max-w-[140px]">{f.name}</span>
               </button>
               {(f.added > 0 || f.removed > 0) && (
@@ -135,10 +169,10 @@ export default function FileChangesDock({
                   onClick={() => onOpenDiff(f, files, "diff")}
                   data-testid="changed-file-diff-btn"
                   title="Kırmızı/yeşil satır farklarını sağ panelde aç"
-                  className="inline-flex items-center gap-1 px-1.5 h-6.5 border-l border-white/[0.08] hover:bg-white/[0.09] text-[10.5px] font-semibold cursor-pointer transition"
+                  className="inline-flex items-center gap-1 px-1.5 h-6.5 border-l border-[var(--border)] hover:bg-[var(--bg-hover)] text-[10.5px] font-semibold tabular cursor-pointer transition"
                 >
-                  {f.added > 0 && <span className="text-emerald-400">+{f.added}</span>}
-                  {f.removed > 0 && <span className="text-rose-400">-{f.removed}</span>}
+                  {f.added > 0 && <span className="text-[var(--success-text)]">+{f.added}</span>}
+                  {f.removed > 0 && <span className="text-[var(--danger-text)]">-{f.removed}</span>}
                 </button>
               )}
             </div>
@@ -147,7 +181,7 @@ export default function FileChangesDock({
       </div>
 
       {/* Sağ: Sabit tek satır aksiyon grubu */}
-      <div className="flex items-center gap-1 pl-2 border-l border-white/[0.08] shrink-0">
+      <div className="flex items-center gap-1 pl-2 border-l border-[var(--border)] shrink-0">
         <button
           type="button"
           onClick={() => {
@@ -156,7 +190,7 @@ export default function FileChangesDock({
           }}
           data-testid="turn-accept-btn"
           title="Değişiklikleri onayla ve bu çubuğu kapat"
-          className="h-6.5 px-2 rounded-lg border border-emerald-400/30 bg-emerald-500/[0.12] hover:bg-emerald-500/[0.22] text-emerald-300 text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+          className="h-6.5 px-2 rounded-lg border border-[var(--success-border)] bg-[var(--success-soft)] hover:brightness-110 text-[var(--success-text)] text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
         >
           <Check className="w-3 h-3" />
           <span>Onayla</span>
@@ -170,8 +204,8 @@ export default function FileChangesDock({
           title="Değişiklikleri eski haline geri al"
           className={`h-6.5 px-2 rounded-lg border text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
             allReverted
-              ? "border-emerald-400/25 bg-emerald-500/[0.12] text-emerald-300"
-              : "border-amber-400/30 bg-amber-500/[0.12] hover:bg-amber-500/[0.22] text-amber-200"
+              ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
+              : "border-[var(--warning-border)] bg-[var(--warning-soft)] hover:brightness-110 text-[var(--warning-text)]"
           }`}
         >
           {allReverted ? <CheckCircle2 className="w-3 h-3" /> : <Undo2 className="w-3 h-3" />}
@@ -183,7 +217,7 @@ export default function FileChangesDock({
           onClick={() => onAcceptOrDismiss(signature, false)}
           data-testid="turn-dismiss-btn"
           title="Bu çubuğu kapat"
-          className="w-6.5 h-6.5 rounded-lg hover:bg-white/[0.08] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
+          className="w-6.5 h-6.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
         >
           <X className="w-3.5 h-3.5" />
         </button>

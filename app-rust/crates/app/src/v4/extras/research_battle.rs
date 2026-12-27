@@ -81,10 +81,10 @@ pub async fn api_battle_compare(
                     "model": model,
                     "messages": [{ "role": "user", "content": p }],
                     "temperature": temp,
-                    "max_tokens": 512,
+                    "max_tokens": 4096,
                     "stream": false
                 }))
-                .timeout(Duration::from_secs(90));
+                .timeout(Duration::from_secs(300));
             if let Some(tk) = k {
                 req = req.bearer_auth(tk);
             }

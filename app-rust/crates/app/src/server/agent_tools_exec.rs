@@ -24,6 +24,7 @@ fn execute_agent_tool_impl(
         None => return ToolExecResult::error_only("AppState eksik".to_string(), 0),
     };
     let started = std::time::Instant::now();
+    let name = minus_tools::canonical_tool_name(name);
     if name == "powershell" || name == "shell" {
         let cmd_str = args
             .get("command")
@@ -195,11 +196,12 @@ fn execute_agent_tool_impl(
 }
 
 pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Value) -> String {
+    let name = minus_tools::canonical_tool_name(name);
     if let Some(res) = try_exec_bg_job_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_fs_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_memory_tool(state, name, args) { return res; }
     match name {
-        "tarayici_ac" => {
+        "open_browser" => {
             let raw_url = args
                 .get("url")
                 .or_else(|| args.get("path"))
@@ -242,7 +244,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 }
                 format!("http://127.0.0.1:{}/?media_viewer={}", state.paths.web_port, encoded)
             };
-            crate::v4::extras::record_live_browser_action("tarayici_ac", &json!({ "url": target_url }));
+            crate::v4::extras::record_live_browser_action("open_browser", &json!({ "url": target_url }));
             if crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(target_url.clone())) {
                 return format!("Canlı gömülü tarayıcıda açıldı: {target_url}");
             }
@@ -258,7 +260,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 Err(e) => format!("Tarayıcı açma hatası: {e}"),
             }
         }
-        "tarayici_kontrol" => {
+        "browser_control" => {
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
             if tool.is_empty() {
                 return "Hata: tool adı gerekli (ör. browser_navigate, browser_snapshot).".to_string();
@@ -285,23 +287,23 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             }
             call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, tool, &t_args)
         }
-        "sculta_cagir" => {
+        "call_sculta" => {
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
             if tool.is_empty() {
-                return "Hata: tool adı gerekli (eval, inspect, tx, export).".to_string();
+                return "Error: 'tool' name is required (eval, inspect, tx, export).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
             call_sculta_mcp_persistent(&state.paths.root, tool, &t_args)
         }
-        "masaustu_kontrol" => {
+        "desktop_control" => {
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
             if tool.is_empty() {
-                return "Hata: tool adı gerekli (ör. get_applications_and_windows_list, get_window_tree, click_element, type_into_element).".to_string();
+                return "Error: 'tool' name is required (e.g. get_applications_and_windows_list, get_window_tree, click_element, type_into_element).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
             call_terminator_mcp_persistent(&state.paths.root, tool, &t_args)
         }
-        "proje_analiz" => {
+        "analyze_project" => {
             let target = args
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -311,7 +313,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             let v = minus_tools::project_intel::analyze_project(&target);
             truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000)
         }
-        "ast_ara" => {
+        "ast_search" => {
             let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
             let target = args
@@ -331,10 +333,10 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 Err(e) => format!("AST arama hatası: {e}"),
             }
         }
-        "beceri_olustur" => {
-            let raw_name = args.get("ad").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let desc = args.get("aciklama").or_else(|| args.get("description")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let body = args.get("icerik").or_else(|| args.get("content")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        "create_skill" => {
+            let raw_name = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let desc = args.get("description").or_else(|| args.get("aciklama")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
             let slug: String = raw_name
                 .to_lowercase()
                 .chars()
@@ -375,8 +377,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 Err(e) => format!("Beceri yazma hatası: {e}"),
             }
         }
-        "ekran_ayar" => {
-            "Devre dışı: Eski ekran aracı çift başlılığı önlemek için kapatıldı. Tüm Windows masaüstü ve ekran işlemleri için doğrudan masaustu_kontrol (Terminator MCP) kullan.".to_string()
+        "screen_config" => {
+            "Disabled: Legacy screen tool is deprecated. Use desktop_control (Terminator MCP) for all Windows desktop and UI automation.".to_string()
         }
         other => match dispatch_builtin_tool(
             &state.paths.root,

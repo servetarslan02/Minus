@@ -203,6 +203,7 @@ pub(super) async fn api_send_message(
             let mut completed_rounds: u32 = 0;
             let mut calibration_ratio: f64 = 1.0;
             let mut overflow_retried = false;
+            let mut text_loop_nudges: u8 = 0;
             let mut last_persisted_ctx: u64 = est_tokens;
             let mut prev_cached_ctx: u64 = {
                 let _g = state_bg.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -213,7 +214,7 @@ pub(super) async fn api_send_message(
                     .unwrap_or(0)
             };
 
-            for _round in 0..40 {
+            for _round in 0usize.. {
                 completed_rounds = (_round + 1) as u32;
                 if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
                     persist_session_context_len(&state_bg, &sid_bg, last_persisted_ctx);
@@ -228,20 +229,16 @@ pub(super) async fn api_send_message(
                 }
                 let raw_est_tok = estimate_messages_tokens(&messages);
                 let mut round_prompt_tok = ((raw_est_tok as f64) * calibration_ratio).round().max(1.0) as u64;
-                // Kademe 0.5: Anthropic Tool Result Clearing & eski düşünme bloklarını temizleme (bağlam ≥ %55)
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(55) {
-                    if clear_old_tool_results(&mut messages, 10, 1200) > 0 {
+                // Kademe 1 (KV-Cache Dostu — ≥ %88): Eski (son 8 mesajdan önceki) büyük araç çıktılarını tek satırlık
+                // mezar taşına indirge (dosya referansını koru) ve eski reasoning bloklarını temizle.
+                // %0–%88 aralığında geçmişe hiç dokunulmaz → Strata KV prefix önbelleği kırılmaz.
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(88) {
+                    if clear_old_tool_results(&mut messages, 8, 1200) > 0 {
                         round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
                     }
                 }
-                // Kademe 1: Micro-Compaction (bağlam ≥ %70)
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(70) {
-                    if micro_compact_tool_results(&mut messages, 8, 2500) > 0 {
-                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
-                    }
-                }
-                // Kademe 2: Bağlam ≥ %85 ise kalıcı otomatik LLM compaction (az mesajda acil budama)
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(85) {
+                // Kademe 2 (≥ %95): Kalıcı otomatik LLM compaction (az mesajda %82'ye acil budama)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(95) {
                     let before_tok = round_prompt_tok;
                     if messages.len() > 8 {
                         let mut split_at = messages.len().saturating_sub(6);
@@ -305,8 +302,8 @@ pub(super) async fn api_send_message(
                         });
                         push(Bytes::from(format!("data: {ev_c}\n\n")));
                     } else {
-                        let target_75 = ctx_size.saturating_mul(75) / 100;
-                        let target_raw = ((target_75 as f64) / calibration_ratio.max(0.75)).round() as u64;
+                        let target_82 = ctx_size.saturating_mul(82) / 100;
+                        let target_raw = ((target_82 as f64) / calibration_ratio.max(0.75)).round() as u64;
                         if hard_clamp_context(&mut messages, target_raw) > 0 {
                             turn_telem.prompt_tokens = 0;
                             round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
@@ -321,11 +318,11 @@ pub(super) async fn api_send_message(
                         }
                     }
                 }
-                // Kademe 3: Acil Taşma Bariyeri (bağlam hâlâ ≥ %92 ise deterministik tavan)
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(92) {
+                // Kademe 3: Acil Taşma Bariyeri (bağlam hâlâ ≥ %98 ise deterministik tavan → %85)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(98) {
                     let before_tok = round_prompt_tok;
-                    let target_80 = ctx_size.saturating_mul(80) / 100;
-                    let target_raw = ((target_80 as f64) / calibration_ratio.max(0.75)).round() as u64;
+                    let target_85 = ctx_size.saturating_mul(85) / 100;
+                    let target_raw = ((target_85 as f64) / calibration_ratio.max(0.75)).round() as u64;
                     if hard_clamp_context(&mut messages, target_raw) > 0 {
                         turn_telem.prompt_tokens = 0;
                         round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
@@ -375,6 +372,25 @@ pub(super) async fn api_send_message(
                     &mut total_tool_errors,
                 )
                 .await;
+                if let Some(loop_warn) = outcome.text_loop_warning {
+                    text_loop_nudges = text_loop_nudges.saturating_add(1);
+                    if text_loop_nudges <= 3 {
+                        if !outcome.round_text.trim().is_empty() {
+                            messages.push(json!({ "role": "assistant", "content": outcome.round_text }));
+                        }
+                        messages.push(json!({
+                            "role": "user",
+                            "content": format!("[TEKRAR UYARISI]: {loop_warn}")
+                        }));
+                        continue;
+                    } else {
+                        let msg = json!({ "type": "error", "error": loop_warn });
+                        push(Bytes::from(format!("data: {msg}\n\n")));
+                        sent_stopped = true;
+                        break;
+                    }
+                }
+                text_loop_nudges = 0;
                 if outcome.context_overflow && !overflow_retried {
                     overflow_retried = true;
                     let before_tok = round_prompt_tok;
@@ -462,36 +478,41 @@ pub(super) async fn api_send_message(
                 });
                 push(Bytes::from(format!("data: {ev_s}\n\n")));
             }
-            let actual_in = if turn_telem.prompt_tokens > 0 { turn_telem.prompt_tokens } else { p_tok };
-            let actual_out = if turn_telem.completion_tokens > 0 { turn_telem.completion_tokens } else { total_gen_tok };
-            let final_ctx_len = actual_in.saturating_add(actual_out);
-            persist_session_context_len(&state_bg, &sid_bg, final_ctx_len);
+            let mut actual_in = if turn_telem.prompt_tokens > 0 { turn_telem.prompt_tokens } else { p_tok };
+            let mut actual_out = if turn_telem.completion_tokens > 0 { turn_telem.completion_tokens } else { total_gen_tok };
+            let mut actual_cached = turn_telem.cached_tokens;
 
-            let (strata_read_tps, strata_write_tps) = if use_strata {
+            let was_cancelled = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+            let (strata_read_tps, strata_write_tps) = if use_strata && !was_cancelled {
                 let mut found = (0.0_f64, 0.0_f64);
-                for attempt in 0..15 {
+                // Tek kaynak: doğrudan Strata motorunun /metrics (18500) ucundan tamamlanan son isteği (requests[0]) oku.
+                for attempt in 0..20 {
                     if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
                     }
-                    if let Some(sm) = fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, true).await {
-                        let req0 = sm.get("requests").and_then(|v| v.as_array()).and_then(|arr| arr.first());
-                        let req0_state = req0.and_then(|r| r.get("state")).and_then(|s| s.as_str()).unwrap_or("");
-                        if matches!(req0_state, "generating" | "queued" | "reading" | "prefill") {
+                    if let Some(sm) = fetch_strata_metrics_json_fresh(&state_bg.http, true).await {
+                        let live_state = sm.pointer("/live/state").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(live_state, "reading" | "generating") && attempt < 15 {
                             continue;
                         }
-                        if req0_state == "done" {
-                            let r_tps = req0
-                                .and_then(|r| r.get("promptTps"))
-                                .and_then(|v| v.as_f64())
-                                .or_else(|| sm.get("promptTps").and_then(|v| v.as_f64()))
+                        if let Some(last) = sm.get("requests").and_then(|r| r.as_array()).and_then(|a| a.first()) {
+                            let r_tps = strata_prefill_of(last).unwrap_or(0.0);
+                            let w_tps = last
+                                .get("output_tokens")
+                                .and_then(|v| v.as_u64())
+                                .filter(|&n| n > 1)
+                                .and_then(|_| last.get("decode_tok_s").and_then(|v| v.as_f64()))
                                 .filter(|&x| x.is_finite() && x > 0.0)
                                 .unwrap_or(0.0);
-                            let w_tps = req0
-                                .and_then(|r| r.get("tps"))
-                                .and_then(|v| v.as_f64())
-                                .or_else(|| sm.get("outputTps").and_then(|v| v.as_f64()))
-                                .filter(|&x| x.is_finite() && x > 0.0)
-                                .unwrap_or(0.0);
+                            if let Some(pt) = last.get("prompt_tokens").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                                actual_in = pt;
+                            }
+                            if let Some(ot) = last.get("output_tokens").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                                actual_out = ot;
+                            }
+                            if let Some(re) = last.get("reused").and_then(|v| v.as_u64()) {
+                                actual_cached = re.min(actual_in);
+                            }
                             found = (r_tps, w_tps);
                             break;
                         }
@@ -501,6 +522,8 @@ pub(super) async fn api_send_message(
             } else {
                 (0.0, 0.0)
             };
+            let final_ctx_len = actual_in.saturating_add(actual_out);
+            persist_session_context_len(&state_bg, &sid_bg, final_ctx_len);
             if strata_write_tps > 0.0 {
                 turn_telem.decode_tps = strata_write_tps;
             }
@@ -513,9 +536,9 @@ pub(super) async fn api_send_message(
                     "context_length": final_ctx_len,
                     "context_limit": ctx_size,
                     "prompt_tps": strata_read_tps,
-                    "decode_tps": if strata_write_tps > 0.0 { strata_write_tps } else { turn_telem.decode_tps },
+                    "decode_tps": if use_strata { strata_write_tps } else { turn_telem.decode_tps },
                     "last_message": {
-                        "cached_input_tokens": turn_telem.cached_tokens
+                        "cached_input_tokens": actual_cached
                     }
                 }
             });
@@ -546,29 +569,53 @@ pub(super) async fn api_send_message(
             );
             if !full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty() {
                 let assistant_to_save = if db_tool_history.is_empty() {
-                    &full_text
+                    full_text.clone()
                 } else {
-                    &final_round_text
+                    final_round_text.clone()
                 };
-                save_direct_turn_to_session_db(
-                    &state_bg.paths.session_db,
-                    &sid_bg,
-                    &agent_name,
-                    &active_model,
-                    &content_bg,
-                    &db_tool_history,
-                    assistant_to_save,
-                    &full_reasoning,
-                    actual_in as i64,
-                    actual_out as i64,
-                );
-                crate::v4::extras::spawn_background_memory_extraction(
-                    state_bg.http.clone(),
-                    state_bg.paths.data_dir.clone(),
-                    state_bg.paths.memory_db.clone(),
-                    content_bg.clone(),
-                    assistant_to_save.to_string(),
-                );
+                if was_cancelled {
+                    let db_path = state_bg.paths.session_db.clone();
+                    let sid_save = sid_bg.clone();
+                    let agent_save = agent_name.clone();
+                    let model_save = active_model.clone();
+                    let content_save = content_bg.clone();
+                    let tools_save = db_tool_history.clone();
+                    let reasoning_save = full_reasoning.clone();
+                    tokio::task::spawn_blocking(move || {
+                        save_direct_turn_to_session_db(
+                            &db_path,
+                            &sid_save,
+                            &agent_save,
+                            &model_save,
+                            &content_save,
+                            &tools_save,
+                            &assistant_to_save,
+                            &reasoning_save,
+                            actual_in as i64,
+                            actual_out as i64,
+                        );
+                    });
+                } else {
+                    save_direct_turn_to_session_db(
+                        &state_bg.paths.session_db,
+                        &sid_bg,
+                        &agent_name,
+                        &active_model,
+                        &content_bg,
+                        &db_tool_history,
+                        &assistant_to_save,
+                        &full_reasoning,
+                        actual_in as i64,
+                        actual_out as i64,
+                    );
+                    crate::v4::extras::spawn_background_memory_extraction(
+                        state_bg.http.clone(),
+                        state_bg.paths.data_dir.clone(),
+                        state_bg.paths.memory_db.clone(),
+                        content_bg.clone(),
+                        assistant_to_save,
+                    );
+                }
             }
             let stats_store = ProfileStatsStore::new(&state_bg.paths.data_dir);
             let _ = stats_store.record(&TurnStatRecord {
@@ -603,7 +650,7 @@ pub(super) async fn api_send_message(
                 .post(&url)
                 .header(header::ACCEPT, "text/event-stream")
                 .json(&payload)
-                .timeout(Duration::from_secs(600))
+                .timeout(Duration::from_secs(1800))
                 .send()
                 .await;
 

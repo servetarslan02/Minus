@@ -70,23 +70,44 @@ pub(super) fn try_exec_fs_tool_with_sid(
             let abs = resolve_fs_tool_path(state, sid, p_str, false);
             match fs::read_to_string(&abs) {
                 Ok(txt) => {
+                    const MAX_READ_CHARS: usize = 64_000;
                     let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
                     let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let total_lines = txt.lines().count();
+                    let total_chars = txt.chars().count();
                     if start_opt.is_some() || end_opt.is_some() {
                         let lines: Vec<&str> = txt.lines().collect();
-                        let total = lines.len();
-                        if total == 0 {
+                        if total_lines == 0 {
                             return Some("[Satır 0..0 / Toplam 0]\n(boş dosya)".to_string());
                         }
-                        let s = start_opt.unwrap_or(1).max(1).min(total);
-                        let e = end_opt.unwrap_or(total).max(s).min(total);
-                        let mut out = format!("[Satır {s}..{e} / Toplam {total}]\n");
+                        let s = start_opt.unwrap_or(1).max(1).min(total_lines);
+                        let e = end_opt.unwrap_or(total_lines).max(s).min(total_lines);
+                        let mut out = format!("[Satır {s}..{e} / Toplam {total_lines}]\n");
                         for (offset, line) in lines[(s - 1)..e].iter().enumerate() {
                             out.push_str(&format!("{}: {}\n", s + offset, line));
                         }
-                        truncate_utf8_chars(&out, 24000)
+                        if out.chars().count() > MAX_READ_CHARS {
+                            let head = truncate_utf8_chars(&out, MAX_READ_CHARS);
+                            let shown_lines = head.lines().count().saturating_sub(1);
+                            format!(
+                                "{head}\n\n[KESİLDİ: 64.000 karakter sınırına ulaşıldı (yaklaşık satır {s}..{} gösterildi, toplam {total_lines} satır / {total_chars} karakter). Devamını okumak için dosya_oku aracını start_line={} ve end_line={} ile çağır.]",
+                                s + shown_lines.saturating_sub(1),
+                                s + shown_lines,
+                                (s + shown_lines + 399).min(total_lines)
+                            )
+                        } else {
+                            out
+                        }
+                    } else if total_chars > MAX_READ_CHARS {
+                        let head = truncate_utf8_chars(&txt, MAX_READ_CHARS);
+                        let shown_lines = head.lines().count();
+                        format!(
+                            "{head}\n\n[KESİLDİ: Dosya büyük olduğu için ilk 64.000 karakter (~{shown_lines} satır) gösterildi. Toplam {total_lines} satır / {total_chars} karakter var. Kalanını okumak için dosya_oku aracını start_line={} ve end_line={} parametreleriyle kullan.]",
+                            shown_lines + 1,
+                            (shown_lines + 400).min(total_lines.max(shown_lines + 1))
+                        )
                     } else {
-                        truncate_utf8_chars(&txt, 24000)
+                        txt
                     }
                 }
                 Err(e) => format!("Okuma hatası ({}): {e}", abs.display()),
@@ -120,6 +141,13 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     "Hata: old_text dosyada {count} kez geçti; daha fazla bağlam ver veya replace_all: true kullan."
                 ));
             }
+            let start_line = existing
+                .find(old_text)
+                .map(|pos| existing[..pos].bytes().filter(|&b| b == b'\n').count() + 1)
+                .unwrap_or(1);
+            let old_line_cnt = old_text.lines().count().max(1);
+            let new_line_cnt = new_text.lines().count().max(1);
+            let end_line = start_line + new_line_cnt.saturating_sub(1);
             let _ = crate::v4::system::global_file_history().snapshot_before_edit(&abs);
             let (updated, replaced_count) = if replace_all {
                 (existing.replace(old_text, new_text), count)
@@ -132,20 +160,25 @@ pub(super) fn try_exec_fs_tool_with_sid(
                         .map(|w| format!("\n[UYARI] {w}"))
                         .unwrap_or_default();
                     let mut diff_lines: Vec<String> = Vec::new();
-                    for l in old_text.lines().take(60) {
+                    for l in old_text.lines() {
                         diff_lines.push(format!("- {l}"));
                     }
-                    for l in new_text.lines().take(60) {
+                    for l in new_text.lines() {
                         diff_lines.push(format!("+ {l}"));
                     }
+                    let line_label = if start_line == end_line {
+                        format!("Satır {start_line}")
+                    } else {
+                        format!("Satır {start_line}–{end_line}")
+                    };
                     let diff_block = format!(
-                        "\n```diff\n--- {}\n+++ {}\n{}\n```",
+                        "\n```diff\n--- {}\n+++ {}\n@@ -{start_line},{old_line_cnt} +{start_line},{new_line_cnt} @@ {line_label}\n{}\n```",
                         abs.display(),
                         abs.display(),
                         diff_lines.join("\n")
                     );
                     format!(
-                        "Düzenlendi: {} ({replaced_count} değişiklik, {} bayt){syntax_note}{diff_block}",
+                        "Düzenlendi: {} ({line_label}, {replaced_count} değişiklik, {} bayt){syntax_note}{diff_block}",
                         abs.display(),
                         updated.len()
                     )
@@ -174,12 +207,16 @@ pub(super) fn try_exec_fs_tool_with_sid(
             let max_results = args
                 .get("max_results")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(30)
-                .clamp(1, 80) as usize;
+                .unwrap_or(200)
+                .clamp(1, 2000) as usize;
             const SKIP_DIRS: &[&str] = &[
                 ".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__",
             ];
             let mut stack = vec![base.clone()];
+            let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+            if let Ok(canon_base) = fs::canonicalize(&base) {
+                visited_dirs.insert(canon_base);
+            }
             let mut hits: Vec<String> = Vec::new();
             while let Some(dir) = stack.pop() {
                 if hits.len() >= max_results {
@@ -192,9 +229,17 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     }
                     let p = entry.path();
                     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if p.is_dir() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
                         if !fname.starts_with('.') && !SKIP_DIRS.contains(&fname) {
-                            stack.push(p);
+                            if let Ok(canon) = fs::canonicalize(&p) {
+                                if visited_dirs.insert(canon) {
+                                    stack.push(p);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -209,7 +254,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                         }
                     }
                     let Ok(meta) = entry.metadata() else { continue };
-                    if meta.len() == 0 || meta.len() > 1024 * 1024 {
+                    if meta.len() == 0 || meta.len() > 10 * 1024 * 1024 {
                         continue;
                     }
                     let Ok(bytes) = fs::read(&p) else { continue };
@@ -224,7 +269,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                         .to_string();
                     for (idx, line) in text.lines().enumerate() {
                         if line.to_lowercase().replace('\u{0307}', "").contains(&q_norm) {
-                            let preview = truncate_utf8_chars(line.trim(), 160);
+                            let preview = truncate_utf8_chars(line.trim(), 400);
                             hits.push(format!("{rel}:{}: {preview}", idx + 1));
                             if hits.len() >= max_results {
                                 break;
@@ -236,7 +281,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             if hits.is_empty() {
                 format!("Eşleşme bulunamadı: {query}")
             } else {
-                truncate_utf8_chars(&hits.join("\n"), 12000)
+                truncate_utf8_chars(&hits.join("\n"), 64000)
             }
         }
         "dosya_yaz" | "write_file" => {
@@ -276,7 +321,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             match fs::read_dir(&abs) {
                 Ok(entries) => {
                     let mut rows = Vec::new();
-                    for e in entries.flatten().take(200) {
+                    for e in entries.flatten() {
                         let ft = if e.path().is_dir() { "dir" } else { "file" };
                         let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
                         rows.push(format!("{ft}\t{}\t{sz}", e.file_name().to_string_lossy()));
@@ -285,7 +330,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     if rows.is_empty() {
                         "(boş klasör)".to_string()
                     } else {
-                        truncate_utf8_chars(&rows.join("\n"), 12000)
+                        rows.join("\n")
                     }
                 }
                 Err(e) => format!("Dizin okuma hatası ({}): {e}", abs.display()),
@@ -293,7 +338,10 @@ pub(super) fn try_exec_fs_tool_with_sid(
         }
         "directory_tree" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").trim();
-            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 5) as usize;
+            let max_depth = args
+                .get("max_depth")
+                .and_then(|v| v.as_u64())
+                .map(|d| d as usize);
             let target = std::path::PathBuf::from(p_str);
             let abs = if target.is_absolute() {
                 target
@@ -302,26 +350,47 @@ pub(super) fn try_exec_fs_tool_with_sid(
             };
             const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__"];
             let mut lines: Vec<String> = Vec::new();
-            fn walk_tree(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<String>) {
-                if depth > max_depth || lines.len() >= 250 {
+            let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+            if let Ok(canon_root) = fs::canonicalize(&abs) {
+                visited.insert(canon_root);
+            }
+            fn walk_tree(
+                dir: &Path,
+                depth: usize,
+                max_depth: Option<usize>,
+                visited: &mut std::collections::HashSet<PathBuf>,
+                lines: &mut Vec<String>,
+            ) {
+                if depth >= 128 {
                     return;
+                }
+                if let Some(limit) = max_depth {
+                    if depth > limit {
+                        return;
+                    }
                 }
                 let Ok(entries) = fs::read_dir(dir) else { return };
                 let mut sorted: Vec<_> = entries.flatten().collect();
                 sorted.sort_by_key(|e| e.file_name());
                 let indent = "  ".repeat(depth);
                 for e in sorted {
-                    if lines.len() >= 250 {
-                        break;
-                    }
                     let p = e.path();
                     let name = e.file_name().to_string_lossy().to_string();
-                    if p.is_dir() {
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_symlink() {
+                        lines.push(format!("{indent}{name} -> [symlink]"));
+                        continue;
+                    }
+                    if ft.is_dir() {
                         if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                             continue;
                         }
                         lines.push(format!("{indent}{name}/"));
-                        walk_tree(&p, depth + 1, max_depth, lines);
+                        if let Ok(canon) = fs::canonicalize(&p) {
+                            if visited.insert(canon) {
+                                walk_tree(&p, depth + 1, max_depth, visited, lines);
+                            }
+                        }
                     } else {
                         lines.push(format!("{indent}{name}"));
                     }
@@ -330,11 +399,11 @@ pub(super) fn try_exec_fs_tool_with_sid(
             if !abs.is_dir() {
                 format!("Dizin bulunamadı: {}", abs.display())
             } else {
-                walk_tree(&abs, 0, max_depth, &mut lines);
+                walk_tree(&abs, 0, max_depth, &mut visited, &mut lines);
                 if lines.is_empty() {
                     "(boş klasör)".to_string()
                 } else {
-                    truncate_utf8_chars(&lines.join("\n"), 12000)
+                    lines.join("\n")
                 }
             }
         }

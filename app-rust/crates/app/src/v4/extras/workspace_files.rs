@@ -151,6 +151,12 @@ pub async fn api_workspace_file_read(
         if !p.is_file() {
             return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
         }
+        if let Ok(meta) = std::fs::metadata(&p) {
+            const MAX_WORKSPACE_READ_BYTES: u64 = 10 * 1024 * 1024;
+            if meta.len() > MAX_WORKSPACE_READ_BYTES {
+                return json!({ "ok": false, "error": "Dosya 10 MB önizleme sınırını aşıyor." });
+            }
+        }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let extracted = match ext.as_str() {
             "pdf" => extract_pdf_text_basic(&p),

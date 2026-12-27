@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readSseStream } from "./sseReader.js";
 import { createApplyEventBatch } from "./sseEventBatch.js";
-import { appendBlock, summarizeToolArgs, upsertToolBlock } from "./chatHelpers.js";
+import { appendBlock, summarizeToolArgs, upsertToolBlock, parsePartialJsonFields } from "./chatHelpers.js";
 
 function makeChunkReader(chunks, throwOnEnd = null) {
   const enc = new TextEncoder();
@@ -99,7 +99,22 @@ test("summarizeToolArgs handles null, primitive JSON, and object args safely", (
   assert.equal(summarizeToolArgs("null"), "null");
   assert.equal(summarizeToolArgs("42"), "42");
   assert.equal(summarizeToolArgs('{"command":"git status"}'), "git status");
-  assert.equal(summarizeToolArgs({ path: "/tmp/test.txt" }), "/tmp/test.txt");
+  assert.equal(summarizeToolArgs({ path: "/tmp/test.txt" }), "test.txt");
+  // Yarım streaming JSON'da dosya adı ve komut anında çıkarılır
+  assert.equal(summarizeToolArgs('{"path":"C:\\\\work\\\\demo.py","content":"print(1)\\nprint('), "demo.py");
+  assert.equal(summarizeToolArgs('{"command":"npm run build\\necho'), "npm run build echo");
+});
+
+test("parsePartialJsonFields extracts incomplete streaming dosya_yaz / dosya_duzenle / powershell fields", () => {
+  const partialWrite = '{"path":"src/app.py","content":"def selam():\\n    print(\\"merhaba \\u00e7a\\u011f\\")\\n    return 1\\';
+  const parsed = parsePartialJsonFields(partialWrite);
+  assert.equal(parsed.path, "src/app.py");
+  assert.equal(parsed.content, 'def selam():\n    print("merhaba çağ")\n    return 1');
+
+  const partialEdit = '{"path":"a.js","old_text":"const x = 1;\\nconst y = 2;","new_text":"const x = 10;\\nconst y = 20';
+  const parsedEdit = parsePartialJsonFields(partialEdit);
+  assert.equal(parsedEdit.old_text, "const x = 1;\nconst y = 2;");
+  assert.equal(parsedEdit.new_text, "const x = 10;\nconst y = 20");
 });
 
 test("appendBlock and upsertToolBlock preserve block order and update in place", () => {
@@ -337,8 +352,16 @@ test("chatHelpers handles edge-case tool updates, null/negative durations, and m
   assert.equal(formatDuration(0), "");
   assert.equal(formatDuration(-50), "");
   assert.equal(formatDuration(null), "");
-  assert.equal(formatDuration(450), "450ms");
-  assert.equal(formatDuration(2350), "2.4sn");
+  assert.equal(formatDuration(450), "");
+  assert.equal(formatDuration(0, { showZero: true }), "0sn");
+  assert.equal(formatDuration(2350), "2sn");
+  assert.equal(formatDuration(75000), "1dk 15sn");
+  assert.equal(formatDuration(86800), "1dk 27sn");
+  assert.equal(formatDuration(86800, { showZero: true }), "1dk 26sn");
+  assert.equal(formatDuration(180000), "3dk");
+  assert.equal(formatDuration(3600000), "1sa");
+  assert.equal(formatDuration(3665000), "1sa 1dk 5sn");
+  assert.equal(formatDuration(7205000), "2sa 5sn");
 
   // 3. extractPlainText yalnızca text bloklarını birleştirir, tool/reasoning gürültüsünü dışlar
   const plain = extractPlainText({
@@ -352,4 +375,83 @@ test("chatHelpers handles edge-case tool updates, null/negative durations, and m
   assert.equal(plain, "İlk paragraf\n\nİkinci paragraf");
   assert.equal(extractPlainText({ content: "Düz mesaj" }), "Düz mesaj");
   assert.match(localDateStr(new Date(2026, 11, 26)), /^2026-12-26$/);
+});
+
+test("computeContextRingState uses exact Strata context_fill during live reading/generating/idle without synthetic estimates or Math.max lock", () => {
+  // 1) reading fazı
+  const r1 = computeContextRingState({
+    streaming: true,
+    sessionCtx: 99000, // eski hatalı yüksek değer olsa bile Strata gerçeğini ezmemeli
+    maxCtx: 131072,
+    messages: [{ role: "user", content: "kısa" }],
+    slots: {
+      phase: "reading",
+      context_fill: {
+        source: "strata-metrics",
+        state: "reading",
+        max_context: 262144,
+        used: 55000,
+        pct: 21,
+        cached: 40000,
+        reading: 15000,
+        answer: 0,
+        free: 207144,
+      },
+      strata_live: { prompt_tokens: 60000, prompt_read: 55000, prompt_total: 60000 },
+    },
+  });
+  assert.equal(r1.isStrataExact, true);
+  assert.equal(r1.activeLimit, 262144);
+  assert.equal(r1.totalUsed, 55000);
+  assert.equal(r1.pct, 21);
+  assert.equal(r1.strataCached, 40000);
+  assert.equal(r1.strataReading, 15000);
+  assert.equal(r1.strataAnswer, 0);
+  assert.equal(r1.remaining, 207144);
+  assert.equal(r1.tokSystem, 0);
+
+  // 2) generating fazı (61k / 256K -> %23)
+  const r2 = computeContextRingState({
+    streaming: true,
+    sessionCtx: 99000,
+    slots: {
+      phase: "writing",
+      context_fill: {
+        source: "strata-metrics",
+        state: "generating",
+        max_context: 262144,
+        used: 61000,
+        pct: 23,
+        cached: 40000,
+        reading: 20000,
+        answer: 1000,
+        free: 201144,
+      },
+    },
+  });
+  assert.equal(r2.totalUsed, 61000);
+  assert.equal(r2.pct, 23);
+  assert.equal(r2.strataAnswer, 1000);
+
+  // 3) motor yeniden başlatıldığında idle -> 0'a inebilmeli (eski 61k'da takılı kalmamalı)
+  const r3 = computeContextRingState({
+    streaming: false,
+    sessionCtx: 61000,
+    slots: {
+      phase: "idle",
+      context_fill: {
+        source: "strata-metrics",
+        state: "idle",
+        max_context: 262144,
+        used: 0,
+        pct: 0,
+        cached: 0,
+        reading: 0,
+        answer: 0,
+        free: 262144,
+      },
+    },
+  });
+  assert.equal(r3.totalUsed, 0);
+  assert.equal(r3.pct, 0);
 });

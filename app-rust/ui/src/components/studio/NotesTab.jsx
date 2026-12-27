@@ -36,6 +36,18 @@ export default function NotesTab({
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (!noteName?.trim() || isBusy("saveNote")) return;
+        e.preventDefault();
+        saveNote?.();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [noteName, isBusy, saveNote]);
+
   const filteredNotes = useMemo(() => {
     const q = noteQ.trim().toLowerCase();
     return notes.filter((n) => {
@@ -86,40 +98,42 @@ export default function NotesTab({
   };
 
   return (
-    <div className="h-full min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-stretch">
+    <div className="h-full min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
       {/* Left Pane: Framed Markdown Notebook (Master-Detail) */}
       <div className="lg:col-span-7 h-full min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden flex flex-col">
-        <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <NotebookPen className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-            <span className="text-xs font-semibold text-[var(--text-primary)]">
+        <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <NotebookPen className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+            <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
               Markdown Defteri
             </span>
-            <Badge tone="neutral">{notes.length}</Badge>
+            <Badge tone="neutral" className="tabular">{notes.length}</Badge>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <Button
-              size="xs"
+              size="sm"
               variant="secondary"
+              className="!h-8 !rounded-xl"
               onClick={copyNote}
               disabled={!noteContent}
             >
               {copiedNote ? (
-                <Check className="w-3 h-3 text-[var(--success-text)]" />
+                <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
               ) : (
-                <Copy className="w-3 h-3" />
+                <Copy className="w-3.5 h-3.5" />
               )}
               {copiedNote ? "Kopyalandı" : "Kopyala"}
             </Button>
             <Button
-              size="xs"
+              size="sm"
               variant="secondary"
+              className="!h-8 !rounded-xl"
               onClick={() => {
                 setNoteName("yeni-not.md");
                 setNoteContent("");
               }}
             >
-              <Plus className="w-3 h-3" />
+              <Plus className="w-3.5 h-3.5" />
               Yeni Not
             </Button>
           </div>
@@ -127,11 +141,11 @@ export default function NotesTab({
 
         <div className="flex-1 grid grid-cols-1 md:grid-cols-12 min-h-0">
           {/* Note List Sidebar */}
-          <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)]/25 flex flex-col min-h-0">
-            <div className="p-2.5 border-b border-[var(--border-subtle)]">
-              <SearchInput value={noteQ} onChange={setNoteQ} placeholder="Not ara…" />
+          <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col min-h-0">
+            <div className="h-[48px] px-3 border-b border-[var(--border-subtle)] flex items-center shrink-0">
+              <SearchInput value={noteQ} onChange={setNoteQ} placeholder="Not ara…" className="w-full" />
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1">
+            <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
               {filteredNotes.length === 0 ? (
                 <div className="px-3 py-6 text-center text-[11px] text-[var(--text-muted)]">
                   Not bulunamadı
@@ -152,7 +166,7 @@ export default function NotesTab({
                       }`}
                     >
                       {active && (
-                        <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-[var(--accent)]" />
+                        <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
                       )}
                       <FileText className="w-3.5 h-3.5 shrink-0 opacity-75" />
                       <span className="truncate">{name}</span>
@@ -165,16 +179,17 @@ export default function NotesTab({
 
           {/* Markdown Editor */}
           <div className="md:col-span-8 flex flex-col min-h-0">
-            <div className="px-3.5 py-2.5 border-b border-[var(--border-subtle)] flex items-center gap-2 bg-[var(--bg-surface)]">
+            <div className="h-[48px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 bg-[var(--bg-surface)] shrink-0">
               <input
                 value={noteName}
                 onChange={(e) => setNoteName(e.target.value)}
                 placeholder="dosya-adi.md"
-                className="flex-1 min-w-0 ui-input font-mono text-xs"
+                className="flex-1 min-w-0 ui-input !h-8 !rounded-xl font-mono text-xs"
               />
               <Button
                 size="sm"
                 variant="primary"
+                className="!h-8 !rounded-xl shrink-0"
                 disabled={isBusy("saveNote") || !noteName?.trim()}
                 onClick={saveNote}
               >
@@ -187,13 +202,18 @@ export default function NotesTab({
               value={noteContent}
               onChange={(e) => setNoteContent(e.target.value)}
               placeholder="# Başlık&#10;&#10;Markdown not içeriğini buraya yaz…"
-              className="flex-1 min-h-0 w-full font-mono text-[12.5px] leading-relaxed bg-[var(--bg-code)]/55 px-4 py-3.5 outline-none resize-none text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              className="flex-1 min-h-0 w-full font-mono text-[12.5px] leading-relaxed bg-[var(--bg-code)]/65 px-4 py-3.5 outline-none resize-none text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
 
-            <div className="px-4 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between text-[10.5px] font-mono text-[var(--text-muted)] shrink-0">
-              <span>{noteName || "Adsız not"}</span>
-              <span>
-                {lineCount} satır · {wordCount} kelime
+            <div className="h-9 px-4 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--text-muted)] shrink-0">
+              <span className="truncate">{noteName || "Adsız not"}</span>
+              <span className="flex items-center gap-2 shrink-0 tabular">
+                <span>
+                  {lineCount.toLocaleString("tr-TR")} satır · {wordCount.toLocaleString("tr-TR")} kelime
+                </span>
+                <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                  Ctrl+S
+                </span>
               </span>
             </div>
           </div>
@@ -202,23 +222,23 @@ export default function NotesTab({
 
       {/* Right Pane: Framed Task Board */}
       <div className="lg:col-span-5 h-full min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden flex flex-col">
-        <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CheckSquare className="w-3.5 h-3.5 text-[var(--success-text)]" />
-            <span className="text-xs font-semibold text-[var(--text-primary)]">Görev Panosu</span>
+        <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckSquare className="w-4 h-4 text-[var(--success-text)] shrink-0" />
+            <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">Görev Panosu</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <Badge tone={progressPct === 100 && rawTodos.length > 0 ? "success" : "neutral"}>
+          <div className="flex items-center gap-2 shrink-0">
+            <Badge tone={progressPct === 100 && rawTodos.length > 0 ? "success" : "neutral"} className="tabular">
               %{progressPct}
             </Badge>
-            <span className="text-[11px] font-mono text-[var(--text-muted)]">
+            <span className="text-[11.5px] font-mono tabular text-[var(--text-muted)]">
               {doneCount}/{rawTodos.length}
             </span>
           </div>
         </div>
 
         {/* Animated Progress Strip */}
-        <div className="h-1.5 bg-[var(--bg-hover)] overflow-hidden">
+        <div className="h-1.5 bg-[var(--bg-hover)] overflow-hidden shrink-0">
           <motion.div
             initial={false}
             animate={{ width: `${progressPct}%` }}
@@ -228,7 +248,7 @@ export default function NotesTab({
         </div>
 
         {/* Filter + Quick Add */}
-        <div className="p-3.5 border-b border-[var(--border-subtle)] space-y-2.5 bg-[var(--bg-canvas)]/20">
+        <div className="p-4 border-b border-[var(--border-subtle)] space-y-3 bg-[var(--bg-canvas)]/20 shrink-0">
           <div className="flex items-center justify-between gap-2">
             <SegmentedControl
               value={todoFilter}
@@ -241,27 +261,29 @@ export default function NotesTab({
             />
           </div>
 
-          <div className="flex gap-2">
+          <div className="flex items-center gap-2">
             <input
               value={newTodoText}
               onChange={(e) => setNewTodoText(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addTodo") && newTodoText?.trim()) addTodo(); }}
               placeholder="Yeni görev ekle ve Enter'a bas…"
-              className="flex-1 ui-input text-xs"
+              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
             />
             <Button
               size="sm"
               variant="primary"
+              className="!h-9 !w-9 !p-0 !rounded-xl shrink-0"
               disabled={isBusy("addTodo") || !newTodoText?.trim()}
               onClick={addTodo}
+              title="Görev ekle"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-4 h-4" />
             </Button>
           </div>
         </div>
 
         {/* Task List */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2">
           {visibleTodos.length === 0 ? (
             <EmptyState
               icon={CheckSquare}
@@ -285,8 +307,8 @@ export default function NotesTab({
                   onClick={() => toggleTodo(item)}
                   className={`w-full text-left flex items-start gap-2.5 p-3 rounded-xl border transition cursor-pointer ${
                     done
-                      ? "bg-[var(--bg-canvas)]/35 border-[var(--border-subtle)] opacity-75 hover:opacity-100"
-                      : "bg-[var(--bg-code)]/55 border-[var(--border)] hover:bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
+                      ? "bg-[var(--bg-canvas)]/45 border-[var(--border-subtle)] opacity-75 hover:opacity-100"
+                      : "bg-[var(--bg-canvas)]/75 border-[var(--border)] hover:bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
                   }`}
                 >
                   {done ? (

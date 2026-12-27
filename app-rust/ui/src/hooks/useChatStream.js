@@ -19,8 +19,9 @@ export function useChatStream({
   const pendingSteerRef = useRef(null);
 
   const sendMessage = async (overrideText, baseMessages, reattachOpts = null) => {
-    const isReattach = Boolean(reattachOpts);
-    if (!isReattach && (streaming || streamingRef?.current)) return;
+    const isSteer = Boolean(reattachOpts?.steer);
+    const isReattach = Boolean(reattachOpts && !isSteer);
+    if (!isReattach && !isSteer && (streaming || streamingRef?.current)) return;
     const text = isReattach
       ? String(reattachOpts.userText || "")
       : (overrideText !== undefined ? overrideText : input).trim();
@@ -52,6 +53,8 @@ export function useChatStream({
           localStorage.setItem("minus-last-session", sid);
         } catch {}
         setSessionCtxById((prev) => ({ ...prev, [sid]: 0 }));
+        loadSessions();
+        setTimeout(() => loadSessions(), 450);
       } catch (e) {
         if (streamingRef) streamingRef.current = false;
         toast(`Oturum açılamadı: ${e.message}`, "err");
@@ -96,11 +99,15 @@ export function useChatStream({
         docsSnap.length > 0
           ? `${text || "Ekli dosyaları incele."}\n\n${docsSnap.map((d) => `📎 ${d.filename} (${d.chars} krk)`).join(" · ")}`
           : text || "[Görsel]";
-      setMessages([
-        ...startingList,
+      const appendedMsgs = [
         { role: "user", content: displayUser, image: img },
         { role: "assistant", blocks: [], live: true, meta: { startTs } },
-      ]);
+      ];
+      if (Array.isArray(baseMessages)) {
+        setMessages([...baseMessages, ...appendedMsgs]);
+      } else {
+        setMessages((prev) => [...prev, ...appendedMsgs]);
+      }
       setInput("");
       setAttachUrl("");
       setAttachedDocs([]);
@@ -154,7 +161,9 @@ export function useChatStream({
       });
       await readSseStream(reader, applyEventBatch);
     } catch (e) {
-      if (e.name !== "AbortError" && activeSessionRef.current === sid) {
+      if (e.name === "AbortError") {
+        turnMeta.status = "İptal";
+      } else if (activeSessionRef.current === sid) {
         setMessages((prev) => {
           if (!prev.length) return prev;
           const copy = [...prev];
@@ -198,7 +207,8 @@ export function useChatStream({
       }
       // Yalnızca token_usage ile Strata hızı gelmediyse /api/slots?fresh=1 yedeğine bak.
       const isSteeringNow = Boolean(pendingSteerRef.current && pendingSteerRef.current.sid === sid);
-      if (!isSteeringNow && (!turnMeta.readFromStrata || !turnMeta.writeFromStrata)) {
+      const isCancelledNow = turnMeta.status === "İptal";
+      if (!isSteeringNow && !isCancelledNow && (!turnMeta.readFromStrata || !turnMeta.writeFromStrata)) {
         try {
           let sd = null;
           for (let attempt = 0; attempt < 6; attempt++) {
@@ -260,19 +270,31 @@ export function useChatStream({
           }
           return copy;
         });
-        if (streamingRef) streamingRef.current = false;
-        setStreaming(false);
-        abortRef.current = null;
         if (pendingSteerRef.current && pendingSteerRef.current.sid === sid) {
           const nextSteer = pendingSteerRef.current;
           pendingSteerRef.current = null;
+          abortRef.current = null;
           toast("Mesaj hemen yönlendiriliyor…");
-          setTimeout(() => {
+          const dispatchSteer = () => {
             if (activeSessionRef.current === sid) {
-              sendMessageRef?.current?.(nextSteer.content);
+              if (streamingRef) streamingRef.current = false;
+              sendMessageRef?.current?.(nextSteer.content, undefined, { steer: true });
+            } else {
+              if (streamingRef) streamingRef.current = false;
+              setStreaming(false);
             }
-          }, 180);
-        } else if (turnMeta.status !== "İptal") {
+          };
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => setTimeout(dispatchSteer, 50));
+          } else {
+            setTimeout(dispatchSteer, 50);
+          }
+          return;
+        }
+        if (streamingRef) streamingRef.current = false;
+        setStreaming(false);
+        abortRef.current = null;
+        if (turnMeta.status !== "İptal") {
           api(`/api/queue/${encodeURIComponent(sid)}/pop`, { method: "POST" })
             .then((qRes) => {
               if (activeSessionRef.current !== sid) return;
@@ -296,13 +318,18 @@ export function useChatStream({
     }
   };
 
-  const stopStream = () => {
-    abortRef.current?.abort();
+  const stopStream = ({ keepStreamingVisual = false } = {}) => {
     const sid = activeSessionRef.current || sessionId;
-    if (sid)
+    if (sid) {
       api(`/api/sessions/${encodeURIComponent(sid)}/stop`, {
         method: "POST",
       }).catch(() => {});
+    }
+    abortRef.current?.abort();
+    if (!keepStreamingVisual) {
+      if (streamingRef) streamingRef.current = false;
+      setStreaming(false);
+    }
   };
 
   const steerMessage = (text, queuedItemId = null) => {
@@ -324,10 +351,17 @@ export function useChatStream({
       sendMessageRef?.current?.(clean);
       return;
     }
-    if (sid) {
-      pendingSteerRef.current = { sid, content: clean };
+    if (!abortRef.current) {
+      if (streamingRef) streamingRef.current = false;
+      sendMessageRef?.current?.(clean, undefined, { steer: true });
+      return;
     }
-    stopStream();
+    if (sid) {
+      const alreadyPending = pendingSteerRef.current && pendingSteerRef.current.sid === sid;
+      pendingSteerRef.current = { sid, content: clean };
+      if (alreadyPending) return;
+    }
+    stopStream({ keepStreamingVisual: true });
   };
 
   return { sendMessage, stopStream, steerMessage };

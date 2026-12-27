@@ -110,7 +110,7 @@ pub async fn v1_chat_completions(
         .http
         .post(format!("{base_trimmed}/v1/chat/completions"))
         .json(&body)
-        .timeout(Duration::from_secs(300));
+        .timeout(Duration::from_secs(1800));
     if let Some(k) = api_key {
         req = req.bearer_auth(k);
     }

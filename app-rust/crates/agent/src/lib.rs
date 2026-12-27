@@ -2,6 +2,15 @@ pub mod runtime;
 pub use runtime::{
     pipe_job_response, start_agent_api, start_llama_server, stop_agent_api, stop_llama_server,
 };
+pub mod strata_mgr;
+pub use strata_mgr::{
+    adopt_strata_model_profile, apply_strata_update, check_strata_updates, delete_strata_profile,
+    delete_strata_profile_in_dirs, find_strata_config_for_model, find_strata_runtime,
+    get_active_strata_api_key, is_strata_managed_by_minus, list_strata_native_configs,
+    normalize_strata_update_report, parse_strata_native_config_summary, read_strata_log_tail,
+    rollback_strata_engine, scan_strata_model_path, start_strata_server, stop_strata_server,
+    update_strata_native_config,
+};
 pub mod cloud;
 pub mod context;
 pub mod healing;
@@ -24,7 +33,6 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    fs,
     process::Child,
     sync::{Arc, Mutex},
     time::Duration,
@@ -101,7 +109,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 pub fn needs_compaction(used_tokens: u64, ctx_size: u64) -> bool {
-    ctx_size > 0 && used_tokens.saturating_mul(100) >= ctx_size.saturating_mul(80)
+    ctx_size > 0 && used_tokens.saturating_mul(100) >= ctx_size.saturating_mul(95)
 }
 
 /// Tüm `<think>...</think>` (ve kapanmamış `<think>...` / açılışsız `...</think>`) bloklarını nihai yanıttan ayırır.
@@ -234,6 +242,17 @@ pub fn trim_head_tail(s: &str, max_chars: usize) -> String {
     format!("{h}\n...[kırpıldı]...\n{t}")
 }
 
+static STRATA_KEY_CACHE: std::sync::OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
+    std::sync::OnceLock::new();
+
+pub fn invalidate_strata_api_key_cache() {
+    if let Some(lock) = STRATA_KEY_CACHE.get() {
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+        }
+    }
+}
+
 fn load_strata_api_key() -> Option<String> {
     if let Ok(key) = std::env::var("STRATA_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")) {
         let k = key.trim();
@@ -241,37 +260,11 @@ fn load_strata_api_key() -> Option<String> {
             return Some(k.to_string());
         }
     }
-    let home = std::env::var("USERPROFILE").ok()?;
-    let dir = std::path::PathBuf::from(home)
-        .join(".strata")
-        .join("data")
-        .join("native-instances");
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(key) = val
-                    .get("api_key")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(key.to_string());
-                }
-            }
-        }
-    }
-    None
+    strata_mgr::get_active_strata_api_key()
 }
 
 pub fn get_strata_api_key() -> Option<String> {
-    static CACHE: std::sync::OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
-        std::sync::OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let lock = STRATA_KEY_CACHE.get_or_init(|| Mutex::new(None));
     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((ts, ref cached)) = *g {
         if ts.elapsed() < Duration::from_secs(5) {
@@ -284,7 +277,9 @@ pub fn get_strata_api_key() -> Option<String> {
 }
 
 fn is_strata_url(base_url: &str) -> bool {
-    base_url.contains(":47831") || base_url.to_ascii_lowercase().contains("strata")
+    base_url.contains(":18500")
+        || base_url.contains(":47831")
+        || base_url.to_ascii_lowercase().contains("strata")
 }
 
 /// LLM'e (`/v1/chat/completions`, stream: false) bağlanarak Türkçe özet üretir;
@@ -356,7 +351,7 @@ pub async fn send_llama_chat_stream(
         .post(format!("{base}/v1/chat/completions"))
         .header(header::ACCEPT, "text/event-stream")
         .json(payload)
-        .timeout(Duration::from_secs(600));
+        .timeout(Duration::from_secs(1800));
     if is_strata_url(base) {
         if let Some(key) = get_strata_api_key() {
             req = req.bearer_auth(key);

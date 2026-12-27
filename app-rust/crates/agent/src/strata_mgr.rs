@@ -1,0 +1,2009 @@
+//! Headless Strata Motor Yöneticisi (`strata_mgr.rs`):
+//! Strata masaüstü arayüzünü (:47831) açmadan doğrudan `python.exe -m serve.server --engine strata`
+//! (→ `strata.exe` + `strata-vision.exe`) sürecini Minus alt süreci olarak başlatır, durdurur ve
+//! `%USERPROFILE%\.strata\data\native-instances\*.json` yapılandırmalarını güvenle okur/günceller.
+
+use crate::{stop_llama_server, AppState};
+use minus_core::port_open;
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+static ACTIVE_STRATA_CONFIG: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn set_active_strata_config(p: Option<PathBuf>) {
+    let lock = ACTIVE_STRATA_CONFIG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = p;
+    }
+    crate::invalidate_strata_api_key_cache();
+}
+
+fn read_api_key_from_file(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("api_key")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Aktif Strata (:18500) yapılandırmasının api_key değerini güvenli biçimde döner.
+pub fn get_active_strata_api_key() -> Option<String> {
+    if let Some(lock) = ACTIVE_STRATA_CONFIG.get() {
+        if let Ok(g) = lock.lock() {
+            if let Some(ref p) = *g {
+                if let Some(k) = read_api_key_from_file(p) {
+                    return Some(k);
+                }
+            }
+        }
+    }
+    let configs = list_strata_native_configs();
+    if let Some(c18500) = configs.iter().find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500)) {
+        if let Some(p) = c18500.get("config_path").and_then(|v| v.as_str()) {
+            if let Some(k) = read_api_key_from_file(Path::new(p)) {
+                return Some(k);
+            }
+        }
+    }
+    for c in configs {
+        if let Some(p) = c.get("config_path").and_then(|v| v.as_str()) {
+            if let Some(k) = read_api_key_from_file(Path::new(p)) {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+/// `logs/strata-server.log` son satırlarını yükleme ilerlemesi/hata takibi için okur.
+pub fn read_strata_log_tail(logs_dir: &Path, max_lines: usize) -> Vec<String> {
+    let path = logs_dir.join("strata-server.log");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].to_vec()
+}
+
+fn local_appdata_dir() -> Option<PathBuf> {
+    env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+/// Kurulu Strata headless çalışma zamanını (`python.exe`, `control_dir`) bulur.
+pub fn find_strata_runtime() -> Option<(PathBuf, PathBuf)> {
+    let local = local_appdata_dir()?;
+    let primary_ctrl = local.join("Programs").join("Strata").join("control");
+    let primary_py = primary_ctrl.join("python").join("python.exe");
+    if primary_py.is_file() {
+        return Some((primary_py, primary_ctrl));
+    }
+    let comp_ctrl = local.join("Strata").join("components").join("control");
+    if let Ok(rd) = fs::read_dir(&comp_ctrl) {
+        let mut versions: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join("python").join("python.exe").is_file())
+            .collect();
+        versions.sort();
+        if let Some(latest) = versions.pop() {
+            return Some((latest.join("python").join("python.exe"), latest));
+        }
+    }
+    None
+}
+
+fn get_arg_val(args: &[Value], flag: &str) -> Option<String> {
+    for i in 0..args.len().saturating_sub(1) {
+        if args[i].as_str() == Some(flag) {
+            if let Some(v) = args[i + 1].as_str() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_arg_flag(args: &[Value], flag: &str) -> bool {
+    args.iter().any(|a| a.as_str() == Some(flag))
+}
+
+fn set_arg_val(args: &mut Vec<Value>, flag: &str, value: &str) {
+    for i in 0..args.len().saturating_sub(1) {
+        if args[i].as_str() == Some(flag) {
+            args[i + 1] = json!(value);
+            return;
+        }
+    }
+    args.push(json!(flag));
+    args.push(json!(value));
+}
+
+fn set_arg_bool_flag(args: &mut Vec<Value>, flag: &str, enabled: bool) {
+    let present = has_arg_flag(args, flag);
+    if enabled && !present {
+        args.push(json!(flag));
+    } else if !enabled && present {
+        args.retain(|v| v.as_str() != Some(flag));
+    }
+}
+
+fn remove_arg_val(args: &mut Vec<Value>, flag: &str) {
+    while let Some(pos) = args.iter().position(|v| v.as_str() == Some(flag)) {
+        args.remove(pos);
+        if pos < args.len() && !args[pos].as_str().unwrap_or("").starts_with("--") {
+            args.remove(pos);
+        }
+    }
+}
+
+fn sanitize_profile_path_input(val: &str) -> Result<String, String> {
+    let trimmed = val.trim();
+    if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err("Dosya yolu geçersiz kontrol karakteri içeriyor.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Bir `native-instances/*.json` dosyasından UI'a güvenli (api_key hariç!) yapılandırma özetini çıkarır.
+pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let args = v
+        .get("args")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let model_name = v
+        .get("model_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let shape_title = v
+        .get("shape_title")
+        .and_then(|x| x.as_str())
+        .unwrap_or(&model_name)
+        .to_string();
+    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(18500);
+    let max_context = get_arg_val(&args, "--max-context")
+        .or_else(|| get_arg_val(&args, "--ctx"))
+        .unwrap_or_else(|| "262144".to_string());
+    let kv = get_arg_val(&args, "--kv").unwrap_or_else(|| "int8".to_string());
+    let expert_cache = get_arg_val(&args, "--expert-cache").unwrap_or_else(|| "auto".to_string());
+    let vram_reserve_mib =
+        get_arg_val(&args, "--vram-reserve-mib").unwrap_or_else(|| "512".to_string());
+    let prefill = get_arg_val(&args, "--prefill").unwrap_or_else(|| "4096".to_string());
+    let spec = v
+        .get("qwen4_mtp_spec")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .or_else(|| get_arg_val(&args, "--spec"))
+        .unwrap_or_else(|| "3".to_string());
+    let vision = v
+        .get("ui_vision_enabled")
+        .and_then(|x| x.as_bool())
+        .unwrap_or_else(|| has_arg_flag(&args, "--vision") || get_arg_val(&args, "--mmproj").is_some());
+    let thinking = v
+        .get("thinking")
+        .and_then(|x| x.as_str())
+        .unwrap_or("on")
+        .to_string();
+    let effort = if thinking.eq_ignore_ascii_case("off") {
+        "off".to_string()
+    } else {
+        v.get("effort")
+            .or_else(|| v.get("reasoning_effort"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("high")
+            .to_string()
+    };
+    let ram_keep_gib = v
+        .get("env")
+        .and_then(|e| e.get("STRATA_RAM_KEEP_GIB"))
+        .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_u64().map(|n| n.to_string())))
+        .unwrap_or_else(|| "5".to_string());
+    let pack_path = get_arg_val(&args, "--pack").unwrap_or_default();
+    let native_path = get_arg_val(&args, "--native")
+        .or_else(|| get_arg_val(&args, "--model"))
+        .unwrap_or_default();
+    let ple_path = get_arg_val(&args, "--ple-gguf").unwrap_or_default();
+    let expert_profile_path = get_arg_val(&args, "--expert-profile").unwrap_or_default();
+    let mmproj_path = v
+        .pointer("/vision/mmproj")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| v.get("glimmer_mmproj").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .or_else(|| get_arg_val(&args, "--mmproj"))
+        .unwrap_or_default();
+    let mtp_path = v
+        .get("qwen4_mtp")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let loop_path = v
+        .get("qwen4_loop")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| get_arg_val(&args, "--loop"))
+        .unwrap_or_default();
+    let arch = v.get("arch").and_then(|x| x.as_str()).unwrap_or("strata").to_string();
+    let resource_profile = v
+        .get("ui_resource_profile")
+        .and_then(|x| x.as_str())
+        .unwrap_or("work")
+        .to_string();
+    let spec_min_p = get_arg_val(&args, "--spec-min-p").unwrap_or_else(|| "0.5".to_string());
+    let kv_grow = has_arg_flag(&args, "--kv-grow");
+    let kv_resident = get_arg_val(&args, "--kv-resident").unwrap_or_else(|| "0".to_string());
+    let prompt_cache_spread = v
+        .get("prompt_cache_spread")
+        .and_then(|x| x.as_bool())
+        .unwrap_or_else(|| has_arg_flag(&args, "--prompt-cache-spread"));
+    let vram_elastic = v
+        .get("vram_elastic")
+        .and_then(|x| x.as_bool())
+        .unwrap_or_else(|| has_arg_flag(&args, "--vram-elastic"));
+    let mtp_mode = if v.get("mtp").and_then(|x| x.as_bool()) == Some(false) {
+        "off".to_string()
+    } else if v.get("mtp").and_then(|x| x.as_bool()) == Some(true)
+        || v.get("qwen4_mtp_mode").and_then(|x| x.as_str()) == Some("on")
+    {
+        "on".to_string()
+    } else {
+        "auto".to_string()
+    };
+    let drafting = v
+        .get("drafting")
+        .and_then(|x| x.as_str())
+        .unwrap_or("auto")
+        .to_string();
+    let batch_mtp = v
+        .get("batchMtp")
+        .and_then(|x| x.as_bool())
+        .unwrap_or_else(|| has_arg_flag(&args, "--batch-mtp"));
+    let q4_loop = v
+        .get("qwen4_loop")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or_else(|| has_arg_flag(&args, "--loop-passes") || has_arg_flag(&args, "--loop"));
+    let parallel = v
+        .get("parallel")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .or_else(|| get_arg_val(&args, "--parallel"))
+        .unwrap_or_else(|| "1".to_string());
+    let reasoning_budget_tokens = v
+        .get("reasoning_budget_tokens")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "0".to_string());
+    let fit_max_tokens = v
+        .get("fit_max_tokens")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
+    let effort_position = v
+        .get("effort_position")
+        .and_then(|x| x.as_str())
+        .unwrap_or("start")
+        .to_string();
+    let anthropic_thinking = v
+        .get("anthropic_thinking")
+        .and_then(|x| x.as_str())
+        .unwrap_or("model")
+        .to_string();
+    let idle_unload_s = v
+        .get("idle_unload_s")
+        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64)))
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "0".to_string());
+    let lazy_load = v.get("lazy_load").and_then(|x| x.as_bool()).unwrap_or(false);
+    let engine_silence_s = v
+        .get("engine_silence_s")
+        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64)))
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "300".to_string());
+    let api_monitor = v.get("api_monitor").and_then(|x| x.as_bool()).unwrap_or(false);
+    let aliases = v
+        .get("aliases")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let vision_tokens = v
+        .get("vision_tokens")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "1024".to_string());
+    let vision_min_tokens = v
+        .get("vision_min_tokens")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "0".to_string());
+    let sampling = v.get("sampling").cloned().unwrap_or_else(|| json!({}));
+    let has_vision_mmproj = !mmproj_path.is_empty();
+    let has_mtp = !mtp_path.is_empty() || v.get("mtp").and_then(|x| x.as_bool()) == Some(true);
+    let config_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let config_source = if path.to_string_lossy().to_ascii_lowercase().contains("native-instances") {
+        "native-instance"
+    } else {
+        "install"
+    };
+
+    let mut files_map = serde_json::Map::new();
+    if !native_path.is_empty() { files_map.insert("model".into(), json!(native_path)); }
+    if !ple_path.is_empty() { files_map.insert("ple".into(), json!(ple_path)); }
+    if !pack_path.is_empty() { files_map.insert("pack".into(), json!(pack_path)); }
+    if !mmproj_path.is_empty() { files_map.insert("mmproj".into(), json!(mmproj_path)); }
+    if !mtp_path.is_empty() { files_map.insert("mtp".into(), json!(mtp_path)); }
+    if !expert_profile_path.is_empty() { files_map.insert("expert_profile".into(), json!(expert_profile_path)); }
+    if !loop_path.is_empty() { files_map.insert("loop".into(), json!(loop_path)); }
+
+    let mut out = serde_json::Map::new();
+    out.insert("config_id".into(), json!(config_id));
+    out.insert("config_path".into(), json!(path.to_string_lossy()));
+    out.insert("config_source".into(), json!(config_source));
+    out.insert("model_name".into(), json!(model_name));
+    out.insert("shape_title".into(), json!(shape_title));
+    out.insert("arch".into(), json!(arch));
+    out.insert("port".into(), json!(port));
+    out.insert("max_context".into(), json!(max_context));
+    out.insert("kv".into(), json!(kv));
+    out.insert("kv_grow".into(), json!(kv_grow));
+    out.insert("kv_resident".into(), json!(kv_resident));
+    out.insert("prompt_cache_spread".into(), json!(prompt_cache_spread));
+    out.insert("vram_elastic".into(), json!(vram_elastic));
+    out.insert("mtp_mode".into(), json!(mtp_mode));
+    out.insert("drafting".into(), json!(drafting));
+    out.insert("batch_mtp".into(), json!(batch_mtp));
+    out.insert("q4_loop".into(), json!(q4_loop));
+    out.insert("parallel".into(), json!(parallel));
+    out.insert("reasoning_budget_tokens".into(), json!(reasoning_budget_tokens));
+    out.insert("fit_max_tokens".into(), json!(fit_max_tokens));
+    out.insert("effort_position".into(), json!(effort_position));
+    out.insert("anthropic_thinking".into(), json!(anthropic_thinking));
+    out.insert("idle_unload_s".into(), json!(idle_unload_s));
+    out.insert("lazy_load".into(), json!(lazy_load));
+    out.insert("engine_silence_s".into(), json!(engine_silence_s));
+    out.insert("api_monitor".into(), json!(api_monitor));
+    out.insert("aliases".into(), json!(aliases));
+    out.insert("vision_tokens".into(), json!(vision_tokens));
+    out.insert("vision_min_tokens".into(), json!(vision_min_tokens));
+    out.insert("sampling".into(), sampling);
+    out.insert("expert_cache".into(), json!(expert_cache));
+    out.insert("vram_reserve_mib".into(), json!(vram_reserve_mib));
+    out.insert("prefill".into(), json!(prefill));
+    out.insert("spec".into(), json!(spec));
+    out.insert("spec_min_p".into(), json!(spec_min_p));
+    out.insert("vision".into(), json!(vision));
+    out.insert("has_vision_mmproj".into(), json!(has_vision_mmproj));
+    out.insert("has_mtp".into(), json!(has_mtp));
+    out.insert("resource_profile".into(), json!(resource_profile));
+    out.insert("thinking".into(), json!(thinking));
+    out.insert("effort".into(), json!(effort));
+    out.insert("ram_keep_gib".into(), json!(ram_keep_gib));
+    out.insert("pack_path".into(), json!(pack_path));
+    out.insert("native_path".into(), json!(native_path));
+    out.insert("files".into(), Value::Object(files_map));
+    Some(Value::Object(out))
+}
+
+/// `%USERPROFILE%\.strata\data\native-instances\*.json` ve `%LOCALAPPDATA%\Strata\install\strata-*.json`
+/// profillerini listeler (`native-instances` öncelikli, her grupta en yeniden en eskiye).
+pub fn list_strata_native_configs() -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let collect_dir = |dir: &Path, prefix_filter: Option<&str>| -> Vec<Value> {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && prefix_filter
+                        .map(|pref| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.starts_with(pref))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(true)
+            })
+            .map(|p| {
+                let mtime = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (mtime, p)
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files
+            .into_iter()
+            .filter_map(|(_, p)| parse_strata_native_config_summary(&p))
+            .collect()
+    };
+    if let Some(home) = user_home_dir() {
+        let ni_dir = home.join(".strata").join("data").join("native-instances");
+        out.extend(collect_dir(&ni_dir, None));
+    }
+    if let Some(local) = local_appdata_dir() {
+        let inst_dir = local.join("Strata").join("install");
+        out.extend(collect_dir(&inst_dir, Some("strata-")));
+    }
+    out
+}
+
+/// Verilen model adına (ör. `strata-qwen4-35b-a3b` veya `qwen4-35b-a3b`) en uygun Strata config dosyasını bulur.
+/// Belirli bir model adı verildiyse yalnızca o modele ait profili döner (başka modelin profiline düşmez) ve `:18500` portlu profili önceliklendirir.
+pub fn find_strata_config_for_model(model_hint: &str) -> Option<Value> {
+    let configs = list_strata_native_configs();
+    if configs.is_empty() {
+        return None;
+    }
+    let hint = model_hint
+        .trim()
+        .strip_prefix("strata-")
+        .unwrap_or(model_hint.trim())
+        .to_ascii_lowercase();
+    if !hint.is_empty() && hint != "strata" {
+        let matches: Vec<&Value> = configs
+            .iter()
+            .filter(|c| {
+                let mn = c.get("model_name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                let np = c.get("native_path").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                let pp = c.get("pack_path").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                mn.contains(&hint) || np.contains(&hint) || pp.contains(&hint)
+            })
+            .collect();
+        if let Some(m18500) = matches.iter().find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500)) {
+            return Some((*m18500).clone());
+        }
+        return matches.first().map(|c| (*c).clone());
+    }
+    configs
+        .iter()
+        .find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500))
+        .cloned()
+        .or_else(|| configs.into_iter().next())
+}
+
+/// Strata `native-instances/*.json` içindeki motor ayarlarını `api_key` ve dosya yollarına dokunmadan günceller.
+pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<Value, String> {
+    let raw = fs::read_to_string(config_path)
+        .map_err(|e| format!("Strata yapılandırması okunamadı ({}): {e}", config_path.display()))?;
+    let mut cfg: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Strata yapılandırması JSON hatası: {e}"))?;
+    let Some(obj) = cfg.as_object_mut() else {
+        return Err("Geçersiz Strata yapılandırma nesnesi".to_string());
+    };
+
+    let get_str = |k: &str| -> Option<String> {
+        patch.get(k).and_then(|v| {
+            let s = v
+                .as_str()
+                .map(|x| x.trim().to_string())
+                .unwrap_or_else(|| v.to_string());
+            if s.is_empty() || s == "null" {
+                None
+            } else {
+                Some(s)
+            }
+        })
+    };
+
+    let ctx_size = get_str("ctx-size").or_else(|| get_str("max_context"));
+    let kv = get_str("strata_kv").or_else(|| get_str("kv"));
+    let expert_cache = get_str("strata_expert_cache").or_else(|| get_str("expert_cache"));
+    let vram_reserve = get_str("strata_vram_reserve").or_else(|| get_str("vram_reserve_mib"));
+    let prefill = get_str("strata_prefill").or_else(|| get_str("prefill"));
+    let spec = get_str("strata_spec").or_else(|| get_str("spec"));
+    let spec_min_p = get_str("strata_spec_min_p").or_else(|| get_str("spec_min_p"));
+    let kv_resident = get_str("strata_kv_resident").or_else(|| get_str("kv_resident"));
+    let mtp_mode = get_str("strata_mtp_mode").or_else(|| get_str("mtp_mode"));
+    let resource_profile = get_str("strata_resource_profile").or_else(|| get_str("resource_profile"));
+    let effort = get_str("reasoning-effort").or_else(|| get_str("effort"));
+    let ram_keep = get_str("strata_ram_keep_gib").or_else(|| get_str("ram_keep_gib"));
+    let vision = patch
+        .get("strata_vision")
+        .or_else(|| patch.get("vision"))
+        .and_then(|v| v.as_bool());
+    let kv_grow = patch
+        .get("strata_kv_grow")
+        .or_else(|| patch.get("kv_grow"))
+        .and_then(|v| v.as_bool());
+    let prompt_cache_spread = patch
+        .get("strata_prompt_cache_spread")
+        .or_else(|| patch.get("prompt_cache_spread"))
+        .and_then(|v| v.as_bool());
+    let vram_elastic = patch
+        .get("strata_vram_elastic")
+        .or_else(|| patch.get("vram_elastic"))
+        .and_then(|v| v.as_bool());
+    let batch_mtp = patch
+        .get("strata_batch_mtp")
+        .or_else(|| patch.get("batchMtp"))
+        .and_then(|v| v.as_bool());
+    let fit_max_tokens = patch
+        .get("strata_fit_max_tokens")
+        .or_else(|| patch.get("fit_max_tokens"))
+        .and_then(|v| v.as_bool());
+    let lazy_load = patch
+        .get("strata_lazy_load")
+        .or_else(|| patch.get("lazy_load"))
+        .and_then(|v| v.as_bool());
+    let api_monitor = patch
+        .get("strata_api_monitor")
+        .or_else(|| patch.get("api_monitor"))
+        .and_then(|v| v.as_bool());
+    let drafting = get_str("strata_drafting").or_else(|| get_str("drafting"));
+    let parallel = get_str("strata_parallel").or_else(|| get_str("parallel"));
+    let reasoning_budget = get_str("strata_reasoning_budget_tokens").or_else(|| get_str("reasoning_budget_tokens"));
+    let effort_position = get_str("strata_effort_position").or_else(|| get_str("effort_position"));
+    let anthropic_thinking = get_str("strata_anthropic_thinking").or_else(|| get_str("anthropic_thinking"));
+    let idle_unload_s = get_str("strata_idle_unload_s").or_else(|| get_str("idle_unload_s"));
+    let engine_silence_s = get_str("strata_engine_silence_s").or_else(|| get_str("engine_silence_s"));
+    let vision_tokens = get_str("strata_vision_tokens").or_else(|| get_str("vision_tokens"));
+    let vision_min_tokens = get_str("strata_vision_min_tokens").or_else(|| get_str("vision_min_tokens"));
+    let aliases_raw = patch.get("strata_aliases").or_else(|| patch.get("aliases")).and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    obj.insert("port".to_string(), json!(18500));
+    if let Some(ref rp) = resource_profile {
+        obj.insert("ui_resource_profile".to_string(), json!(rp));
+    }
+
+    let is_glimmer_cfg = obj
+        .get("arch")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase().contains("glimmer"))
+        .unwrap_or(false)
+        || obj
+            .get("family")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("glimmer"))
+            .unwrap_or(false);
+
+    for arr_key in ["args", "args_written"] {
+        if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
+            if let Some(ref c) = ctx_size {
+                if c.parse::<u64>().is_ok() {
+                    if is_glimmer_cfg || get_arg_val(arr, "--ctx").is_some() {
+                        set_arg_val(arr, "--ctx", c);
+                    } else {
+                        set_arg_val(arr, "--max-context", c);
+                    }
+                }
+            }
+            if let Some(ref k) = kv {
+                set_arg_val(arr, "--kv", k);
+            }
+            if let Some(kg) = kv_grow {
+                set_arg_bool_flag(arr, "--kv-grow", kg);
+            }
+            if let Some(pcs) = prompt_cache_spread {
+                set_arg_bool_flag(arr, "--prompt-cache-spread", pcs);
+            }
+            if let Some(ve) = vram_elastic {
+                set_arg_bool_flag(arr, "--vram-elastic", ve);
+            }
+            if let Some(bm) = batch_mtp {
+                set_arg_bool_flag(arr, "--batch-mtp", bm);
+            }
+            if let Some(ref kr) = kv_resident {
+                let kr_low = kr.to_ascii_lowercase();
+                if kr_low == "0" || kr_low == "off" || kr_low == "none" {
+                    if let Some(pos) = arr.iter().position(|v| v.as_str() == Some("--kv-resident")) {
+                        arr.remove(pos);
+                        if pos < arr.len() && !arr[pos].as_str().unwrap_or("").starts_with("--") {
+                            arr.remove(pos);
+                        }
+                    }
+                } else if kr.parse::<u64>().is_ok() {
+                    set_arg_val(arr, "--kv-resident", kr);
+                }
+            }
+            if let Some(ref ec) = expert_cache {
+                set_arg_val(arr, "--expert-cache", ec);
+            }
+            if let Some(ref vr) = vram_reserve {
+                if vr.parse::<u64>().is_ok() {
+                    set_arg_val(arr, "--vram-reserve-mib", vr);
+                }
+            }
+            if let Some(ref pf) = prefill {
+                let pf_low = pf.to_ascii_lowercase();
+                if pf_low == "auto" || pf_low.starts_with("auto:") || pf.parse::<u64>().is_ok() {
+                    set_arg_val(arr, "--prefill", pf);
+                }
+            }
+            if let Some(ref sp) = spec {
+                if sp.parse::<u64>().is_ok() {
+                    set_arg_val(arr, "--spec", sp);
+                }
+            }
+            if let Some(ref smp) = spec_min_p {
+                if smp.parse::<f64>().is_ok() {
+                    set_arg_val(arr, "--spec-min-p", smp);
+                }
+            }
+            if let Some(vis) = vision {
+                set_arg_bool_flag(arr, "--vision", vis);
+            }
+        }
+    }
+
+    if let Some(ref vr) = vram_reserve {
+        if vr.parse::<u64>().is_ok() {
+            let ua = obj
+                .entry("user_args")
+                .or_insert_with(|| json!([]))
+                .as_array_mut();
+            if let Some(arr) = ua {
+                set_arg_val(arr, "--vram-reserve-mib", vr);
+            }
+        }
+    }
+    if let Some(pcs) = prompt_cache_spread {
+        obj.insert("prompt_cache_spread".to_string(), json!(pcs));
+    }
+    if let Some(ve) = vram_elastic {
+        obj.insert("vram_elastic".to_string(), json!(ve));
+    }
+    if let Some(bm) = batch_mtp {
+        obj.insert("batchMtp".to_string(), json!(bm));
+    }
+    if let Some(ref dr) = drafting {
+        let d = dr.to_ascii_lowercase();
+        if d == "auto" {
+            obj.remove("drafting");
+        } else if matches!(d.as_str(), "mtp" | "dflash2" | "off") {
+            obj.insert("drafting".to_string(), json!(d));
+        }
+    }
+    if let Some(ref par) = parallel {
+        if let Ok(n) = par.parse::<u64>() {
+            let clamped = n.clamp(1, 8);
+            if clamped == 1 {
+                obj.remove("parallel");
+            } else {
+                obj.insert("parallel".to_string(), json!(clamped));
+            }
+        }
+    }
+    if let Some(ref rb) = reasoning_budget {
+        if let Ok(n) = rb.parse::<u64>() {
+            if n == 0 {
+                obj.remove("reasoning_budget_tokens");
+            } else {
+                obj.insert("reasoning_budget_tokens".to_string(), json!(n));
+            }
+        }
+    }
+    if let Some(fmt) = fit_max_tokens {
+        obj.insert("fit_max_tokens".to_string(), json!(fmt));
+    }
+    if let Some(ref ep) = effort_position {
+        let e = ep.to_ascii_lowercase();
+        if e == "start" || e == "end" {
+            obj.insert("effort_position".to_string(), json!(e));
+        }
+    }
+    if let Some(ref at) = anthropic_thinking {
+        let a = at.to_ascii_lowercase();
+        if a == "model" || a == "on_request" {
+            obj.insert("anthropic_thinking".to_string(), json!(a));
+        }
+    }
+    if let Some(ref iu) = idle_unload_s {
+        if let Ok(n) = iu.parse::<u64>() {
+            if n == 0 {
+                obj.remove("idle_unload_s");
+            } else {
+                obj.insert("idle_unload_s".to_string(), json!(n));
+            }
+        }
+    }
+    if let Some(ll) = lazy_load {
+        obj.insert("lazy_load".to_string(), json!(ll));
+    }
+    if let Some(ref es) = engine_silence_s {
+        if let Ok(n) = es.parse::<u64>() {
+            obj.insert("engine_silence_s".to_string(), json!(n));
+        }
+    }
+    if let Some(am) = api_monitor {
+        obj.insert("api_monitor".to_string(), json!(am));
+    }
+    if let Some(ref vt) = vision_tokens {
+        if let Ok(n) = vt.parse::<u64>() {
+            if n >= 1 && n <= 16384 {
+                obj.insert("vision_tokens".to_string(), json!(n));
+            }
+        }
+    }
+    if let Some(ref vmt) = vision_min_tokens {
+        if let Ok(n) = vmt.parse::<u64>() {
+            if n == 0 {
+                obj.remove("vision_min_tokens");
+            } else if n <= 16384 {
+                obj.insert("vision_min_tokens".to_string(), json!(n));
+            }
+        }
+    }
+    if let Some(al) = aliases_raw {
+        let list: Vec<String> = al
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if list.is_empty() {
+            obj.remove("aliases");
+        } else {
+            obj.insert("aliases".to_string(), json!(list));
+        }
+    }
+    // Sampling block (native-settings.mjs: temperature, top_p, top_k 1..64, min_p, repetition_penalty, presence_penalty, frequency_penalty, penalty_last_n, seed)
+    {
+        let mut samp = obj
+            .get("sampling")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let mut samp_touched = false;
+        if let Some(t) = get_str("temp").and_then(|s| s.parse::<f64>().ok()) {
+            samp.insert("temperature".to_string(), json!(t.clamp(0.0, 10.0)));
+            samp_touched = true;
+        }
+        if let Some(p) = get_str("top-p").and_then(|s| s.parse::<f64>().ok()) {
+            samp.insert("top_p".to_string(), json!(p.clamp(0.01, 1.0)));
+            samp_touched = true;
+        }
+        if let Some(k) = get_str("top-k").and_then(|s| s.parse::<u64>().ok()) {
+            samp.insert("top_k".to_string(), json!(k.clamp(1, 64)));
+            samp_touched = true;
+        }
+        if let Some(mp) = get_str("strata_min_p").and_then(|s| s.parse::<f64>().ok()) {
+            samp.insert("min_p".to_string(), json!(mp.clamp(0.0, 1.0)));
+            samp_touched = true;
+        }
+        if let Some(rp) = get_str("strata_repetition_penalty").and_then(|s| s.parse::<f64>().ok()) {
+            samp.insert("repetition_penalty".to_string(), json!(rp.clamp(0.1, 10.0)));
+            samp_touched = true;
+        }
+        if let Some(pp) = get_str("strata_presence_penalty").and_then(|s| s.parse::<f64>().ok()) {
+            samp.insert("presence_penalty".to_string(), json!(pp.clamp(0.0, 10.0)));
+            samp_touched = true;
+        }
+        if let Some(fp) = get_str("strata_frequency_penalty").and_then(|s| s.parse::<f64>().ok()) {
+            samp.insert("frequency_penalty".to_string(), json!(fp.clamp(0.0, 10.0)));
+            samp_touched = true;
+        }
+        if let Some(pln) = get_str("strata_penalty_last_n").and_then(|s| s.parse::<u64>().ok()) {
+            samp.insert("penalty_last_n".to_string(), json!(pln.min(1048576)));
+            samp_touched = true;
+        }
+        if patch.get("strata_seed").is_some() {
+            if let Some(sd) = get_str("strata_seed").and_then(|s| s.parse::<u64>().ok()).filter(|&n| n >= 1) {
+                samp.insert("seed".to_string(), json!(sd.min(2147483647)));
+            } else {
+                samp.remove("seed");
+            }
+            samp_touched = true;
+        }
+        if samp_touched {
+            obj.insert("sampling".to_string(), Value::Object(samp));
+        }
+    }
+    if let Some(ref sp) = spec {
+        if let Ok(n) = sp.parse::<u64>() {
+            obj.insert("qwen4_mtp_spec".to_string(), json!(n));
+        }
+    }
+    if let Some(ref mm) = mtp_mode {
+        match mm.to_ascii_lowercase().as_str() {
+            "off" => {
+                obj.insert("mtp".to_string(), json!(false));
+                obj.remove("qwen4_mtp_mode");
+            }
+            "on" => {
+                obj.insert("mtp".to_string(), json!(true));
+                obj.insert("qwen4_mtp_mode".to_string(), json!("on"));
+            }
+            _ => {
+                obj.remove("mtp");
+                obj.remove("qwen4_mtp_mode");
+            }
+        }
+    }
+    if let Some(vis) = vision {
+        obj.insert("ui_vision_enabled".to_string(), json!(vis));
+    }
+    if let Some(ref ef) = effort {
+        let low = ef.to_ascii_lowercase();
+        if low == "off" || low == "none" {
+            obj.insert("thinking".to_string(), json!("off"));
+            obj.insert("ui_thinking_written".to_string(), json!("off"));
+            obj.insert("effort".to_string(), json!("off"));
+            if is_glimmer_cfg || obj.contains_key("reasoning_effort") {
+                obj.insert("reasoning_effort".to_string(), json!("off"));
+            }
+        } else {
+            obj.insert("thinking".to_string(), json!("on"));
+            obj.insert("ui_thinking_written".to_string(), json!("on"));
+            obj.insert("effort".to_string(), json!(low));
+            if is_glimmer_cfg || obj.contains_key("reasoning_effort") {
+                obj.insert("reasoning_effort".to_string(), json!(low));
+            }
+        }
+    }
+    if let Some(ref rk) = ram_keep {
+        if rk.parse::<u64>().is_ok() {
+            let env_obj = obj
+                .entry("env")
+                .or_insert_with(|| json!({}))
+                .as_object_mut();
+            if let Some(eo) = env_obj {
+                eo.insert("STRATA_RAM_KEEP_GIB".to_string(), json!(rk));
+            }
+        }
+    }
+
+    // İsteğe bağlı dosya yolu düzenleme (`file_roles`: shard1/model, shard2/ple, mmproj, mtp, loop, pack)
+    if let Some(roles) = patch.get("file_roles").and_then(|v| v.as_object()) {
+        let get_role = |k1: &str, k2: Option<&str>| -> Result<Option<String>, String> {
+            let raw = roles.get(k1).or_else(|| k2.and_then(|k| roles.get(k)));
+            match raw.and_then(|v| v.as_str()) {
+                Some(s) => Ok(Some(sanitize_profile_path_input(s)?)),
+                None => Ok(None),
+            }
+        };
+
+        let shard1 = get_role("shard1", Some("model"))?;
+        let shard2 = get_role("shard2", Some("ple"))?;
+        let mmproj = get_role("mmproj", Some("vision"))?;
+        let mtp = get_role("mtp", None)?;
+        let loop_path = get_role("loop", None)?;
+        let pack = get_role("pack", None)?;
+
+        for arr_key in ["args", "args_written"] {
+            if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
+                if let Some(ref s1) = shard1 {
+                    if !s1.is_empty() {
+                        if get_arg_val(arr, "--model").is_some()
+                            || (is_glimmer_cfg && get_arg_val(arr, "--native").is_none())
+                        {
+                            set_arg_val(arr, "--model", s1);
+                        } else {
+                            set_arg_val(arr, "--native", s1);
+                        }
+                    }
+                }
+                if let Some(ref s2) = shard2 {
+                    if s2.is_empty() {
+                        remove_arg_val(arr, "--ple-gguf");
+                    } else {
+                        set_arg_val(arr, "--ple-gguf", s2);
+                    }
+                }
+                if let Some(ref mp) = mmproj {
+                    if mp.is_empty() {
+                        remove_arg_val(arr, "--mmproj");
+                    } else if is_glimmer_cfg || get_arg_val(arr, "--mmproj").is_some() {
+                        set_arg_val(arr, "--mmproj", mp);
+                    }
+                }
+                if let Some(ref lp) = loop_path {
+                    if lp.is_empty() {
+                        remove_arg_val(arr, "--loop");
+                    } else if get_arg_val(arr, "--loop").is_some() {
+                        set_arg_val(arr, "--loop", lp);
+                    }
+                }
+                if let Some(ref pk) = pack {
+                    if pk.is_empty() {
+                        remove_arg_val(arr, "--pack");
+                    } else {
+                        set_arg_val(arr, "--pack", pk);
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mp) = mmproj {
+            if mp.is_empty() {
+                obj.remove("glimmer_mmproj");
+                if let Some(vis_obj) = obj.get_mut("vision").and_then(|v| v.as_object_mut()) {
+                    vis_obj.remove("mmproj");
+                }
+            } else if is_glimmer_cfg || obj.contains_key("glimmer_mmproj") {
+                obj.insert("glimmer_mmproj".to_string(), json!(mp));
+                if let Some(vis_obj) = obj.get_mut("vision").and_then(|v| v.as_object_mut()) {
+                    vis_obj.insert("mmproj".to_string(), json!(mp));
+                }
+            } else {
+                let vis_obj = obj.entry("vision".to_string()).or_insert_with(|| json!({}));
+                if let Some(vo) = vis_obj.as_object_mut() {
+                    vo.insert("mmproj".to_string(), json!(mp));
+                }
+            }
+        }
+        if let Some(ref m) = mtp {
+            if m.is_empty() {
+                obj.remove("qwen4_mtp");
+            } else {
+                obj.insert("qwen4_mtp".to_string(), json!(m));
+            }
+        }
+        if let Some(ref lp) = loop_path {
+            if lp.is_empty() {
+                obj.remove("qwen4_loop");
+            } else {
+                obj.insert("qwen4_loop".to_string(), json!(lp));
+            }
+        }
+    }
+
+    let formatted = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("JSON serileştirme hatası: {e}"))?;
+    fs::write(config_path, formatted)
+        .map_err(|e| format!("Strata yapılandırması yazılamadı: {e}"))?;
+
+    parse_strata_native_config_summary(config_path)
+        .ok_or_else(|| "Güncellenen yapılandırma tekrar okunamadı".to_string())
+}
+
+fn allowed_strata_profile_roots() -> Vec<(PathBuf, Option<&'static str>)> {
+    let mut roots = Vec::new();
+    if let Some(home) = user_home_dir() {
+        roots.push((home.join(".strata").join("data").join("native-instances"), None));
+    }
+    if let Some(local) = local_appdata_dir() {
+        roots.push((local.join("Strata").join("install"), Some("strata-")));
+    }
+    roots
+}
+
+/// Yalnızca izin verilen Strata profil dizinlerindeki tekil `.json` profil dosyasını siler;
+/// model ağırlık dosyalarına (`.gguf`, `.strata`, `mmproj`, `mtp`) kesinlikle dokunmaz.
+pub fn delete_strata_profile_in_dirs(
+    config_path: &Path,
+    allowed_roots: &[(PathBuf, Option<&str>)],
+) -> Result<Value, String> {
+    let raw_str = config_path.to_string_lossy();
+    if raw_str.trim().is_empty() {
+        return Err("Silinecek profil yolu boş olamaz.".to_string());
+    }
+    if raw_str.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err("Profil yolu geçersiz kontrol karakteri içeriyor.".to_string());
+    }
+    if config_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+        != Some("json")
+    {
+        return Err("Yalnızca .json uzantılı Strata profil dosyaları silinebilir.".to_string());
+    }
+    if !config_path.exists() {
+        return Err(format!("Profil dosyası bulunamadı: {}", config_path.display()));
+    }
+    if !config_path.is_file() {
+        return Err("Hedef bir dosya değil; klasör silinemez.".to_string());
+    }
+    let canon_target = fs::canonicalize(config_path)
+        .map_err(|e| format!("Profil yolu doğrulanamadı: {e}"))?;
+
+    let mut allowed = false;
+    for (root, prefix_opt) in allowed_roots {
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            continue;
+        };
+        if canon_target.parent() == Some(canon_root.as_path()) {
+            let file_name = canon_target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let prefix_ok = prefix_opt
+                .map(|pref| file_name.starts_with(pref))
+                .unwrap_or(true);
+            if prefix_ok {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        return Err(
+            "Güvenlik reddi: Yalnızca Strata profil dizinlerindeki profil dosyaları silinebilir."
+                .to_string(),
+        );
+    }
+
+    let config_id = canon_target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    fs::remove_file(&canon_target)
+        .map_err(|e| format!("Profil dosyası silinemedi: {e}"))?;
+
+    Ok(json!({
+        "ok": true,
+        "config_id": config_id,
+        "deleted_path": canon_target.to_string_lossy(),
+    }))
+}
+
+/// Aktif Strata motoru bu profilde çalışmıyorsa profil JSON dosyasını güvenle siler.
+pub fn delete_strata_profile(state: &AppState, config_path: &Path) -> Result<Value, String> {
+    if port_open(state.paths.strata_port) {
+        let active_is_target = ACTIVE_STRATA_CONFIG
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.clone())
+            .map(|p| match (fs::canonicalize(&p), fs::canonicalize(config_path)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => p == config_path,
+            })
+            .unwrap_or(false);
+        if active_is_target {
+            return Err(
+                "Bu profil şu anda Strata motorunda çalışıyor. Silmeden önce motoru durdurun."
+                    .to_string(),
+            );
+        }
+    }
+    let res = delete_strata_profile_in_dirs(config_path, &allowed_strata_profile_roots())?;
+    if let Some(lock) = ACTIVE_STRATA_CONFIG.get() {
+        if let Ok(mut g) = lock.lock() {
+            if g.as_deref() == Some(config_path) {
+                *g = None;
+            }
+        }
+    }
+    crate::invalidate_strata_api_key_cache();
+    Ok(res)
+}
+
+pub fn is_strata_managed_by_minus(state: &AppState) -> bool {
+    state
+        .supervisor
+        .snapshot()
+        .into_iter()
+        .any(|m| m.name == "strata-server" && m.alive)
+}
+
+/// Strata headless sunucusunu (`python.exe -m serve.server --engine strata`) doğrudan Minus alt süreci olarak başlatır.
+pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> Value {
+    let strata_port = state.paths.strata_port;
+    if port_open(strata_port) {
+        return json!({
+            "ok": true,
+            "already_running": true,
+            "running": true,
+            "managed_by_minus": is_strata_managed_by_minus(state),
+            "port": strata_port
+        });
+    }
+
+    let Some((python_exe, control_dir)) = find_strata_runtime() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Strata çalışma zamanı bulunamadı (%LOCALAPPDATA%\\Programs\\Strata\\control\\python\\python.exe)."
+        });
+    };
+
+    let target_cfg_path: Option<PathBuf> = config_path_opt
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            find_strata_config_for_model("")
+                .and_then(|v| v.get("config_path").and_then(|x| x.as_str()).map(PathBuf::from))
+        });
+
+    let Some(cfg_path) = target_cfg_path else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Strata model yapılandırması bulunamadı (~\\.strata\\data\\native-instances\\*.json)."
+        });
+    };
+
+    // VRAM çakışmasını önlemek için önce llama-server'ı durdur
+    let _ = stop_llama_server(state);
+    let _ = fs::create_dir_all(&state.paths.logs_dir);
+
+    let ready_file = state.paths.logs_dir.join("strata-ready.json");
+    let _ = fs::remove_file(&ready_file);
+    let out_log = fs::File::create(state.paths.logs_dir.join("strata-server.log"))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let err_log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.paths.logs_dir.join("strata-server.log"))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.args([
+        "-m",
+        "serve.server",
+        "--engine",
+        "strata",
+        "--config",
+        &cfg_path.to_string_lossy(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &strata_port.to_string(),
+        "--ready-file",
+        &ready_file.to_string_lossy(),
+        "--shutdown-timeout",
+        "30.0",
+    ])
+    .current_dir(&control_dir)
+    .stdout(out_log)
+    .stderr(err_log);
+
+    // Config içinde özel env (ör. STRATA_RAM_KEEP_GIB) varsa aktar
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(env_map) = v.get("env").and_then(|e| e.as_object()) {
+                for (ek, ev) in env_map {
+                    let val = ev
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| ev.to_string());
+                    if !ek.is_empty() && !val.is_empty() {
+                        cmd.env(ek, val);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    set_active_strata_config(Some(cfg_path.clone()));
+    match cmd.spawn() {
+        Ok(child) => {
+            state
+                .supervisor
+                .register_child("strata-server", child, true);
+            // İlk 4 saniyede hızlı çökme veya hızlı açılış kontrolü (35B ağırlık yüklemesi 25-60sn sürer)
+            for _ in 0..8 {
+                if port_open(strata_port) {
+                    return json!({
+                        "ok": true,
+                        "started": true,
+                        "running": true,
+                        "managed_by_minus": true,
+                        "port": strata_port,
+                        "config_path": cfg_path.to_string_lossy(),
+                        "output": "Strata headless motoru hazır."
+                    });
+                }
+                if !is_strata_managed_by_minus(state) {
+                    return json!({
+                        "ok": false,
+                        "running": false,
+                        "managed_by_minus": false,
+                        "error": "Strata motoru başlarken kapandı; logs\\strata-server.log dosyasını kontrol edin."
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            json!({
+                "ok": true,
+                "started": true,
+                "starting": true,
+                "running": port_open(strata_port),
+                "managed_by_minus": true,
+                "port": strata_port,
+                "config_path": cfg_path.to_string_lossy(),
+                "output": "Strata headless motoru başlatıldı (ağırlıklar VRAM/RAM'e yükleniyor, 20-60 sn sürebilir)."
+            })
+        }
+        Err(e) => json!({
+            "ok": false,
+            "running": false,
+            "error": format!("Strata başlatılamadı: {e}")
+        }),
+    }
+}
+
+/// Minus tarafından başlatılan Strata headless sürecini temizce durdurur.
+pub fn stop_strata_server(state: &AppState) -> Value {
+    let was_managed = is_strata_managed_by_minus(state);
+    let _ = state.supervisor.stop_child("strata-server");
+    for _ in 0..10 {
+        if !port_open(state.paths.strata_port) {
+            return json!({
+                "ok": true,
+                "running": false,
+                "managed_by_minus": false,
+                "output": "Strata motoru durduruldu."
+            });
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let still_open = port_open(state.paths.strata_port);
+    if still_open && !was_managed {
+        return json!({
+            "ok": false,
+            "running": true,
+            "managed_by_minus": false,
+            "error": "Strata dışarıdan (Strata uygulaması ile) başlatılmış. Önce Strata uygulamasını kapatıp Minus içinden başlatın."
+        });
+    }
+    json!({
+        "ok": !still_open,
+        "running": still_open,
+        "managed_by_minus": is_strata_managed_by_minus(state)
+    })
+}
+
+/// Strata'nın kendi içerik tabanlı başlık tarayıcısı (`strata_control.model_scan.scan`) ile
+/// verilen klasör veya tekil model dosyasını salt-okunur tarar (GGUF/safetensors/.strata başlıkları).
+/// Dosya rollerini (`model`, `shard1`, `shard2`, `ple`, `mmproj`, `vision`, `mtp`, `loop`) otomatik sınıflandırır.
+pub fn scan_strata_model_path(target_path: &str) -> Value {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return json!({ "ok": false, "error": "Taranacak klasör veya dosya yolu boş olamaz." });
+    }
+    let p = Path::new(trimmed);
+    if !p.exists() {
+        return json!({ "ok": false, "error": format!("Yol bulunamadı: {trimmed}") });
+    }
+    let Some((python_exe, control_dir)) = find_strata_runtime() else {
+        return json!({
+            "ok": false,
+            "error": "Strata çalışma zamanı bulunamadı (%LOCALAPPDATA%\\Programs\\Strata\\control\\python\\python.exe)."
+        });
+    };
+
+    let py_snippet = "import json, sys; from strata_control import model_scan; print(json.dumps(model_scan.scan(sys.argv[1]), ensure_ascii=False))";
+    let mut cmd = Command::new(&python_exe);
+    cmd.args(["-c", py_snippet, trimmed])
+        .current_dir(&control_dir)
+        .env("PYTHONPATH", &control_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !out.status.success() {
+                return json!({
+                    "ok": false,
+                    "error": if !stderr.is_empty() { stderr } else { format!("model_scan hata kodu: {:?}", out.status.code()) }
+                });
+            }
+            match serde_json::from_str::<Value>(&stdout) {
+                Ok(scan) => json!({
+                    "ok": true,
+                    "path": trimmed,
+                    "scan": scan
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "error": format!("model_scan JSON ayrıştırma hatası: {e}"),
+                    "raw": stdout
+                }),
+            }
+        }
+        Err(e) => json!({ "ok": false, "error": format!("Strata tarayıcı başlatılamadı: {e}") }),
+    }
+}
+
+/// Strata'nın resmi `setup.py --gguf-dir ... --yes --no-start --output jsonl` akışı ile
+/// yerel model klasöründen (otomatik veya manuel `--gguf-file ROLE=PATH` rol atamalarıyla)
+/// kalıcı Strata profili (`%LOCALAPPDATA%\Strata\install\strata-*.json`) oluşturur.
+pub fn adopt_strata_model_profile(req: &Value) -> Value {
+    let target_path = req
+        .get("path")
+        .or_else(|| req.get("gguf_dir"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if target_path.is_empty() {
+        return json!({ "ok": false, "error": "Model klasörü veya dosya yolu gerekli." });
+    }
+    if !Path::new(target_path).exists() {
+        return json!({ "ok": false, "error": format!("Yol bulunamadı: {target_path}") });
+    }
+    let Some((python_exe, control_dir)) = find_strata_runtime() else {
+        return json!({
+            "ok": false,
+            "error": "Strata çalışma zamanı bulunamadı (%LOCALAPPDATA%\\Programs\\Strata\\control\\python\\python.exe)."
+        });
+    };
+    let setup_py = control_dir.join("setup.py");
+    if !setup_py.is_file() {
+        return json!({ "ok": false, "error": format!("Strata setup.py bulunamadı: {}", setup_py.display()) });
+    }
+    let Some(local_app) = local_appdata_dir() else {
+        return json!({ "ok": false, "error": "LOCALAPPDATA dizini çözümlenemedi." });
+    };
+    let install_dir = local_app.join("Strata").join("install");
+    let _ = fs::create_dir_all(&install_dir);
+
+    let mut args: Vec<String> = vec![
+        setup_py.to_string_lossy().to_string(),
+        "--gguf-dir".to_string(),
+        target_path.to_string(),
+        "--yes".to_string(),
+        "--no-start".to_string(),
+        "--no-browser".to_string(),
+        "--output".to_string(),
+        "jsonl".to_string(),
+    ];
+
+    let port = req.get("port").and_then(|v| v.as_u64()).unwrap_or(18500);
+    args.push("--port".to_string());
+    args.push(port.to_string());
+
+    if let Some(fam) = req.get("family").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        args.push("--family".to_string());
+        args.push(fam.to_string());
+    }
+    if let Some(mdl) = req.get("model").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(mdl.to_string());
+    }
+    if let Some(lbl) = req.get("custom_label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        args.push("--custom-label".to_string());
+        args.push(lbl.to_string());
+    }
+    if let Some(vis) = req.get("vision").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if matches!(vis, "yes" | "no" | "gpu" | "cpu") {
+            args.push("--vision".to_string());
+            args.push(vis.to_string());
+        }
+    }
+    // Manuel rol atamaları: shard1, shard2, mmproj, mtp
+    if let Some(roles) = req.get("file_roles").and_then(|v| v.as_object()) {
+        for role in ["shard1", "shard2", "mmproj", "mtp"] {
+            if let Some(fp) = roles.get(role).and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                args.push("--gguf-file".to_string());
+                args.push(format!("{role}={fp}"));
+            }
+        }
+    }
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.args(&args)
+        .current_dir(&control_dir)
+        .env("PYTHONPATH", &control_dir)
+        .env("STRATA_CONTROL_INSTALL", "1")
+        .env("STRATA_INSTALL_DIR", &install_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let mut events: Vec<Value> = Vec::new();
+            let mut last_error: Option<String> = None;
+            for line in stdout.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<Value>(t) {
+                    if ev.get("event").and_then(|x| x.as_str()) == Some("error") {
+                        if let Some(msg) = ev.get("message").or_else(|| ev.get("error")).and_then(|x| x.as_str()) {
+                            last_error = Some(msg.to_string());
+                        }
+                    }
+                    events.push(ev);
+                }
+            }
+            let profiles = list_strata_native_configs();
+            let ok = out.status.success() && last_error.is_none();
+            let err_msg = if ok {
+                None
+            } else {
+                last_error.or_else(|| {
+                    if !stderr.is_empty() {
+                        Some(stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+                    } else {
+                        Some(format!("Strata setup.py hata kodu: {:?}", out.status.code()))
+                    }
+                })
+            };
+            let matched_profile = req
+                .get("custom_label")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .and_then(find_strata_config_for_model)
+                .or_else(|| {
+                    Path::new(target_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(find_strata_config_for_model)
+                })
+                .or_else(|| profiles.first().cloned());
+            json!({
+                "ok": ok,
+                "error": err_msg,
+                "events": events,
+                "profile": matched_profile,
+                "profiles_count": profiles.len()
+            })
+        }
+        Err(e) => json!({ "ok": false, "error": format!("Strata setup.py çalıştırılamadı: {e}") }),
+    }
+}
+
+/// `strata update --check --output json` çıktısını UI'a uygun sade bir özete dönüştürür.
+pub fn normalize_strata_update_report(raw: &Value) -> Value {
+    let mut items: Vec<Value> = Vec::new();
+    let mut push_item = |component: &str, title: &str, row: &Value| {
+        let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let installed = row
+            .get("installed")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let offered = match row.get("offered") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Object(o)) => o
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        };
+        let download_bytes = row
+            .get("download_bytes")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                row.get("offered")
+                    .and_then(|o| o.get("size_bytes").or_else(|| o.get("download_bytes")))
+                    .and_then(|v| v.as_u64())
+            })
+            .unwrap_or(0);
+        let note = row.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let has_update = matches!(status, "available" | "install");
+        items.push(json!({
+            "component": component,
+            "title": title,
+            "installed": installed,
+            "offered": offered,
+            "status": status,
+            "has_update": has_update,
+            "download_bytes": download_bytes,
+            "note": note,
+        }));
+    };
+
+    if let Some(eng) = raw.get("engine") {
+        push_item("engine", "Strata Ana Motor", eng);
+    }
+    if let Some(shapes) = raw.get("shape_engines").and_then(|v| v.as_array()) {
+        for s in shapes {
+            let shape = s.get("shape").and_then(|v| v.as_str()).unwrap_or("model");
+            let title = s
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|t| format!("Motor ({t})"))
+                .unwrap_or_else(|| format!("Motor ({shape})"));
+            push_item(&format!("shape:{shape}"), &title, s);
+        }
+    }
+    if let Some(ctl) = raw.get("control") {
+        push_item("control", "Strata Control", ctl);
+    }
+    if let Some(app) = raw.get("app") {
+        let st = app.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if st != "not-in-feed" {
+            push_item("app", "Strata Masaüstü", app);
+        }
+    }
+
+    let update_items: Vec<&Value> = items
+        .iter()
+        .filter(|i| i.get("has_update").and_then(|v| v.as_bool()) == Some(true))
+        .collect();
+    let has_update = !update_items.is_empty();
+    let feed_sequence = raw
+        .get("feed")
+        .and_then(|f| f.get("sequence"))
+        .and_then(|v| v.as_u64());
+    let summary = if has_update {
+        let parts: Vec<String> = update_items
+            .iter()
+            .map(|i| {
+                let title = i.get("title").and_then(|v| v.as_str()).unwrap_or("Strata");
+                let inst = i.get("installed").and_then(|v| v.as_str()).unwrap_or("?");
+                let off = i.get("offered").and_then(|v| v.as_str()).unwrap_or("yeni");
+                if inst.is_empty() {
+                    format!("{title}: {off}")
+                } else {
+                    format!("{title}: {inst} → {off}")
+                }
+            })
+            .collect();
+        parts.join(" · ")
+    } else {
+        "Strata bileşenleri güncel.".to_string()
+    };
+
+    json!({
+        "ok": true,
+        "has_update": has_update,
+        "summary": summary,
+        "feed_sequence": feed_sequence,
+        "items": items,
+        "updates": update_items,
+        "checked_at_unix": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    })
+}
+
+/// İmzalı resmi Strata feed'ini salt-okunur sorgular (`strata.py update --check --output json`).
+/// Hiçbir dosya indirmez veya değiştirmez.
+pub fn check_strata_updates() -> Value {
+    let Some((python_exe, control_dir)) = find_strata_runtime() else {
+        return json!({
+            "ok": false,
+            "has_update": false,
+            "error": "Strata çalışma zamanı bulunamadı (%LOCALAPPDATA%\\Programs\\Strata\\control\\python\\python.exe)."
+        });
+    };
+    let strata_py = control_dir.join("strata.py");
+    if !strata_py.is_file() {
+        return json!({
+            "ok": false,
+            "has_update": false,
+            "error": format!("strata.py bulunamadı: {}", strata_py.display())
+        });
+    }
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.args([
+        strata_py.to_string_lossy().as_ref(),
+        "update",
+        "--check",
+        "--output",
+        "json",
+    ])
+    .current_dir(&control_dir)
+    .env("PYTHONPATH", &control_dir)
+    .env("PYTHONUTF8", "1")
+    .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Son geçerli JSON satırını bul (varsa ön uyarı satırlarını atla)
+            let parsed = stdout
+                .lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .or_else(|| serde_json::from_str::<Value>(&stdout).ok());
+            match parsed {
+                Some(raw) => {
+                    if raw.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        let msg = raw
+                            .pointer("/error/message")
+                            .or_else(|| raw.get("error"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Strata güncelleme kontrolü başarısız.")
+                            .to_string();
+                        json!({ "ok": false, "has_update": false, "error": msg })
+                    } else {
+                        normalize_strata_update_report(&raw)
+                    }
+                }
+                None => json!({
+                    "ok": false,
+                    "has_update": false,
+                    "error": if !stderr.is_empty() { stderr } else { format!("Strata güncelleme çıktısı okunamadı (kod: {:?})", out.status.code()) }
+                }),
+            }
+        }
+        Err(e) => json!({
+            "ok": false,
+            "has_update": false,
+            "error": format!("Strata güncelleme kontrolü başlatılamadı: {e}")
+        }),
+    }
+}
+
+/// Minus yönetimindeki Strata motorunu gerekirse durdurup imzalı güncellemeyi uygular.
+pub fn apply_strata_update(state: &AppState) -> Value {
+    let Some((python_exe, control_dir)) = find_strata_runtime() else {
+        return json!({
+            "ok": false,
+            "error": "Strata çalışma zamanı bulunamadı."
+        });
+    };
+    let strata_py = control_dir.join("strata.py");
+    if !strata_py.is_file() {
+        return json!({ "ok": false, "error": "strata.py bulunamadı." });
+    }
+    if is_strata_managed_by_minus(state) {
+        let _ = stop_strata_server(state);
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.args([
+        strata_py.to_string_lossy().as_ref(),
+        "update",
+        "--yes",
+        "--stop-model",
+        "--output",
+        "jsonl",
+    ])
+    .current_dir(&control_dir)
+    .env("PYTHONPATH", &control_dir)
+    .env("PYTHONUTF8", "1")
+    .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let mut events: Vec<Value> = Vec::new();
+            let mut last_error: Option<String> = None;
+            let mut results = Value::Null;
+            for line in stdout.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<Value>(t) {
+                    if ev.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        if let Some(m) = ev
+                            .pointer("/error/message")
+                            .or_else(|| ev.get("message"))
+                            .and_then(|v| v.as_str())
+                        {
+                            last_error = Some(m.to_string());
+                        }
+                    }
+                    if let Some(r) = ev.get("results") {
+                        results = r.clone();
+                    }
+                    events.push(ev);
+                }
+            }
+            let ok = out.status.success() && last_error.is_none();
+            json!({
+                "ok": ok,
+                "exit_code": out.status.code(),
+                "results": results,
+                "events": events,
+                "error": if ok { Value::Null } else { json!(last_error.unwrap_or_else(|| if !stderr.is_empty() { stderr } else { "Strata güncelleme işlemi tamamlanamadı.".to_string() })) }
+            })
+        }
+        Err(e) => json!({ "ok": false, "error": format!("Strata güncellemesi çalıştırılamadı: {e}") }),
+    }
+}
+
+/// Önceki Strata motor sürümüne geri döner (`strata.py components rollback --output json`).
+pub fn rollback_strata_engine(state: &AppState) -> Value {
+    let Some((python_exe, control_dir)) = find_strata_runtime() else {
+        return json!({ "ok": false, "error": "Strata çalışma zamanı bulunamadı." });
+    };
+    let strata_py = control_dir.join("strata.py");
+    if !strata_py.is_file() {
+        return json!({ "ok": false, "error": "strata.py bulunamadı." });
+    }
+    if is_strata_managed_by_minus(state) {
+        let _ = stop_strata_server(state);
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.args([
+        strata_py.to_string_lossy().as_ref(),
+        "components",
+        "rollback",
+        "--output",
+        "json",
+    ])
+    .current_dir(&control_dir)
+    .env("PYTHONPATH", &control_dir)
+    .env("PYTHONUTF8", "1")
+    .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let parsed = stdout
+                .lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .or_else(|| serde_json::from_str::<Value>(&stdout).ok());
+            match parsed {
+                Some(v) => {
+                    let ok = out.status.success() && v.get("ok").and_then(|x| x.as_bool()) != Some(false);
+                    json!({
+                        "ok": ok,
+                        "result": v,
+                        "error": if ok { Value::Null } else { json!(v.pointer("/error/message").and_then(|x| x.as_str()).unwrap_or("Geri alma başarısız.")) }
+                    })
+                }
+                None => json!({
+                    "ok": out.status.success(),
+                    "error": if out.status.success() { Value::Null } else { json!(if !stderr.is_empty() { stderr } else { "Rollback başarısız.".to_string() }) }
+                }),
+            }
+        }
+        Err(e) => json!({ "ok": false, "error": format!("Rollback çalıştırılamadı: {e}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_strata_update_report_with_available_and_current() {
+        let raw = json!({
+            "ok": true,
+            "feed": { "sequence": 42 },
+            "engine": {
+                "status": "current",
+                "installed": "0.1.94",
+                "offered": { "version": "0.1.94" }
+            },
+            "shape_engines": [
+                {
+                    "shape": "q4_lite",
+                    "title": "Qwen4-35B-A3B",
+                    "status": "available",
+                    "installed": "0.1.94",
+                    "offered": "0.1.95",
+                    "download_bytes": 157286400
+                }
+            ],
+            "control": {
+                "status": "available",
+                "installed": "0.2.17",
+                "offered": "0.2.18"
+            },
+            "app": { "status": "not-in-feed" }
+        });
+        let norm = normalize_strata_update_report(&raw);
+        assert_eq!(norm["ok"], true);
+        assert_eq!(norm["has_update"], true);
+        assert_eq!(norm["feed_sequence"], 42);
+        assert_eq!(norm["updates"].as_array().unwrap().len(), 2);
+        assert!(norm["summary"].as_str().unwrap().contains("0.1.94 → 0.1.95"));
+        assert!(norm["summary"].as_str().unwrap().contains("0.2.17 → 0.2.18"));
+    }
+
+    #[test]
+    fn parses_and_updates_glimmer_install_profile() {
+        let tmp = std::env::temp_dir().join("minus_test_glimmer_profile.json");
+        let sample = json!({
+            "exe": "component:strata-glimmer",
+            "args": [
+                "--model", "C:\\models\\glimmer\\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+                "--ctx", "262144",
+                "--parallel", "1",
+                "--kv", "auto",
+                "--mmproj", "C:\\models\\glimmer\\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                "--vision-mode", "cpu"
+            ],
+            "args_written": [
+                "--model", "C:\\models\\glimmer\\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+                "--ctx", "262144",
+                "--kv", "auto"
+            ],
+            "model_name": "glimmer-gsq-rco-iq3_xxs",
+            "arch": "muse-glimmer",
+            "family": "glimmer",
+            "port": 8080,
+            "glimmer_mmproj": "C:\\models\\glimmer\\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "mtp": true,
+            "reasoning_effort": "high",
+            "ui_vision_enabled": true
+        });
+        fs::write(&tmp, serde_json::to_string_pretty(&sample).unwrap()).unwrap();
+        let parsed = parse_strata_native_config_summary(&tmp).expect("parsed glimmer");
+        assert_eq!(parsed["max_context"], "262144");
+        assert_eq!(parsed["effort"], "high");
+        assert_eq!(parsed["has_vision_mmproj"], true);
+        assert_eq!(parsed["has_mtp"], true);
+        assert_eq!(parsed["files"]["mmproj"], "C:\\models\\glimmer\\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+
+        let updated = update_strata_native_config(&tmp, &json!({
+            "ctx-size": "131072",
+            "strata_kv": "q4_0",
+            "reasoning-effort": "medium"
+        })).expect("updated glimmer");
+        assert_eq!(updated["max_context"], "131072");
+        assert_eq!(updated["kv"], "q4_0");
+        assert_eq!(updated["effort"], "medium");
+        let raw_after: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(raw_after["reasoning_effort"], "medium");
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn updates_and_clears_file_roles_without_leaking_api_key() {
+        let tmp = std::env::temp_dir().join("minus_test_file_roles_qwen.json");
+        let sample = json!({
+            "api_key": "sk-super-secret-do-not-leak",
+            "model_name": "qwen4-35b-a3b",
+            "arch": "qwen4-35b-a3b",
+            "port": 18500,
+            "args": [
+                "--native", "C:\\models\\qwen\\old-shard1.gguf",
+                "--ple-gguf", "C:\\models\\qwen\\old-shard2.gguf",
+                "--max-context", "262144",
+                "--kv", "int8"
+            ],
+            "args_written": [
+                "--native", "C:\\models\\qwen\\old-shard1.gguf",
+                "--ple-gguf", "C:\\models\\qwen\\old-shard2.gguf"
+            ],
+            "vision": { "mmproj": "C:\\models\\qwen\\old-mmproj.gguf" },
+            "qwen4_mtp": "C:\\models\\qwen\\old-mtp.gguf",
+            "qwen4_loop": "C:\\models\\qwen\\old-loop.gguf"
+        });
+        fs::write(&tmp, serde_json::to_string_pretty(&sample).unwrap()).unwrap();
+
+        // 1. Güncelleme
+        let updated = update_strata_native_config(&tmp, &json!({
+            "file_roles": {
+                "shard1": "C:\\models\\qwen\\new-shard1.gguf",
+                "shard2": "C:\\models\\qwen\\new-shard2.gguf",
+                "mmproj": "C:\\models\\qwen\\new-mmproj.gguf",
+                "mtp": "C:\\models\\qwen\\new-mtp.gguf",
+                "loop": "C:\\models\\qwen\\new-loop.gguf"
+            }
+        })).expect("file_roles update ok");
+        assert!(updated.get("api_key").is_none());
+        assert_eq!(updated["files"]["model"], "C:\\models\\qwen\\new-shard1.gguf");
+        assert_eq!(updated["files"]["ple"], "C:\\models\\qwen\\new-shard2.gguf");
+        assert_eq!(updated["files"]["mmproj"], "C:\\models\\qwen\\new-mmproj.gguf");
+        assert_eq!(updated["files"]["mtp"], "C:\\models\\qwen\\new-mtp.gguf");
+        assert_eq!(updated["files"]["loop"], "C:\\models\\qwen\\new-loop.gguf");
+
+        // 2. Yıkıcı enjeksiyon testi: kontrol karakteri reddedilmeli ve dosya bozulmamalı
+        let err = update_strata_native_config(&tmp, &json!({
+            "file_roles": { "mmproj": "C:\\bad\0path.gguf" }
+        }));
+        assert!(err.is_err());
+
+        // 3. Boş string ile opsiyonel yollar temizlenmeli, ama ana model (shard1) korunmalı
+        let cleared = update_strata_native_config(&tmp, &json!({
+            "file_roles": {
+                "shard1": "",
+                "shard2": "",
+                "mmproj": "",
+                "mtp": "",
+                "loop": ""
+            }
+        })).expect("clear optional roles ok");
+        assert_eq!(cleared["files"]["model"], "C:\\models\\qwen\\new-shard1.gguf");
+        assert!(cleared["files"].get("ple").is_none());
+        assert!(cleared["files"].get("mmproj").is_none());
+        assert!(cleared["files"].get("mtp").is_none());
+        assert!(cleared["files"].get("loop").is_none());
+
+        let raw_after: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(raw_after["api_key"], "sk-super-secret-do-not-leak");
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn delete_strata_profile_enforces_sandbox_and_preserves_weights() {
+        let base = std::env::temp_dir().join("minus_test_delete_profile_suite");
+        let _ = fs::remove_dir_all(&base);
+        let ni_dir = base.join("native-instances");
+        let inst_dir = base.join("install");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(&ni_dir).unwrap();
+        fs::create_dir_all(&inst_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let valid_ni = ni_dir.join("qwen-test.json");
+        let valid_inst = inst_dir.join("strata-glimmer-test.json");
+        let bad_prefix_inst = inst_dir.join("other-settings.json");
+        let weight_file = ni_dir.join("model.gguf");
+        let outside_json = outside_dir.join("strata-secret.json");
+
+        fs::write(&valid_ni, r#"{"model_name":"qwen"}"#).unwrap();
+        fs::write(&valid_inst, r#"{"model_name":"glimmer"}"#).unwrap();
+        fs::write(&bad_prefix_inst, r#"{"keep":true}"#).unwrap();
+        fs::write(&weight_file, "FAKE_WEIGHT_BYTES").unwrap();
+        fs::write(&outside_json, r#"{"outside":true}"#).unwrap();
+
+        let roots = vec![
+            (ni_dir.clone(), None),
+            (inst_dir.clone(), Some("strata-")),
+        ];
+
+        // Yıkıcı negatif testler
+        assert!(delete_strata_profile_in_dirs(Path::new(""), &roots).is_err());
+        assert!(delete_strata_profile_in_dirs(&ni_dir, &roots).is_err());
+        assert!(delete_strata_profile_in_dirs(&weight_file, &roots).is_err());
+        assert!(delete_strata_profile_in_dirs(&outside_json, &roots).is_err());
+        assert!(delete_strata_profile_in_dirs(&bad_prefix_inst, &roots).is_err());
+        assert!(delete_strata_profile_in_dirs(&ni_dir.join("..\\outside\\strata-secret.json"), &roots).is_err());
+        assert!(delete_strata_profile_in_dirs(&ni_dir.join("missing.json"), &roots).is_err());
+
+        // Pozitif silme testleri
+        let del1 = delete_strata_profile_in_dirs(&valid_ni, &roots).expect("delete native-instance");
+        assert_eq!(del1["ok"], true);
+        assert!(!valid_ni.exists());
+        assert!(weight_file.exists(), "ağırlık dosyasına asla dokunulmamalı");
+
+        let del2 = delete_strata_profile_in_dirs(&valid_inst, &roots).expect("delete strata-* install");
+        assert_eq!(del2["ok"], true);
+        assert!(!valid_inst.exists());
+        assert!(bad_prefix_inst.exists());
+        assert!(outside_json.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

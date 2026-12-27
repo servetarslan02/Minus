@@ -255,8 +255,8 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
-        assert!(!needs_compaction(79, 100));
-        assert!(needs_compaction(80, 100));
+        assert!(!needs_compaction(94, 100));
+        assert!(needs_compaction(95, 100));
         assert!(!needs_compaction(10, 0));
     }
 

@@ -29,8 +29,10 @@ pub(super) async fn prepare_chat_context(
                 (true, false) => skill_catalog,
                 (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
             };
+            let history = load_recent_session_messages(&state_bg.paths.session_db, &sid_bg, 400);
+            let auto_ctx_allowed = should_inject_auto_context(&content_bg, !history.is_empty());
             // TTFT-güvenli (450 ms zaman aşımı) hibrit vektör hafıza + 2-hop graf bağlamı
-            let q_mem_emb: Option<Vec<f32>> = if !content_bg.trim().starts_with('/') && content_bg.trim().chars().count() >= 15 {
+            let q_mem_emb: Option<Vec<f32>> = if auto_ctx_allowed {
                 tokio::time::timeout(
                     Duration::from_millis(450),
                     fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &[content_bg.to_string()]),
@@ -41,11 +43,15 @@ pub(super) async fn prepare_chat_context(
             } else {
                 None
             };
-            let prompt_ctx = build_prompt_context_hybrid(
-                &state_bg.paths.memory_db,
-                &content_bg,
-                q_mem_emb.as_deref(),
-            );
+            let prompt_ctx = if auto_ctx_allowed {
+                build_prompt_context_hybrid(
+                    &state_bg.paths.memory_db,
+                    &content_bg,
+                    q_mem_emb.as_deref(),
+                )
+            } else {
+                String::new()
+            };
             let skill_mentions = resolve_skill_mentions(&content_bg, &state_bg.paths.skills_dir);
             let skill_ctx = if skill_mentions.is_empty() {
                 String::new()
@@ -63,9 +69,13 @@ pub(super) async fn prepare_chat_context(
             } else {
                 String::new()
             };
-            let rag_ctx = if !content_bg.trim().starts_with('/') && content_bg.trim().chars().count() >= 15 {
+            let rag_ctx = if auto_ctx_allowed {
                 let rag = RagStore::new(&state_bg.paths.data_dir);
-                let hits = rag.search_fast_fts(&content_bg, 2);
+                let hits: Vec<_> = rag
+                    .search_fast_fts(&content_bg, 2)
+                    .into_iter()
+                    .filter(|h| h.score >= 1.5)
+                    .collect();
                 if hits.is_empty() {
                     String::new()
                 } else {
@@ -97,7 +107,7 @@ pub(super) async fn prepare_chat_context(
             let session_sandbox = session_sandbox_dir(&state_bg.paths.root, sid_bg)
                 .unwrap_or_else(|| calismalar_root.join("genel"));
             let session_sandbox_str = session_sandbox.display().to_string();
-            let tool_inst = format!("Çekirdek araçlar: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, dosya_oku, dosya_duzenle, dosya_yaz, dosya_ara, dizin_listele, web_search, web_fetch_content, tarayici_kontrol, masaustu_kontrol, rag_search, hafiza_ara, hafiza_ekle, arac_bul, beceri_oku, todo_yonet. Uzman araçlar (uzman_arac_cagir ile çağır — şema sabit tutulur, KV-cache korunur): proje_analiz, ast_ara, beceri_olustur, sculta_cagir, unity_araclar, unity_cagir, mcp_listele, mcp_cagir, hafiza_guncelle, hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum, not_listele, not_oku, not_yaz, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, tarayici_ac, arac_yukle, beceri_ara. 3+ adımlı işlerde önce todo_yonet(islem='toplu_olustur', gorevler=[...]) ile ekranda görev listesi oluştur ve adımlar ilerledikçe todo_yonet(islem='guncelle', id, durum='devam'|'bitti') ile güncelle. Uzun süren komutlar ve sunucular için run_background_job / view_background_job / list_background_jobs / stop_background_job kullan. 60 saniyeyi aşan powershell komutları iptal edilmeden otomatik arka plana (job_id) geçer. Arka plan işlerinde recall aktiftir: iş bittiğinde sonuç sana kendiliğinden gelir; view_background_job ile döngüde bekleme, turu bitir. Windows masaüstü/uygulama kontrolünde daima masaustu_kontrol (Terminator MCP) kullan. Mevcut dosyaları değiştirirken dosya_duzenle kullan (UI otomatik renkli satır farkı/diff kartı gösterir), ararken dosya_ara veya ast_ara kullan. SOHBETE ÖZEL SANDBOX DOSYA DÜZENİ KURALI: Bu sohbete özel çalışma (sandbox) klasörün `{session_sandbox_str}` konumundadır. Kullanıcı başka bir klasör/yol açıkça belirtmediği sürece bu sohbette yeni oluşturduğun TÜM dosya, belge, kod, veri ve medyaları asla masaüstüne, proje köküne veya rastgele klasörlere dağıtma; daima `{session_sandbox_str}` içine türüne göre düzenli kaydet (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `dosya_yaz` üst klasörleri otomatik oluşturur). Kullanıcı bu sohbeti sildiğinde bu sandbox klasörünü de tek tıkla temizleyebilir. Zengin arayüz ve medya yeteneklerin: (1) Yerel görsel (.png/.jpg/.webp), etkileşimli 3B model (.glb/.gltf/.fbx/.obj/.stl — Three.js stüdyo görüntüleyici: wireframe, üçgen sayısı, animasyon oynatıcı, klasörde göster ve kullanıcının açıdan fotoğraf çekip sana göndermesi), ses (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf) ve aranabilir/sıralanabilir veri tablosu (.csv/.json) dosyalarını sohbette Markdown ile ![Başlık](C:\\yol\\dosya.ext) şeklinde gösterebilir veya uzman_arac_cagir(tarayici_ac, {{url: 'C:\\yol\\dosya.ext'}}) ile sağdaki tarayıcıda açabilirsin. (2) Mimari/akış şemaları için ```mermaid kod bloğu, interaktif arayüz/grafikler için ```html veya ```svg kod bloğu, küçük veri tabloları için ```csv kod bloğu yazdığında arayüz bunları doğrudan sohbet içinde canlı çizim/önizleme/tablo olarak gösterir. (3) Kullanıcı sohbete sürükle-bırak ile 3B/medya/PDF/CSV/JSON dosyası bıraktığında dosya anında önizlenir ve tam yerel yolu sana otomatik iletilir. (4) Arayüzde ayrıca tur bazlı dosya değişiklik özeti + tek tık Geri Al (Undo), canlı hata raporunu tek tıkla sana gönderme, sohbet dallanması (Fork), yan yana model karşılaştırma, akışlı sesli yanıt (barge-in) ve `@sembol` ile odaklanmış kod bloğu ekleme özellikleri aktiftir.");
+            let tool_inst = format!("Core tools: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, read_file, edit_file, write_file, search_files, list_directory, web_search, web_fetch_content, browser_control, desktop_control, rag_search, memory_search, memory_add, find_tool, read_skill, manage_todos. Expert tools (invoke via call_expert_tool to keep schema fixed and preserve KV-cache): analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills. For 3+ step tasks, first create a checklist with manage_todos(action='batch_create', tasks=[...]) and update progress with manage_todos(action='update', id, status='in_progress'|'done'). Use run_background_job / view_background_job / list_background_jobs / stop_background_job for long-running commands and servers. PowerShell commands exceeding 60s are auto-promoted to a background job (job_id) with automatic recall; do not poll view_background_job in a loop. Always use desktop_control (Terminator MCP) for Windows desktop/app automation. Use edit_file when modifying existing files (UI shows inline diff cards) and search_files or ast_search for code search. SESSION SANDBOX RULE: Your session workspace is `{session_sandbox_str}`. Unless the user specifies another path, save all newly created files organized under `{session_sandbox_str}` (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `write_file` creates parent folders automatically). Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.");
             // Prefix-Stable Prompt Caching: sabit önek system'de kalır; dinamik prompt_ctx, @skill ve fast-RAG blokları prefix_boundary sonrasına eklenir.
             let prompt_bundle = PrefixStablePrompt::build(
                 &rules_txt,
@@ -110,7 +120,6 @@ pub(super) async fn prepare_chat_context(
             if !prompt_bundle.system_prefix.is_empty() {
                 messages.push(json!({ "role": "system", "content": prompt_bundle.system_prefix }));
             }
-            let history = load_recent_session_messages(&state_bg.paths.session_db, &sid_bg, 48);
             for hm in history {
                 messages.push(hm);
             }
@@ -163,5 +172,80 @@ pub(super) async fn prepare_chat_context(
         backend_base,
         request_model,
         cloud_provider,
+    }
+}
+
+/// Aktif bir sohbetteki kısa/zamirli takip mesajlarında (`bu tasarımına kaç puan verirsin`,
+/// `neyi aradın anlamadım`, `onu puanla dedim`) ilgisiz eski RAG belgelerinin ve hafıza
+/// kayıtlarının enjekte edilmesini engeller.
+pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.chars().count() < 15 {
+        return false;
+    }
+    if !has_history {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    // Kullanıcı açıkça geçmiş hafıza/not/belge arıyorsa izin ver
+    const EXPLICIT_RECALL: &[&str] = &[
+        "hafıza", "hafiza", "notlar", "notum", "belge", "eski sohbet",
+        "daha önce", "daha once", "hatırlıyor", "hatirliyor", "kaydettiğim",
+        "kaydettigim", "rag",
+    ];
+    if EXPLICIT_RECALL.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+
+    const GENERIC_FOLLOWUP_WORDS: &[&str] = &[
+        "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "su", "şunu", "sunu",
+        "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu", "olur", "olsun",
+        "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye",
+        "nerede", "kim", "kimi", "kaç", "kac", "daha", "çok", "cok", "gibi", "kadar",
+        "ama", "fakat", "lakin", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
+        "sen", "ben", "biz", "siz", "senin", "benim", "bizim", "sizin", "seninle",
+        "dedim", "dedin", "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once",
+        "sonra", "değil", "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim",
+        "aradın", "aradin", "kafan", "gitti", "puan", "puanla", "verirsin", "ver",
+        "hakkında", "hakkinda", "ilgili", "bak", "bakalım", "bakalim", "yap", "düzelt",
+        "duzelt", "değiştir", "degistir", "göster", "goster", "getir", "aç", "ac",
+        "kapat", "sil", "kaldır", "kaldir", "devam", "burada", "buradaki", "önceki",
+        "onceki", "yukarıdaki", "yukaridaki", "diye", "sana", "bana", "zaten", "sadece",
+        "lütfen", "lutfen", "işte", "iste", "hani", "falan", "filan", "the", "and",
+        "for", "with", "that", "this", "from", "what", "how", "why", "who", "can",
+        "not", "score", "rate",
+    ];
+
+    let specific_tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 && !GENERIC_FOLLOWUP_WORDS.contains(w))
+        .collect();
+
+    // Kısa/orta takip mesajında en az 2 özgül içerik kelimesi yoksa aktif sohbet akışını bozma
+    if trimmed.chars().count() <= 100 && specific_tokens.len() < 2 {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_inject_auto_context;
+
+    #[test]
+    fn skips_auto_context_on_short_deictic_followups_in_active_chat() {
+        assert!(!should_inject_auto_context("bu tasarımına kaç puan verirsin", true));
+        assert!(!should_inject_auto_context("neyi aradın anlamadım", true));
+        assert!(!should_inject_auto_context("onu puanla dedim senin kafan nereye gitti", true));
+        assert!(!should_inject_auto_context("hayır yine kafan gitti f1 aracını diyorum puanla diye", true));
+    }
+
+    #[test]
+    fn allows_auto_context_on_fresh_chat_or_explicit_recall_or_domain_query() {
+        assert!(should_inject_auto_context("bu tasarımına kaç puan verirsin", false));
+        assert!(should_inject_auto_context("eski notlarımdaki arayüz raporunu bul", true));
+        assert!(should_inject_auto_context("Jarvis Web Arayüzü tasarım raporunu incele", true));
+        assert!(!should_inject_auto_context("/yardim", false));
+        assert!(!should_inject_auto_context("kısa mesaj", false));
     }
 }

@@ -12,16 +12,16 @@ class UiErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-red-500/40 bg-zinc-900/95 p-3 text-xs text-zinc-100 shadow-xl">
-          <div className="font-semibold text-red-400">Panel yüklenemedi</div>
-          <div className="mt-1 text-zinc-300">{this.state.message}</div>
+        <div className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-[var(--danger-border)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-primary)] shadow-xl">
+          <div className="font-semibold text-[var(--danger-text)]">Panel yüklenemedi</div>
+          <div className="mt-1 text-[var(--text-secondary)]">{this.state.message}</div>
           <button
             type="button"
             onClick={() => {
               this.props.onRecover?.();
               this.setState({ hasError: false, message: "" });
             }}
-            className="mt-2 rounded-md bg-zinc-800 px-2.5 py-1 text-[11px] font-medium hover:bg-zinc-700"
+            className="mt-2.5 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition cursor-pointer"
           >
             Kapat ve Yeniden Dene
           </button>
@@ -42,6 +42,7 @@ const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
 const ArtifactDrawer = lazy(() => import("./components/ArtifactDrawer.jsx"));
 const AgentBrowserDrawer = lazy(() => import("./components/AgentBrowserDrawer.jsx"));
 import { ConfirmDialog, ToastStack } from "./components/Notifications.jsx";
+import StrataUpdateToast from "./components/StrataUpdateToast.jsx";
 
 
 import { localDateStr } from "./utils/chatHelpers.js";
@@ -116,6 +117,69 @@ export default function App() {
   };
   const [queuedItems, setQueuedItems] = useState([]);
   const [compacting, setCompacting] = useState(false);
+  const [strataUpdate, setStrataUpdate] = useState(null);
+  const [strataUpdateVisible, setStrataUpdateVisible] = useState(false);
+  const [strataUpdateBusy, setStrataUpdateBusy] = useState(false);
+
+  const checkStrataUpdatesNow = async (silent = false) => {
+    try {
+      const res = await api("/api/strata/updates");
+      setStrataUpdate(res);
+      if (res?.ok && res?.has_update) {
+        setStrataUpdateVisible(true);
+        if (!silent) toast(res.summary || "Yeni Strata güncellemesi mevcut.");
+      } else if (!silent) {
+        if (res?.ok) toast("Strata bileşenleri güncel.");
+        else toast(res?.error || "Strata güncelleme kontrolü başarısız.", "err");
+      }
+      return res;
+    } catch (e) {
+      if (!silent) toast(e?.message || "Güncelleme kontrol hatası.", "err");
+      return null;
+    }
+  };
+
+  const runStrataUpdateAction = async (action = "update") => {
+    setStrataUpdateBusy(true);
+    try {
+      const res = await api("/api/strata/update", {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      if (res?.ok) {
+        toast(action === "rollback" ? "Önceki Strata motor sürümüne dönüldü." : "Strata güncellemesi tamamlandı.");
+        setStrataUpdateVisible(false);
+        await checkStrataUpdatesNow(true);
+      } else {
+        toast(res?.error || "Strata güncelleme işlemi başarısız.", "err");
+      }
+      return res;
+    } catch (e) {
+      toast(e?.message || "Güncelleme hatası.", "err");
+      return null;
+    } finally {
+      setStrataUpdateBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    const timer = setTimeout(() => { checkStrataUpdatesNow(true); }, 2500);
+    const onManualCheck = () => { checkStrataUpdatesNow(false); };
+    const onUpdateFound = (ev) => {
+      if (ev?.detail) {
+        setStrataUpdate(ev.detail);
+        if (ev.detail.has_update) setStrataUpdateVisible(true);
+      }
+    };
+    window.addEventListener("minus:check-strata-updates", onManualCheck);
+    window.addEventListener("minus:strata-update-found", onUpdateFound);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("minus:check-strata-updates", onManualCheck);
+      window.removeEventListener("minus:strata-update-found", onUpdateFound);
+    };
+  }, []);
+
   useEffect(() => {
     const onOpenBrowser = () => {
       setBrowserOpen(true);
@@ -571,10 +635,14 @@ export default function App() {
   const forkFromMessage = async (msgIdx) => {
     const sid = activeSessionRef?.current || sessionId;
     if (!sid || streaming) return;
+    const targetMsg = Array.isArray(messages) ? messages[msgIdx] : null;
+    const upToPos = Number.isInteger(targetMsg?.dbPosition) ? targetMsg.dbPosition : null;
+    const payload = { up_to_index: msgIdx };
+    if (upToPos !== null) payload.up_to_position = upToPos;
     try {
       const res = await api(`/api/sessions/${encodeURIComponent(sid)}/fork`, {
         method: "POST",
-        body: JSON.stringify({ up_to_index: msgIdx }),
+        body: JSON.stringify(payload),
       });
       if (res?.ok && res.id) {
         await loadSessions();
@@ -632,7 +700,6 @@ export default function App() {
       >
         <ChatTopBar ctx={ctx} />
         <LiveErrorBanner
-          slots={slots}
           onSendErrorToAgent={(report) => {
             setInput(report);
             toast("Canlı hata raporu mesaj kutusuna eklendi — Enter ile gönderebilirsin.");
@@ -646,7 +713,7 @@ export default function App() {
           style={messages.length === 0 ? { backgroundImage: "var(--canvas-glow)" } : undefined}
           className="flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-8"
         >
-          <div ref={chatContentRef} className="max-w-[760px] mx-auto flex flex-col gap-7 min-h-full">
+          <div ref={chatContentRef} className="max-w-[760px] mx-auto flex flex-col gap-6 min-h-full">
             {messages.length === 0 ? (
               <ChatWelcome ctx={ctx} />
             ) : (
@@ -762,6 +829,7 @@ export default function App() {
             onClose={() => setDiffFile(null)}
             revertedPaths={revertedPaths}
             onMarkReverted={markPathsReverted}
+            theme={theme}
             toast={toast}
           />
         )}
@@ -780,6 +848,14 @@ export default function App() {
       </UiErrorBoundary>
 
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
+      <StrataUpdateToast
+        updateInfo={strataUpdate}
+        visible={strataUpdateVisible}
+        busy={strataUpdateBusy}
+        onUpdate={() => runStrataUpdateAction("update")}
+        onRollback={() => runStrataUpdateAction("rollback")}
+        onDismiss={() => setStrataUpdateVisible(false)}
+      />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <ConfirmDialog dialog={confirmDialog} onResolve={resolveConfirm} />
     </div>

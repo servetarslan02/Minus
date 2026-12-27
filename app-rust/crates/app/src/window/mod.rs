@@ -127,6 +127,7 @@ fn build_child_tab(
 fn bring_window_to_front(window: &tao::window::Window, webview: &wry::WebView) {
     window.set_minimized(false);
     window.set_visible(true);
+    window.set_maximized(true);
     window.set_always_on_top(true);
     window.set_focus();
     window.set_always_on_top(false);
@@ -147,6 +148,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
         .with_inner_size(tao::dpi::LogicalSize::new(1240.0, 760.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 520.0))
         .with_maximized(true)
+        .with_visible(false)
         .with_focused(true)
         .build(&event_loop)
         .expect("Pencere olusturulamadi");
@@ -189,7 +191,14 @@ pub fn run_window(url: String) -> wry::Result<()> {
         };
 
     apply_bounds(&window, &webview, window.inner_size());
-    bring_window_to_front(&window, &webview);
+    // Sayfa yüklenene kadar pencereyi gizli tut (boş/flaş açılışı önle); 1.2 sn güvenlik zaman aşımı.
+    let fallback_flag = initial_focus_done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        if !fallback_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            send_window_cmd(WindowCmd::FocusWindow);
+        }
+    });
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = tao::event_loop::ControlFlow::Wait;
@@ -394,6 +403,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
                 }
                 WindowCmd::FocusWindow => {
                     bring_window_to_front(&window, &webview);
+                    apply_bounds(&window, &webview, window.inner_size());
                 }
             },
             _ => {}

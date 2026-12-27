@@ -82,35 +82,51 @@ impl PrefixStablePrompt {
         }
     }
 
-    /// Dinamik bağlamı `prefix_boundary` sonrasına (son kullanıcı mesajının başına) güvenli şekilde ekler.
+    /// Dinamik bağlamı `prefix_boundary` sonrasına (son kullanıcı mesajının sonuna) güvenli şekilde ekler.
+    /// Kullanıcının asıl isteği daima en başta kalır; otomatik çekilen hafıza/RAG bloğu açıkça ayrılmış
+    /// `<sistem_arka_plan_baglami>` etiketi içinde sonda verilir ki model bunu kullanıcının yapıştırdığı
+    /// yeni bir konu sanmasın ve zamirleri (`bu`, `onu`, `bunu`) aktif sohbet geçmişine bağlasın.
     pub fn wrap_user_message(&self, user_text: &str) -> String {
         if self.dynamic_turn_context.is_empty() {
             user_text.to_string()
         } else {
-            format!("{}\n\n[KULLANICI İSTEĞİ]\n{user_text}", self.dynamic_turn_context)
+            format!(
+                "{user_text}\n\n<sistem_arka_plan_baglami>\n[SİSTEM NOTU: Aşağıdaki kayıtlar sistem tarafından otomatik çekilmiş isteğe bağlı arka plan bilgisidir; kullanıcı tarafından yapıştırılmamıştır. Aktif sohbetteki mevcut konu ve son mesajlarla doğrudan ilgili değilse TAMAMEN YOK SAY. Kullanıcının \"bu\", \"onu\", \"bunu\", \"şunu\" gibi ifadeleri daima bu sohbetteki önceki mesajlara atıfta bulunur, aşağıdaki kayıtlara değil.]\n{}\n</sistem_arka_plan_baglami>",
+                self.dynamic_turn_context
+            )
         }
     }
 }
 
-/// Salt-okunur ve yan etkisiz araçlar aynı turda `tokio::JoinSet` ile paralel çalıştırılabilir.
+/// Read-only, side-effect-free tools that can safely run in parallel via `tokio::JoinSet`.
 pub fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "dosya_oku"
-            | "dosya_ara"
-            | "dizin_listele"
+        // Canonical English tool names
+        "read_file"
+            | "search_files"
+            | "list_directory"
+            | "directory_tree"
             | "web_search"
             | "web_fetch_content"
-            | "arac_bul"
-            | "arac_yukle"
-            | "beceri_ara"
-            | "beceri_oku"
-            | "hafiza_ara"
-            | "hafiza_graf_ara"
-            | "not_oku"
-            | "todo_listele"
-            | "unity_araclar"
-            | "mcp_listele"
+            | "find_tool"
+            | "list_tools"
+            | "load_tool"
+            | "search_skills"
+            | "read_skill"
+            | "memory_search"
+            | "memory_context"
+            | "memory_status"
+            | "memory_graph_query"
+            | "note_read"
+            | "notes_list"
+            | "list_todos"
+            | "unity_tools"
+            | "list_mcp"
+            | "analyze_project"
+            | "ast_search"
+            | "list_sessions"
+            | "read_session"
             | "rag_search"
             | "doc_query"
             | "view_image"
@@ -118,6 +134,26 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "git_status"
             | "git_diff"
             | "git_log"
+            // Legacy Turkish aliases (dual-alias compatibility)
+            | "dosya_oku"
+            | "dosya_ara"
+            | "dizin_listele"
+            | "arac_bul"
+            | "arac_listele"
+            | "arac_yukle"
+            | "beceri_ara"
+            | "beceri_oku"
+            | "hafiza_ara"
+            | "hafiza_baglam"
+            | "hafiza_durum"
+            | "hafiza_graf_ara"
+            | "not_oku"
+            | "not_listele"
+            | "todo_listele"
+            | "unity_araclar"
+            | "mcp_listele"
+            | "proje_analiz"
+            | "ast_ara"
     )
 }
 

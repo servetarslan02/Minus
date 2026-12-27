@@ -4,7 +4,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-const MAX_BG_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_BG_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_BG_JOBS_RETAINED: usize = 48;
 
 struct BgJob {

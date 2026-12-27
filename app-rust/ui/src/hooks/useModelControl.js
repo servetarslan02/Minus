@@ -5,6 +5,7 @@ export function useModelControl({ setModelPopOpen, setSvcPopOpen, loadModels, re
     const map = {
       agent: "/api/agent/control",
       llama: "/api/models/server",
+      strata: "/api/strata/server",
     };
     if (!map[type]) return;
     toast(`${type}: ${action}…`);
@@ -14,7 +15,7 @@ export function useModelControl({ setModelPopOpen, setSvcPopOpen, loadModels, re
         body: JSON.stringify({ action }),
       });
       if (r.ok === false) toast(r.output || r.error || "Başarısız", "err");
-      else toast(`${type} (${action}) tamamlandı.`);
+      else toast(r.output || `${type} (${action}) tamamlandı.`);
       refreshStatus();
       loadModels();
     } catch (e) {
@@ -31,12 +32,15 @@ export function useModelControl({ setModelPopOpen, setSvcPopOpen, loadModels, re
           id: m.in_ini || m.id,
           path: m.path,
           mmproj: m.ini_config?.mmproj || m.suggested_mmproj || "",
+          strata_config_path: m.strata_config?.config_path || "",
           activate: true,
           restart_agent: true,
         }),
       });
       if (r?.load_error) {
         toast(`Model yükleme hatası: ${r.load_error}`, "err");
+      } else if (r?.note) {
+        toast(r.note);
       } else {
         toast(`Aktif model: ${m.in_ini || m.id}`);
       }

@@ -36,11 +36,11 @@ export default function MediaViewerPage({ rawPath }) {
   const mediaUrl = `/api/local-media?path=${encodeURIComponent(decoded)}`;
 
   return (
-    <div className="w-screen h-screen bg-[#0b1020] text-slate-100 flex flex-col overflow-hidden">
+    <div className="w-screen h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col overflow-hidden">
       {kind === "3d" ? (
         <Suspense
           fallback={
-            <div className="flex-1 flex items-center justify-center text-xs font-mono text-sky-300">
+            <div className="flex-1 flex items-center justify-center text-xs font-mono text-[var(--accent-text)]">
               3B görüntüleyici hazırlanıyor…
             </div>
           }
@@ -53,8 +53,8 @@ export default function MediaViewerPage({ rawPath }) {
         </div>
       ) : kind === "pdf" ? (
         <div className="flex-1 flex flex-col">
-          <div className="px-3 py-2 border-b border-white/10 bg-white/[0.03] flex items-center gap-2 text-xs font-mono">
-            <FileText className="w-4 h-4 text-rose-400" />
+          <div className="h-[48px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center gap-2 text-xs font-mono shrink-0">
+            <FileText className="w-4 h-4 text-[var(--danger-text)] shrink-0" />
             <span className="truncate">{fileName}</span>
           </div>
           <iframe
@@ -65,20 +65,20 @@ export default function MediaViewerPage({ rawPath }) {
         </div>
       ) : kind === "video" ? (
         <div className="flex-1 flex flex-col items-center justify-center p-4 gap-3">
-          <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
-            <FileVideo className="w-4 h-4 text-violet-400" />
+          <div className="flex items-center gap-2 text-xs font-mono text-[var(--text-secondary)]">
+            <FileVideo className="w-4 h-4 text-[var(--accent-text)]" />
             <span>{fileName}</span>
           </div>
           <video
             src={mediaUrl}
             controls
             playsInline
-            className="max-w-full max-h-[85vh] rounded-xl border border-white/15 bg-black shadow-2xl"
+            className="max-w-full max-h-[85vh] rounded-xl border border-[var(--border)] bg-black shadow-2xl"
           />
         </div>
       ) : kind === "audio" ? (
         <div className="flex-1 flex flex-col items-center justify-center p-6 gap-4">
-          <div className="flex items-center gap-2 text-sm font-mono text-emerald-300">
+          <div className="flex items-center gap-2 text-sm font-mono text-[var(--success-text)]">
             <FileAudio className="w-5 h-5" />
             <span>{fileName}</span>
           </div>
@@ -86,8 +86,8 @@ export default function MediaViewerPage({ rawPath }) {
         </div>
       ) : kind === "image" ? (
         <div className="flex-1 flex flex-col items-center justify-center p-4 gap-2">
-          <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
-            <ImageIcon className="w-4 h-4 text-sky-400" />
+          <div className="flex items-center gap-2 text-xs font-mono text-[var(--text-secondary)]">
+            <ImageIcon className="w-4 h-4 text-[var(--accent-text)]" />
             <span>{fileName}</span>
           </div>
           <img
@@ -97,7 +97,7 @@ export default function MediaViewerPage({ rawPath }) {
           />
         </div>
       ) : (
-        <div className="flex-1 flex items-center justify-center text-sm font-mono text-rose-300 p-6">
+        <div className="flex-1 flex items-center justify-center text-sm font-mono text-[var(--danger-text)] p-6">
           Desteklenmeyen medya türü: {fileName || "(boş)"}
         </div>
       )}

@@ -89,6 +89,7 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/file"
             | "/api/agent/control"
             | "/api/models/server"
+            | "/api/strata/server"
             | "/mcp"
     ) || path.starts_with("/api/file/")
         || path.starts_with("/api/hooks/")

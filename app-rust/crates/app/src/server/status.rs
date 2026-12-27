@@ -144,8 +144,50 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             query_disk_stats(),
         )
     });
-    let (models_json, stats_res) = tokio::join!(http_fut, stats_fut);
+    let strata_metrics_fut = async {
+        if strata_up {
+            fetch_strata_metrics_json_fresh(&state.http, false).await
+        } else {
+            None
+        }
+    };
+    let (models_json, stats_res, strata_metrics) = tokio::join!(http_fut, stats_fut, strata_metrics_fut);
     let (gpu, ram, cpu, disk) = stats_res.unwrap_or_else(|_| (None, None, None, None));
+
+    let strata_managed = is_strata_managed_by_minus(&state);
+    let strata_starting = strata_managed && !strata_up;
+    let strata_live_val = strata_metrics.as_ref().map(|m| {
+        let live = m.get("live").unwrap_or(&Value::Null);
+        let cf = compute_strata_context_fill(m);
+        let used = cf.as_ref().and_then(|c| c.get("used")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let limit = cf
+            .as_ref()
+            .and_then(|c| c.get("limit").or_else(|| c.get("max")).or_else(|| c.get("max_context")))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .or_else(|| if ctx > 0 { Some(ctx as u64) } else { None })
+            .unwrap_or(0);
+        let pct = cf
+            .as_ref()
+            .and_then(|c| c.get("pct"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0 || used == 0)
+            .unwrap_or_else(|| if limit > 0 { (used * 100) / limit } else { 0 });
+        json!({
+            "state": live.get("state").and_then(|v| v.as_str()).unwrap_or("idle"),
+            "phase": live.get("phase").and_then(|v| v.as_str()).unwrap_or(""),
+            "tok_s": live.get("tok_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            "prefill_tok_s": live.get("prefill_tok_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            "ctx_used": used,
+            "ctx_limit": limit,
+            "ctx_pct": pct,
+        })
+    });
+    let strata_log_tail: Vec<String> = if strata_starting || (!strata_up && strata_managed) {
+        minus_agent::read_strata_log_tail(&state.paths.logs_dir, 6)
+    } else {
+        Vec::new()
+    };
 
     let model_up = strata_up || llama_up;
     let model_port = if strata_up {
@@ -171,7 +213,16 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
         },
         "services": {
             "agent_api": { "running": agent_up || model_up || active_cloud.is_some(), "direct_rust": true, "external_running": agent_up, "port": state.paths.agent_api_port },
-            "strata": { "running": strata_up, "port": state.paths.strata_port },
+            "strata": {
+                "running": strata_up,
+                "starting": strata_starting,
+                "ready": strata_up && strata_metrics.is_some(),
+                "port": state.paths.strata_port,
+                "managed_by_minus": strata_managed,
+                "installed": find_strata_runtime().is_some(),
+                "live": strata_live_val,
+                "log_tail": strata_log_tail
+            },
             "llama_server": { "running": model_up, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
             "llama": { "running": llama_up, "port": state.paths.llama_port },
             "gemini_pool": { "running": gem_up, "port": state.paths.gemini_port },
@@ -303,6 +354,74 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
         }
     }
     let mut dated: Vec<(SystemTime, u16, String)> = Vec::new();
+    // 1) Önce çalışan Strata sunucusunun aktif süreç dosyasından (procs/*.json, role=server) portu ve config yolunu oku.
+    if let Ok(local_app) = env::var("LOCALAPPDATA") {
+        let procs_dir = PathBuf::from(local_app).join("Strata").join("procs");
+        if let Ok(entries) = fs::read_dir(procs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if v.get("role").and_then(|x| x.as_str()) != Some("server") {
+                            continue;
+                        }
+                        if let Some(cmd) = v.get("cmd").and_then(|x| x.as_array()) {
+                            let mut proc_port: u16 = 0;
+                            let mut cfg_path: Option<String> = None;
+                            let mut i = 0;
+                            while i < cmd.len() {
+                                if let Some(arg) = cmd[i].as_str() {
+                                    if arg == "--port" && i + 1 < cmd.len() {
+                                        if let Some(ps) = cmd[i + 1].as_str() {
+                                            proc_port = ps.parse::<u16>().unwrap_or(0);
+                                        }
+                                        i += 1;
+                                    } else if arg == "--config" && i + 1 < cmd.len() {
+                                        if let Some(cs) = cmd[i + 1].as_str() {
+                                            cfg_path = Some(cs.to_string());
+                                        }
+                                        i += 1;
+                                    }
+                                }
+                                i += 1;
+                            }
+                            if proc_port > 0 {
+                                let mut key = String::new();
+                                if let Some(cp) = cfg_path {
+                                    if let Ok(cfg_raw) = fs::read_to_string(&cp) {
+                                        if let Ok(cfg_v) = serde_json::from_str::<Value>(&cfg_raw) {
+                                            key = cfg_v
+                                                .get("api_key")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("")
+                                                .trim()
+                                                .to_string();
+                                        }
+                                    }
+                                }
+                                if key.is_empty() {
+                                    if let Some(gk) = minus_agent::get_strata_api_key() {
+                                        key = gk;
+                                    }
+                                }
+                                // Aktif süreç kaydını en öne almak için mtime + 60sn öncelik ver.
+                                let boosted = mtime + Duration::from_secs(60);
+                                dated.push((boosted, proc_port, key));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2) native-instances/*.json dosyalarındaki tüm (port, api_key) çiftlerini topla.
     if let Ok(home) = env::var("USERPROFILE") {
         let dir = PathBuf::from(home).join(".strata").join("data").join("native-instances");
         if let Ok(entries) = fs::read_dir(dir) {
@@ -338,8 +457,9 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
     }
     dated.sort_by(|a, b| b.0.cmp(&a.0));
     let mut found: Vec<(u16, String)> = Vec::new();
+    // Aynı portta farklı api_key varsa hepsini dene (yalnızca birebir (port, key) çiftlerini tekilleştir).
     for (_, p, key) in dated {
-        if found.iter().all(|(ep, _)| *ep != p) {
+        if found.iter().all(|(ep, ek)| *ep != p || *ek != key) {
             found.push((p, key));
         }
     }
@@ -514,9 +634,9 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
         if let Ok(guard) = resp_cache.lock() {
             if let Some((ts, ref cached_val)) = *guard {
                 let ttl = if cached_val.is_some() {
-                    Duration::from_millis(350)
+                    Duration::from_millis(200)
                 } else {
-                    Duration::from_secs(3)
+                    Duration::from_millis(500)
                 };
                 if ts.elapsed() < ttl {
                     return cached_val.clone();
@@ -525,19 +645,23 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
         }
     }
 
-    let mut candidates: Vec<(u16, String)> = Vec::with_capacity(4);
+    let mut candidates: Vec<(u16, String)> = Vec::with_capacity(8);
     if let Ok(guard) = cache.lock() {
         if let Some(ref prev) = *guard {
             candidates.push(prev.clone());
         }
     }
     for (inst_port, key) in load_strata_instances() {
-        if candidates.iter().all(|(cp, _)| *cp != inst_port) {
+        if candidates.iter().all(|(cp, ck)| *cp != inst_port || *ck != key) {
             candidates.push((inst_port, key));
         }
     }
-    for p in [18501u16, 18500u16] {
-        if candidates.iter().all(|(cp, _)| *cp != p) {
+    let global_key = minus_agent::get_strata_api_key().unwrap_or_default();
+    for p in [18500u16, 18501u16] {
+        if !global_key.is_empty() && candidates.iter().all(|(cp, ck)| *cp != p || *ck != global_key) {
+            candidates.push((p, global_key.clone()));
+        }
+        if candidates.iter().all(|(cp, ck)| *cp != p || !ck.is_empty()) {
             candidates.push((p, String::new()));
         }
     }
@@ -551,7 +675,7 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
         let mut req = http
             .get(format!("http://127.0.0.1:{p}/metrics"))
             .header(header::ACCEPT, "application/json")
-            .timeout(Duration::from_millis(120));
+            .timeout(Duration::from_millis(800));
         if !key.is_empty() {
             req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
         }

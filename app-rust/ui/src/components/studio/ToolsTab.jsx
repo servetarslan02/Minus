@@ -1,22 +1,15 @@
 import ToolsMcpSubTab from "./ToolsMcpSubTab.jsx";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { motion } from "framer-motion";
 import {
   Check,
   Code2,
   Copy,
   Eraser,
-  Globe,
   Play,
-  Plus,
-  Server,
-  Terminal,
-  Trash2,
   Wrench,
 } from "lucide-react";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
-import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
-import { BulkBar, Checkbox, EmptyState, SearchInput } from "./StudioPrimitives.jsx";
+import { EmptyState, SearchInput } from "./StudioPrimitives.jsx";
 
 export default function ToolsTab({
   toolsData,
@@ -66,6 +59,8 @@ export default function ToolsTab({
       .filter((x) => x.key);
   }, [toolsData]);
 
+  const toolsList = toolsData?.tools || [];
+
   const copyOut = () => {
     if (!toolRunOut) return;
     navigator.clipboard?.writeText(toolRunOut)?.catch?.(() => {});
@@ -77,22 +72,20 @@ export default function ToolsTab({
   return (
     <div className="h-full min-h-0 flex flex-col gap-3">
       {/* Top Switcher Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <SegmentedControl
           value={toolSub}
           onChange={setToolSub}
           options={[
-            { value: "catalog", label: `Araç Kataloğu (${(toolsData?.tools || []).length})` },
-            { value: "mcp", label: `MCP Sunucuları (${mcps.length})` },
+            { value: "catalog", label: `Tool Catalog (${toolsList.length})` },
+            { value: "mcp", label: `MCP Servers (${mcps.length})` },
           ]}
         />
-        {toolSub === "catalog" && (
-          <SearchInput
-            value={toolsQ}
-            onChange={setToolsQ}
-            placeholder="Araç adı veya açıklama ara…"
-            className="w-60"
-          />
+        {toolSub === "catalog" && toolsNs && (
+          <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+            <span>Active namespace:</span>
+            <Badge tone="accent">{toolsNs}</Badge>
+          </div>
         )}
       </div>
 
@@ -100,17 +93,17 @@ export default function ToolsTab({
         <div className="flex-1 min-h-0 flex flex-col gap-2.5">
           {/* Horizontal Namespace Pill Filter */}
           {namespaces.length > 0 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 shrink-0">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setToolsNs("")}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border whitespace-nowrap transition cursor-pointer ${
+                className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium border whitespace-nowrap inline-flex items-center gap-1.5 transition cursor-pointer ${
                   !toolsNs
                     ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-                    : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                Tümü
+                All
               </button>
               {namespaces.map((ns) => {
                 const active = toolsNs === ns.key;
@@ -119,15 +112,15 @@ export default function ToolsTab({
                     key={ns.key}
                     type="button"
                     onClick={() => setToolsNs(active ? "" : ns.key)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border whitespace-nowrap transition cursor-pointer ${
+                    className={`h-7 px-2.5 rounded-lg text-[11.5px] font-mono border whitespace-nowrap inline-flex items-center gap-1.5 transition cursor-pointer ${
                       active
                         ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-                        : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {ns.key}
+                    <span>{ns.key}</span>
                     {ns.count !== undefined && (
-                      <span className="ml-1 opacity-65">{ns.count}</span>
+                      <span className="text-[10px] tabular opacity-70">{ns.count}</span>
                     )}
                   </button>
                 );
@@ -137,103 +130,123 @@ export default function ToolsTab({
 
           {/* Unified Framed Master-Detail Tool Workbench */}
           <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-            {/* Left List */}
-            <div className="lg:col-span-5 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 overflow-y-auto divide-y divide-[var(--border-subtle)]">
-              {(toolsData?.tools || []).length === 0 ? (
-                <div className="p-6">
-                  <EmptyState icon={Wrench} title="Eşleşen araç bulunamadı" />
-                </div>
-              ) : (
-                (toolsData?.tools || []).map((t, idx) => {
-                  const tName = t?.name || t?.ad || `arac-${idx}`;
-                  const tNs = t?.namespace || t?.ns || "";
-                  const tDesc = t?.description || t?.aciklama || t?.baslik || "";
-                  const selName = selectedTool?.name || selectedTool?.ad || "";
-                  const selNs = selectedTool?.namespace || selectedTool?.ns || "";
-                  const active = selName === tName && selNs === tNs;
-                  return (
-                    <button
-                      key={`${tNs}-${tName}-${idx}`}
-                      type="button"
-                      onClick={() => {
-                        setSelectedTool(t);
-                        setToolArgsJson("{}");
-                        setToolRunOut("");
-                      }}
-                      className={`cv-row relative w-full text-left px-3.5 py-2.5 transition cursor-pointer ${
-                        active ? "bg-[var(--accent-soft)]/70" : "hover:bg-[var(--bg-hover)]/70"
-                      }`}
-                    >
-                      {active && (
-                        <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
-                      )}
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11.5px] font-semibold truncate">{tName}</span>
-                        {tNs && (
-                          <span className="px-1.5 py-0.5 rounded text-[9.5px] font-mono bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
-                            {tNs}
-                          </span>
+            {/* Left List Pane with Aligned 52px Search Header */}
+            <div className="lg:col-span-5 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
+              <div className="h-[52px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 shrink-0">
+                <SearchInput
+                  value={toolsQ}
+                  onChange={setToolsQ}
+                  placeholder="Search tool name or description…"
+                  className="flex-1 min-w-0"
+                />
+                <span className="text-[11px] font-mono tabular px-2 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
+                  {toolsList.length}
+                </span>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                {toolsList.length === 0 ? (
+                  <div className="p-6">
+                    <EmptyState icon={Wrench} title="No matching tools" />
+                  </div>
+                ) : (
+                  toolsList.map((t, idx) => {
+                    const tName = t?.name || t?.ad || `tool-${idx}`;
+                    const tNs = t?.namespace || t?.ns || "";
+                    const tDesc = t?.description || t?.aciklama || t?.baslik || "";
+                    const selName = selectedTool?.name || selectedTool?.ad || "";
+                    const selNs = selectedTool?.namespace || selectedTool?.ns || "";
+                    const active = selName === tName && selNs === tNs;
+                    return (
+                      <button
+                        key={`${tNs}-${tName}-${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setSelectedTool(t);
+                          setToolArgsJson("{}");
+                          setToolRunOut("");
+                        }}
+                        className={`cv-row relative w-full text-left px-3.5 py-2.5 transition cursor-pointer ${
+                          active ? "bg-[var(--accent-soft)]/70" : "hover:bg-[var(--bg-hover)]/70"
+                        }`}
+                      >
+                        {active && (
+                          <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
                         )}
-                      </div>
-                      {tDesc && (
-                        <div className="text-[11px] text-[var(--text-muted)] mt-0.5 line-clamp-1">
-                          {tDesc}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[12px] font-semibold truncate">{tName}</span>
+                          {tNs && (
+                            <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
+                              {tNs}
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </button>
-                  );
-                })
-              )}
+                        {tDesc && (
+                          <div className="text-[11px] text-[var(--text-muted)] mt-1 line-clamp-1">
+                            {tDesc}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
 
             {/* Right Playground */}
-            <div className="lg:col-span-7 flex flex-col">
+            <div className="lg:col-span-7 min-h-0 flex flex-col">
               {selectedTool ? (
                 <>
-                  <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-start justify-between gap-3">
+                  <div className="min-h-[52px] px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 shrink-0">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono text-[13px] font-semibold truncate">
+                        <span className="font-mono text-[13.5px] font-semibold truncate">
                           {selectedTool.name || selectedTool.ad}
                         </span>
                         {(selectedTool.ns || selectedTool.namespace) && (
-                          <Badge tone="accent">{selectedTool.ns || selectedTool.namespace}</Badge>
+                          <Badge tone="accent" className="shrink-0">
+                            {selectedTool.ns || selectedTool.namespace}
+                          </Badge>
                         )}
                       </div>
-                      <p className="text-[11px] text-[var(--text-muted)] mt-1 leading-relaxed">
-                        {selectedTool.description || selectedTool.aciklama || selectedTool.baslik}
-                      </p>
+                      {(selectedTool.description || selectedTool.aciklama || selectedTool.baslik) && (
+                        <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug line-clamp-2">
+                          {selectedTool.description || selectedTool.aciklama || selectedTool.baslik}
+                        </p>
+                      )}
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                       <Button
-                        size="xs"
+                        size="sm"
                         variant="secondary"
+                        className="!h-8 !rounded-xl"
                         disabled={isBusy("toolSchema")}
                         onClick={fetchSelectedToolSchema}
                       >
-                        <Code2 className="w-3 h-3" />
-                        Şema Doldur
+                        <Code2 className="w-3.5 h-3.5" />
+                        Fill Schema
                       </Button>
                       <Button
-                        size="xs"
+                        size="sm"
                         variant="primary"
+                        className="!h-8 !rounded-xl"
                         disabled={isBusy("runTool") || !argsValid}
                         onClick={runTool}
                       >
-                        <Play className="w-3 h-3 fill-current" />
-                        {isBusy("runTool") ? "Çalışıyor…" : "Çalıştır"}
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        {isBusy("runTool") ? "Running…" : "Run"}
                       </Button>
                     </div>
                   </div>
 
-                  <div className="p-5 space-y-4 flex-1 flex flex-col">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
+                  <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3.5 flex flex-col">
+                    <div className="space-y-1.5 shrink-0">
+                      <div className="flex items-center justify-between text-[11.5px]">
                         <span className="font-medium text-[var(--text-secondary)]">
-                          Girdi Parametreleri (JSON)
+                          Input Parameters (JSON)
                         </span>
                         <Badge tone={argsValid ? "success" : "danger"}>
-                          {argsValid ? "Geçerli JSON" : "Sözdizimi Hatası"}
+                          {argsValid ? "Valid JSON" : "Syntax Error"}
                         </Badge>
                       </div>
                       <textarea
@@ -241,42 +254,46 @@ export default function ToolsTab({
                         onChange={(e) => setToolArgsJson(e.target.value)}
                         rows={6}
                         spellCheck={false}
-                        className="w-full font-mono text-xs leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 outline-none focus:border-[var(--accent-border)]"
+                        className="w-full font-mono text-[12px] leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 outline-none focus:border-[var(--accent-border)] focus:shadow-[0_0_0_3px_var(--accent-soft)] transition resize-y"
                       />
                     </div>
 
-                    <div className="space-y-1.5 flex-1 flex flex-col">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                          Yanıt Çıktısı
+                    <div className="space-y-1.5 flex-1 min-h-0 flex flex-col">
+                      <div className="flex items-center justify-between shrink-0">
+                        <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          Response Output
                         </span>
                         {toolRunOut && (
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
                               onClick={copyOut}
-                              className="px-2 py-0.5 rounded-md text-[10.5px] inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+                              className="h-6 px-2 rounded-lg text-[11px] inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
                             >
                               {copiedOut ? (
                                 <Check className="w-3 h-3 text-[var(--success-text)]" />
                               ) : (
                                 <Copy className="w-3 h-3" />
                               )}
-                              Kopyala
+                              Copy
                             </button>
                             <button
                               type="button"
                               onClick={() => setToolRunOut("")}
-                              className="px-2 py-0.5 rounded-md text-[10.5px] inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+                              className="h-6 px-2 rounded-lg text-[11px] inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
                             >
                               <Eraser className="w-3 h-3" />
-                              Temizle
+                              Clear
                             </button>
                           </div>
                         )}
                       </div>
-                      <pre className="flex-1 font-mono text-[11px] leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 min-h-[150px] max-h-[230px] overflow-y-auto whitespace-pre-wrap break-words text-[var(--text-primary)]">
-                        {toolRunOut || "Aracı çalıştırdığında veya 'Şema Doldur' dediğinde çıktı burada görünür."}
+                      <pre
+                        className={`flex-1 min-h-[160px] font-mono text-[11.5px] leading-relaxed bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 overflow-y-auto whitespace-pre-wrap break-words ${
+                          toolRunOut ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] italic"
+                        }`}
+                      >
+                        {toolRunOut || "Run a tool or click 'Fill Schema' to see output here."}
                       </pre>
                     </div>
                   </div>
@@ -285,8 +302,8 @@ export default function ToolsTab({
                 <div className="p-8 flex-1 flex items-center justify-center">
                   <EmptyState
                     icon={Play}
-                    title="Test etmek için bir araç seç"
-                    desc="Sol listeden bir araç seç, 'Şema Doldur' ile parametreleri otomatik oluştur ve tek tıkla çalıştır."
+                    title="Select a tool to test"
+                    desc="Pick a tool from the left list, click 'Fill Schema' to auto-fill parameters, and run it in one click."
                   />
                 </div>
               )}

@@ -377,9 +377,29 @@ pub(crate) fn encode_f32_le(v: &[f32]) -> Vec<u8> {
     out
 }
 
+const FTS_STOPWORDS: &[&str] = &[
+    "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "su", "şunu", "sunu",
+    "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu", "olur", "olsun",
+    "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye",
+    "nerede", "kim", "kimi", "kaç", "kac", "daha", "çok", "cok", "gibi", "kadar",
+    "ama", "fakat", "lakin", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
+    "sen", "ben", "biz", "siz", "senin", "benim", "bizim", "sizin", "dedim", "dedin",
+    "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once", "sonra", "değil",
+    "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim", "aradın", "aradin",
+    "kafan", "gitti", "puan", "puanla", "verirsin", "hakkında", "hakkinda", "ilgili",
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "you", "your", "what", "how", "why", "who", "can", "not",
+];
+
 pub(crate) fn sanitize_fts_query(q: &str) -> String {
     q.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
+        .filter(|w| {
+            if w.chars().count() < 3 {
+                return false;
+            }
+            let lower = w.to_lowercase();
+            !FTS_STOPWORDS.contains(&lower.as_str())
+        })
         .map(|w| format!("\"{w}\""))
         .collect::<Vec<_>>()
         .join(" OR ")

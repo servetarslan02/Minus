@@ -20,7 +20,7 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
       className={`cv-row group relative flex items-start gap-3 p-3.5 rounded-xl border transition ${
         checked
           ? "bg-[var(--accent-soft)]/50 border-[var(--accent-border)]"
-          : "bg-[var(--bg-code)]/45 border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]/70 hover:border-[var(--border-strong)]"
+          : "bg-[var(--bg-canvas)]/70 border-[var(--border)] hover:bg-[var(--bg-elevated)]/70 hover:border-[var(--border-strong)]"
       }`}
     >
       <div className="mt-0.5 shrink-0">
@@ -51,12 +51,12 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
         </p>
       </div>
 
-      <div className="flex items-center gap-1 shrink-0 opacity-75 group-hover:opacity-100 transition">
+      <div className="flex items-center gap-1 shrink-0 opacity-75 group-hover:opacity-100 focus-within:opacity-100 transition">
         <button
           type="button"
           onClick={() => onCopy(m.id, m.content)}
           title="Kopyala"
-          className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+          className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
         >
           {isCopied ? (
             <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
@@ -68,7 +68,7 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
           type="button"
           onClick={() => onDelete(m.id)}
           title="Kaydı Sil"
-          className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] transition cursor-pointer"
+          className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] transition cursor-pointer"
         >
           <Trash2 className="w-3.5 h-3.5" />
         </button>

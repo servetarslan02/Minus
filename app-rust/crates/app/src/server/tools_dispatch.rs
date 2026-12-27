@@ -108,7 +108,7 @@ pub(super) fn resolve_local_npm_mcp(state: &AppState, ns: &str) -> Option<(Strin
     let npm_modules = state.paths.root.join("araclar").join("npm").join("node_modules");
     let node = find_node_exe();
     match ns {
-        "arayuz" | "shadcn" => {
+        "ui" | "arayuz" | "shadcn" => {
             let script = npm_modules.join("shadcn").join("dist").join("index.js");
             if script.exists() {
                 return Some((node, vec![script.to_string_lossy().to_string(), "mcp".into()]));
@@ -171,7 +171,7 @@ pub(super) fn resolve_local_npm_mcp(state: &AppState, ns: &str) -> Option<(Strin
                 ],
             ));
         }
-        "dokuman" | "context7" => {
+        "docs" | "dokuman" | "context7" => {
             let script = npm_modules
                 .join("@upstash")
                 .join("context7-mcp")
@@ -202,24 +202,26 @@ pub(super) async fn dispatch_universal_tool(
     tool_name: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    let ns = minus_tools::canonical_namespace(ns);
+    let tool_name = minus_tools::canonical_tool_name(tool_name);
     let is_builtin = matches!(
         tool_name,
-        "arac_bul" | "arac_listele" | "arac_yukle" | "beceri_ara" | "beceri_oku" | "web_search"
+        "find_tool" | "list_tools" | "load_tool" | "search_skills" | "read_skill" | "web_search"
     );
-    if is_builtin || ns == "cekirdek" {
-        if tool_name == "todo" {
+    if is_builtin || ns == "core" {
+        if tool_name == "manage_todos" {
             let todos_path = state.paths.data_dir.join("veri").join("todos.json");
-            let action = args.get("islem").or_else(|| args.get("action")).and_then(|v| v.as_str()).unwrap_or("listele");
-            if action == "olustur" || action == "ekle" {
-                let aciklama = args.get("aciklama").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("").trim();
-                if aciklama.is_empty() {
-                    return Err("todo eklemek için 'aciklama' gerekli".into());
+            let action = args.get("action").or_else(|| args.get("islem")).and_then(|v| v.as_str()).unwrap_or("list");
+            if matches!(action, "create" | "add" | "olustur" | "ekle") {
+                let desc = args.get("description").or_else(|| args.get("text")).or_else(|| args.get("aciklama")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                if desc.is_empty() {
+                    return Err("manage_todos requires 'description'".into());
                 }
-                return todos::add_todo(&todos_path, aciklama);
+                return todos::add_todo(&todos_path, desc);
             }
             return Ok(json!({ "todos": todos::load_todos(&todos_path) }));
         }
-        if tool_name == "proje_analiz" {
+        if tool_name == "analyze_project" {
             let target = args
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -228,7 +230,7 @@ pub(super) async fn dispatch_universal_tool(
                 .unwrap_or_else(|| state.paths.root.clone());
             return Ok(minus_tools::project_intel::analyze_project(&target));
         }
-        if tool_name == "ast_ara" {
+        if tool_name == "ast_search" {
             let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("");
             let target = args
@@ -245,8 +247,8 @@ pub(super) async fn dispatch_universal_tool(
                 lim,
             );
         }
-        if tool_name == "beceri_olustur" {
-            let out = super::execute_agent_tool(&state, "beceri_olustur", args);
+        if tool_name == "create_skill" {
+            let out = super::execute_agent_tool(&state, "create_skill", args);
             if out.is_error {
                 return Err(out.combined);
             }
@@ -263,56 +265,56 @@ pub(super) async fn dispatch_universal_tool(
         }
     }
 
-    // Yerel Rust hafıza araçları
-    if ns == "hafiza" || tool_name.starts_with("hafiza_") {
+    // Local Rust memory tools
+    if ns == "memory" || tool_name.starts_with("memory_") {
         return match tool_name {
-            "hafiza_ara" | "hafiza_baglam" => {
-                let q = args.get("sorgu").or_else(|| args.get("query")).and_then(|v| v.as_str()).unwrap_or("");
-                let cat = args.get("kategori").or_else(|| args.get("category")).and_then(|v| v.as_str()).unwrap_or("");
+            "memory_search" | "memory_context" => {
+                let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+                let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("");
                 let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 Ok(json!({ "items": list_memories(&state.paths.memory_db, q, cat, lim) }))
             }
-            "hafiza_ekle" => {
-                let content = args.get("icerik").or_else(|| args.get("content")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            "memory_add" => {
+                let content = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
                 if content.is_empty() {
-                    return Err("hafiza_ekle için 'icerik' veya 'content' gerekli".into());
+                    return Err("memory_add requires 'content'".into());
                 }
-                let cat = args.get("kategori").or_else(|| args.get("category")).and_then(|v| v.as_str()).unwrap_or("genel");
-                let kw = args.get("anahtar_kelimeler").or_else(|| args.get("keywords")).and_then(|v| v.as_str()).unwrap_or("");
-                let imp = args.get("onem").or_else(|| args.get("importance")).and_then(|v| v.as_f64()).unwrap_or(0.7);
+                let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("general");
+                let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("");
+                let imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.7);
                 let id = add_memory(&state.paths.memory_db, content, cat, kw, imp)?;
                 Ok(json!({ "ok": true, "id": id }))
             }
-            "hafiza_durum" => {
+            "memory_status" => {
                 let items = list_memories(&state.paths.memory_db, "", "", 500);
-                Ok(json!({ "ok": true, "aktif_kayit": items.len(), "db": state.paths.memory_db.display().to_string() }))
+                Ok(json!({ "ok": true, "active_records": items.len(), "aktif_kayit": items.len(), "db": state.paths.memory_db.display().to_string() }))
             }
-            "hafiza_konsolide_et" => {
+            "memory_consolidate" => {
                 let pruned = prune_old_memories(&state.paths.memory_db, 90, 0.35);
-                Ok(json!({ "ok": true, "budanan": pruned }))
+                Ok(json!({ "ok": true, "pruned": pruned, "budanan": pruned }))
             }
-            "hafiza_arsivle" => {
+            "memory_archive" => {
                 let backup = backup_memory_db(&state.paths.memory_db, &state.paths.data_dir.join("memory").join("backups"))?;
-                Ok(json!({ "ok": true, "yedek": backup }))
+                Ok(json!({ "ok": true, "backup": backup, "yedek": backup }))
             }
-            _ => Err(format!("Desteklenmeyen hafıza aracı: {tool_name}")),
+            _ => Err(format!("Unsupported memory tool: {tool_name}")),
         };
     }
 
-    // Yerel Rust not araçları
-    if ns == "notlar" || tool_name.starts_with("not_") {
+    // Local Rust notes tools
+    if ns == "notes" || tool_name.starts_with("note_") || tool_name == "notes_list" {
         return match tool_name {
-            "not_listele" => Ok(json!({ "notes": list_notes(&state.paths.notes_dir) })),
-            "not_oku" => {
-                let n = args.get("ad").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            "notes_list" => Ok(json!({ "notes": list_notes(&state.paths.notes_dir) })),
+            "note_read" => {
+                let n = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
                 if n.is_empty() {
-                    return Err("not_oku için 'ad' veya 'name' gerekli".into());
+                    return Err("note_read requires 'name'".into());
                 }
                 let txt = read_note(&state.paths.notes_dir, n)?;
                 Ok(json!({ "name": n, "content": txt }))
             }
-            "not_yaz" => {
-                let n = args.get("ad").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            "note_write" => {
+                let n = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
                 let c = args.get("icerik").or_else(|| args.get("content")).and_then(|v| v.as_str()).unwrap_or("");
                 if n.is_empty() {
                     return Err("not_yaz için 'ad' veya 'name' gerekli".into());

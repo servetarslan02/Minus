@@ -136,7 +136,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
           exit={{ opacity: 0 }}
           transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
           onClick={onClose}
-          className="fixed inset-0 z-[80] bg-black/65 flex items-center justify-center p-2.5 sm:p-4"
+          className="fixed inset-0 z-[80] bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-2.5 sm:p-4"
         >
           <motion.div
             key="studio-card"
@@ -148,23 +148,23 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
             className="glass-modal studio-glass-scope w-full max-w-[1240px] h-[92vh] max-h-[880px] rounded-2xl text-[var(--text-primary)] flex overflow-hidden"
           >
             {/* LEFT NAV SIDEBAR */}
-            <aside className="w-[228px] shrink-0 glass-sidebar border-r border-[var(--border)] flex flex-col">
-              <div className="h-12 px-4 flex items-center gap-2.5 border-b border-[var(--border-subtle)] shrink-0">
+            <aside className="w-[232px] shrink-0 glass-sidebar border-r border-[var(--border)] flex flex-col">
+              <div className="h-[56px] px-4 flex items-center gap-3 border-b border-[var(--border-subtle)] shrink-0">
                 <MinusLogo size={28} className="rounded-[9px] shrink-0" />
                 <div className="min-w-0">
                   <div className="glass-heading text-[14.5px] font-bold leading-snug truncate">
                     Minus Stüdyo
                   </div>
-                  <div className="text-[11px] font-medium text-[var(--text-secondary)] leading-tight truncate">
+                  <div className="text-[11px] font-medium text-[var(--text-muted)] leading-tight truncate">
                     Kontrol & Yönetim
                   </div>
                 </div>
               </div>
 
-              <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
+              <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-4">
                 {TAB_GROUPS.map((group) => (
-                  <div key={group.title} className="space-y-1">
-                    <div className="px-2.5 text-[9.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <div key={group.title} className="space-y-0.5">
+                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
                       {group.title}
                     </div>
                     {group.items.map((t) => {
@@ -176,7 +176,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                           key={t.id}
                           type="button"
                           onClick={() => setTab(t.id)}
-                          className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[12.5px] font-medium transition cursor-pointer ${
+                          className={`relative w-full flex items-center gap-2.5 px-2 py-2 rounded-xl text-[12.5px] font-medium transition cursor-pointer ${
                             active
                               ? "text-[var(--text-primary)]"
                               : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -196,7 +196,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                           />
                           <span className="relative flex-1 text-left truncate">{t.label}</span>
                           {cnt !== undefined && (
-                            <span className="relative text-[10px] font-mono tabular px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+                            <span className="relative text-[10px] font-mono tabular px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
                               {cnt}
                             </span>
                           )}
@@ -208,18 +208,24 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
               </nav>
 
               {/* Live Service Status Footer */}
-              <div className="p-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 space-y-1.5 text-[11px] shrink-0">
+              <div className="px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 space-y-1.5 text-[11.5px] shrink-0">
                 {[
                   { label: "Ajan", up: agentUp },
                   { label: "Model", up: llamaUp },
                   { label: "Strata", up: strataUp },
                 ].map((svc) => (
-                  <div key={svc.label} className="flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="flex items-center gap-1.5">
+                  <div key={svc.label} className="flex items-center justify-between text-[var(--text-secondary)]">
+                    <span className="flex items-center gap-2">
                       <StatusDot state={svc.up ? "on" : "off"} className="w-1.5 h-1.5" />
                       {svc.label}
                     </span>
-                    <span className="font-mono text-[10px]">{svc.up ? "Açık" : "Kapalı"}</span>
+                    <span
+                      className={`font-mono text-[10.5px] ${
+                        svc.up ? "text-[var(--success-text)]" : "text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {svc.up ? "Açık" : "Kapalı"}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -227,7 +233,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
 
             {/* MAIN CONTENT */}
             <div className="flex-1 min-w-0 flex flex-col bg-transparent">
-              <header className="h-12 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0 z-10 glass-header">
+              <header className="h-[56px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0 z-10 glass-header">
                 <div className="min-w-0">
                   <h2 className="glass-heading text-[15px] font-bold truncate leading-tight">
                     {activeTabMeta?.label}
@@ -238,8 +244,9 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <Button
-                    size="xs"
+                    size="sm"
                     variant="secondary"
+                    className="!h-8 !rounded-xl"
                     onClick={() => {
                       if (tab === "models") loadModels(true);
                       else if (tab === "v4hub") {
@@ -269,7 +276,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                   <button
                     type="button"
                     onClick={onClose}
-                    className="glass-btn w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="glass-btn w-8 h-8 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                     title="Kapat (Esc)"
                   >
                     <X className="w-4 h-4" />
@@ -277,7 +284,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                 </div>
               </header>
 
-              <div className="flex-1 min-h-0 flex flex-col overflow-y-auto p-3.5 sm:p-4">
+              <div className="flex-1 min-h-0 flex flex-col overflow-y-auto p-4">
                   {tab === "models" && (
                     <ModelsTab
                       status={status}
@@ -294,6 +301,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       isBusy={isBusy}
                       toast={toast}
                       onRefreshStatus={onRefreshStatus}
+                      onReloadModels={loadModels}
                     />
                   )}
 

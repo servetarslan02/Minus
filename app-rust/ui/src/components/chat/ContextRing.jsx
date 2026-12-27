@@ -49,6 +49,11 @@ export default function ContextRing({
   if (state.activeLimit <= 0) return null;
 
   const {
+    isStrataExact = false,
+    strataState = "idle",
+    strataCached = 0,
+    strataReading = 0,
+    strataAnswer = 0,
     activeLimit,
     currentCtx,
     effectiveCached,
@@ -69,13 +74,19 @@ export default function ContextRing({
   } = state;
   const statusColor = isDanger ? "var(--danger-text)" : isWarn ? "var(--warning-text)" : "var(--text-secondary)";
 
-  const categories = [
-    { id: "sys", label: "Sistem & Araç Şeması", tokens: tokSystem, color: "#9b8afb" },
-    { id: "user", label: "Kullanıcı Mesajları", tokens: tokUser, color: "#56b4e9" },
-    { id: "asst", label: "Asistan Yanıtları", tokens: tokAssistant, color: "#34d399" },
-    { id: "think", label: "Düşünme (Reasoning)", tokens: tokThink, color: "#f0b44c" },
-    { id: "tool", label: "Araç Çıktıları", tokens: tokTool, color: "#e86068" },
-  ];
+  const categories = isStrataExact
+    ? [
+        { id: "cached", label: "Önbellek (Cached)", tokens: strataCached, color: "#34d399" },
+        { id: "reading", label: "Okunan (Reading)", tokens: strataReading, color: "#56b4e9" },
+        { id: "answer", label: "Yanıt (Answer)", tokens: strataAnswer, color: "#f0b44c" },
+      ]
+    : [
+        { id: "sys", label: "Sistem & Araç Şeması", tokens: tokSystem, color: "#9b8afb" },
+        { id: "user", label: "Kullanıcı Mesajları", tokens: tokUser, color: "#56b4e9" },
+        { id: "asst", label: "Asistan Yanıtları", tokens: tokAssistant, color: "#34d399" },
+        { id: "think", label: "Düşünme (Reasoning)", tokens: tokThink, color: "#f0b44c" },
+        { id: "tool", label: "Araç Çıktıları", tokens: tokTool, color: "#e86068" },
+      ];
   const activeCats = categories.filter((c) => c.tokens > 0);
   const showCard = hovered || pinned;
 
@@ -244,9 +255,9 @@ export default function ContextRing({
               <div
                 className={`px-2.5 py-2 rounded-xl border text-[11px] leading-snug ${
                   compactFeedback.tone === "ok"
-                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                    ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success-text)]"
                     : compactFeedback.tone === "err"
-                    ? "bg-red-500/10 border-red-500/30 text-red-300"
+                    ? "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger-text)]"
                     : "bg-[var(--bg-hover)] border-[var(--border)] text-[var(--text-secondary)]"
                 }`}
               >

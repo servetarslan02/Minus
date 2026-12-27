@@ -1,19 +1,16 @@
-import V4RagIngestPanel from "./V4RagIngestPanel.jsx";
 import React, { useEffect, useState } from "react";
 import {
   Database,
   Search,
-  FolderSync,
-  FilePlus2,
   FileText,
-  Archive,
   RefreshCw,
   Play,
   Square,
 } from "lucide-react";
 import { api } from "../../api.js";
-import { Panel, Badge, Button, FieldLabel, StatusDot } from "../ui.jsx";
+import { Panel, Badge, Button, StatusDot } from "../ui.jsx";
 import V4RagEmbedConfigCard from "./V4RagEmbedConfigCard.jsx";
+import V4RagIngestPanel from "./V4RagIngestPanel.jsx";
 
 export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
   const [stats, setStats] = useState(null);
@@ -246,26 +243,30 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
   return (
     <div className="space-y-4">
       {/* KPI Header */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <Panel className="p-3.5 flex items-center justify-between">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <Panel className="p-4 flex items-center justify-between gap-3">
           <div>
             <div className="text-[10.5px] text-[var(--text-muted)]">İndekslenmiş Belge</div>
-            <div className="text-lg font-mono font-semibold mt-0.5">
+            <div className="text-lg font-mono font-semibold tabular mt-0.5">
               {stats?.stats?.documents ?? 0}
             </div>
           </div>
-          <Database className="w-5 h-5 text-[var(--accent-text)] opacity-80" />
+          <span className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+            <Database className="w-4.5 h-4.5 text-[var(--accent-text)]" />
+          </span>
         </Panel>
-        <Panel className="p-3.5 flex items-center justify-between">
+        <Panel className="p-4 flex items-center justify-between gap-3">
           <div>
             <div className="text-[10.5px] text-[var(--text-muted)]">Toplam Parça (Chunk)</div>
-            <div className="text-lg font-mono font-semibold mt-0.5">
+            <div className="text-lg font-mono font-semibold tabular mt-0.5">
               {stats?.stats?.chunks ?? 0}
             </div>
           </div>
-          <FileText className="w-5 h-5 text-[var(--info-text)] opacity-80" />
+          <span className="w-10 h-10 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
+            <FileText className="w-4.5 h-4.5 text-[var(--info-text)]" />
+          </span>
         </Panel>
-        <Panel className="p-3.5 flex items-center justify-between gap-2">
+        <Panel className="p-4 flex items-center justify-between gap-2.5">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
               <StatusDot
@@ -291,13 +292,14 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
                 : "Kapalı (Hızlı FTS5/Hash)"}
             </div>
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <Button
               size="xs"
               variant={stats?.embed_server_running ? "danger" : "secondary"}
               disabled={busy.embed}
               onClick={toggleEmbedServer}
               title={stats?.embed_server_running ? "Embedding sunucusunu durdur" : "Embedding sunucusunu başlat"}
+              className="!h-8 !rounded-xl"
             >
               {stats?.embed_server_running ? (
                 <>
@@ -311,7 +313,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
                 </>
               )}
             </Button>
-            <Button size="xs" variant="ghost" onClick={loadStats}>
+            <Button size="xs" variant="ghost" onClick={loadStats} className="!h-8 !w-8 !p-0 !rounded-xl" title="Yenile">
               <RefreshCw className="w-3.5 h-3.5" />
             </Button>
           </div>
@@ -332,14 +334,21 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
       {/* Main Split: Search & Ingest */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left: Hybrid Search */}
-        <Panel className="lg:col-span-7 p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Search className="w-4 h-4 text-[var(--accent-text)]" />
-              <h3 className="text-xs font-semibold">Hibrit Arama (Vektör + FTS5/BM25)</h3>
+        <Panel className="lg:col-span-7 p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+                <Search className="w-4 h-4 text-[var(--accent-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                Hibrit Arama (Vektör + FTS5/BM25)
+              </h3>
             </div>
             {searchMeta && (
-              <Badge tone={["gemini_cloud", "cloudflare_cloud", "cloud_api", "local_gguf", "neural_gguf"].includes(searchMeta.mode) ? "success" : "neutral"}>
+              <Badge
+                tone={["gemini_cloud", "cloudflare_cloud", "cloud_api", "local_gguf", "neural_gguf"].includes(searchMeta.mode) ? "success" : "neutral"}
+                className="tabular shrink-0"
+              >
                 {searchMeta.mode} · {searchMeta.dim}d
               </Badge>
             )}
@@ -351,9 +360,15 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && !busy.search) runSearch(); }}
               placeholder="Belgeler, notlar ve geçmiş sohbetlerde ara…"
-              className="flex-1 ui-input text-xs"
+              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
             />
-            <Button size="sm" variant="primary" disabled={busy.search} onClick={runSearch}>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy.search}
+              onClick={runSearch}
+              className="!h-9 !rounded-xl shrink-0"
+            >
               <Search className="w-3.5 h-3.5" />
               {busy.search ? "Aranıyor…" : "Ara"}
             </Button>
@@ -368,7 +383,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
               hits.map((h, i) => (
                 <div
                   key={i}
-                  className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-1.5"
+                  className="p-3.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-[11px] font-semibold text-[var(--accent-text)] truncate">
@@ -376,9 +391,9 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {h.chunk_index !== undefined && (
-                        <Badge tone="neutral">#{h.chunk_index}</Badge>
+                        <Badge tone="neutral" className="tabular">#{h.chunk_index}</Badge>
                       )}
-                      <Badge tone="info">skor {Number(h.score || 0).toFixed(3)}</Badge>
+                      <Badge tone="info" className="tabular">skor {Number(h.score || 0).toFixed(3)}</Badge>
                     </div>
                   </div>
                   <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed line-clamp-4 whitespace-pre-wrap">

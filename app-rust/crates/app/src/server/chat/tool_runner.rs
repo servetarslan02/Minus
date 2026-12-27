@@ -16,15 +16,20 @@ pub(super) async fn run_round_tools(
     db_tool_history: &mut Vec<Value>,
 ) {
     let push = |b: Bytes| push_sse_event(job_bg, b);
+    let is_cancelled = || job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+    if is_cancelled() {
+        return;
+    }
                 let mut assistant_tcs: Vec<Value> = Vec::new();
                 let mut tool_msgs: Vec<Value> = Vec::new();
                 // Aynı turda birden fazla salt-okunur araç varsa `JoinSet` ile paralel ön-çalıştır.
                 let mut parallel_results: HashMap<usize, ToolExecResult> = HashMap::new();
                 if calls_to_run.len() > 1
                     && calls_to_run.iter().all(|(_, nm, _, err)| {
+                        let c = minus_tools::canonical_tool_name(nm);
                         err.is_none()
-                            && is_read_only_tool(nm)
-                            && !matches!(nm.as_str(), "unity_araclar" | "mcp_listele" | "web_fetch_content")
+                            && is_read_only_tool(c)
+                            && !matches!(c, "unity_tools" | "list_mcp" | "web_fetch_content")
                     })
                 {
                     let mut js = tokio::task::JoinSet::new();
@@ -87,12 +92,40 @@ pub(super) async fn run_round_tools(
                             (idx, res)
                         });
                     }
-                    while let Some(Ok((idx, res))) = js.join_next().await {
-                        parallel_results.insert(idx, res);
+                    loop {
+                        if is_cancelled() {
+                            js.abort_all();
+                            return;
+                        }
+                        let next_join = tokio::select! {
+                            biased;
+                            _ = async {
+                                loop {
+                                    if is_cancelled() {
+                                        break;
+                                    }
+                                    job_bg.notify.notified().await;
+                                }
+                            } => {
+                                js.abort_all();
+                                return;
+                            }
+                            res = js.join_next() => res,
+                        };
+                        match next_join {
+                            Some(Ok((idx, res))) => {
+                                parallel_results.insert(idx, res);
+                            }
+                            Some(Err(_)) => {}
+                            None => break,
+                        }
                     }
                 }
                 let mut turn_dedup: HashMap<String, ToolExecResult> = HashMap::new();
                 for (call_idx, (call_id, nm, parsed_args, parse_err)) in calls_to_run.into_iter().enumerate() {
+                    if is_cancelled() {
+                        break;
+                    }
                     let arg_json_str = serde_json::to_string(&parsed_args).unwrap_or_else(|_| "{}".to_string());
                     let ev_call = json!({
                         "type": "tool_call",
@@ -181,7 +214,6 @@ pub(super) async fn run_round_tools(
                                 "model": request_model,
                                 "stream": false,
                                 "temperature": 0.3,
-                                "max_tokens": 1024,
                                 "messages": [
                                     { "role": "system", "content": "Sen izole bir Minus alt-ajanısın. Yalnızca istenen analizi kısa, net ve yapılandırılmış olarak döndür." },
                                     { "role": "user", "content": task }
@@ -201,7 +233,7 @@ pub(super) async fn run_round_tools(
                                     .http
                                     .post(format!("{}/v1/chat/completions", backend_base.trim_end_matches('/')))
                                     .json(&sub_payload)
-                                    .timeout(Duration::from_secs(90));
+                                    .timeout(Duration::from_secs(600));
                                 if use_strata {
                                     if let Some(k) = minus_agent::get_strata_api_key() {
                                         sub_req = sub_req.bearer_auth(k);
@@ -220,7 +252,7 @@ pub(super) async fn run_round_tools(
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
                         }
-                        "unity_araclar" => {
+                        "unity_tools" | "unity_araclar" => {
                             let tools = unity_bridge::list_unity_tools_live_or_cached(
                                 &state_bg.http,
                                 &state_bg.paths.root,
@@ -230,7 +262,7 @@ pub(super) async fn run_round_tools(
                             let out = truncate_utf8_chars(&serde_json::to_string_pretty(&tools).unwrap_or_default(), 10000);
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
                         }
-                        "unity_cagir" => {
+                        "call_unity" | "unity_cagir" => {
                             let tool_name = parsed_args
                                 .get("tool")
                                 .and_then(|v| v.as_str())
@@ -247,7 +279,7 @@ pub(super) async fn run_round_tools(
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
                         }
-                        "mcp_listele" => {
+                        "list_mcp" | "mcp_listele" => {
                             let server = parsed_args
                                 .get("server")
                                 .and_then(|v| v.as_str())
@@ -257,36 +289,36 @@ pub(super) async fn run_round_tools(
                             let out = list_mcp_server_tools(&state_bg, &server).await;
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
                         }
-                        "arac_cagri" => {
+                        "call_tool" | "arac_cagri" => {
                             let full_name = parsed_args
-                                .get("arac")
-                                .or_else(|| parsed_args.get("tool"))
+                                .get("tool")
+                                .or_else(|| parsed_args.get("arac"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .trim();
                             let t_args = parsed_args
-                                .get("argumanlar")
-                                .or_else(|| parsed_args.get("args"))
+                                .get("args")
+                                .or_else(|| parsed_args.get("argumanlar"))
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
                             let out = if full_name.is_empty() {
-                                "Hata: arac adı gerekli (ör. 'shadcn.search_items_in_registries').".to_string()
+                                "Error: tool name is required (e.g. 'shadcn.search_items_in_registries').".to_string()
                             } else {
                                 let (ns, tool_name) = if let Some((a, b)) = full_name.split_once('.') {
                                     (a.trim().to_string(), b.trim().to_string())
                                 } else {
                                     let resolved_ns = lookup_tool_ns(&state_bg.paths.arac_index_db, full_name)
-                                        .unwrap_or_else(|| "cekirdek".to_string());
+                                        .unwrap_or_else(|| "core".to_string());
                                     (resolved_ns, full_name.to_string())
                                 };
                                 match dispatch_universal_tool(&state_bg, &ns, &tool_name, &t_args).await {
                                     Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 12000),
-                                    Err(e) => format!("Araç çağrı hatası ({ns}.{tool_name}): {e}"),
+                                    Err(e) => format!("Tool call error ({ns}.{tool_name}): {e}"),
                                 }
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
                         }
-                        "mcp_cagir" => {
+                        "call_mcp" | "mcp_cagir" => {
                             let server = parsed_args
                                 .get("server")
                                 .and_then(|v| v.as_str())
@@ -463,11 +495,25 @@ pub(super) async fn run_round_tools(
                                 }
                             }
                             let sid_exec = session_id.to_string();
-                            tokio::task::spawn_blocking(move || {
+                            let handle = tokio::task::spawn_blocking(move || {
                                 execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec)
-                            })
-                            .await
-                            .unwrap_or_else(|e| ToolExecResult::error_only(format!("Araç çalıştırma hatası: {e}"), 0))
+                            });
+                            let res_opt = tokio::select! {
+                                biased;
+                                _ = async {
+                                    loop {
+                                        if is_cancelled() {
+                                            break;
+                                        }
+                                        job_bg.notify.notified().await;
+                                    }
+                                } => None,
+                                r = handle => Some(r.unwrap_or_else(|e| ToolExecResult::error_only(format!("Araç çalıştırma hatası: {e}"), 0))),
+                            };
+                            match res_opt {
+                                Some(r) => r,
+                                None => break,
+                            }
                         }
                     };
                         if !raw_res.is_error && !raw_res.cached {

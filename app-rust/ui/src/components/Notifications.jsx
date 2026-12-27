@@ -35,7 +35,7 @@ const CONFIRM_TONES = {
   },
   warn: {
     iconBg: "var(--warning-soft)",
-    iconBorder: "rgba(245, 158, 11, 0.35)",
+    iconBorder: "rgba(245, 158, 11, 0.32)",
     iconColor: "var(--warning-text)",
     btnBg: "var(--warning)",
     btnText: "#111318",
@@ -51,7 +51,6 @@ const CONFIRM_TONES = {
 
 export function ConfirmDialog({ dialog, onResolve }) {
   const cancelBtnRef = useRef(null);
-
   const isDanger = (dialog?.tone || "danger") === "danger";
 
   useEffect(() => {
@@ -89,64 +88,40 @@ export function ConfirmDialog({ dialog, onResolve }) {
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
           onClick={() => onResolve(false)}
-          className="fixed inset-0 z-[120] bg-black/50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[120] bg-black/28 backdrop-blur-[3px] flex items-center justify-center p-4"
         >
           <motion.div
             key="confirm-dialog-card"
-            initial={{ opacity: 0, scale: 0.96, y: 6 }}
+            initial={{ opacity: 0, scale: 0.94, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 4 }}
             transition={SPRING_SNAPPY}
             onClick={(e) => e.stopPropagation()}
             role="alertdialog"
             aria-modal="true"
-            className="glass-modal w-full max-w-[400px] rounded-2xl p-5 shadow-2xl"
+            className="w-full max-w-[330px] rounded-[22px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/92 backdrop-blur-xl p-5 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.45)] text-center"
           >
-            <div className="flex items-start gap-3.5">
-              <div
-                className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 mt-0.5"
-                style={{
-                  background: tone.iconBg,
-                  borderColor: tone.iconBorder,
-                  color: tone.iconColor,
-                }}
-              >
-                <Icon className="w-5 h-5" />
-              </div>
-
-              <div className="min-w-0 flex-1 space-y-1">
-                <h3 className="text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)] leading-snug">
-                  {dialog.title || "İşlemi Onayla"}
-                </h3>
-                {dialog.description && (
-                  <p className="text-[12.5px] text-[var(--text-secondary)] leading-relaxed break-words">
-                    {dialog.description}
-                  </p>
-                )}
-              </div>
+            <div
+              className="w-10 h-10 rounded-full border mx-auto mb-3 flex items-center justify-center"
+              style={{
+                background: tone.iconBg,
+                borderColor: tone.iconBorder,
+                color: tone.iconColor,
+              }}
+            >
+              <Icon className="w-[18px] h-[18px]" />
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
-              <button
-                ref={cancelBtnRef}
-                type="button"
-                autoFocus={isDanger}
-                onClick={() => onResolve(false)}
-                data-testid="confirm-cancel-btn"
-                className="px-3.5 py-2 rounded-xl text-[12.5px] font-medium border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
-              >
-                {dialog.cancelText || "Vazgeç"}
-              </button>
-              {dialog.secondaryText && (
-                <button
-                  type="button"
-                  onClick={() => onResolve("secondary")}
-                  data-testid="confirm-secondary-btn"
-                  className="px-3.5 py-2 rounded-xl text-[12.5px] font-medium border border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 transition cursor-pointer"
-                >
-                  {dialog.secondaryText}
-                </button>
-              )}
+            <h3 className="text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)] leading-snug">
+              {dialog.title || "İşlemi Onayla"}
+            </h3>
+            {dialog.description && (
+              <p className="mt-1.5 text-[12px] text-[var(--text-secondary)] leading-relaxed break-words">
+                {dialog.description}
+              </p>
+            )}
+
+            <div className="mt-4 flex flex-col gap-1.5">
               <button
                 type="button"
                 autoFocus={!isDanger}
@@ -156,9 +131,29 @@ export function ConfirmDialog({ dialog, onResolve }) {
                   background: tone.btnBg,
                   color: tone.btnText,
                 }}
-                className="px-4 py-2 rounded-xl text-[12.5px] font-semibold hover:brightness-110 active:scale-[0.98] transition cursor-pointer shadow-sm"
+                className="w-full h-9 rounded-full text-[12.5px] font-semibold hover:brightness-110 active:scale-[0.98] transition cursor-pointer"
               >
                 {dialog.confirmText || "Onayla"}
+              </button>
+              {dialog.secondaryText && (
+                <button
+                  type="button"
+                  onClick={() => onResolve("secondary")}
+                  data-testid="confirm-secondary-btn"
+                  className="w-full h-9 rounded-full text-[12.5px] font-medium border border-[var(--border)] bg-[var(--bg-surface)]/80 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+                >
+                  {dialog.secondaryText}
+                </button>
+              )}
+              <button
+                ref={cancelBtnRef}
+                type="button"
+                autoFocus={isDanger}
+                onClick={() => onResolve(false)}
+                data-testid="confirm-cancel-btn"
+                className="w-full h-8 rounded-full text-[12px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+              >
+                {dialog.cancelText || "Vazgeç"}
               </button>
             </div>
           </motion.div>
@@ -171,37 +166,33 @@ export function ConfirmDialog({ dialog, onResolve }) {
 const TOAST_META = {
   ok: {
     Icon: CheckCircle2,
-    stripe: "var(--success)",
+    dot: "var(--success)",
     iconBg: "var(--success-soft)",
     iconColor: "var(--success-text)",
-    border: "var(--border-strong)",
   },
   err: {
     Icon: XCircle,
-    stripe: "var(--danger)",
+    dot: "var(--danger)",
     iconBg: "var(--danger-soft)",
     iconColor: "var(--danger-text)",
-    border: "var(--danger-border)",
   },
   warn: {
     Icon: AlertTriangle,
-    stripe: "var(--warning)",
+    dot: "var(--warning)",
     iconBg: "var(--warning-soft)",
     iconColor: "var(--warning-text)",
-    border: "rgba(245, 158, 11, 0.35)",
   },
   info: {
     Icon: Info,
-    stripe: "var(--accent)",
+    dot: "var(--accent)",
     iconBg: "var(--accent-soft)",
     iconColor: "var(--accent-text)",
-    border: "var(--accent-border)",
   },
 };
 
 export function ToastStack({ toasts, onDismiss }) {
   return (
-    <div className="fixed right-4 bottom-4 z-[110] flex flex-col gap-2 pointer-events-none max-w-[calc(100vw-2rem)]">
+    <div className="fixed bottom-5 right-5 z-[110] flex flex-col items-end gap-1.5 pointer-events-none max-w-[calc(100vw-2rem)]">
       <AnimatePresence initial={false}>
         {toasts.map((t) => {
           const meta = TOAST_META[t.kind] || TOAST_META.ok;
@@ -210,37 +201,32 @@ export function ToastStack({ toasts, onDismiss }) {
             <motion.div
               key={t.id}
               layout
-              initial={{ opacity: 0, x: 24, scale: 0.96 }}
-              animate={{ opacity: 1, x: 0, scale: 1 }}
-              exit={{ opacity: 0, x: 20, scale: 0.95 }}
+              initial={{ opacity: 0, y: 12, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8, scale: 0.94 }}
               transition={SPRING_SNAPPY}
-              style={{ borderColor: meta.border }}
-              className="glass-panel relative min-w-[250px] max-w-[380px] rounded-xl pl-3.5 pr-2.5 py-2.5 flex items-center gap-2.5 pointer-events-auto overflow-hidden shadow-lg"
+              className="group pointer-events-auto flex items-center gap-2 max-w-[340px] rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/88 backdrop-blur-xl pl-2 pr-2.5 py-1.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.08)]"
             >
               <span
-                className="absolute left-0 top-0 bottom-0 w-[3px]"
-                style={{ background: meta.stripe }}
-              />
-              <span
-                className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                className="w-5 h-5 rounded-full flex items-center justify-center shrink-0"
                 style={{
                   background: meta.iconBg,
                   color: meta.iconColor,
                 }}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3 h-3" />
               </span>
-              <span className="text-[12.5px] font-medium leading-snug text-[var(--text-primary)] flex-1 min-w-0 break-words">
+              <span className="text-[12px] font-medium leading-snug text-[var(--text-primary)] truncate">
                 {t.msg}
               </span>
               {onDismiss && (
                 <button
                   type="button"
                   onClick={() => onDismiss(t.id)}
-                  title="Kapat"
-                  className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition shrink-0 cursor-pointer"
+                  aria-label="Kapat"
+                  className="p-0.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition shrink-0 cursor-pointer opacity-70 hover:opacity-100"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-3 h-3" />
                 </button>
               )}
             </motion.div>

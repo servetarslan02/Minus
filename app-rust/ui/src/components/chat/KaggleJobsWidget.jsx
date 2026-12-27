@@ -3,10 +3,10 @@ import { Cpu, RefreshCw, Download, ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "../../api.js";
 
 const STATUS_STYLE = {
-  COMPLETE: "bg-[var(--ok-soft)] text-[var(--ok)] border-[var(--ok)]/30",
+  COMPLETE: "bg-[var(--success-soft)] text-[var(--success-text)] border-[var(--success-border)]",
   RUNNING: "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]",
-  QUEUED: "bg-[var(--warning-soft,var(--bg-hover))] text-[var(--warning)] border-[var(--warning)]/30",
-  ERROR: "bg-[var(--danger-soft)] text-[var(--danger-text)] border-[var(--danger-text)]/30",
+  QUEUED: "bg-[var(--warning-soft)] text-[var(--warning-text)] border-[var(--warning-border)]",
+  ERROR: "bg-[var(--danger-soft)] text-[var(--danger-text)] border-[var(--danger-border)]",
   PENDING: "bg-[var(--bg-hover)] text-[var(--text-muted)] border-[var(--border)]",
 };
 
@@ -89,12 +89,12 @@ export default function KaggleJobsWidget({ toast }) {
             }}
             className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
           >
-            <Cpu className={`w-3.5 h-3.5 shrink-0 ${readyCount > 0 ? "text-[var(--ok)]" : "text-[var(--accent-text)]"}`} />
+            <Cpu className={`w-3.5 h-3.5 shrink-0 ${readyCount > 0 ? "text-[var(--success-text)]" : "text-[var(--accent-text)]"}`} />
             <span className="text-[11.5px] font-medium text-[var(--text-primary)] truncate">
               Kaggle GPU · {jobs.length} iş
             </span>
             {readyCount > 0 && (
-              <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--ok-soft)] text-[var(--ok)]">
+              <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success-text)]">
                 {readyCount} hazır
               </span>
             )}

@@ -48,7 +48,7 @@ export default function ChatComposer({ ctx }) {
               toast={toast}
             />
             <ComposerPopups ctx={ctx} />
-            <div className="composer-dock rounded-[22px] flex flex-col">
+            <div className="composer-dock rounded-[24px] flex flex-col">
               <AnimatePresence>
                 {attachUrl && (
                   <motion.div
@@ -57,7 +57,7 @@ export default function ChatComposer({ ctx }) {
                     animate={{ opacity: 1, height: "auto" }}
                     exit={{ opacity: 0, height: 0 }}
                     transition={SPRING_SNAPPY}
-                    className="px-3.5 pt-3 overflow-hidden"
+                    className="px-4 pt-3.5 overflow-hidden"
                   >
                     <div className="glass-btn inline-flex items-center gap-2.5 p-1.5 pr-2.5 rounded-xl">
                       <img
@@ -91,7 +91,7 @@ export default function ChatComposer({ ctx }) {
                     animate={{ opacity: 1, height: "auto" }}
                     exit={{ opacity: 0, height: 0 }}
                     transition={SPRING_SNAPPY}
-                    className="px-3.5 pt-2.5 flex flex-wrap gap-1.5 overflow-hidden"
+                    className="px-4 pt-3 flex flex-wrap gap-1.5 overflow-hidden"
                   >
                     {attachedDocs.map((doc) => {
                       const docKey = doc.key || doc.path || doc.filename;
@@ -165,12 +165,12 @@ export default function ChatComposer({ ctx }) {
                   if (atOpen && atFiles.length > 0) {
                     if (e.key === "ArrowDown") {
                       e.preventDefault();
-                      setAtIdx((i) => (i + 1) % atFiles.length);
+                      setAtIdx((i) => (Math.min(Math.max(0, i), atFiles.length - 1) + 1) % atFiles.length);
                       return;
                     }
                     if (e.key === "ArrowUp") {
                       e.preventDefault();
-                      setAtIdx((i) => (i - 1 + atFiles.length) % atFiles.length);
+                      setAtIdx((i) => (Math.min(Math.max(0, i), atFiles.length - 1) - 1 + atFiles.length) % atFiles.length);
                       return;
                     }
                     if (e.key === "Enter" || e.key === "Tab") {
@@ -229,10 +229,10 @@ export default function ChatComposer({ ctx }) {
                   }
                 }}
                 placeholder="Minus'a bir şey sor… (/ komut · @ dosya)"
-                className="w-full min-w-0 bg-transparent text-[14.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none resize-none leading-relaxed min-h-[46px] max-h-[220px] px-4 pt-3.5 pb-1.5"
+                className="w-full min-w-0 bg-transparent text-[14.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none resize-none leading-relaxed min-h-[46px] max-h-[220px] px-4 pt-3.5 pb-2"
               />
 
-              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+              <div className="flex items-center justify-between gap-2 px-3 pb-3 pt-1">
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -312,27 +312,8 @@ export default function ChatComposer({ ctx }) {
                   >
                     {listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
                   </button>
-                  {streaming && input.trim() && (
-                    <motion.button
-                      key="queue-send-btn"
-                      type="button"
-                      initial={{ opacity: 0, scale: 0.9 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.9 }}
-                      whileHover={{ scale: 1.03 }}
-                      whileTap={{ scale: 0.95 }}
-                      transition={SPRING_SNAPPY}
-                      onClick={() => sendMessage()}
-                      style={{ background: "var(--accent)", color: "var(--accent-fg)" }}
-                      className="h-8 px-2.5 rounded-full inline-flex items-center gap-1 text-[11.5px] font-medium hover:brightness-110 cursor-pointer shrink-0 transition"
-                      title="Mesajı kuyruğa gönder (oradan yönlendirebilirsin)"
-                    >
-                      <ArrowUp className="w-3.5 h-3.5" />
-                      <span>Gönder</span>
-                    </motion.button>
-                  )}
                   <AnimatePresence mode="wait" initial={false}>
-                    {streaming ? (
+                    {streaming && !input.trim() ? (
                       <motion.button
                         key="stop-btn"
                         type="button"
@@ -348,6 +329,27 @@ export default function ChatComposer({ ctx }) {
                         title="Durdur"
                       >
                         <Square className="w-3 h-3 fill-current" />
+                      </motion.button>
+                    ) : streaming ? (
+                      <motion.button
+                        key="queue-send-btn"
+                        type="button"
+                        initial={{ opacity: 0, scale: 0.8 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={{ opacity: 0, scale: 0.8 }}
+                        whileHover={{ scale: 1.05 }}
+                        whileTap={{ scale: 0.92 }}
+                        transition={SPRING_SNAPPY}
+                        onClick={() => enqueuePrompt(input)}
+                        style={{
+                          background: "var(--accent)",
+                          color: "var(--accent-fg)",
+                          boxShadow: "0 2px 10px var(--accent-soft)",
+                        }}
+                        className="w-8 h-8 rounded-full flex items-center justify-center hover:brightness-110 cursor-pointer shrink-0 transition"
+                        title="Kuyruğa gönder / Yönlendir (Enter)"
+                      >
+                        <ArrowUp className="w-4 h-4 stroke-[2.5]" />
                       </motion.button>
                     ) : (
                       <motion.button
@@ -380,7 +382,7 @@ export default function ChatComposer({ ctx }) {
               </div>
             </div>
 
-            <div className="text-center text-[10.5px] text-[var(--text-muted)]/75 mt-2">
+            <div className="text-center text-[10.5px] text-[var(--text-muted)] mt-2">
               {tokenMeta || "Enter gönder · Shift+Enter yeni satır · Ctrl+V görsel yapıştır · Ctrl+K Stüdyo"}
             </div>
           </div>

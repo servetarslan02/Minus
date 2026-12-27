@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { X, Copy, Check, RotateCcw, Code2, Eye } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
+import { Highlight } from "prism-react-renderer";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
+import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
 
 function buildSrcDoc(lang, code, theme) {
   const isDark = theme !== "light";
@@ -108,6 +110,12 @@ export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {
                 <span className="text-xs font-semibold truncate text-[var(--text-primary)]">
                   Canlı Önizleme
                 </span>
+                <span className="text-[10.5px] font-mono text-[var(--text-muted)] shrink-0">
+                  · {(() => {
+                    const norm = String(artifact.code || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+                    return norm ? norm.split("\n").length : 0;
+                  })()} satır
+                </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
                 <button
@@ -176,11 +184,31 @@ export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {
                   srcDoc={srcDoc}
                   className="w-full h-full border-0 bg-transparent"
                 />
-              ) : (
-                <pre className="w-full h-full overflow-auto p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
-                  {artifact.code}
-                </pre>
-              )}
+              ) : (() => {
+                const vs = getVsCodeChrome(theme);
+                const normalized = String(artifact.code || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+                const prismLang = detectPrismLang(artifact.lang);
+                return (
+                  <div className={`w-full h-full overflow-auto py-3 font-mono text-[12px] leading-[1.65] ${vs.bodyBgCls}`}>
+                    <Highlight theme={vs.prismTheme} code={normalized} language={prismLang}>
+                      {({ tokens, getTokenProps }) => (
+                        <div>
+                          {tokens.map((lineTokens, li) => (
+                            <div key={li} className={`flex px-2 ${vs.rowHoverCls}`}>
+                              <span className={vs.gutterCls}>{li + 1}</span>
+                              <span className="whitespace-pre">
+                                {lineTokens.map((tok, ti) => (
+                                  <span key={ti} {...getTokenProps({ token: tok })} />
+                                ))}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </Highlight>
+                  </div>
+                );
+              })()}
             </div>
           </motion.aside>
         </motion.div>

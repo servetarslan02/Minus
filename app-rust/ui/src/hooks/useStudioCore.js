@@ -41,10 +41,13 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       const matchCurrent = selectedModel
         ? d.models?.find((m) => m.id === selectedModel.id && m.path === selectedModel.path)
         : null;
+      const isStrataItem = (m) => m?.provider === "strata" || m?.kind === "strata";
       const first =
+        (matchCurrent && isStrataItem(matchCurrent) ? matchCurrent : null) ||
+        d.models?.find((m) => m.active_strata) ||
+        d.models?.find((m) => isStrataItem(m) && m.has_strata_config) ||
+        d.models?.find((m) => isStrataItem(m)) ||
         matchCurrent ||
-        d.models?.find((m) => m.in_ini && m.in_ini === d.active?.model) ||
-        d.models?.find((m) => m.is_complete && m.kind === "llm") ||
         d.models?.[0];
       if (first) selectModelForEdit(first, star, d);
       if (announce) toast(`${(d.models || []).length} model tarandı.`);
@@ -60,18 +63,20 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     const star = starOverride || d?.ini_sections?.["*"] || {};
     const ic = m.ini_config || {};
     const yc = m.yaml_config || {};
+    const sc = m.strata_config || {};
     const opts = yc.provider_opts || {};
     const extra = opts.extra_body?.chat_template_kwargs || {};
     const rawEffort = String(
-      ic["reasoning-effort"] || extra.reasoning_effort || star["reasoning-effort"] || "high"
+      sc.effort || ic["reasoning-effort"] || extra.reasoning_effort || star["reasoning-effort"] || "high"
     );
-    const effortNorm = rawEffort === "none" ? "off" : rawEffort === "medium" ? "high" : rawEffort;
+    const effortNorm = rawEffort === "none" ? "off" : rawEffort;
+    const samp = sc.sampling || {};
     setSelectedModel(m);
     setModelForm({
       id: m.in_ini || m.id,
       path: m.path || "",
       mmproj: ic.mmproj || m.suggested_mmproj || "",
-      "ctx-size": String(ic["ctx-size"] || opts.context_size || star["ctx-size"] || 131072),
+      "ctx-size": String(sc.max_context || ic["ctx-size"] || opts.context_size || star["ctx-size"] || 131072),
       max_tokens: String(yc.max_tokens || 12288),
       "n-gpu-layers": String(ic["n-gpu-layers"] || star["n-gpu-layers"] || "auto"),
       "flash-attn": String(ic["flash-attn"] || star["flash-attn"] || "on"),
@@ -80,15 +85,50 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       "batch-size": String(ic["batch-size"] || star["batch-size"] || 512),
       "ubatch-size": String(ic["ubatch-size"] || star["ubatch-size"] || 512),
       parallel: String(ic.parallel || star.parallel || 1),
-      temp: String(ic.temp ?? yc.temperature ?? star.temp ?? 0.8),
-      "top-p": String(ic["top-p"] ?? yc.top_p ?? star["top-p"] ?? 0.95),
-      "top-k": String(ic["top-k"] ?? opts.top_k ?? star["top-k"] ?? 64),
-      compaction_threshold: String(yc.compaction_threshold ?? 0.92),
-      "reasoning-effort": ["xhigh", "high", "low", "off"].includes(effortNorm) ? effortNorm : "high",
+      temp: String(samp.temperature ?? ic.temp ?? yc.temperature ?? star.temp ?? 0.8),
+      "top-p": String(samp.top_p ?? ic["top-p"] ?? yc.top_p ?? star["top-p"] ?? 0.95),
+      "top-k": String(samp.top_k ?? ic["top-k"] ?? opts.top_k ?? star["top-k"] ?? 64),
+      compaction_threshold: String(yc.compaction_threshold ?? 0.95),
+      "reasoning-effort": ["off", "low", "medium", "high", "xhigh", "max"].includes(effortNorm) ? effortNorm : "high",
+      strata_config_path: sc.config_path || "",
+      strata_kv: String(sc.kv || "int8"),
+      strata_kv_grow: sc.kv_grow !== undefined ? Boolean(sc.kv_grow) : false,
+      strata_kv_resident: String(sc.kv_resident || "0"),
+      strata_prompt_cache_spread: sc.prompt_cache_spread !== undefined ? Boolean(sc.prompt_cache_spread) : false,
+      strata_vram_elastic: sc.vram_elastic !== undefined ? Boolean(sc.vram_elastic) : false,
+      strata_mtp_mode: String(sc.mtp_mode || "auto"),
+      strata_drafting: String(sc.drafting || "auto"),
+      strata_batch_mtp: sc.batch_mtp !== undefined ? Boolean(sc.batch_mtp) : false,
+      strata_parallel: String(sc.parallel || "1"),
+      strata_reasoning_budget_tokens: String(sc.reasoning_budget_tokens || "0"),
+      strata_fit_max_tokens: sc.fit_max_tokens !== undefined ? Boolean(sc.fit_max_tokens) : true,
+      strata_effort_position: String(sc.effort_position || "start"),
+      strata_anthropic_thinking: String(sc.anthropic_thinking || "model"),
+      strata_idle_unload_s: String(sc.idle_unload_s || "0"),
+      strata_lazy_load: sc.lazy_load !== undefined ? Boolean(sc.lazy_load) : false,
+      strata_engine_silence_s: String(sc.engine_silence_s || "300"),
+      strata_api_monitor: sc.api_monitor !== undefined ? Boolean(sc.api_monitor) : false,
+      strata_aliases: String(sc.aliases || ""),
+      strata_vision_tokens: String(sc.vision_tokens || "1024"),
+      strata_vision_min_tokens: String(sc.vision_min_tokens || "0"),
+      strata_min_p: String(samp.min_p ?? "0"),
+      strata_repetition_penalty: String(samp.repetition_penalty ?? "1.0"),
+      strata_presence_penalty: String(samp.presence_penalty ?? "0"),
+      strata_frequency_penalty: String(samp.frequency_penalty ?? "0"),
+      strata_penalty_last_n: String(samp.penalty_last_n ?? "64"),
+      strata_seed: samp.seed !== undefined && samp.seed !== null ? String(samp.seed) : "",
+      strata_expert_cache: String(sc.expert_cache || "auto"),
+      strata_vram_reserve: String(sc.vram_reserve_mib || "512"),
+      strata_prefill: String(sc.prefill || "4096"),
+      strata_spec: String(sc.spec ?? "3"),
+      strata_spec_min_p: String(sc.spec_min_p || "0.5"),
+      strata_resource_profile: String(sc.resource_profile || "work"),
+      strata_vision: sc.vision !== undefined ? Boolean(sc.vision) : true,
+      strata_ram_keep_gib: String(sc.ram_keep_gib || "5"),
     });
   };
 
-  const saveModelConfig = async (activate = false) => {
+  const saveModelConfig = async (activate = false, opts = {}) => {
     if (!modelForm.id) return;
     setBusy("saveModel", true);
     const activeId = modelsData?.active?.model || "";
@@ -99,6 +139,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
         body: JSON.stringify({
           ...modelForm,
           activate,
+          restart_strata: Boolean(opts?.restartStrata),
           load_vram: shouldApplyLive,
           restart_agent: shouldApplyLive,
         }),
@@ -145,16 +186,25 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
   };
 
   const svcAction = async (type, action, model = "") => {
-    const map = { agent: "/api/agent/control", llama: "/api/models/server" };
+    const map = {
+      agent: "/api/agent/control",
+      llama: "/api/models/server",
+      strata: "/api/strata/server",
+    };
     if (!map[type]) return;
     setBusy(`svc_${type}`, true);
     try {
+      const payload = { action, model };
+      if (type === "strata") {
+        const cfgPath = selectedModel?.strata_config?.config_path || modelForm?.strata_config_path || "";
+        if (cfgPath) payload.config_path = cfgPath;
+      }
       const r = await api(map[type], {
         method: "POST",
-        body: JSON.stringify({ action, model }),
+        body: JSON.stringify(payload),
       });
       if (r.ok === false) toast(r.output || r.error || "İşlem başarısız", "err");
-      else toast(`${type}: ${action} tamamlandı.`);
+      else toast(r.output || `${type}: ${action} tamamlandı.`);
       onRefreshStatus?.();
       if (tab === "models") loadModels();
     } catch (e) {

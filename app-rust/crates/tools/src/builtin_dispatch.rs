@@ -12,8 +12,74 @@ pub fn load_unity_tools(root: &Path, data_dir: &Path) -> Value {
         .unwrap_or_else(|| json!([]))
 }
 
-/// `mcp_server.py` / `kopru.py` yerleşik araç yönlendiricisi (sıfır Python).
-/// Desteklenen araçlar: `arac_bul`, `arac_yukle`, `arac_listele`, `beceri_ara`, `beceri_oku`, `web_search`.
+/// Canonical Turkish -> English tool name resolver (Dual-Alias Layer).
+/// Every legacy Turkish tool name resolves deterministically to its canonical English name,
+/// while English names pass through unchanged.
+pub fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        // Core file & directory tools
+        "dosya_oku" => "read_file",
+        "dosya_duzenle" => "edit_file",
+        "dosya_yaz" => "write_file",
+        "dosya_ara" => "search_files",
+        "dizin_listele" => "list_directory",
+        // Browser & desktop control
+        "tarayici_kontrol" => "browser_control",
+        "tarayici_ac" => "open_browser",
+        "masaustu_kontrol" => "desktop_control",
+        "ekran_ayar" => "screen_config",
+        // Memory & knowledge graph
+        "hafiza_ara" => "memory_search",
+        "hafiza_ekle" => "memory_add",
+        "hafiza_guncelle" => "memory_update",
+        "hafiza_arsivle" => "memory_archive",
+        "hafiza_baglam" => "memory_context",
+        "hafiza_durum" => "memory_status",
+        "hafiza_konsolide_et" => "memory_consolidate",
+        "hafiza_graf_ara" => "memory_graph_query",
+        "hafiza_graf_ekle" => "memory_graph_add",
+        // Tool & skill registry
+        "arac_bul" => "find_tool",
+        "arac_listele" => "list_tools",
+        "arac_yukle" => "load_tool",
+        "arac_cagri" => "call_tool",
+        "uzman_arac_cagir" => "call_expert_tool",
+        "beceri_ara" => "search_skills",
+        "beceri_oku" => "read_skill",
+        "beceri_olustur" => "create_skill",
+        // Todos & notes
+        "todo_yonet" | "todo" => "manage_todos",
+        "todo_listele" => "list_todos",
+        "not_oku" => "note_read",
+        "not_yaz" => "note_write",
+        "not_listele" => "notes_list",
+        // Project intelligence & expert bridges
+        "proje_analiz" => "analyze_project",
+        "ast_ara" => "ast_search",
+        "sculta_cagir" => "call_sculta",
+        "unity_araclar" => "unity_tools",
+        "unity_cagir" => "call_unity",
+        "mcp_listele" => "list_mcp",
+        "mcp_cagir" => "call_mcp",
+        other => other,
+    }
+}
+
+/// Canonical Turkish -> English tool namespace resolver.
+pub fn canonical_namespace(ns: &str) -> &str {
+    match ns {
+        "cekirdek" => "core",
+        "hafiza" => "memory",
+        "notlar" => "notes",
+        "dokuman" => "docs",
+        "arayuz" => "ui",
+        other => other,
+    }
+}
+
+/// Built-in tool dispatcher (zero Python).
+/// Canonical tools: `find_tool`, `load_tool`, `list_tools`, `search_skills`, `read_skill`, `web_search`.
+/// Legacy Turkish aliases are resolved automatically via `canonical_tool_name`.
 pub fn dispatch_builtin_tool(
     root: &Path,
     arac_index_db: &Path,
@@ -21,32 +87,35 @@ pub fn dispatch_builtin_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    match name {
-        "arac_bul" => {
-            let sorgu = args
-                .get("sorgu")
-                .or_else(|| args.get("query"))
+    let canonical = canonical_tool_name(name);
+    match canonical {
+        "find_tool" => {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("sorgu"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            Ok(search_tools_with_root(arac_index_db, Some(root), "", sorgu))
+            Ok(search_tools_with_root(arac_index_db, Some(root), "", query))
         }
-        "arac_listele" => {
+        "list_tools" => {
             let ns = args.get("ns").and_then(|v| v.as_str()).unwrap_or("");
             Ok(search_tools_with_root(arac_index_db, Some(root), ns, ""))
         }
-        "arac_yukle" => {
-            let arac = args
-                .get("arac")
-                .or_else(|| args.get("name"))
+        "load_tool" => {
+            let tool = args
+                .get("name")
+                .or_else(|| args.get("tool"))
+                .or_else(|| args.get("arac"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            bridge::get_tool_schema(arac_index_db, arac)
-                .ok_or_else(|| format!("Araç bulunamadı: {arac}"))
+            bridge::get_tool_schema(arac_index_db, tool)
+                .or_else(|| bridge::get_tool_schema(arac_index_db, canonical_tool_name(tool)))
+                .ok_or_else(|| format!("Tool not found: {tool}"))
         }
-        "beceri_ara" => {
-            let sorgu = args
-                .get("sorgu")
-                .or_else(|| args.get("query"))
+        "search_skills" => {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("sorgu"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_lowercase();
@@ -54,26 +123,35 @@ pub fn dispatch_builtin_tool(
             let filtered: Vec<Value> = all
                 .into_iter()
                 .filter(|s| {
-                    if sorgu.is_empty() {
+                    if query.is_empty() {
                         return true;
                     }
                     let n = s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
                     let c = s.get("content").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                    n.contains(&sorgu) || c.contains(&sorgu)
+                    n.contains(&query) || c.contains(&query)
                 })
                 .collect();
             Ok(json!({ "skills": filtered }))
         }
-        "beceri_oku" => {
-            let ad = args.get("ad").and_then(|v| v.as_str()).unwrap_or("");
-            let ek = args.get("ek").and_then(|v| v.as_str()).unwrap_or("");
-            let rel = if ek.is_empty() {
-                format!("{ad}/SKILL.md")
+        "read_skill" => {
+            let name_arg = args
+                .get("name")
+                .or_else(|| args.get("ad"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let sub_file = args
+                .get("file")
+                .or_else(|| args.get("dosya"))
+                .or_else(|| args.get("ek"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let rel = if sub_file.is_empty() {
+                format!("{name_arg}/SKILL.md")
             } else {
-                format!("{ad}/{ek}")
+                format!("{name_arg}/{sub_file}")
             };
             let content = read_text_file_safe(skills_dir, &rel)?;
-            Ok(json!({ "name": ad, "file": rel, "content": content }))
+            Ok(json!({ "name": name_arg, "file": rel, "content": content }))
         }
         "web_search" => {
             let query = args
@@ -85,6 +163,6 @@ pub fn dispatch_builtin_tool(
             let results = web_search::search_ddg(query, max_results)?;
             Ok(json!({ "query": query, "results": results }))
         }
-        _ => Err(format!("Bilinmeyen yerleşik araç: {name}")),
+        _ => Err(format!("Unknown built-in tool: {name}")),
     }
 }

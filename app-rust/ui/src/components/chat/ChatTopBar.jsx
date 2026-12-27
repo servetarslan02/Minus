@@ -1,13 +1,13 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, Folder, Columns2 } from "lucide-react";
-import { fmtCtx } from "../../api.js";
+import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen, Columns2 } from "lucide-react";
+import { fmtCtx, getAuthHeaders } from "../../api.js";
 import { Badge, StatusDot, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import ContextRing from "./ContextRing.jsx";
 
 export default function ChatTopBar({ ctx }) {
-  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, previewArtifact, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, setBrowserOpen, setCmdOpen, setCompareOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
+  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, previewArtifact, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, sessionId, setBrowserOpen, setCmdOpen, setCompareOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
   const rightSplitOpen = Boolean(browserOpen || diffFile || previewArtifact);
   return (
     <>
@@ -35,7 +35,7 @@ export default function ChatTopBar({ ctx }) {
           )}
         </AnimatePresence>
 
-        <header className="h-12.5 px-4 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-[var(--border-subtle)] glass-header">
+        <header className="h-[52px] px-4 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-[var(--border-subtle)] glass-header">
           <div className="flex items-center gap-2 min-w-0">
             {!sbOpen && (
               <button
@@ -168,68 +168,32 @@ export default function ChatTopBar({ ctx }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {/* Workspace Switcher */}
+            {/* Çalışmalar Klasörü (aktif sohbet sandbox'ı veya genel calismalar/) */}
             {!rightSplitOpen && (
-            <div ref={wsPopRef} className="relative hidden lg:block">
               <button
                 type="button"
-                onClick={() => {
-                  setWsPopOpen((v) => !v);
-                  setModelPopOpen(false);
-                  setSvcPopOpen(false);
+                onClick={async () => {
+                  let target = "calismalar";
+                  if (sessionId) {
+                    try {
+                      const sb = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/sandbox`, {
+                        headers: getAuthHeaders(),
+                      }).then((r) => r.json());
+                      if (sb?.exists && sb?.path) target = sb.path;
+                    } catch {}
+                  }
+                  fetch("/api/reveal-file", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+                    body: JSON.stringify({ path: target }),
+                  }).catch(() => {});
                 }}
-                title={`Çalışma klasörü: ${workDir || status?.root_dir || "varsayılan"}`}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl text-[11.5px] font-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer max-w-[160px] transition"
+                title="Aktif sohbetin çalışma (sandbox) klasörünü — yoksa tüm Çalışmalar klasörünü aç"
+                className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] hover:border-[var(--border)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
               >
-                <Folder className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                <span className="truncate">
-                  {(workDir || status?.root_dir || "Minus").split(/[\\/]/).filter(Boolean).pop() || "Minus"}
-                </span>
-                <ChevronDown className="w-3 h-3 shrink-0 opacity-60" />
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--warning-text)] shrink-0" />
+                <span>Çalışmalar</span>
               </button>
-              <AnimatePresence>
-                {wsPopOpen && (
-                  <motion.div
-                    key="ws-pop"
-                    initial={{ opacity: 0, y: -6, scale: 0.97 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -4, scale: 0.97 }}
-                    transition={SPRING_SNAPPY}
-                    className="glass-panel absolute top-10 right-0 w-80 rounded-2xl p-2.5 z-50 space-y-2"
-                  >
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-secondary)] px-1">
-                      Çalışma Klasörü (Workspace)
-                    </div>
-                    <div className="flex gap-1.5">
-                      <input
-                        value={wsDraft}
-                        onChange={(e) => setWsDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && selectWorkspaceDir(wsDraft)}
-                        placeholder="C:\proje\klasor"
-                        className="flex-1 ui-input font-mono text-[11px]"
-                      />
-                      <Button size="xs" variant="primary" onClick={() => selectWorkspaceDir(wsDraft)}>
-                        Seç
-                      </Button>
-                    </div>
-                    {recentDirs.length > 0 && (
-                      <div className="space-y-0.5 pt-1 border-t border-[var(--border-subtle)]">
-                        {recentDirs.map((d) => (
-                          <button
-                            key={d}
-                            type="button"
-                            onClick={() => selectWorkspaceDir(d)}
-                            className="w-full text-left px-2 py-1.5 rounded-lg text-[11px] font-mono truncate text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                          >
-                            {d}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
             )}
 
             {latestCheckpoint && (
@@ -333,7 +297,7 @@ export default function ChatTopBar({ ctx }) {
                     </div>
                     {[
                       ["Ajan API", ":18090", agentUp, "agent", true],
-                      ["Strata Motoru", ":47831", strataUp, "strata", false],
+                      ["Strata Motoru", ":18500", strataUp, "strata", true],
                       ["llama-server", ":18081", llamaUp, "llama", true],
                     ].map(([lbl, port, up, key, controllable]) => (
                       <div
@@ -356,6 +320,7 @@ export default function ChatTopBar({ ctx }) {
                             size="xs"
                             variant={up ? "danger" : "accentSoft"}
                             onClick={() => quickSvc(key, up ? "stop" : "start")}
+                            className="!h-7 !rounded-lg shrink-0"
                           >
                             {up ? (
                               <Square className="w-2.5 h-2.5 fill-current" />
@@ -381,6 +346,7 @@ export default function ChatTopBar({ ctx }) {
               variant="ghost"
               onClick={() => setCompareOpen(true)}
               data-testid="open-compare-btn"
+              className="!h-8 !rounded-xl"
               title="İki modeli yan yana karşılaştır (Arena)"
             >
               <Columns2 className="w-3.5 h-3.5" />
@@ -391,6 +357,7 @@ export default function ChatTopBar({ ctx }) {
               size="sm"
               variant={browserOpen ? "primary" : "accentSoft"}
               onClick={() => setBrowserOpen((v) => !v)}
+              className="!h-8 !rounded-xl"
               title="Canlı Ajan Tarayıcısı (sağ bölünmüş ekran)"
             >
               <Monitor className="w-3.5 h-3.5" />

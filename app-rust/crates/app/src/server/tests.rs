@@ -204,6 +204,56 @@ fn extract_message_content_text_and_sqlite_roundtrip() {
     assert_eq!(loaded[0]["content"], "İlk soru");
     assert_eq!(loaded[1]["role"], "assistant");
     assert_eq!(loaded[1]["content"], "İlk yanıt");
+
+    // Tool çağrıları ve tool çıktılarının bağlamda birebir korunması + yetim tool temizliği
+    let tool_history = vec![
+        json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [{
+                "id": "call_read_1",
+                "type": "function",
+                "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_read_1",
+            "name": "read_file",
+            "content": "fn main() {}",
+            "tool_meta": { "ok": true }
+        }),
+    ];
+    save_direct_turn_to_session_db(
+        &state.paths.session_db,
+        "sess_tools",
+        "minus",
+        "test-model",
+        "a.rs dosyasını oku",
+        &tool_history,
+        "Dosya içeriği okundu.",
+        "",
+        100,
+        30,
+    );
+    let full = load_recent_session_messages(&state.paths.session_db, "sess_tools", 10);
+    assert_eq!(full.len(), 4);
+    assert_eq!(full[0]["role"], "user");
+    assert_eq!(full[1]["role"], "assistant");
+    assert_eq!(full[1]["tool_calls"][0]["id"], "call_read_1");
+    assert_eq!(full[2]["role"], "tool");
+    assert_eq!(full[2]["tool_call_id"], "call_read_1");
+    assert_eq!(full[2]["content"], "fn main() {}");
+    assert!(full[2].get("tool_meta").is_none());
+    assert_eq!(full[3]["role"], "assistant");
+    assert_eq!(full[3]["content"], "Dosya içeriği okundu.");
+
+    // LIMIT=2 ile tool turunun ortasından kesilirse yetim tool atılmalı, final assistant kalmalı
+    let sliced = load_recent_session_messages(&state.paths.session_db, "sess_tools", 2);
+    assert_eq!(sliced.len(), 1);
+    assert_eq!(sliced[0]["role"], "assistant");
+    assert_eq!(sliced[0]["content"], "Dosya içeriği okundu.");
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -559,6 +609,60 @@ async fn real_strata_native_instances_discovery_and_malformed_monitor_chaos() {
     server.abort();
     chaos_srv.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compute_strata_context_fill_matches_strata_app_js_exactly() {
+    // 1) reading fazı: cached=40000, prompt_read=55000, prompt_tokens=60000 -> reading=15000, used=55000, pct=21
+    let m_read = json!({
+        "engine": { "max_context": 262144, "gen": 2 },
+        "live": { "state": "reading", "prompt_tokens": 60000, "reused": 40000, "prompt_read": 55000, "generated": 0 },
+        "requests": []
+    });
+    let cf_read = compute_strata_context_fill(&m_read).expect("reading context_fill");
+    assert_eq!(cf_read["source"], json!("strata-metrics"));
+    assert_eq!(cf_read["cached"], json!(40000));
+    assert_eq!(cf_read["reading"], json!(15000));
+    assert_eq!(cf_read["answer"], json!(0));
+    assert_eq!(cf_read["used"], json!(55000));
+    assert_eq!(cf_read["pct"], json!(21));
+
+    // 2) generating fazı: cached=40000, reading=20000, answer=1000 -> used=61000, pct=23
+    let m_gen = json!({
+        "engine": { "max_context": 262144, "gen": 2 },
+        "live": { "state": "generating", "prompt_tokens": 60000, "reused": 40000, "generated": 1000 },
+        "requests": []
+    });
+    let cf_gen = compute_strata_context_fill(&m_gen).expect("generating context_fill");
+    assert_eq!(cf_gen["cached"], json!(40000));
+    assert_eq!(cf_gen["reading"], json!(20000));
+    assert_eq!(cf_gen["answer"], json!(1000));
+    assert_eq!(cf_gen["used"], json!(61000));
+    assert_eq!(cf_gen["pct"], json!(23));
+    assert_eq!(cf_gen["free"], json!(201144));
+
+    // 3) idle fazı (aynı motor nesli gen=2): son isteğin prompt + output'u cached görünür
+    let m_idle = json!({
+        "engine": { "max_context": 262144, "gen": 2 },
+        "live": { "state": "idle" },
+        "requests": [{ "gen": 2, "prompt_tokens": 60000, "output_tokens": 1000 }]
+    });
+    let cf_idle = compute_strata_context_fill(&m_idle).expect("idle context_fill");
+    assert_eq!(cf_idle["cached"], json!(61000));
+    assert_eq!(cf_idle["reading"], json!(0));
+    assert_eq!(cf_idle["answer"], json!(0));
+    assert_eq!(cf_idle["used"], json!(61000));
+    assert_eq!(cf_idle["pct"], json!(23));
+
+    // 4) idle fazı (motor yeniden başlatılmış gen=3 != last.gen=2): cache sıfırlanır
+    let m_restarted = json!({
+        "engine": { "max_context": 262144, "gen": 3 },
+        "live": { "state": "idle" },
+        "requests": [{ "gen": 2, "prompt_tokens": 60000, "output_tokens": 1000 }]
+    });
+    let cf_restarted = compute_strata_context_fill(&m_restarted).expect("restarted context_fill");
+    assert_eq!(cf_restarted["used"], json!(0));
+    assert_eq!(cf_restarted["pct"], json!(0));
 }
 
 #[tokio::test]
@@ -3067,7 +3171,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
 
     // 4. sculta_cagir
     let sc = execute_agent_tool(&state, "sculta_cagir", &json!({ "tool": "" }));
-    assert!(sc.combined.contains("Hata"));
+    assert!(sc.combined.contains("Error") || sc.combined.contains("Hata"), "unexpected sculta_cagir output: {}", sc.combined);
 
     // 5-6. unity_araclar & unity_cagir
     let u_list = list_mcp_server_tools(&state, "unity").await;
@@ -3095,7 +3199,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
 
     // 13-15. not_yaz, not_listele, not_oku
     let nw = execute_agent_tool(&state, "not_yaz", &json!({ "ad": "test_not_44", "icerik": "NOT_GERCEK_ICERIK_İÖÜ" }));
-    assert!(nw.combined.contains("Not kaydedildi"), "not_yaz kaydetmeli: {}", nw.combined);
+    assert!(nw.combined.contains("Not kaydedildi") || nw.combined.contains("Note saved"), "not_yaz kaydetmeli: {}", nw.combined);
     let nl = execute_agent_tool(&state, "not_listele", &json!({}));
     assert!(nl.combined.contains("test_not_44"), "not_listele kaydettiğini göstermeli: {}", nl.combined);
     let nr = execute_agent_tool(&state, "not_oku", &json!({ "ad": "test_not_44" }));
@@ -3197,6 +3301,176 @@ fn session_sandbox_enforces_bare_file_write_read_edit() {
     );
     assert!(w_explicit.combined.contains("Yazıldı:"));
     assert!(dir.join("ozel_klasor").join("dis.txt").is_file());
+
+    // 5. 64.000 karakteri aşan dosya okumasında model kalan satır/karakter bilgisini ve KESİLDİ uyarısını almalı
+    let huge_text = "SATIR_ORNEGI_1234567890_ABCDEF\n".repeat(2500); // ~77.500 karakter
+    execute_agent_tool_with_ctx(
+        &state,
+        Some(sid),
+        "dosya_yaz",
+        &json!({ "path": "buyuk_dosya.txt", "content": huge_text }),
+    );
+    let r_huge = execute_agent_tool_with_ctx(&state, Some(sid), "dosya_oku", &json!({ "path": "buyuk_dosya.txt" }));
+    assert!(
+        r_huge.combined.contains("[KESİLDİ:") && r_huge.combined.contains("start_line="),
+        "Büyük dosya okumasında kalan satır bilgisi ve KESİLDİ uyarısı dönmeli: {}",
+        r_huge.combined.chars().rev().take(300).collect::<String>().chars().rev().collect::<String>()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_english_migration_contract_and_dual_alias_proof() {
+    // 1. Schema Contract Proof: all 21 core tools have 100% English names & param keys
+    let schema_val = builtin_agent_tools_schema();
+    let schema = schema_val.as_array().expect("schema must be a JSON array");
+    assert_eq!(schema.len(), 21, "expected 21 core tools in schema, got {}", schema.len());
+
+    let legacy_tr_names = [
+        "dosya_oku", "dosya_duzenle", "dosya_yaz", "dosya_ara", "dizin_listele",
+        "tarayici_kontrol", "masaustu_kontrol", "hafiza_ara", "hafiza_ekle",
+        "arac_bul", "beceri_oku", "todo_yonet", "uzman_arac_cagir",
+    ];
+    let legacy_tr_params = [
+        "sorgu", "icerik", "kategori", "onem", "islem", "baslik", "durum",
+        "gorevler", "degistir", "sadece_bitenler", "arac", "ad", "dosya", "aciklama",
+    ];
+
+    let mut seen_names = std::collections::HashSet::new();
+    for item in schema {
+        let fn_obj = item.get("function").expect("tool entry missing function");
+        let name = fn_obj.get("name").and_then(|v| v.as_str()).expect("tool missing name");
+        assert!(seen_names.insert(name.to_string()), "duplicate tool name in schema: {name}");
+        assert!(!legacy_tr_names.contains(&name), "legacy Turkish tool name leaked in schema: {name}");
+        assert!(name.is_ascii(), "non-ASCII tool name in schema: {name}");
+        assert_eq!(minus_tools::canonical_tool_name(name), name, "schema tool name not canonical: {name}");
+
+        if let Some(props) = fn_obj.pointer("/parameters/properties").and_then(|v| v.as_object()) {
+            for param_key in props.keys() {
+                assert!(!legacy_tr_params.contains(&param_key.as_str()), "legacy Turkish param '{param_key}' in tool '{name}'");
+                assert!(param_key.is_ascii(), "non-ASCII param '{param_key}' in tool '{name}'");
+            }
+        }
+    }
+
+    // 2. Canonical Alias & Namespace Mapping Proof (38 tool aliases + 5 namespaces)
+    let tool_pairs = [
+        ("dosya_oku", "read_file"),
+        ("dosya_duzenle", "edit_file"),
+        ("dosya_yaz", "write_file"),
+        ("dosya_ara", "search_files"),
+        ("dizin_listele", "list_directory"),
+        ("tarayici_kontrol", "browser_control"),
+        ("masaustu_kontrol", "desktop_control"),
+        ("hafiza_ara", "memory_search"),
+        ("hafiza_ekle", "memory_add"),
+        ("arac_bul", "find_tool"),
+        ("beceri_oku", "read_skill"),
+        ("todo_yonet", "manage_todos"),
+        ("todo", "manage_todos"),
+        ("uzman_arac_cagir", "call_expert_tool"),
+        ("tarayici_ac", "open_browser"),
+        ("ekran_ayar", "screen_config"),
+        ("hafiza_guncelle", "memory_update"),
+        ("hafiza_arsivle", "memory_archive"),
+        ("hafiza_baglam", "memory_context"),
+        ("hafiza_durum", "memory_status"),
+        ("hafiza_konsolide_et", "memory_consolidate"),
+        ("hafiza_graf_ara", "memory_graph_query"),
+        ("hafiza_graf_ekle", "memory_graph_add"),
+        ("arac_listele", "list_tools"),
+        ("arac_yukle", "load_tool"),
+        ("arac_cagri", "call_tool"),
+        ("beceri_ara", "search_skills"),
+        ("beceri_olustur", "create_skill"),
+        ("todo_listele", "list_todos"),
+        ("not_oku", "note_read"),
+        ("not_yaz", "note_write"),
+        ("not_listele", "notes_list"),
+        ("proje_analiz", "analyze_project"),
+        ("ast_ara", "ast_search"),
+        ("sculta_cagir", "call_sculta"),
+        ("unity_araclar", "unity_tools"),
+        ("unity_cagir", "call_unity"),
+        ("mcp_listele", "list_mcp"),
+        ("mcp_cagir", "call_mcp"),
+    ];
+    for (tr, en) in tool_pairs {
+        assert_eq!(minus_tools::canonical_tool_name(tr), en, "Turkish alias {tr} should map to {en}");
+        assert_eq!(minus_tools::canonical_tool_name(en), en, "Canonical English name {en} should be idempotent");
+    }
+
+    let ns_pairs = [
+        ("cekirdek", "core"),
+        ("hafiza", "memory"),
+        ("notlar", "notes"),
+        ("dokuman", "docs"),
+        ("arayuz", "ui"),
+    ];
+    for (tr_ns, en_ns) in ns_pairs {
+        assert_eq!(minus_tools::canonical_namespace(tr_ns), en_ns);
+        assert_eq!(minus_tools::canonical_namespace(en_ns), en_ns);
+    }
+
+    // 3. End-to-End Dual-Alias Execution Proof (English + Legacy Turkish)
+    let (state, dir) = make_test_state("english_migration_proof");
+    let sid = "en_proof_sid";
+
+    // 3a. FS tools: write_file -> read_file -> edit_file -> search_files -> list_directory
+    let w_en = execute_agent_tool_with_ctx(&state, Some(sid), "write_file", &json!({ "path": "proof.txt", "content": "ALPHA\nBETA\n" }));
+    assert!(w_en.combined.contains("Yazıldı:"), "write_file failed: {}", w_en.combined);
+    let r_en = execute_agent_tool_with_ctx(&state, Some(sid), "read_file", &json!({ "path": "proof.txt" }));
+    let r_tr = execute_agent_tool_with_ctx(&state, Some(sid), "dosya_oku", &json!({ "path": "proof.txt" }));
+    assert!(r_en.combined.contains("ALPHA") && r_tr.combined.contains("ALPHA"));
+    let e_en = execute_agent_tool_with_ctx(&state, Some(sid), "edit_file", &json!({ "path": "proof.txt", "old_text": "BETA", "new_text": "GAMMA" }));
+    assert!(e_en.combined.contains("Düzenlendi:"), "edit_file failed: {}", e_en.combined);
+    let s_en = execute_agent_tool(&state, "search_files", &json!({ "query": "GAMMA" }));
+    assert!(s_en.combined.contains("GAMMA"), "search_files failed: {}", s_en.combined);
+    let l_en = execute_agent_tool(&state, "list_directory", &json!({ "path": "." }));
+    assert!(!l_en.combined.is_empty());
+
+    // 3b. Memory & Graph tools (English params + Turkish alias readback)
+    let m_add = execute_agent_tool(&state, "memory_add", &json!({ "content": "English tool migration verified", "category": "project", "importance": 4 }));
+    assert!(!m_add.combined.starts_with("Hata") && !m_add.combined.starts_with("Error"), "memory_add failed: {}", m_add.combined);
+    let m_srch_en = execute_agent_tool(&state, "memory_search", &json!({ "query": "migration verified" }));
+    let m_srch_tr = execute_agent_tool(&state, "hafiza_ara", &json!({ "sorgu": "migration verified" }));
+    assert!(m_srch_en.combined.contains("migration verified"), "memory_search failed: {}", m_srch_en.combined);
+    assert!(m_srch_tr.combined.contains("migration verified"), "hafiza_ara alias failed: {}", m_srch_tr.combined);
+    let g_add = execute_agent_tool(&state, "memory_graph_add", &json!({ "subject": "Minus", "relation": "uses", "object": "EnglishTools" }));
+    assert!(g_add.combined.contains("EnglishTools"));
+    let g_q = execute_agent_tool(&state, "memory_graph_query", &json!({ "query": "EnglishTools" }));
+    assert!(g_q.combined.contains("EnglishTools"));
+    let m_stat = execute_agent_tool(&state, "memory_status", &json!({}));
+    assert!(!m_stat.combined.is_empty());
+
+    // 3c. Todos (English action/status + Turkish alias list)
+    let td_add = execute_agent_tool(&state, "manage_todos", &json!({ "action": "add", "title": "Ship English tools", "status": "in_progress" }));
+    assert!(td_add.combined.contains("Ship English tools"), "manage_todos add failed: {}", td_add.combined);
+    let td_ls_tr = execute_agent_tool(&state, "todo_yonet", &json!({ "islem": "listele" }));
+    assert!(td_ls_tr.combined.contains("Ship English tools"), "todo_yonet alias failed: {}", td_ls_tr.combined);
+
+    // 3d. Notes & Skills (English params + Turkish alias readback)
+    let n_wr = execute_agent_tool(&state, "note_write", &json!({ "file": "en_proof.md", "content": "Hello English Notes" }));
+    assert!(!n_wr.combined.starts_with("Hata"), "note_write failed: {}", n_wr.combined);
+    let n_rd_en = execute_agent_tool(&state, "note_read", &json!({ "file": "en_proof.md" }));
+    let n_rd_tr = execute_agent_tool(&state, "not_oku", &json!({ "dosya": "en_proof.md" }));
+    assert!(n_rd_en.combined.contains("Hello English Notes") && n_rd_tr.combined.contains("Hello English Notes"));
+    let n_ls = execute_agent_tool(&state, "notes_list", &json!({}));
+    assert!(n_ls.combined.contains("en_proof.md"));
+
+    let sk_cr = execute_agent_tool(&state, "create_skill", &json!({ "name": "en-proof-skill", "description": "Proof skill", "content": "Body EN 123" }));
+    assert!(!sk_cr.combined.starts_with("Hata"), "create_skill failed: {}", sk_cr.combined);
+    let sk_rd = execute_agent_tool(&state, "read_skill", &json!({ "name": "en-proof-skill" }));
+    assert!(sk_rd.combined.contains("Body EN 123"), "read_skill failed: {}", sk_rd.combined);
+
+    // 3e. Universal dispatch across both English and legacy Turkish namespaces
+    let u_en = dispatch_universal_tool(&state, "memory", "memory_status", &json!({})).await;
+    let u_tr = dispatch_universal_tool(&state, "hafiza", "hafiza_durum", &json!({})).await;
+    assert!(u_en.is_ok() && u_tr.is_ok(), "universal dispatch dual namespace failed");
+    let u_notes_en = dispatch_universal_tool(&state, "notes", "notes_list", &json!({})).await;
+    let u_notes_tr = dispatch_universal_tool(&state, "notlar", "not_listele", &json!({})).await;
+    assert!(u_notes_en.is_ok() && u_notes_tr.is_ok(), "universal dispatch notes failed");
 
     let _ = fs::remove_dir_all(&dir);
 }

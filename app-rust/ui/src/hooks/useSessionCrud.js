@@ -157,6 +157,7 @@ export function useSessionCrud({
         ) {
           const last = parsed[parsed.length - 1];
           const tm = m.tool_meta && typeof m.tool_meta === "object" ? m.tool_meta : {};
+          last.dbPosition = item.position;
           last.blocks = upsertToolBlock(last.blocks, {
             id: m.tool_call_id || "",
             name: m.name || "",
@@ -248,12 +249,16 @@ export function useSessionCrud({
       });
       if (activeSessionRef.current === id || sessionId === id) newChat();
       loadSessions();
-      toast(
-        deleteFiles && res?.deleted_files
-          ? "Sohbet ve çalışma klasöründeki dosyalar silindi."
-          : "Sohbet silindi.",
-        "ok"
-      );
+      if (res?.delete_files_error) {
+        toast(`Sohbet silindi ama klasör silinemedi: ${res.delete_files_error}`, "err");
+      } else {
+        toast(
+          deleteFiles && res?.deleted_files
+            ? "Sohbet ve çalışma klasöründeki dosyalar silindi."
+            : "Sohbet silindi.",
+          "ok"
+        );
+      }
     } catch (e) {
       toast(e.message || "Sohbet silinemedi.", "err");
     }

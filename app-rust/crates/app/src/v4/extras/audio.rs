@@ -11,7 +11,7 @@ pub async fn api_audio_tts(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
-    match state.http.post(&url).json(&body).timeout(Duration::from_secs(30)).send().await {
+    match state.http.post(&url).json(&body).timeout(Duration::from_secs(120)).send().await {
         Ok(resp) => Json(json!({ "ok": resp.status().is_success(), "status": resp.status().as_u16() })),
         Err(e) => Json(json!({ "ok": false, "error": format!("TTS sunucusu kapalı veya erişilemiyor: {e}") })),
     }
@@ -47,7 +47,7 @@ pub async fn api_audio_tts_stream_sentences(
                 .http
                 .post(&url)
                 .json(&json!({ "input": s, "voice": voice }))
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(120))
                 .send()
                 .await
             {
@@ -159,7 +159,7 @@ pub async fn api_audio_stt(
                 format!("multipart/form-data; boundary={boundary}"),
             )
             .body(payload)
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
         {
@@ -198,7 +198,7 @@ pub async fn api_audio_stt(
                 "audio": b64_body,
                 "language": lang
             }))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
         {
@@ -262,7 +262,7 @@ pub async fn api_audio_stt(
             .http
             .post(&gem_url)
             .json(&g_body)
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
         {

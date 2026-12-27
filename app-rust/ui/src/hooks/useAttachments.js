@@ -196,12 +196,21 @@ export function useAttachments({
     const clean = (txt || "").trim();
     const sid = activeSessionRef?.current || sessionId;
     if (!clean || !sid) return;
+    // Çift tıklama / hızlı Enter tekrarında çift kuyruk kaydını önlemek için girdiyi anında temizle
+    setInput("");
+    if (inputRef?.current) {
+      inputRef.current.style.height = "auto";
+    }
     try {
       const res = await api(`/api/queue/${encodeURIComponent(sid)}`, {
         method: "POST",
         body: JSON.stringify({ content: clean }),
       });
-      setInput("");
+      if (res?.ok === false) {
+        setInput(clean);
+        toast(res.error || "Mesaj kuyruğa eklenemedi.", "err");
+        return;
+      }
       if (res?.id) {
         setQueuedItems((prev) => [...prev, { id: res.id, content: clean }]);
       } else {
@@ -213,8 +222,9 @@ export function useAttachments({
           })
           .catch(() => {});
       }
-      toast("Mesaj kuyruğa eklendi — bu yanıt bitince otomatik gönderilecek.");
+      toast("Mesaj kuyruğa eklendi — buradan yönlendirebilir veya yanıt bitince otomatik gönderebilirsin.");
     } catch (e) {
+      setInput(clean);
       toast(e.message, "err");
     }
   };

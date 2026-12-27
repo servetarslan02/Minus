@@ -15,13 +15,22 @@ const REMARK_PLUGINS = [remarkGfm];
 const LANG_ALIASES = {
   py: "python",
   js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
   ts: "typescript",
+  rs: "rust",
+  cs: "csharp",
+  "c++": "cpp",
   sh: "bash",
   shell: "bash",
   ps1: "powershell",
   pwsh: "powershell",
   yml: "yaml",
   md: "markdown",
+  htm: "markup",
+  html: "markup",
+  xml: "markup",
+  svg: "markup",
   txt: "text",
 };
 
@@ -57,7 +66,7 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
     return (
       <Suspense
         fallback={
-          <div className="my-3 p-4 rounded-2xl border border-[var(--border-strong)] bg-[#0b1020] text-xs font-mono text-sky-300">
+          <div className="my-3 p-4 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-mono text-[var(--accent-text)]">
             Mermaid diyagramı çiziliyor…
           </div>
         }
@@ -74,7 +83,7 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
           <button
             type="button"
             onClick={() => setInlineMode("code")}
-            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] font-mono text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+            className="h-7 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[10.5px] font-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition"
           >
             <Code2 className="w-3 h-3" /> Ham CSV
           </button>
@@ -110,17 +119,36 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
     copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
   };
 
-  const prismTheme = theme === "light" ? themes.github : themes.vsDark;
+  const isLight = theme === "light";
+  const prismTheme = isLight ? themes.vsLight : themes.vsDark;
+  const lineCount = text ? text.split("\n").length : 0;
 
   return (
-    <div className="glass-code-block my-3.5 w-full min-w-0 max-w-full rounded-2xl overflow-hidden">
-      <div className="glass-code-header flex items-center justify-between px-3.5 py-2 text-[11.5px] text-[var(--text-secondary)]">
+    <div
+      className={`my-3.5 w-full min-w-0 max-w-full rounded-2xl overflow-hidden border shadow-sm ${
+        isLight
+          ? "bg-[#ffffff] border-[#e1e4e8]"
+          : "bg-[#1e1e1e] border-[#333333]"
+      }`}
+    >
+      <div
+        className={`flex items-center justify-between px-3.5 py-2 text-[11.5px] border-b ${
+          isLight
+            ? "bg-[#f3f3f3] border-[#e1e4e8] text-[#424242]"
+            : "bg-[#252526] border-[#2d2d2d] text-[#cccccc]"
+        }`}
+      >
         <span className="font-mono flex items-center gap-2">
-          <span className="w-5 h-5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)]">
+          <span className="w-5 h-5 rounded-md bg-[#007acc]/20 border border-[#007acc]/40 flex items-center justify-center text-[#3794ff]">
             <Terminal className="w-3 h-3" />
           </span>
-          <span className="text-[11px] font-semibold tracking-wide uppercase text-[var(--text-secondary)]">
+          <span className="text-[11px] font-semibold tracking-wide uppercase">
             {rawLang || "code"}
+          </span>
+          <span className={`text-[10.5px] px-1.5 py-0.5 rounded ${
+            isLight ? "bg-black/[0.06] text-[#616161]" : "bg-white/[0.06] text-[#9cdcfe]"
+          }`}>
+            {lineCount} satır
           </span>
         </span>
         <div className="flex items-center gap-1.5">
@@ -175,7 +203,7 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
         </div>
       </div>
       {isInlineWeb && inlineMode === "preview" ? (
-        <div className="w-full bg-[#0b1020]" data-testid="inline-web-preview">
+        <div className="w-full bg-black/28 backdrop-blur-md" data-testid="inline-web-preview">
           <iframe
             srcDoc={inlineSrcDoc}
             title={`Canlı ${rawLang.toUpperCase()} önizleme`}
@@ -188,11 +216,11 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
           {text.split("\n").map((line, i) => {
             const cls =
               line.startsWith("+") && !line.startsWith("+++")
-                ? "bg-emerald-500/15 text-emerald-300 px-2 rounded"
+                ? "bg-[var(--success-soft)] text-[var(--success-text)] px-2 rounded"
                 : line.startsWith("-") && !line.startsWith("---")
-                ? "bg-rose-500/15 text-rose-300 px-2 rounded"
+                ? "bg-[var(--danger-soft)] text-[var(--danger-text)] px-2 rounded"
                 : line.startsWith("@@")
-                ? "text-sky-300 px-2"
+                ? "text-[var(--accent-text)] px-2"
                 : "text-[var(--text-secondary)] px-2";
             return (
               <div key={i} className={`whitespace-pre ${cls}`}>
@@ -202,20 +230,40 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
           })}
         </div>
       ) : (
-        <div className="w-full overflow-x-auto">
+        <div className={`w-full overflow-x-auto ${isLight ? "bg-[#ffffff]" : "bg-[#1e1e1e]"}`}>
           <Highlight theme={prismTheme} code={text} language={lang}>
             {({ style, tokens, getLineProps, getTokenProps }) => (
               <pre
                 style={{ ...style, background: "transparent", margin: 0 }}
-                className="p-4 text-[13px] leading-relaxed font-mono min-w-0"
+                className="py-3 px-1.5 text-[12.5px] leading-[1.65] font-mono min-w-0"
               >
-                {tokens.map((line, i) => (
-                  <div key={i} {...getLineProps({ line })}>
-                    {line.map((token, key) => (
-                      <span key={key} {...getTokenProps({ token })} />
-                    ))}
-                  </div>
-                ))}
+                {tokens.map((line, i) => {
+                  const lp = getLineProps({ line });
+                  return (
+                    <div
+                      key={i}
+                      {...lp}
+                      className={`${lp.className || ""} flex px-1.5 rounded ${
+                        isLight ? "hover:bg-black/[0.03]" : "hover:bg-[#2a2d2e]"
+                      }`}
+                    >
+                      <span
+                        className={`w-10 pr-3 mr-3 text-right select-none text-[11px] border-r shrink-0 ${
+                          isLight
+                            ? "text-[#6e7681] border-[#e1e4e8]"
+                            : "text-[#858585] border-[#2d2d2d]"
+                        }`}
+                      >
+                        {i + 1}
+                      </span>
+                      <span className="whitespace-pre flex-1">
+                        {line.map((token, key) => (
+                          <span key={key} {...getTokenProps({ token })} />
+                        ))}
+                      </span>
+                    </div>
+                  );
+                })}
               </pre>
             )}
           </Highlight>
@@ -294,7 +342,7 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
     return (
       <Suspense
         fallback={
-          <div className="my-3 h-[320px] rounded-2xl border border-[var(--border-strong)] bg-[#0b1020] flex items-center justify-center text-xs font-mono text-sky-300">
+          <div className="my-3 h-[320px] rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-center text-xs font-mono text-[var(--accent-text)]">
             3B görüntüleyici yükleniyor…
           </div>
         }
@@ -329,7 +377,7 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
         data-testid="inline-audio-card"
       >
         <div className="flex items-center justify-between gap-2 mb-2 text-xs font-mono">
-          <span className="inline-flex items-center gap-1.5 min-w-0 text-emerald-300">
+          <span className="inline-flex items-center gap-1.5 min-w-0 text-[var(--success-text)]">
             <FileAudio className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{fileName}</span>
             <span className="uppercase text-[10px] text-[var(--text-muted)]">.{ext}</span>
@@ -337,7 +385,7 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
           <button
             type="button"
             onClick={() => openMediaInRightBrowser(src)}
-            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+            className="h-7 px-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 transition"
           >
             <ExternalLink className="w-3 h-3" /> Tarayıcı
           </button>
@@ -353,16 +401,16 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
         className="my-3 w-full max-w-[640px] rounded-2xl border border-[var(--border-strong)] bg-black/90 overflow-hidden shadow-md"
         data-testid="inline-video-card"
       >
-        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-xs font-mono">
+        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.04] text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 min-w-0 text-violet-300">
             <FileVideo className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{fileName}</span>
-            <span className="uppercase text-[10px] text-[var(--text-muted)]">.{ext}</span>
+            <span className="uppercase text-[10px] text-slate-400">.{ext}</span>
           </span>
           <button
             type="button"
             onClick={() => openMediaInRightBrowser(src)}
-            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+            className="h-7 px-2 rounded-lg border border-white/15 bg-white/10 text-[10.5px] text-slate-200 hover:text-white hover:bg-white/15 inline-flex items-center gap-1 cursor-pointer shrink-0 transition"
           >
             <ExternalLink className="w-3 h-3" /> Tarayıcı
           </button>
@@ -378,8 +426,8 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
         className="my-3 w-full max-w-[720px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-canvas)]/90 overflow-hidden shadow-md"
         data-testid="inline-pdf-card"
       >
-        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10 bg-white/[0.03] text-xs font-mono">
-          <span className="inline-flex items-center gap-1.5 min-w-0 text-rose-300">
+        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-mono">
+          <span className="inline-flex items-center gap-1.5 min-w-0 text-[var(--danger-text)]">
             <FileText className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{fileName}</span>
             <span className="uppercase text-[10px] text-[var(--text-muted)]">.pdf</span>
@@ -387,7 +435,7 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
           <button
             type="button"
             onClick={() => openMediaInRightBrowser(src)}
-            className="px-2 py-0.5 rounded-lg border border-white/10 bg-white/5 text-[10.5px] text-[var(--text-secondary)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+            className="h-7 px-2 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 transition"
           >
             <ExternalLink className="w-3 h-3" /> Tarayıcı
           </button>

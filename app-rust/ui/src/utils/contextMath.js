@@ -29,6 +29,60 @@ export function computeContextRingState({
   messages = [],
   cachedTokens = 0,
 }) {
+  // Gerçek Strata /metrics verisi varsa sentetik tahmine veya Math.max kilidine düşmeden birebir kullan.
+  const strataFill =
+    !cloudActive &&
+    slots?.context_fill?.source === "strata-metrics" &&
+    Number(slots.context_fill.max_context || 0) > 0
+      ? slots.context_fill
+      : null;
+
+  if (strataFill) {
+    const activeLimit = Number(strataFill.max_context || 0);
+    const strataCached = Number(strataFill.cached || 0);
+    const strataReading = Number(strataFill.reading || 0);
+    const strataAnswer = Number(strataFill.answer || 0);
+    const totalUsed = Number(strataFill.used || 0);
+    const remaining = Number(strataFill.free ?? Math.max(0, activeLimit - totalUsed));
+    const pct = Number(
+      strataFill.pct ?? (activeLimit > 0 ? Math.min(100, Math.round((totalUsed / activeLimit) * 100)) : 0)
+    );
+    const livePrompt = Number(slots?.strata_live?.prompt_tokens || slots?.n_prompt_tokens || 0);
+    const isReading = strataFill.state === "reading" || (streaming && slots?.phase === "reading");
+    const prefillDone = Number(slots?.strata_live?.prompt_read || slots?.strata_live?.prompt_done || strataCached + strataReading);
+    const prefillTotal = Number(slots?.strata_live?.prompt_total || livePrompt || 0);
+    const cacheHitPct =
+      strataCached > 0 && (livePrompt > 0 || totalUsed > 0)
+        ? Math.min(100, Math.round((strataCached / (livePrompt || totalUsed)) * 100))
+        : 0;
+
+    return {
+      isStrataExact: true,
+      strataState: strataFill.state || "idle",
+      strataCached,
+      strataReading,
+      strataAnswer,
+      activeLimit,
+      currentCtx: totalUsed,
+      effectiveCached: strataCached,
+      cacheHitPct,
+      isReading,
+      prefillDone,
+      prefillTotal,
+      estChatSum: 0,
+      tokSystem: 0,
+      tokUser: 0,
+      tokAssistant: 0,
+      tokThink: 0,
+      tokTool: 0,
+      totalUsed,
+      pct,
+      remaining,
+      isDanger: totalUsed > activeLimit || pct >= 85,
+      isWarn: pct >= 65 && pct < 85,
+    };
+  }
+
   const activeLimit = cloudActive
     ? (maxCtx || Number(slots?.n_ctx || 0) || 0)
     : (Number(slots?.n_ctx || 0) || maxCtx || 0);

@@ -14,7 +14,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 import { api } from "../api.js";
-import { EASE_OUT_EXPO, SPRING_SNAPPY } from "./MotionPrimitives.jsx";
+import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
 const STUDIO_ITEMS = [
   { id: "models", label: "Modeller & Context" },
@@ -197,7 +197,7 @@ export default function CommandPalette({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
           onClick={onClose}
-          className="fixed inset-0 z-[95] bg-black/55 flex items-start justify-center pt-[12vh] px-4"
+          className="fixed inset-0 z-[95] bg-black/55 backdrop-blur-[2px] flex items-start justify-center pt-[12vh] px-4"
         >
           <motion.div
             key="cmdp-dialog"
@@ -206,11 +206,11 @@ export default function CommandPalette({
             exit={{ opacity: 0, scale: 0.97, y: -6 }}
             transition={SPRING_SNAPPY}
             onClick={(e) => e.stopPropagation()}
-            className="glass-modal w-full max-w-[610px] rounded-2xl overflow-hidden"
+            className="glass-modal w-full max-w-[600px] rounded-2xl overflow-hidden"
           >
-            <div className="flex items-center gap-2.5 px-4 py-3.5 border-b border-[var(--border-subtle)] bg-white/[0.02]">
-              <span className="w-7 h-7 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
-                <Search className="w-3.5 h-3.5" />
+            <div className="h-[52px] flex items-center gap-3 px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40">
+              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
+                <Search className="w-4 h-4" />
               </span>
               <input
                 ref={inputRef}
@@ -234,21 +234,21 @@ export default function CommandPalette({
                   }
                 }}
                 placeholder="Sohbet, model, @beceri, stüdyo sekmesi veya komut ara…"
-                className="flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+                className="flex-1 min-w-0 bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
               />
               <button
                 type="button"
                 onClick={onClose}
-                className="glass-btn w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                className="glass-btn w-8 h-8 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                 title="Kapat (Esc)"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div ref={listRef} className="max-h-[420px] overflow-y-auto p-2 space-y-1">
+            <div ref={listRef} className="max-h-[420px] overflow-y-auto p-2 space-y-0.5">
               {visibleActions.length === 0 ? (
-                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                <div className="py-12 text-center text-xs text-[var(--text-muted)]">
                   Eşleşen öğe bulunamadı.
                 </div>
               ) : (
@@ -259,7 +259,11 @@ export default function CommandPalette({
                   return (
                     <React.Fragment key={it.id}>
                       {showGroup && (
-                        <div className="px-2.5 pt-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]/80">
+                        <div
+                          className={`px-2 ${
+                            idx === 0 ? "pt-1" : "pt-3"
+                          } pb-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]`}
+                        >
                           {it.group}
                         </div>
                       )}
@@ -268,10 +272,10 @@ export default function CommandPalette({
                         type="button"
                         onMouseEnter={() => setSelIdx(idx)}
                         onClick={() => execute(it)}
-                        className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-xl text-left transition cursor-pointer ${
+                        className={`w-full flex items-center justify-between gap-3 px-2 py-2 rounded-xl text-left transition cursor-pointer ${
                           active
                             ? "glass-btn-accent text-[var(--text-primary)]"
-                            : "border border-transparent text-[var(--text-secondary)] hover:bg-white/[0.05] hover:text-[var(--text-primary)]"
+                            : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         }`}
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -280,11 +284,15 @@ export default function CommandPalette({
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           {it.meta && (
-                            <span className="text-[10.5px] font-mono text-[var(--text-muted)] truncate max-w-[160px] px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)]">
+                            <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)] truncate max-w-[160px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
                               {it.meta}
                             </span>
                           )}
-                          {active && <ArrowRight className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+                          <ArrowRight
+                            className={`w-3.5 h-3.5 text-[var(--accent-text)] transition-all duration-150 shrink-0 ${
+                              active ? "opacity-100 translate-x-0" : "opacity-0 -translate-x-1"
+                            }`}
+                          />
                         </div>
                       </button>
                     </React.Fragment>
@@ -293,9 +301,9 @@ export default function CommandPalette({
               )}
             </div>
 
-            <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 backdrop-blur-md flex items-center justify-between text-[10.5px] font-mono text-[var(--text-muted)]">
+            <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/50 backdrop-blur-md flex items-center justify-between text-[10.5px] font-mono text-[var(--text-muted)]">
               <span>↑↓ gezin · Enter çalıştır · Esc kapat</span>
-              <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/50 border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+              <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
                 Ctrl+P
               </span>
             </div>

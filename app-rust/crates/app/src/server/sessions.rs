@@ -66,11 +66,30 @@ pub(super) async fn api_list_sessions(
                         }
                     }
 
+                    let updated_at_ms = metrics_map
+                        .get(&id)
+                        .and_then(|v| {
+                            v.get("updated_at_ms")
+                                .and_then(|x| x.as_i64())
+                                .or_else(|| {
+                                    v.get("turns")
+                                        .and_then(|t| t.as_array())
+                                        .and_then(|arr| arr.last())
+                                        .and_then(|last| {
+                                            let st = last.get("startTs").and_then(|x| x.as_i64())?;
+                                            let dur = last.get("durMs").and_then(|x| x.as_i64()).unwrap_or(0);
+                                            Some(st + dur)
+                                        })
+                                })
+                        })
+                        .unwrap_or(0);
+
                     let is_running = running_ids.contains(&id);
                     Ok(json!({
                         "id": id,
                         "title": title,
                         "created_at": created_at,
+                        "updated_at_ms": updated_at_ms,
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
                         "cost": cost,
@@ -126,6 +145,31 @@ pub(super) async fn api_create_session(
         let _ = fs::create_dir_all(parent);
     }
     match with_db_write(&state.paths.session_db, |conn| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                created_at TEXT,
+                title TEXT,
+                working_dir TEXT,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                cost REAL DEFAULT 0.0,
+                starred INTEGER DEFAULT 0,
+                safety_policy TEXT DEFAULT 'default',
+                origin TEXT DEFAULT 'web'
+            );
+            CREATE TABLE IF NOT EXISTS session_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                position INTEGER,
+                item_type TEXT,
+                agent_name TEXT,
+                message_json TEXT,
+                summary_text TEXT,
+                model TEXT,
+                usage_json TEXT
+            );",
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '', ?2)",
             params![sid, wd],
@@ -370,6 +414,81 @@ pub(super) async fn api_session_sandbox(
     }))
 }
 
+fn clear_readonly_recursive(dir: &Path) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(meta) = fs::symlink_metadata(&d) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&d, perms);
+            }
+        }
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&p, perms);
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+}
+
+pub(super) fn remove_session_sandbox_dir(root: &Path, sid: &str) -> Result<bool, String> {
+    let dir = session_sandbox_dir(root, sid)
+        .ok_or_else(|| "Geçersiz oturum kimliği; klasör silinmedi.".to_string())?;
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Oturum klasörü okunamadı: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_dir(&dir)
+            .or_else(|_| fs::remove_file(&dir))
+            .map_err(|e| format!("Oturum bağlantısı silinemedi: {e}"))?;
+        return Ok(!dir.exists());
+    }
+    if !meta.is_dir() {
+        return Err("Oturum yolu bir klasör değil.".to_string());
+    }
+    let parent = root.join("calismalar").join("sohbetler");
+    if let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(&parent), fs::canonicalize(&dir)) {
+        if !canon_dir.starts_with(&canon_parent) || canon_dir == canon_parent {
+            return Err("Oturum klasörü sandbox dışına işaret ediyor; silme engellendi.".to_string());
+        }
+    }
+    clear_readonly_recursive(&dir);
+    fs::remove_dir_all(&dir).map_err(|e| format!("Oturum klasörü silinemedi: {e}"))?;
+    if dir.exists() {
+        return Err("Oturum klasörü silindikten sonra hâlâ mevcut.".to_string());
+    }
+    Ok(true)
+}
+
+pub(super) fn cleanup_session_generation_runs(data_dir: &Path, sid: &str) {
+    let db_path = data_dir.join("veri").join("chat_generation_runs.db");
+    if !db_path.exists() {
+        return;
+    }
+    let _ = with_db_write(&db_path, |conn| {
+        let _ = conn.execute("DELETE FROM prompt_queue WHERE session_id = ?1", params![sid]);
+        let _ = conn.execute("DELETE FROM run_checkpoints WHERE session_id = ?1", params![sid]);
+        Ok(())
+    });
+}
+
 pub(super) async fn api_delete_session(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
@@ -401,15 +520,244 @@ pub(super) async fn api_delete_session(
             Ok(())
         });
     }
+    cleanup_session_generation_runs(&state.paths.data_dir, &sid);
     let mut deleted_files = false;
+    let mut delete_files_error: Option<String> = None;
     if delete_files {
-        if let Some(dir) = session_sandbox_dir(&state.paths.root, &sid) {
-            if dir.is_dir() && fs::remove_dir_all(&dir).is_ok() {
-                deleted_files = true;
-            }
+        let root = state.paths.root.clone();
+        let sid_clone = sid.clone();
+        match tokio::task::spawn_blocking(move || remove_session_sandbox_dir(&root, &sid_clone)).await {
+            Ok(Ok(removed)) => deleted_files = removed,
+            Ok(Err(err)) => delete_files_error = Some(err),
+            Err(err) => delete_files_error = Some(format!("Klasör silme görevi başarısız: {err}")),
         }
     }
-    Json(json!({ "ok": true, "deleted_files": deleted_files }))
+    let mut payload = json!({
+        "ok": true,
+        "deleted_files": deleted_files
+    });
+    if let Some(err) = delete_files_error {
+        payload["delete_files_error"] = Value::String(err);
+    }
+    Json(payload)
+}
+
+fn row_role_and_user_visible(mjson: Option<&str>) -> (String, bool) {
+    let Some(val) = mjson.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+        return (String::new(), false);
+    };
+    let role = val
+        .get("role")
+        .and_then(|r| r.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if role == "user" {
+        let has_text = val
+            .get("content")
+            .and_then(|c| c.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let has_multi = val
+            .get("multi_content")
+            .and_then(|m| m.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        return (role, has_text || has_multi);
+    }
+    (role, true)
+}
+
+type ForkRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+/// UI'deki `openSession` gruplamasıyla birebir uyumlu şekilde kopyalanacak satır sayısını hesaplar.
+/// Ardışık `assistant`/`tool` satırları tek bir görünür asistan turu olarak sayılır; böylece
+/// çok adımlı araç çağrısı olan sohbetlerde dal ortasından kesilmez veya yetim `tool` satırı oluşmaz.
+fn compute_fork_cutoff(
+    rows: &[ForkRow],
+    up_to_index: i64,
+    up_to_position: Option<i64>,
+) -> usize {
+    if let Some(target_pos) = up_to_position {
+        let mut cutoff = 0usize;
+        for (i, (_, _, _, _, _, _, pos)) in rows.iter().enumerate() {
+            if *pos <= target_pos {
+                cutoff = i + 1;
+            } else {
+                break;
+            }
+        }
+        // Eğer seçilen satır bir asistan/araç turunun içindeyse hemen arkasındaki `tool` sonuçlarını da koru
+        while cutoff < rows.len() {
+            let (role, _) = row_role_and_user_visible(rows[cutoff].1.as_deref());
+            if role == "tool" {
+                cutoff += 1;
+            } else {
+                break;
+            }
+        }
+        return cutoff;
+    }
+
+    if up_to_index < 0 {
+        return rows.len();
+    }
+
+    let mut ui_idx: i64 = -1;
+    let mut in_assistant_turn = false;
+    for (i, (_, mjson, _, _, _, _, _)) in rows.iter().enumerate() {
+        let (role, visible) = row_role_and_user_visible(mjson.as_deref());
+        match role.as_str() {
+            "user" => {
+                if visible {
+                    ui_idx += 1;
+                    in_assistant_turn = false;
+                    if ui_idx > up_to_index {
+                        return i;
+                    }
+                }
+            }
+            "assistant" => {
+                if !in_assistant_turn {
+                    ui_idx += 1;
+                    in_assistant_turn = true;
+                    if ui_idx > up_to_index {
+                        return i;
+                    }
+                }
+            }
+            "tool" => {
+                // Mevcut asistan turunun parçası olarak dahil edilir
+            }
+            _ => {}
+        }
+    }
+    rows.len()
+}
+
+fn count_ui_assistant_turns(rows: &[ForkRow]) -> usize {
+    let mut count = 0usize;
+    let mut in_assistant_turn = false;
+    for (_, mjson, _, _, _, _, _) in rows {
+        let (role, visible) = row_role_and_user_visible(mjson.as_deref());
+        match role.as_str() {
+            "user" if visible => in_assistant_turn = false,
+            "assistant" => {
+                if !in_assistant_turn {
+                    count += 1;
+                    in_assistant_turn = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn fork_session_in_db(
+    db_path: &Path,
+    sid: &str,
+    new_sid: &str,
+    default_wd: &str,
+    up_to_index: i64,
+    up_to_position: Option<i64>,
+) -> Result<(String, usize, usize), (StatusCode, String)> {
+    if !db_path.exists() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Oturum veritabanı bulunamadı.".to_string(),
+        ));
+    }
+    let clean_sid = sid.trim();
+    if clean_sid.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Geçersiz kaynak oturum kimliği.".to_string(),
+        ));
+    }
+
+    with_db_write(db_path, |conn| {
+        let tx = conn.transaction()?;
+        let source_row: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT COALESCE(title, ''), COALESCE(working_dir, ?2), COALESCE(safety_policy, 'default'), COALESCE(origin, 'web') FROM sessions WHERE id = ?1",
+                params![clean_sid, default_wd],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+
+        let Some((orig_title, orig_wd, orig_policy, orig_origin)) = source_row else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+
+        let base_title = orig_title.trim();
+        let fork_title = if base_title.is_empty() {
+            "[Dal] Yeni Sohbet".to_string()
+        } else if base_title.starts_with("[Dal]") {
+            base_title.to_string()
+        } else {
+            format!("[Dal] {base_title}")
+        };
+
+        tx.execute(
+            "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, ?4, ?5)",
+            params![new_sid, fork_title, orig_wd, orig_policy, orig_origin],
+        )?;
+
+        let rows: Vec<ForkRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT item_type, message_json, summary_text, agent_name, model, usage_json, position FROM session_items WHERE session_id = ?1 ORDER BY position ASC, id ASC",
+            )?;
+            let mapped = stmt
+                .query_map(params![clean_sid], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .flatten()
+                .collect();
+            mapped
+        };
+
+        let take_count = compute_fork_cutoff(&rows, up_to_index, up_to_position);
+        let assistant_turns = count_ui_assistant_turns(&rows[..take_count]);
+
+        let mut copied = 0usize;
+        for (pos, (itype, mjson, stxt, aname, mdl, ujson, _orig_pos)) in
+            rows.into_iter().take(take_count).enumerate()
+        {
+            tx.execute(
+                "INSERT INTO session_items (session_id, item_type, message_json, summary_text, agent_name, model, usage_json, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![new_sid, itype, mjson, stxt, aname, mdl, ujson, pos as i64],
+            )?;
+            copied += 1;
+        }
+        tx.commit()?;
+        Ok((fork_title, copied, assistant_turns))
+    })
+    .map_err(|e| {
+        if e.contains("no rows") || e.contains("QueryReturnedNoRows") {
+            (
+                StatusCode::NOT_FOUND,
+                "Dallandırılacak kaynak sohbet bulunamadı.".to_string(),
+            )
+        } else {
+            (StatusCode::BAD_REQUEST, e)
+        }
+    })
 }
 
 pub(super) async fn api_fork_session(
@@ -417,7 +765,8 @@ pub(super) async fn api_fork_session(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let up_to = body.get("up_to_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let up_to_index = body.get("up_to_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let up_to_position = body.get("up_to_position").and_then(|v| v.as_i64());
     static FORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = FORK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let new_sid = format!("fork-{:x}-{:x}-{:x}", now_ms(), std::process::id(), seq);
@@ -426,89 +775,334 @@ pub(super) async fn api_fork_session(
     let sid_clone = sid.clone();
     let new_sid_clone = new_sid.clone();
 
-    let res = tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
-        if !db_path.exists() {
-            return Err("Oturum veritabanı bulunamadı.".into());
-        }
-        with_db_write(&db_path, |conn| {
-            let (orig_title, orig_wd): (String, String) = conn
-                .query_row(
-                    "SELECT COALESCE(title, ''), COALESCE(working_dir, ?2) FROM sessions WHERE id = ?1",
-                    params![sid_clone, default_wd],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or_else(|_| (String::new(), default_wd.clone()));
-            let base_title = orig_title.trim();
-            let fork_title = if base_title.is_empty() {
-                "[Dal] Yeni Sohbet".to_string()
-            } else if base_title.starts_with("[Dal]") {
-                base_title.to_string()
-            } else {
-                format!("[Dal] {base_title}")
-            };
-            conn.execute(
-                "INSERT INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3)",
-                params![new_sid_clone, fork_title, orig_wd],
-            )?;
-
-            let mut stmt = conn.prepare(
-                "SELECT item_type, message_json, summary_text, agent_name, model, usage_json, position FROM session_items WHERE session_id = ?1 ORDER BY position ASC, id ASC"
-            )?;
-            let rows: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, i64)> = stmt
-                .query_map(params![sid_clone], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-                })?
-                .flatten()
-                .collect();
-
-            let take_count = if up_to >= 0 {
-                // UI'deki mesaj dizini user/assistant gruplamasına göre daha kısa olabileceğinden
-                // en az (up_to + 1) adet user+assistant dönüşünü kapsayacak şekilde kopyala
-                let mut ui_turns: i64 = -1;
-                let mut cutoff = rows.len();
-                for (i, (_, mjson, _, _, _, _, _)) in rows.iter().enumerate() {
-                    let role = mjson
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s.to_string()))
-                        .unwrap_or_default();
-                    if role == "user" || role == "assistant" {
-                        ui_turns += 1;
-                    }
-                    if ui_turns > up_to {
-                        cutoff = i;
-                        break;
-                    }
-                }
-                cutoff
-            } else {
-                rows.len()
-            };
-
-            let mut copied = 0usize;
-            for (pos, (itype, mjson, stxt, aname, mdl, ujson, _orig_pos)) in rows.into_iter().take(take_count).enumerate() {
-                conn.execute(
-                    "INSERT INTO session_items (session_id, item_type, message_json, summary_text, agent_name, model, usage_json, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![new_sid_clone, itype, mjson, stxt, aname, mdl, ujson, pos as i64],
-                )?;
-                copied += 1;
-            }
-            Ok((fork_title, copied))
-        })
+    let res = tokio::task::spawn_blocking(move || {
+        fork_session_in_db(
+            &db_path,
+            &sid_clone,
+            &new_sid_clone,
+            &default_wd,
+            up_to_index,
+            up_to_position,
+        )
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
     .and_then(|r| r);
 
     match res {
-        Ok((title, copied)) => Json(json!({
-            "ok": true,
-            "id": new_sid,
-            "title": title,
-            "copied": copied
-        }))
-        .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Ok((title, copied, assistant_turns)) => {
+            if assistant_turns > 0 {
+                let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut m = load_web_metrics(&state.paths.web_metrics_json);
+                if let Some(src_metrics) = m.get(&sid).cloned() {
+                    let mut forked = json!({
+                        "updated_at_ms": now_ms(),
+                    });
+                    if let Some(turns) = src_metrics.get("turns").and_then(|v| v.as_array()) {
+                        let sliced: Vec<Value> = turns.iter().take(assistant_turns).cloned().collect();
+                        if !sliced.is_empty() {
+                            if let Some(ctx_len) = sliced
+                                .last()
+                                .and_then(|t| t.get("contextLen").or_else(|| t.get("inputTokens")))
+                                .and_then(|v| v.as_i64())
+                            {
+                                forked["context_len"] = json!(ctx_len);
+                            }
+                            forked["turns"] = Value::Array(sliced);
+                        }
+                    }
+                    m.insert(new_sid.clone(), forked);
+                    save_web_metrics(&state.paths.web_metrics_json, &m);
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "id": new_sid,
+                "title": title,
+                "copied": copied,
+                "assistant_turns": assistant_turns
+            }))
+            .into_response()
+        }
+        Err((status, e)) => (status, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_tmp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "minus_sess_del_{}_{}_{}",
+            tag,
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp root");
+        dir
+    }
+
+    #[test]
+    fn session_sandbox_dir_rejects_traversal_and_invalid_ids() {
+        let root = Path::new("C:\\dummy\\root");
+        assert!(session_sandbox_dir(root, "").is_none());
+        assert!(session_sandbox_dir(root, "   ").is_none());
+        assert!(session_sandbox_dir(root, "..").is_none());
+        assert!(session_sandbox_dir(root, "a/b").is_none());
+        assert!(session_sandbox_dir(root, "a\\b").is_none());
+        assert!(session_sandbox_dir(root, "has space").is_none());
+        assert!(session_sandbox_dir(root, "bad\0id").is_none());
+        assert!(session_sandbox_dir(root, &"a".repeat(97)).is_none());
+        let ok = session_sandbox_dir(root, "sess_123-abc").expect("valid id");
+        assert!(ok.ends_with(Path::new("calismalar").join("sohbetler").join("sess_123-abc")));
+    }
+
+    #[test]
+    fn remove_session_sandbox_dir_deletes_nested_and_readonly_files_and_keeps_siblings() {
+        let root = unique_tmp_root("nested_ro");
+        let target = root.join("calismalar").join("sohbetler").join("victim-1");
+        let sibling = root.join("calismalar").join("sohbetler").join("keep-2");
+        let deep = target.join("a").join("b").join("c");
+        fs::create_dir_all(&deep).expect("create deep dir");
+        fs::create_dir_all(&sibling).expect("create sibling dir");
+
+        let normal_file = target.join("note.txt");
+        let ro_file = deep.join("locked.bin");
+        let sibling_file = sibling.join("safe.txt");
+        fs::write(&normal_file, b"hello").expect("write normal");
+        fs::write(&ro_file, b"readonly payload").expect("write ro");
+        fs::write(&sibling_file, b"must survive").expect("write sibling");
+
+        let mut perms = fs::metadata(&ro_file).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).expect("set readonly");
+
+        // Verify dir_stats_recursive counts both files
+        let (cnt, bytes) = dir_stats_recursive(&target);
+        assert_eq!(cnt, 2);
+        assert_eq!(bytes, 5 + 16);
+
+        let removed = remove_session_sandbox_dir(&root, "victim-1").expect("remove should succeed");
+        assert!(removed, "expected directory to be removed");
+        assert!(!target.exists(), "target sandbox dir must not exist");
+        assert!(!normal_file.exists(), "normal file must be gone");
+        assert!(!ro_file.exists(), "readonly file must be gone");
+        assert!(sibling.exists() && sibling_file.exists(), "sibling session must remain untouched");
+
+        // Second removal returns Ok(false) cleanly
+        let removed_again = remove_session_sandbox_dir(&root, "victim-1").expect("idempotent remove");
+        assert!(!removed_again);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_session_sandbox_dir_rejects_invalid_id() {
+        let root = unique_tmp_root("bad_id");
+        let err = remove_session_sandbox_dir(&root, "../escape").unwrap_err();
+        assert!(err.contains("Geçersiz"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_session_generation_runs_removes_only_target_session() {
+        let root = unique_tmp_root("gen_runs");
+        let store = GenerationRunStore::new(&root);
+        let _ = store.enqueue_prompt("victim-1", "q1").expect("enqueue victim");
+        let _ = store.enqueue_prompt("keep-2", "q2").expect("enqueue keep");
+
+        let db_path = root.join("veri").join("chat_generation_runs.db");
+        with_db_write(&db_path, |conn| {
+            conn.execute(
+                "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES ('r1', 'victim-1', 1, 'running', '{}', 100)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES ('r2', 'keep-2', 1, 'running', '{}', 100)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("insert checkpoints");
+
+        cleanup_session_generation_runs(&root, "victim-1");
+
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let victim_q: i64 = conn
+            .query_row("SELECT COUNT(*) FROM prompt_queue WHERE session_id = 'victim-1'", [], |r| r.get(0))
+            .unwrap();
+        let keep_q: i64 = conn
+            .query_row("SELECT COUNT(*) FROM prompt_queue WHERE session_id = 'keep-2'", [], |r| r.get(0))
+            .unwrap();
+        let victim_c: i64 = conn
+            .query_row("SELECT COUNT(*) FROM run_checkpoints WHERE session_id = 'victim-1'", [], |r| r.get(0))
+            .unwrap();
+        let keep_c: i64 = conn
+            .query_row("SELECT COUNT(*) FROM run_checkpoints WHERE session_id = 'keep-2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(victim_q, 0);
+        assert_eq!(keep_q, 1);
+        assert_eq!(victim_c, 0);
+        assert_eq!(keep_c, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn setup_fork_db(root: &Path) -> PathBuf {
+        let db_path = root.join("veri").join("sessions.db");
+        fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir veri");
+        with_db_write(&db_path, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT,
+                    title TEXT,
+                    working_dir TEXT,
+                    input_tokens INTEGER DEFAULT 0,
+                    output_tokens INTEGER DEFAULT 0,
+                    cost REAL DEFAULT 0.0,
+                    starred INTEGER DEFAULT 0,
+                    safety_policy TEXT DEFAULT 'default',
+                    origin TEXT DEFAULT 'web'
+                );
+                CREATE TABLE session_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT,
+                    position INTEGER,
+                    item_type TEXT,
+                    agent_name TEXT,
+                    message_json TEXT,
+                    summary_text TEXT,
+                    model TEXT,
+                    usage_json TEXT
+                );",
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin) VALUES ('src-1', '2026-12-27T00:00:00Z', 'Ana Sohbet', 'C:\\proj', 'strict', 'web')",
+                [],
+            )?;
+            let msgs = [
+                (0, r#"{"role":"user","content":"Soru 1"}"#),
+                (1, r#"{"role":"assistant","content":"","tool_calls":[{"id":"c1"}]}"#),
+                (2, r#"{"role":"tool","tool_call_id":"c1","content":"sonuc 1"}"#),
+                (3, r#"{"role":"assistant","content":"","tool_calls":[{"id":"c2"}]}"#),
+                (4, r#"{"role":"tool","tool_call_id":"c2","content":"sonuc 2"}"#),
+                (5, r#"{"role":"assistant","content":"Final Yanit 1"}"#),
+                (6, r#"{"role":"user","content":"Soru 2"}"#),
+                (7, r#"{"role":"assistant","content":"Final Yanit 2"}"#),
+            ];
+            for (pos, mjson) in msgs {
+                conn.execute(
+                    "INSERT INTO session_items (session_id, position, item_type, message_json) VALUES ('src-1', ?1, 'message', ?2)",
+                    params![pos, mjson],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("setup fork db");
+        db_path
+    }
+
+    #[test]
+    fn fork_session_rejects_missing_source_without_creating_orphan() {
+        let root = unique_tmp_root("fork_missing");
+        let db_path = setup_fork_db(&root);
+        let (status, err) = fork_session_in_db(&db_path, "does-not-exist", "fork-bad", "C:\\def", -1, None)
+            .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(err.contains("bulunamadı"));
+
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE id = 'fork-bad'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0, "kaynak yoksa yetim dal satırı oluşmamalı");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_session_groups_multi_step_tool_loops_matching_ui() {
+        let root = unique_tmp_root("fork_tools");
+        let db_path = setup_fork_db(&root);
+
+        // UI idx 0 = user1 (1 row)
+        let (title0, copied0, turns0) =
+            fork_session_in_db(&db_path, "src-1", "fork-0", "C:\\def", 0, None).unwrap();
+        assert_eq!(title0, "[Dal] Ana Sohbet");
+        assert_eq!(copied0, 1);
+        assert_eq!(turns0, 0);
+
+        // UI idx 1 = user1 + ALL 5 assistant/tool rows (pos 0..=5 -> 6 rows, 1 assistant turn)
+        let (_, copied1, turns1) =
+            fork_session_in_db(&db_path, "src-1", "fork-1", "C:\\def", 1, None).unwrap();
+        assert_eq!(copied1, 6, "tüm tool çağrıları ve sonuçları dahil edilmeli");
+        assert_eq!(turns1, 1);
+
+        // UI idx 2 = user1 + assistant_turn1 + user2 (7 rows, 1 assistant turn)
+        let (_, copied2, turns2) =
+            fork_session_in_db(&db_path, "src-1", "fork-2", "C:\\def", 2, None).unwrap();
+        assert_eq!(copied2, 7);
+        assert_eq!(turns2, 1);
+
+        // UI idx 3 = full conversation (8 rows, 2 assistant turns)
+        let (_, copied3, turns3) =
+            fork_session_in_db(&db_path, "src-1", "fork-3", "C:\\def", 3, None).unwrap();
+        assert_eq!(copied3, 8);
+        assert_eq!(turns3, 2);
+
+        // Verify source session is completely untouched
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let src_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_items WHERE session_id = 'src-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(src_cnt, 8);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_session_by_position_keeps_trailing_tool_results() {
+        let root = unique_tmp_root("fork_pos");
+        let db_path = setup_fork_db(&root);
+
+        // Position 1 is assistant tool_call c1; position 2 is tool result c1.
+        // Forking with up_to_position=1 must include position 2 so c1 isn't orphaned,
+        // and must NOT leak position 3 (next assistant step) or position 6 (next user).
+        let (_, copied, turns) =
+            fork_session_in_db(&db_path, "src-1", "fork-pos", "C:\\def", 99, Some(1)).unwrap();
+        assert_eq!(copied, 3);
+        assert_eq!(turns, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_session_avoids_double_dal_prefix_and_copies_metadata() {
+        let root = unique_tmp_root("fork_meta");
+        let db_path = setup_fork_db(&root);
+
+        let (t1, _, _) =
+            fork_session_in_db(&db_path, "src-1", "fork-a", "C:\\def", -1, None).unwrap();
+        assert_eq!(t1, "[Dal] Ana Sohbet");
+
+        let (t2, _, _) =
+            fork_session_in_db(&db_path, "fork-a", "fork-b", "C:\\def", -1, None).unwrap();
+        assert_eq!(t2, "[Dal] Ana Sohbet", "çift [Dal] öneki oluşmamalı");
+
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let (wd, policy, origin): (String, String, String) = conn
+            .query_row(
+                "SELECT working_dir, safety_policy, origin FROM sessions WHERE id = 'fork-b'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(wd, "C:\\proj");
+        assert_eq!(policy, "strict");
+        assert_eq!(origin, "web");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+
 

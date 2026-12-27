@@ -18,7 +18,7 @@ use std::{
 
 pub fn global_admission() -> &'static Arc<AdmissionController> {
     static CTRL: OnceLock<Arc<AdmissionController>> = OnceLock::new();
-    CTRL.get_or_init(|| AdmissionController::new(2))
+    CTRL.get_or_init(|| AdmissionController::new(4))
 }
 
 pub async fn api_engine_route(

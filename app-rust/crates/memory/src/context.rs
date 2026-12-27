@@ -60,15 +60,26 @@ pub fn build_session_start_context(db_path: &Path) -> String {
 /// Anahtar kelime eşleşmesi (stopword filtreli + tam kelime öncelikli) + önem puanına göre otomatik bağlam üretir.
 pub fn build_auto_context(db_path: &Path, query: &str, limit: usize) -> Vec<Value> {
     const STOPWORDS: &[&str] = &[
-        "bir", "ve", "bu", "için", "icin", "ile", "olan", "var", "nasıl", "nasil",
-        "nedir", "daha", "çok", "cok", "gibi", "ama", "fakat", "the", "and", "for",
-        "with", "that", "this",
+        "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "su", "şunu", "sunu",
+        "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu", "olur", "olsun",
+        "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye",
+        "nerede", "kim", "kimi", "kaç", "kac", "daha", "çok", "cok", "gibi", "kadar",
+        "ama", "fakat", "lakin", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
+        "sen", "ben", "biz", "siz", "senin", "benim", "bizim", "sizin", "dedim", "dedin",
+        "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once", "sonra", "değil",
+        "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim", "aradın", "aradin",
+        "kafan", "gitti", "puan", "puanla", "verirsin", "hakkında", "hakkinda", "ilgili",
+        "bak", "yap", "ver", "gel", "git", "the", "and", "for", "with", "that", "this",
+        "from", "are", "was", "were", "you", "your", "what", "how", "why", "who", "can", "not",
     ];
     let tokens: Vec<String> = normalize_tr_lower(query)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(w))
         .map(|w| w.to_string())
         .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
     let all = list_memories(db_path, "", "", 300);
     let mut scored: Vec<(f64, Value)> = Vec::new();
     for item in all {
@@ -95,11 +106,12 @@ pub fn build_auto_context(db_path: &Path, query: &str, limit: usize) -> Vec<Valu
         for t in &tokens {
             if words.iter().any(|w| *w == t.as_str()) {
                 match_score += 3.0;
-            } else if content.contains(t) || keywords.contains(t) {
+            } else if t.chars().count() >= 4 && (content.contains(t) || keywords.contains(t)) {
                 match_score += 1.5;
             }
         }
-        if tokens.is_empty() || match_score > 0.0 {
+        // En az 1 tam kelime eşleşmesi (3.0) veya 2+ güçlü kök/alt-dize eşleşmesi şartı
+        if match_score >= 3.0 {
             let score = match_score + importance;
             scored.push((score, item));
         }
@@ -157,7 +169,7 @@ pub fn build_prompt_context_hybrid(
                         for (id, content, cat, kw, imp, mtype, blob) in rows.flatten() {
                             let emb = decode_f32_le_bytes(&blob);
                             let sim = cosine_sim_f32(q_vec, &emb);
-                            if sim >= 0.45 {
+                            if sim >= 0.62 {
                                 vec_hits.push((
                                     sim * 4.0 + imp,
                                     json!({

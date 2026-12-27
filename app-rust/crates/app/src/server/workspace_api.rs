@@ -169,64 +169,99 @@ pub(super) async fn api_local_media(
                 .into_response();
         }
     };
-    const MAX_MEDIA_BYTES: u64 = 250 * 1024 * 1024;
+    const MAX_MEDIA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     let Ok(meta) = tokio::fs::metadata(&canon).await else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "dosya bilgisi okunamadı" }))).into_response();
     };
     let total_len = meta.len();
     if total_len > MAX_MEDIA_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "medya 250 MB sınırını aşıyor" }))).into_response();
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "medya 2 GB sınırını aşıyor" }))).into_response();
     }
 
-    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_val.strip_prefix("bytes=") {
-            let mut parts = spec.splitn(2, '-');
-            let start_s = parts.next().unwrap_or("").trim();
-            let end_s = parts.next().unwrap_or("").trim();
-            let start: u64 = start_s.parse().unwrap_or(0);
-            let max_chunk: u64 = 4 * 1024 * 1024;
-            let end: u64 = if end_s.is_empty() {
-                start.saturating_add(max_chunk - 1).min(total_len.saturating_sub(1))
-            } else {
-                end_s.parse::<u64>().unwrap_or(total_len.saturating_sub(1)).min(total_len.saturating_sub(1))
-            };
-            if start < total_len && start <= end {
-                let len = (end - start + 1) as usize;
-                if let Ok(mut f) = tokio::fs::File::open(&canon).await {
-                    if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                        let mut buf = vec![0u8; len];
-                        if f.read_exact(&mut buf).await.is_ok() {
-                            return (
-                                StatusCode::PARTIAL_CONTENT,
-                                [
-                                    (header::CONTENT_TYPE, mime.to_string()),
-                                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                                    (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}")),
-                                    (header::CONTENT_LENGTH, len.to_string()),
-                                    (header::CACHE_CONTROL, "no-cache".to_string()),
-                                ],
-                                buf,
-                            )
-                                .into_response();
+    if total_len > 0 {
+        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_val.strip_prefix("bytes=") {
+                let first_range = spec.split(',').next().unwrap_or("").trim();
+                let mut parts = first_range.splitn(2, '-');
+                let start_s = parts.next().unwrap_or("").trim();
+                let end_s = parts.next().unwrap_or("").trim();
+                let parsed_start: Option<u64> = if start_s.is_empty() {
+                    None
+                } else {
+                    start_s.parse().ok()
+                };
+                if let Some(start) = parsed_start {
+                    let max_chunk: u64 = 4 * 1024 * 1024;
+                    let max_end = start
+                        .saturating_add(max_chunk - 1)
+                        .min(total_len.saturating_sub(1));
+                    let end: u64 = if end_s.is_empty() {
+                        max_end
+                    } else if let Ok(req_end) = end_s.parse::<u64>() {
+                        req_end.min(max_end)
+                    } else {
+                        max_end
+                    };
+                    if start < total_len && start <= end {
+                        let len = (end - start + 1) as usize;
+                        if let Ok(mut f) = tokio::fs::File::open(&canon).await {
+                            if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                                let mut buf = vec![0u8; len];
+                                if f.read_exact(&mut buf).await.is_ok() {
+                                    return (
+                                        StatusCode::PARTIAL_CONTENT,
+                                        [
+                                            (header::CONTENT_TYPE, mime.to_string()),
+                                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                                            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}")),
+                                            (header::CONTENT_LENGTH, len.to_string()),
+                                            (header::CACHE_CONTROL, "no-cache".to_string()),
+                                        ],
+                                        buf,
+                                    )
+                                        .into_response();
+                                }
+                            }
                         }
+                    } else if start >= total_len {
+                        return (
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
+                        )
+                            .into_response();
                     }
                 }
             }
         }
     }
 
-    match tokio::fs::read(&canon).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mime.to_string()),
-                (header::ACCEPT_RANGES, "bytes".to_string()),
-                (header::CONTENT_DISPOSITION, "inline".to_string()),
-                (header::CACHE_CONTROL, "no-cache".to_string()),
-            ],
-            bytes,
-        )
-            .into_response(),
+    match tokio::fs::File::open(&canon).await {
+        Ok(file) => {
+            let stream = futures_util::stream::unfold(Some(file), |state| async move {
+                let mut f = state?;
+                let mut buf = vec![0u8; 256 * 1024];
+                match f.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), Some(f)))
+                    }
+                    Err(e) => Some((Err(e), None)),
+                }
+            });
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime.to_string()),
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                    (header::CONTENT_LENGTH, total_len.to_string()),
+                    (header::CONTENT_DISPOSITION, "inline".to_string()),
+                    (header::CACHE_CONTROL, "no-cache".to_string()),
+                ],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("medya okunamadı: {e}") })),
@@ -260,11 +295,15 @@ pub(super) async fn api_reveal_file(
     let clean_win = display.strip_prefix(r"\\?\").unwrap_or(&display).to_string();
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("explorer.exe");
         if canon.is_dir() {
             cmd.arg(&clean_win);
         } else {
-            cmd.arg(format!("/select,\"{clean_win}\""));
+            // Rust'un Command::arg'ı iç tırnakları \" olarak kaçırdığı için explorer.exe /select, bozulur;
+            // raw_arg doğrudan Windows'un beklediği /select,"C:\yol\dosya.glb" sözdizimini iletir.
+            let safe_win = clean_win.replace('"', "");
+            cmd.raw_arg(format!("/select,\"{safe_win}\""));
         }
         match cmd.spawn() {
             Ok(_) => return Json(json!({ "ok": true, "path": clean_win })).into_response(),
@@ -284,19 +323,26 @@ pub(super) async fn api_upload_drop(
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "content_base64 boş" }))).into_response();
     }
     let b64_clean = b64_raw.split_once(',').map(|(_, d)| d).unwrap_or(b64_raw);
+    if b64_clean.len() > 140 * 1024 * 1024 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "ok": false, "error": "dosya 100 MB sınırını aşıyor" }))).into_response();
+    }
     let Ok(bytes) = crate::v4::extras::decode_base64_simple(b64_clean) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "geçersiz base64" }))).into_response();
     };
     if bytes.len() > 100 * 1024 * 1024 {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "ok": false, "error": "dosya 100 MB sınırını aşıyor" }))).into_response();
     }
-    let safe_name: String = std::path::Path::new(raw_name)
+    let mut safe_name: String = std::path::Path::new(raw_name)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("dosya.bin")
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .take(120)
         .collect();
+    if safe_name.trim_matches('.').is_empty() {
+        safe_name = "dosya.bin".to_string();
+    }
     let drop_dir = std::env::temp_dir().join("minus").join("drops");
     if let Err(e) = std::fs::create_dir_all(&drop_dir) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response();

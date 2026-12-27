@@ -152,21 +152,25 @@ export default function V4ResearchTab({ toast, refreshTick }) {
     <div className="space-y-4">
       {/* Row 1: Deep Research + Past Runs */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Panel className="lg:col-span-7 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Search className="w-4 h-4 text-[var(--accent-text)]" />
-              <h3 className="text-xs font-semibold">Derin Araştırma (Deep Research)</h3>
+        <Panel className="lg:col-span-7 p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+                <Search className="w-4 h-4 text-[var(--accent-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                Derin Araştırma (Deep Research)
+              </h3>
             </div>
-            <Badge tone="accent">SSRF Korumalı</Badge>
+            <Badge tone="accent" className="shrink-0">SSRF Korumalı</Badge>
           </div>
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <FieldLabel>Araştırma Konusu / Sorgu</FieldLabel>
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Ör: Rust Axum SSE streaming en iyi pratikler"
-              className="w-full ui-input text-xs"
+              className="w-full ui-input !h-9 !rounded-xl text-xs"
             />
             <FieldLabel>Kaynak URL'ler (isteğe bağlı, her satıra bir URL)</FieldLabel>
             <textarea
@@ -174,21 +178,27 @@ export default function V4ResearchTab({ toast, refreshTick }) {
               value={urlsText}
               onChange={(e) => setUrlsText(e.target.value)}
               placeholder="https://docs.rs/axum/latest/axum/"
-              className="w-full ui-input font-mono text-[11px] resize-y"
+              className="w-full ui-input !rounded-xl font-mono text-[11px] resize-y"
             />
             <div className="flex justify-end">
-              <Button size="sm" variant="primary" disabled={busy.research} onClick={runResearch}>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={busy.research}
+                onClick={runResearch}
+                className="!h-9 !rounded-xl"
+              >
                 <Play className="w-3 h-3 fill-current" />
                 {busy.research ? "Araştırılıyor…" : "Araştırmayı Başlat"}
               </Button>
             </div>
           </div>
           {researchOut && (
-            <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-2">
+            <div className="p-3.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-2">
               {typeof researchOut === "object" && Array.isArray(researchOut.citations) && researchOut.citations.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pb-1.5 border-b border-[var(--border-subtle)]">
+                <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-[var(--border-subtle)]">
                   {researchOut.citations.map((c, idx) => (
-                    <Badge key={idx} tone={c.ok ? "info" : "danger"}>
+                    <Badge key={idx} tone={c.ok ? "info" : "danger"} className="tabular">
                       [{c.index ?? idx + 1}] {c.ok ? `${c.chars ?? 0} kar.` : "hata"}
                     </Badge>
                   ))}
@@ -203,17 +213,27 @@ export default function V4ResearchTab({ toast, refreshTick }) {
           )}
         </Panel>
 
-        <Panel className="lg:col-span-5 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Clock className="w-4 h-4 text-[var(--text-muted)]" />
-              <h3 className="text-xs font-semibold">Geçmiş Araştırmalar ({runs.length})</h3>
+        <Panel className="lg:col-span-5 p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
+                <Clock className="w-4 h-4 text-[var(--text-secondary)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
+                Geçmiş Araştırmalar ({runs.length})
+              </h3>
             </div>
-            <Button size="xs" variant="ghost" onClick={loadRuns}>
-              <RefreshCw className="w-3 h-3" />
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={loadRuns}
+              className="!h-8 !w-8 !p-0 !rounded-xl shrink-0"
+              title="Yenile"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
             </Button>
           </div>
-          <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
+          <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
             {runs.length === 0 ? (
               <div className="p-5 text-center text-[11px] text-[var(--text-muted)] rounded-xl border border-dashed border-[var(--border)]">
                 Henüz kayıtlı derin araştırma koşusu yok.
@@ -226,10 +246,10 @@ export default function V4ResearchTab({ toast, refreshTick }) {
                     key={run.id || idx}
                     type="button"
                     onClick={() => setResearchOut(run)}
-                    className="w-full text-left p-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] transition cursor-pointer"
+                    className="w-full text-left px-3 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] transition cursor-pointer"
                   >
                     <div className="text-[11.5px] font-medium truncate">{run.query || run.title || `Koşu #${idx + 1}`}</div>
-                    <div className="text-[10px] font-mono text-[var(--text-muted)] mt-0.5 flex items-center justify-between">
+                    <div className="text-[10px] font-mono tabular text-[var(--text-muted)] mt-0.5 flex items-center justify-between">
                       <span>{run.status || "tamamlandı"}</span>
                       <span>{citCount} kaynak</span>
                     </div>
@@ -243,25 +263,41 @@ export default function V4ResearchTab({ toast, refreshTick }) {
 
       {/* Row 2: CDP Browser Control + YouTube Transcript */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Panel className="lg:col-span-7 p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Globe className="w-4 h-4 text-[var(--info-text)]" />
-              <h3 className="text-xs font-semibold">CDP Tarayıcı Otomasyonu</h3>
+        <Panel className="lg:col-span-7 p-4 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
+                <Globe className="w-4 h-4 text-[var(--info-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                CDP Tarayıcı Otomasyonu
+              </h3>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               <input
                 value={cdpPort}
                 onChange={(e) => setCdpPort(e.target.value)}
-                className="w-16 ui-input font-mono text-[11px] text-center"
+                className="w-16 ui-input !h-8 !py-0 !rounded-xl font-mono text-[11px] text-center tabular"
                 title="CDP Port"
               />
-              <Button size="xs" variant="primary" disabled={busy.cdpStart} onClick={startCdp}>
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={busy.cdpStart}
+                onClick={startCdp}
+                className="!h-8 !rounded-xl"
+              >
                 <Play className="w-3 h-3 fill-current" />
                 Başlat
               </Button>
-              <Button size="xs" variant="secondary" disabled={busy.tabs} onClick={() => loadTabs(false)}>
-                <RefreshCw className={`w-3 h-3 ${busy.tabs ? "animate-spin" : ""}`} />
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={busy.tabs}
+                onClick={() => loadTabs(false)}
+                className="!h-8 !rounded-xl"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${busy.tabs ? "animate-spin" : ""}`} />
                 Sekmeler
               </Button>
             </div>
@@ -272,15 +308,21 @@ export default function V4ResearchTab({ toast, refreshTick }) {
               value={openUrl}
               onChange={(e) => setOpenUrl(e.target.value)}
               placeholder="https://..."
-              className="flex-1 ui-input font-mono text-xs"
+              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl font-mono text-xs"
             />
-            <Button size="sm" variant="secondary" disabled={busy.cdpOpen} onClick={openCdpTab}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy.cdpOpen}
+              onClick={openCdpTab}
+              className="!h-9 !rounded-xl shrink-0"
+            >
               <ExternalLink className="w-3.5 h-3.5" />
               Sekme Aç
             </Button>
           </div>
 
-          <div className="rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] p-2.5 space-y-1.5 max-h-40 overflow-y-auto">
+          <div className="rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] p-3 space-y-1.5 max-h-40 overflow-y-auto">
             {tabs.length === 0 ? (
               <div className="text-[11px] text-[var(--text-muted)] text-center py-2">
                 {cdpStatus || "Açık CDP sekmesi bulunamadı."}
@@ -289,7 +331,7 @@ export default function V4ResearchTab({ toast, refreshTick }) {
               tabs.map((t, i) => (
                 <div
                   key={t.id || i}
-                  className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[var(--bg-surface)] text-[11px]"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] text-[11px]"
                 >
                   <span className="font-medium truncate">{t.title || "Sekme"}</span>
                   <span className="font-mono text-[10px] text-[var(--text-muted)] truncate max-w-[220px]">
@@ -301,11 +343,15 @@ export default function V4ResearchTab({ toast, refreshTick }) {
           </div>
         </Panel>
 
-        <Panel className="lg:col-span-5 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Youtube className="w-4 h-4 text-[var(--danger-text)]" />
-              <h3 className="text-xs font-semibold">YouTube Transkript</h3>
+        <Panel className="lg:col-span-5 p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] flex items-center justify-center shrink-0">
+                <Youtube className="w-4 h-4 text-[var(--danger-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                YouTube Transkript
+              </h3>
             </div>
             {ytOut && (
               <Button
@@ -318,8 +364,9 @@ export default function V4ResearchTab({ toast, refreshTick }) {
                   clearTimeout(copyTimerRef.current);
                   copyTimerRef.current = setTimeout(() => setCopiedYt(false), 1500);
                 }}
+                className="!h-8 !rounded-xl shrink-0"
               >
-                {copiedYt ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedYt ? <Check className="w-3.5 h-3.5 text-[var(--success-text)]" /> : <Copy className="w-3.5 h-3.5" />}
                 Kopyala
               </Button>
             )}
@@ -330,13 +377,23 @@ export default function V4ResearchTab({ toast, refreshTick }) {
               onChange={(e) => setYtUrl(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && !busy.yt) fetchYt(); }}
               placeholder="https://www.youtube.com/watch?v=..."
-              className="flex-1 ui-input font-mono text-xs"
+              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl font-mono text-xs"
             />
-            <Button size="sm" variant="primary" disabled={busy.yt} onClick={fetchYt}>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy.yt}
+              onClick={fetchYt}
+              className="!h-9 !rounded-xl shrink-0"
+            >
               {busy.yt ? "…" : "Çek"}
             </Button>
           </div>
-          <pre className="p-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] font-mono text-[10.5px] min-h-[110px] max-h-40 overflow-y-auto whitespace-pre-wrap">
+          <pre
+            className={`p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] font-mono text-[10.5px] min-h-[110px] max-h-40 overflow-y-auto whitespace-pre-wrap ${
+              ytOut ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+            }`}
+          >
             {ytOut || "Video bağlantısı girildiğinde altyazı/transkript burada görünür."}
           </pre>
         </Panel>

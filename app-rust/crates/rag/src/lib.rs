@@ -117,6 +117,7 @@ impl RagStore {
         let Ok(conn) = open_sqlite_ro(&self.db_path) else {
             return Vec::new();
         };
+        let fetch_limit = (limit.saturating_mul(3)).max(limit) as i64;
         let Ok(mut stmt) = conn.prepare(
             "SELECT d.path, c.chunk_index, c.content, -bm25(chunks_fts) AS score, d.source_kind
              FROM chunks_fts
@@ -128,7 +129,7 @@ impl RagStore {
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |r| {
+        let Ok(rows) = stmt.query_map(params![fts_query, fetch_limit], |r| {
             Ok(RagHit {
                 doc_path: r.get(0)?,
                 chunk_index: r.get(1)?,
@@ -139,7 +140,62 @@ impl RagStore {
         }) else {
             return Vec::new();
         };
-        rows.flatten().collect()
+        rows.flatten()
+            .filter(|h| {
+                if h.source_kind == "file" {
+                    let p = Path::new(&h.doc_path);
+                    if p.is_absolute() && !p.exists() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Diskten silinmiş veya taşınmış mutlak dosya yollarına ait ölü RAG belgelerini ve sync_roots kayıtlarını temizler.
+    pub fn prune_missing_files(&self) -> usize {
+        if !self.db_path.exists() {
+            return 0;
+        }
+        with_db_write(&self.db_path, |conn| {
+            let mut dead_doc_ids: Vec<i64> = Vec::new();
+            if let Ok(mut st) = conn.prepare("SELECT id, path FROM documents WHERE source_kind = 'file'") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                    for (id, path) in rows.flatten() {
+                        let p = Path::new(&path);
+                        if p.is_absolute() && !p.exists() {
+                            dead_doc_ids.push(id);
+                        }
+                    }
+                }
+            }
+            for id in &dead_doc_ids {
+                let _ = conn.execute(
+                    "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = ?1)",
+                    params![id],
+                );
+                let _ = conn.execute("DELETE FROM chunks WHERE doc_id = ?1", params![id]);
+                let _ = conn.execute("DELETE FROM documents WHERE id = ?1", params![id]);
+            }
+            let mut dead_roots: Vec<String> = Vec::new();
+            if let Ok(mut st) = conn.prepare("SELECT path FROM sync_roots") {
+                if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                    for rp in rows.flatten() {
+                        let p = Path::new(&rp);
+                        if p.is_absolute() && !p.exists() {
+                            dead_roots.push(rp);
+                        }
+                    }
+                }
+            }
+            for rp in dead_roots {
+                let _ = conn.execute("DELETE FROM sync_roots WHERE path = ?1", params![rp]);
+            }
+            Ok(dead_doc_ids.len())
+        })
+        .unwrap_or(0)
     }
     /// Belgeyi chunk'lara böler, vektörlerini üretir ve `rag.db` içine artımlı kaydeder.
     pub fn ingest_text(
@@ -388,12 +444,14 @@ impl RagStore {
             )?;
             Ok(())
         });
+        let pruned = self.prune_missing_files();
 
         Ok(json!({
             "ok": true,
             "root": root.to_string_lossy(),
             "files_scanned": files_scanned,
-            "chunks_added": chunks_added
+            "chunks_added": chunks_added,
+            "pruned_missing": pruned
         }))
     }
 
@@ -462,12 +520,14 @@ impl RagStore {
             )?;
             Ok(())
         });
+        let pruned = self.prune_missing_files();
 
         Ok(json!({
             "ok": true,
             "root": root.to_string_lossy(),
             "files_scanned": files_scanned,
             "chunks_added": chunks_added,
+            "pruned_missing": pruned,
             "embedding_mode": last_mode
         }))
     }

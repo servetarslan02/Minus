@@ -1,20 +1,15 @@
-import V4AudioPipelineCard from "./V4AudioPipelineCard.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Mic,
-  Volume2,
-  Play,
-  Square,
   Users,
   BookMarked,
   Code2,
   Plus,
   Copy,
   Check,
-  RefreshCw,
 } from "lucide-react";
 import { api } from "../../api.js";
-import { Panel, Badge, Button, FieldLabel, StatusDot } from "../ui.jsx";
+import { Panel, Badge, Button } from "../ui.jsx";
+import V4AudioPipelineCard from "./V4AudioPipelineCard.jsx";
 
 export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
   const [audioStatus, setAudioStatus] = useState({ whisper_running: false, tts_running: false });
@@ -187,26 +182,30 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
 
       {/* Row 2: Characters & Prompt Templates */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Panel className="p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Users className="w-4 h-4 text-[var(--info-text)]" />
-              <h3 className="text-xs font-semibold">Karakter Kartları ({characters.length})</h3>
+        <Panel className="p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 text-[var(--info-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
+                Karakter Kartları ({characters.length})
+              </h3>
             </div>
           </div>
-          <div className="space-y-2">
-            <div className="grid grid-cols-2 gap-2">
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
               <input
                 value={charForm.name}
                 onChange={(e) => setCharForm({ ...charForm, name: e.target.value })}
                 placeholder="Karakter adı"
-                className="ui-input text-xs"
+                className="ui-input !h-9 !rounded-xl text-xs"
               />
               <input
                 value={charForm.tags}
                 onChange={(e) => setCharForm({ ...charForm, tags: e.target.value })}
                 placeholder="Etiketler (ör. kod, türkçe)"
-                className="ui-input text-xs"
+                className="ui-input !h-9 !rounded-xl text-xs"
               />
             </div>
             <textarea
@@ -214,11 +213,17 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
               value={charForm.system_prompt}
               onChange={(e) => setCharForm({ ...charForm, system_prompt: e.target.value })}
               placeholder="Sistem talimatı (persona)…"
-              className="w-full ui-input text-xs resize-y"
+              className="w-full ui-input !rounded-xl text-xs resize-y"
             />
             <div className="flex justify-end">
-              <Button size="xs" variant="primary" disabled={busy.char} onClick={saveCharacter}>
-                <Plus className="w-3 h-3" />
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={busy.char}
+                onClick={saveCharacter}
+                className="!h-8 !rounded-xl"
+              >
+                <Plus className="w-3.5 h-3.5" />
                 Karakter Kaydet
               </Button>
             </div>
@@ -232,7 +237,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
               characters.map((c, i) => (
                 <div
                   key={c.id || i}
-                  className="flex items-start justify-between gap-2 p-2 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)]"
+                  className="flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
@@ -253,12 +258,12 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
                       clearTimeout(copyTimerRef.current);
                       copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
                     }}
-                    className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
+                    className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition"
                   >
                     {copiedTpl === `char_${c.id || i}` ? (
-                      <Check className="w-3 h-3 text-[var(--success-text)]" />
+                      <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
                     ) : (
-                      <Copy className="w-3 h-3" />
+                      <Copy className="w-3.5 h-3.5" />
                     )}
                   </button>
                 </div>
@@ -267,26 +272,30 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
           </div>
         </Panel>
 
-        <Panel className="p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <BookMarked className="w-4 h-4 text-[var(--warning-text)]" />
-              <h3 className="text-xs font-semibold">Prompt Şablon Kütüphanesi ({templates.length})</h3>
+        <Panel className="p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 min-h-[32px]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--warning-soft)] border border-[var(--warning-border)] flex items-center justify-center shrink-0">
+                <BookMarked className="w-4 h-4 text-[var(--warning-text)]" />
+              </span>
+              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
+                Prompt Şablon Kütüphanesi ({templates.length})
+              </h3>
             </div>
           </div>
-          <div className="space-y-2">
-            <div className="grid grid-cols-3 gap-2">
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-3 gap-2.5">
               <input
                 value={tplForm.title}
                 onChange={(e) => setTplForm({ ...tplForm, title: e.target.value })}
                 placeholder="Şablon başlığı"
-                className="col-span-2 ui-input text-xs"
+                className="col-span-2 ui-input !h-9 !rounded-xl text-xs"
               />
               <input
                 value={tplForm.category}
                 onChange={(e) => setTplForm({ ...tplForm, category: e.target.value })}
                 placeholder="Kategori"
-                className="ui-input text-xs"
+                className="ui-input !h-9 !rounded-xl text-xs"
               />
             </div>
             <textarea
@@ -294,11 +303,17 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
               value={tplForm.content}
               onChange={(e) => setTplForm({ ...tplForm, content: e.target.value })}
               placeholder="Şablon içeriği…"
-              className="w-full ui-input text-xs resize-y"
+              className="w-full ui-input !rounded-xl text-xs resize-y"
             />
             <div className="flex justify-end">
-              <Button size="xs" variant="primary" disabled={busy.tpl} onClick={saveTemplate}>
-                <Plus className="w-3 h-3" />
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={busy.tpl}
+                onClick={saveTemplate}
+                className="!h-8 !rounded-xl"
+              >
+                <Plus className="w-3.5 h-3.5" />
                 Şablon Ekle
               </Button>
             </div>
@@ -312,7 +327,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
               templates.map((t, i) => (
                 <div
                   key={t.id || i}
-                  className="flex items-start justify-between gap-2 p-2 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)]"
+                  className="flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
@@ -332,12 +347,12 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
                       clearTimeout(copyTimerRef.current);
                       copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
                     }}
-                    className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
+                    className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition"
                   >
                     {copiedTpl === (t.id || i) ? (
-                      <Check className="w-3 h-3 text-[var(--success-text)]" />
+                      <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
                     ) : (
-                      <Copy className="w-3 h-3" />
+                      <Copy className="w-3.5 h-3.5" />
                     )}
                   </button>
                 </div>
@@ -348,26 +363,29 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
       </div>
 
       {/* Row 3: Live Sandboxed Canvas */}
-      <Panel className="p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Code2 className="w-4 h-4 text-[var(--accent-text)]" />
-            <h3 className="text-xs font-semibold">Canlı İzole Canvas Önizleme</h3>
+      <Panel className="p-4 space-y-3.5">
+        <div className="flex items-center justify-between gap-2 min-h-[32px]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+              <Code2 className="w-4 h-4 text-[var(--accent-text)]" />
+            </span>
+            <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
+              Canlı İzole Canvas Önizleme
+            </h3>
           </div>
-          <Badge tone="neutral">sandbox="allow-scripts"</Badge>
+          <Badge tone="neutral" className="shrink-0">sandbox="allow-scripts"</Badge>
         </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <textarea
-            rows={7}
             value={canvasHtml}
             onChange={(e) => setCanvasHtml(e.target.value)}
-            className="w-full font-mono text-[11px] bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3 outline-none focus:border-[var(--accent-border)] resize-y"
+            className="w-full h-[200px] font-mono text-[11px] bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 outline-none focus:border-[var(--accent-border)] resize-none"
           />
           <iframe
             title="Minus Canlı Canvas"
             sandbox="allow-scripts"
             srcDoc={canvasHtml}
-            className="w-full h-[180px] rounded-xl border border-[var(--border)] bg-white"
+            className="w-full h-[200px] rounded-xl border border-[var(--border)] bg-[var(--bg-code)]"
           />
         </div>
       </Panel>

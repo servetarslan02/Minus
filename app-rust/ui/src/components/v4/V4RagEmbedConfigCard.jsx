@@ -1,4 +1,5 @@
 import React from "react";
+import { Cpu } from "lucide-react";
 import { Badge, Button, FieldLabel, Panel } from "../ui.jsx";
 
 export default function V4RagEmbedConfigCard({
@@ -10,10 +11,15 @@ export default function V4RagEmbedConfigCard({
   testEmbedCfg,
   saveEmbedCfg,
 }) {
+  const isCloud = embedCfg.provider === "cloud";
   return (
-    <Panel className="p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Panel className="p-4 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
         <div className="flex flex-wrap items-center gap-2">
+          <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
+            <Cpu className="w-4 h-4 text-[var(--accent-text)]" />
+          </span>
+          <h3 className="text-xs font-semibold text-[var(--text-primary)]">Embedding Kaynağı</h3>
           <Badge
             tone={
               ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
@@ -35,26 +41,37 @@ export default function V4RagEmbedConfigCard({
               ? "Yerel GGUF (:18084)"
               : "Devre Dışı (Hafif FTS5)"}
           </Badge>
-          <Badge tone={embedCfg.gemini_env_keys_count > 0 ? "success" : "neutral"}>
+          <Badge tone={embedCfg.gemini_env_keys_count > 0 ? "success" : "neutral"} className="tabular">
             Gemini: {embedCfg.gemini_env_keys_count} anahtar
           </Badge>
           <Badge tone={embedCfg.cloudflare_env_ready ? "success" : "neutral"}>
             Cloudflare: {embedCfg.cloudflare_env_ready ? "Hazır" : "Yok"}
           </Badge>
-          <h3 className="text-xs font-semibold">Embedding Kaynağı</h3>
         </div>
-        <div className="flex items-center gap-1.5">
-          <Button size="xs" variant="secondary" disabled={busy.embedTest} onClick={testEmbedCfg}>
+        <div className="flex items-center gap-2 shrink-0">
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={busy.embedTest}
+            onClick={testEmbedCfg}
+            className="!h-8 !rounded-xl"
+          >
             {busy.embedTest ? "Test Ediliyor…" : "Test Et"}
           </Button>
-          <Button size="xs" variant="primary" disabled={busy.embedCfg} onClick={saveEmbedCfg}>
+          <Button
+            size="xs"
+            variant="primary"
+            disabled={busy.embedCfg}
+            onClick={saveEmbedCfg}
+            className="!h-8 !rounded-xl"
+          >
             Ayarları Kaydet
           </Button>
         </div>
       </div>
 
       {embedTest && (
-        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono px-2.5 py-1.5 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)]">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
           <Badge tone={embedTest.gemini?.ok ? "success" : "danger"}>
             Gemini: {embedTest.gemini?.ok ? `${embedTest.gemini.dim}d · ${embedTest.gemini.latency_ms}ms · #${embedTest.gemini.key_index_used}/${embedTest.gemini.keys_found}` : (embedTest.gemini?.error || "Hata")}
           </Badge>
@@ -65,13 +82,13 @@ export default function V4RagEmbedConfigCard({
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
-        <div className="md:col-span-4">
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+        <div className={isCloud ? "md:col-span-3" : "md:col-span-4"}>
           <FieldLabel>Sağlayıcı Modu</FieldLabel>
           <select
             value={embedCfg.provider}
             onChange={(e) => setEmbedCfg((p) => ({ ...p, provider: e.target.value }))}
-            className="w-full ui-input text-xs"
+            className="w-full ui-input !h-9 !rounded-xl text-xs"
           >
             <option value="auto">Otomatik Bulut · Gemini + Cloudflare (Önerilen)</option>
             <option value="gemini">Yalnızca Gemini (gemini-embedding-001)</option>
@@ -89,7 +106,7 @@ export default function V4RagEmbedConfigCard({
               value={embedCfg.model}
               onChange={(e) => setEmbedCfg((p) => ({ ...p, model: e.target.value }))}
               placeholder="gemini-embedding-001"
-              className="w-full ui-input font-mono text-xs"
+              className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
             />
           </div>
         )}
@@ -101,12 +118,12 @@ export default function V4RagEmbedConfigCard({
               value={embedCfg.cf_model}
               onChange={(e) => setEmbedCfg((p) => ({ ...p, cf_model: e.target.value }))}
               placeholder="@cf/baai/bge-m3"
-              className="w-full ui-input font-mono text-xs"
+              className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
             />
           </div>
         )}
 
-        {embedCfg.provider === "cloud" && (
+        {isCloud && (
           <>
             <div className="md:col-span-4">
               <FieldLabel>API Endpoint URL</FieldLabel>
@@ -114,7 +131,7 @@ export default function V4RagEmbedConfigCard({
                 value={embedCfg.api_url}
                 onChange={(e) => setEmbedCfg((p) => ({ ...p, api_url: e.target.value }))}
                 placeholder="https://.../v1/embeddings"
-                className="w-full ui-input font-mono text-xs"
+                className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
             <div className="md:col-span-2">
@@ -123,7 +140,7 @@ export default function V4RagEmbedConfigCard({
                 value={embedCfg.model}
                 onChange={(e) => setEmbedCfg((p) => ({ ...p, model: e.target.value }))}
                 placeholder="gemini-embedding-001"
-                className="w-full ui-input font-mono text-xs"
+                className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
             <div className="md:col-span-3">
@@ -135,7 +152,7 @@ export default function V4RagEmbedConfigCard({
                 value={embedCfg.api_key}
                 onChange={(e) => setEmbedCfg((p) => ({ ...p, api_key: e.target.value }))}
                 placeholder={embedCfg.has_api_key ? "Değiştirmek için yazın…" : "API key yapıştırın"}
-                className="w-full ui-input font-mono text-xs"
+                className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
             <div className="md:col-span-12 flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -161,7 +178,7 @@ export default function V4RagEmbedConfigCard({
                   key={pr.label}
                   type="button"
                   onClick={() => setEmbedCfg((p) => ({ ...p, api_url: pr.url, model: pr.model }))}
-                  className="px-2 py-0.5 rounded-md border border-[var(--border)] bg-[var(--bg-code)] hover:border-[var(--accent-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+                  className="h-7 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-code)] hover:border-[var(--accent-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
                 >
                   {pr.label}
                 </button>

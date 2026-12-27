@@ -137,7 +137,7 @@ impl AppPaths {
         let strata_port = env::var("JARVIS_STRATA_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(47831);
+            .unwrap_or(18500);
         let strata_engine_port = env::var("JARVIS_STRATA_ENGINE_PORT")
             .ok()
             .and_then(|v| v.parse().ok())

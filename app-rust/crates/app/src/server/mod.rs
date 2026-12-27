@@ -15,13 +15,16 @@ use axum::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use minus_agent::{
-    clear_old_tool_results, dynamic_offload_limits, estimate_messages_tokens, estimate_tokens,
-    extract_healed_tool_calls, generate_summary_via_llm, hard_clamp_context, heal_tool_arguments,
-    is_context_overflow_error, is_read_only_tool, load_instruction_files,
-    micro_compact_tool_results, needs_compaction, offload_large_tool_output, pipe_job_response,
-    send_llama_chat_stream, start_agent_api, start_llama_server, stop_agent_api, stop_llama_server,
-    trim_head_tail, AppState, GenerationRunStore, LiveMetrics, PrefixStablePrompt, RepetitionGuard,
-    StreamJob, StreamJobInner, ThinkingStreamSplitter,
+    adopt_strata_model_profile, apply_strata_update, check_strata_updates,
+    clear_old_tool_results, delete_strata_profile, dynamic_offload_limits, estimate_messages_tokens, estimate_tokens,
+    extract_healed_tool_calls, find_strata_config_for_model, find_strata_runtime,
+    generate_summary_via_llm, hard_clamp_context, heal_tool_arguments, is_context_overflow_error,
+    is_read_only_tool, is_strata_managed_by_minus, list_strata_native_configs, load_instruction_files,
+    needs_compaction, offload_large_tool_output, pipe_job_response, rollback_strata_engine,
+    scan_strata_model_path, send_llama_chat_stream, start_agent_api, start_llama_server,
+    start_strata_server, stop_agent_api, stop_llama_server, stop_strata_server, trim_head_tail,
+    update_strata_native_config, AppState, GenerationRunStore, LiveMetrics, PrefixStablePrompt,
+    RepetitionGuard, StreamJob, StreamJobInner, ThinkingStreamSplitter,
 };
 use minus_engine::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
 use minus_rag::{
@@ -160,8 +163,10 @@ pub fn start_backend_thread() -> String {
             let supervisor = ProcessSupervisor::new();
             if let Ok(mut skg) = crate::v4::system::global_self_kill_guard().lock() {
                 for port in [paths.llama_port, paths.strata_port] {
-                    if let Some(pid) = minus_core::find_blocking_pid_windows(port) {
-                        skg.protect_pid(pid);
+                    if port_open(port) {
+                        if let Some(pid) = minus_core::find_blocking_pid_windows(port) {
+                            skg.protect_pid(pid);
+                        }
                     }
                 }
             }
@@ -178,14 +183,14 @@ pub fn start_backend_thread() -> String {
                 let _ = with_db_write(&paths.arac_index_db, |c| {
                     let _ = c.execute("DELETE FROM araclar WHERE ns = 'ekran'", []);
                     for (ad, baslik, aciklama) in [
-                        ("proje_analiz", "Proje Analizi", "Çalışma klasörünü tarayıp teknoloji yığını, manifest ve dosya dağılımını çıkarır."),
-                        ("ast_ara", "AST Kod Arama", "ast-grep.exe ile yapısal AST kod araması yapar (pattern, lang, path)."),
-                        ("beceri_olustur", "Beceri Oluştur", "data/beceriler altında sürümlü SKILL.md becerisi oluşturur/günceller."),
-                        ("masaustu_kontrol", "Masaüstü Kontrolü", "Terminator Rust MCP ile Windows uygulamalarını ve UI öğelerini kontrol eder."),
-                        ("tarayici_kontrol", "Canlı Tarayıcı Kontrolü", "Sağdaki 60 FPS canlı WebView2 tarayıcıyı ref numaralarıyla kontrol eder."),
+                        ("analyze_project", "Project Analysis", "Scans the workspace to detect tech stack, manifests, and file distribution."),
+                        ("ast_search", "AST Code Search", "Performs structural AST code search via ast-grep.exe (pattern, lang, path)."),
+                        ("create_skill", "Create Skill", "Creates or updates a versioned SKILL.md skill under data/beceriler."),
+                        ("desktop_control", "Desktop Control", "Controls Windows applications and UI elements via Terminator Rust MCP."),
+                        ("browser_control", "Live Browser Control", "Controls the side 60 FPS live WebView2 browser using numbered refs."),
                     ] {
                         let _ = c.execute(
-                            "INSERT OR IGNORE INTO araclar (ns, ad, baslik, aciklama, kategori) VALUES ('cekirdek', ?1, ?2, ?3, 'cekirdek')",
+                            "INSERT OR IGNORE INTO araclar (ns, ad, baslik, aciklama, kategori) VALUES ('core', ?1, ?2, ?3, 'core')",
                             rusqlite::params![ad, baslik, aciklama],
                         );
                     }
@@ -278,6 +283,7 @@ pub fn start_backend_thread() -> String {
                         .map(|s| s.to_ascii_lowercase().replace('/', "\\"))
                         .unwrap_or_default();
                     let ini_points_to_strata_dir = active_ini_model_path.contains("\\hub\\models\\")
+                        || active_ini_model_path.starts_with("http://127.0.0.1:18500")
                         || active_ini_model_path.starts_with("http://127.0.0.1:47831");
                     let is_llama_ini = !ini_points_to_strata_dir
                         && ini_sections.iter().any(|(sec, _)| {
@@ -435,17 +441,21 @@ pub fn start_backend_thread() -> String {
                             port
                         };
                         let parent_pid = std::process::id().to_string();
-                        if let Ok(child) = Command::new(&hiz_exe)
-                            .args([
-                                "--port",
-                                &target_port.to_string(),
-                                "--parent-pid",
-                                &parent_pid,
-                                &log_file.to_string_lossy(),
-                            ])
-                            .current_dir(&p_clone.root)
-                            .spawn()
+                        let mut cmd = Command::new(&hiz_exe);
+                        cmd.args([
+                            "--port",
+                            &target_port.to_string(),
+                            "--parent-pid",
+                            &parent_pid,
+                            &log_file.to_string_lossy(),
+                        ])
+                        .current_dir(&p_clone.root);
+                        #[cfg(windows)]
                         {
+                            use std::os::windows::process::CommandExt;
+                            cmd.creation_flags(0x0800_0000);
+                        }
+                        if let Ok(child) = cmd.spawn() {
                             if let Ok(mut guard) = hiz_child_slot().lock() {
                                 *guard = Some(child);
                             }

@@ -18,7 +18,7 @@ pub(super) async fn api_tools_call(
     } else if !explicit_ns.is_empty() {
         (explicit_ns.to_string(), raw_name.to_string())
     } else {
-        let found_ns = lookup_tool_ns(&state.paths.arac_index_db, raw_name).unwrap_or_else(|| "cekirdek".to_string());
+        let found_ns = lookup_tool_ns(&state.paths.arac_index_db, raw_name).unwrap_or_else(|| "core".to_string());
         (found_ns, raw_name.to_string())
     };
 
@@ -31,7 +31,7 @@ pub(super) async fn api_tools_call(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let cache_key = format!("{resolved_ns}.{tool_name}::{args}");
-    let cacheable = matches!(tool_name.as_str(), "web_search" | "arac_bul" | "arac_listele");
+    let cacheable = matches!(minus_tools::canonical_tool_name(&tool_name), "web_search" | "find_tool" | "list_tools");
     let ym = format!("{}", now_ms() / 1000 / 86400 / 30);
     if cacheable {
         if let Some(hit_str) = tool_cache::get_cached(&cache_db, &cache_key, &tool_name, 300.0)
@@ -151,18 +151,21 @@ pub(super) fn agent_tool_cache_spec(
                 Some(q.to_string()),
             ))
         }
-        "arac_bul" | "arac_yukle" | "beceri_ara" | "beceri_oku" | "unity_araclar" | "mcp_listele" => {
+        "find_tool" | "load_tool" | "search_skills" | "read_skill" | "unity_tools" | "list_mcp"
+        | "arac_bul" | "arac_yukle" | "beceri_ara" | "beceri_oku" | "unity_araclar" | "mcp_listele" => {
             let q = args
                 .get("query")
                 .or_else(|| args.get("sorgu"))
                 .or_else(|| args.get("name"))
+                .or_else(|| args.get("ad"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let canon = minus_tools::canonical_tool_name(name);
             Some((
                 "agent_tools".to_string(),
-                format!("agent.{name}::{args}"),
+                format!("agent.{canon}::{args}"),
                 180.0,
                 q,
             ))

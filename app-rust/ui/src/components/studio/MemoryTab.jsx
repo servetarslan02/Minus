@@ -1,9 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { motion } from "framer-motion";
 import {
   Brain,
-  Check,
-  Copy,
   Database,
   FolderArchive,
   GitBranch,
@@ -17,8 +14,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
-import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
-import { BulkBar, Checkbox, EmptyState, SearchInput } from "./StudioPrimitives.jsx";
+import { BulkBar, EmptyState, SearchInput } from "./StudioPrimitives.jsx";
 import MemoryGraphSubTab from "./MemoryGraphSubTab.jsx";
 import MemoryRow from "./MemoryRow.jsx";
 
@@ -211,7 +207,7 @@ export default function MemoryTab({
   return (
     <div className="h-full min-h-0 flex flex-col gap-3">
       {/* Metric Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
         {kpis.map((k) => {
           const Icon = k.icon;
           return (
@@ -220,16 +216,16 @@ export default function MemoryTab({
               className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3.5 flex items-center gap-3.5"
             >
               <div
-                className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${k.tone}`}
+                className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${k.tone}`}
               >
                 <Icon className="w-4 h-4" />
               </div>
               <div className="min-w-0">
                 <div className="text-[11px] text-[var(--text-muted)] truncate">{k.label}</div>
-                <div className="text-lg font-semibold tabular-nums leading-tight text-[var(--text-primary)]">
+                <div className="text-lg font-semibold tabular-nums leading-tight text-[var(--text-primary)] mt-0.5">
                   {k.value}
                 </div>
-                <div className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">{k.sub}</div>
+                <div className="text-[10.5px] text-[var(--text-muted)] truncate mt-0.5">{k.sub}</div>
               </div>
             </div>
           );
@@ -237,7 +233,7 @@ export default function MemoryTab({
       </div>
 
       {/* Alt Sekme Seçici */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <SegmentedControl
           value={memSub}
           onChange={setMemSub}
@@ -249,24 +245,26 @@ export default function MemoryTab({
         {memSub === "graph" && (
           <div className="flex items-center gap-2">
             <Button
-              size="xs"
+              size="sm"
               variant={autoExtractEnabled ? "primary" : "secondary"}
+              className="!h-8 !rounded-xl"
               onClick={toggleAutoExtract}
               title="PII redaksiyonlu arka plan Gemini/Cloudflare çıkarımı"
             >
-              <Sparkles className="w-3 h-3" />
+              <Sparkles className="w-3.5 h-3.5" />
               Oto-Çıkarım: {autoExtractEnabled ? "Açık" : "Kapalı"}
             </Button>
             <Button
-              size="xs"
+              size="sm"
               variant={showHistory ? "primary" : "secondary"}
+              className="!h-8 !rounded-xl"
               onClick={() => setShowHistory((v) => !v)}
             >
-              <History className="w-3 h-3" />
+              <History className="w-3.5 h-3.5" />
               Geçmiş ({showHistory ? "Açık" : "Gizli"})
             </Button>
-            <Button size="xs" variant="secondary" onClick={loadGraph}>
-              <RotateCcw className="w-3 h-3" /> Yenile
+            <Button size="sm" variant="secondary" className="!h-8 !rounded-xl" onClick={loadGraph}>
+              <RotateCcw className="w-3.5 h-3.5" /> Yenile
             </Button>
           </div>
         )}
@@ -289,31 +287,33 @@ export default function MemoryTab({
       {/* Quick Capture Composer */}
       {memSub === "items" && (
       <>
-      <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-            <span className="text-xs font-semibold text-[var(--text-primary)]">
+      <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden shrink-0">
+        <div className="h-[48px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+            <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
               Hızlı Hafıza Kaydı
             </span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <Button
-              size="xs"
+              size="sm"
               variant="secondary"
+              className="!h-8 !rounded-xl"
               disabled={isBusy("backupMem")}
               onClick={backupMemory}
             >
-              <FolderArchive className="w-3 h-3" />
+              <FolderArchive className="w-3.5 h-3.5" />
               Yedekle
             </Button>
             <Button
-              size="xs"
+              size="sm"
               variant="danger"
+              className="!h-8 !rounded-xl"
               disabled={isBusy("pruneMem")}
               onClick={pruneMemory}
             >
-              <Trash2 className="w-3 h-3" />
+              <Trash2 className="w-3.5 h-3.5" />
               Buda
             </Button>
           </div>
@@ -322,7 +322,7 @@ export default function MemoryTab({
         <div className="p-4 space-y-3">
           {/* Category Pills for New Memory */}
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10.5px] font-medium text-[var(--text-muted)] mr-1">
+            <span className="text-[11px] font-medium text-[var(--text-muted)] mr-1">
               Kategori:
             </span>
             {memCategories.map((c) => {
@@ -332,10 +332,10 @@ export default function MemoryTab({
                   key={c}
                   type="button"
                   onClick={() => setNewMem({ ...newMem, category: c })}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                  className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium border inline-flex items-center transition cursor-pointer ${
                     active
                       ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-                      : "bg-[var(--bg-code)]/70 border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+                      : "bg-[var(--bg-code)]/70 border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {c}
@@ -345,13 +345,13 @@ export default function MemoryTab({
           </div>
 
           {/* Content + Keywords + Submit */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
             <input
               value={newMem.content}
               onChange={(e) => setNewMem({ ...newMem, content: e.target.value })}
               onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }}
               placeholder="Minus'un kalıcı olarak hatırlamasını istediğin bilgiyi yaz…"
-              className="sm:col-span-7 ui-input text-xs"
+              className="sm:col-span-7 ui-input !h-9 !rounded-xl text-xs"
             />
             <div className="sm:col-span-3 relative">
               <Hash className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -360,13 +360,13 @@ export default function MemoryTab({
                 onChange={(e) => setNewMem({ ...newMem, keywords: e.target.value })}
                 onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }}
                 placeholder="etiket1, etiket2"
-                className="w-full ui-input pl-8 text-xs font-mono"
+                className="w-full ui-input !h-9 !rounded-xl pl-8 text-xs font-mono"
               />
             </div>
             <Button
               size="sm"
               variant="primary"
-              className="sm:col-span-2"
+              className="sm:col-span-2 !h-9 !rounded-xl"
               disabled={isBusy("addMem") || !newMem.content?.trim()}
               onClick={addMemory}
             >
@@ -380,7 +380,7 @@ export default function MemoryTab({
       {/* Framed Memory Feed Workspace */}
       <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden">
         {/* Search + Filter Header */}
-        <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 space-y-2.5">
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 space-y-2.5 shrink-0">
           <div className="flex flex-wrap items-center gap-2.5">
             <SearchInput
               value={memQ}
@@ -388,17 +388,17 @@ export default function MemoryTab({
               placeholder="Hafıza kayıtlarında veya anahtar kelimelerde ara…"
               className="flex-1 min-w-[220px]"
             />
-            <Badge tone="neutral">{memList.length} kayıt</Badge>
+            <Badge tone="neutral" className="tabular">{memList.length} kayıt</Badge>
           </div>
 
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
             <button
               type="button"
               onClick={() => setMemCat("")}
-              className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+              className={`shrink-0 h-7 px-2.5 rounded-lg text-[11.5px] font-medium border inline-flex items-center transition cursor-pointer ${
                 !memCat
                   ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-                  : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               Tümü
@@ -411,15 +411,15 @@ export default function MemoryTab({
                   key={c}
                   type="button"
                   onClick={() => setMemCat(active ? "" : c)}
-                  className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer flex items-center gap-1.5 ${
+                  className={`shrink-0 h-7 px-2.5 rounded-lg text-[11.5px] font-medium border inline-flex items-center gap-1.5 transition cursor-pointer ${
                     active
                       ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-                      : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   <span>{c}</span>
                   {cnt !== undefined && (
-                    <span className="text-[10px] font-mono opacity-75">{cnt}</span>
+                    <span className="text-[10px] font-mono tabular opacity-75">{cnt}</span>
                   )}
                 </button>
               );
@@ -429,7 +429,7 @@ export default function MemoryTab({
 
         {/* Bulk Selection Bar */}
         {selectedMems.length > 0 && (
-          <div className="px-4 pt-3">
+          <div className="px-4 pt-3 shrink-0">
             <BulkBar
               count={selectedMems.length}
               total={memList.length}
@@ -442,7 +442,7 @@ export default function MemoryTab({
         )}
 
         {/* Memory List */}
-        <div onScroll={handleListScroll} className="flex-1 min-h-0 p-3 space-y-2 overflow-y-auto">
+        <div onScroll={handleListScroll} className="flex-1 min-h-0 p-4 space-y-2.5 overflow-y-auto">
           {memList.length === 0 ? (
             <EmptyState
               icon={Brain}
@@ -468,6 +468,7 @@ export default function MemoryTab({
                     size="xs"
                     variant="secondary"
                     onClick={() => setVisibleCount((prev) => Math.min(memList.length, prev + VISIBLE_MEMS_STEP))}
+                    className="!h-8 !rounded-xl"
                   >
                     Daha fazla yükle ({visibleMems.length} / {memList.length})
                   </Button>

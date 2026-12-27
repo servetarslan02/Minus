@@ -11,19 +11,158 @@ export function appendBlock(blocks, type, chunk) {
   return next;
 }
 
+// Yardımcı: Yarım (streaming) JSON içinden üst seviye string alanlarını güvenle çıkarır
+export function parsePartialJsonFields(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  const s = String(raw);
+  try {
+    const parsed = JSON.parse(s);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+
+  const len = s.length;
+  let i = 0;
+  const skipWs = () => {
+    while (i < len && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r")) i++;
+  };
+  const readJsonString = () => {
+    if (i >= len || s[i] !== '"') return null;
+    i++; // opening quote
+    let out = "";
+    let closed = false;
+    while (i < len) {
+      const ch = s[i];
+      if (ch === '"') {
+        i++;
+        closed = true;
+        break;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= len) {
+          // Yarım escape — token henüz bitmedi
+          i = len;
+          break;
+        }
+        const esc = s[i + 1];
+        if (esc === "n") { out += "\n"; i += 2; }
+        else if (esc === "r") { out += "\r"; i += 2; }
+        else if (esc === "t") { out += "\t"; i += 2; }
+        else if (esc === '"') { out += '"'; i += 2; }
+        else if (esc === "\\") { out += "\\"; i += 2; }
+        else if (esc === "/") { out += "/"; i += 2; }
+        else if (esc === "b") { out += "\b"; i += 2; }
+        else if (esc === "f") { out += "\f"; i += 2; }
+        else if (esc === "u") {
+          if (i + 6 <= len) {
+            const hex = s.slice(i + 2, i + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              out += String.fromCharCode(parseInt(hex, 16));
+              i += 6;
+            } else {
+              out += "\\u";
+              i += 2;
+            }
+          } else {
+            // Yarım \uXXXX — kalan karakterleri bekle
+            i = len;
+            break;
+          }
+        } else {
+          out += esc;
+          i += 2;
+        }
+      } else {
+        out += ch;
+        i++;
+      }
+    }
+    return { value: out, closed };
+  };
+
+  skipWs();
+  if (i >= len || s[i] !== "{") return null;
+  i++;
+  const result = {};
+  let foundAny = false;
+
+  while (i < len) {
+    skipWs();
+    if (i >= len || s[i] === "}") break;
+    if (s[i] === ",") { i++; continue; }
+    const keyRes = readJsonString();
+    if (!keyRes || !keyRes.closed) break;
+    const key = keyRes.value;
+    skipWs();
+    if (i >= len || s[i] !== ":") break;
+    i++;
+    skipWs();
+    if (i >= len) break;
+
+    const ch = s[i];
+    if (ch === '"') {
+      const valRes = readJsonString();
+      if (valRes) {
+        result[key] = valRes.value;
+        foundAny = true;
+        if (!valRes.closed) break;
+      }
+    } else if (ch === "{" || ch === "[") {
+      // İç içe nesne/diziyi atla
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      while (i < len) {
+        const c = s[i++];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === "\\") esc = true;
+          else if (c === '"') inStr = false;
+        } else {
+          if (c === '"') inStr = true;
+          else if (c === "{" || c === "[") depth++;
+          else if (c === "}" || c === "]") {
+            depth--;
+            if (depth === 0) break;
+          }
+        }
+      }
+    } else {
+      // sayı / boolean / null
+      const start = i;
+      while (i < len && s[i] !== "," && s[i] !== "}" && !/\s/.test(s[i])) i++;
+      const token = s.slice(start, i);
+      if (token === "true") { result[key] = true; foundAny = true; }
+      else if (token === "false") { result[key] = false; foundAny = true; }
+      else if (token === "null") { result[key] = null; foundAny = true; }
+      else if (token !== "" && !Number.isNaN(Number(token))) { result[key] = Number(token); foundAny = true; }
+    }
+  }
+  return foundAny ? result : null;
+}
+
 // Yardımcı: Araç çağrısını id veya isme göre yerinde güncelle (tekrar kart oluşmaz)
 export function summarizeToolArgs(args) {
   if (!args) return "";
-  try {
-    const parsed = typeof args === "string" ? JSON.parse(args) : args;
-    if (parsed && typeof parsed === "object") {
-      const candidate = parsed.command || parsed.cmd || parsed.path || parsed.url || parsed.query || parsed.tool || "";
-      if (candidate) {
-        return String(candidate).replace(/\s+/g, " ").trim().slice(0, 72);
-      }
+  const parsed = parsePartialJsonFields(args);
+  if (parsed && typeof parsed === "object") {
+    if (parsed.command || parsed.cmd) {
+      return String(parsed.command || parsed.cmd).replace(/\s+/g, " ").trim().slice(0, 72);
     }
-  } catch {}
-  return String(args).replace(/\s+/g, " ").trim().slice(0, 72);
+    if (parsed.path || parsed.dosya || parsed.file_path) {
+      const raw = String(parsed.path || parsed.dosya || parsed.file_path).trim();
+      return raw.split(/[\\/]/).pop() || raw.slice(0, 72);
+    }
+    const candidate = parsed.url || parsed.query || parsed.sorgu || parsed.tool || parsed.name || parsed.ad || parsed.title || parsed.baslik || "";
+    if (candidate) {
+      return String(candidate).replace(/\s+/g, " ").trim().slice(0, 72);
+    }
+  }
+  const s = String(args).replace(/\s+/g, " ").trim();
+  if (s.startsWith("{")) return "";
+  return s.slice(0, 72);
 }
 
 export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resultDelta, result, stdout, stderr, exitCode, isError, durationMs, cached, offloadedPath, done, partial }) {
@@ -128,10 +267,21 @@ export function localDateStr(date = new Date()) {
   return `${y}-${m}-${d}`;
 }
 
-export function formatDuration(ms) {
-  if (!ms || ms <= 0) return "";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}sn`;
+export function formatDuration(ms, { showZero = false } = {}) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return showZero ? "0sn" : "";
+  if (!showZero && ms < 1000) return "";
+  const totalSec = showZero ? Math.floor(ms / 1000) : Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}sn`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const rem = totalSec % 60;
+  if (hours > 0) {
+    const parts = [`${hours}sa`];
+    if (mins > 0) parts.push(`${mins}dk`);
+    if (rem > 0) parts.push(`${rem}sn`);
+    return parts.join(" ");
+  }
+  return rem > 0 ? `${mins}dk ${rem}sn` : `${mins}dk`;
 }
 
 // Claude Code /context tarzı kategorili bağlam dağılım çubuğu ve açılır paneli

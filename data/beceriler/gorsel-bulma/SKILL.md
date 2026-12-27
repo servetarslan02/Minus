@@ -11,6 +11,6 @@ Gercek fotograf lazimsa (hero, galeri, arka plan) kullan. Yer tutucu yetiyorsa C
 
 ## Adimlar
 1. **Ara**: `web_search` ile kisa Ingilizce arama yap (ornek: `"unsplash mountain lake landscape free"` veya `"pexels city night photo"`).
-2. **Sec ve Dogrula**: Gerekirse `tarayici_kontrol` (`browser_navigate` + `browser_snapshot`) ile gorsel sayfasini acip gercek yuksek cozunurluklu gorsel URL'sini bul.
+2. **Sec ve Dogrula**: Gerekirse `browser_control` (`browser_navigate` + `browser_snapshot`) ile gorsel sayfasini acip gercek yuksek cozunurluklu gorsel URL'sini bul.
 3. **Indir**: `powershell` ile `Invoke-WebRequest -Uri "<url>" -OutFile "public/images/<ad>.jpg"` kullanarak projeye yerel indir (hotlink yapma).
 4. **Kaynak Notu**: Indirdigin klasore lisans ve kaynak linkini iceren kisa bir `KAYNAKLAR.md` ekle.

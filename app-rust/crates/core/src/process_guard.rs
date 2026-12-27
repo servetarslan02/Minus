@@ -39,8 +39,107 @@ pub fn find_available_port(preferred: u16, span: u16) -> Option<u16> {
     None
 }
 
+#[cfg(windows)]
+fn find_blocking_pid_iphlpapi(port: u16) -> Option<Option<u32>> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcpRowOwnerPid {
+        dw_state: u32,
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_remote_addr: u32,
+        dw_remote_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    type GetExtendedTcpTableFn = unsafe extern "system" fn(
+        p_tcp_table: *mut c_void,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: u32,
+        reserved: u32,
+    ) -> u32;
+
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    static FN_CELL: OnceLock<Option<GetExtendedTcpTableFn>> = OnceLock::new();
+    let func = (*FN_CELL.get_or_init(|| unsafe {
+        let h = LoadLibraryA(b"iphlpapi.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, b"GetExtendedTcpTable\0".as_ptr());
+        if p.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*mut c_void, GetExtendedTcpTableFn>(p))
+    }))?;
+
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    let mut size: u32 = 0;
+    let rc = unsafe {
+        func(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if rc != ERROR_INSUFFICIENT_BUFFER || size < 4 {
+        return Some(None);
+    }
+    let mut buf = vec![0u8; size as usize + 64];
+    let mut buf_size = buf.len() as u32;
+    let rc2 = unsafe {
+        func(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut buf_size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if rc2 != 0 {
+        return None;
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+    if 4usize.saturating_add(count.saturating_mul(row_size)) > buf.len() {
+        return None;
+    }
+    for i in 0..count {
+        let row = unsafe {
+            std::ptr::read_unaligned(
+                buf.as_ptr().add(4 + i * row_size) as *const MibTcpRowOwnerPid
+            )
+        };
+        let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+        if local_port == port && row.dw_owning_pid != 0 {
+            return Some(Some(row.dw_owning_pid));
+        }
+    }
+    Some(None)
+}
+
 /// Windows üzerinde belirtilen TCP portunu `LISTENING` durumunda tutan PID'i bulur.
 pub fn find_blocking_pid_windows(port: u16) -> Option<u32> {
+    #[cfg(windows)]
+    if let Some(res) = find_blocking_pid_iphlpapi(port) {
+        return res;
+    }
     let mut cmd = Command::new("netstat");
     cmd.args(["-ano", "-p", "TCP"]);
     #[cfg(windows)]
@@ -131,19 +230,26 @@ impl Drop for PidLock {
 
 #[cfg(windows)]
 fn is_pid_alive_windows(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-    let filter = format!("PID eq {pid}");
-    let Ok(out) = Command::new("tasklist")
-        .args(["/FI", &filter, "/NH"])
-        .creation_flags(0x0800_0000)
-        .output()
-    else {
+    if pid == 0 {
         return false;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let pid_str = pid.to_string();
-    text.lines()
-        .any(|line| line.split_whitespace().any(|tok| tok == pid_str))
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && exit_code == STILL_ACTIVE
 }
 
 #[cfg(not(windows))]

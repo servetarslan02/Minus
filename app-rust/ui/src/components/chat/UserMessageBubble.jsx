@@ -19,13 +19,13 @@ export default function UserMessageBubble({ m, idx, ctx }) {
       className="flex items-start justify-end gap-3 group min-w-0"
     >
       <div className="flex-1 min-w-0 flex flex-col items-end gap-1.5">
-        <div className="flex items-center gap-2 leading-none">
+        <div className="flex items-center gap-2 h-4 leading-none">
           {m.meta?.saat ? (
-            <span className="text-[10.5px] font-mono text-[var(--text-muted)]">
+            <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)]">
               {m.meta.saat}
             </span>
           ) : null}
-          <span className="glass-heading text-[13px] font-semibold">
+          <span className="glass-heading text-[13px] font-semibold tracking-[-0.01em]">
             Sen
           </span>
         </div>
@@ -49,7 +49,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
               <span className="text-[11px] text-[var(--text-muted)] mr-auto">
                 Bu mesajdan sonrası yenilenecek · Ctrl+Enter gönderir
               </span>
-              <Button size="xs" variant="ghost" onClick={cancelEditMessage}>
+              <Button size="xs" variant="ghost" onClick={cancelEditMessage} className="!h-8 !rounded-xl">
                 İptal
               </Button>
               <Button
@@ -57,6 +57,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
                 variant="primary"
                 disabled={!editDraft.trim() || streaming}
                 onClick={() => saveEditAndResend(idx)}
+                className="!h-8 !rounded-xl"
               >
                 Kaydet ve Gönder
               </Button>
@@ -64,7 +65,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
           </div>
         ) : (
           <>
-            <div className="glass-user-bubble max-w-[85%] rounded-[20px] rounded-tr-md px-4 py-2.5 text-[var(--text-primary)] text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
+            <div className="glass-user-bubble max-w-[78%] rounded-2xl rounded-tr-[6px] px-4 py-2.5 text-[var(--text-primary)] text-[14.5px] leading-relaxed whitespace-pre-wrap break-words">
               {m.image && (
                 <img
                   src={m.image}
