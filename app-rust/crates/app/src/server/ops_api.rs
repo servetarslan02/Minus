@@ -137,10 +137,12 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
+const WARM_PS_DEFAULT_TIMEOUT_SECS: u64 = 60;
+
 struct WarmPsWorker {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
+    stdout_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     seq: u64,
 }
 
@@ -161,9 +163,30 @@ impl WarmPsWorker {
         let mut child = ps_cmd.spawn().map_err(|e| format!("Warm PS başlatma hatası: {e}"))?;
         let _ = minus_core::assign_child_to_global_job(&child);
         let mut stdin = child.stdin.take().ok_or_else(|| "Warm PS stdin yok".to_string())?;
-        let stdout = std::io::BufReader::new(
-            child.stdout.take().ok_or_else(|| "Warm PS stdout yok".to_string())?,
-        );
+        let stdout_pipe = child.stdout.take().ok_or_else(|| "Warm PS stdout yok".to_string())?;
+        let (tx, stdout_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stdout_pipe);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("Warm PS EOF".to_string()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Warm PS okuma hatası: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
         {
             use std::io::Write;
             writeln!(
@@ -173,16 +196,19 @@ impl WarmPsWorker {
             .map_err(|e| format!("Warm PS init yazma hatası: {e}"))?;
             stdin.flush().map_err(|e| format!("Warm PS init flush hatası: {e}"))?;
         }
-        Ok(Self { child, stdin, stdout, seq: 0 })
+        Ok(Self { child, stdin, stdout_rx, seq: 0 })
     }
 
-    fn exec(&mut self, cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String), String> {
-        use std::io::{BufRead, Write};
+    fn exec(&mut self, cmd: &str, cwd: &Path, timeout: Duration) -> Result<(bool, i32, String, String), String> {
+        use std::io::Write;
         if let Ok(Some(status)) = self.child.try_wait() {
             return Err(format!("Warm PS kapandı: {status}"));
         }
         self.seq = self.seq.wrapping_add(1);
-        let marker = format!("__MINUS_PS_DONE_{}__:", self.seq);
+        let nonce = (now_ms() as u64)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(std::process::id() as u64 ^ self.seq);
+        let marker = format!("__MINUS_PS_DONE_{}_{:016x}__:", self.seq, nonce);
         let cmd_b64 = b64_encode(cmd.as_bytes());
         let cwd_b64 = b64_encode(cwd.to_string_lossy().as_bytes());
         let script = format!(
@@ -191,14 +217,18 @@ impl WarmPsWorker {
         writeln!(self.stdin, "{script}").map_err(|e| format!("Warm PS yazma hatası: {e}"))?;
         self.stdin.flush().map_err(|e| format!("Warm PS flush hatası: {e}"))?;
 
-        let mut line = String::new();
+        let deadline = std::time::Instant::now() + timeout;
         let mut extra_out = String::new();
         loop {
-            line.clear();
-            let n = self.stdout.read_line(&mut line).map_err(|e| format!("Warm PS okuma hatası: {e}"))?;
-            if n == 0 {
-                return Err("Warm PS EOF".to_string());
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(format!("Warm PS zaman aşımı ({} sn)", timeout.as_secs()));
             }
+            let line = match self.stdout_rx.recv_timeout(rem) {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(format!("Warm PS zaman aşımı ({} sn)", timeout.as_secs())),
+            };
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if let Some(json_str) = trimmed.strip_prefix(&marker) {
                 let v: Value = serde_json::from_str(json_str)
@@ -236,17 +266,21 @@ pub(super) fn shutdown_warm_ps() {
 }
 
 fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String, bool), String> {
+    let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
     if let Ok(mut slot) = global_warm_ps().lock() {
         if slot.is_none()
             && let Ok(w) = WarmPsWorker::spawn_new() {
                 *slot = Some(w);
             }
         if let Some(worker) = slot.as_mut() {
-            match worker.exec(cmd, cwd) {
+            match worker.exec(cmd, cwd, timeout) {
                 Ok((ok, rc, out, err)) => return Ok((ok, rc, out, err, true)),
-                Err(_) => {
+                Err(err_msg) => {
                     worker.kill_quiet();
                     *slot = None;
+                    if err_msg.contains("zaman aşımı") {
+                        return Err(err_msg);
+                    }
                 }
             }
         }

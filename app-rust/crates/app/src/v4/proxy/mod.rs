@@ -241,7 +241,9 @@ async fn v1_chat_completions_inner(
                     client: client_name.clone(),
                 };
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = ProfileStatsStore::new(&data_dir).record(&rec);
+                    if let Err(e) = ProfileStatsStore::new(&data_dir).record(&rec) {
+                        eprintln!("[minus] profile_stats kayıt hatası (proxy sse): {e}");
+                    }
                 })
                 .await;
                 global_api_monitor().record(ApiTraceEntry {
@@ -289,7 +291,9 @@ async fn v1_chat_completions_inner(
             };
             let stats_dir = state.paths.data_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = ProfileStatsStore::new(&stats_dir).record(&rec);
+                if let Err(e) = ProfileStatsStore::new(&stats_dir).record(&rec) {
+                    eprintln!("[minus] profile_stats kayıt hatası (proxy sync): {e}");
+                }
             })
             .await;
             global_api_monitor().record(ApiTraceEntry {

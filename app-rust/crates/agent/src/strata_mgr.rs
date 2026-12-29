@@ -793,7 +793,16 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
     let vision_min_tokens = get_str("strata_vision_min_tokens").or_else(|| get_str("vision_min_tokens"));
     let aliases_raw = patch.get("strata_aliases").or_else(|| patch.get("aliases")).and_then(|v| v.as_str()).map(|s| s.to_string());
 
-    obj.insert("port".to_string(), json!(18500));
+    if let Some(p) = patch
+        .get("port")
+        .or_else(|| patch.get("strata_port"))
+        .and_then(|v| v.as_u64())
+        .filter(|&p| (1024..=65535).contains(&p))
+    {
+        obj.insert("port".to_string(), json!(p));
+    } else if obj.get("port").and_then(|v| v.as_u64()).is_none() {
+        obj.insert("port".to_string(), json!(18500));
+    }
     if let Some(ref rp) = resource_profile {
         let norm_rp = if rp.eq_ignore_ascii_case("performance") {
             "performance"
@@ -1433,8 +1442,104 @@ pub fn is_strata_managed_by_minus(state: &AppState) -> bool {
         .any(|m| m.name == "strata-server" && m.alive)
 }
 
+static STRATA_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Strata profil JSON `env` bloğundan yalnızca güvenli LLM/GPU ortam değişkenlerine izin verir.
+pub fn is_allowed_strata_env_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "STRATA_",
+        "CUDA_",
+        "GGML_",
+        "LLAMA_",
+        "OMP_",
+        "MKL_",
+        "OPENBLAS_",
+        "KMP_",
+        "HSA_",
+        "ROCR_",
+        "HIP_",
+        "VULKAN_",
+        "VK_",
+        "TORCH_",
+        "PYTORCH_",
+        "NCCL_",
+        "CUBLAS_",
+        "HF_",
+        "HUGGINGFACE_",
+    ];
+    up == "TOKENIZERS_PARALLELISM"
+        || ALLOWED_PREFIXES.iter().any(|pref| up.starts_with(pref))
+}
+
+fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return Ok(std::process::Output { status, stdout, stderr });
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Strata alt süreci zaman aşımına uğradı ({}s).",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
 /// Strata headless sunucusunu (`python.exe -m serve.server --engine strata`) doğrudan Minus alt süreci olarak başlatır.
 pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> Value {
+    let _lifecycle_guard = STRATA_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let strata_port = state.paths.strata_port;
     if port_open(strata_port) {
         return json!({
@@ -1454,15 +1559,26 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
         });
     };
 
-    let target_cfg_path: Option<PathBuf> = config_path_opt
+    let allowed_roots = allowed_strata_profile_roots();
+    let target_cfg_path: Option<PathBuf> = if let Some(raw_cfg) = config_path_opt
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            find_strata_config_for_model("")
-                .and_then(|v| v.get("config_path").and_then(|x| x.as_str()).map(PathBuf::from))
-        });
+    {
+        match validate_strata_profile_path_in_dirs(Path::new(raw_cfg), &allowed_roots) {
+            Ok(canon) => Some(canon),
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "running": false,
+                    "error": e
+                });
+            }
+        }
+    } else {
+        find_strata_config_for_model("")
+            .and_then(|v| v.get("config_path").and_then(|x| x.as_str()).map(PathBuf::from))
+            .and_then(|p| validate_strata_profile_path_in_dirs(&p, &allowed_roots).ok())
+    };
 
     let Some(cfg_path) = target_cfg_path else {
         return json!({
@@ -1523,7 +1639,7 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
                         .as_str()
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| ev.to_string());
-                    if !ek.is_empty() && !val.is_empty() {
+                    if is_allowed_strata_env_key(ek) && !val.is_empty() {
                         cmd.env(ek, val);
                     }
                 }
@@ -1539,7 +1655,6 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
             state
                 .supervisor
                 .register_child("strata-server", child, true);
-            crate::io_guard::ensure_io_guard_for_state(state);
             crate::io_guard::ensure_io_guard_for_state(state);
             // İlk 4 saniyede hızlı çökme veya hızlı açılış kontrolü (35B ağırlık yüklemesi 25-60sn sürer)
             for _ in 0..8 {
@@ -1645,7 +1760,7 @@ pub fn scan_strata_model_path(target_path: &str) -> Value {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    match cmd.output() {
+    match run_command_output_with_timeout(&mut cmd, Duration::from_secs(60)) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1757,7 +1872,7 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    match cmd.output() {
+    match run_command_output_with_timeout(&mut cmd, Duration::from_secs(180)) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1959,7 +2074,7 @@ pub fn check_strata_updates() -> Value {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    match cmd.output() {
+    match run_command_output_with_timeout(&mut cmd, Duration::from_secs(60)) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2162,9 +2277,31 @@ pub fn apply_strata_update(state: &AppState) -> Value {
     let mut active_dl_key = String::new();
     let mut active_dl_total: u64 = 0;
 
+    let update_deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let mut timed_out = false;
     if let Some(stdout) = child.stdout.take() {
-        let reader = std::io::BufReader::new(stdout);
-        for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(stdout);
+            for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            let now = std::time::Instant::now();
+            if now >= update_deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            let wait_for = (update_deadline - now).min(Duration::from_secs(1));
+            let line = match rx.recv_timeout(wait_for) {
+                Ok(l) => l,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let t = line.trim();
             if t.is_empty() {
                 continue;
@@ -2261,12 +2398,15 @@ pub fn apply_strata_update(state: &AppState) -> Value {
         }
     }
 
+    if timed_out && last_error.is_none() {
+        last_error = Some("Strata güncelleme işlemi zaman aşımına uğradı (600s).".to_string());
+    }
     let status = child.wait();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let exit_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    let exit_ok = !timed_out && status.as_ref().map(|s| s.success()).unwrap_or(false);
     let ok = exit_ok && last_error.is_none();
     let err_msg = if ok {
         Value::Null
@@ -2329,7 +2469,7 @@ pub fn rollback_strata_engine(state: &AppState) -> Value {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    match cmd.output() {
+    match run_command_output_with_timeout(&mut cmd, Duration::from_secs(180)) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2360,6 +2500,19 @@ pub fn rollback_strata_engine(state: &AppState) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strata_env_allowlist_blocks_python_injection_keys() {
+        assert!(is_allowed_strata_env_key("STRATA_RAM_KEEP_GIB"));
+        assert!(is_allowed_strata_env_key("CUDA_VISIBLE_DEVICES"));
+        assert!(is_allowed_strata_env_key("GGML_CUDA_ENABLE_UNIFIED_MEMORY"));
+        assert!(is_allowed_strata_env_key("TOKENIZERS_PARALLELISM"));
+        assert!(!is_allowed_strata_env_key("PYTHONPATH"));
+        assert!(!is_allowed_strata_env_key("PYTHONSTARTUP"));
+        assert!(!is_allowed_strata_env_key("PATH"));
+        assert!(!is_allowed_strata_env_key("LD_PRELOAD"));
+        assert!(!is_allowed_strata_env_key(""));
+    }
 
     #[test]
     fn normalizes_strata_update_report_with_available_and_current() {

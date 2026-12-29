@@ -8,7 +8,8 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
         return true;
     }
     let raw_no_verbatim = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
-    if raw_no_verbatim.to_ascii_lowercase().starts_with("globalroot\\") {
+    let raw_no_verbatim_low = raw_no_verbatim.to_ascii_lowercase();
+    if raw_no_verbatim_low.starts_with("globalroot\\") || raw_no_verbatim_low.starts_with("unc\\") {
         return true;
     }
     // Sürücü harfi dışındaki `:` (NTFS Alternate Data Streams: `file.txt:stream`) engellenir.
@@ -57,11 +58,36 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
     if stripped == "c:\\windows" || stripped.starts_with("c:\\windows\\") {
         return true;
     }
+    const PROTECTED_SUBPATHS: &[&str] = &[
+        "\\.ssh\\",
+        "\\.aws\\",
+        "\\.gnupg\\",
+        "\\.kube\\",
+        "\\.docker\\config.json",
+        "\\appdata\\local\\google\\chrome\\user data\\",
+        "\\appdata\\local\\microsoft\\edge\\user data\\",
+    ];
+    if PROTECTED_SUBPATHS.iter().any(|sub| stripped.contains(sub))
+        || stripped.ends_with("\\.ssh")
+        || stripped.ends_with("\\.aws")
+        || stripped.ends_with("\\.gnupg")
+        || stripped.ends_with("\\.kube")
+    {
+        return true;
+    }
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let sr = sys_root.trim().to_ascii_lowercase().replace('/', "\\");
+        let sr = sr.trim_end_matches('\\');
+        if !sr.is_empty() && (stripped == sr || stripped.starts_with(&format!("{sr}\\"))) {
+            return true;
+        }
+    }
     // Minus kimlik doğrulama ve bulut API anahtarı dosyalarını ajan/medya erişiminden koru
+    // (Win32 sonda nokta/boşluk normalizasyonu bypass'ına karşı trim_end_matches uygulanır)
     let file_name = norm
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|n| n.to_ascii_lowercase())
+        .map(|n| n.trim_end_matches(['.', ' ']).to_ascii_lowercase())
         .unwrap_or_default();
     matches!(
         file_name.as_str(),
@@ -263,7 +289,9 @@ pub(super) fn try_exec_fs_tool_with_sid(
             let old_line_cnt = old_text.lines().count().max(1);
             let new_line_cnt = new_text.lines().count().max(1);
             let end_line = start_line + new_line_cnt.saturating_sub(1);
-            let _ = crate::v4::system::global_file_history().snapshot_before_edit(&abs);
+            if let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs) {
+                eprintln!("[tools_fs] edit_file snapshot hatası ({}): {e}", abs.display());
+            }
             let (updated, replaced_count) = if replace_all {
                 (existing.replace(old_text, new_text), count)
             } else {
@@ -420,8 +448,9 @@ pub(super) fn try_exec_fs_tool_with_sid(
             }
             if let Ok(sym_meta) = fs::symlink_metadata(&abs)
                 && sym_meta.is_file()
+                && let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs)
             {
-                let _ = crate::v4::system::global_file_history().snapshot_before_edit(&abs);
+                eprintln!("[tools_fs] write_file snapshot hatası ({}): {e}", abs.display());
             }
             match atomic_write_text(&abs, content) {
                 Ok(()) => {
@@ -479,7 +508,10 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 state.paths.root.join(target)
             };
             const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__"];
+            const MAX_TREE_ENTRIES: usize = 2_000;
+            const MAX_TREE_CHARS: usize = 64_000;
             let mut lines: Vec<String> = Vec::new();
+            let mut truncated = false;
             let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
             if let Ok(canon_root) = fs::canonicalize(&abs) {
                 visited.insert(canon_root);
@@ -490,8 +522,12 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 max_depth: Option<usize>,
                 visited: &mut std::collections::HashSet<PathBuf>,
                 lines: &mut Vec<String>,
+                truncated: &mut bool,
             ) {
-                if depth >= 128 {
+                if depth >= 128 || lines.len() >= MAX_TREE_ENTRIES {
+                    if lines.len() >= MAX_TREE_ENTRIES {
+                        *truncated = true;
+                    }
                     return;
                 }
                 if let Some(limit) = max_depth
@@ -503,7 +539,14 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 sorted.sort_by_key(|e| e.file_name());
                 let indent = "  ".repeat(depth);
                 for e in sorted {
+                    if lines.len() >= MAX_TREE_ENTRIES {
+                        *truncated = true;
+                        return;
+                    }
                     let p = e.path();
+                    if is_protected_windows_path(&p) {
+                        continue;
+                    }
                     let name = e.file_name().to_string_lossy().to_string();
                     let Ok(ft) = e.file_type() else { continue };
                     if ft.is_symlink() {
@@ -517,7 +560,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                         lines.push(format!("{indent}{name}/"));
                         if let Ok(canon) = fs::canonicalize(&p)
                             && visited.insert(canon) {
-                                walk_tree(&p, depth + 1, max_depth, visited, lines);
+                                walk_tree(&p, depth + 1, max_depth, visited, lines, truncated);
                             }
                     } else {
                         lines.push(format!("{indent}{name}"));
@@ -529,11 +572,14 @@ pub(super) fn try_exec_fs_tool_with_sid(
             } else if !abs.is_dir() {
                 format!("Dizin bulunamadı: {}", abs.display())
             } else {
-                walk_tree(&abs, 0, max_depth, &mut visited, &mut lines);
+                walk_tree(&abs, 0, max_depth, &mut visited, &mut lines, &mut truncated);
                 if lines.is_empty() {
                     "(boş klasör)".to_string()
                 } else {
-                    lines.join("\n")
+                    if truncated {
+                        lines.push(format!("[KESİLDİ: En fazla {MAX_TREE_ENTRIES} öğe gösterildi; daha dar bir path veya max_depth verin.]"));
+                    }
+                    truncate_utf8_chars(&lines.join("\n"), MAX_TREE_CHARS)
                 }
             }
         }
@@ -552,11 +598,20 @@ mod security_tests {
         assert!(is_protected_windows_path(Path::new(r"C:\Windows\System32\cmd.exe")));
         assert!(is_protected_windows_path(Path::new(r"\\.\PhysicalDrive0")));
         assert!(is_protected_windows_path(Path::new(r"\\127.0.0.1\C$\Windows\win.ini")));
+        assert!(is_protected_windows_path(Path::new(r"\\?\UNC\attacker.invalid\share\secret.txt")));
         assert!(is_protected_windows_path(Path::new(r"C:relative.txt")));
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\not.txt:evilstream")));
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\data\auth.json")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\data\auth.json.")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\data\auth.json ")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\data\cloud-providers.json.")));
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\data\cloud-providers.json")));
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\data\embed-config.json")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\.ssh\id_rsa")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\.aws\credentials")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\.gnupg\secring.gpg")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\.kube\config")));
+        assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\AppData\Local\Google\Chrome\User Data\Default\Cookies")));
         assert!(!is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\README.md")));
     }
 }

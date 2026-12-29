@@ -143,6 +143,91 @@ fn is_mcp_transport_error(err: &str) -> bool {
     low.contains("pipe") || low.contains("kapandı") || low.contains("eof") || low.contains("timeout") || low.contains("closed")
 }
 
+fn is_sensitive_mcp_output_path(path: &std::path::Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy().to_ascii_lowercase();
+            if matches!(
+                s.as_str(),
+                ".git" | "ajan-ayar" | ".env" | "minus-auth.json" | "web-session.db"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn nearest_existing_canonical(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            return std::fs::canonicalize(cur).ok();
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn is_under_allowed_roots(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let allowed_roots: Vec<std::path::PathBuf> = [Some(root.to_path_buf()), Some(std::env::temp_dir())]
+        .into_iter()
+        .flatten()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    let Some(canon_anc) = nearest_existing_canonical(path) else {
+        return false;
+    };
+    allowed_roots.iter().any(|r| canon_anc.starts_with(r))
+}
+
+fn resolve_safe_mcp_output_path(
+    root: &std::path::Path,
+    explicit_path: Option<&str>,
+    default_file_name: String,
+) -> Result<std::path::PathBuf, String> {
+    let out_path = if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = std::path::PathBuf::from(p);
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("Güvenlik engeli: '..' içeren kayıt yoluna izin verilmez: {p}"));
+        }
+        let resolved = if candidate.is_absolute() {
+            if !is_under_allowed_roots(&candidate, root) {
+                return Err(format!(
+                    "Güvenlik engeli: kayıt yolu yalnızca çalışma alanı veya geçici klasör içinde olabilir: {p}"
+                ));
+            }
+            candidate
+        } else {
+            let r = minus_core::safe_resolve_under(root, p)
+                .ok_or_else(|| format!("Güvenlik engeli: geçersiz göreli kayıt yolu: {p}"))?;
+            if !is_under_allowed_roots(&r, root) {
+                return Err(format!("Güvenlik engeli: sembolik bağ çalışma alanı dışına çıkıyor: {p}"));
+            }
+            r
+        };
+        if is_protected_windows_path(&resolved) || is_sensitive_mcp_output_path(&resolved) {
+            return Err("Güvenlik engeli: korumalı sistem veya sır dosyasına yazılamaz.".to_string());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+            && meta.file_type().is_symlink()
+        {
+            return Err("Güvenlik engeli: sembolik bağ (symlink) üzerine yazılamaz.".to_string());
+        }
+        resolved
+    } else {
+        let dir = root.join("calismalar").join("medya");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(default_file_name)
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Kayıt klasörü oluşturulamadı: {e}"))?;
+    }
+    Ok(out_path)
+}
+
 fn save_mcp_image_bytes(
     root: &std::path::Path,
     bytes: &[u8],
@@ -157,20 +242,11 @@ fn save_mcp_image_bytes(
     } else {
         "png"
     };
-    let out_path = if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
-        std::path::PathBuf::from(p)
-    } else {
-        let dir = root.join("calismalar").join("medya");
-        let _ = std::fs::create_dir_all(&dir);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        dir.join(format!("{file_prefix}_{ts}.{ext}"))
-    };
-    if let Some(parent) = out_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("{file_prefix}_{ts}.{ext}"))?;
     std::fs::write(&out_path, bytes).map_err(|e| format!("Dosya yazılamadı: {e}"))?;
     Ok(out_path)
 }
@@ -224,20 +300,11 @@ pub(crate) fn capture_desktop_screenshot_region_native(
     explicit_path: Option<&str>,
     region: Option<(i32, i32, i32, i32)>,
 ) -> Result<std::path::PathBuf, String> {
-    let out_path = if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
-        std::path::PathBuf::from(p)
-    } else {
-        let dir = root.join("calismalar").join("medya");
-        let _ = std::fs::create_dir_all(&dir);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        dir.join(format!("ekran_{ts}.png"))
-    };
-    if let Some(parent) = out_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("ekran_{ts}.png"))?;
     #[cfg(windows)]
     {
         win_native::capture_screen_region_to_png(&out_path, region)?;
@@ -682,6 +749,47 @@ mod win_native {
         capture_screen_region_to_png(path, None)
     }
 
+    const MAX_CAPTURE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
+    pub(super) fn compute_clamped_capture_region(
+        svx: i32,
+        svy: i32,
+        svw: i32,
+        svh: i32,
+        region: Option<(i32, i32, i32, i32)>,
+    ) -> Result<(i32, i32, i32, i32, usize), String> {
+        if svw <= 0 || svh <= 0 {
+            return Err("Geçersiz sanal ekran boyutu.".to_string());
+        }
+        let max_x = svx.saturating_add(svw);
+        let max_y = svy.saturating_add(svh);
+        let (vx, vy, w, h) = if let Some((rx, ry, rw, rh)) = region {
+            if rw <= 0 || rh <= 0 {
+                return Err(format!("Geçersiz kırpma bölgesi: ({rx}, {ry}, {rw}, {rh})"));
+            }
+            let x0 = rx.clamp(svx, max_x);
+            let y0 = ry.clamp(svy, max_y);
+            let x1 = rx.saturating_add(rw).clamp(svx, max_x);
+            let y1 = ry.saturating_add(rh).clamp(svy, max_y);
+            let cw = x1.saturating_sub(x0);
+            let ch = y1.saturating_sub(y0);
+            if cw <= 0 || ch <= 0 {
+                return Err(format!("Geçersiz kırpma bölgesi: ({rx}, {ry}, {rw}, {rh})"));
+            }
+            (x0, y0, cw, ch)
+        } else {
+            (svx, svy, svw, svh)
+        };
+        let buf_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Ekran yakalama bellek boyutu taşması.".to_string())?;
+        if buf_bytes == 0 || buf_bytes > MAX_CAPTURE_BUFFER_BYTES {
+            return Err(format!("Ekran yakalama alanı güvenli bellek sınırını aşıyor ({w}x{h})."));
+        }
+        Ok((vx, vy, w, h, buf_bytes))
+    }
+
     pub(super) fn capture_screen_region_to_png(
         path: &std::path::Path,
         region: Option<(i32, i32, i32, i32)>,
@@ -691,23 +799,8 @@ mod win_native {
             let svy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let svw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let svh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if svw <= 0 || svh <= 0 {
-                return Err("Geçersiz sanal ekran boyutu.".to_string());
-            }
-            let (vx, vy, w, h) = if let Some((rx, ry, rw, rh)) = region {
-                let x0 = rx.clamp(svx, svx + svw);
-                let y0 = ry.clamp(svy, svy + svh);
-                let x1 = (rx + rw).clamp(svx, svx + svw);
-                let y1 = (ry + rh).clamp(svy, svy + svh);
-                let cw = x1 - x0;
-                let ch = y1 - y0;
-                if cw <= 0 || ch <= 0 {
-                    return Err(format!("Geçersiz kırpma bölgesi: ({rx}, {ry}, {rw}, {rh})"));
-                }
-                (x0, y0, cw, ch)
-            } else {
-                (svx, svy, svw, svh)
-            };
+            let (vx, vy, w, h, buf_bytes) =
+                compute_clamped_capture_region(svx, svy, svw, svh, region)?;
             let hdc_screen = GetDC(None);
             if hdc_screen.is_invalid() {
                 return Err("Ekran DC alınamadı.".to_string());
@@ -732,7 +825,7 @@ mod win_native {
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB.0;
-            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut bgra = vec![0u8; buf_bytes];
             let lines = if blt_res.is_ok() {
                 GetDIBits(
                     hdc_mem,
@@ -1124,13 +1217,21 @@ pub(super) fn call_terminator_mcp_persistent(
     }
 }
 
+static SCULTA_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn shutdown_sculta_client() {
+    if let Some(lock) = SCULTA_CLIENT.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 pub(super) fn call_sculta_mcp_persistent(
     root: &std::path::Path,
     tool: &str,
     args: &Value,
 ) -> String {
-    static SCULTA_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
-        std::sync::OnceLock::new();
     let lock = SCULTA_CLIENT.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
@@ -1879,6 +1980,48 @@ mod desktop_bridge_tests {
         let crop_dims = read_png_dimensions(&crop_png);
         let _ = std::fs::remove_file(&crop_png);
         assert_eq!(crop_dims, Some((cw as u32, ch as u32)));
+    }
+
+    #[test]
+    fn mcp_output_path_blocks_escape_and_sensitive_dirs() {
+        let root = std::env::temp_dir().join(format!("minus_mcp_root_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+
+        // Geçerli göreli yol çalışma alanı altında kabul edilmeli
+        let ok_rel = resolve_safe_mcp_output_path(&root, Some("calismalar/out.png"), "def.png".into());
+        assert!(ok_rel.is_ok(), "expected relative path inside root to succeed: {ok_rel:?}");
+
+        // '..' içeren yol engellenmeli
+        let bad_trav = resolve_safe_mcp_output_path(&root, Some("../escape.png"), "def.png".into());
+        assert!(bad_trav.is_err());
+
+        // Çalışma alanı / temp dışındaki mutlak yol engellenmeli
+        let bad_abs = resolve_safe_mcp_output_path(&root, Some(r"C:\Windows\Temp\evil.png"), "def.png".into());
+        assert!(bad_abs.is_err());
+
+        // Hassas klasör/dosya engellenmeli
+        let bad_secret = resolve_safe_mcp_output_path(&root, Some("ajan-ayar/token.txt"), "def.png".into());
+        assert!(bad_secret.is_err());
+        let bad_git = resolve_safe_mcp_output_path(&root, Some(".git/config"), "def.png".into());
+        assert!(bad_git.is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_region_clamping_handles_overflow_and_buffer_cap() {
+        // i32::MAX taşma girişimi paniklemeden kırpılmalı
+        let res = win_native::compute_clamped_capture_region(0, 0, 1920, 1080, Some((100, 100, i32::MAX, i32::MAX)));
+        let (vx, vy, w, h, bytes) = res.expect("saturating clamp should succeed");
+        assert_eq!((vx, vy, w, h), (100, 100, 1820, 980));
+        assert_eq!(bytes, 1820 * 980 * 4);
+
+        // Negatif veya sıfır boyut reddedilmeli
+        assert!(win_native::compute_clamped_capture_region(0, 0, 1920, 1080, Some((0, 0, -50, 100))).is_err());
+
+        // 128 MiB sınırı aşan sahte dev sanal ekran reddedilmeli
+        assert!(win_native::compute_clamped_capture_region(0, 0, 20000, 20000, None).is_err());
     }
 }
 

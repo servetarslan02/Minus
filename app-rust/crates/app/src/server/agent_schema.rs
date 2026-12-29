@@ -1,5 +1,6 @@
 use super::*;
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn save_direct_turn_to_session_db(
     session_db: &std::path::Path,
     sid: &str,
@@ -296,16 +297,17 @@ pub(super) fn load_recent_session_messages(
                 .and_then(|m| m.get("role"))
                 .and_then(|v| v.as_str())
                 == Some("user")
-            && let Some(new_txt) = msg.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                let last = normalized.last_mut().unwrap();
-                if let Some(prev_txt) = last.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                    last["content"] = json!(format!("{prev_txt}\n\n{new_txt}"));
-                    continue;
-                } else if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
-                    arr.push(json!({ "type": "text", "text": format!("\n\n{new_txt}") }));
-                    continue;
-                }
+            && let Some(new_txt) = msg.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+            && let Some(last) = normalized.last_mut()
+        {
+            if let Some(prev_txt) = last.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                last["content"] = json!(format!("{prev_txt}\n\n{new_txt}"));
+                continue;
+            } else if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                arr.push(json!({ "type": "text", "text": format!("\n\n{new_txt}") }));
+                continue;
             }
+        }
         if cur_role == "assistant"
             && msg.get("tool_calls").is_none()
             && normalized
@@ -315,13 +317,13 @@ pub(super) fn load_recent_session_messages(
                         && m.get("tool_calls").is_none()
                 })
                 .unwrap_or(false)
-            && let Some(new_txt) = msg.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                let last = normalized.last_mut().unwrap();
-                if let Some(prev_txt) = last.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                    last["content"] = json!(format!("{prev_txt}\n\n{new_txt}"));
-                    continue;
-                }
-            }
+            && let Some(new_txt) = msg.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+            && let Some(last) = normalized.last_mut()
+            && let Some(prev_txt) = last.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+        {
+            last["content"] = json!(format!("{prev_txt}\n\n{new_txt}"));
+            continue;
+        }
         normalized.push(msg);
     }
     normalized
@@ -652,7 +654,7 @@ pub(super) fn suggest_matching_skill(skills_dir: &Path, user_text: &str) -> Opti
         "bir", "ve", "bu", "icin", "ile", "olan", "var", "nasil", "nedir", "daha", "cok",
         "gibi", "ama", "the", "and", "for", "with", "that", "this", "use", "skill",
     ];
-    let q_tokens: Vec<String> = low
+    let q_tokens: std::collections::HashSet<String> = low
         .split(|c: char| !c.is_alphanumeric() && c != '-')
         .filter(|w| w.chars().count() >= 3 && !STOP.contains(w))
         .map(ToString::to_string)
@@ -660,20 +662,33 @@ pub(super) fn suggest_matching_skill(skills_dir: &Path, user_text: &str) -> Opti
     if q_tokens.len() < 2 {
         return None;
     }
-    let catalog = build_skill_catalog(skills_dir, 6000);
+    let entries = minus_memory::list_skill_catalog_entries(skills_dir);
     let mut best: Option<(usize, String)> = None;
-    for line in catalog.lines().skip(1) {
-        let Some(rest) = line.strip_prefix("- ") else { continue };
-        let Some((name, desc)) = rest.split_once(':') else { continue };
-        let hay = minus_memory::normalize_tr_lower(&format!("{} {}", name.trim(), desc.trim()));
+    for (name, desc) in entries {
+        let hay = minus_memory::normalize_tr_lower(&format!("{name} {desc}"));
+        let hay_tokens: Vec<&str> = hay
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
         let mut hits = 0usize;
         for t in &q_tokens {
-            if hay.contains(t) {
+            let t_chars = t.chars().count();
+            let matched = hay_tokens.iter().any(|h| {
+                if *h == t.as_str() {
+                    return true;
+                }
+                if t_chars >= 4 && h.chars().count() >= 4 {
+                    h.starts_with(t.as_str()) || t.starts_with(*h)
+                } else {
+                    false
+                }
+            });
+            if matched {
                 hits += 1;
             }
         }
         if hits >= 2 && best.as_ref().map(|b| hits > b.0).unwrap_or(true) {
-            best = Some((hits, name.trim().to_string()));
+            best = Some((hits, name));
         }
     }
     best.map(|(_, n)| n)
@@ -733,5 +748,48 @@ pub(super) fn strip_html_to_text(html: &str) -> String {
         i += ch.len_utf8();
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod skills_module13_tests {
+    use super::*;
+
+    #[test]
+    fn suggest_matching_skill_deduplicates_and_avoids_substring_false_positives() {
+        let tmp = std::env::temp_dir().join(format!("minus_m13_suggest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("rust-gelistirme")).unwrap();
+        fs::write(
+            tmp.join("rust-gelistirme").join("SKILL.md"),
+            "---\nname: rust-gelistirme\ndescription: \"Rust cargo derleme, clippy ve test rehberi\"\n---\n# Rust\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.join("varlik-bulma")).unwrap();
+        fs::write(
+            tmp.join("varlik-bulma").join("SKILL.md"),
+            "---\nname: varlik-bulma\ndescription: \"Oyun var ve ara medya paketi\"\n---\n# Varlik\n",
+        )
+        .unwrap();
+
+        // Tek kelimenin tekrarı hits>=2 eşiğini geçmemeli
+        assert_eq!(
+            suggest_matching_skill(&tmp, "rust rust rust rust lütfen kontrol et"),
+            None
+        );
+
+        // Kısa 3 harfli tokenlar alakasız kelimeler içinde alt-dize olarak eşleşmemeli
+        assert_eq!(
+            suggest_matching_skill(&tmp, "karakterler kararli sekilde calisiyor mu"),
+            None
+        );
+
+        // İki farklı gerçek eşleşme doğru beceriyi önermeli
+        assert_eq!(
+            suggest_matching_skill(&tmp, "Rust cargo derleme hatasini nasil cozerim"),
+            Some("rust-gelistirme".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
 

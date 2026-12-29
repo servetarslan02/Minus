@@ -56,20 +56,47 @@ fn lock_for(path: &Path) -> Arc<Mutex<()>> {
 
 /// WAL modu, `NORMAL` senkronizasyon, `5000 ms` busy_timeout ve `foreign_keys` ile
 /// yazılabilir SQLite bağlantısı açar (gerekirse üst klasörü oluşturur).
+/// `journal_mode = WAL` dosya başına yalnızca bir kez uygulanarak tekrarlı yazmalarda
+/// gereksiz WAL kilidi ve disk overhead'i önlenir.
 pub fn open_sqlite_wal(path: &Path) -> Result<Connection, rusqlite::Error> {
+    use std::collections::HashSet;
+    static WAL_READY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_millis(5000))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -8000;
-         PRAGMA wal_autocheckpoint = 1000;",
-    )?;
+    let key = canonical_key(path);
+    let need_wal = {
+        let set = WAL_READY
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !set.contains(&key)
+    };
+    if need_wal {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;
+             PRAGMA wal_autocheckpoint = 1000;",
+        )?;
+        let mut set = WAL_READY
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.insert(key);
+    } else {
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;",
+        )?;
+    }
     Ok(conn)
 }
 

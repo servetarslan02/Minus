@@ -25,64 +25,82 @@ pub struct EvalReport {
 pub fn run_core_eval_suite() -> EvalReport {
     let mut failures = Vec::new();
 
-    // 1) 30+ bozuk tool-call & gevşek JSON onarım vakası
-    let broken_arg_cases: &[&str] = &[
-        "{\"path\":\"a.rs\"}",
-        "{\"path\":\"a.rs\",}",
-        "{'path':'a.rs'}",
-        "{'path':'a.rs',}",
-        "```json\n{\"path\":\"a.rs\",}\n```",
-        "```\n{\"a\":1,\"b\":[1,2,]}\n```",
-        "// yorum\n{\"a\":1}",
-        "{\"a\":1 /* satir ici yorum */}",
-        "{\"a\":1, \"b\":{\"c\":2,},}",
-        "{\"path\":\"a.rs\"",
-        "{\"items\":[1,2,3",
-        "{\"nested\":{\"k\":\"v\"",
-        "  {'k': 'v', 'n': 42,}  ",
-        "```json\n// aciklama\n{'cmd': 'Get-Date',}\n```",
-        "{\"a\":\"metin // yorum degil\",}",
-        "{\"a\":\"tek 'tirnak' iceride\",}",
-        "{\"arr\":[{\"x\":1,},{\"y\":2,},]}",
-        "prefix text {\"ok\":true,}",
-        "{\"empty\":{},}",
-        "{\"unicode\":\"Türkçe ğüşıöç\",}",
+    // 1) 30+ bozuk tool-call & gevşek JSON onarım vakası (anahtar/değer doğrulamalı)
+    let broken_arg_cases: &[(&str, &str, serde_json::Value)] = &[
+        ("{\"path\":\"a.rs\"}", "path", serde_json::json!("a.rs")),
+        ("{\"path\":\"a.rs\",}", "path", serde_json::json!("a.rs")),
+        ("{'path':'a.rs'}", "path", serde_json::json!("a.rs")),
+        ("{'path':'a.rs',}", "path", serde_json::json!("a.rs")),
+        ("```json\n{\"path\":\"a.rs\",}\n```", "path", serde_json::json!("a.rs")),
+        ("```\n{\"a\":1,\"b\":[1,2,]}\n```", "b", serde_json::json!([1, 2])),
+        ("// yorum\n{\"a\":1}", "a", serde_json::json!(1)),
+        ("{\"a\":1 /* satir ici yorum */}", "a", serde_json::json!(1)),
+        ("{\"a\":1, \"b\":{\"c\":2,},}", "b", serde_json::json!({"c": 2})),
+        ("{\"path\":\"a.rs\"", "path", serde_json::json!("a.rs")),
+        ("{\"items\":[1,2,3", "items", serde_json::json!([1, 2, 3])),
+        ("{\"nested\":{\"k\":\"v\"", "nested", serde_json::json!({"k": "v"})),
+        ("  {'k': 'v', 'n': 42,}  ", "n", serde_json::json!(42)),
+        ("```json\n// aciklama\n{'cmd': 'Get-Date',}\n```", "cmd", serde_json::json!("Get-Date")),
+        ("{\"a\":\"metin // yorum degil\",}", "a", serde_json::json!("metin // yorum degil")),
+        ("{\"a\":\"tek 'tirnak' iceride\",}", "a", serde_json::json!("tek 'tirnak' iceride")),
+        ("{\"arr\":[{\"x\":1,},{\"y\":2,},]}", "arr", serde_json::json!([{"x": 1}, {"y": 2}])),
+        ("prefix text {\"ok\":true,}", "ok", serde_json::json!(true)),
+        ("{\"empty\":{},}", "empty", serde_json::json!({})),
+        ("{\"unicode\":\"Türkçe ğüşıöç\",}", "unicode", serde_json::json!("Türkçe ğüşıöç")),
     ];
 
-    let broken_tag_cases: &[&str] = &[
-        "<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>",
-        "<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\",}}</tool_call>",
-        "<tool_call>{'name':'dosya_oku','arguments':{'path':'a.rs',}}</tool_call>",
-        "<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}",
-        "<tool_call><function=dosya_oku><parameter=path>a.rs</parameter></function></tool_call>",
-        "<tool_call><function=dosya_oku><parameter=path>a.rs</parameter><parameter=limit>10</parameter></function>",
-        "<function=web_search><parameter=query>rust axum</parameter></function>",
-        "call:dosya_oku{\"path\":\"a.rs\"}",
-        "call:dosya_oku{'path':'a.rs',}",
-        "<tool_call>```json\n{\"name\":\"not_oku\",\"arguments\":{\"ad\":\"plan.md\",}}\n```</tool_call>",
-        "<tool_call>{\"name\":\"powershell\",\"arguments\":\"{\\\"command\\\":\\\"Get-Date\\\"}\"}</tool_call>",
+    let broken_tag_cases: &[(&str, usize, &str, &str, serde_json::Value)] = &[
+        ("<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\",}}</tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("<tool_call>{'name':'dosya_oku','arguments':{'path':'a.rs',}}</tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("<tool_call><function=dosya_oku><parameter=path>a.rs</parameter></function></tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("<tool_call><function=dosya_oku><parameter=path>a.rs</parameter><parameter=limit>10</parameter></function>", 1, "dosya_oku", "limit", serde_json::json!(10)),
+        ("<function=web_search><parameter=query>rust axum</parameter></function>", 1, "web_search", "query", serde_json::json!("rust axum")),
+        ("call:dosya_oku{\"path\":\"a.rs\"}", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("call:dosya_oku{'path':'a.rs',}", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
+        ("<tool_call>```json\n{\"name\":\"not_oku\",\"arguments\":{\"ad\":\"plan.md\",}}\n```</tool_call>", 1, "not_oku", "ad", serde_json::json!("plan.md")),
+        ("<tool_call>{\"name\":\"powershell\",\"arguments\":\"{\\\"command\\\":\\\"Get-Date\\\"}\"}</tool_call>", 1, "powershell", "command", serde_json::json!("Get-Date")),
+        (
+            "<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>\n<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"b.rs\"}}</tool_call>",
+            2,
+            "dosya_oku",
+            "path",
+            serde_json::json!("a.rs"),
+        ),
     ];
 
     let mut passed_cnt = 0usize;
     let total_cnt = broken_arg_cases.len() + broken_tag_cases.len();
 
-    for (i, raw) in broken_arg_cases.iter().enumerate() {
-        if heal_tool_arguments(raw).is_ok() {
-            passed_cnt += 1;
-        } else {
-            failures.push(format!("arg_case[{i}] başarısız: {raw}"));
+    for (i, (raw, key, expected)) in broken_arg_cases.iter().enumerate() {
+        match heal_tool_arguments(raw) {
+            Ok((val, _)) if val.get(*key) == Some(expected) => {
+                passed_cnt += 1;
+            }
+            Ok((val, _)) => {
+                failures.push(format!("arg_case[{i}] değer uyuşmazlığı: {key}={expected:?} beklenirken {val:?}"));
+            }
+            Err(_) => {
+                failures.push(format!("arg_case[{i}] başarısız: {raw}"));
+            }
         }
     }
-    for (i, raw) in broken_tag_cases.iter().enumerate() {
+    for (i, (raw, exp_count, exp_name, key, expected)) in broken_tag_cases.iter().enumerate() {
         let calls = extract_healed_tool_calls(raw);
-        if !calls.is_empty() && !calls[0].name.is_empty() {
+        if calls.len() == *exp_count
+            && calls[0].name == *exp_name
+            && calls[0].arguments.get(*key) == Some(expected)
+        {
             passed_cnt += 1;
         } else {
-            failures.push(format!("tag_case[{i}] başarısız: {raw}"));
+            failures.push(format!(
+                "tag_case[{i}] başarısız (beklenen count={exp_count}, name={exp_name}, {key}={expected:?}; gelen={calls:?})"
+            ));
         }
     }
 
-    // 2) Kod bloğu içi sahte çağrı izolasyonu (0 yanlış pozitif zorunlu)
+    // 2) Kod bloğu ve <think> içi sahte çağrı izolasyonu (0 yanlış pozitif zorunlu)
     let code_block_samples = [
         "```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"echo\"}}</tool_call>\n```",
         "Örnek: `<tool_call>{\"name\":\"dosya_yaz\"}</tool_call>`",
@@ -92,24 +110,31 @@ pub fn run_core_eval_suite() -> EvalReport {
         "Satır içi çift backtick: ``<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>``",
         "```rust\nlet fence = \"```\";\n// <tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```",
         "Not: recall: powershell{\"command\":\"dir\"} ve API call: status\n{\"ok\":true}",
+        "<think>Taslak: <tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call></think>Normal metin.",
+        "<think>Kapanmamış düşünce call:powershell{\"command\":\"dir\"}",
+        "<thought><function=powershell><parameter=command>dir</parameter></function></thought>Sadece açıklama.",
     ];
     let mut fp = 0usize;
     for s in code_block_samples {
         fp += extract_healed_tool_calls(s).len();
     }
     let mixed_sample = concat!(
+        "<think>Bunu çalıştırmayacağım: <tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call></think>\n",
         "Örnek:\n```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\n",
         "Şimdi gerçek çağrı:\n<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>"
     );
     let mixed_calls = extract_healed_tool_calls(mixed_sample);
-    if mixed_calls.len() != 1 || mixed_calls[0].name != "dosya_oku" {
+    if mixed_calls.len() != 1
+        || mixed_calls[0].name != "dosya_oku"
+        || mixed_calls[0].arguments.get("path") != Some(&serde_json::json!("a.rs"))
+    {
         fp += 1;
         failures.push(format!(
-            "Karışık kod bloğu + gerçek araç çağrısı izolasyonu başarısız: {mixed_calls:?}"
+            "Karışık kod bloğu/<think> + gerçek araç çağrısı izolasyonu başarısız: {mixed_calls:?}"
         ));
     }
     if fp > 0 {
-        failures.push(format!("Kod bloğu içinde {fp} sahte araç çağrısı tetiklendi"));
+        failures.push(format!("Kod bloğu veya <think> içinde {fp} sahte araç çağrısı tetiklendi"));
     }
 
     // 3) Prefix-Stable Prompt Cache determinizmi + dinamik sızıntı kontrolü

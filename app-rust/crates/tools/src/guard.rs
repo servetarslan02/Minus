@@ -232,20 +232,79 @@
         if has_encoded_command_flag(&norm) {
             return Err("Güvenlik guard: şifrelenmiş PowerShell (-EncodedCommand/-enc) çalıştırması engellendi.".to_string());
         }
+        let has_dyn_builder = norm.contains(" -f ")
+            || norm.contains("-join")
+            || norm.contains('+')
+            || contains_word(&norm, "gal")
+            || norm.contains("get-alias")
+            || contains_word(&norm, "gcm")
+            || norm.contains("get-command");
+        let has_call_paren = norm.contains("& (")
+            || norm.contains("&(")
+            || norm.contains(". (")
+            || norm.contains(".(");
+        let has_call_var = norm.contains("& $")
+            || norm.contains("&$")
+            || norm.contains(". $")
+            || norm.contains(".$");
         if contains_word(&norm, "iex")
             || norm.contains("invoke-expression")
+            || contains_word(&norm, "icm")
+            || norm.contains("invoke-command")
             || norm.contains("scriptblock]::create")
+            || norm.contains("powershell]::create")
+            || norm.contains(".invokescript(")
+            || norm.contains("newscriptblock(")
+            || norm.contains("expandstring(")
             || (norm.contains("frombase64string")
-                && (norm.contains(".invoke(") || norm.contains("| &") || norm.contains("& (")))
+                && (norm.contains(".invoke(")
+                    || norm.contains("| &")
+                    || has_call_paren
+                    || has_call_var
+                    || norm.contains("invoke-command")
+                    || contains_word(&norm, "icm")
+                    || norm.contains("start-process")
+                    || contains_word(&norm, "saps")))
+            || ((has_call_paren || has_call_var) && (has_dyn_builder || norm.contains(';')))
         {
-            return Err("Güvenlik guard: dinamik kod değerlendirme (IEX / Invoke-Expression / ScriptBlock::Create) engellendi.".to_string());
+            return Err("Güvenlik guard: dinamik kod değerlendirme (IEX / Invoke-Expression / Invoke-Command / ScriptBlock::Create / dinamik çağrı) engellendi.".to_string());
         }
-        // Bayrak sırası veya tırnak kullanımı değiştirilmiş kök/sistem dizini silme komutlarını yakala
-        if (norm.contains("remove-item") || norm.contains("ri ") || norm.contains("del ") || norm.contains("rd "))
-            && (norm.contains("-recurse") || norm.contains("/s"))
+        // Minus sır ve kimlik doğrulama dosyalarının PowerShell üzerinden okunmasını/değiştirilmesini engelle
+        // (yol öneki olmadan veya joker karakterle erişim dahil)
+        let norm_slash = norm.replace('/', "\\");
+        if [
+            "auth.json",
+            "auth.jso",
+            "cloud-providers.json",
+            "cloud-providers.",
+            "embed-config.json",
+            "embed-config.",
+        ]
+        .iter()
+        .any(|secret| norm_slash.contains(secret))
+            || norm_slash.contains("data\\*.json")
+            || norm_slash.contains("\\data\\*.json")
+        {
+            return Err("Güvenlik guard: korumalı sır veya kimlik doğrulama dosyasına kabuk erişimi engellendi.".to_string());
+        }
+        // Bayrak sırası veya tırnak kullanımı değiştirilmiş kök/sistem/kullanıcı profili silme komutlarını yakala
+        if (norm.contains("remove-item")
+            || contains_word(&norm, "ri")
+            || contains_word(&norm, "rm")
+            || contains_word(&norm, "del")
+            || contains_word(&norm, "erase")
+            || contains_word(&norm, "rd")
+            || contains_word(&norm, "rmdir"))
+            && (norm.contains("-recurse")
+                || contains_word(&norm, "-r")
+                || norm.contains("/s"))
         {
             let targets_root_or_system = norm.contains("$env:systemdrive")
-                || ["c:\\", "c:/", "d:\\", "d:/"].iter().any(|drive| {
+                || norm.contains("$env:windir")
+                || norm.contains("%windir%")
+                || norm.contains("$env:userprofile")
+                || norm.contains("%userprofile%")
+                || ["c:\\", "c:/", "d:\\", "d:/", "e:\\", "e:/"].iter().any(|drive| {
                     if let Some(after) = norm.split(drive).nth(1) {
                         let trimmed_after = after.trim_start();
                         trimmed_after.is_empty()
@@ -253,15 +312,48 @@
                             || trimmed_after.starts_with('-')
                             || trimmed_after.starts_with('/')
                             || trimmed_after.starts_with("windows")
+                            || trimmed_after.starts_with("users")
+                            || trimmed_after.starts_with("program files")
                     } else {
                         false
                     }
                 });
             if targets_root_or_system {
-                return Err("Güvenlik guard: kök/sistem dizini özyinelemeli silme komutu engellendi.".to_string());
+                return Err("Güvenlik guard: kök/sistem/kullanıcı dizini özyinelemeli silme komutu engellendi.".to_string());
             }
         }
         check_llama_protection(&norm)?;
         check_unity_assets_violation(&norm)?;
         Ok(())
     }
+
+#[cfg(test)]
+mod guard_audit_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_rm_rmdir_and_dynamic_invocation_bypasses() {
+        assert!(check_command(r"rm -Recurse -Force C:\").is_err());
+        assert!(check_command(r"rmdir /s /q C:\").is_err());
+        assert!(check_command(r"erase /s /q C:\windows").is_err());
+        assert!(check_command(r"Remove-Item -Recurse -Force $env:USERPROFILE").is_err());
+        assert!(check_command(r"rd /s /q C:\Users\serve").is_err());
+        assert!(check_command(r#"$a='task'; $b='kill'; & ($a+$b) /f /im llama-server.exe"#).is_err());
+        assert!(check_command(r#"$a='task'; $b='kill'; $c=$a+$b; & $c /f /im llama-server.exe"#).is_err());
+        assert!(check_command(r#"& ("{0}{1}" -f 'Remove-','Item') -Recurse -Force C:\"#).is_err());
+        assert!(check_command(r"Invoke-Command -ScriptBlock { whoami }").is_err());
+        assert!(check_command(r"Get-Content C:\Users\serve\Minus\data\auth.json").is_err());
+        assert!(check_command(r"cd data; Get-Content auth.json").is_err());
+        assert!(check_command(r"Get-Content data\*.json").is_err());
+        assert!(check_command(r"Get-Content .\data\auth.jso*").is_err());
+        assert!(check_command(r"Get-Content data\cloud-providers.*").is_err());
+        assert!(check_command(r"cat data/cloud-providers.json").is_err());
+        assert!(check_command(r#"&("{0}{1}" -f 'Remove-','Item') -Recurse -Force C:\"#).is_err());
+        assert!(check_command(r#"$a='tas'; $b='kkill'; $c=$a+$b; &$c /f /im llama-server.exe"#).is_err());
+        assert!(check_command(r#"$ExecutionContext.InvokeCommand.NewScriptBlock("whoami")"#).is_err());
+        assert!(check_command(r"$ExecutionContext.InvokeCommand.InvokeScript('whoami')").is_err());
+        assert!(check_command(r"[PowerShell]::Create().AddScript('whoami').Invoke()").is_err());
+        assert!(check_command("Get-ChildItem src").is_ok());
+        assert!(check_command("git status").is_ok());
+    }
+}

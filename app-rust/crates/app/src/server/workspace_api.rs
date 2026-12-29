@@ -82,12 +82,19 @@ pub(super) async fn api_local_image(
         && meta.len() > MAX_IMG_BYTES {
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "görsel 25 MB sınırını aşıyor" }))).into_response();
         }
+    let csp = if ext == "svg" {
+        "default-src 'none'; sandbox"
+    } else {
+        "default-src 'none'"
+    };
     match tokio::fs::read(&canon).await {
         Ok(bytes) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime),
                 (header::CACHE_CONTROL, "no-cache"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CONTENT_SECURITY_POLICY, csp),
             ],
             bytes,
         )
@@ -207,6 +214,11 @@ pub(super) async fn api_local_media(
                             && f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
                                 let mut buf = vec![0u8; len];
                                 if f.read_exact(&mut buf).await.is_ok() {
+                                    let media_csp = if ext == "svg" {
+                                        "default-src 'none'; sandbox"
+                                    } else {
+                                        "default-src 'self'"
+                                    };
                                     return (
                                         StatusCode::PARTIAL_CONTENT,
                                         [
@@ -215,6 +227,8 @@ pub(super) async fn api_local_media(
                                             (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}")),
                                             (header::CONTENT_LENGTH, len.to_string()),
                                             (header::CACHE_CONTROL, "no-cache".to_string()),
+                                            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                                            (header::CONTENT_SECURITY_POLICY, media_csp.to_string()),
                                         ],
                                         buf,
                                     )
@@ -245,6 +259,11 @@ pub(super) async fn api_local_media(
                     Err(e) => Some((Err(e), None)),
                 }
             });
+            let media_csp = if ext == "svg" {
+                "default-src 'none'; sandbox"
+            } else {
+                "default-src 'self'"
+            };
             (
                 StatusCode::OK,
                 [
@@ -253,6 +272,8 @@ pub(super) async fn api_local_media(
                     (header::CONTENT_LENGTH, total_len.to_string()),
                     (header::CONTENT_DISPOSITION, "inline".to_string()),
                     (header::CACHE_CONTROL, "no-cache".to_string()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    (header::CONTENT_SECURITY_POLICY, media_csp.to_string()),
                 ],
                 axum::body::Body::from_stream(stream),
             )
@@ -354,7 +375,22 @@ pub(super) async fn api_upload_drop(
             .and_then(|s| s.to_str())
             .unwrap_or("dosya.bin")
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .map(|c| match c {
+                'ç' => 'c',
+                'Ç' => 'C',
+                'ğ' => 'g',
+                'Ğ' => 'G',
+                'ı' => 'i',
+                'İ' => 'I',
+                'ö' => 'o',
+                'Ö' => 'O',
+                'ş' => 's',
+                'Ş' => 'S',
+                'ü' => 'u',
+                'Ü' => 'U',
+                c if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') => c,
+                _ => '_',
+            })
             .take(120)
             .collect();
         if safe_name.trim_matches('.').is_empty() {
@@ -365,7 +401,7 @@ pub(super) async fn api_upload_drop(
         {
             sb.join(tools_fs::sandbox_category_for_file(&safe_name))
         } else {
-            std::env::temp_dir().join("minus").join("drops")
+            minus_core::jarvis_temp_dir().join("drops")
         };
         std::fs::create_dir_all(&drop_dir)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -406,6 +442,7 @@ pub(super) async fn api_upload_drop(
 }
 
 pub(super) async fn api_undo_revert_files(
+    State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
     let paths: Vec<String> = body
@@ -421,11 +458,13 @@ pub(super) async fn api_undo_revert_files(
     if paths.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Geri alınacak dosya listesi boş." }))).into_response();
     }
+    let root = state.paths.root.clone();
     let (reverted, errors) = tokio::task::spawn_blocking(move || {
         let mut reverted = Vec::new();
         let mut errors = Vec::new();
         for p in paths {
-            let pb = PathBuf::from(&p);
+            let raw_pb = PathBuf::from(&p);
+            let pb = if raw_pb.is_absolute() { raw_pb } else { root.join(raw_pb) };
             if is_protected_windows_path(&pb) {
                 errors.push(format!("{p}: korumalı sistem yolu"));
                 continue;
@@ -449,18 +488,35 @@ pub(super) async fn api_undo_revert_files(
 }
 
 pub(super) async fn api_file_history_diff(
+    State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let raw_path = q.get("path").map(|s| s.trim()).unwrap_or("").to_string();
     if raw_path.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
     }
-    let pb = PathBuf::from(&raw_path);
+    let raw_pb = PathBuf::from(&raw_path);
+    let pb = if raw_pb.is_absolute() {
+        raw_pb
+    } else {
+        state.paths.root.join(raw_pb)
+    };
     if is_protected_windows_path(&pb) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Korumalı sistem yolu" }))).into_response();
     }
+    let root = state.paths.root.clone();
     let diff_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let before = crate::v4::system::global_file_history().latest_snapshot(&pb);
+        let in_workspace = std::fs::canonicalize(&root)
+            .ok()
+            .zip(std::fs::canonicalize(&pb).ok())
+            .is_some_and(|(r, p)| p.starts_with(&r));
+        if before.is_none() && !in_workspace {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Dosya geçmişinde kaydı bulunmayan çalışma klasörü dışı dosya okunamaz.".to_string(),
+            ));
+        }
         let after = match std::fs::symlink_metadata(&pb) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err((StatusCode::FORBIDDEN, "Sembolik bağ (symlink) için diff alınamaz.".to_string()));
@@ -528,24 +584,34 @@ pub(super) async fn api_chat_compare(
     if targets.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "En az 1 hedef model seçin." }))).into_response();
     }
-    let cloud_providers = minus_agent::cloud::load_cloud_providers(&state.paths.data_dir);
+    const LOCAL_COMPARE_TIMEOUT_SECS: u64 = 120;
+    let started_total = std::time::Instant::now();
     let strata_port = state.paths.strata_port;
     let llama_port = state.paths.llama_port;
-    let (strata_up, llama_up) = tokio::task::spawn_blocking(move || (port_open(strata_port), port_open(llama_port)))
-        .await
-        .unwrap_or((false, false));
+    let data_dir = state.paths.data_dir.clone();
+    let qwen_yaml = state.paths.qwen_yaml.clone();
+    let (cloud_providers, strata_up, llama_up, yaml_default_model) = tokio::task::spawn_blocking(move || {
+        let cps = minus_agent::cloud::load_cloud_providers(&data_dir);
+        let su = port_open(strata_port);
+        let lu = port_open(llama_port);
+        let (dm, _, _) = minus_core::read_active_model_from_yaml(&qwen_yaml);
+        (cps, su, lu, dm)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), false, false, String::new()));
     let strata_key = if strata_up {
         minus_agent::get_strata_api_key()
     } else {
         None
     };
-    let (yaml_default_model, _, _) = minus_core::read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let local_serial = Arc::new(tokio::sync::Mutex::new(()));
     let futs = targets.into_iter().take(2).map(|t| {
         let state = state.clone();
         let prompt = prompt.clone();
         let cloud_providers = cloud_providers.clone();
         let strata_key = strata_key.clone();
         let yaml_default_model = yaml_default_model.clone();
+        let local_serial = local_serial.clone();
         async move {
             let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("model").to_string();
             let label = t.get("label").and_then(|v| v.as_str()).unwrap_or(&tid).to_string();
@@ -598,6 +664,8 @@ pub(super) async fn api_chat_compare(
                         "ms": started.elapsed().as_millis() as u64
                     });
                 }
+                let _local_guard = local_serial.lock().await;
+                let _admit = crate::v4::engine::global_admission().acquire_low().await;
                 let base = if strata_up { state.paths.strata_base() } else { state.paths.llama_base() };
                 let eff_model = if !model.is_empty() {
                     model.clone()
@@ -610,7 +678,7 @@ pub(super) async fn api_chat_compare(
                 };
                 let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
                 let mut req = state.http.post(&url)
-                    .timeout(Duration::from_secs(90))
+                    .timeout(Duration::from_secs(LOCAL_COMPARE_TIMEOUT_SECS))
                     .json(&json!({
                         "model": eff_model,
                         "max_tokens": max_tokens,
@@ -671,6 +739,15 @@ pub(super) async fn api_chat_compare(
     let mut out = json!({ "ok": any_ok, "results": results });
     if !any_ok {
         out["error"] = json!("Tüm hedef modeller başarısız oldu.");
+        eprintln!(
+            "[minus-compare] tüm hedef modeller başarısız (total_ms={})",
+            started_total.elapsed().as_millis() as u64
+        );
+    } else {
+        eprintln!(
+            "[minus-compare] tamamlandı (total_ms={})",
+            started_total.elapsed().as_millis() as u64
+        );
     }
     Json(out).into_response()
 }
@@ -706,7 +783,8 @@ pub(super) async fn api_workspace_symbols(
             line: usize,
             preview: String,
         }
-        static SYM_CACHE: OnceLock<Mutex<HashMap<PathBuf, (i64, Vec<CachedSym>)>>> = OnceLock::new();
+        type SymCacheMap = HashMap<PathBuf, (i64, Vec<CachedSym>)>;
+        static SYM_CACHE: OnceLock<Mutex<SymCacheMap>> = OnceLock::new();
         let cache = SYM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let now = now_ms();
         let cached_all: Option<Vec<CachedSym>> = {
@@ -766,38 +844,7 @@ pub(super) async fn api_workspace_symbols(
                             break;
                         }
                         let tr = line.trim();
-                        let parsed: Option<(&'static str, &str)> = if let Some(rest) = tr
-                            .strip_prefix("pub async fn ")
-                            .or_else(|| tr.strip_prefix("pub(super) async fn "))
-                            .or_else(|| tr.strip_prefix("pub fn "))
-                            .or_else(|| tr.strip_prefix("pub(super) fn "))
-                            .or_else(|| tr.strip_prefix("async fn "))
-                            .or_else(|| tr.strip_prefix("fn "))
-                        {
-                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
-                        } else if let Some(rest) = tr
-                            .strip_prefix("pub struct ")
-                            .or_else(|| tr.strip_prefix("struct "))
-                        {
-                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("struct", n))
-                        } else if let Some(rest) = tr
-                            .strip_prefix("export default function ")
-                            .or_else(|| tr.strip_prefix("export async function "))
-                            .or_else(|| tr.strip_prefix("export function "))
-                            .or_else(|| tr.strip_prefix("async function "))
-                            .or_else(|| tr.strip_prefix("function "))
-                            .or_else(|| tr.strip_prefix("def "))
-                        {
-                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("fn", n))
-                        } else if let Some(rest) = tr
-                            .strip_prefix("export class ")
-                            .or_else(|| tr.strip_prefix("public class "))
-                            .or_else(|| tr.strip_prefix("class "))
-                        {
-                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().map(|n| ("class", n))
-                        } else {
-                            None
-                        };
+                        let parsed = extract_symbol_from_line(tr);
                         if let Some((kind, name)) = parsed {
                             if name.len() < 2 {
                                 continue;
@@ -878,7 +925,16 @@ pub(super) async fn api_workspace_symbol_body(
         }
         _ => {}
     }
-    match tokio::fs::read_to_string(&pb).await {
+    let canon = match tokio::fs::canonicalize(&pb).await {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+        }
+    };
+    if is_protected_windows_path(&canon) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+    }
+    match tokio::fs::read_to_string(&canon).await {
         Ok(content) => {
             let lines: Vec<&str> = content.lines().collect();
             let start = line.saturating_sub(2).min(lines.len());
@@ -891,7 +947,7 @@ pub(super) async fn api_workspace_symbol_body(
                 .join("\n");
             Json(json!({
                 "ok": true,
-                "path": pb.display().to_string(),
+                "path": canon.display().to_string(),
                 "line": start + 1,
                 "end_line": end,
                 "chars": body.chars().count(),
@@ -1097,4 +1153,111 @@ pub(super) async fn api_todos_clear(
     };
     Json(json!({ "ok": true, "removed": r1 + r2 })).into_response()
 }
+
+pub(crate) fn extract_symbol_from_line(tr: &str) -> Option<(&'static str, &str)> {
+    fn take_ident(rest: &str) -> Option<&str> {
+        rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .filter(|n| n.len() >= 2)
+    }
+    if let Some(rest) = tr
+        .strip_prefix("pub async fn ")
+        .or_else(|| tr.strip_prefix("pub(super) async fn "))
+        .or_else(|| tr.strip_prefix("pub(crate) async fn "))
+        .or_else(|| tr.strip_prefix("pub const fn "))
+        .or_else(|| tr.strip_prefix("pub(crate) const fn "))
+        .or_else(|| tr.strip_prefix("pub unsafe fn "))
+        .or_else(|| tr.strip_prefix("pub fn "))
+        .or_else(|| tr.strip_prefix("pub(super) fn "))
+        .or_else(|| tr.strip_prefix("pub(crate) fn "))
+        .or_else(|| tr.strip_prefix("const fn "))
+        .or_else(|| tr.strip_prefix("async fn "))
+        .or_else(|| tr.strip_prefix("fn "))
+    {
+        return take_ident(rest).map(|n| ("fn", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("pub struct ")
+        .or_else(|| tr.strip_prefix("pub(crate) struct "))
+        .or_else(|| tr.strip_prefix("pub(super) struct "))
+        .or_else(|| tr.strip_prefix("struct "))
+    {
+        return take_ident(rest).map(|n| ("struct", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("pub enum ")
+        .or_else(|| tr.strip_prefix("pub(crate) enum "))
+        .or_else(|| tr.strip_prefix("pub(super) enum "))
+        .or_else(|| tr.strip_prefix("enum "))
+    {
+        return take_ident(rest).map(|n| ("enum", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("pub trait ")
+        .or_else(|| tr.strip_prefix("pub(crate) trait "))
+        .or_else(|| tr.strip_prefix("trait "))
+    {
+        return take_ident(rest).map(|n| ("trait", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("pub type ")
+        .or_else(|| tr.strip_prefix("pub(crate) type "))
+        .or_else(|| tr.strip_prefix("export type "))
+        .or_else(|| tr.strip_prefix("type "))
+    {
+        return take_ident(rest).map(|n| ("type", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("export interface ")
+        .or_else(|| tr.strip_prefix("interface "))
+    {
+        return take_ident(rest).map(|n| ("interface", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("export default function ")
+        .or_else(|| tr.strip_prefix("export async function "))
+        .or_else(|| tr.strip_prefix("export function "))
+        .or_else(|| tr.strip_prefix("async function "))
+        .or_else(|| tr.strip_prefix("function "))
+        .or_else(|| tr.strip_prefix("async def "))
+        .or_else(|| tr.strip_prefix("def "))
+    {
+        return take_ident(rest).map(|n| ("fn", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("export const ")
+        .or_else(|| tr.strip_prefix("const "))
+        && rest.contains("=>")
+    {
+        return take_ident(rest).map(|n| ("fn", n));
+    }
+    if let Some(rest) = tr
+        .strip_prefix("export default class ")
+        .or_else(|| tr.strip_prefix("export class "))
+        .or_else(|| tr.strip_prefix("public class "))
+        .or_else(|| tr.strip_prefix("class "))
+    {
+        return take_ident(rest).map(|n| ("class", n));
+    }
+    None
+}
+
+#[cfg(test)]
+mod workspace_symbol_tests {
+    use super::extract_symbol_from_line;
+
+    #[test]
+    fn extracts_rust_ts_and_python_symbols() {
+        assert_eq!(extract_symbol_from_line("pub(crate) async fn handle_req() {"), Some(("fn", "handle_req")));
+        assert_eq!(extract_symbol_from_line("pub const fn max_len() -> usize {"), Some(("fn", "max_len")));
+        assert_eq!(extract_symbol_from_line("pub enum RiskLevel {"), Some(("enum", "RiskLevel")));
+        assert_eq!(extract_symbol_from_line("pub trait AuditCheck {"), Some(("trait", "AuditCheck")));
+        assert_eq!(extract_symbol_from_line("export interface WorkspaceSymbol {"), Some(("interface", "WorkspaceSymbol")));
+        assert_eq!(extract_symbol_from_line("export type SessionId = string;"), Some(("type", "SessionId")));
+        assert_eq!(extract_symbol_from_line("export const formatDate = (d) => d;"), Some(("fn", "formatDate")));
+        assert_eq!(extract_symbol_from_line("async def fetch_metrics():"), Some(("fn", "fetch_metrics")));
+        assert_eq!(extract_symbol_from_line("const plainValue = 42;"), None);
+    }
+}
+
 

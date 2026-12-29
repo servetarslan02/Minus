@@ -78,7 +78,7 @@ export function useChatCommands({
       return true;
     }
     if (k === "effort") {
-      const order = ["off", "low", "high", "xhigh"];
+      const order = ["off", "low", "medium", "high", "xhigh"];
       const arg = rest.trim().toLowerCase();
       const next = order.includes(arg) ? arg : order[(order.indexOf(effort) + 1) % order.length];
       setEffort(next);

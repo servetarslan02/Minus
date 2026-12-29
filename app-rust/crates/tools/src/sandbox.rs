@@ -46,43 +46,35 @@ impl Default for SandboxPolicy {
 
 fn resolve_normalized_path(path: &Path) -> PathBuf {
     use std::path::Component;
-    // 1. Önce bileşen düzeyinde `.` ve `..` normalizasyonu yap (böylece `yeni_alt\..`
-    // gibi var olmayan klasör + `..` yolları `file_name() == None` yüzünden canonicalize dışı kalmaz).
-    let mut lexical = PathBuf::new();
+    // Bileşenleri kökten itibaren adım adım birleştir; mevcut her ara klasörü
+    // `..` çözümlemesinden ÖNCE canonicalize ederek symlink/junction + `..` kaçışını engelle.
+    let mut cur = PathBuf::new();
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !lexical.pop() {
-                    lexical.push(comp.as_os_str());
+                if cur.exists()
+                    && let Ok(canon) = fs::canonicalize(&cur)
+                {
+                    cur = canon;
+                }
+                if !cur.pop() {
+                    cur.push(comp.as_os_str());
                 }
             }
-            other => lexical.push(other.as_os_str()),
+            Component::Normal(s) => {
+                cur.push(s);
+                if cur.exists()
+                    && let Ok(canon) = fs::canonicalize(&cur)
+                {
+                    cur = canon;
+                }
+            }
         }
     }
-
-    // 2. Mevcut en derin ata klasörü bulup canonicalize et (Windows \\?\ uyumu için),
-    // kalan bileşenleri üzerine ekle.
-    let mut existing = lexical;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        if !existing.pop() {
-            break;
-        }
-    }
-    let mut base = if existing.exists() {
-        fs::canonicalize(&existing).unwrap_or(existing)
-    } else {
-        existing
-    };
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
+    cur
 }
 
 /// Yüksek sandbox modunda yalnızca izinli çalışma klasörüne yazmaya izin verir.
@@ -164,8 +156,8 @@ impl FileHistory {
         if sym_meta.len() > FILE_HISTORY_MAX_BYTES {
             return Ok(false);
         }
-        let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let compressed = zstd::bulk::compress(content.as_bytes(), 3).map_err(|e| e.to_string())?;
+        let content = fs::read(path).map_err(|e| e.to_string())?;
+        let compressed = zstd::bulk::compress(&content, 3).map_err(|e| e.to_string())?;
         let key = resolve_normalized_path(path);
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&key) && map.len() >= FILE_HISTORY_MAX_FILES
@@ -188,44 +180,51 @@ impl FileHistory {
         use std::sync::atomic::AtomicU64;
         static UNDO_SEQ: AtomicU64 = AtomicU64::new(0);
 
-        let prev = {
-            let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err("Sembolik bağ (symlink) üzerine geri alma yapılamaz.".into());
+        }
+        let peeked = {
+            let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
             let norm = resolve_normalized_path(path);
             let key = if map.contains_key(&norm) {
                 norm
             } else {
                 path.to_path_buf()
             };
-            let item = map.get_mut(&key).and_then(|v| v.pop());
-            if map.get(&key).map(|v| v.is_empty()).unwrap_or(false) {
+            map.get(&key)
+                .and_then(|v| v.last().cloned())
+                .map(|(ts, bytes)| (key, ts, bytes))
+        };
+        let Some((key, expected_ts, compressed)) = peeked else {
+            return Ok(false);
+        };
+        let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| e.to_string())?;
+        let seq = UNDO_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.undo.{}.{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            std::process::id(),
+            seq
+        );
+        let tmp = path.with_file_name(tmp_name);
+        fs::write(&tmp, &raw).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(path, raw).map_err(|e| e.to_string())?;
+        }
+        // Yalnızca disk yazımı başarıyla tamamlandıktan sonra snapshot yığından düşürülür.
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(vers) = map.get_mut(&key) {
+            if vers.last().is_some_and(|(ts, _)| *ts == expected_ts) {
+                vers.pop();
+            }
+            if vers.is_empty() {
                 map.remove(&key);
             }
-            item
-        };
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err("Sembolik bağ (symlink) üzerine geri alma yapılamaz.".into());
         }
-        if let Some((_ts, compressed)) = prev {
-            let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| e.to_string())?;
-            let seq = UNDO_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(
-                ".{}.undo.{}.{}",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                std::process::id(),
-                seq
-            );
-            let tmp = path.with_file_name(tmp_name);
-            fs::write(&tmp, &raw).map_err(|e| e.to_string())?;
-            if fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-                fs::write(path, raw).map_err(|e| e.to_string())?;
-            }
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(true)
     }
 
     pub fn latest_snapshot(&self, path: &Path) -> Option<String> {
@@ -297,11 +296,18 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
                 | "--copy"
                 | "--edit-description"
                 | "--output"
+                | "--no-index"
+                | "--ext-diff"
+                | "--textconv"
         ) || low.starts_with("--config-env")
             || low.starts_with("--exec-path")
             || low.starts_with("--git-dir")
             || low.starts_with("--work-tree")
             || low.starts_with("--output=")
+            || low.starts_with("--upload-pack")
+            || low.starts_with("--receive-pack")
+            || (arg.starts_with("-c") && arg.len() > 2 && arg.contains('='))
+            || (arg.starts_with("-C") && arg.len() > 2)
             || arg == "-D"
             || arg == "-M"
             || arg == "-C";
@@ -330,6 +336,8 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -419,6 +427,9 @@ mod tests {
         assert_eq!(run_git_readonly(&root, &["branch", "-D", "main"])["ok"], json!(false));
         assert_eq!(run_git_readonly(&root, &["branch", "yeni_dal"])["ok"], json!(false));
         assert_eq!(run_git_readonly(&root, &["diff", "--output", "evil.txt"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["diff", "--no-index", "NUL", "secret.txt"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["diff", "--ext-diff"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["log", "-ccore.pager=calc"])["ok"], json!(false));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -440,6 +451,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&p).unwrap(), original);
         assert_eq!(hist.snapshot_count(&p), 0);
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn file_history_preserves_snapshot_on_failed_undo_and_supports_non_utf8() {
+        let dir = std::env::temp_dir().join(format!("jarvis_hist_rollback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("binary.dat");
+        let raw_bytes: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x42, 0x80, 0x99];
+        fs::write(&p, &raw_bytes).unwrap();
+        let hist = FileHistory::default();
+        assert!(hist.snapshot_before_edit(&p).unwrap());
+        assert_eq!(hist.snapshot_count(&p), 1);
+        // Hedef bir dizine dönüştürüldüğünde yazma başarısız olur ama snapshot kaybolmamalıdır
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+        assert!(hist.undo_last_edit(&p).is_err());
+        assert_eq!(hist.snapshot_count(&p), 1);
+        // Dizin kaldırıldığında aynı snapshot başarıyla geri yüklenebilmelidir
+        fs::remove_dir(&p).unwrap();
+        assert!(hist.undo_last_edit(&p).unwrap());
+        assert_eq!(fs::read(&p).unwrap(), raw_bytes);
+        assert_eq!(hist.snapshot_count(&p), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

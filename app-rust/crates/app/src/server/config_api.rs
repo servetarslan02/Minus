@@ -1,6 +1,18 @@
 use super::*;
+
+static MCPS_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn mcps_json_path(state: &AppState) -> PathBuf {
     state.paths.data_dir.join("mcps.json")
+}
+
+fn load_mcps_json_only(state: &AppState) -> Vec<Value> {
+    let p = mcps_json_path(state);
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
 }
 
 /// Bir MCP kaydının etkin olup olmadığını döndürür (`enable` ve `enabled` alanlarını destekler; yoksa varsayılan `true`).
@@ -32,15 +44,12 @@ pub(super) fn extract_mcp_args(mcp_cfg: &Value) -> Vec<String> {
 }
 
 pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
-    let p = mcps_json_path(state);
-    let mut items: Vec<Value> = fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let mut items = load_mcps_json_only(state);
     for it in &mut items {
         if let Some(obj) = it.as_object_mut() {
             obj.entry("source".to_string()).or_insert_with(|| json!("json"));
+            obj.entry("permission_mode".to_string())
+                .or_insert_with(|| json!("ask_before_changes"));
         }
     }
     let reg = McpRegistryStore::new(&state.paths.data_dir);
@@ -49,7 +58,7 @@ pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
         if !ename.is_empty()
             && !items
                 .iter()
-                .any(|x| x.get("name").and_then(|v| v.as_str()) == Some(ename))
+                .any(|x| x.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(ename)))
         {
             items.push(entry);
         }
@@ -57,13 +66,14 @@ pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
     items
 }
 
-pub(super) fn save_mcps(state: &AppState, items: &[Value]) -> Result<(), String> {
+pub(super) fn save_mcps_unlocked(state: &AppState, items: &[Value]) -> Result<(), String> {
     let p = mcps_json_path(state);
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let clean: Vec<Value> = items
         .iter()
+        .filter(|it| it.get("source").and_then(|s| s.as_str()) != Some("registry_db"))
         .map(|it| {
             let mut v = it.clone();
             if let Some(obj) = v.as_object_mut()
@@ -74,7 +84,13 @@ pub(super) fn save_mcps(state: &AppState, items: &[Value]) -> Result<(), String>
         })
         .collect();
     let s = serde_json::to_string_pretty(&Value::Array(clean)).map_err(|e| e.to_string())?;
-    fs::write(&p, s).map_err(|e| e.to_string())
+    let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, s).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, &p) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 pub(super) async fn api_mcps_list(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -113,8 +129,12 @@ pub(super) async fn api_mcps_add(
     Json(body): Json<Value>,
 ) -> Response {
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if name.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "name gerekli" }))).into_response();
+    if !minus_mcp_server::is_valid_mcp_server_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Geçersiz MCP sunucu adı (yalnızca harf, rakam, '-', '_' ve '.' kabul edilir)" })),
+        )
+            .into_response();
     }
     let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let args_str = body.get("args").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -126,10 +146,22 @@ pub(super) async fn api_mcps_add(
         )
             .into_response();
     }
-    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+    if minus_mcp_server::has_control_chars(&command)
+        || minus_mcp_server::has_control_chars(&args_str)
+        || minus_mcp_server::has_control_chars(&url)
+    {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "url http:// veya https:// ile başlamalı" })),
+            Json(json!({ "ok": false, "error": "command, args veya url içinde kontrol karakterine izin verilmez" })),
+        )
+            .into_response();
+    }
+    if !url.is_empty()
+        && ((!url.starts_with("http://") && !url.starts_with("https://")) || url.contains('@'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "url http:// veya https:// ile başlamalı ve kimlik bilgisi (@) içermemelidir" })),
         )
             .into_response();
     }
@@ -138,20 +170,44 @@ pub(super) async fn api_mcps_add(
         .or_else(|| body.get("enabled"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let mut items = load_mcps(&state);
-    items.retain(|it| it.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
-    let entry = json!({
-        "name": name,
-        "command": command,
-        "args": args_str,
-        "url": url,
-        "enable": enable,
-        "source": "json"
-    });
-    items.push(entry.clone());
-    if let Err(e) = save_mcps(&state, &items) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response();
+    let requested_perm = body
+        .get("permission_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(ref pm) = requested_perm
+        && !matches!(pm.as_str(), "ask_before_changes" | "always_ask" | "always_allow")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "permission_mode yalnızca ask_before_changes, always_ask veya always_allow olabilir" })),
+        )
+            .into_response();
     }
+    let entry = {
+        let _lock = MCPS_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut json_items = load_mcps_json_only(&state);
+        let existing_perm = json_items
+            .iter()
+            .find(|it| it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)))
+            .and_then(|it| it.get("permission_mode").and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_else(|| "ask_before_changes".to_string());
+        let perm_mode = requested_perm.unwrap_or(existing_perm);
+        json_items.retain(|it| !it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)));
+        let entry = json!({
+            "name": name,
+            "command": command,
+            "args": args_str,
+            "url": url,
+            "permission_mode": perm_mode,
+            "enable": enable,
+            "source": "json"
+        });
+        json_items.push(entry.clone());
+        if let Err(e) = save_mcps_unlocked(&state, &json_items) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response();
+        }
+        entry
+    };
     let name_for_reset = name.clone();
     let pool_closed = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset)))
         .await
@@ -165,10 +221,11 @@ pub(super) async fn api_mcps_add(
         let _ = tokio::task::spawn_blocking(move || start_agent_api(&st2)).await;
         restarted = true;
     }
+    let merged = load_mcps(&state);
     Json(json!({
         "ok": true,
         "mcp": entry,
-        "mcps": items,
+        "mcps": merged,
         "pool_closed": pool_closed,
         "agent_restarted": restarted
     }))
@@ -179,20 +236,30 @@ pub(super) async fn api_mcps_delete(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let p = mcps_json_path(&state);
-    let mut json_items: Vec<Value> = fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    let before = json_items.len();
-    json_items.retain(|it| it.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
-    let removed_json = json_items.len() != before;
-    if removed_json {
-        let _ = save_mcps(&state, &json_items);
-    }
+    let removed_json = {
+        let _lock = MCPS_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut json_items = load_mcps_json_only(&state);
+        let before = json_items.len();
+        json_items.retain(|it| !it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)));
+        let removed = json_items.len() != before;
+        if removed {
+            let _ = save_mcps_unlocked(&state, &json_items);
+        }
+        removed
+    };
     let reg = McpRegistryStore::new(&state.paths.data_dir);
-    let removed_db = reg.delete(&name).unwrap_or(false);
+    let mut removed_db = reg.delete(&name).unwrap_or(false);
+    if !removed_db
+        && let Some(exact) = reg
+            .list()
+            .into_iter()
+            .find_map(|m| {
+                let n = m.get("name")?.as_str()?;
+                if n.eq_ignore_ascii_case(&name) { Some(n.to_string()) } else { None }
+            })
+    {
+        removed_db = reg.delete(&exact).unwrap_or(false);
+    }
     if !removed_json && !removed_db {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "MCP bulunamadı" }))).into_response();
     }

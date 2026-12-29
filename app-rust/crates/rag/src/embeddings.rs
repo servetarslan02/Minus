@@ -6,6 +6,84 @@ use crate::{
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
+fn is_blocked_embed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_embed_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Özel bulut embedding URL'sini doğrular: yalnızca `https://`, userinfo yok, loopback/LAN/metadata yasak.
+pub fn validate_cloud_embed_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Geçersiz bulut embedding URL biçimi.".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Özel bulut embedding URL'si yalnızca https:// olabilir.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Bulut embedding URL'sinde kullanıcı adı/parola (userinfo) yasaktır.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Bulut embedding URL'sinde alan adı eksik.".to_string())?;
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+        || clean.ends_with(".internal")
+    {
+        return Err(format!("SSRF koruması: yerel/iç alan adı engellendi: {clean}"));
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>()
+        && is_blocked_embed_ip(ip)
+    {
+        return Err(format!("SSRF koruması: özel/loopback/metadata IP engellendi: {ip}"));
+    }
+    Ok(())
+}
+
+fn validate_cloud_embed_url_runtime(raw: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        if let Ok(parsed) = reqwest::Url::parse(raw.trim())
+            && parsed.scheme() == "http"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.host_str() == Some("127.0.0.1")
+        {
+            return Ok(());
+        }
+    }
+    validate_cloud_embed_url(raw)
+}
+
 pub async fn fetch_embeddings_with_auth(
     http: &Client,
     url: &str,
@@ -25,10 +103,19 @@ pub async fn fetch_embeddings_with_auth(
     } else {
         format!("{trimmed}/v1/embeddings")
     };
+    let is_loopback = reqwest::Url::parse(&endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "127.0.0.1" || h == "localhost"))
+        .unwrap_or(false);
+    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let safe_client = builder.build().unwrap_or_else(|_| http.clone());
     let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
     let mut out = Vec::with_capacity(inputs.len());
     for batch in inputs.chunks(64) {
-        let mut req = http
+        let mut req = safe_client
             .post(&endpoint)
             .json(&json!({ "model": model, "input": batch }))
             .timeout(Duration::from_secs(30));
@@ -108,28 +195,81 @@ async fn try_cloudflare_embeddings(
     fetch_embeddings_with_auth(http, &url, Some(&tok), model, inputs).await
 }
 
-fn redact_for_cloud_embedding(text: &str) -> String {
+fn is_secret_token(core: &str) -> bool {
+    let low = core.to_ascii_lowercase();
+    low.starts_with("sk-")
+        || low.starts_with("ghp_")
+        || low.starts_with("gho_")
+        || low.starts_with("github_pat_")
+        || low.starts_with("hf_")
+        || low.starts_with("aiza")
+        || low.starts_with("akia")
+        || low.starts_with("asia")
+        || low.starts_with("xoxb-")
+        || low.starts_with("xoxp-")
+        || low.starts_with("glpat-")
+        || low.starts_with("jvs_")
+        || low.starts_with("gsk_")
+        || low.starts_with("xai-")
+        || (core.starts_with("eyJ") && core.len() >= 24 && core.split('.').count() == 3)
+}
+
+fn redact_pem_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for (idx, tok) in text.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        out.push_str(&rest[..start]);
+        let after_begin = &rest[start..];
+        if let Some(hdr_end) = after_begin[11..].find("-----") {
+            let header_tail = &after_begin[..11 + hdr_end + 5];
+            if header_tail.to_ascii_uppercase().contains("PRIVATE KEY") {
+                out.push_str("[REDACTED_KEY]");
+                if let Some(end_marker) = after_begin.find("-----END ") {
+                    let after_end = &after_begin[end_marker + 9..];
+                    if let Some(end_dashes) = after_end.find("-----") {
+                        rest = &after_end[end_dashes + 5..];
+                        continue;
+                    }
+                }
+                return out;
+            }
         }
-        let core = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
-        let low = core.to_ascii_lowercase();
-        let is_secret = low.starts_with("sk-")
-            || low.starts_with("ghp_")
-            || low.starts_with("gho_")
-            || low.starts_with("github_pat_")
-            || low.starts_with("hf_")
-            || low.starts_with("aiza")
-            || low.starts_with("akia")
-            || low.starts_with("asia")
-            || low.starts_with("xoxb-")
-            || low.starts_with("xoxp-")
-            || low.starts_with("glpat-")
-            || low.starts_with("jvs_")
-            || (core.starts_with("eyJ") && core.len() >= 24 && core.split('.').count() == 3);
-        if is_secret {
+        out.push_str("-----BEGIN ");
+        rest = &rest[start + 11..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn redact_for_cloud_embedding(text: &str) -> String {
+    let no_pem = redact_pem_blocks(text);
+    let mut out = String::with_capacity(no_pem.len());
+    let mut tok_start: Option<usize> = None;
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':' | '?' | '&' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    };
+    for (idx, ch) in no_pem.char_indices() {
+        if is_delim(ch) {
+            if let Some(start) = tok_start.take() {
+                let tok = &no_pem[start..idx];
+                if is_secret_token(tok) {
+                    out.push_str("[REDACTED]");
+                } else {
+                    out.push_str(tok);
+                }
+            }
+            out.push(ch);
+        } else if tok_start.is_none() {
+            tok_start = Some(idx);
+        }
+    }
+    if let Some(start) = tok_start {
+        let tok = &no_pem[start..];
+        if is_secret_token(tok) {
             out.push_str("[REDACTED]");
         } else {
             out.push_str(tok);
@@ -173,6 +313,9 @@ pub async fn fetch_embeddings_smart(
             (None, "fts5_hash")
         }
         "cloud" if !cfg.api_url.trim().is_empty() => {
+            if validate_cloud_embed_url_runtime(&cfg.api_url).is_err() {
+                return (None, "fts5_hash");
+            }
             let key = if cfg.api_key.trim().is_empty() {
                 None
             } else {
@@ -229,6 +372,15 @@ pub async fn test_cloud_embeddings(http: &Client, data_dir: &Path) -> Value {
                 "dim": 0,
                 "latency_ms": 0,
                 "error": "Özel API Endpoint URL boş"
+            })
+        } else if let Err(url_err) = validate_cloud_embed_url_runtime(&cfg.api_url) {
+            json!({
+                "ok": false,
+                "url": cfg.api_url,
+                "model": cfg.model,
+                "dim": 0,
+                "latency_ms": 0,
+                "error": url_err
             })
         } else {
             match fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, &probe).await {
@@ -622,8 +774,10 @@ mod tests {
             "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1/embeddings"
         );
 
-        let mut cfg = EmbedConfig::default();
-        cfg.api_key = "dup-key".to_string();
+        let cfg = EmbedConfig {
+            api_key: "dup-key".to_string(),
+            ..Default::default()
+        };
         let keys = discover_gemini_keys(&cfg);
         assert!(!keys.is_empty());
         assert_eq!(keys[0], "dup-key");
@@ -808,10 +962,7 @@ mod tests {
                 let mut tmp = [0u8; 1024];
                 let mut header_end = None;
                 let mut content_len = 0usize;
-                loop {
-                    let Ok(n) = socket.read(&mut tmp).await else {
-                        break;
-                    };
+                while let Ok(n) = socket.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
@@ -898,11 +1049,13 @@ mod tests {
         let (addr, hits, auth_ok, server) =
             spawn_mock_embed_server("200 OK", Some("gizli-anahtar-42")).await;
 
-        let mut cfg = EmbedConfig::default();
-        cfg.provider = "cloud".to_string();
-        cfg.api_url = format!("http://{addr}");
-        cfg.api_key = "gizli-anahtar-42".to_string();
-        cfg.model = "mock-embed-4d".to_string();
+        let cfg = EmbedConfig {
+            provider: "cloud".to_string(),
+            api_url: format!("http://{addr}"),
+            api_key: "gizli-anahtar-42".to_string(),
+            model: "mock-embed-4d".to_string(),
+            ..Default::default()
+        };
         save_embed_config(&tmp, &cfg).unwrap();
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -958,11 +1111,13 @@ mod tests {
         let (addr, _hits, _auth_ok, server) =
             spawn_mock_embed_server("500 Internal Server Error", None).await;
 
-        let mut cfg = EmbedConfig::default();
-        cfg.provider = "cloud".to_string();
-        cfg.api_url = format!("http://{addr}");
-        cfg.api_key = "test-key".to_string();
-        cfg.model = "mock-embed-4d".to_string();
+        let cfg = EmbedConfig {
+            provider: "cloud".to_string(),
+            api_url: format!("http://{addr}"),
+            api_key: "test-key".to_string(),
+            model: "mock-embed-4d".to_string(),
+            ..Default::default()
+        };
         save_embed_config(&tmp, &cfg).unwrap();
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1058,10 +1213,12 @@ mod tests {
 
     #[test]
     fn discover_gemini_keys_does_not_leak_custom_cloud_api_key() {
-        let mut cfg = EmbedConfig::default();
-        cfg.provider = "cloud".to_string();
         let fake_or_key = concat!("sk-", "openrouter-secret-only");
-        cfg.api_key = fake_or_key.to_string();
+        let cfg = EmbedConfig {
+            provider: "cloud".to_string(),
+            api_key: fake_or_key.to_string(),
+            ..Default::default()
+        };
         let keys = discover_gemini_keys(&cfg);
         assert!(
             !keys.iter().any(|k| k == fake_or_key),
@@ -1076,8 +1233,10 @@ mod tests {
         let http = Client::builder().no_proxy().build().unwrap();
 
         // 1. disabled modu dış ağa çıkmadan ok=true / fts5_hash dönmeli
-        let mut cfg = EmbedConfig::default();
-        cfg.provider = "disabled".to_string();
+        let mut cfg = EmbedConfig {
+            provider: "disabled".to_string(),
+            ..Default::default()
+        };
         save_embed_config(&tmp, &cfg).unwrap();
         let res_dis = test_cloud_embeddings(&http, &tmp).await;
         assert_eq!(res_dis["ok"], json!(true));
@@ -1118,8 +1277,10 @@ mod tests {
         let http = Client::builder().no_proxy().build().unwrap();
 
         // Önce disabled (128d hash = 512 bayt) ile indeksle
-        let mut cfg = EmbedConfig::default();
-        cfg.provider = "disabled".to_string();
+        let mut cfg = EmbedConfig {
+            provider: "disabled".to_string(),
+            ..Default::default()
+        };
         save_embed_config(&tmp, &cfg).unwrap();
         let r1 = store.sync_folder_async(&ws, &http).await.unwrap();
         assert_eq!(r1["chunks_added"], json!(1));
@@ -1196,5 +1357,34 @@ mod tests {
         assert!(!sanitize_fts_query("İÇİN İLE").contains("İÇİN"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redact_for_cloud_embedding_catches_delimited_secrets_and_pem_keys() {
+        let sample = format!(
+            "OPENAI_API_KEY={} {{\"key\":\"{}\"}} ?token={} -----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0\n-----END PRIVATE KEY----- normal",
+            concat!("sk-", "proj1234567890abcdef"),
+            concat!("AIza", "SyAbCdEf1234567890"),
+            concat!("ghp_", "1234567890abcdefghij"),
+        );
+        let redacted = redact_for_cloud_embedding(&sample);
+        assert!(!redacted.contains("proj1234567890"), "{redacted}");
+        assert!(!redacted.contains("SyAbCdEf123456"), "{redacted}");
+        assert!(!redacted.contains("1234567890abcd"), "{redacted}");
+        assert!(!redacted.contains("MIIEvAIBADANBgkqhkiG9w0"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED_KEY]"), "{redacted}");
+        assert!(redacted.contains("normal"), "{redacted}");
+    }
+
+    #[test]
+    fn validate_cloud_embed_url_blocks_ssrf_http_userinfo_and_metadata() {
+        assert!(validate_cloud_embed_url(concat!("https", "://api.openai.com/v1/embeddings")).is_ok());
+        assert!(validate_cloud_embed_url(concat!("http", "://api.openai.com/v1/embeddings")).is_err());
+        assert!(validate_cloud_embed_url(concat!("https", "://127.0.0.1:18081/v1")).is_err());
+        assert!(validate_cloud_embed_url(concat!("https", "://169.254.169.254/latest")).is_err());
+        assert!(validate_cloud_embed_url(concat!("https", "://10.0.0.5/v1")).is_err());
+        assert!(validate_cloud_embed_url(concat!("https", "://localhost:8080/v1")).is_err());
+        assert!(validate_cloud_embed_url(concat!("https", "://u:p@api.openai.com/v1")).is_err());
     }
 }

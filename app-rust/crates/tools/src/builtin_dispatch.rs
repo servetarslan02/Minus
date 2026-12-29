@@ -121,20 +121,60 @@ pub fn dispatch_builtin_tool(
                 .or_else(|| args.get("sorgu"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
+                .trim()
                 .to_lowercase();
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 25) as usize;
             let all = minus_memory::list_skills(skills_dir);
-            let filtered: Vec<Value> = all
-                .into_iter()
-                .filter(|s| {
-                    if query.is_empty() {
-                        return true;
-                    }
-                    let n = s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                    let c = s.get("content").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                    n.contains(&query) || c.contains(&query)
-                })
-                .collect();
-            Ok(json!({ "skills": filtered }))
+            let mut matched: Vec<Value> = Vec::new();
+            let mut total_matches = 0usize;
+            for s in all {
+                let n = s.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let desc = s.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let content = s.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let n_low = n.to_lowercase();
+                let desc_low = desc.to_lowercase();
+                let c_low = content.to_lowercase();
+                if !query.is_empty()
+                    && !n_low.contains(&query)
+                    && !desc_low.contains(&query)
+                    && !c_low.contains(&query)
+                {
+                    continue;
+                }
+                total_matches += 1;
+                if matched.len() >= limit {
+                    continue;
+                }
+                let snippet: String = if !desc.is_empty() {
+                    desc.chars().take(200).collect()
+                } else {
+                    content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && *l != "---")
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(200)
+                        .collect()
+                };
+                matched.push(json!({
+                    "name": n,
+                    "description": desc,
+                    "bytes": content.len(),
+                    "snippet": snippet
+                }));
+            }
+            Ok(json!({
+                "skills": matched,
+                "total_matches": total_matches,
+                "hint": "Tam beceri içeriği için read_skill aracını kullanın."
+            }))
         }
         "read_skill" => {
             let name_arg = args
@@ -143,12 +183,7 @@ pub fn dispatch_builtin_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if name_arg.is_empty()
-                || name_arg.contains('/')
-                || name_arg.contains('\\')
-                || name_arg.contains("..")
-                || name_arg.contains('\0')
-            {
+            if !minus_memory::is_valid_skill_name(name_arg) {
                 return Err("read_skill için geçerli tek segmentli beceri 'name' gerekli.".to_string());
             }
             let sub_file = args
@@ -158,13 +193,28 @@ pub fn dispatch_builtin_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let rel = if sub_file.is_empty() {
-                format!("{name_arg}/SKILL.md")
+            if sub_file.contains("..")
+                || sub_file.contains('\0')
+                || sub_file.contains(':')
+                || sub_file.starts_with('/')
+                || sub_file.starts_with('\\')
+            {
+                return Err("read_skill 'file' parametresi beceri klasörü dışına çıkamaz.".to_string());
+            }
+            let skill_root = skills_dir.join(name_arg);
+            let root_meta = fs::symlink_metadata(&skill_root)
+                .map_err(|_| format!("Beceri bulunamadı: {name_arg}"))?;
+            if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+                return Err("Symlink veya geçersiz beceri klasörü okunamaz.".to_string());
+            }
+            let rel_in_skill = if sub_file.is_empty() {
+                "SKILL.md"
             } else {
-                format!("{name_arg}/{sub_file}")
+                sub_file
             };
-            let content = read_text_file_safe(skills_dir, &rel)?;
-            Ok(json!({ "name": name_arg, "file": rel, "content": content }))
+            let content = read_text_file_safe(&skill_root, rel_in_skill)?;
+            let display_rel = format!("{name_arg}/{rel_in_skill}");
+            Ok(json!({ "name": name_arg, "file": display_rel, "content": content }))
         }
         "web_search" => {
             let query = args

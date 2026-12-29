@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { X, Copy, Check, RotateCcw, Code2, Eye } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Highlight } from "prism-react-renderer";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
+
+const MermaidBlock = lazy(() => import("./MermaidBlock.jsx"));
 
 function buildSrcDoc(lang, code, theme) {
   const isDark = theme !== "light";
@@ -18,23 +20,7 @@ function buildSrcDoc(lang, code, theme) {
   }
 
   if (lang === "mermaid") {
-    const escaped = code
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-    return `<!doctype html><html><head><meta charset="utf-8"><style>
-      html,body{margin:0;padding:20px;min-height:100%;background:${bg};color:${fg};font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;}
-      .err{color:#fca5a5;font-family:monospace;font-size:12px;white-space:pre-wrap;max-width:90%;}
-    </style></head><body><pre class="mermaid">${escaped}</pre>
-    <script type="module">
-      try {
-        const mod = await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs");
-        mod.default.initialize({ startOnLoad: true, theme: "${isDark ? "dark" : "default"}" });
-        await mod.default.run();
-      } catch (e) {
-        document.body.innerHTML = '<div class="err">Mermaid çevrimiçi modülü yüklenemedi (çevrimdışı olabilirsiniz).\\nKaynak sekmesinden diyagram kodunu görebilirsiniz.</div>';
-      }
-    </script></body></html>`;
+    return "";
   }
 
   const trimmed = String(code || "").trimStart().toLowerCase();
@@ -177,13 +163,21 @@ export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {
 
             <div className="flex-1 min-h-0 overflow-hidden bg-[var(--bg-canvas)]">
               {mode === "preview" ? (
-                <iframe
-                  key={reloadKey}
-                  title="Minus Artifact Önizleme"
-                  sandbox="allow-scripts"
-                  srcDoc={srcDoc}
-                  className="w-full h-full border-0 bg-transparent"
-                />
+                artifact.lang === "mermaid" ? (
+                  <div className="w-full h-full overflow-auto p-4">
+                    <Suspense fallback={<div className="text-xs text-[var(--text-muted)]">Mermaid yükleniyor…</div>}>
+                      <MermaidBlock key={`mermaid-${reloadKey}`} code={artifact.code} />
+                    </Suspense>
+                  </div>
+                ) : (
+                  <iframe
+                    key={`${artifact.lang}-${reloadKey}`}
+                    title="Minus Artifact Önizleme"
+                    sandbox={artifact.lang === "svg" ? "" : "allow-scripts"}
+                    srcDoc={srcDoc}
+                    className="w-full h-full border-0 bg-transparent"
+                  />
+                )
               ) : (() => {
                 const vs = getVsCodeChrome(theme);
                 const normalized = String(artifact.code || "").replace(/\r\n/g, "\n").replace(/\n$/, "");

@@ -137,7 +137,7 @@ pub(super) async fn prepare_chat_context(
                         .unwrap_or_default();
                     let agents_md = load_instruction_files(&data_dir, Some(&root_dir));
                     let start_ctx = build_session_start_context_scoped(&mem_db, &ws_owned);
-                    let skill_catalog = build_skill_catalog(&skills_dir, 3600);
+                    let skill_catalog = build_skill_catalog(&skills_dir, 6000);
                     let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
                         (true, true) => String::new(),
                         (false, true) => start_ctx,
@@ -151,11 +151,18 @@ pub(super) async fn prepare_chat_context(
                 .unwrap_or_default()
             };
             let auto_ctx_allowed = should_inject_auto_context(content_bg, has_live_cache || !history.is_empty());
-            // TTFT-güvenli (1200 ms zaman aşımı + <1ms EXISTS hızlı yolu + 60 sn hata devre kesicisi)
-            let q_mem_emb: Option<Vec<f32>> = if auto_ctx_allowed
+            let has_mem_emb = if auto_ctx_allowed
                 && now_ms() >= EMBED_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
-                && memory_db_has_embeddings(&state_bg.paths.memory_db)
             {
+                let mem_db_check = state_bg.paths.memory_db.clone();
+                tokio::task::spawn_blocking(move || memory_db_has_embeddings(&mem_db_check))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            // TTFT-güvenli (1200 ms zaman aşımı + <1ms EXISTS hızlı yolu + 60 sn hata devre kesicisi)
+            let q_mem_emb: Option<Vec<f32>> = if has_mem_emb {
                 let safe_query = truncate_utf8_chars(&minus_browser::redact_sensitive_text(content_bg), 2000);
                 if safe_query.trim().is_empty() {
                     None
@@ -213,17 +220,67 @@ pub(super) async fn prepare_chat_context(
             } else {
                 String::new()
             };
-            let (skill_mentions, skill_hint_opt) = {
+            let (skill_mentions, skill_hint_opt, rag_ctx, active_todos_ctx) = {
                 let sdir = state_bg.paths.skills_dir.clone();
+                let data_dir = state_bg.paths.data_dir.clone();
+                let todos_path = session_todos_path(state_bg, Some(sid_bg));
                 let c_owned = content_bg.to_string();
                 tokio::task::spawn_blocking(move || {
                     let mentions = resolve_skill_mentions(&c_owned, &sdir);
-                    let hint = if mentions.is_empty() {
+                    let hint = if auto_ctx_allowed && mentions.is_empty() {
                         suggest_matching_skill(&sdir, &c_owned)
                     } else {
                         None
                     };
-                    (mentions, hint)
+                    let rag_ctx = if auto_ctx_allowed {
+                        let rag = RagStore::new(&data_dir);
+                        let hits: Vec<_> = rag
+                            .search_fast_fts(&c_owned, 2)
+                            .into_iter()
+                            .filter(|h| h.score >= 1.5)
+                            .collect();
+                        if hits.is_empty() {
+                            String::new()
+                        } else {
+                            let mut block = String::from("[MINUS RAG — İLGİLİ BELGELER]");
+                            for h in hits {
+                                let snippet = truncate_utf8_chars(h.content.trim(), 400);
+                                let line = format!("\n- [{}] {snippet}", h.doc_path);
+                                if block.chars().count() + line.chars().count() > 900 {
+                                    break;
+                                }
+                                block.push_str(&line);
+                            }
+                            block
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let items = todos::load_todos(&todos_path);
+                    let has_open = items
+                        .iter()
+                        .any(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti");
+                    let active_todos_ctx = if !items.is_empty() && has_open {
+                        let lines: Vec<String> = items
+                            .iter()
+                            .take(20)
+                            .map(|it| {
+                                format!(
+                                    "- [{}] ({}) {}",
+                                    it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
+                                    it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "[AKTİF AJAN PLANI]\n{}\nKURAL: Bir adımı tamamladığında hemen `manage_todos(action='update', id='...', status='done')` ile işaretle ve sıradaki adımı `in_progress` yap. Plan tamamen bittiyse veya geçersizse `manage_todos(action='clear')` çağır.",
+                            lines.join("\n")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    (mentions, hint, rag_ctx, active_todos_ctx)
                 })
                 .await
                 .unwrap_or_default()
@@ -240,57 +297,6 @@ pub(super) async fn prepare_chat_context(
             let skill_hint = skill_hint_opt
                 .map(|s| format!("[ÖNERİLEN BECERİ: {s} — read_skill ile aç]"))
                 .unwrap_or_default();
-            let rag_ctx = if auto_ctx_allowed {
-                let rag = RagStore::new(&state_bg.paths.data_dir);
-                let hits: Vec<_> = rag
-                    .search_fast_fts(content_bg, 2)
-                    .into_iter()
-                    .filter(|h| h.score >= 1.5)
-                    .collect();
-                if hits.is_empty() {
-                    String::new()
-                } else {
-                    let mut block = String::from("[MINUS RAG — İLGİLİ BELGELER]");
-                    for h in hits {
-                        let snippet = truncate_utf8_chars(h.content.trim(), 400);
-                        let line = format!("\n- [{}] {snippet}", h.doc_path);
-                        if block.chars().count() + line.chars().count() > 900 {
-                            break;
-                        }
-                        block.push_str(&line);
-                    }
-                    block
-                }
-            } else {
-                String::new()
-            };
-            let active_todos_ctx = {
-                let todos_path = session_todos_path(state_bg, Some(sid_bg));
-                let items = todos::load_todos(&todos_path);
-                let has_open = items
-                    .iter()
-                    .any(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti");
-                if !items.is_empty() && has_open {
-                    let lines: Vec<String> = items
-                        .iter()
-                        .take(20)
-                        .map(|it| {
-                            format!(
-                                "- [{}] ({}) {}",
-                                it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
-                                it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
-                                it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
-                            )
-                        })
-                        .collect();
-                    format!(
-                        "[AKTİF AJAN PLANI]\n{}\nKURAL: Bir adımı tamamladığında hemen `manage_todos(action='update', id='...', status='done')` ile işaretle ve sıradaki adımı `in_progress` yap. Plan tamamen bittiyse veya geçersizse `manage_todos(action='clear')` çağır.",
-                        lines.join("\n")
-                    )
-                } else {
-                    String::new()
-                }
-            };
             let dynamic_snippets = [skill_ctx, skill_hint, rag_ctx, active_todos_ctx]
                 .into_iter()
                 .filter(|s| !s.is_empty())

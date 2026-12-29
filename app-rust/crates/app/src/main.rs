@@ -8,7 +8,7 @@ mod window;
 
 use minus_core::{port_open, read_active_model_from_yaml, AppPaths};
 use minus_eval::run_core_eval_suite;
-use minus_mcp_server::run_mcp_stdio_loop;
+use minus_mcp_server::run_mcp_stdio_loop_full;
 use minus_proxy::build_agent_launch_profile;
 use minus_rag::RagStore;
 use std::process::Command;
@@ -134,7 +134,13 @@ fn main() -> wry::Result<()> {
             "mcp-stdio" => {
                 let paths = AppPaths::from_env();
                 let rag = RagStore::new(&paths.data_dir);
-                run_mcp_stdio_loop(&paths.memory_db, &paths.notes_dir, &rag);
+                run_mcp_stdio_loop_full(
+                    &paths.data_dir,
+                    &paths.memory_db,
+                    &paths.notes_dir,
+                    &paths.skills_dir,
+                    &rag,
+                );
                 std::process::exit(0);
             }
             "start" => {

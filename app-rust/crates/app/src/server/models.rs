@@ -452,8 +452,8 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             }
 
             // Parçalı GGUF'leri grupla (ör. Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf)
-            let mut groups: BTreeMap<String, (usize, Vec<(usize, PathBuf, String, u64)>)> =
-                BTreeMap::new();
+            type GgufShardGroups = BTreeMap<String, (usize, Vec<(usize, PathBuf, String, u64)>)>;
+            let mut groups: GgufShardGroups = BTreeMap::new();
             for (p, fname, sz) in gguf_files {
                 if let Some((prefix, idx, total)) = parse_gguf_shard_name(&fname) {
                     let entry = groups.entry(prefix).or_insert_with(|| (total, Vec::new()));

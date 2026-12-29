@@ -46,15 +46,49 @@ fn parse_kv_slot_args(body: &Value) -> Result<(String, u32), String> {
     Ok((sid, slot_id))
 }
 
-async fn resolve_kv_target(state: &AppState) -> (String, &'static str) {
+fn list_vram_presets(root: &std::path::Path) -> Vec<Value> {
+    let presets_dir = root.join("presets");
+    let Ok(rd) = std::fs::read_dir(&presets_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("json")) != Some(true) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        out.push(json!({
+            "file": file_name,
+            "model_name": v.get("model_name").and_then(|x| x.as_str()).unwrap_or(file_name),
+            "shape_title": v.get("shape_title").and_then(|x| x.as_str()).unwrap_or(""),
+            "arch": v.get("arch").and_then(|x| x.as_str()).unwrap_or(""),
+            "note": v.get("_note").and_then(|x| x.as_str()).unwrap_or(""),
+        }));
+    }
+    out.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
+    out
+}
+
+async fn resolve_kv_target(state: &AppState) -> (String, &'static str, Option<String>) {
     let strata_port = state.paths.strata_port;
     let strata_up = tokio::task::spawn_blocking(move || port_open(strata_port))
         .await
         .unwrap_or(false);
     if strata_up {
-        (state.paths.strata_base(), "strata")
+        let key = tokio::task::spawn_blocking(get_strata_api_key)
+            .await
+            .ok()
+            .flatten();
+        (state.paths.strata_base(), "strata", key)
     } else {
-        (state.paths.llama_base(), "llama.cpp")
+        (state.paths.llama_base(), "llama.cpp", None)
     }
 }
 
@@ -175,13 +209,15 @@ pub async fn api_engine_route(
         } else {
             None
         };
+        let presets = list_vram_presets(&paths.root);
         json!({
             "ok": true,
             "task": task_str,
             "selected": selected,
             "decision": decision,
             "reason": reason,
-            "endpoints": router.endpoints
+            "endpoints": router.endpoints,
+            "presets": presets
         })
     })
     .await
@@ -226,8 +262,8 @@ pub async fn api_kv_slot_save(
         Ok(v) => v,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
-    let (base, backend) = resolve_kv_target(&state).await;
-    match save_llama_kv_slot(&state.http, &base, slot_id, &sid).await {
+    let (base, backend, api_key) = resolve_kv_target(&state).await;
+    match save_llama_kv_slot(&state.http, &base, slot_id, &sid, api_key.as_deref()).await {
         Ok(v) => Json(json!({ "ok": true, "backend": backend, "slot_id": slot_id, "result": v })),
         Err(e) => Json(json!({ "ok": false, "backend": backend, "slot_id": slot_id, "error": e })),
     }
@@ -241,8 +277,8 @@ pub async fn api_kv_slot_restore(
         Ok(v) => v,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
-    let (base, backend) = resolve_kv_target(&state).await;
-    match restore_llama_kv_slot(&state.http, &base, slot_id, &sid).await {
+    let (base, backend, api_key) = resolve_kv_target(&state).await;
+    match restore_llama_kv_slot(&state.http, &base, slot_id, &sid, api_key.as_deref()).await {
         Ok(v) => Json(json!({ "ok": true, "backend": backend, "slot_id": slot_id, "result": v })),
         Err(e) => Json(json!({ "ok": false, "backend": backend, "slot_id": slot_id, "error": e })),
     }

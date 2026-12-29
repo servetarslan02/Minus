@@ -19,6 +19,9 @@ pub fn build_agent_launch_profile(
     model: &str,
     lean: bool,
 ) -> Result<AgentLaunchProfile, String> {
+    if jarvis_port == 0 {
+        return Err("Geçersiz proxy portu: 0".into());
+    }
     let model = model.replace(['\r', '\n'], " ");
     let model = model.trim();
     let base_http = format!("http://127.0.0.1:{jarvis_port}");

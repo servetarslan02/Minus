@@ -25,6 +25,13 @@ pub async fn api_browser_cdp_start(
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p > 0)
         .unwrap_or(9222);
+    if !(9222..=9299).contains(&port) {
+        return Json(json!({
+            "ok": false,
+            "port": port,
+            "error": format!("Geçersiz CDP portu ({port}): yalnızca 9222-9299 aralığına izin verilir.")
+        }));
+    }
     let profile_dir = state.paths.data_dir.join("veri").join("cdp-profile");
     let sup = state.supervisor.clone();
     let res = tokio::task::spawn_blocking(move || launch_cdp_browser(&sup, &profile_dir, port))
@@ -34,8 +41,14 @@ pub async fn api_browser_cdp_start(
 }
 
 pub async fn api_research_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let store = ResearchStore::new(&state.paths.data_dir);
-    Json(json!({ "ok": true, "runs": store.list_runs(30) }))
+    let data_dir = state.paths.data_dir.clone();
+    let runs = tokio::task::spawn_blocking(move || {
+        let store = ResearchStore::new(&data_dir);
+        store.list_runs(30)
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "ok": true, "runs": runs }))
 }
 
 pub async fn api_project_git(
@@ -75,7 +88,11 @@ pub async fn api_project_git(
 pub async fn api_mcp_server_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<Value>,
-) -> Json<Value> {
+) -> Response {
+    // JSON-RPC 2.0 bildirimlerine (`id` alanı olmayan `notifications/*`) 202 Accepted boş yanıt dönülür.
+    if req.is_object() && req.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
     let paths = state.paths.clone();
     let mcp_mem_add_content = if req.pointer("/method").and_then(|v| v.as_str()) == Some("tools/call")
         && req.pointer("/params/name").and_then(|v| v.as_str()) == Some("memory_add")
@@ -120,7 +137,7 @@ pub async fn api_mcp_server_endpoint(
                         );
                     }
     }
-    Json(res)
+    Json(res).into_response()
 }
 
 pub async fn api_capabilities() -> Response {
@@ -153,6 +170,18 @@ pub async fn api_remote_tunnel_start(
     Json(_body): Json<Value>,
 ) -> Json<Value> {
     // Güvenlik: istek gövdesinden keyfi binary yolu (cloudflared_exe) çalıştırılmasına izin verilmez.
+    // Fail-closed: uzaktan kimlik doğrulama kapalıyken veya API anahtarı yokken dış tünel açılmaz.
+    {
+        let cfg = crate::v4::auth_mw::global_auth_config()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !cfg.enabled || cfg.api_keys.is_empty() {
+            return Json(json!({
+                "ok": false,
+                "error": "Cloudflare tüneli başlatmadan önce uzaktan erişimi açın ve en az 1 API anahtarı oluşturun."
+            }));
+        }
+    }
     let runtime_dir = state.paths.runtime_dir.clone();
     let sup = state.supervisor.clone();
     let web_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
@@ -199,8 +228,26 @@ pub async fn api_remote_tunnel_start(
 }
 
 pub async fn api_eval_run() -> Json<Value> {
+    let started = std::time::Instant::now();
     match tokio::task::spawn_blocking(run_core_eval_suite).await {
-        Ok(report) => Json(json!({ "ok": true, "report": report })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Ok(report) => {
+            let ms = started.elapsed().as_millis() as u64;
+            if report.passed {
+                eprintln!(
+                    "[minus-eval] geçti (ms={ms}, healed={}/{})",
+                    report.tool_healing_passed, report.tool_healing_total
+                );
+            } else {
+                eprintln!(
+                    "[minus-eval] hata tespit edildi (ms={ms}, failures={})",
+                    report.failures.len()
+                );
+            }
+            Json(json!({ "ok": true, "report": report }))
+        }
+        Err(e) => {
+            eprintln!("[minus-eval] spawn_blocking hatası: {e}");
+            Json(json!({ "ok": false, "error": e.to_string() }))
+        }
     }
 }

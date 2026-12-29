@@ -66,7 +66,7 @@ export default function CommandPalette({
       }
     };
     window.addEventListener("keydown", onKey);
-    api("/api/skills")
+    api("/api/skills?compact=1")
       .then((d) => {
         if (!cancelled) setSkills(d.skills || []);
       })
@@ -124,7 +124,7 @@ export default function CommandPalette({
       });
     }
 
-    for (const m of models.filter((x) => x.kind !== "embedding").slice(0, 12)) {
+    for (const m of models.filter((x) => x.kind !== "embedding")) {
       out.push({
         group: "Modeller",
         id: `model-${m.id}-${m.path}`,
@@ -135,7 +135,7 @@ export default function CommandPalette({
       });
     }
 
-    for (const s of skills.slice(0, 20)) {
+    for (const s of skills) {
       out.push({
         group: "Beceriler (@skill)",
         id: `skill-${s.name}`,
@@ -146,7 +146,7 @@ export default function CommandPalette({
       });
     }
 
-    for (const ss of sessions.slice(0, 15)) {
+    for (const ss of sessions) {
       out.push({
         group: "Son Sohbetler",
         id: `sess-${ss.id}`,
@@ -157,13 +157,13 @@ export default function CommandPalette({
       });
     }
 
-    const q = query.trim().toLowerCase();
+    const q = query.trim().toLocaleLowerCase("tr-TR");
     if (!q) return out;
     return out.filter(
       (it) =>
-        it.label.toLowerCase().includes(q) ||
-        String(it.meta || "").toLowerCase().includes(q) ||
-        it.group.toLowerCase().includes(q)
+        it.label.toLocaleLowerCase("tr-TR").includes(q) ||
+        String(it.meta || "").toLocaleLowerCase("tr-TR").includes(q) ||
+        it.group.toLocaleLowerCase("tr-TR").includes(q)
     );
   }, [query, sessions, models, skills, theme, onNewChat, onToggleTheme, onOpenStudio, onActivateModel, onInsertText, onOpenSession, toast]);
 

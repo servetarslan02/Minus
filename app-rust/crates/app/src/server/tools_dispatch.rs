@@ -63,18 +63,11 @@ pub(super) async fn api_unity_call(
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "tool gerekli" }))).into_response();
     }
     let args = body.get("args").cloned().unwrap_or(json!({}));
-    if matches!(tool, "create_script" | "apply_text_edits" | "script_apply_edits") {
-        let code = args
-            .get("contents")
-            .or_else(|| args.get("code"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if let Some(warn) = hooks::check_unity_csharp(code) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": warn }))).into_response();
-        }
-    }
     match unity_bridge::call_unity_mcp(&state.http, tool, &args).await {
         Ok(res) => Json(json!({ "ok": true, "tool": tool, "result": res })).into_response(),
+        Err(e) if e.starts_with("KOD DENETIMI:") => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response()
+        }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
@@ -211,6 +204,17 @@ pub(super) async fn dispatch_universal_tool(
     ns: &str,
     tool_name: &str,
     args: &Value,
+) -> Result<Value, String> {
+    dispatch_universal_tool_with_approval(state, ns, tool_name, args, false, false).await
+}
+
+pub(super) async fn dispatch_universal_tool_with_approval(
+    state: &AppState,
+    ns: &str,
+    tool_name: &str,
+    args: &Value,
+    user_approved: bool,
+    declared_read_only: bool,
 ) -> Result<Value, String> {
     let ns = minus_tools::canonical_namespace(ns);
     let tool_name = minus_tools::canonical_tool_name(tool_name);
@@ -595,23 +599,35 @@ pub(super) async fn dispatch_universal_tool(
         if !mcp_is_enabled(mcp_cfg) {
             return Err(format!("'{ns}' MCP sunucusu devre dışı (enable: false)."));
         }
+        let perm_mode = match mcp_cfg
+            .get("permission_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ask_before_changes")
+        {
+            "always_allow" => minus_mcp_server::McpPermissionMode::AlwaysAllow,
+            "always_ask" => minus_mcp_server::McpPermissionMode::AlwaysAsk,
+            _ => minus_mcp_server::McpPermissionMode::AskBeforeChanges,
+        };
+        // Güvenlik: onay bayrakları ASLA modelin/isteğin `args` JSON'undan okunmaz;
+        // yalnızca güvenilir çağrı katmanından geçirilen `user_approved` / `declared_read_only` geçerlidir.
+        if !user_approved && minus_mcp_server::requires_user_approval(perm_mode, tool_name, declared_read_only) {
+            return Err(format!(
+                "ONAY GEREKLİ: '{ns}.{tool_name}' dış MCP aracı izin matrisi gereği kullanıcı onayı olmadan çalıştırılamaz (permission_mode={perm_mode:?})."
+            ));
+        }
+        let mut clean_args = args.clone();
+        if let Some(obj) = clean_args.as_object_mut() {
+            obj.retain(|k, _| !k.starts_with('_'));
+        }
         let url = mcp_cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !url.is_empty() {
             let rpc_req = json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": { "name": tool_name, "arguments": args }
+                "params": { "name": tool_name, "arguments": clean_args }
             });
-            let resp = state
-                .http
-                .post(&url)
-                .json(&rpc_req)
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await
-                .map_err(|e| format!("HTTP MCP ({ns}) bağlantı hatası: {e}"))?;
-            let val = resp.json::<Value>().await.map_err(|e| format!("HTTP MCP ({ns}) JSON hatası: {e}"))?;
+            let val = post_mcp_json_bounded(&state.http, &url, &rpc_req, 30, ns).await?;
             if let Some(err) = val.get("error") {
                 return Err(format!("MCP ({ns}) hatası: {err}"));
             }
@@ -631,7 +647,7 @@ pub(super) async fn dispatch_universal_tool(
             let args_vec = extract_mcp_args(mcp_cfg);
             let ns_owned = ns.to_string();
             let tool_owned = tool_name.to_string();
-            let args_owned = args.clone();
+            let args_owned = clean_args;
             let result_val = tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
                 mcp_client::call_tool_pooled(&ns_owned, &cmd, &refs, &tool_owned, args_owned)
@@ -652,9 +668,23 @@ pub(super) async fn dispatch_universal_tool(
 
     // Yerleşik yerel NPM MCP sunucuları (arayuz/shadcn, tarayici/playwright, hata/chrome-devtools, dokuman/context7, sculta)
     if let Some((program, cmd_args)) = resolve_local_npm_mcp(state, ns) {
+        if !user_approved
+            && minus_mcp_server::requires_user_approval(
+                minus_mcp_server::McpPermissionMode::AskBeforeChanges,
+                tool_name,
+                declared_read_only,
+            )
+        {
+            return Err(format!(
+                "ONAY GEREKLİ: '{ns}.{tool_name}' yerel MCP aracı izin matrisi gereği kullanıcı onayı olmadan çalıştırılamaz."
+            ));
+        }
         let ns_owned = ns.to_string();
         let tool_owned = tool_name.to_string();
-        let args_owned = args.clone();
+        let mut args_owned = args.clone();
+        if let Some(obj) = args_owned.as_object_mut() {
+            obj.retain(|k, _| !k.starts_with('_'));
+        }
         let result_val = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
             mcp_client::call_tool_pooled(&ns_owned, &program, &refs, &tool_owned, args_owned)

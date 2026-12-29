@@ -44,6 +44,15 @@ impl Default for EmbedConfig {
     }
 }
 
+/// Cloudflare hesap kimliğinin yalnızca güvenli karakterler (`[A-Za-z0-9_-]{1,64}`) içerdiğini doğrular.
+pub fn is_valid_cf_account_id(acc: &str) -> bool {
+    let t = acc.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub fn cloudflare_embed_url(account_id: &str) -> String {
     format!(
         "https://api.cloudflare.com/client/v4/accounts/{}/ai/v1/embeddings",
@@ -97,6 +106,9 @@ pub fn discover_cloudflare_creds(cfg: &EmbedConfig) -> Option<(String, String)> 
         read_nonempty_env("JARVIS_CF_HESAP")
             .or_else(|| read_nonempty_env("CLOUDFLARE_ACCOUNT_ID"))?
     };
+    if !is_valid_cf_account_id(&acc) {
+        return None;
+    }
     let tok = if !cfg.cf_api_token.trim().is_empty() {
         cfg.cf_api_token.trim().to_string()
     } else {
@@ -136,7 +148,8 @@ pub fn find_local_embedding_gguf() -> Option<PathBuf> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> = OnceLock::new();
+    type EmbedPathCache = OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>>;
+    static CACHE: EmbedPathCache = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((ts, ref cached)) = *guard

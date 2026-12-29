@@ -555,5 +555,54 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn skills_tools_module13_audit_regression() {
+        let tmp = std::env::temp_dir().join(format!("minus_m13_tools_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sdir = tmp.join("beceriler");
+        fs::create_dir_all(sdir.join("alpha")).unwrap();
+        fs::create_dir_all(sdir.join("beta")).unwrap();
+        let big_body = format!("---\nname: alpha\ndescription: \"Alpha rehberi\"\n---\n{}", "detay ".repeat(200));
+        fs::write(sdir.join("alpha").join("SKILL.md"), &big_body).unwrap();
+        fs::write(sdir.join("alpha").join("ek.txt"), "ek icerik").unwrap();
+        fs::write(sdir.join("beta").join("SKILL.md"), "---\nname: beta\ndescription: \"Beta gizli\"\n---\n# Beta").unwrap();
+
+        // P1 #2: search_skills tam content gövdesini dökmemeli (Progressive Disclosure)
+        let res = dispatch_builtin_tool(&tmp, &tmp.join("idx.db"), &sdir, "search_skills", &json!({"query": "", "limit": 1})).unwrap();
+        assert_eq!(res["total_matches"], json!(2));
+        let arr = res["skills"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "limit=1 uygulanmalı");
+        assert!(arr[0].get("content").is_none(), "search_skills tam content dönmemeli");
+        assert!(arr[0].get("description").is_some());
+        assert!(arr[0].get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) > 100);
+
+        // P1 #5: read_skill alt dosya ile kardeş beceri dizinine kaçamamalı
+        assert!(dispatch_builtin_tool(
+            &tmp,
+            &tmp.join("idx.db"),
+            &sdir,
+            "read_skill",
+            &json!({"name": "alpha", "file": "../beta/SKILL.md"})
+        ).is_err());
+        assert!(dispatch_builtin_tool(
+            &tmp,
+            &tmp.join("idx.db"),
+            &sdir,
+            "read_skill",
+            &json!({"name": "alpha", "file": "C:secret.txt"})
+        ).is_err());
+        // Geçerli alt dosya okunabilmeli
+        let ok_sub = dispatch_builtin_tool(
+            &tmp,
+            &tmp.join("idx.db"),
+            &sdir,
+            "read_skill",
+            &json!({"name": "alpha", "file": "ek.txt"})
+        ).unwrap();
+        assert_eq!(ok_sub["content"], json!("ek icerik"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
 

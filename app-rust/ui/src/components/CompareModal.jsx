@@ -13,7 +13,21 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
   const [error, setError] = useState("");
   const runIdRef = useRef(0);
   const openRef = useRef(open);
+  const abortRef = useRef(null);
   openRef.current = open;
+
+  useEffect(() => {
+    if (!open && abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -76,6 +90,9 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
   const runCompare = async () => {
     const clean = prompt.trim();
     if (!clean || running) return;
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const myRunId = ++runIdRef.current;
     setRunning(true);
     setError("");
@@ -83,6 +100,7 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
     try {
       const res = await api("/api/chat/compare", {
         method: "POST",
+        signal: controller.signal,
         body: JSON.stringify({
           prompt: clean,
           targets: [resolveOpt(targetA, "A"), resolveOpt(targetB, "B")],
@@ -96,11 +114,12 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
         setError(res?.error || "Karşılaştırma başarısız.");
       }
     } catch (e) {
-      if (!openRef.current || runIdRef.current !== myRunId) return;
+      if (e?.name === "AbortError" || !openRef.current || runIdRef.current !== myRunId) return;
       setError(e.message || "Bağlantı hatası.");
     } finally {
       if (runIdRef.current === myRunId) {
         setRunning(false);
+        if (abortRef.current === controller) abortRef.current = null;
       }
     }
   };

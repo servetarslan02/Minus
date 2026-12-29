@@ -40,9 +40,12 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   const normalizeSkillSlug = (raw) =>
     String(raw || "")
       .trim()
-      .toLowerCase()
-      .replace(/ı/g, "i")
       .replace(/İ/g, "i")
+      .replace(/I/g, "i")
+      .replace(/ı/g, "i")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
       .replace(/ğ/g, "g")
       .replace(/ü/g, "u")
       .replace(/ş/g, "s")
@@ -55,16 +58,30 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   const createSkill = async () => {
     const name = normalizeSkillSlug(newSkillForm.name);
     if (!name) return toast("Geçerli bir beceri adı gerekli (a-z, 0-9, '-', '_').", "err");
+    if (skills.some((s) => s.name === name) && typeof confirmAction === "function") {
+      const ok = await confirmAction({
+        title: "Mevcut Becerinin Üzerine Yaz",
+        description: `"${name}" adında bir beceri zaten var. Devam ederseniz mevcut SKILL.md içeriği değiştirilecek.`,
+        confirmText: "Üzerine Yaz",
+        tone: "danger",
+        icon: "skill",
+      });
+      if (!ok) return;
+    }
     setBusy("saveSkill", true);
     try {
       const rawDesc = String(newSkillForm.description || name).replace(/[\r\n]+/g, " ").trim();
       const quotedDesc = JSON.stringify(rawDesc || name);
       const md = `---\nname: ${name}\ndescription: ${quotedDesc}\n---\n\n# ${name}\n\n${newSkillForm.body || ""}\n`;
-      await api(`/api/skills/${encodeURIComponent(name)}`, {
+      const res = await api(`/api/skills/${encodeURIComponent(name)}`, {
         method: "POST",
         body: JSON.stringify({ content: md }),
       });
-      toast(`'${name}' becerisi oluşturuldu.`);
+      if (res?.index_synced === false) {
+        toast(`'${name}' oluşturuldu ancak arama indeksi güncellenemedi.`, "err");
+      } else {
+        toast(`'${name}' becerisi oluşturuldu.`);
+      }
       setCreatingSkill(false);
       setNewSkillForm({ name: "", description: "", body: "" });
       const list = await loadSkills();
@@ -84,11 +101,15 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
     if (!selectedSkill?.name) return;
     setBusy("saveSkill", true);
     try {
-      await api(`/api/skills/${encodeURIComponent(selectedSkill.name)}`, {
+      const res = await api(`/api/skills/${encodeURIComponent(selectedSkill.name)}`, {
         method: "POST",
         body: JSON.stringify({ content: skillContent }),
       });
-      toast(`${selectedSkill.name}/SKILL.md kaydedildi.`);
+      if (res?.index_synced === false) {
+        toast(`${selectedSkill.name}/SKILL.md kaydedildi ancak arama indeksi güncellenemedi.`, "err");
+      } else {
+        toast(`${selectedSkill.name}/SKILL.md kaydedildi.`);
+      }
       await loadSkills();
     } catch (e) {
       toast(e.message, "err");
@@ -107,8 +128,12 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
     });
     if (!ok) return;
     try {
-      await api(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
-      toast(`'${name}' silindi.`);
+      const res = await api(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+      if (res?.index_synced === false) {
+        toast(`'${name}' diskten silindi ancak arama indeksinden düşülemedi.`, "err");
+      } else {
+        toast(`'${name}' silindi.`);
+      }
       if (selectedSkill?.name === name) setSelectedSkill(null);
       setSelectedSkills((prev) => prev.filter((x) => x !== name));
       await loadSkills();

@@ -32,40 +32,6 @@ pub fn extract_skill_description(content: &str) -> String {
     String::new()
 }
 
-pub fn list_skills(skills_dir: &Path) -> Vec<Value> {
-    let mut skills = Vec::new();
-    if let Ok(entries) = fs::read_dir(skills_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let skill_md = p.join("SKILL.md");
-                if skill_md.exists() {
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let content = fs::read_to_string(&skill_md).unwrap_or_default();
-                    let description = extract_skill_description(&content);
-                    skills.push(json!({
-                        "name": name,
-                        "description": description,
-                        "path": skill_md.to_string_lossy(),
-                        "editable": true,
-                        "content": content
-                    }));
-                }
-            }
-        }
-    }
-    skills.sort_by(|a, b| {
-        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        na.cmp(&nb)
-    });
-    skills
-}
-
 /// Maksimum beceri dosya boyutu (512 KB).
 pub const MAX_SKILL_BYTES: usize = 512 * 1024;
 
@@ -78,6 +44,71 @@ pub fn is_valid_skill_name(name: &str) -> bool {
         && !t.starts_with('-')
         && t.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Beceri klasörü ve `SKILL.md` dosyası için symlink/junction kaçışı, dosya türü ve `MAX_SKILL_BYTES` doğrulaması yapar.
+/// Geçerliyse dosya boyutunu (bayt) döndürür.
+pub(crate) fn validate_skill_entry(
+    skills_dir: &Path,
+    dir_path: &Path,
+    skill_md: &Path,
+) -> Option<u64> {
+    let dir_meta = fs::symlink_metadata(dir_path).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let md_meta = fs::symlink_metadata(skill_md).ok()?;
+    if md_meta.file_type().is_symlink() || !md_meta.is_file() {
+        return None;
+    }
+    let len = md_meta.len();
+    if len > MAX_SKILL_BYTES as u64 {
+        return None;
+    }
+    let canon_root = fs::canonicalize(skills_dir).ok()?;
+    let canon_md = fs::canonicalize(skill_md).ok()?;
+    if !canon_md.starts_with(&canon_root) {
+        return None;
+    }
+    Some(len)
+}
+
+pub fn list_skills(skills_dir: &Path) -> Vec<Value> {
+    let mut skills = Vec::new();
+    if let Ok(entries) = fs::read_dir(skills_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if !is_valid_skill_name(&name) {
+                continue;
+            }
+            let skill_md = p.join("SKILL.md");
+            if validate_skill_entry(skills_dir, &p, &skill_md).is_none() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&skill_md) else {
+                continue;
+            };
+            let description = extract_skill_description(&content);
+            skills.push(json!({
+                "name": name,
+                "description": description,
+                "path": skill_md.to_string_lossy(),
+                "editable": true,
+                "content": content
+            }));
+        }
+    }
+    skills.sort_by(|a, b| {
+        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        na.cmp(&nb)
+    });
+    skills
 }
 
 pub fn save_skill(skills_dir: &Path, name: &str, content: &str) -> Result<(), String> {
@@ -106,7 +137,19 @@ pub fn save_skill(skills_dir: &Path, name: &str, content: &str) -> Result<(), St
     {
         return Err("Symlink SKILL.md üzerine yazılamaz".to_string());
     }
-    fs::write(&skill_md, content).map_err(|e| format!("Beceri kaydedilemedi: {e}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = dir.join(format!(".SKILL.md.{}.{}.tmp", std::process::id(), nanos));
+    fs::write(&tmp_path, content).map_err(|e| format!("Beceri geçici dosyaya yazılamadı: {e}"))?;
+    if let Err(first_err) = fs::rename(&tmp_path, &skill_md) {
+        let _ = fs::remove_file(&skill_md);
+        if let Err(second_err) = fs::rename(&tmp_path, &skill_md) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Beceri atomik kaydedilemedi: {first_err} / {second_err}"));
+        }
+    }
     Ok(())
 }
 
@@ -175,9 +218,18 @@ pub fn delete_skill_index(arac_index_db: &Path, name: &str) -> Result<(), String
     }
     let ad = name.trim().to_string();
     with_db_write(arac_index_db, |conn| {
+        let has_beceriler = crate::table_exists(conn, "beceriler");
+        let has_fts = crate::table_exists(conn, "beceri_fts");
+        if !has_beceriler && !has_fts {
+            return Ok(());
+        }
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM beceriler WHERE ad = ?1", params![ad])?;
-        tx.execute("DELETE FROM beceri_fts WHERE ad = ?1", params![ad])?;
+        if has_beceriler {
+            tx.execute("DELETE FROM beceriler WHERE ad = ?1", params![ad])?;
+        }
+        if has_fts {
+            tx.execute("DELETE FROM beceri_fts WHERE ad = ?1", params![ad])?;
+        }
         tx.commit()?;
         Ok(())
     })

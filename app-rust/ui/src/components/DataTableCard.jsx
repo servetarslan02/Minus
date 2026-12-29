@@ -38,7 +38,13 @@ function parseCsvText(text) {
     if (row.some((c) => c.trim() !== "")) rows.push(row);
   }
   if (rows.length === 0) return { columns: [], records: [] };
-  const columns = rows[0].map((c, idx) => c.trim() || `Sütun ${idx + 1}`);
+  const seenCols = new Map();
+  const columns = rows[0].map((c, idx) => {
+    const base = c.trim() || `Sütun ${idx + 1}`;
+    const count = (seenCols.get(base) || 0) + 1;
+    seenCols.set(base, count);
+    return count === 1 ? base : `${base} (${count})`;
+  });
   const records = rows.slice(1).map((r) => {
     const obj = {};
     columns.forEach((col, idx) => {
@@ -113,12 +119,22 @@ export default function DataTableCard({
     if (!mediaUrl) return;
     let cancelled = false;
     setLoading(true);
-    fetch(mediaUrl, { headers: getAuthHeaders() })
+    const isLocalApi = mediaUrl.startsWith("/api/") ||
+      (typeof window !== "undefined" && mediaUrl.startsWith(`${window.location.origin}/api/`));
+    const MAX_TABLE_BYTES = 5 * 1024 * 1024;
+    fetch(mediaUrl, isLocalApi ? { headers: getAuthHeaders() } : { credentials: "omit" })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const len = Number(r.headers.get("content-length") || 0);
+        if (len > MAX_TABLE_BYTES) {
+          throw new Error("Dosya önizleme sınırını (5 MB) aşıyor.");
+        }
         return r.text();
       })
       .then((t) => {
+        if (t.length > MAX_TABLE_BYTES) {
+          throw new Error("Dosya önizleme sınırını (5 MB) aşıyor.");
+        }
         if (!cancelled) {
           setText(t);
           setErr("");
@@ -147,11 +163,11 @@ export default function DataTableCard({
   }, [text, ext]);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().toLocaleLowerCase("tr-TR");
     let list = parsed.records;
     if (q) {
       list = list.filter((r) =>
-        parsed.columns.some((c) => String(r[c] ?? "").toLowerCase().includes(q))
+        parsed.columns.some((c) => String(r[c] ?? "").toLocaleLowerCase("tr-TR").includes(q))
       );
     }
     if (sortCol) {

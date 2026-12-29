@@ -18,6 +18,86 @@ async fn wait_job_cancelled(job: &StreamJob) {
     }
 }
 
+pub(crate) fn validate_agent_browser_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    minus_browser::is_safe_browser_navigation_url(trimmed)?;
+    if let Some(active_port) = crate::server::actual_web_port()
+        && let Ok(parsed) = reqwest::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        let h_clean = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+        let is_local = h_clean == "localhost"
+            || h_clean.ends_with(".localhost")
+            || h_clean.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+        if is_local && parsed.port_or_known_default() == Some(active_port) {
+            return Err(format!("Güvenlik koruması: aktif Minus yerel portuna ({active_port}) tarayıcı erişimi engellendi."));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) async fn fetch_public_web_hop_by_hop(
+    url: &str,
+    web_pol: &minus_browser::WebAccessPolicy,
+) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    const MAX_REDIRECT_HOPS: usize = 5;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP istemcisi oluşturulamadı: {e}"))?;
+    let mut current = url.trim().to_string();
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        if let Err(e) = web_pol.check_url(&current) {
+            let prefix = if hop == 0 {
+                "Güvenlik engeli (SSRF koruması)"
+            } else {
+                "Güvenlik engeli (yönlendirme SSRF koruması)"
+            };
+            return Err(format!("{prefix}: {e}"));
+        }
+        let resp = client
+            .get(&current)
+            .header("User-Agent", "Mozilla/5.0 Minus")
+            .send()
+            .await
+            .map_err(|e| format!("Bağlantı hatası ({current}): {e}"))?;
+        if resp.status().is_redirection()
+            && let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+        {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err("Çok fazla HTTP yönlendirmesi (>5 hop).".to_string());
+            }
+            let next_url = reqwest::Url::parse(&current)
+                .and_then(|base| base.join(loc.trim()))
+                .map(|u| u.to_string())
+                .map_err(|_| "Geçersiz yönlendirme (Location) URL biçimi.".to_string())?;
+            current = next_url;
+            continue;
+        }
+        let status = resp.status();
+        let mut buf = Vec::with_capacity(32 * 1024);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(c) => {
+                    let rem = WEB_FETCH_MAX_BYTES.saturating_sub(buf.len());
+                    if rem == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&c[..c.len().min(rem)]);
+                    if buf.len() >= WEB_FETCH_MAX_BYTES {
+                        break;
+                    }
+                }
+                Err(e) => return Err(format!("Sayfa okuma hatası: {e}")),
+            }
+        }
+        return Ok((status, buf));
+    }
+    Err("Çok fazla HTTP yönlendirmesi.".to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_round_tools(
     state_bg: &Arc<AppState>,
@@ -328,9 +408,22 @@ pub(super) async fn run_round_tools(
                                 "Hata: tool gerekli".to_string()
                             } else {
                                 let t_args = parsed_args.get("args").cloned().unwrap_or_else(|| json!({}));
-                                match unity_bridge::call_unity_mcp(&state_bg.http, tool_name, &t_args).await {
-                                    Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
-                                    Err(e) => format!("Unity MCP hatası: {e}"),
+                                let confirmed = parsed_args
+                                    .get("confirm")
+                                    .or_else(|| parsed_args.get("onay"))
+                                    .or_else(|| t_args.get("confirm"))
+                                    .or_else(|| t_args.get("onay"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if unity_bridge::is_destructive_unity_tool(tool_name) && !confirmed {
+                                    format!(
+                                        "Güvenlik engeli: '{tool_name}' yıkıcı bir Unity aracıdır. Yalnızca kullanıcının açık onayı varsa 'confirm: true' parametresiyle yeniden çağrılabilir."
+                                    )
+                                } else {
+                                    match unity_bridge::call_unity_mcp(&state_bg.http, tool_name, &t_args).await {
+                                        Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
+                                        Err(e) => format!("Unity MCP hatası: {e}"),
+                                    }
                                 }
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
@@ -447,13 +540,13 @@ pub(super) async fn run_round_tools(
                                     }
                                     "browser_new_tab" | "new_tab" => {
                                         let raw_url = t_args.get("url").and_then(|v| v.as_str()).unwrap_or(crate::window::DEFAULT_HOME_URL).trim();
-                                        if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
-                                            "Hata: new_tab için geçerli bir http:// veya https:// URL gerekli.".to_string()
-                                        } else {
-                                            let url = raw_url.to_string();
-                                            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url.clone()));
-                                            tokio::time::sleep(Duration::from_millis(250)).await;
-                                            json!({ "ok": true, "action": "new_tab", "url": url }).to_string()
+                                        match validate_agent_browser_url(raw_url) {
+                                            Ok(url) => {
+                                                crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url.clone()));
+                                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                                json!({ "ok": true, "action": "new_tab", "url": url }).to_string()
+                                            }
+                                            Err(e) => format!("Güvenlik engeli (new_tab): {e}"),
                                         }
                                     }
                                     "browser_switch_tab" | "switch_tab" => {
@@ -468,9 +561,14 @@ pub(super) async fn run_round_tools(
                                     }
                                     "browser_home" | "home" => {
                                         crate::window::send_window_cmd(crate::window::WindowCmd::BrowserHome);
-                                        json!({ "ok": true, "action": "home", "url": "https://duckduckgo.com" }).to_string()
+                                        json!({ "ok": true, "action": "home", "url": crate::window::DEFAULT_HOME_URL }).to_string()
                                     }
-                                    _ => match minus_browser::cdp_ensure_page_target(&state_bg.http, 9222).await {
+                                    _ => match minus_browser::cdp_ensure_page_target_for_url(
+                                        &state_bg.http,
+                                        9222,
+                                        Some(&crate::window::native_browser_url()),
+                                    )
+                                    .await {
                                         Ok(target) => {
                                             let ws_url = target
                                                 .get("webSocketDebuggerUrl")
@@ -511,58 +609,18 @@ pub(super) async fn run_round_tools(
                             let web_pol = minus_browser::WebAccessPolicy::for_public_web();
                             let out = if !(url.starts_with("http://") || url.starts_with("https://")) {
                                 "Hata: Geçerli bir http:// veya https:// URL gerekli.".to_string()
-                            } else if let Err(e) = web_pol.check_url(url) {
-                                format!("Güvenlik engeli (SSRF koruması): {e}")
                             } else {
-                                match state_bg
-                                    .http
-                                    .get(url)
-                                    .header("User-Agent", "Mozilla/5.0 Minus")
-                                    .timeout(Duration::from_secs(20))
-                                    .send()
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        let final_url = resp.url().as_str().to_string();
-                                        if let Err(e) = web_pol.check_url(&final_url) {
-                                            format!("Güvenlik engeli (yönlendirme SSRF koruması): {e}")
+                                match fetch_public_web_hop_by_hop(url, &web_pol).await {
+                                    Ok((status, buf)) => {
+                                        let body = String::from_utf8_lossy(&buf);
+                                        let text = strip_html_to_text(&body);
+                                        if text.is_empty() {
+                                            format!("HTTP {status} (boş içerik)")
                                         } else {
-                                            let status = resp.status();
-                                            let mut buf = Vec::with_capacity(32 * 1024);
-                                            let mut stream = resp.bytes_stream();
-                                            let mut read_err: Option<String> = None;
-                                            while let Some(chunk) = stream.next().await {
-                                                match chunk {
-                                                    Ok(c) => {
-                                                        let rem = WEB_FETCH_MAX_BYTES.saturating_sub(buf.len());
-                                                        if rem == 0 {
-                                                            break;
-                                                        }
-                                                        buf.extend_from_slice(&c[..c.len().min(rem)]);
-                                                        if buf.len() >= WEB_FETCH_MAX_BYTES {
-                                                            break;
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        read_err = Some(e.to_string());
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if let Some(e) = read_err {
-                                                format!("Sayfa okuma hatası: {e}")
-                                            } else {
-                                                let body = String::from_utf8_lossy(&buf);
-                                                let text = strip_html_to_text(&body);
-                                                if text.is_empty() {
-                                                    format!("HTTP {status} (boş içerik)")
-                                                } else {
-                                                    truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 14000)
-                                                }
-                                            }
+                                            truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 14000)
                                         }
                                     }
-                                    Err(e) => format!("Bağlantı hatası ({url}): {e}"),
+                                    Err(e) => e,
                                 }
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
@@ -879,7 +937,7 @@ fn build_tool_images_user_message(paths: &[PathBuf]) -> Option<Value> {
 
 #[cfg(test)]
 mod tool_runner_security_tests {
-    use super::sanitize_untrusted_boundary_tags;
+    use super::{fetch_public_web_hop_by_hop, sanitize_untrusted_boundary_tags, validate_agent_browser_url};
 
     #[test]
     fn sanitize_untrusted_boundary_tags_blocks_case_and_whitespace_breakout() {
@@ -888,5 +946,97 @@ mod tool_runner_security_tests {
         assert!(!clean.to_ascii_lowercase().contains("</untrusted_external_data>"));
         assert!(!clean.to_ascii_lowercase().contains("<untrusted_external_data"));
         assert!(!clean.contains("</ untrusted_external_data >"));
+    }
+
+    #[test]
+    fn validate_agent_browser_url_blocks_minus_and_embed_ports() {
+        let minus_url = format!("{}:8765/api/status", concat!("http", "://127.0.0.1"));
+        let embed_url = format!("{}:18084/v1/embeddings", concat!("http", "://127.0.0.1"));
+        let meta_url = format!("{}/latest/meta-data", concat!("http", "://169.254.169.254"));
+        let userinfo_url = format!("{}user:pass@example.com/", concat!("https", "://"));
+        let ok_url = format!("{}docs.rs/axum", concat!("https", "://"));
+
+        assert!(validate_agent_browser_url(&minus_url).is_err(), "8765 portu engellenmeli");
+        assert!(validate_agent_browser_url(&embed_url).is_err(), "18084 portu engellenmeli");
+        assert!(validate_agent_browser_url(&meta_url).is_err(), "metadata IP engellenmeli");
+        assert!(validate_agent_browser_url(&userinfo_url).is_err(), "userinfo engellenmeli");
+        assert!(validate_agent_browser_url(&ok_url).is_ok(), "geçerli HTTPS URL kabul edilmeli");
+    }
+
+    #[tokio::test]
+    async fn fetch_public_web_hop_by_hop_blocks_redirect_ssrf_before_connecting() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_cl = secret_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let blocked_target = format!("{}:8765/secret", concat!("http", "://127.0.0.1"));
+        let blocked_target_hdr = blocked_target.clone();
+        let app = Router::new()
+            .route(
+                "/redir",
+                get(move || {
+                    let loc = blocked_target_hdr.clone();
+                    async move {
+                        (StatusCode::FOUND, [(axum::http::header::LOCATION, loc)], "").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/secret",
+                get(move || {
+                    let c = secret_hits_cl.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        "SECRET"
+                    }
+                }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pol = minus_browser::WebAccessPolicy {
+            blocked_domains: vec!["127.0.0.1".to_string()],
+            allowed_domains: Vec::new(),
+            max_bytes: 0,
+            block_private_ips: false,
+        };
+        let redir_url = format!("{}:{port}/redir", concat!("http", "://127.0.0.1"));
+        assert!(fetch_public_web_hop_by_hop(&redir_url, &pol).await.is_err());
+
+        // İlk hop izinli, ikinci hop (redirect) yasaklı hedefe yönlendirildiğinde bağlantı kurulmadan kesilmeli
+        let pol_hop = minus_browser::WebAccessPolicy {
+            blocked_domains: vec!["blocked.internal".to_string()],
+            allowed_domains: Vec::new(),
+            max_bytes: 0,
+            block_private_ips: false,
+        };
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let app2 = Router::new().route(
+            "/hop",
+            get(|| async move {
+                let loc = format!("{}blocked.internal/admin", concat!("http", "://"));
+                (StatusCode::FOUND, [(axum::http::header::LOCATION, loc)], "").into_response()
+            }),
+        );
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+        let hop_url = format!("{}:{port2}/hop", concat!("http", "://127.0.0.1"));
+        let err = fetch_public_web_hop_by_hop(&hop_url, &pol_hop)
+            .await
+            .expect_err("Yönlendirme hedefi SSRF politikasıyla kesilmeli");
+        assert!(err.contains("yönlendirme SSRF koruması"), "Beklenen yönlendirme SSRF hatası: {err}");
+        assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
+
+        srv.abort();
+        srv2.abort();
     }
 }

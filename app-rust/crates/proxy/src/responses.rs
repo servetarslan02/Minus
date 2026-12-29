@@ -72,17 +72,42 @@ pub fn responses_to_chat_request(req: &Value, default_model: &str) -> Value {
                     }
                     _ => {
                         let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-                        let content = match item.get("content") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(Value::Array(parts)) => parts
-                                .iter()
-                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                            _ => String::new(),
-                        };
-                        if !content.is_empty() {
-                            messages.push(json!({ "role": role, "content": content }));
+                        match item.get("content") {
+                            Some(Value::String(s)) if !s.is_empty() => {
+                                messages.push(json!({ "role": role, "content": s }));
+                            }
+                            Some(Value::Array(parts)) => {
+                                let mut text_parts: Vec<String> = Vec::new();
+                                let mut image_parts: Vec<Value> = Vec::new();
+                                for p in parts {
+                                    let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                    if ptype == "input_image" {
+                                        if let Some(u) = p
+                                            .get("image_url")
+                                            .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|x| x.as_str())))
+                                            && crate::anthropic::is_safe_proxy_image_url(u)
+                                        {
+                                            image_parts.push(json!({
+                                                "type": "image_url",
+                                                "image_url": { "url": u }
+                                            }));
+                                        }
+                                    } else if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                        text_parts.push(t.to_string());
+                                    }
+                                }
+                                if !image_parts.is_empty() {
+                                    let mut content_arr = Vec::with_capacity(image_parts.len() + 1);
+                                    if !text_parts.is_empty() {
+                                        content_arr.push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                                    }
+                                    content_arr.extend(image_parts);
+                                    messages.push(json!({ "role": role, "content": content_arr }));
+                                } else if !text_parts.is_empty() {
+                                    messages.push(json!({ "role": role, "content": text_parts.join("\n") }));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -122,6 +147,18 @@ pub fn responses_to_chat_request(req: &Value, default_model: &str) -> Value {
             .collect();
         if !mapped.is_empty() {
             out["tools"] = Value::Array(mapped);
+        }
+    }
+    if let Some(tc) = req.get("tool_choice") {
+        if let Some(s) = tc.as_str() {
+            if matches!(s, "auto" | "required" | "none") {
+                out["tool_choice"] = json!(s);
+            }
+        } else if tc.get("type").and_then(|v| v.as_str()) == Some("function")
+            && let Some(name) = tc.get("name").or_else(|| tc.pointer("/function/name")).and_then(|v| v.as_str())
+            && !name.is_empty()
+        {
+            out["tool_choice"] = json!({ "type": "function", "function": { "name": name } });
         }
     }
     out
@@ -185,13 +222,22 @@ pub fn chat_to_responses_output(resp: &Value, model: &str) -> (Value, u32) {
 
     let in_tok = resp.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     let out_tok = resp.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cached_tok = resp
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let out = json!({
         "id": format!("resp_{}", now_ms()),
         "object": "response",
         "status": "completed",
         "model": model,
         "output": output,
-        "usage": { "input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok }
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+            "input_tokens_details": { "cached_tokens": cached_tok }
+        }
     });
     (out, healed_count)
 }

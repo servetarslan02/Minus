@@ -4,6 +4,40 @@ use minus_agent::heal_tool_arguments;
 use minus_core::now_ms;
 use serde_json::{json, Value};
 
+pub(crate) fn is_safe_proxy_image_url(url: &str) -> bool {
+    let u = url.trim();
+    let low = u.to_ascii_lowercase();
+    if low.starts_with("data:image/") {
+        return true;
+    }
+    let rest = if let Some(r) = low.strip_prefix("https://") {
+        r
+    } else if let Some(r) = low.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host_no_port = if host.starts_with('[') {
+        host.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    !(host_no_port.is_empty()
+        || host_no_port == "localhost"
+        || host_no_port.ends_with(".localhost")
+        || host_no_port == "::1"
+        || host_no_port == "0.0.0.0"
+        || host_no_port.starts_with("127.")
+        || host_no_port.starts_with("169.254."))
+}
+
 pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
     let model = req
         .get("model")
@@ -61,6 +95,7 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
                                         }
                                     } else if stype == "url"
                                         && let Some(u) = src.get("url").and_then(|v| v.as_str())
+                                        && is_safe_proxy_image_url(u)
                                     {
                                         image_parts.push(json!({
                                             "type": "image_url",
@@ -84,7 +119,8 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
                             }
                             Some("tool_result") => {
                                 let id = b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("call_0");
-                                let c = match b.get("content") {
+                                let is_err = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let mut c = match b.get("content") {
                                     Some(Value::String(s)) => s.clone(),
                                     Some(Value::Array(items)) => {
                                         let joined = items
@@ -101,6 +137,9 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
                                     Some(v) => v.to_string(),
                                     None => String::new(),
                                 };
+                                if is_err && !c.starts_with("[tool_error]") {
+                                    c = format!("[tool_error] {c}");
+                                }
                                 tool_results.push(json!({ "role": "tool", "tool_call_id": id, "content": c }));
                             }
                             _ => {}
@@ -171,6 +210,21 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
             .collect();
         if !mapped.is_empty() {
             out["tools"] = Value::Array(mapped);
+        }
+    }
+    if let Some(tc) = req.get("tool_choice")
+        && let Some(tc_type) = tc.get("type").and_then(|v| v.as_str())
+    {
+        match tc_type {
+            "auto" => out["tool_choice"] = json!("auto"),
+            "any" => out["tool_choice"] = json!("required"),
+            "none" => out["tool_choice"] = json!("none"),
+            "tool" => {
+                if let Some(name) = tc.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    out["tool_choice"] = json!({ "type": "function", "function": { "name": name } });
+                }
+            }
+            _ => {}
         }
     }
     out

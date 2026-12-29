@@ -22,7 +22,6 @@ export function useChatStream({
   const sendMessage = async (overrideText, baseMessages, reattachOpts = null) => {
     const isSteer = Boolean(reattachOpts?.steer);
     const isReattach = Boolean(reattachOpts && !isSteer);
-    if (!isReattach && !isSteer && (streaming || streamingRef?.current)) return;
     const text = isReattach
       ? String(reattachOpts.userText || "")
       : (overrideText !== undefined ? overrideText : input).trim();
@@ -38,6 +37,8 @@ export function useChatStream({
         return;
       }
     }
+
+    if (!isReattach && !isSteer && (streaming || streamingRef?.current)) return;
 
     if (!isReattach && !isSteer && (compactingRef?.current || modelLoadingRef?.current) && enqueuePromptRef?.current) {
       await enqueuePromptRef.current(text);

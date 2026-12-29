@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /** Lazy modal/çekmece yükleme hatalarının tüm uygulamayı çökertmesini önleyen sınır. */
 class UiErrorBoundary extends React.Component {
@@ -707,28 +707,31 @@ export default function App() {
     const c = Date.parse(String(s?.created_at || ""));
     return Number.isNaN(c) ? 0 : c;
   };
-  const starredCount = sessions.filter((s) => s.starred).length;
-  const visibleSessions = (sbFilter === "starred" ? sessions.filter((s) => s.starred) : sessions)
-    .slice()
-    .sort((a, b) => {
-      const starDiff = (b.starred ? 1 : 0) - (a.starred ? 1 : 0);
-      if (starDiff !== 0) return starDiff;
-      const tsDiff = sessionActivityMs(b) - sessionActivityMs(a);
-      if (tsDiff !== 0) return tsDiff;
-      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
-    });
-  const groups = { Yıldızlı: [], Bugün: [], "Son 7 gün": [], "Daha eski": [] };
-  for (const s of visibleSessions) {
-    if (s.starred) {
-      groups["Yıldızlı"].push(s);
-      continue;
+  const { starredCount, visibleSessions, groups } = useMemo(() => {
+    const starred = sessions.filter((s) => s.starred).length;
+    const vis = (sbFilter === "starred" ? sessions.filter((s) => s.starred) : sessions)
+      .slice()
+      .sort((a, b) => {
+        const starDiff = (b.starred ? 1 : 0) - (a.starred ? 1 : 0);
+        if (starDiff !== 0) return starDiff;
+        const tsDiff = sessionActivityMs(b) - sessionActivityMs(a);
+        if (tsDiff !== 0) return tsDiff;
+        return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+      });
+    const grp = { Yıldızlı: [], Bugün: [], "Son 7 gün": [], "Daha eski": [] };
+    for (const s of vis) {
+      if (s.starred) {
+        grp["Yıldızlı"].push(s);
+        continue;
+      }
+      const actMs = sessionActivityMs(s);
+      const d = actMs > 0 ? localDateStr(new Date(actMs)) : String(s.created_at || "").slice(0, 10);
+      if (d >= today) grp["Bugün"].push(s);
+      else if (d >= weekAgo) grp["Son 7 gün"].push(s);
+      else grp["Daha eski"].push(s);
     }
-    const actMs = sessionActivityMs(s);
-    const d = actMs > 0 ? localDateStr(new Date(actMs)) : String(s.created_at || "").slice(0, 10);
-    if (d >= today) groups["Bugün"].push(s);
-    else if (d >= weekAgo) groups["Son 7 gün"].push(s);
-    else groups["Daha eski"].push(s);
-  }
+    return { starredCount: starred, visibleSessions: vis, groups: grp };
+  }, [sessions, sbFilter, today, weekAgo]);
 
   const activeSession = sessions.find((s) => s.id === sessionId) || null;
   const activeModel = status?.active?.model || "Model yükleniyor…";
@@ -736,6 +739,12 @@ export default function App() {
     ? (Number(status?.active?.context_size || 0) || 128000)
     : (Number(slots?.n_ctx || 0) || status?.active?.context_size || 262144);
   const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;
+  const rightDrawerOpen = Boolean(browserOpen || diffFile || previewArtifact);
+  const acceptedCount = resolveAcceptedMutationCount(diffDismissedBySession?.[sessionId || "__none__"]);
+  const fileSummary = useMemo(
+    () => extractSessionFileChanges(messages, acceptedCount),
+    [messages, acceptedCount]
+  );
   const agentUp = Boolean(status?.services?.agent_api?.running);
   const llamaUp = Boolean(status?.services?.llama_server?.running);
   const strataUp = Boolean(status?.services?.strata?.running);
@@ -789,6 +798,19 @@ export default function App() {
               !streamingRef.current
             ) {
               sendMessageRef.current?.(nextContent);
+            } else {
+              // Pop edilmiş mesajı düşürme: durum yeniden meşgulse aynı oturumun kuyruğuna geri ekle.
+              api(`/api/queue/${encodeURIComponent(targetSid)}`, {
+                method: "POST",
+                body: JSON.stringify({ content: nextContent }),
+              })
+                .then((re) => {
+                  pendingBusyDrainRef.current = true;
+                  if (activeSessionRef.current === targetSid && re?.item) {
+                    setQueuedItems((prev) => [re.item, ...prev]);
+                  }
+                })
+                .catch(() => {});
             }
           }, 120);
         } else {
@@ -905,9 +927,6 @@ export default function App() {
           }}
         />
         {(() => {
-          const rightDrawerOpen = Boolean(browserOpen || diffFile || previewArtifact);
-          const acceptedCount = resolveAcceptedMutationCount(diffDismissedBySession?.[sessionId || "__none__"]);
-          const fileSummary = extractSessionFileChanges(messages, acceptedCount);
           const fileDockVisible = !rightDrawerOpen && fileSummary.files.length > 0;
           const todoDockVisible = !rightDrawerOpen && Array.isArray(todos) && todos.length > 0;
           const hasRightDock = fileDockVisible || todoDockVisible;

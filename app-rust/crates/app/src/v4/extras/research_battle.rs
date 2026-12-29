@@ -12,7 +12,7 @@ pub async fn api_research_run(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let urls: Vec<String> = body
         .get("urls")
         .and_then(|v| v.as_array())
@@ -21,9 +21,13 @@ pub async fn api_research_run(
     if query.is_empty() {
         return Json(json!({ "ok": false, "error": "Araştırma sorgusu gerekli." }));
     }
-    let store = ResearchStore::new(&state.paths.data_dir);
+    let data_dir = state.paths.data_dir.clone();
+    let store = match tokio::task::spawn_blocking(move || ResearchStore::new(&data_dir)).await {
+        Ok(s) => s,
+        Err(e) => return Json(json!({ "ok": false, "error": format!("Araştırma deposu açılamadı: {e}") })),
+    };
     let pol = WebAccessPolicy::for_public_web();
-    Json(execute_deep_research(&state.http, &store, query, &urls, &pol).await)
+    Json(execute_deep_research(&state.http, &store, &query, &urls, &pol).await)
 }
 
 pub async fn api_youtube_transcript(
@@ -41,11 +45,36 @@ pub async fn api_mcp_import(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let raw = body.get("config").and_then(|v| v.as_str()).unwrap_or("");
-    let store = McpRegistryStore::new(&state.paths.data_dir);
-    match import_mcp_config(&store, raw) {
-        Ok(v) => Json(v),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+    const MAX_IMPORT_BYTES: usize = 256 * 1024;
+    let raw = body.get("config").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if raw.len() > MAX_IMPORT_BYTES {
+        return Json(json!({ "ok": false, "error": "MCP yapılandırması 256 KB sınırını aşıyor." }));
+    }
+    let data_dir = state.paths.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        let store = McpRegistryStore::new(&data_dir);
+        import_mcp_config(&store, &raw)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(json!({ "ok": false, "error": format!("MCP içe aktarma hatası: {e}") })),
+    }
+}
+
+fn extract_content_string(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("text").and_then(|t| t.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
 }
 
@@ -54,6 +83,8 @@ pub async fn api_battle_compare(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     const MAX_COMPARE_PROMPT_CHARS: usize = 32_000;
+    const LOCAL_COMPARE_TIMEOUT_SECS: u64 = 120;
+    let started_total = std::time::Instant::now();
     let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
     if prompt.is_empty() {
         return Json(json!({ "ok": false, "error": "Karşılaştırma için prompt gerekli." }));
@@ -81,29 +112,44 @@ pub async fn api_battle_compare(
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp(1, 32_768))
         .unwrap_or(4096);
+    let backend_pref = body
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
 
     let strata_port = state.paths.strata_port;
     let llama_port = state.paths.llama_port;
-    let (strata_up, llama_up) = tokio::task::spawn_blocking(move || {
-        (port_open(strata_port), port_open(llama_port))
+    let data_dir = state.paths.data_dir.clone();
+    let qwen_yaml = state.paths.qwen_yaml.clone();
+    let (strata_up, llama_up, active_cloud, default_model) = tokio::task::spawn_blocking(move || {
+        let su = port_open(strata_port);
+        let lu = port_open(llama_port);
+        let cloud = get_active_cloud_provider(&data_dir);
+        let (dm, _, _) = read_active_model_from_yaml(&qwen_yaml);
+        (su, lu, cloud, dm)
     })
     .await
-    .unwrap_or((false, false));
+    .unwrap_or((false, false, None, String::new()));
 
-    let cloud_cfg = if !strata_up && !llama_up {
-        get_active_cloud_provider(&state.paths.data_dir)
-    } else {
-        None
+    // Öncelik: açık `backend` tercihi > aktif bulut sağlayıcı (chat/mod.rs ile uyumlu) > yerel motor (strata / llama.cpp).
+    let cloud_cfg = match backend_pref.as_str() {
+        "local" => None,
+        "cloud" => active_cloud,
+        _ => active_cloud,
     };
+    let use_cloud = cloud_cfg.is_some();
 
-    if !strata_up && !llama_up && cloud_cfg.is_none() {
-        return Json(json!({
-            "ok": false,
-            "error": "Aktif yerel motor (strata / llama.cpp) veya yapılandırılmış bulut sağlayıcı bulunamadı."
-        }));
+    if !use_cloud && !strata_up && !llama_up {
+        let msg = if backend_pref == "cloud" {
+            "Aktif ve API anahtarı tanımlı bir bulut sağlayıcı bulunamadı."
+        } else {
+            "Aktif yerel motor (strata / llama.cpp) veya yapılandırılmış bulut sağlayıcı bulunamadı."
+        };
+        return Json(json!({ "ok": false, "error": msg }));
     }
 
-    let (default_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
     let cloud_fallback = cloud_cfg
         .as_ref()
         .map(|c| c.resolved_model())
@@ -122,15 +168,12 @@ pub async fn api_battle_compare(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_model);
 
-    let backend_name = if strata_up {
+    let backend_name = if let Some(ref cp) = cloud_cfg {
+        format!("cloud:{}", cp.provider)
+    } else if strata_up {
         "strata".to_string()
-    } else if llama_up {
-        "llama.cpp".to_string()
     } else {
-        cloud_cfg
-            .as_ref()
-            .map(|c| format!("cloud:{}", c.provider))
-            .unwrap_or_else(|| "cloud".to_string())
+        "llama.cpp".to_string()
     };
 
     let ((res_a, ms_a), (res_b, ms_b)) = if let Some(ref cp) = cloud_cfg {
@@ -159,6 +202,8 @@ pub async fn api_battle_compare(
             run_cloud(model_b.to_string(), temp_b)
         )
     } else {
+        // Tek GPU yerel sunucuda KV-cache/slot çakışmasını önlemek için düşük öncelikli admission kilidi al ve sıralı yürüt.
+        let _admit = crate::v4::engine::global_admission().acquire_low().await;
         let base_url = if strata_up {
             state.paths.strata_base()
         } else {
@@ -182,7 +227,7 @@ pub async fn api_battle_compare(
                         "max_tokens": max_tokens,
                         "stream": false
                     }))
-                    .timeout(Duration::from_secs(300));
+                    .timeout(Duration::from_secs(LOCAL_COMPARE_TIMEOUT_SECS));
                 if let Some(tk) = k {
                     req = req.bearer_auth(tk);
                 }
@@ -201,26 +246,28 @@ pub async fn api_battle_compare(
                 (v, t0.elapsed().as_millis() as u64)
             }
         };
-        tokio::join!(
-            run_one(model_a.to_string(), temp_a),
-            run_one(model_b.to_string(), temp_b)
-        )
+        let a_pair = run_one(model_a.to_string(), temp_a).await;
+        let b_pair = run_one(model_b.to_string(), temp_b).await;
+        (a_pair, b_pair)
     };
 
     let extract_side = |res: &Value, model: &str, temp: f64, ms: u64| -> (bool, Value) {
         let mut err = res.get("error").cloned().unwrap_or(Value::Null);
-        let content = res.pointer("/choices/0/message/content").cloned().unwrap_or(Value::Null);
+        let content_str = res
+            .pointer("/choices/0/message/content")
+            .map(extract_content_string)
+            .unwrap_or_default();
         let reasoning = res
             .pointer("/choices/0/message/reasoning_content")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let text = match &content {
-            Value::String(s) if !s.is_empty() => content.clone(),
-            _ => match reasoning {
-                Some(r) => Value::String(r.to_string()),
-                None => content,
-            },
+        let text = if !content_str.trim().is_empty() {
+            Value::String(content_str)
+        } else if let Some(r) = reasoning {
+            Value::String(r.to_string())
+        } else {
+            Value::Null
         };
         if err.is_null() && res.pointer("/choices/0").is_none() {
             err = json!("Model sunucusundan boş veya geçersiz yanıt döndü (choices eksik).");
@@ -233,6 +280,7 @@ pub async fn api_battle_compare(
                 "temperature": temp,
                 "ms": ms,
                 "text": text,
+                "reasoning": reasoning,
                 "usage": res.get("usage").cloned().unwrap_or(Value::Null),
                 "error": err
             }),
@@ -248,7 +296,18 @@ pub async fn api_battle_compare(
         "b": side_b
     });
     if !ok_a && !ok_b {
-        out["error"] = json!(format!("Her iki model yanıtı da başarısız oldu (A: {}, B: {})", out["a"]["error"], out["b"]["error"]));
+        let err_a = out["a"]["error"].as_str().unwrap_or("bilinmeyen hata").to_string();
+        let err_b = out["b"]["error"].as_str().unwrap_or("bilinmeyen hata").to_string();
+        out["error"] = json!(format!("Her iki model yanıtı da başarısız oldu (A: {err_a}, B: {err_b})"));
+        eprintln!(
+            "[minus-battle] her iki taraf başarısız (backend={backend_name}, total_ms={}, err_a={err_a}, err_b={err_b})",
+            started_total.elapsed().as_millis() as u64
+        );
+    } else {
+        eprintln!(
+            "[minus-battle] tamamlandı (backend={backend_name}, ok_a={ok_a}, ok_b={ok_b}, ms_a={ms_a}, ms_b={ms_b}, total_ms={})",
+            started_total.elapsed().as_millis() as u64
+        );
     }
     Json(out)
 }

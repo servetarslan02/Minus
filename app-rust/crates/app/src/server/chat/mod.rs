@@ -388,10 +388,16 @@ pub(super) async fn api_send_message(
             let mut last_real_prompt_tok: u64 = 0;
             let mut last_raw_est_with_tools: u64 = 0;
 
-            for _round in 0usize.. {
+            const MAX_AGENT_ROUNDS: usize = 48;
+            for _round in 0usize..MAX_AGENT_ROUNDS {
                 completed_rounds = (_round + 1) as u32;
                 if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
-                    persist_session_context_len(&state_bg, &sid_bg, last_persisted_ctx);
+                    let st_p = state_bg.clone();
+                    let sid_p = sid_bg.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        persist_session_context_len(&st_p, &sid_p, last_persisted_ctx);
+                    })
+                    .await;
                     push(Bytes::from_static(
                         b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
                     ));
@@ -463,16 +469,25 @@ pub(super) async fn api_send_message(
                         // Bellek/DB sınır kaymasını önlemek için: tur içi araç/kullanıcı geçmişi henüz DB'ye yazılmadıysa
                         // kalıcı DB sıkıştırmasını tur sonuna (`save_direct_turn_to_session_db_with_llm_user` sonrasına) ertele.
                         let persisted = if _round == 0 && db_tool_history.is_empty() {
-                            persist_compacted_summary_with_state(
-                                &state_bg,
-                                &sid_bg,
-                                &agent_name,
-                                &active_model,
-                                6,
-                                &summary,
-                                false,
-                            )
-                            .map(|n| n > 0)
+                            let st_c = state_bg.clone();
+                            let sid_c = sid_bg.clone();
+                            let ag_c = agent_name.clone();
+                            let mod_c = active_model.clone();
+                            let sum_c = summary.clone();
+                            tokio::task::spawn_blocking(move || {
+                                persist_compacted_summary_with_state(
+                                    &st_c,
+                                    &sid_c,
+                                    &ag_c,
+                                    &mod_c,
+                                    6,
+                                    &sum_c,
+                                    false,
+                                )
+                                .map(|n| n > 0)
+                                .unwrap_or(false)
+                            })
+                            .await
                             .unwrap_or(false)
                         } else {
                             false
@@ -546,17 +561,21 @@ pub(super) async fn api_send_message(
                     }
                 }
                 let round_raw_before_call = estimate_messages_tokens(&messages).saturating_add(tools_tok).max(1);
-                let _ = run_store.save_checkpoint(
-                    &run_id,
-                    &sid_bg,
-                    _round as u32,
-                    "running",
-                    &json!({
+                {
+                    let rs = run_store.clone();
+                    let rid = run_id.clone();
+                    let sid_cp = sid_bg.clone();
+                    let cp_state = json!({
                         "model": request_model,
                         "messages": messages.len(),
                         "context_len": round_prompt_tok
-                    }),
-                );
+                    });
+                    let r_u32 = _round as u32;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = rs.save_checkpoint(&rid, &sid_cp, r_u32, "running", &cp_state);
+                    })
+                    .await;
+                }
                 let outcome = run_stream_round(
                     &state_bg,
                     &job_bg,
@@ -686,7 +705,11 @@ pub(super) async fn api_send_message(
                     if turn_telem.prompt_tokens > 0 {
                         prev_cached_ctx = round_live_ctx;
                     }
-                    persist_session_context_len(&state_bg, &sid_bg, round_live_ctx);
+                    let state_m = state_bg.clone();
+                    let sid_m = sid_bg.clone();
+                    tokio::task::spawn_blocking(move || {
+                        persist_session_context_len(&state_m, &sid_m, round_live_ctx);
+                    });
                 }
                 if outcome.should_break {
                     if outcome.stream_failed {
@@ -784,7 +807,12 @@ pub(super) async fn api_send_message(
                 (0.0, 0.0)
             };
             let final_ctx_len = actual_in.saturating_add(actual_out);
-            persist_session_context_len(&state_bg, &sid_bg, final_ctx_len);
+            let st_end = state_bg.clone();
+            let sid_end = sid_bg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                persist_session_context_len(&st_end, &sid_end, final_ctx_len);
+            })
+            .await;
             if strata_write_tps > 0.0 {
                 turn_telem.decode_tps = strata_write_tps;
             }
@@ -817,17 +845,21 @@ pub(super) async fn api_send_message(
             } else {
                 "completed"
             };
-            let _ = run_store.save_checkpoint(
-                &run_id,
-                &sid_bg,
-                completed_rounds,
-                final_cp_status,
-                &json!({
+            {
+                let rs = run_store.clone();
+                let rid = run_id.clone();
+                let sid_cp = sid_bg.clone();
+                let cp_status = final_cp_status.to_string();
+                let cp_state = json!({
                     "model": request_model,
                     "messages": messages.len(),
                     "tool_calls": total_tool_calls
-                }),
-            );
+                });
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = rs.save_checkpoint(&rid, &sid_cp, completed_rounds, &cp_status, &cp_state);
+                })
+                .await;
+            }
             let assistant_to_save = if db_tool_history.is_empty() {
                 full_text.clone()
             } else {

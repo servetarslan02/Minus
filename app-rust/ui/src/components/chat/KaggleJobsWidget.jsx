@@ -47,7 +47,10 @@ export default function KaggleJobsWidget({ toast }) {
 
   useEffect(() => {
     fetchPending(false);
-    const id = setInterval(() => fetchPending(false), 20000);
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchPending(false);
+    }, 20000);
     return () => clearInterval(id);
   }, []);
 

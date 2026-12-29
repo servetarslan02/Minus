@@ -20,6 +20,43 @@ pub async fn api_rag_archive_sessions(
     Json(index_conversation_archive_async(&rag, &state.paths.session_db, limit, &state.http).await)
 }
 
+const MAX_RAG_PLAIN_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RAG_BINARY_DOC_BYTES: u64 = 32 * 1024 * 1024;
+
+fn validate_rag_ingest_file_path(p: &std::path::Path) -> Result<String, String> {
+    if crate::server::is_protected_windows_path(p) {
+        return Err("Korumalı sistem yolundaki dosya indekslenemez.".to_string());
+    }
+    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if minus_rag::is_sensitive_filename(fname) {
+        return Err(format!("Hassas sır/yapılandırma dosyası indekslenemez: {fname}"));
+    }
+    let meta = std::fs::symlink_metadata(p).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Sembolik bağ (symlink) dosyaları indekslenemez.".to_string());
+    }
+    if !meta.is_file() {
+        return Err("Belirtilen yol normal bir dosya değil.".to_string());
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let limit = match ext.as_str() {
+        "docx" | "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "webp" => MAX_RAG_BINARY_DOC_BYTES,
+        _ => MAX_RAG_PLAIN_TEXT_BYTES,
+    };
+    if meta.len() > limit {
+        return Err(format!(
+            "Dosya boyutu ({} MB) indeksleme üst sınırını ({} MB) aşıyor.",
+            meta.len() / (1024 * 1024),
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(ext)
+}
+
 pub async fn api_rag_ingest_file(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -29,7 +66,14 @@ pub async fn api_rag_ingest_file(
         return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
     }
     let p = PathBuf::from(&path_str);
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let p_check = p.clone();
+    let ext = match tokio::task::spawn_blocking(move || validate_rag_ingest_file_path(&p_check))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(ext) => ext,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
     let ext_for_extract = ext.clone();
     let extracted = tokio::task::spawn_blocking(move || match ext_for_extract.as_str() {
         "docx" => extract_docx_text(&p),
@@ -238,6 +282,43 @@ pub async fn api_queue_delete(
         Ok(true) => Json(json!({ "ok": true, "id": item_id, "cancelled": true })),
         Ok(false) => Json(json!({ "ok": false, "id": item_id, "cancelled": false, "error": "Kuyruk öğesi bu oturumda bulunamadı." })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rag_ingest_rejects_protected_sensitive_and_oversized_files() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_ingest_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1) Korumalı sistem yolu engellenmeli
+        assert!(validate_rag_ingest_file_path(std::path::Path::new("C:\\Windows\\win.ini")).is_err());
+
+        // 2) Hassas dosya adları (.env, auth.json, *.key) engellenmeli
+        let env_file = tmp.join(".env");
+        std::fs::write(&env_file, "API_KEY=secret").unwrap();
+        assert!(validate_rag_ingest_file_path(&env_file).is_err());
+
+        let auth_file = tmp.join("auth.json");
+        std::fs::write(&auth_file, "{}").unwrap();
+        assert!(validate_rag_ingest_file_path(&auth_file).is_err());
+
+        // 3) 8 MB üzeri düz metin dosyası engellenmeli
+        let big_file = tmp.join("huge.txt");
+        let f = std::fs::File::create(&big_file).unwrap();
+        f.set_len(MAX_RAG_PLAIN_TEXT_BYTES + 1).unwrap();
+        assert!(validate_rag_ingest_file_path(&big_file).is_err());
+
+        // 4) Normal küçük metin dosyası geçmeli
+        let ok_file = tmp.join("notes.md");
+        std::fs::write(&ok_file, "# Güvenli not").unwrap();
+        assert_eq!(validate_rag_ingest_file_path(&ok_file).unwrap(), "md");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

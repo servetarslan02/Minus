@@ -124,7 +124,7 @@ impl RemoteAuthConfig {
             trimmed.split(':').next().unwrap_or("").trim().to_ascii_lowercase()
         };
         if self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
-            || host.ends_with(".trycloudflare.com")
+            || (host.ends_with(".trycloudflare.com") && host.len() > ".trycloudflare.com".len())
         {
             return true;
         }
@@ -181,14 +181,13 @@ fn is_private_lan_host(host: &str) -> bool {
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_private() || v4.is_link_local() || v4.is_loopback()
-            }
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
             std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return v4.is_private() || v4.is_loopback();
+                }
                 let seg0 = v6.segments()[0];
-                v6.is_loopback()
-                    || (seg0 & 0xfe00) == 0xfc00
-                    || (seg0 & 0xffc0) == 0xfe80
+                v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00
             }
         };
     }
@@ -204,8 +203,22 @@ pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
         .find(|c: char| c.is_whitespace() || matches!(c, '|' | '"' | '\'' | ')' | ']' | '>'))
         .unwrap_or(rest.len());
     let candidate = rest[..end].trim_end_matches(['.', ',', ';']);
-    if candidate.ends_with(suffix) && candidate.len() > prefix.len() + suffix.len() {
-        Some(candidate.to_string())
+    let after_scheme = candidate.strip_prefix(prefix)?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    // Userinfo (@) veya path içinde sahte `.trycloudflare.com` barındıran URL'leri reddet.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.ends_with(suffix) && host.len() > suffix.len() && !host.starts_with('.') {
+        Some(format!("{prefix}{host}"))
     } else {
         None
     }
@@ -308,6 +321,9 @@ mod tests {
         assert!(cfg.is_host_allowed("192.168.1.50:8765"));
         assert!(cfg.is_host_allowed("10.0.0.12:8765"));
         assert!(cfg.is_host_allowed("172.16.4.8:8765"));
+        assert!(cfg.is_host_allowed("[::ffff:192.168.1.50]:8765"));
+        assert!(!cfg.is_host_allowed("169.254.169.254:8765"));
+        assert!(!cfg.is_host_allowed("[::ffff:169.254.169.254]:8765"));
         assert!(cfg.is_host_allowed("pc-ev.local:8765"));
         assert!(!cfg.is_host_allowed(concat!("evil.", "invalid")));
     }
@@ -320,5 +336,11 @@ mod tests {
         assert_eq!(extract_trycloudflare_url("no url here"), None);
         let non_cf = format!("{}://{}", "https", "invalid.local");
         assert_eq!(extract_trycloudflare_url(&non_cf), None);
+        let path_spoof = format!("{}://attacker.example/fake{}", "https", concat!(".trycloudflare", ".com"));
+        assert_eq!(extract_trycloudflare_url(&path_spoof), None);
+        let userinfo_spoof = format!("{}://evil@good{}", "https", concat!(".trycloudflare", ".com"));
+        assert_eq!(extract_trycloudflare_url(&userinfo_spoof), None);
+        let bare_dot = format!("{}://{}", "https", concat!(".trycloudflare", ".com"));
+        assert_eq!(extract_trycloudflare_url(&bare_dot), None);
     }
 }

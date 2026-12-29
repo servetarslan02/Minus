@@ -1,7 +1,7 @@
 //! Çoklu-IDE MCP yapılandırma içe aktarıcı (JSON `mcpServers` & `claude mcp add ...`)
 //! ve `stdio` JSON-RPC 2.0 MCP sunucu döngüsü (`Minus.exe mcp-stdio`).
 
-use crate::{expand_env_placeholders, handle_mcp_jsonrpc, McpPermissionMode, McpRegistryStore};
+use crate::{expand_env_placeholders, handle_mcp_jsonrpc_full, McpPermissionMode, McpRegistryStore};
 use minus_rag::RagStore;
 use serde_json::{json, Value};
 use std::{
@@ -9,16 +9,46 @@ use std::{
     path::Path,
 };
 
-fn is_valid_mcp_server_name(name: &str) -> bool {
+pub fn is_valid_mcp_server_name(name: &str) -> bool {
     let t = name.trim();
     !t.is_empty()
         && t.len() <= 128
+        && !t.contains("..")
+        && !t.starts_with('.')
         && t.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn has_control_chars(s: &str) -> bool {
+pub fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
+}
+
+/// Tırnak duyarlı CLI token ayrıştırıcı (boşluklu dosya yollarını korur).
+fn split_cli_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in raw.chars() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+            }
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 /// Claude Desktop, Cursor, VS Code JSON (`mcpServers`) veya `claude mcp add <ad> <komut> ...`
@@ -64,7 +94,10 @@ pub fn import_mcp_config(store: &McpRegistryStore, raw: &str) -> Result<Value, S
             imported.push(name.clone());
         }
     } else if let Some(rest) = trimmed.strip_prefix("claude mcp add ") {
-        let mut toks: Vec<String> = rest.split_whitespace().map(expand_env_placeholders).collect();
+        let mut toks: Vec<String> = split_cli_tokens(rest)
+            .into_iter()
+            .map(|t| expand_env_placeholders(&t))
+            .collect();
         if toks.get(1).map(String::as_str) == Some("--") {
             toks.remove(1);
         }
@@ -74,8 +107,8 @@ pub fn import_mcp_config(store: &McpRegistryStore, raw: &str) -> Result<Value, S
         if !is_valid_mcp_server_name(&toks[0]) {
             return Err(format!("Geçersiz MCP sunucu adı: '{}'", toks[0]));
         }
-        if has_control_chars(&toks[1]) {
-            return Err("Geçersiz MCP komutu.".into());
+        if toks[1].trim().is_empty() || toks[1..].iter().any(|t| has_control_chars(t)) {
+            return Err("Geçersiz MCP komutu veya argümanı (kontrol karakteri engellendi).".into());
         }
         store.upsert(&toks[0], &toks[1], &toks[2..], McpPermissionMode::AskBeforeChanges)?;
         imported.push(toks[0].clone());
@@ -86,8 +119,26 @@ pub fn import_mcp_config(store: &McpRegistryStore, raw: &str) -> Result<Value, S
     Ok(json!({ "ok": true, "imported": imported }))
 }
 
-/// Satır bazlı `stdio` MCP sunucu döngüsü (`Minus.exe mcp-stdio`, 4 MB satır tavanı + JSON-RPC Parse Error).
+/// Satır bazlı `stdio` MCP sunucu döngüsü (`Minus.exe mcp-stdio`, geriye dönük uyumlu sarmalayıcı).
 pub fn run_mcp_stdio_loop(memory_db: &Path, notes_dir: &Path, rag: &RagStore) {
+    let data_dir = memory_db.parent().and_then(|p| p.parent()).unwrap_or(notes_dir);
+    let beceriler = data_dir.join("beceriler");
+    let skills_dir = if beceriler.is_dir() {
+        beceriler
+    } else {
+        data_dir.join("skills")
+    };
+    run_mcp_stdio_loop_full(data_dir, memory_db, notes_dir, &skills_dir, rag);
+}
+
+/// Tam yollarla (`data_dir`, `skills_dir`) `stdio` MCP sunucu döngüsü (4 MB satır tavanı + drain + JSON-RPC 2.0).
+pub fn run_mcp_stdio_loop_full(
+    data_dir: &Path,
+    memory_db: &Path,
+    notes_dir: &Path,
+    skills_dir: &Path,
+    rag: &RagStore,
+) {
     use std::io::Read;
     const MAX_STDIO_LINE_BYTES: u64 = 4 * 1024 * 1024;
     let stdin = io::stdin();
@@ -104,6 +155,18 @@ pub fn run_mcp_stdio_loop(memory_db: &Path, notes_dir: &Path, rag: &RagStore) {
             break;
         }
         if (buf.len() as u64) > MAX_STDIO_LINE_BYTES {
+            // Satırın geri kalanını `\n` veya EOF'a kadar boşalt; aksi halde sonraki tur bozulur.
+            if !buf.ends_with(b"\n") {
+                let mut drain = Vec::with_capacity(4096);
+                loop {
+                    drain.clear();
+                    match (&mut handle).take(65_536).read_until(b'\n', &mut drain) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if drain.ends_with(b"\n") => break,
+                        Ok(_) => continue,
+                    }
+                }
+            }
             let err_resp = json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -120,11 +183,12 @@ pub fn run_mcp_stdio_loop(memory_db: &Path, notes_dir: &Path, rag: &RagStore) {
         }
         match serde_json::from_str::<Value>(t) {
             Ok(req) => {
-                // JSON-RPC 2.0 bildirimlerine (`id` alanı olmayan `notifications/*`) yanıt dönülmez.
-                if req.get("id").is_none() {
+                // Yalnızca geçerli JSON nesnesi olan ve `id` içermeyen JSON-RPC 2.0 bildirimlerine yanıt dönülmez;
+                // dizi/ilkel değer gibi geçersiz istekler -32600 Invalid Request ile yanıtlanmalıdır.
+                if req.is_object() && req.get("id").is_none() {
                     continue;
                 }
-                let resp = handle_mcp_jsonrpc(&req, memory_db, notes_dir, rag);
+                let resp = handle_mcp_jsonrpc_full(&req, data_dir, memory_db, notes_dir, skills_dir, rag);
                 let _ = writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap_or_default());
                 let _ = stdout.flush();
             }
@@ -169,9 +233,23 @@ mod tests {
         assert_eq!(fs_entry["args_list"], json!(["-y", "@mcp/fs"]));
         assert!(store.delete("fs").unwrap());
 
-        // Güvenlik regresyonları: path-traversal sunucu adı ve kontrol karakterli komut reddedilmeli
+        // Tırnaklı boşluklu yol ayrıştırma
+        let r4 = import_mcp_config(
+            &store,
+            r#"claude mcp add custom -- "C:\Program Files\node\node.exe" "C:\My Scripts\srv.js""#,
+        )
+        .unwrap();
+        assert_eq!(r4["imported"][0], json!("custom"));
+        let list2 = store.list();
+        let custom = list2.iter().find(|x| x["name"] == json!("custom")).unwrap();
+        assert_eq!(custom["command"], json!(r"C:\Program Files\node\node.exe"));
+        assert_eq!(custom["args_list"], json!([r"C:\My Scripts\srv.js"]));
+
+        // Güvenlik regresyonları: path-traversal sunucu adı, '..' adı ve kontrol karakterli argüman reddedilmeli
         assert!(import_mcp_config(&store, r#"{"mcpServers":{"../evil":{"command":"npx"}}}"#).is_err());
+        assert!(import_mcp_config(&store, r#"{"mcpServers":{"..":{"command":"npx"}}}"#).is_err());
         assert!(import_mcp_config(&store, "claude mcp add ../bad npx -y x").is_err());
+        assert!(import_mcp_config(&store, "claude mcp add badarg npx -y \x07evil").is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

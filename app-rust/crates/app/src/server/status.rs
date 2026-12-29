@@ -179,7 +179,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             .and_then(|c| c.get("pct"))
             .and_then(|v| v.as_u64())
             .filter(|&n| n > 0 || used == 0)
-            .unwrap_or_else(|| if limit > 0 { (used * 100) / limit } else { 0 });
+            .unwrap_or_else(|| (used * 100).checked_div(limit).unwrap_or(0));
         json!({
             "state": live.get("state").and_then(|v| v.as_str()).unwrap_or("idle"),
             "phase": live.get("phase").and_then(|v| v.as_str()).unwrap_or(""),
@@ -379,7 +379,8 @@ pub(super) fn find_llama_worker_port(logs_dir: &Path) -> Option<u16> {
 pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
     use std::sync::OnceLock;
     use std::time::{Instant, SystemTime};
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(u16, String)>)>>> = OnceLock::new();
+    type StrataInstancesCache = OnceLock<Mutex<Option<(Instant, Vec<(u16, String)>)>>>;
+    static CACHE: StrataInstancesCache = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock()
         && let Some((ts, ref val)) = *guard
@@ -483,7 +484,7 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
             }
         }
     }
-    dated.sort_by(|a, b| b.0.cmp(&a.0));
+    dated.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut found: Vec<(u16, String)> = Vec::new();
     // Aynı portta farklı api_key varsa hepsini dene (yalnızca birebir (port, key) çiftlerini tekilleştir).
     for (_, p, key) in dated {
@@ -546,7 +547,8 @@ async fn fetch_strata_control_token(http: &Client, strata_port: u16, force_refre
 pub(super) async fn fetch_strata_loaded_ctx(http: &Client, strata_port: u16) -> Option<u64> {
     use std::sync::OnceLock;
     use std::time::Instant;
-    static CTX_CACHE: OnceLock<Mutex<Option<(Instant, Option<u64>)>>> = OnceLock::new();
+    type StrataCtxCache = OnceLock<Mutex<Option<(Instant, Option<u64>)>>>;
+    static CTX_CACHE: StrataCtxCache = OnceLock::new();
     let cell = CTX_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock()
         && let Some((ts, val)) = *guard
@@ -587,7 +589,8 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
 ) -> Option<Value> {
     use std::sync::OnceLock;
     use std::time::Instant;
-    static MON_CACHE: OnceLock<Mutex<Option<(Instant, Option<Value>)>>> = OnceLock::new();
+    type StrataJsonCache = OnceLock<Mutex<Option<(Instant, Option<Value>)>>>;
+    static MON_CACHE: StrataJsonCache = OnceLock::new();
     let cell = MON_CACHE.get_or_init(|| Mutex::new(None));
 
     if !bypass_cache
@@ -646,7 +649,8 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
     use std::sync::OnceLock;
     use std::time::Instant;
     static LAST_OK: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
-    static RESP_CACHE: OnceLock<Mutex<Option<(Instant, Option<Value>)>>> = OnceLock::new();
+    type StrataRespCache = OnceLock<Mutex<Option<(Instant, Option<Value>)>>>;
+    static RESP_CACHE: StrataRespCache = OnceLock::new();
     let cache = LAST_OK.get_or_init(|| Mutex::new(None));
     let resp_cache = RESP_CACHE.get_or_init(|| Mutex::new(None));
 

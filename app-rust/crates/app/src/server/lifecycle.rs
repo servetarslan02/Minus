@@ -27,6 +27,7 @@ pub fn shutdown_all_processes() {
     stop_hiz_process();
     crate::server::bg_jobs::kill_all_bg_jobs();
     crate::server::ops_api::shutdown_warm_ps();
+    crate::server::agent_mcp_bridge::shutdown_sculta_client();
     minus_tools::mcp_client::reset_all_pooled_clients();
     {
         let mut pl = pid_lock_slot().lock().unwrap_or_else(|e| e.into_inner());

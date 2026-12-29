@@ -308,11 +308,13 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
   };
 
   const makeTile = (title, url) => {
+    let parsed;
+    try { parsed = new URL(String(url || '')); } catch { return null; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     const a = document.createElement('a');
     a.className = 'tile';
-    a.href = url;
-    let host = 'duckduckgo.com';
-    try { host = new URL(url).hostname.replace(/^www\./, ''); } catch {}
+    a.href = parsed.href;
+    const host = parsed.hostname.replace(/^www\./, '') || 'duckduckgo.com';
     const top = document.createElement('div');
     top.className = 'tile-top';
     const ico = document.createElement('div');
@@ -337,10 +339,16 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
   try {
     const bms = JSON.parse(localStorage.getItem('minus-browser-bookmarks') || '[]');
     if (Array.isArray(bms) && bms.length > 0) {
-      document.getElementById('bmTitle').style.display = 'flex';
       const g = document.getElementById('bmGrid');
-      g.style.display = 'grid';
-      for (const b of bms.slice(0, 6)) g.appendChild(makeTile(b.title, b.url));
+      let added = 0;
+      for (const b of bms.slice(0, 6)) {
+        const tile = makeTile(b?.title, b?.url);
+        if (tile) { g.appendChild(tile); added++; }
+      }
+      if (added > 0) {
+        document.getElementById('bmTitle').style.display = 'flex';
+        g.style.display = 'grid';
+      }
     }
   } catch {}
 
@@ -359,5 +367,15 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
 "#;
 
 pub async fn api_browser_home_page() -> impl IntoResponse {
-    Html(START_PAGE_HTML)
+    (
+        [
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https: data:; connect-src 'none'; form-action https:; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Html(START_PAGE_HTML),
+    )
 }

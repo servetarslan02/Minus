@@ -120,6 +120,42 @@ pub fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// `<think>...</think>` ve `<thought>...</thought>` akıl yürütme bloklarının (kapanmamış olanlar dahil)
+/// bayt aralıklarını çıkarır. Kod blokları içindeki literal `<think>` ifadeleri yok sayılır.
+pub fn find_think_spans(text: &str) -> Vec<(usize, usize)> {
+    let code_spans = find_code_spans(text);
+    let lower = text.to_ascii_lowercase();
+    let mut spans = Vec::new();
+    let mut search_from = 0usize;
+
+    while search_from < lower.len() {
+        let next_think = lower[search_from..].find("<think>").map(|p| (search_from + p, "<think>", "</think>"));
+        let next_thought = lower[search_from..].find("<thought>").map(|p| (search_from + p, "<thought>", "</thought>"));
+        let chosen = match (next_think, next_thought) {
+            (Some(a), Some(b)) => if a.0 <= b.0 { Some(a) } else { Some(b) },
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((start, open_tag, close_tag)) = chosen else {
+            break;
+        };
+        if in_any_span(start, &code_spans) {
+            search_from = start + open_tag.len();
+            continue;
+        }
+        let body_start = start + open_tag.len();
+        let end = if let Some(rel_end) = lower[body_start..].find(close_tag) {
+            body_start + rel_end + close_tag.len()
+        } else {
+            text.len()
+        };
+        spans.push((start, end));
+        search_from = end;
+    }
+    spans
+}
+
 pub(super) fn in_any_span(pos: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(s, e)| pos >= s && pos < e)
 }

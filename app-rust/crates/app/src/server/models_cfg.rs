@@ -107,6 +107,7 @@ pub(super) async fn api_models_server(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_model_in_yaml(
     yaml_path: &Path,
     model_id: &str,
@@ -1003,13 +1004,6 @@ fn scopeguard_uninit(active: bool, _uninit: unsafe fn()) -> ComUninitGuard {
     ComUninitGuard(active)
 }
 
-pub(super) async fn api_gemini_control(Json(_body): Json<Value>) -> Json<Value> {
-    Json(json!({
-        "ok": false,
-        "running": false,
-        "error": "Gemini köprüsü bu Rust sürümünde devre dışı; yerel llama-server kullanılıyor."
-    }))
-}
 
 #[cfg(test)]
 mod tests {

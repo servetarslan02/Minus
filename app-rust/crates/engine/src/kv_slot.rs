@@ -24,18 +24,27 @@ pub async fn save_llama_kv_slot(
     llama_base: &str,
     slot_id: u32,
     session_id: &str,
+    api_key: Option<&str>,
 ) -> Result<Value, String> {
     let fname = kv_slot_filename(session_id);
     let base = llama_base.trim_end_matches('/');
-    let resp = http
+    let mut req = http
         .post(format!("{base}/slots/{slot_id}?action=save"))
         .json(&json!({ "filename": fname }))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .timeout(Duration::from_secs(15));
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("KV save HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let detail: String = body.trim().chars().take(240).collect();
+        return Err(if detail.is_empty() {
+            format!("KV save HTTP {status}")
+        } else {
+            format!("KV save HTTP {status}: {detail}")
+        });
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
@@ -45,18 +54,27 @@ pub async fn restore_llama_kv_slot(
     llama_base: &str,
     slot_id: u32,
     session_id: &str,
+    api_key: Option<&str>,
 ) -> Result<Value, String> {
     let fname = kv_slot_filename(session_id);
     let base = llama_base.trim_end_matches('/');
-    let resp = http
+    let mut req = http
         .post(format!("{base}/slots/{slot_id}?action=restore"))
         .json(&json!({ "filename": fname }))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .timeout(Duration::from_secs(15));
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("KV restore HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let detail: String = body.trim().chars().take(240).collect();
+        return Err(if detail.is_empty() {
+            format!("KV restore HTTP {status}")
+        } else {
+            format!("KV restore HTTP {status}: {detail}")
+        });
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }

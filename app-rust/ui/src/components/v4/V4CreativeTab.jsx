@@ -30,7 +30,22 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
     `<div style="font-family:system-ui;padding:20px;color:#e5e7eb;background:#111827;min-height:100vh">\n  <h2 style="margin:0 0 8px;color:#38bdf8">Minus Canlı Canvas</h2>\n  <p style="opacity:.8">HTML & CSS çıktısını burada izole olarak önizleyebilirsin.</p>\n</div>`
   );
   const [busy, setBusy] = useState({});
-  useEffect(() => () => { clearTimeout(copyTimerRef.current); clearTimeout(reloadTimerRef.current); }, []);
+  useEffect(() => {
+    const onBargeIn = () => {
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {}
+    };
+    window.addEventListener("minus:tts-barge-in", onBargeIn);
+    return () => {
+      window.removeEventListener("minus:tts-barge-in", onBargeIn);
+      clearTimeout(copyTimerRef.current);
+      clearTimeout(reloadTimerRef.current);
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {}
+    };
+  }, []);
 
   const loadAll = async () => {
     try {

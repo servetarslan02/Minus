@@ -120,10 +120,10 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
 
     let target = msgEl;
     if (item.kind === "heading" && item.headingText) {
-      const needle = item.headingText.replace(/\*\*|__/g, "").trim().toLowerCase();
+      const needle = item.headingText.replace(/\*\*|__/g, "").trim().toLocaleLowerCase("tr-TR");
       const headings = msgEl.querySelectorAll("h1, h2, h3");
       for (const h of headings) {
-        if ((h.textContent || "").trim().toLowerCase().includes(needle.slice(0, 24))) {
+        if ((h.textContent || "").trim().toLocaleLowerCase("tr-TR").includes(needle.slice(0, 24))) {
           target = h;
           break;
         }

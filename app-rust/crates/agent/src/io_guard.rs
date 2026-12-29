@@ -70,6 +70,8 @@ pub struct IoGuardTelemetry {
     pub write_mb_s: f64,
     pub total_mb_s: f64,
     pub peak_mb_s: f64,
+    pub engine_read_mb_s: f64,
+    pub engine_write_mb_s: f64,
     pub total_read_gb: f64,
     pub total_write_gb: f64,
     pub pause_count: u64,
@@ -164,7 +166,15 @@ pub fn compute_throttle_step(
 }
 
 pub fn ensure_io_guard_started(data_dir: &Path, supervisor: Arc<ProcessSupervisor>) {
-    ensure_io_guard_started_with_ports(data_dir, supervisor, 18500, 18081);
+    let strata_port = std::env::var("MINUS_STRATA_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(18500);
+    let llama_port = std::env::var("MINUS_LLAMA_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(18081);
+    ensure_io_guard_started_with_ports(data_dir, supervisor, strata_port, llama_port);
 }
 
 pub fn ensure_io_guard_started_with_ports(
@@ -351,15 +361,11 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             debt_bytes = 0.0;
             sustained_over_ms = 0;
             last_throttle_at = None;
-            let now_idle = Instant::now();
-            let idle_dt = now_idle.duration_since(last_tick).as_secs_f64().clamp(0.05, 2.0);
-            last_tick = now_idle;
+            last_tick = Instant::now();
             let sys_total_mb_s = sys_read_mb_s + sys_write_mb_s;
             if sys_total_mb_s > peak_mb_s {
                 peak_mb_s = sys_total_mb_s;
             }
-            total_read_bytes = total_read_bytes.saturating_add((sys_read_mb_s * 1024.0 * 1024.0 * idle_dt) as u64);
-            total_write_bytes = total_write_bytes.saturating_add((sys_write_mb_s * 1024.0 * 1024.0 * idle_dt) as u64);
             {
                 let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                 tel.enabled = cfg.enabled;
@@ -373,6 +379,8 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                 tel.write_mb_s = round2(sys_write_mb_s);
                 tel.total_mb_s = round2(sys_total_mb_s);
                 tel.peak_mb_s = round2(peak_mb_s);
+                tel.engine_read_mb_s = 0.0;
+                tel.engine_write_mb_s = 0.0;
                 tel.total_read_gb = round2((total_read_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
                 tel.total_write_gb = round2((total_write_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
                 tel.tracked_pids.clear();
@@ -440,9 +448,6 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         let read_mb_s = (win_read as f64) / (1024.0 * 1024.0) / win_span;
         let write_mb_s = (win_write as f64) / (1024.0 * 1024.0) / win_span;
         let total_mb_s = read_mb_s + write_mb_s;
-        if total_mb_s > peak_mb_s {
-            peak_mb_s = total_mb_s;
-        }
 
         if cfg.enabled {
             let dt_ms = (dt_sec * 1000.0).round() as u64;
@@ -519,6 +524,8 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             tel.write_mb_s = round2(disp_write_mb_s);
             tel.total_mb_s = round2(disp_total_mb_s);
             tel.peak_mb_s = round2(peak_mb_s);
+            tel.engine_read_mb_s = round2(read_mb_s);
+            tel.engine_write_mb_s = round2(write_mb_s);
             tel.total_read_gb = round2((total_read_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
             tel.total_write_gb = round2((total_write_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
             tel.pause_count = pause_count;

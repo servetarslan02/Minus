@@ -1,6 +1,9 @@
 pub mod extras;
 pub mod sqlite_gate;
-pub use extras::{build_skill_catalog, resolve_skill_mentions, CharacterCard, CharacterStore, LibraryStore};
+pub use extras::{
+    build_skill_catalog, list_skill_catalog_entries, resolve_skill_mentions, CharacterCard,
+    CharacterStore, LibraryStore,
+};
 pub use sqlite_gate::{open_sqlite_wal, with_db_write};
 
 use rusqlite::{params, Connection, OpenFlags};

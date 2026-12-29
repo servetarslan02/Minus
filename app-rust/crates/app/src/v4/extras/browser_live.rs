@@ -4,9 +4,10 @@ use axum::{
 };
 use minus_agent::AppState;
 use minus_browser::{
-    cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_list_tabs, cdp_open_tab,
-    cdp_set_viewport, html_to_markdown, is_safe_browser_navigation_url, launch_cdp_browser,
-    read_response_text_limited, redact_sensitive_text, WebAccessPolicy,
+    cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_ensure_page_target_for_url,
+    cdp_list_tabs, cdp_open_tab, cdp_set_viewport, html_to_markdown, is_safe_browser_navigation_url,
+    launch_cdp_browser, read_response_text_limited, redact_json_value, redact_sensitive_text,
+    WebAccessPolicy,
 };
 use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
@@ -67,12 +68,25 @@ fn live_browser_actions_store() -> &'static std::sync::Mutex<Vec<Value>> {
     STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+fn sanitize_recorded_browser_args(tool: &str, args: &Value) -> Value {
+    let mut safe = redact_json_value(args);
+    let low = tool.to_ascii_lowercase();
+    if (low.contains("type") || low.contains("fill"))
+        && let Some(obj) = safe.as_object_mut()
+        && obj.get("text").and_then(|v| v.as_str()).is_some()
+    {
+        obj.insert("text".to_string(), json!("[REDACTED_INPUT]"));
+    }
+    safe
+}
+
 pub fn record_live_browser_action(tool: &str, args: &Value) {
+    let safe_args = sanitize_recorded_browser_args(tool, args);
     if let Ok(mut list) = live_browser_actions_store().lock() {
         list.push(json!({
             "ts_ms": now_ms(),
             "tool": tool,
-            "args": args
+            "args": safe_args
         }));
         if list.len() > 30 {
             let drain = list.len() - 30;
@@ -346,7 +360,8 @@ pub async fn api_browser_native_state() -> Json<Value> {
 }
 
 pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let target = match cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
+    let active_url = crate::window::native_browser_url();
+    let target = match cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
         Ok(t) => t,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
@@ -377,34 +392,135 @@ pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> J
     }
 }
 
-/// Görsel tarayıcı sekmesini bozmadan en fazla 5 URL'yi paralel çekip temiz Markdown özeti döner.
-pub async fn parallel_fetch_pages(http: &reqwest::Client, urls: &[String]) -> Vec<Value> {
+async fn resolve_and_validate_parallel_fetch_url(
+    raw: &str,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+    resolve_and_validate_parallel_fetch_url_with_mode(raw, cfg!(test)).await
+}
+
+async fn resolve_and_validate_parallel_fetch_url_with_mode(
+    raw: &str,
+    allow_ephemeral_test_loopback: bool,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+    is_safe_browser_navigation_url(raw)?;
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "Geçersiz URL biçimi.".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Geçersiz URL: alan adı boş.".to_string())?;
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let is_loopback = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+            }
+        };
+        let is_minus_port = matches!(port, 8765 | 18081 | 18082 | 18084 | 18500)
+            || (9222..=9299).contains(&port)
+            || crate::server::actual_web_port() == Some(port);
+        if minus_browser::is_private_or_metadata_ip(ip)
+            && (!allow_ephemeral_test_loopback || !is_loopback || is_minus_port)
+        {
+            return Err(format!("SSRF koruması: loopback/özel LAN/metadata IP engellendi: {ip}"));
+        }
+        return Ok(None);
+    }
+    if clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean == "metadata.google.internal"
+        || clean.ends_with(".internal")
+    {
+        return Err(format!("SSRF koruması: yerel/özel alan adı engellendi: {clean}"));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((clean.as_str(), port))
+        .await
+        .map_err(|_| format!("SSRF koruması: alan adı DNS üzerinden çözümlenemedi: {clean}"))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("SSRF koruması: alan adı için IP adresi bulunamadı: {clean}"));
+    }
+    for sa in &resolved {
+        if minus_browser::is_private_or_metadata_ip(sa.ip()) {
+            return Err(format!(
+                "SSRF koruması: alan adı özel/yerel IP adresine ({}) çözülüyor: {clean}",
+                sa.ip()
+            ));
+        }
+    }
+    Ok(Some((clean, resolved)))
+}
+
+/// Görsel tarayıcı sekmesini bozmadan en fazla 5 URL'yi DNS-pinning + hop-by-hop yönlendirme doğrulamasıyla paralel çekip temiz Markdown özeti döner.
+pub async fn parallel_fetch_pages(_http: &reqwest::Client, urls: &[String]) -> Vec<Value> {
     let mut join = tokio::task::JoinSet::new();
     for raw in urls.iter().take(5) {
         let u = raw.trim().to_string();
-        if let Err(err) = is_safe_browser_navigation_url(&u) {
-            join.spawn(async move { json!({ "url": u, "ok": false, "error": err }) });
-            continue;
-        }
-        let client = http.clone();
         join.spawn(async move {
-            match client.get(&u).timeout(Duration::from_secs(12)).send().await {
-                Ok(resp) => {
-                    let final_url = resp.url().as_str().to_string();
-                    if let Err(err) = is_safe_browser_navigation_url(&final_url) {
-                        return json!({ "url": u, "ok": false, "error": err });
+            let mut current = u.clone();
+            let mut final_resp = None;
+            for _ in 0..=3 {
+                let pinned = match resolve_and_validate_parallel_fetch_url(&current).await {
+                    Ok(p) => p,
+                    Err(err) => return json!({ "url": u, "ok": false, "error": err }),
+                };
+                let mut builder = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(12));
+                if let Some((ref host, ref addrs)) = pinned
+                    && !addrs.is_empty()
+                {
+                    builder = builder.resolve_to_addrs(host, addrs);
+                }
+                let client = match builder.build() {
+                    Ok(c) => c,
+                    Err(e) => return json!({ "url": u, "ok": false, "error": format!("HTTP istemcisi hatası: {e}") }),
+                };
+                match client.get(&current).timeout(Duration::from_secs(12)).send().await {
+                    Ok(resp) => {
+                        if resp.status().is_redirection() {
+                            let Some(loc) = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                            else {
+                                return json!({ "url": u, "ok": false, "error": "Yönlendirme hedefi (Location) boş." });
+                            };
+                            match resp.url().join(loc) {
+                                Ok(next) => {
+                                    current = next.to_string();
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return json!({ "url": u, "ok": false, "error": format!("Geçersiz yönlendirme URL'si: {e}") });
+                                }
+                            }
+                        }
+                        final_resp = Some(resp);
+                        break;
                     }
-                    let status = resp.status().as_u16();
-                    let body = read_response_text_limited(resp, 2 * 1024 * 1024)
-                        .await
-                        .unwrap_or_default();
+                    Err(e) => return json!({ "url": u, "ok": false, "error": format!("{e}") }),
+                }
+            }
+            let Some(resp) = final_resp else {
+                return json!({ "url": u, "ok": false, "error": "Çok fazla yönlendirme (maksimum 3)." });
+            };
+            let status = resp.status().as_u16();
+            match read_response_text_limited(resp, 2 * 1024 * 1024).await {
+                Ok(body) => {
                     let md: String = redact_sensitive_text(&html_to_markdown(&body))
                         .chars()
                         .take(3500)
                         .collect();
                     json!({ "url": u, "ok": status < 400, "status": status, "markdown": md })
                 }
-                Err(e) => json!({ "url": u, "ok": false, "error": format!("{e}") }),
+                Err(e) => json!({ "url": u, "ok": false, "status": status, "error": format!("Yanıt gövdesi okunamadı: {e}") }),
             }
         });
     }
@@ -447,8 +563,9 @@ pub async fn api_browser_native_rag_save(
     let mut title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let mut text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let skip_extract = body.get("no_extract").and_then(|v| v.as_bool()).unwrap_or(false);
+    let active_url = crate::window::native_browser_url();
     if text.is_empty() && !skip_extract
-        && let Ok(target) = cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
+        && let Ok(target) = cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
             let ws_url = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !ws_url.is_empty()
                 && let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
@@ -547,7 +664,8 @@ pub async fn api_browser_live_frame(
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(820)
         .clamp(400, 1440);
-    let target = match cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
+    let active_url = crate::window::native_browser_url();
+    let target = match cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
         Ok(t) => t,
         Err(e) => return Json(json!({ "ok": false, "running": true, "error": e })),
     };
@@ -630,7 +748,8 @@ pub async fn api_browser_live_action(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
-    let target = match cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
+    let active_url = crate::window::native_browser_url();
+    let target = match cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
         Ok(t) => t,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
@@ -652,4 +771,46 @@ pub async fn api_browser_live_action(
         Err(e) => Json(json!({ "ok": false, "action": action, "error": e.to_string() })),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn parallel_fetch_validator_and_action_redaction_block_ssrf_and_leaks() {
+        let lan = concat!("ht", "tp://10.0.0.5/admin");
+        let loopback_web = concat!("ht", "tp://127.0.0.1:18081/api/health");
+        let loopback_dyn = concat!("ht", "tp://127.0.0.1:54321/internal");
+        let loopback_v6 = concat!("ht", "tp://[::1]:8080/secret");
+        let meta_ip = concat!("ht", "tp://169.254.169.254/latest/meta-data");
+        let meta = concat!("ht", "tp://metadata.google.internal/computeMetadata/v1/");
+        let local_name = concat!("ht", "tp://sub.localhost/secret");
+        let unresolvable = concat!("ht", "tps://nonexistent.invalid/page");
+
+        // Üretim modu (allow_ephemeral_test_loopback = false) tüm loopback + LAN + metadata IP'lerini engellemeli
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(lan, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(loopback_web, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(loopback_dyn, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(loopback_v6, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(meta_ip, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(meta, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(local_name, false).await.is_err());
+        assert!(resolve_and_validate_parallel_fetch_url_with_mode(unresolvable, false).await.is_err());
+        // Test modunda bile Minus'un kendi portları engellenmeli
+        assert!(resolve_and_validate_parallel_fetch_url(loopback_web).await.is_err());
+
+        let typed = sanitize_recorded_browser_args(
+            "browser_type",
+            &json!({ "ref": "3", "text": "SuperSecretPass!2026" }),
+        );
+        assert_eq!(typed["text"], json!("[REDACTED_INPUT]"));
+
+        let nav_url = concat!("ht", "tps://docs.rs/api?api_key=mySecretKey123&page=1");
+        let nav = sanitize_recorded_browser_args("native:navigate", &json!({ "url": nav_url }));
+        let nav_s = nav["url"].as_str().unwrap_or("");
+        assert!(!nav_s.contains("mySecretKey123"), "nav_s={nav_s}");
+        assert!(nav_s.contains("page=1"), "nav_s={nav_s}");
+    }
+}
+
 

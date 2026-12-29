@@ -14,7 +14,10 @@ static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn redact_secrets_in_str(s: &str) -> String {
     let mut out = s.to_string();
-    for prefix in ["sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "AIza", "xoxb-", "xoxp-"] {
+    for prefix in [
+        "sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "AIza", "xoxb-", "xoxp-", "AKIA", "gsk_",
+        "hf_", "glpat-",
+    ] {
         let mut search = 0usize;
         while let Some(rel) = out[search..].find(prefix) {
             let start = search + rel;
@@ -28,6 +31,22 @@ fn redact_secrets_in_str(s: &str) -> String {
             } else {
                 search = end;
             }
+        }
+    }
+    // Çıplak JWT (`eyJ...<dot>...`) tokenlarını maskele
+    let mut jwt_search = 0usize;
+    while let Some(rel) = out[jwt_search..].find("eyJ") {
+        let start = jwt_search + rel;
+        let end = out[start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .map(|r| start + r)
+            .unwrap_or(out.len());
+        let candidate = &out[start..end];
+        if candidate.len() >= 20 && candidate.contains('.') {
+            out.replace_range(start..end, "[REDACTED_JWT]");
+            jwt_search = start + "[REDACTED_JWT]".len();
+        } else {
+            jwt_search = end.max(start + 3).min(out.len());
         }
     }
     // `Bearer <token>` kalıbını büyük/küçük harf duyarsız maskele
@@ -62,6 +81,11 @@ fn redact_json_secrets(val: &mut Value) {
                 || s.contains("AIza")
                 || s.contains("xoxb-")
                 || s.contains("xoxp-")
+                || s.contains("AKIA")
+                || s.contains("gsk_")
+                || s.contains("hf_")
+                || s.contains("glpat-")
+                || s.contains("eyJ")
                 || low.contains("bearer ")
             {
                 *s = redact_secrets_in_str(s);
@@ -76,10 +100,12 @@ fn redact_json_secrets(val: &mut Value) {
             for (k, v) in map.iter_mut() {
                 let kl = k.to_ascii_lowercase();
                 let is_secret_key = kl.contains("api_key")
+                    || kl.contains("api-key")
                     || kl.contains("authorization")
                     || kl.contains("secret")
                     || kl.contains("password")
                     || kl.contains("passwd")
+                    || kl.contains("private_key")
                     || kl == "token"
                     || kl.ends_with("_token");
                 if is_secret_key && v.is_string() {
@@ -132,8 +158,11 @@ impl ApiMonitor {
     }
 
     pub fn record(&self, mut entry: ApiTraceEntry) {
-        // RAM sızıntısını ve sır sızıntısını önlemek için replay_payload'ı maskele ve 64 KB ile sınırla
+        // RAM sızıntısını ve sır sızıntısını önlemek için error + replay_payload maskele ve 64 KB ile sınırla
         const MAX_REPLAY_BYTES: usize = 64 * 1024;
+        if let Some(ref mut err) = entry.error {
+            *err = redact_secrets_in_str(err);
+        }
         if let Some(ref mut payload) = entry.replay_payload {
             redact_json_secrets(payload);
             let serialized = payload.to_string();
@@ -156,9 +185,18 @@ impl ApiMonitor {
         q.push_back(entry);
     }
 
+    /// Özet listeyi döner; büyük `replay_payload` alanları `/api/monitor/replay/{id}` için saklanır.
     pub fn list(&self, limit: usize) -> Vec<ApiTraceEntry> {
         let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().rev().take(limit).cloned().collect()
+        q.iter()
+            .rev()
+            .take(limit)
+            .map(|e| {
+                let mut summary = e.clone();
+                summary.replay_payload = None;
+                summary
+            })
+            .collect()
     }
 
     pub fn get_replay(&self, id: &str) -> Option<Value> {
@@ -236,5 +274,42 @@ mod tests {
         assert_eq!(stored["max_tokens"], serde_json::json!(4096));
         assert!(!stored.to_string().contains(concat!("sk-", "proj-abcdefgh")));
         assert!(!stored.to_string().contains(concat!("eyJhbGciOi", "JIUzI1NiJ9")));
+
+        // list() özet döner (replay_payload None), get_replay() ise saklı payload'ı döner
+        let listed = mon.list(10);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].replay_payload.is_none());
+
+        // error alanı içindeki AWS/Groq/JWT sırları da redakte edilmeli
+        let id3 = ApiMonitor::next_id("err");
+        mon.record(ApiTraceEntry {
+            id: id3.clone(),
+            ts_ms: 2,
+            protocol: "openai".into(),
+            endpoint: "/v1/chat/completions".into(),
+            client: "test".into(),
+            model: "m".into(),
+            status: 401,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            cache_hit_pct: 0.0,
+            ttft_ms: 0.0,
+            duration_ms: 1,
+            healed_tools: 0,
+            error: Some(format!(
+                "Invalid key {} and {} and {}",
+                concat!("AKIA", "IOSFODNN7EXAMPLE12"),
+                concat!("gsk_", "1234567890abcdef1234"),
+                concat!("eyJhbGciOiJIUzI1NiJ9", ".payload.sig")
+            )),
+            replay_payload: Some(serde_json::json!({ "x-api-key": "topsecret" })),
+        });
+        let latest = mon.list(1);
+        let err_txt = latest[0].error.as_deref().unwrap();
+        assert!(!err_txt.contains("IOSFODNN7"));
+        assert!(!err_txt.contains("1234567890abcdef"));
+        assert!(!err_txt.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert_eq!(mon.get_replay(&id3).unwrap()["x-api-key"], serde_json::json!("[REDACTED]"));
     }
 }

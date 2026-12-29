@@ -95,9 +95,16 @@ export default function DiffDrawer({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const resizeCleanupRef = useRef(null);
+  useEffect(() => () => {
+    resizeCleanupRef.current?.();
+    resizeCleanupRef.current = null;
+  }, []);
+
   const startResize = (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    resizeCleanupRef.current?.();
     resizeRef.current = { startX: e.clientX, startWidth: drawerWidth };
     setResizing(true);
     const onMove = (ev) => {
@@ -106,10 +113,14 @@ export default function DiffDrawer({
       const next = clampDiffDrawerWidth(r.startWidth + (r.startX - ev.clientX), window.innerWidth);
       setDrawerWidth(next);
     };
-    const onUp = (ev) => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      resizeCleanupRef.current = null;
+    };
+    const onUp = (ev) => {
+      cleanup();
       const r = resizeRef.current;
       resizeRef.current = null;
       setResizing(false);
@@ -121,6 +132,7 @@ export default function DiffDrawer({
         } catch {}
       }
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -134,26 +146,36 @@ export default function DiffDrawer({
     } catch {}
   };
 
+  const loadReqIdRef = useRef(0);
   const loadDiff = async (targetPath) => {
     if (!targetPath) return;
+    const reqId = ++loadReqIdRef.current;
+    setData(null);
     setLoading(true);
     setErr("");
     try {
       const res = await api(`/api/file-history/diff?path=${encodeURIComponent(targetPath)}`);
+      if (loadReqIdRef.current !== reqId) return;
       if (res?.ok) {
         setData(res);
       } else {
         setErr(res?.error || "Dosya farkı yüklenemedi.");
       }
     } catch (e) {
+      if (loadReqIdRef.current !== reqId) return;
       setErr(e.message || "Bağlantı hatası.");
     } finally {
-      setLoading(false);
+      if (loadReqIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     if (file?.path) loadDiff(file.path);
+    return () => {
+      loadReqIdRef.current++;
+    };
   }, [file?.path]);
 
   const diffRows = useMemo(() => {
@@ -183,7 +205,7 @@ export default function DiffDrawer({
       newLine: i + 1,
       text,
     }));
-  }, [data, file?.toolDiff]);
+  }, [data, file?.toolDiff, file?.createdInSession]);
 
   const stats = useMemo(() => {
     let add = 0;

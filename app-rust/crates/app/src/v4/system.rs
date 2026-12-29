@@ -57,7 +57,10 @@ pub async fn api_file_history_list() -> Json<Value> {
     Json(res)
 }
 
-pub async fn api_file_history_undo(Json(body): Json<Value>) -> Json<Value> {
+pub async fn api_file_history_undo(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     let path_str = body
         .get("path")
         .and_then(|v| v.as_str())
@@ -67,7 +70,12 @@ pub async fn api_file_history_undo(Json(body): Json<Value>) -> Json<Value> {
     if path_str.is_empty() {
         return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
     }
-    let pb = PathBuf::from(&path_str);
+    let raw_pb = PathBuf::from(&path_str);
+    let pb = if raw_pb.is_absolute() {
+        raw_pb
+    } else {
+        state.paths.root.join(raw_pb)
+    };
     if crate::server::is_protected_windows_path(&pb) {
         return Json(json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: korumalı sistem veya sır yolu." }));
     }
@@ -289,25 +297,49 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
     let rag_db = paths.data_dir.join("veri").join("rag.db");
     let profile_stats_db = paths.data_dir.join("veri").join("profile_stats.db");
     let gen_runs_db = paths.data_dir.join("veri").join("chat_generation_runs.db");
-    let cutoff_90d_ms = minus_core::now_ms().saturating_sub(90 * 86_400 * 1000);
     let cutoff_30d_ms = minus_core::now_ms().saturating_sub(30 * 86_400 * 1000);
     if profile_stats_db.exists()
-        && let Err(e) = minus_memory::with_db_write(&profile_stats_db, |conn| {
-            let _ = conn.execute("DELETE FROM turn_stats WHERE ts_ms < ?1", rusqlite::params![cutoff_90d_ms]);
-            Ok(())
-        })
+        && let Err(e) = minus_engine::ProfileStatsStore::new(&paths.data_dir).prune_old_records(90, 50_000)
     {
         eprintln!("[minus] bakım profile_stats temizleme hatası: {e}");
     }
     if gen_runs_db.exists()
         && let Err(e) = minus_memory::with_db_write(&gen_runs_db, |conn| {
-            let _ = conn.execute("DELETE FROM generation_runs WHERE updated_at_ms < ?1", rusqlite::params![cutoff_30d_ms]);
+            let has_cp: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_checkpoints')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if has_cp {
+                conn.execute(
+                    "DELETE FROM run_checkpoints WHERE updated_at_ms < ?1",
+                    rusqlite::params![cutoff_30d_ms],
+                )?;
+            }
+            let has_pq: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_queue')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if has_pq {
+                conn.execute(
+                    "DELETE FROM prompt_queue WHERE status != 'queued' AND created_at_ms < ?1",
+                    rusqlite::params![cutoff_30d_ms],
+                )?;
+            }
             Ok(())
         })
     {
-        eprintln!("[minus] bakım generation_runs temizleme hatası: {e}");
+        eprintln!("[minus] bakım chat_generation_runs temizleme hatası: {e}");
     }
-    let _yedek_pruned = rotate_backup_dirs(&paths.root.join("yedekler"), 5);
+    let _yedek_pruned = rotate_backup_dirs(&paths.data_dir.join("yedekler"), 4)
+        + rotate_backup_dirs(&paths.root.join("yedekler"), 4);
     for db in [&paths.session_db, &paths.memory_db, &rag_db, &profile_stats_db, &gen_runs_db] {
         if db.exists()
             && minus_memory::with_db_write(db, |conn| {
@@ -348,20 +380,24 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
         if let Err(e) = std::fs::create_dir_all(&backup_dir) {
             return json!({ "ok": false, "error": e.to_string() });
         }
-        if paths.memory_db.is_file() {
-            let _ = minus_memory::with_db_write(&paths.memory_db, |conn| {
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            });
+        let rag_db = paths.data_dir.join("veri").join("rag.db");
+        for db in [&paths.memory_db, &paths.session_db, &rag_db] {
+            if db.is_file() {
+                let _ = minus_memory::with_db_write(db, |conn| {
+                    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                });
+            }
         }
         let mut files_copied = 0usize;
         let mut total_bytes = 0u64;
         let single_files: Vec<(&str, PathBuf)> = vec![
             ("minus-memory.db", paths.memory_db.clone()),
+            ("web-session.db", paths.session_db.clone()),
+            ("rag.db", rag_db),
             ("kurallar.md", paths.kurallar_md.clone()),
             ("modeller.ini", paths.modeller_ini.clone()),
             ("qwen4.yaml", paths.qwen_yaml.clone()),
             ("todos.json", paths.todos_json.clone()),
-            ("embed-config.json", paths.data_dir.join("embed-config.json")),
         ];
         for (name, src) in single_files {
             if src.is_file() {
@@ -370,6 +406,34 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
                     files_copied += 1;
                     total_bytes = total_bytes.saturating_add(sz);
                 }
+            }
+        }
+        // embed-config.json yedeklenirken API anahtarını redakte et (sır sızıntısını önle)
+        let embed_cfg_path = paths.data_dir.join("embed-config.json");
+        if embed_cfg_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&embed_cfg_path)
+        {
+            let sanitized = match serde_json::from_str::<Value>(&raw) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        for k in ["api_key", "cf_api_token", "token", "secret"] {
+                            if obj.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
+                                obj.insert(k.to_string(), Value::String("[REDACTED]".to_string()));
+                            }
+                        }
+                    }
+                    serde_json::to_string_pretty(&v).unwrap_or(raw)
+                }
+                Err(_) => raw,
+            };
+            let tmp_embed = backup_dir.join("embed-config.sanitized.json");
+            if std::fs::write(&tmp_embed, sanitized).is_ok() {
+                let dst_zst = backup_dir.join("embed-config.json.zst");
+                if let Ok(sz) = compress_file_zstd(&tmp_embed, &dst_zst) {
+                    files_copied += 1;
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+                let _ = std::fs::remove_file(&tmp_embed);
             }
         }
         files_copied += copy_dir_recursive(&paths.skills_dir, &backup_dir.join("beceriler"));
@@ -489,8 +553,14 @@ pub async fn api_audio_control(
             Json(res)
         }
         ("whisper", "stop") => {
-            let stopped = state.supervisor.stop_child("whisper-server");
-            minus_core::invalidate_port_cache(DEFAULT_WHISPER_PORT);
+            let sup = state.supervisor.clone();
+            let stopped = tokio::task::spawn_blocking(move || {
+                let s = sup.stop_child("whisper-server");
+                minus_core::invalidate_port_cache(DEFAULT_WHISPER_PORT);
+                s
+            })
+            .await
+            .unwrap_or(false);
             Json(json!({ "ok": true, "stopped": stopped }))
         }
         ("tts", "start") => {
@@ -516,8 +586,14 @@ pub async fn api_audio_control(
             Json(res)
         }
         ("tts", "stop") => {
-            let stopped = state.supervisor.stop_child("audiocpp-server");
-            minus_core::invalidate_port_cache(DEFAULT_AUDIO_TTS_PORT);
+            let sup = state.supervisor.clone();
+            let stopped = tokio::task::spawn_blocking(move || {
+                let s = sup.stop_child("audiocpp-server");
+                minus_core::invalidate_port_cache(DEFAULT_AUDIO_TTS_PORT);
+                s
+            })
+            .await
+            .unwrap_or(false);
             Json(json!({ "ok": true, "stopped": stopped }))
         }
         _ => Json(json!({ "ok": false, "error": "Bilinmeyen ses servisi/aksiyonu" })),

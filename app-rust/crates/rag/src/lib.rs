@@ -10,9 +10,9 @@ pub mod extractors;
 pub mod ocr;
 pub use embed_server::{
     cloudflare_embed_url, discover_cloudflare_creds, discover_gemini_keys, embed_base_url,
-    find_local_embedding_gguf, load_embed_config, save_embed_config, start_embedding_server,
-    EmbedConfig, DEFAULT_CLOUDFLARE_EMBED_MODEL, DEFAULT_EMBED_PORT, DEFAULT_GEMINI_EMBED_MODEL,
-    GEMINI_EMBED_URL,
+    find_local_embedding_gguf, is_valid_cf_account_id, load_embed_config, save_embed_config,
+    start_embedding_server, EmbedConfig, DEFAULT_CLOUDFLARE_EMBED_MODEL, DEFAULT_EMBED_PORT,
+    DEFAULT_GEMINI_EMBED_MODEL, GEMINI_EMBED_URL,
 };
 pub use extractors::{
     extract_docx_text, extract_pdf_text_basic, index_conversation_archive,
@@ -385,8 +385,9 @@ impl RagStore {
                     Ok(Some(bytes)) if q_norm > 0.0 && bytes.len() == q_vec.len() * 4 => {
                         let mut dot = 0.0f64;
                         let mut nb = 0.0f64;
-                        for (qa, chunk4) in q_vec.iter().zip(bytes.chunks_exact(4)) {
-                            let b = f32::from_le_bytes([chunk4[0], chunk4[1], chunk4[2], chunk4[3]]) as f64;
+                        let (chunks4, _) = bytes.as_chunks::<4>();
+                        for (qa, chunk4) in q_vec.iter().zip(chunks4) {
+                            let b = f32::from_le_bytes(*chunk4) as f64;
                             dot += (*qa as f64) * b;
                             nb += b * b;
                         }
@@ -656,7 +657,7 @@ impl RagStore {
     }
 }
 
-fn is_sensitive_filename(name: &str) -> bool {
+pub fn is_sensitive_filename(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     matches!(
         low.as_str(),
@@ -668,10 +669,9 @@ fn is_sensitive_filename(name: &str) -> bool {
 }
 
 /// Uzak/yerel `/v1/embeddings` ucundan (opsiyonel Bearer API anahtarıyla, 64'lü partiler halinde) vektör çeker.
-
 pub mod embeddings;
 pub use embeddings::{
     chunk_text_smart, fetch_embeddings, fetch_embeddings_smart, fetch_embeddings_with_auth,
-    local_hash_embed, test_cloud_embeddings,
+    local_hash_embed, redact_for_cloud_embedding, test_cloud_embeddings, validate_cloud_embed_url,
 };
 use embeddings::{encode_f32_le, fnv1a_hex, is_indexable_text_file, sanitize_fts_query};

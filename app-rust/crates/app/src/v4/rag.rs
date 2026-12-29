@@ -96,14 +96,13 @@ pub async fn api_rag_embed_config_post(
     }
     if let Some(u) = body.get("api_url").and_then(|v| v.as_str()) {
         let trimmed = u.trim();
-        if !trimmed.is_empty() {
-            let low = trimmed.to_ascii_lowercase();
-            if !low.starts_with("http://") && !low.starts_with("https://") {
-                return Json(json!({
-                    "ok": false,
-                    "error": "API Endpoint URL http:// veya https:// ile başlamalı."
-                }));
-            }
+        if !trimmed.is_empty()
+            && let Err(err) = minus_rag::validate_cloud_embed_url(trimmed)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": err
+            }));
         }
         cfg.api_url = trimmed.to_string();
     }
@@ -123,6 +122,12 @@ pub async fn api_rag_embed_config_post(
         }
     if let Some(acc) = body.get("cf_account_id").and_then(|v| v.as_str())
         && !acc.trim().is_empty() {
+            if !minus_rag::is_valid_cf_account_id(acc) {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Geçersiz Cloudflare Account ID: yalnızca harf, rakam, '_' ve '-' (en fazla 64 karakter) kullanılabilir."
+                }));
+            }
             cfg.cf_account_id = acc.trim().to_string();
         }
     if let Some(tok) = body.get("cf_api_token").and_then(|v| v.as_str())
@@ -260,5 +265,17 @@ mod tests {
         assert_eq!(mask_key("kısa123"), "••••");
         assert_eq!(mask_key("şğüöçİıAB123456"), "şğüö••••3456");
         assert_eq!(mask_key(concat!("AIza", "Sy1234567890")), "AIza••••7890");
+    }
+
+    #[test]
+    fn embed_config_url_and_cf_account_validation_rejects_ssrf_and_path_traversal() {
+        assert!(minus_rag::validate_cloud_embed_url(concat!("https", "://api.openai.com/v1/embeddings")).is_ok());
+        assert!(minus_rag::validate_cloud_embed_url(concat!("http", "://api.openai.com/v1/embeddings")).is_err());
+        assert!(minus_rag::validate_cloud_embed_url(concat!("https", "://127.0.0.1:18081/api")).is_err());
+        assert!(minus_rag::validate_cloud_embed_url(concat!("https", "://169.254.169.254/latest/meta-data")).is_err());
+        assert!(minus_rag::validate_cloud_embed_url(concat!("https", "://user:pass@api.openai.com/v1")).is_err());
+        assert!(minus_rag::is_valid_cf_account_id("a1b2c3d4e5f6_09"));
+        assert!(!minus_rag::is_valid_cf_account_id("../admin"));
+        assert!(!minus_rag::is_valid_cf_account_id("acc?x=1"));
     }
 }

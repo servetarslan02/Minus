@@ -38,11 +38,13 @@ const PREVIEWABLE_LANGS = new Set(["html", "htm", "svg", "mermaid"]);
 
 const CodeBlock = React.memo(function CodeBlock({ inline, className, children, theme = "dark", onPreview, ...props }) {
   const [copied, setCopied] = useState(false);
-  const [inlineMode, setInlineMode] = useState("preview");
   const copyTimerRef = useRef(null);
   const text = String(children).replace(/\n$/, "");
   const match = /language-([\w+-]+)/.exec(className || "");
   const rawLang = match ? match[1].toLowerCase() : "";
+  const [inlineMode, setInlineMode] = useState(() =>
+    rawLang === "html" || rawLang === "htm" ? "code" : "preview"
+  );
   const lang = LANG_ALIASES[rawLang] || rawLang || "text";
   const canPreview = Boolean(onPreview && PREVIEWABLE_LANGS.has(rawLang));
   const isInlineWeb = rawLang === "html" || rawLang === "htm" || rawLang === "svg";
@@ -207,7 +209,7 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
           <iframe
             srcDoc={inlineSrcDoc}
             title={`Canlı ${rawLang.toUpperCase()} önizleme`}
-            sandbox="allow-scripts"
+            sandbox={rawLang === "svg" ? "" : "allow-scripts"}
             className="w-full h-[300px] border-0 bg-white/95"
           />
         </div>
@@ -440,7 +442,7 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
             <ExternalLink className="w-3 h-3" /> Tarayıcı
           </button>
         </div>
-        <iframe src={resolved} title={fileName} className="w-full h-[440px] border-0 bg-white" />
+        <iframe src={resolved} title={fileName} referrerPolicy="no-referrer" className="w-full h-[440px] border-0 bg-white" />
       </div>
     );
   }
@@ -494,8 +496,9 @@ function MarkdownBlock({ content, theme = "dark", onPreview }) {
       img: ({ src, alt }) => <InlineMedia src={src} alt={alt} />,
       a: ({ href, children, ...props }) => {
         const decodedHref = decodeSafe(href);
+        const isExternalHttp = /^https?:\/\//i.test(String(href || "").trim());
         const { kind } = detectMediaKind(decodedHref);
-        if (["3d", "audio", "video", "pdf", "table"].includes(kind)) {
+        if (!isExternalHttp && ["3d", "audio", "video", "pdf", "table"].includes(kind)) {
           const label = typeof children === "string" ? children : basenameOf(decodedHref);
           return <InlineMedia src={href} alt={label} />;
         }

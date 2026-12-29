@@ -11,7 +11,21 @@ import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { getAuthHeaders } from "../api.js";
 
-function fitCameraToObject(camera, controls, object) {
+function disposeObjectTree(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry) obj.geometry.dispose();
+    const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+    for (const mat of mats) {
+      for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap", "envMap"]) {
+        if (mat[key] && typeof mat[key].dispose === "function") mat[key].dispose();
+      }
+      if (typeof mat.dispose === "function") mat.dispose();
+    }
+  });
+}
+
+function normalizeObjectToOrigin(object) {
   const box = new THREE.Box3().setFromObject(object);
   if (box.isEmpty()) return;
   const size = box.getSize(new THREE.Vector3());
@@ -22,13 +36,15 @@ function fitCameraToObject(camera, controls, object) {
   object.position.sub(center.multiplyScalar(scale));
 
   const box2 = new THREE.Box3().setFromObject(object);
-  const minY = box2.min.y;
-  object.position.y -= minY;
+  object.position.y -= box2.min.y;
+}
 
-  const box3 = new THREE.Box3().setFromObject(object);
-  const c3 = box3.getCenter(new THREE.Vector3());
-  controls.target.copy(c3);
-  camera.position.set(c3.x + 2.8, c3.y + 1.9, c3.z + 3.2);
+function frameCameraOnObject(camera, controls, object) {
+  const box = new THREE.Box3().setFromObject(object);
+  if (box.isEmpty()) return;
+  const c = box.getCenter(new THREE.Vector3());
+  controls.target.copy(c);
+  camera.position.set(c.x + 2.8, c.y + 1.9, c.z + 3.2);
   camera.near = 0.01;
   camera.far = 200;
   camera.updateProjectionMatrix();
@@ -154,7 +170,10 @@ export default function Model3DViewer({
     scene.add(grid);
 
     const onLoaded = (obj, clips = []) => {
-      if (disposed) return;
+      if (disposed) {
+        disposeObjectTree(obj);
+        return;
+      }
       let meshes = 0;
       let tris = 0;
       obj.traverse((child) => {
@@ -176,7 +195,8 @@ export default function Model3DViewer({
       });
       rootObjRef.current = obj;
       scene.add(obj);
-      fitCameraToObject(camera, controls, obj);
+      normalizeObjectToOrigin(obj);
+      frameCameraOnObject(camera, controls, obj);
       if (Array.isArray(clips) && clips.length > 0) {
         const mixer = new THREE.AnimationMixer(obj);
         mixerRef.current = mixer;
@@ -200,15 +220,24 @@ export default function Model3DViewer({
       setLoading(false);
     };
 
+    const isLocalApi = String(mediaUrl || "").startsWith("/api/") ||
+      (typeof window !== "undefined" && String(mediaUrl || "").startsWith(`${window.location.origin}/api/`));
+    const authHeaders = isLocalApi ? getAuthHeaders() : null;
+    const applyLoaderAuth = (loader) => {
+      if (authHeaders && Object.keys(authHeaders).length > 0 && typeof loader.setRequestHeader === "function") {
+        loader.setRequestHeader(authHeaders);
+      }
+      return loader;
+    };
     const lowExt = String(ext || "").toLowerCase();
     if (lowExt === "glb" || lowExt === "gltf") {
-      new GLTFLoader().load(mediaUrl, (gltf) => onLoaded(gltf.scene, gltf.animations || []), undefined, onError);
+      applyLoaderAuth(new GLTFLoader()).load(mediaUrl, (gltf) => onLoaded(gltf.scene, gltf.animations || []), undefined, onError);
     } else if (lowExt === "fbx") {
-      new FBXLoader().load(mediaUrl, (fbx) => onLoaded(fbx, fbx.animations || []), undefined, onError);
+      applyLoaderAuth(new FBXLoader()).load(mediaUrl, (fbx) => onLoaded(fbx, fbx.animations || []), undefined, onError);
     } else if (lowExt === "obj") {
-      new OBJLoader().load(mediaUrl, (obj) => onLoaded(obj, []), undefined, onError);
+      applyLoaderAuth(new OBJLoader()).load(mediaUrl, (obj) => onLoaded(obj, []), undefined, onError);
     } else if (lowExt === "stl") {
-      new STLLoader().load(
+      applyLoaderAuth(new STLLoader()).load(
         mediaUrl,
         (geom) => {
           const mat = new THREE.MeshStandardMaterial({
@@ -240,7 +269,10 @@ export default function Model3DViewer({
 
     const clock = new THREE.Clock();
     const animate = () => {
-      if (disposed) return;
+      if (disposed || document.hidden) {
+        rafId = 0;
+        return;
+      }
       rafId = requestAnimationFrame(animate);
       const dt = clock.getDelta();
       if (mixerRef.current && animPlayingRef.current) {
@@ -249,25 +281,25 @@ export default function Model3DViewer({
       controls.update();
       renderer.render(scene, camera);
     };
+    const onVisibility = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      } else if (!rafId) {
+        clock.getDelta();
+        animate();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     animate();
 
     return () => {
       disposed = true;
-      cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       try { mixerRef.current?.stopAllAction(); } catch {}
-      try {
-        scene.traverse((obj) => {
-          if (obj.geometry) obj.geometry.dispose();
-          const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
-          for (const mat of mats) {
-            for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap", "envMap"]) {
-              if (mat[key] && typeof mat[key].dispose === "function") mat[key].dispose();
-            }
-            if (typeof mat.dispose === "function") mat.dispose();
-          }
-        });
-      } catch {}
+      try { disposeObjectTree(scene); } catch {}
       controls.dispose();
       renderer.dispose();
       try { renderer.forceContextLoss(); } catch {}
@@ -278,11 +310,14 @@ export default function Model3DViewer({
       activeActionRef.current = null;
       rootObjRef.current = null;
     };
-  }, [mediaUrl, ext, fullHeight, expanded]);
+  }, [mediaUrl, ext]);
+
+  const snapTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(snapTimerRef.current), []);
 
   const handleReset = () => {
     if (cameraRef.current && controlsRef.current && rootObjRef.current) {
-      fitCameraToObject(cameraRef.current, controlsRef.current, rootObjRef.current);
+      frameCameraOnObject(cameraRef.current, controlsRef.current, rootObjRef.current);
     }
   };
 
@@ -297,7 +332,8 @@ export default function Model3DViewer({
         })
       );
       setSnapOk(true);
-      setTimeout(() => setSnapOk(false), 1800);
+      clearTimeout(snapTimerRef.current);
+      snapTimerRef.current = setTimeout(() => setSnapOk(false), 1800);
     } catch {}
   };
 

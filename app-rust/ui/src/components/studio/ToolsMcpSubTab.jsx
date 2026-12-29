@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Globe, Plus, Power, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
 import { getAuthHeaders } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
@@ -10,11 +10,23 @@ export default function ToolsMcpSubTab({
 }) {
   const [poolMap, setPoolMap] = useState({});
   const [resetting, setResetting] = useState("");
+  const mountedRef = useRef(true);
+  const poolAbortRef = useRef(null);
 
   const refreshPool = useCallback(async () => {
+    if (poolAbortRef.current) {
+      try { poolAbortRef.current.abort(); } catch {}
+    }
+    const ctrl = new AbortController();
+    poolAbortRef.current = ctrl;
     try {
-      const r = await fetch("/api/mcps/pool", { headers: getAuthHeaders() });
+      const r = await fetch("/api/mcps/pool", {
+        headers: getAuthHeaders(),
+        signal: ctrl.signal,
+      });
+      if (!r.ok) return;
       const d = await r.json();
+      if (!mountedRef.current || poolAbortRef.current !== ctrl) return;
       if (d?.ok && Array.isArray(d.pool)) {
         const next = {};
         for (const item of d.pool) {
@@ -22,9 +34,22 @@ export default function ToolsMcpSubTab({
         }
         setPoolMap(next);
       }
-    } catch {
-      // ağ geçici hatası sessizce geçilir
+    } catch (e) {
+      if (e?.name === "AbortError") return;
+    } finally {
+      if (poolAbortRef.current === ctrl) poolAbortRef.current = null;
     }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (poolAbortRef.current) {
+        try { poolAbortRef.current.abort(); } catch {}
+        poolAbortRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -34,14 +59,18 @@ export default function ToolsMcpSubTab({
   const resetPoolItem = async (name) => {
     setResetting(name);
     try {
-      await fetch("/api/mcps/pool/reset", {
+      const r = await fetch("/api/mcps/pool/reset", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ name }),
       });
-      await refreshPool();
+      if (r.ok && mountedRef.current) {
+        await refreshPool();
+      }
+    } catch {
+      // ağ hatası sessizce yakalanır, durum temizlenir
     } finally {
-      setResetting("");
+      if (mountedRef.current) setResetting("");
     }
   };
   return (
@@ -195,8 +224,17 @@ export default function ToolsMcpSubTab({
                           </Badge>
                         )}
                         {!isHttp && m.enabled !== false && m.enable !== false && (
-                          <Badge tone={warmInfo ? "accent" : "neutral"} className="tabular">
-                            {warmInfo ? `Sıcak (${warmInfo.call_count || 0})` : "Soğuk"}
+                          <Badge tone={warmInfo ? (warmInfo.busy ? "warn" : "accent") : "neutral"} className="tabular">
+                            {warmInfo ? (warmInfo.busy ? "Çalışıyor…" : `Sıcak (${warmInfo.call_count || 0})`) : "Soğuk"}
+                          </Badge>
+                        )}
+                        {m.permission_mode && (
+                          <Badge tone={m.permission_mode === "always_allow" ? "warn" : "neutral"}>
+                            {m.permission_mode === "always_ask"
+                              ? "Her Zaman Sor"
+                              : m.permission_mode === "always_allow"
+                                ? "Her Zaman İzin"
+                                : "Değişiklikte Sor"}
                           </Badge>
                         )}
                         {(m.enabled === false || m.enable === false) && (

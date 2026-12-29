@@ -155,6 +155,21 @@ mod tests {
             "click_element",
             true
         ));
+        assert!(requires_user_approval(
+            McpPermissionMode::AskBeforeChanges,
+            "modify_record",
+            true
+        ));
+        assert!(requires_user_approval(
+            McpPermissionMode::AskBeforeChanges,
+            "browser_navigate",
+            true
+        ));
+        assert!(requires_user_approval(
+            McpPermissionMode::AskBeforeChanges,
+            "evaluate_script",
+            true
+        ));
         assert!(!requires_user_approval(
             McpPermissionMode::AskBeforeChanges,
             "rag_search",
@@ -163,11 +178,38 @@ mod tests {
     }
 
     #[test]
-    fn env_placeholder_expansion_supports_defaults() {
+    fn env_placeholder_expansion_supports_defaults_and_blocks_sensitive_keys() {
         assert_eq!(
             expand_env_placeholders("key=${__NONEXISTENT_JARVIS_VAR__:-varsayilan}"),
             "key=varsayilan"
         );
+        // Hassas env değişkenleri (API_KEY, SECRET, TOKEN) düz metin olarak açılmamalı
+        assert_eq!(
+            expand_env_placeholders("token=${OPENAI_API_KEY}"),
+            "token=${OPENAI_API_KEY}"
+        );
+        assert_eq!(
+            expand_env_placeholders("secret=${env:MY_APP_SECRET}"),
+            "secret=${env:MY_APP_SECRET}"
+        );
+        assert_eq!(
+            expand_env_placeholders("pw=${DB_PASSWORD:-fallback}"),
+            "pw=${DB_PASSWORD:-fallback}"
+        );
+    }
+
+    #[test]
+    fn mcp_jsonrpc_rejects_non_object_and_invalid_version() {
+        let tmp = std::env::temp_dir().join(format!("jarvis_mcp_inv_{}", std::process::id()));
+        let rag = RagStore::new(&tmp);
+        let mdb = tmp.join("m.db");
+        let r1 = handle_mcp_jsonrpc(&json!([1, 2, 3]), &mdb, &tmp, &rag);
+        assert_eq!(r1["error"]["code"], json!(-32600));
+        let r2 = handle_mcp_jsonrpc(&json!({"jsonrpc":"1.0","id":7,"method":"ping"}), &mdb, &tmp, &rag);
+        assert_eq!(r2["error"]["code"], json!(-32600));
+        let r3 = handle_mcp_jsonrpc(&json!({"jsonrpc":"2.0","id":8}), &mdb, &tmp, &rag);
+        assert_eq!(r3["error"]["code"], json!(-32600));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

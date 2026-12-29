@@ -84,17 +84,7 @@ pub mod tool_cache {
         Some(conn)
     }
 
-    /// Geriye dönük uyumluluk için korunur (şemayı kurup bağlantıyı döner).
-    pub fn open_cache_db(db_path: &Path) -> Result<Connection, String> {
-        let _g = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-        ensure_schema_locked(&conn)?;
-        Ok(conn)
-    }
-
+    // Eski kilitsiz bağlantı açıcı yerine dahili `with_cache_write` / `open_cache_ro` kullanılır.
     fn record_stat_locked(conn: &Connection, tool: &str, event: &str) {
         let now = now_secs();
         let _ = conn.execute(

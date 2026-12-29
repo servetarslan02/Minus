@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Check, Code2, Copy, GitBranch } from "lucide-react";
 import { Highlight } from "prism-react-renderer";
 import { getVsCodeChrome } from "../utils/codeTheme.js";
@@ -6,16 +6,21 @@ import { getVsCodeChrome } from "../utils/codeTheme.js";
 let mermaidReady = null;
 async function getMermaid() {
   if (!mermaidReady) {
-    mermaidReady = import("mermaid").then((mod) => {
-      const m = mod.default || mod;
-      m.initialize({
-        startOnLoad: false,
-        theme: "dark",
-        securityLevel: "strict",
-        fontFamily: "Inter, system-ui, sans-serif",
+    mermaidReady = import("mermaid")
+      .then((mod) => {
+        const m = mod.default || mod;
+        m.initialize({
+          startOnLoad: false,
+          theme: "dark",
+          securityLevel: "strict",
+          fontFamily: "Inter, system-ui, sans-serif",
+        });
+        return m;
+      })
+      .catch((err) => {
+        mermaidReady = null;
+        throw err;
       });
-      return m;
-    });
   }
   return mermaidReady;
 }
@@ -26,6 +31,9 @@ export default function MermaidBlock({ code }) {
   const [err, setErr] = useState("");
   const [showCode, setShowCode] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -53,7 +61,8 @@ export default function MermaidBlock({ code }) {
     try {
       await navigator.clipboard.writeText(code || "");
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
     } catch {}
   };
 

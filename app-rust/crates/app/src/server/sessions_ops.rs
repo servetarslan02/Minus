@@ -274,8 +274,11 @@ pub(super) async fn api_truncate_session(
                 save_web_metrics(&state_post.paths.web_metrics_json, &metrics);
             }
         }
-        let _ = GenerationRunStore::new(&state_post.paths.data_dir)
-            .clear_checkpoints_for_session(&sid_post);
+        if let Err(e) = GenerationRunStore::new(&state_post.paths.data_dir)
+            .clear_checkpoints_for_session(&sid_post)
+        {
+            eprintln!("[sessions_ops] checkpoint temizleme hatası ({sid_post}): {e}");
+        }
     })
     .await;
 

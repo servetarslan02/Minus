@@ -61,12 +61,21 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
     };
 
     if snapshot_ok {
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
+        let bak_dest = hedef_dir.join("minus-memory.db.prev");
+        let _ = fs::remove_file(&bak_dest);
+        let moved_prev = if dest.exists() {
+            fs::rename(&dest, &bak_dest).is_ok()
+        } else {
+            false
+        };
         if fs::rename(&tmp_dest, &dest).is_ok() {
+            let _ = fs::remove_file(&bak_dest);
             prune_buckets();
             return Ok(dest.to_string_lossy().to_string());
+        }
+        // Yeniden adlandırma başarısız olduysa önceki sağlam yedeği geri koy
+        if moved_prev {
+            let _ = fs::rename(&bak_dest, &dest);
         }
         let _ = fs::remove_file(&tmp_dest);
     } else {

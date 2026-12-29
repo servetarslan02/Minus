@@ -1,13 +1,22 @@
 use super::decode_base64_simple;
 use axum::{extract::State, Json};
-use minus_agent::AppState;
+use minus_agent::{cloud::redact_error_secrets, AppState};
 use minus_audio::{SentenceStreamBuffer, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
 use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 const MAX_STT_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_STT_BASE64_CHARS: usize = (MAX_STT_AUDIO_BYTES / 3 + 2) * 4;
+const MAX_TTS_STREAM_CHARS: usize = 32_000;
+const MAX_TTS_DISPATCH_SENTENCES: usize = 32;
+static STT_BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn sanitize_audio_lang(raw: Option<&str>) -> String {
     let cleaned: String = raw
@@ -44,18 +53,26 @@ pub async fn api_audio_tts(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    let started = Instant::now();
     let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
     match state.http.post(&url).json(&body).timeout(Duration::from_secs(120)).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ok = resp.status().is_success();
+            let ms = started.elapsed().as_millis() as u64;
             if ok {
-                Json(json!({ "ok": true, "status": status }))
+                eprintln!("[minus-audio] tts ok (status={status}, ms={ms})");
+                Json(json!({ "ok": true, "status": status, "ms": ms }))
             } else {
-                Json(json!({ "ok": false, "status": status, "error": format!("TTS sunucusu HTTP {status} döndürdü.") }))
+                eprintln!("[minus-audio] tts hata (status={status}, ms={ms})");
+                Json(json!({ "ok": false, "status": status, "ms": ms, "error": format!("TTS sunucusu HTTP {status} döndürdü.") }))
             }
         }
-        Err(e) => Json(json!({ "ok": false, "error": format!("TTS sunucusu kapalı veya erişilemiyor: {e}") })),
+        Err(e) => {
+            let ms = started.elapsed().as_millis() as u64;
+            eprintln!("[minus-audio] tts bağlantı hatası (ms={ms}): {e}");
+            Json(json!({ "ok": false, "ms": ms, "error": format!("TTS sunucusu kapalı veya erişilemiyor: {e}") }))
+        }
     }
 }
 
@@ -63,15 +80,30 @@ pub async fn api_audio_tts_stream_sentences(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    let started = Instant::now();
     let voice = body.get("voice").and_then(|v| v.as_str()).unwrap_or("alloy");
     let send_to_tts = body.get("send_to_tts").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut total_chars = 0usize;
     let mut buf = SentenceStreamBuffer::default();
     let mut sentences: Vec<String> = Vec::new();
     if let Some(chunks) = body.get("chunks").and_then(|v| v.as_array()) {
         for c in chunks.iter().filter_map(|v| v.as_str()) {
+            total_chars = total_chars.saturating_add(c.chars().count());
+            if total_chars > MAX_TTS_STREAM_CHARS {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("TTS metni en fazla {MAX_TTS_STREAM_CHARS} karakter olabilir.")
+                }));
+            }
             sentences.extend(buf.push(c));
         }
     } else if let Some(text) = body.get("text").and_then(|v| v.as_str()) {
+        if text.chars().count() > MAX_TTS_STREAM_CHARS {
+            return Json(json!({
+                "ok": false,
+                "error": format!("TTS metni en fazla {MAX_TTS_STREAM_CHARS} karakter olabilir.")
+            }));
+        }
         sentences.extend(buf.push(text));
     }
     if let Some(rem) = buf.flush() {
@@ -85,7 +117,7 @@ pub async fn api_audio_tts_stream_sentences(
     let mut tts_failed = 0usize;
     if send_to_tts && tts_running {
         let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
-        for s in &sentences {
+        for s in sentences.iter().take(MAX_TTS_DISPATCH_SENTENCES) {
             match state
                 .http
                 .post(&url)
@@ -99,13 +131,21 @@ pub async fn api_audio_tts_stream_sentences(
             }
         }
     }
+    let ms = started.elapsed().as_millis() as u64;
+    eprintln!(
+        "[minus-audio] tts stream-sentences (count={}, dispatched={}, failed={}, ms={ms})",
+        sentences.len(),
+        tts_dispatched,
+        tts_failed
+    );
     Json(json!({
         "ok": true,
         "sentences": sentences,
         "count": sentences.len(),
         "tts_dispatched": tts_dispatched,
         "tts_failed": tts_failed,
-        "tts_server_running": tts_running
+        "tts_server_running": tts_running,
+        "ms": ms
     }))
 }
 
@@ -128,22 +168,25 @@ pub async fn api_audio_stt(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    let started = Instant::now();
     let raw_b64 = body
         .get("audio_base64")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64);
+    let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64).to_string();
     if b64_body.len() > MAX_STT_BASE64_CHARS {
         return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (maksimum 25 MiB)." }));
     }
-    let bytes = match decode_base64_simple(b64_body) {
-        Ok(b) if b.len() > MAX_STT_AUDIO_BYTES => {
+    let b64_for_decode = b64_body.clone();
+    let bytes = match tokio::task::spawn_blocking(move || decode_base64_simple(&b64_for_decode)).await {
+        Ok(Ok(b)) if b.len() > MAX_STT_AUDIO_BYTES => {
             return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (maksimum 25 MiB)." }));
         }
-        Ok(b) if !b.is_empty() => b,
-        Ok(_) => return Json(json!({ "ok": false, "error": "Ses verisi boş." })),
-        Err(e) => return Json(json!({ "ok": false, "error": e })),
+        Ok(Ok(b)) if !b.is_empty() => b,
+        Ok(Ok(_)) => return Json(json!({ "ok": false, "error": "Ses verisi boş." })),
+        Ok(Err(e)) => return Json(json!({ "ok": false, "error": e })),
+        Err(e) => return Json(json!({ "ok": false, "error": format!("Ses çözme hatası: {e}") })),
     };
     let mime = body
         .get("mime")
@@ -180,21 +223,31 @@ pub async fn api_audio_stt(
         .unwrap_or(false);
     if whisper_up {
         let url = format!("http://127.0.0.1:{DEFAULT_WHISPER_PORT}/inference");
-        let boundary = format!("----JarvisSttBoundary{}", now_ms());
-        let mut payload = Vec::with_capacity(bytes.len() + 256);
-        payload.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: {clean_mime}\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        payload.extend_from_slice(&bytes);
-        payload.extend_from_slice(
-            format!(
-                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n--{boundary}--\r\n"
-            )
-            .as_bytes(),
-        );
+        let seq = STT_BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let boundary = format!("----MinusSttBoundary{}_{seq}", now_ms());
+        let b_clone = boundary.clone();
+        let fname_s = fname.to_string();
+        let mime_s = clean_mime.to_string();
+        let lang_s = lang.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            let mut p = Vec::with_capacity(bytes.len() + 256);
+            p.extend_from_slice(
+                format!(
+                    "--{b_clone}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname_s}\"\r\nContent-Type: {mime_s}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            p.extend_from_slice(&bytes);
+            p.extend_from_slice(
+                format!(
+                    "\r\n--{b_clone}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{b_clone}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang_s}\r\n--{b_clone}--\r\n"
+                )
+                .as_bytes(),
+            );
+            p
+        })
+        .await
+        .unwrap_or_default();
         match state
             .http
             .post(&url)
@@ -215,10 +268,13 @@ pub async fn api_audio_stt(
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let ms = started.elapsed().as_millis() as u64;
                 if is_stt_silence_hallucination(&text) {
-                    return Json(json!({ "ok": true, "engine": "whisper_local", "text": "", "filtered_hallucination": true }));
+                    eprintln!("[minus-audio] stt whisper_local halüsinasyon filtrelendi (ms={ms})");
+                    return Json(json!({ "ok": true, "engine": "whisper_local", "text": "", "filtered_hallucination": true, "ms": ms }));
                 }
-                return Json(json!({ "ok": true, "engine": "whisper_local", "text": text }));
+                eprintln!("[minus-audio] stt ok (engine=whisper_local, chars={}, ms={ms})", text.chars().count());
+                return Json(json!({ "ok": true, "engine": "whisper_local", "text": text, "ms": ms }));
             }
             Ok(resp) => {
                 last_err = format!("whisper_local HTTP {}", resp.status().as_u16());
@@ -229,7 +285,10 @@ pub async fn api_audio_stt(
         }
     }
 
-    let cfg = minus_rag::load_embed_config(&state.paths.data_dir);
+    let data_dir = state.paths.data_dir.clone();
+    let cfg = tokio::task::spawn_blocking(move || minus_rag::load_embed_config(&data_dir))
+        .await
+        .unwrap_or_default();
 
     // 2. Katman: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo)
     if let Some((acc, tok)) = minus_rag::discover_cloudflare_creds(&cfg) {
@@ -240,7 +299,7 @@ pub async fn api_audio_stt(
         match state
             .http
             .post(&cf_url)
-            .bearer_auth(tok)
+            .bearer_auth(&tok)
             .json(&json!({
                 "audio": b64_body,
                 "language": lang
@@ -258,10 +317,13 @@ pub async fn api_audio_stt(
                         .trim()
                         .to_string();
                     if !text.is_empty() && !is_stt_silence_hallucination(&text) {
+                        let ms = started.elapsed().as_millis() as u64;
+                        eprintln!("[minus-audio] stt ok (engine=cloudflare_whisper, chars={}, ms={ms})", text.chars().count());
                         return Json(json!({
                             "ok": true,
                             "engine": "cloudflare_whisper",
-                            "text": text
+                            "text": text,
+                            "ms": ms
                         }));
                     }
                     last_err = if text.is_empty() {
@@ -274,19 +336,19 @@ pub async fn api_audio_stt(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let txt = resp.text().await.unwrap_or_default();
-                last_err = format!("cloudflare_whisper HTTP {code}: {}", txt.chars().take(180).collect::<String>());
+                let safe_snip: String = redact_error_secrets(&txt, &tok).chars().take(180).collect();
+                last_err = format!("cloudflare_whisper HTTP {code}: {safe_snip}");
             }
             Err(e) => {
-                last_err = format!("cloudflare_whisper: {e}");
+                last_err = format!("cloudflare_whisper: {}", redact_error_secrets(&e.to_string(), &tok));
             }
         }
     }
 
-    // 3. Katman: Gemini gemini-2.5-flash audio inline_data (4 anahtar dönüşümlü)
+    // 3. Katman: Gemini gemini-2.5-flash audio inline_data (4 anahtar dönüşümlü, başlık üzerinden)
+    const GEMINI_STT_URL: &str =
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
     for key in minus_rag::discover_gemini_keys(&cfg) {
-        let gem_url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
-        );
         let prompt_text = if lang == "tr" {
             "Bu ses kaydındaki konuşmayı yalnızca Türkçe metin olarak yaz. Konuşma yoksa boş döndür.".to_string()
         } else {
@@ -302,7 +364,8 @@ pub async fn api_audio_stt(
         });
         match state
             .http
-            .post(&gem_url)
+            .post(GEMINI_STT_URL)
+            .header("x-goog-api-key", key.trim())
             .json(&g_body)
             .timeout(Duration::from_secs(180))
             .send()
@@ -323,10 +386,13 @@ pub async fn api_audio_stt(
                     } else {
                         raw.to_string()
                     };
+                    let ms = started.elapsed().as_millis() as u64;
+                    eprintln!("[minus-audio] stt ok (engine=gemini_stt, chars={}, ms={ms})", cleaned.chars().count());
                     return Json(json!({
                         "ok": true,
                         "engine": "gemini_stt",
-                        "text": cleaned
+                        "text": cleaned,
+                        "ms": ms
                     }));
                 }
             }
@@ -335,13 +401,16 @@ pub async fn api_audio_stt(
                 last_err = format!("gemini_stt HTTP {code}");
             }
             Err(e) => {
-                last_err = format!("gemini_stt: {e}");
+                last_err = format!("gemini_stt: {}", redact_error_secrets(&e.to_string(), &key));
             }
         }
     }
 
+    let ms = started.elapsed().as_millis() as u64;
+    eprintln!("[minus-audio] stt başarısız (ms={ms}): {last_err}");
     Json(json!({
         "ok": false,
+        "ms": ms,
         "error": if last_err.is_empty() {
             "Hiçbir ses tanıma motoru yapılandırılmamış.".to_string()
         } else {

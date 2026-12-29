@@ -444,6 +444,7 @@ pub(super) async fn api_session_sandbox(
     }))
 }
 
+#[allow(clippy::permissions_set_readonly_false)] // Windows'ta .git nesne dosyalarındaki FILE_ATTRIBUTE_READONLY bitini temizlemek için gerekli
 fn clear_readonly_recursive(dir: &Path) {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {

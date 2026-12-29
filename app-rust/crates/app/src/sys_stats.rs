@@ -19,9 +19,11 @@ static HW_SNAPSHOT: OnceLock<Arc<Mutex<LiveHwSnapshot>>> = OnceLock::new();
 
 fn hw_snapshot_cell() -> &'static Arc<Mutex<LiveHwSnapshot>> {
     HW_SNAPSHOT.get_or_init(|| {
+        // İlk çağrıda HTTP/async iş parçacığını bloklamamak için hızlı başlatma;
+        // arka plan iş parçacığı ilk örneklemeyi beklemeden hemen doldurur.
         let initial = LiveHwSnapshot {
-            gpu: query_gpu_stats_live(),
-            cpu: query_cpu_stats_live_once(),
+            gpu: None,
+            cpu: None,
             ram: query_system_ram_live(),
             disk: query_disk_stats_live(),
         };
@@ -41,31 +43,44 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
         .map(|n| n.get())
         .unwrap_or(0);
     #[cfg(windows)]
-    let mut cached_cpu_temp: Option<f64> = query_cpu_temp_celsius();
+    let mut cached_cpu_temp: Option<f64> = None;
+    #[cfg(windows)]
+    let mut temp_backoff_until: u64 = 0;
     #[cfg(windows)]
     let mut emi_meter: Option<EmiCpuPowerMeter> = EmiCpuPowerMeter::open();
     #[cfg(windows)]
     let mut cached_cpu_power: Option<f64> = None;
+    #[cfg(windows)]
+    let mut power_wmi_backoff_until: u64 = 0;
     let mut tick: u64 = 0;
 
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        if tick > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         tick = tick.wrapping_add(1);
 
         #[cfg(windows)]
         let cpu_val = {
-            if tick.is_multiple_of(2)
-                && let Some(t) = query_cpu_temp_celsius() {
+            if tick >= temp_backoff_until && (tick == 1 || tick.is_multiple_of(2)) {
+                if let Some(t) = query_cpu_temp_celsius() {
                     cached_cpu_temp = Some(t);
+                } else {
+                    // Desteklenmeyen/erişilemeyen WMI sensörlerinde 60sn geri çekilme
+                    temp_backoff_until = tick.saturating_add(60);
                 }
+            }
             if let Some(meter) = emi_meter.as_mut() {
                 if let Some(w) = meter.sample_watts() {
                     cached_cpu_power = Some(w);
                 }
-            } else if tick.is_multiple_of(2)
-                && let Some(w) = query_cpu_power_wmi() {
+            } else if tick >= power_wmi_backoff_until && (tick == 1 || tick.is_multiple_of(2)) {
+                if let Some(w) = query_cpu_power_wmi() {
                     cached_cpu_power = Some(w);
+                } else {
+                    power_wmi_backoff_until = tick.saturating_add(60);
                 }
+            }
             let cur = read_system_times();
             let mut util_pct = 0.0f64;
             if let (Some(prev), Some(now)) = (prev_cpu_times, cur) {
@@ -99,25 +114,24 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
 
         let gpu_val = query_gpu_stats_live();
         let ram_val = query_system_ram_live();
-        let disk_val = if tick.is_multiple_of(5) {
+        let disk_val = if tick == 1 || tick.is_multiple_of(5) {
             query_disk_stats_live()
         } else {
             None
         };
 
-        if let Ok(mut guard) = shared.lock() {
-            if cpu_val.is_some() {
-                guard.cpu = cpu_val;
-            }
-            if gpu_val.is_some() {
-                guard.gpu = gpu_val;
-            }
-            if ram_val.is_some() {
-                guard.ram = ram_val;
-            }
-            if disk_val.is_some() {
-                guard.disk = disk_val;
-            }
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if cpu_val.is_some() {
+            guard.cpu = cpu_val;
+        }
+        if gpu_val.is_some() {
+            guard.gpu = gpu_val;
+        }
+        if ram_val.is_some() {
+            guard.ram = ram_val;
+        }
+        if disk_val.is_some() {
+            guard.disk = disk_val;
         }
     }
 }
@@ -125,31 +139,35 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
 pub fn query_system_ram() -> Option<Value> {
     hw_snapshot_cell()
         .lock()
-        .ok()
-        .and_then(|g| g.ram.clone())
+        .unwrap_or_else(|e| e.into_inner())
+        .ram
+        .clone()
         .or_else(query_system_ram_live)
 }
 
 pub fn query_cpu_stats() -> Option<Value> {
     hw_snapshot_cell()
         .lock()
-        .ok()
-        .and_then(|g| g.cpu.clone())
+        .unwrap_or_else(|e| e.into_inner())
+        .cpu
+        .clone()
 }
 
 pub fn query_disk_stats() -> Option<Value> {
     hw_snapshot_cell()
         .lock()
-        .ok()
-        .and_then(|g| g.disk.clone())
+        .unwrap_or_else(|e| e.into_inner())
+        .disk
+        .clone()
         .or_else(query_disk_stats_live)
 }
 
 pub fn query_gpu_stats_cached() -> Option<Value> {
     hw_snapshot_cell()
         .lock()
-        .ok()
-        .and_then(|g| g.gpu.clone())
+        .unwrap_or_else(|e| e.into_inner())
+        .gpu
+        .clone()
 }
 
 #[cfg(windows)]
@@ -237,7 +255,6 @@ fn wmi_query_f64_values(namespace: &str, query: &str, prop: &str) -> Vec<f64> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::System::Wmi::{
         IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-        WBEM_INFINITE,
     };
 
     const RPC_C_AUTHN_WINNT: u32 = 10;
@@ -293,7 +310,7 @@ fn wmi_query_f64_values(namespace: &str, query: &str, prop: &str) -> Vec<f64> {
             loop {
                 let mut objs = [None];
                 let mut returned = 0u32;
-                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                let hr = enumerator.Next(2000, &mut objs, &mut returned);
                 if hr.is_err() || returned == 0 {
                     break;
                 }
@@ -370,6 +387,7 @@ struct EmiCpuPowerMeter {
     handle: windows::Win32::Foundation::HANDLE,
     channel_count: usize,
     target_channel: usize,
+    #[cfg(test)]
     channel_name: String,
     prev: Option<(u64, u64)>,
 }
@@ -448,7 +466,8 @@ impl EmiCpuPowerMeter {
                 if req_size < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
                     continue;
                 }
-                let mut detail_buf = vec![0u8; req_size as usize];
+                let word_len = (req_size as usize).div_ceil(std::mem::size_of::<usize>());
+                let mut detail_buf = vec![0usize; word_len];
                 let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
                 (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
                 if SetupDiGetDeviceInterfaceDetailW(
@@ -521,6 +540,7 @@ impl EmiCpuPowerMeter {
                 )
                 .is_err()
                     || meta_size.MetadataSize == 0
+                    || meta_size.MetadataSize > 1024 * 1024
                 {
                     let _ = CloseHandle(handle);
                     continue;
@@ -546,19 +566,25 @@ impl EmiCpuPowerMeter {
                 if ver.EmiVersion as u32 == EMI_VERSION_V2
                     && meta_buf.len() >= std::mem::size_of::<EMI_METADATA_V2>()
                 {
-                    let meta = &*(meta_buf.as_ptr() as *const EMI_METADATA_V2);
-                    let ch_count = meta.ChannelCount as usize;
+                    let meta_ptr = meta_buf.as_ptr() as *const EMI_METADATA_V2;
+                    let ch_count = std::ptr::read_unaligned(std::ptr::addr_of!((*meta_ptr).ChannelCount)) as usize;
                     let mut offset = std::mem::offset_of!(EMI_METADATA_V2, Channels);
                     let mut picked: Option<(i32, usize, String)> = None;
                     for ch_idx in 0..ch_count {
-                        if offset + std::mem::offset_of!(EMI_CHANNEL_V2, ChannelName) > meta_buf.len() {
+                        let Some(hdr_end) = offset.checked_add(std::mem::offset_of!(EMI_CHANNEL_V2, ChannelName)) else {
+                            break;
+                        };
+                        if hdr_end > meta_buf.len() {
                             break;
                         }
                         let ch_ptr = meta_buf.as_ptr().add(offset) as *const EMI_CHANNEL_V2;
                         let name_bytes = std::ptr::read_unaligned(std::ptr::addr_of!((*ch_ptr).ChannelNameSize)) as usize;
-                        let name_start = offset + std::mem::offset_of!(EMI_CHANNEL_V2, ChannelName);
-                        let name_end = (name_start + name_bytes).min(meta_buf.len());
-                        let mut u16s = Vec::with_capacity(name_bytes / 2);
+                        let name_start = hdr_end;
+                        let Some(raw_name_end) = name_start.checked_add(name_bytes) else {
+                            break;
+                        };
+                        let name_end = raw_name_end.min(meta_buf.len());
+                        let mut u16s = Vec::with_capacity(name_end.saturating_sub(name_start) / 2);
                         let mut p = name_start;
                         while p + 1 < name_end {
                             let w = u16::from_le_bytes([meta_buf[p], meta_buf[p + 1]]);
@@ -584,14 +610,18 @@ impl EmiCpuPowerMeter {
                         if picked.as_ref().is_none_or(|(s, _, _)| score > *s) {
                             picked = Some((score, ch_idx, name));
                         }
-                        offset = name_start + name_bytes;
+                        if raw_name_end > meta_buf.len() || raw_name_end <= offset {
+                            break;
+                        }
+                        offset = raw_name_end;
                     }
-                    if let Some((score, target_ch, ch_name)) = picked {
+                    if let Some((score, target_ch, _ch_name)) = picked {
                         let mut meter = Self {
                             handle,
                             channel_count: ch_count,
                             target_channel: target_ch,
-                            channel_name: ch_name,
+                            #[cfg(test)]
+                            channel_name: _ch_name,
                             prev: None,
                         };
                         let _ = meter.sample_watts();
@@ -605,6 +635,7 @@ impl EmiCpuPowerMeter {
                         handle,
                         channel_count: 1,
                         target_channel: 0,
+                        #[cfg(test)]
                         channel_name: "EMI_V1".to_string(),
                         prev: None,
                     };
@@ -633,6 +664,7 @@ impl EmiCpuPowerMeter {
         }
         let mut data = vec![EMI_CHANNEL_MEASUREMENT_DATA::default(); self.channel_count];
         let mut bytes_ret = 0u32;
+        let expected_bytes = (data.len() * std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>()) as u32;
         let ok = unsafe {
             DeviceIoControl(
                 self.handle,
@@ -640,13 +672,14 @@ impl EmiCpuPowerMeter {
                 None,
                 0,
                 Some(data.as_mut_ptr() as *mut c_void),
-                (data.len() * std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>()) as u32,
+                expected_bytes,
                 Some(&mut bytes_ret),
                 None,
             )
             .is_ok()
         };
-        if !ok {
+        let min_bytes = ((self.target_channel + 1) * std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>()) as u32;
+        if !ok || bytes_ret < min_bytes {
             return None;
         }
         let cur = data[self.target_channel];
@@ -726,7 +759,8 @@ fn query_cpu_temp_celsius() -> Option<f64> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
+#[allow(dead_code)]
 fn query_cpu_stats_live_once() -> Option<Value> {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -770,13 +804,21 @@ fn query_disk_stats_live() -> Option<Value> {
             lp_total_number_of_free_bytes: *mut u64,
         ) -> i32;
     }
-    const ROOT: [u16; 4] = [b'C' as u16, b':' as u16, b'\\' as u16, 0];
+    let drive_letter = minus_core::AppPaths::from_env()
+        .root
+        .to_string_lossy()
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    let root: [u16; 4] = [drive_letter as u16, b':' as u16, b'\\' as u16, 0];
     let mut free_avail: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut total_free: u64 = 0;
     if unsafe {
         GetDiskFreeSpaceExW(
-            ROOT.as_ptr(),
+            root.as_ptr(),
             &mut free_avail,
             &mut total_bytes,
             &mut total_free,
@@ -789,7 +831,7 @@ fn query_disk_stats_live() -> Option<Value> {
     let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let used_gb = total_bytes.saturating_sub(total_free) as f64 / (1024.0 * 1024.0 * 1024.0);
     Some(json!({
-        "drive": "C:",
+        "drive": format!("{drive_letter}:"),
         "used_gb": (used_gb * 10.0).round() / 10.0,
         "total_gb": (total_gb * 10.0).round() / 10.0
     }))
@@ -842,47 +884,66 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     unsafe extern "system" {
         fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    struct LibGuard(*mut c_void);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FreeLibrary(self.0); }
+            }
+        }
     }
 
     static NVML: OnceLock<Option<NvmlApi>> = OnceLock::new();
     let api = NVML
         .get_or_init(|| unsafe {
-            let mut h = LoadLibraryA(b"nvml.dll\0".as_ptr());
+            // DLL hijacking önlemi: yalnızca mutlak sistem yollarını dene.
+            let mut h = LoadLibraryA(c"C:\\Windows\\System32\\nvml.dll".as_ptr() as *const u8);
             if h.is_null() {
                 h = LoadLibraryA(
-                    b"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll\0".as_ptr(),
+                    c"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll".as_ptr() as *const u8,
                 );
             }
             if h.is_null() {
                 return None;
             }
-            let sym = |name: &[u8]| -> Option<*mut c_void> {
-                let p = GetProcAddress(h, name.as_ptr());
+            let guard = LibGuard(h);
+            let sym = |name: &std::ffi::CStr| -> Option<*mut c_void> {
+                let p = GetProcAddress(h, name.as_ptr() as *const u8);
                 if p.is_null() { None } else { Some(p) }
             };
-            let init: NvmlInitV2 = std::mem::transmute(sym(b"nvmlInit_v2\0")?);
+            let init: NvmlInitV2 =
+                std::mem::transmute::<*mut c_void, NvmlInitV2>(sym(c"nvmlInit_v2")?);
             if init() != 0 {
                 return None;
             }
             let get_handle: NvmlDeviceGetHandleByIndexV2 =
-                std::mem::transmute(sym(b"nvmlDeviceGetHandleByIndex_v2\0")?);
+                std::mem::transmute::<*mut c_void, NvmlDeviceGetHandleByIndexV2>(sym(c"nvmlDeviceGetHandleByIndex_v2")?);
             let mut dev: *mut c_void = std::ptr::null_mut();
             if get_handle(0, &mut dev) != 0 || dev.is_null() {
                 return None;
             }
-            Some(NvmlApi {
+            let out = NvmlApi {
                 device: dev as usize,
-                get_name: std::mem::transmute(sym(b"nvmlDeviceGetName\0")?),
-                get_memory: std::mem::transmute(sym(b"nvmlDeviceGetMemoryInfo\0")?),
-                get_util: std::mem::transmute(sym(b"nvmlDeviceGetUtilizationRates\0")?),
-                get_enc_util: sym(b"nvmlDeviceGetEncoderUtilization\0")
-                    .map(|p| std::mem::transmute(p)),
-                get_dec_util: sym(b"nvmlDeviceGetDecoderUtilization\0")
-                    .map(|p| std::mem::transmute(p)),
-                get_temp: sym(b"nvmlDeviceGetTemperature\0").map(|p| std::mem::transmute(p)),
-                get_power: sym(b"nvmlDeviceGetPowerUsage\0").map(|p| std::mem::transmute(p)),
-                get_clock: sym(b"nvmlDeviceGetClockInfo\0").map(|p| std::mem::transmute(p)),
-            })
+                get_name: std::mem::transmute::<*mut c_void, NvmlDeviceGetName>(sym(c"nvmlDeviceGetName")?),
+                get_memory: std::mem::transmute::<*mut c_void, NvmlDeviceGetMemoryInfo>(sym(c"nvmlDeviceGetMemoryInfo")?),
+                get_util: std::mem::transmute::<*mut c_void, NvmlDeviceGetUtilizationRates>(sym(c"nvmlDeviceGetUtilizationRates")?),
+                get_enc_util: sym(c"nvmlDeviceGetEncoderUtilization")
+                    .map(|p| std::mem::transmute::<*mut c_void, NvmlDeviceGetEngineUtil>(p)),
+                get_dec_util: sym(c"nvmlDeviceGetDecoderUtilization")
+                    .map(|p| std::mem::transmute::<*mut c_void, NvmlDeviceGetEngineUtil>(p)),
+                get_temp: sym(c"nvmlDeviceGetTemperature")
+                    .map(|p| std::mem::transmute::<*mut c_void, NvmlDeviceGetTemperature>(p)),
+                get_power: sym(c"nvmlDeviceGetPowerUsage")
+                    .map(|p| std::mem::transmute::<*mut c_void, NvmlDeviceGetPowerUsage>(p)),
+                get_clock: sym(c"nvmlDeviceGetClockInfo")
+                    .map(|p| std::mem::transmute::<*mut c_void, NvmlDeviceGetClockInfo>(p)),
+            };
+            // Başarılı başlatma sonrası kütüphane süreç ömrünce bellekte kalır.
+            std::mem::forget(guard);
+            Some(out)
         })
         .as_ref()?;
 
@@ -925,7 +986,17 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     let overall_gpu_util = if nvml_util > 0.0 {
         nvml_util
     } else {
-        query_wmi_gpu_engine_util().unwrap_or(0.0).max(nvml_util)
+        // Ağır WMI GPUEngine sorgusunu en fazla 5 saniyede bir çalıştır
+        static LAST_WMI_GPU: OnceLock<Mutex<(std::time::Instant, f64)>> = OnceLock::new();
+        let cell = LAST_WMI_GPU.get_or_init(|| {
+            Mutex::new((std::time::Instant::now() - Duration::from_secs(10), 0.0))
+        });
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.elapsed() >= Duration::from_secs(5) {
+            g.1 = query_wmi_gpu_engine_util().unwrap_or(0.0);
+            g.0 = std::time::Instant::now();
+        }
+        g.1.max(nvml_util)
     };
 
     let mut temp_c: u32 = 0;
@@ -958,9 +1029,16 @@ fn query_gpu_stats_nvml() -> Option<Value> {
 }
 
 fn query_gpu_stats_live() -> Option<Value> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
+
     #[cfg(windows)]
     if let Some(nvml_gpu) = query_gpu_stats_nvml() {
         return Some(nvml_gpu);
+    }
+
+    if NVIDIA_SMI_MISSING.load(Ordering::Relaxed) {
+        return None;
     }
 
     #[cfg(windows)]
@@ -972,27 +1050,33 @@ fn query_gpu_stats_live() -> Option<Value> {
     ]);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    cmd.output().ok().and_then(|out| {
-        if !out.status.success() {
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            NVIDIA_SMI_MISSING.store(true, Ordering::Relaxed);
             return None;
         }
-        let s = String::from_utf8_lossy(&out.stdout);
-        let line = s.lines().find(|l| !l.trim().is_empty())?;
-        let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
-        if parts.len() < 8 {
-            return None;
-        }
-        Some(json!({
-            "name": parts[0],
-            "vram_used_mb": parts[1].parse::<f64>().unwrap_or(0.0),
-            "vram_total_mb": parts[2].parse::<f64>().unwrap_or(0.0),
-            "util_pct": parts[3].parse::<f64>().unwrap_or(0.0),
-            "mem_util_pct": parts[4].parse::<f64>().unwrap_or(0.0),
-            "temp_c": parts[5].parse::<f64>().unwrap_or(0.0),
-            "power_w": parts[6].parse::<f64>().unwrap_or(0.0),
-            "clock_mhz": parts[7].parse::<f64>().unwrap_or(0.0)
-        }))
-    })
+        Err(_) => return None,
+    };
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let line = s.lines().find(|l| !l.trim().is_empty())?;
+    let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
+    if parts.len() < 8 {
+        return None;
+    }
+    Some(json!({
+        "name": parts[0],
+        "vram_used_mb": parts[1].parse::<f64>().unwrap_or(0.0),
+        "vram_total_mb": parts[2].parse::<f64>().unwrap_or(0.0),
+        "util_pct": parts[3].parse::<f64>().unwrap_or(0.0),
+        "mem_util_pct": parts[4].parse::<f64>().unwrap_or(0.0),
+        "temp_c": parts[5].parse::<f64>().unwrap_or(0.0),
+        "power_w": parts[6].parse::<f64>().unwrap_or(0.0),
+        "clock_mhz": parts[7].parse::<f64>().unwrap_or(0.0)
+    }))
 }
 
 #[cfg(test)]

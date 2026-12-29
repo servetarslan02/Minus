@@ -46,8 +46,32 @@
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             if len > max_bytes {
                 let dst = logs_dir.join(format!("{name}.1"));
-                let _ = fs::remove_file(&dst);
-                if fs::rename(&path, &dst).is_ok() {
+                let tmp_dst = logs_dir.join(format!("{name}.1.tmp"));
+                let _ = fs::remove_file(&tmp_dst);
+                // Önce geçici hedefe taşı; başarısız olursa (Windows açık dosya kilidi) mevcut .1 yedeğini silmeden kopyala+sıfırla dene.
+                let rotated_ok = if fs::rename(&path, &tmp_dst).is_ok() {
+                    let _ = fs::remove_file(&dst);
+                    if fs::rename(&tmp_dst, &dst).is_ok() {
+                        true
+                    } else {
+                        // Geri al
+                        let _ = fs::rename(&tmp_dst, &path);
+                        false
+                    }
+                } else if fs::copy(&path, &tmp_dst).is_ok() {
+                    let _ = fs::remove_file(&dst);
+                    if fs::rename(&tmp_dst, &dst).is_ok() {
+                        let _ = OpenOptions::new().write(true).truncate(true).open(&path);
+                        true
+                    } else {
+                        let _ = fs::remove_file(&tmp_dst);
+                        false
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_dst);
+                    false
+                };
+                if rotated_ok {
                     rotated.push(name.to_string());
                 }
             }

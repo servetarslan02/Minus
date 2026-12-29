@@ -14,13 +14,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-static AUDIO_START_LOCK: Mutex<()> = Mutex::new(());
+static WHISPER_START_LOCK: Mutex<()> = Mutex::new(());
+static TTS_START_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 pub const DEFAULT_WHISPER_PORT: u16 = 18082;
 pub const DEFAULT_AUDIO_TTS_PORT: u16 = 18083;
+pub const MAX_UNPUNCTUATED_CHARS: usize = 400;
 
 fn read_log_tail(path: &Path, max_chars: usize) -> String {
     const MAX_READ_BYTES: u64 = 8192;
@@ -63,8 +65,8 @@ fn verify_spawned_server(
 ) -> Value {
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        minus_core::invalidate_port_cache(port);
         if port_open(port) {
-            minus_core::invalidate_port_cache(port);
             let pid = supervisor.register_child(supervisor_name, child, true);
             return json!({
                 "ok": true,
@@ -132,6 +134,69 @@ fn find_default_whisper_model(paths: &AppPaths) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub fn validate_audio_family(raw: &str) -> Result<String, String> {
+    let fam = raw.trim();
+    if fam.is_empty() {
+        return Err("Audio.cpp için 'family' parametresi boş olamaz.".into());
+    }
+    if fam.starts_with('-') || fam.len() > 32 || !fam.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("Geçersiz Audio.cpp 'family' parametresi (yalnızca harf, rakam, '_' ve '-' kabul edilir).".into());
+    }
+    Ok(fam.to_string())
+}
+
+pub fn validate_audio_file_path(
+    raw: &str,
+    paths: &AppPaths,
+    allowed_exts: &[&str],
+    label: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+        return Err(format!("Geçersiz {label} yolu."));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(format!("{label} için ağ/UNC yollarına izin verilmez."));
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("{label} yolunda üst dizin ('..') kullanımına izin verilmez."));
+    }
+    let ext_ok = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| allowed_exts.iter().any(|a| e.eq_ignore_ascii_case(a)))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err(format!("{label} için izin verilmeyen dosya uzantısı."));
+    }
+    let mut roots: Vec<PathBuf> = vec![paths.data_dir.clone()];
+    if let Some(p) = paths.whisper_server_exe.parent() {
+        roots.push(p.to_path_buf());
+    }
+    if let Some(p) = paths.audio_server_exe.parent() {
+        roots.push(p.to_path_buf());
+    }
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        paths.data_dir.join(&candidate)
+    };
+    let canon = fs::canonicalize(&resolved).map_err(|_| format!("{label} bulunamadı veya erişilemiyor."))?;
+    if !canon.is_file() {
+        return Err(format!("{label} geçerli bir dosya değil."));
+    }
+    let inside_allowed = roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|r| canon.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if !inside_allowed {
+        return Err(format!("{label} yalnızca Minus veri/model veya uygulama dizini altından yüklenebilir."));
+    }
+    Ok(canon)
+}
+
 pub fn start_whisper_server(
     paths: &AppPaths,
     supervisor: &Arc<ProcessSupervisor>,
@@ -141,7 +206,8 @@ pub fn start_whisper_server(
     if port == 0 {
         return json!({ "ok": false, "error": "Geçersiz Whisper portu (0)." });
     }
-    let _guard = AUDIO_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WHISPER_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    minus_core::invalidate_port_cache(port);
     if port_open(port) {
         return json!({ "ok": true, "already_running": true, "port_ready": true, "port": port });
     }
@@ -152,14 +218,10 @@ pub fn start_whisper_server(
         });
     }
     let resolved_model = if let Some(m) = model_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(m);
-        if !p.is_file() {
-            return json!({
-                "ok": false,
-                "error": format!("Whisper model dosyası bulunamadı: {m}")
-            });
+        match validate_audio_file_path(m, paths, &["bin", "gguf", "onnx"], "Whisper model dosyası") {
+            Ok(p) => p,
+            Err(err) => return json!({ "ok": false, "error": err }),
         }
-        p
     } else if let Some(found) = find_default_whisper_model(paths) {
         found
     } else {
@@ -223,7 +285,8 @@ pub fn start_audio_tts_server_with_opts(
     if port == 0 {
         return json!({ "ok": false, "error": "Geçersiz Audio.cpp TTS portu (0)." });
     }
-    let _guard = AUDIO_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TTS_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    minus_core::invalidate_port_cache(port);
     if port_open(port) {
         return json!({ "ok": true, "already_running": true, "port_ready": true, "port": port });
     }
@@ -236,32 +299,25 @@ pub fn start_audio_tts_server_with_opts(
 
     let mut extra_args: Vec<String> = Vec::new();
     if let Some(cfg) = config_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if !Path::new(cfg).is_file() {
-            return json!({
-                "ok": false,
-                "error": format!("Audio.cpp config dosyası bulunamadı: {cfg}")
-            });
-        }
+        let valid_cfg = match validate_audio_file_path(cfg, paths, &["json", "yaml", "yml", "toml"], "Audio.cpp config dosyası") {
+            Ok(p) => p,
+            Err(err) => return json!({ "ok": false, "error": err }),
+        };
         extra_args.push("--config".into());
-        extra_args.push(cfg.into());
+        extra_args.push(valid_cfg.to_string_lossy().to_string());
     } else if let Some(m) = model_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if !Path::new(m).is_file() {
-            return json!({
-                "ok": false,
-                "error": format!("Audio.cpp model dosyası bulunamadı: {m}")
-            });
-        }
-        let fam = family.map(str::trim).unwrap_or("");
-        if fam.is_empty() {
-            return json!({
-                "ok": false,
-                "error": "Audio.cpp için 'model_path' ile birlikte 'family' parametresi gereklidir."
-            });
-        }
+        let valid_model = match validate_audio_file_path(m, paths, &["bin", "gguf", "onnx"], "Audio.cpp model dosyası") {
+            Ok(p) => p,
+            Err(err) => return json!({ "ok": false, "error": err }),
+        };
+        let fam = match validate_audio_family(family.unwrap_or("")) {
+            Ok(f) => f,
+            Err(err) => return json!({ "ok": false, "error": err }),
+        };
         extra_args.push("--model".into());
-        extra_args.push(m.into());
+        extra_args.push(valid_model.to_string_lossy().to_string());
         extra_args.push("--family".into());
-        extra_args.push(fam.into());
+        extra_args.push(fam);
     } else if use_ui {
         extra_args.push("--ui".into());
     } else {
@@ -361,10 +417,18 @@ impl SentenceStreamBuffer {
     fn find_sentence_boundary(&self) -> Option<usize> {
         let bytes = self.buf.as_bytes();
         let mut char_count = 0usize;
+        let mut last_ws_end: Option<usize> = None;
+        let mut max_char_byte_end: Option<usize> = None;
         for (i, ch) in self.buf.char_indices() {
             char_count += 1;
+            let end = i + ch.len_utf8();
+            if ch.is_whitespace() && char_count <= MAX_UNPUNCTUATED_CHARS {
+                last_ws_end = Some(end);
+            }
+            if char_count == MAX_UNPUNCTUATED_CHARS {
+                max_char_byte_end = Some(end);
+            }
             if matches!(ch, '.' | '!' | '?' | '\n') {
-                let end = i + ch.len_utf8();
                 let followed_by_space = if ch == '\n' {
                     true
                 } else if end < bytes.len() {
@@ -389,6 +453,9 @@ impl SentenceStreamBuffer {
                     return Some(end);
                 }
             }
+        }
+        if char_count >= MAX_UNPUNCTUATED_CHARS {
+            return last_ws_end.or(max_char_byte_end);
         }
         None
     }
@@ -446,5 +513,55 @@ mod tests {
         let sup = Arc::new(ProcessSupervisor::new());
         assert_eq!(start_whisper_server(&paths, &sup, None, 0)["ok"], json!(false));
         assert_eq!(start_audio_tts_server(&paths, &sup, 0)["ok"], json!(false));
+    }
+
+    #[test]
+    fn validate_audio_family_rejects_flags_and_accepts_clean_names() {
+        assert_eq!(validate_audio_family("kokoro_v1").unwrap(), "kokoro_v1");
+        assert_eq!(validate_audio_family("orpheus-3b").unwrap(), "orpheus-3b");
+        assert!(validate_audio_family("").is_err());
+        assert!(validate_audio_family("--host").is_err());
+        assert!(validate_audio_family("kokoro --port 9999").is_err());
+        assert!(validate_audio_family(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn validate_audio_file_path_blocks_traversal_unc_flags_and_bad_ext() {
+        let paths = AppPaths::from_env();
+        assert!(validate_audio_file_path("", &paths, &["bin"], "model").is_err());
+        assert!(validate_audio_file_path("-m", &paths, &["bin"], "model").is_err());
+        assert!(validate_audio_file_path(r"\\evil\share\m.bin", &paths, &["bin"], "model").is_err());
+        assert!(validate_audio_file_path(r"..\secret.bin", &paths, &["bin"], "model").is_err());
+
+        // İzinli kök (data_dir/models) altında geçerli .bin kabul, .exe reddedilmeli
+        let test_dir = paths.data_dir.join("models");
+        let _ = fs::create_dir_all(&test_dir);
+        let ok_file = test_dir.join(format!("_minus_audio_test_{}.bin", std::process::id()));
+        let bad_ext = test_dir.join(format!("_minus_audio_test_{}.exe", std::process::id()));
+        let _ = fs::write(&ok_file, b"test");
+        let _ = fs::write(&bad_ext, b"test");
+
+        assert!(validate_audio_file_path(ok_file.to_str().unwrap(), &paths, &["bin", "gguf"], "model").is_ok());
+        assert!(validate_audio_file_path(bad_ext.to_str().unwrap(), &paths, &["bin", "gguf"], "model").is_err());
+
+        // İzinli kök dışındaki dosya reddedilmeli
+        let outside = std::env::temp_dir().join(format!("_minus_audio_outside_{}.bin", std::process::id()));
+        let _ = fs::write(&outside, b"test");
+        assert!(validate_audio_file_path(outside.to_str().unwrap(), &paths, &["bin", "gguf"], "model").is_err());
+
+        let _ = fs::remove_file(&ok_file);
+        let _ = fs::remove_file(&bad_ext);
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn sentence_stream_buffer_bounds_long_unpunctuated_text() {
+        let mut b = SentenceStreamBuffer::default();
+        let long_text = "kelime ".repeat(90); // 630 karakter, noktalama yok
+        let chunks = b.push(&long_text);
+        assert!(!chunks.is_empty(), "Uzun noktalıksız metin parçalanmalı");
+        assert!(chunks.iter().all(|c| c.chars().count() <= MAX_UNPUNCTUATED_CHARS));
+        let rem = b.flush();
+        assert!(rem.is_some());
     }
 }

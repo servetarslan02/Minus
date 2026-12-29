@@ -1,6 +1,6 @@
 use super::{
-    extract_first_balanced_object, find_code_spans, in_any_span, repair_relaxed_json,
-    HealedToolCall,
+    extract_first_balanced_object, find_code_spans, find_think_spans, in_any_span,
+    repair_relaxed_json, HealedToolCall,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -51,7 +51,8 @@ fn parse_xml_function_call(snippet: &str) -> Option<HealedToolCall> {
 /// - `<function=...>...</function>` XML parametre formatı
 /// - Gemma `call:name{...}` formatı
 pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
-    let spans = find_code_spans(text);
+    let mut spans = find_code_spans(text);
+    spans.extend(find_think_spans(text));
     let mut out = Vec::new();
 
     // 1) <tool_call> ... (</tool_call> opsiyonel)

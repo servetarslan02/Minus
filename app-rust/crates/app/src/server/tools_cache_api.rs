@@ -354,6 +354,61 @@ pub(super) fn invalidate_agent_tool_cache_on_write(state: &AppState, name: &str,
     }
 }
 
+/// HTTP MCP sunucusuna yönlendirmesiz (anti-SSRF), boyut-tavanlı (4 MB) JSON-RPC POST isteği atar.
+pub(super) async fn post_mcp_json_bounded(
+    _http: &reqwest::Client,
+    url: &str,
+    rpc: &Value,
+    timeout_secs: u64,
+    label: &str,
+) -> Result<Value, String> {
+    const MAX_HTTP_MCP_RESP_BYTES: usize = 4 * 1024 * 1024;
+    if (!url.starts_with("http://") && !url.starts_with("https://")) || url.contains('@') {
+        return Err(format!("HTTP MCP ({label}) geçersiz URL şeması."));
+    }
+    let low = url.to_ascii_lowercase();
+    if low.contains("169.254.169.254") || low.contains("metadata.google.internal") {
+        return Err(format!("HTTP MCP ({label}) bulut metadata adresine erişim engellendi."));
+    }
+    static NO_REDIRECT_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = NO_REDIRECT_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    let mut resp = client
+        .post(url)
+        .json(rpc)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .map_err(|e| format!("HTTP MCP ({label}) bağlantı hatası: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!("HTTP MCP ({label}) HTTP yönlendirmesi ({}) güvenlik nedeniyle engellendi.", resp.status()));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("HTTP MCP ({label}) HTTP {} hatası döndürdü.", resp.status()));
+    }
+    if let Some(len) = resp.content_length()
+        && len > MAX_HTTP_MCP_RESP_BYTES as u64
+    {
+        return Err(format!("HTTP MCP ({label}) yanıtı 4 MB sınırını aşıyor."));
+    }
+    let mut buf = Vec::with_capacity(4096);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("HTTP MCP ({label}) gövde okuma hatası: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_MCP_RESP_BYTES {
+            return Err(format!("HTTP MCP ({label}) yanıtı 4 MB sınırını aşıyor."));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).map_err(|e| format!("HTTP MCP ({label}) JSON hatası: {e}"))
+}
+
 pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> String {
     if server.is_empty() {
         let configured: Vec<Value> = load_mcps(state).into_iter().filter(mcp_is_enabled).collect();
@@ -385,19 +440,9 @@ pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> Str
         let url = mcp_cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !url.is_empty() {
             let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
-            return match state
-                .http
-                .post(&url)
-                .json(&rpc)
-                .timeout(Duration::from_secs(20))
-                .send()
-                .await
-            {
-                Ok(r) => match r.json::<Value>().await {
-                    Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
-                    Err(e) => format!("HTTP MCP ({server}) JSON hatası: {e}"),
-                },
-                Err(e) => format!("HTTP MCP ({server}) bağlantı hatası: {e}"),
+            return match post_mcp_json_bounded(&state.http, &url, &rpc, 20, server).await {
+                Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
+                Err(e) => e,
             };
         }
         let cmd = mcp_cfg.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -432,23 +477,116 @@ pub(super) async fn list_mcp_server_tools(state: &AppState, server: &str) -> Str
     format!("Hata: '{server}' adlı MCP sunucusu bulunamadı.")
 }
 
-pub(super) async fn api_mcp_call(Json(body): Json<Value>) -> Response {
-    let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+pub(super) async fn api_mcp_call(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let ns = body
+        .get("ns")
+        .or_else(|| body.get("server"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let tool = body.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if command.is_empty() || tool.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "command ve tool gerekli" }))).into_response();
+    if ns.is_empty() || tool.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "ns (veya server) ve tool gerekli" })),
+        )
+            .into_response();
     }
-    let args_vec: Vec<String> = body
-        .get("args")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let tool_args = body.get("tool_args").cloned().unwrap_or(json!({}));
-    let ns = body.get("ns").and_then(|v| v.as_str()).unwrap_or("external").to_string();
+    // Güvenlik (P0-1): Yalnızca mcps.json veya mcp_servers.db içinde kayıtlı ve etkin sunucular çağrılabilir;
+    // istemciden gelen keyfi 'command' asla doğrudan çalıştırılmaz.
+    let configured = load_mcps(&state);
+    let Some(mcp_cfg) = configured
+        .iter()
+        .find(|m| m.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&ns)))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("'{ns}' adlı kayıtlı MCP sunucusu bulunamadı.") })),
+        )
+            .into_response();
+    };
+    if !mcp_is_enabled(mcp_cfg) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": format!("'{ns}' MCP sunucusu devre dışı (enable: false).") })),
+        )
+            .into_response();
+    }
+    let reg_cmd = mcp_cfg.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let reg_url = mcp_cfg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if let Some(req_cmd) = body.get("command").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+        && req_cmd != reg_cmd
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": format!("'{ns}' için belirtilen command kayıtlı profille eşleşmiyor.") })),
+        )
+            .into_response();
+    }
+    let approved = body.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
+    let declared_ro = body.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false);
+    let perm_mode = match mcp_cfg
+        .get("permission_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ask_before_changes")
+    {
+        "always_allow" => minus_mcp_server::McpPermissionMode::AlwaysAllow,
+        "always_ask" => minus_mcp_server::McpPermissionMode::AlwaysAsk,
+        _ => minus_mcp_server::McpPermissionMode::AskBeforeChanges,
+    };
+    if !approved && minus_mcp_server::requires_user_approval(perm_mode, &tool, declared_ro) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "approval_required": true,
+                "tool": tool,
+                "ns": ns,
+                "error": format!("ONAY GEREKLİ: '{ns}.{tool}' aracı izin matrisi gereği kullanıcı onayı gerektiriyor.")
+            })),
+        )
+            .into_response();
+    }
+    let mut tool_args = body
+        .get("tool_args")
+        .or_else(|| body.get("arguments"))
+        .cloned()
+        .unwrap_or(json!({}));
+    if let Some(obj) = tool_args.as_object_mut() {
+        obj.retain(|k, _| !k.starts_with('_'));
+    }
+    if !reg_url.is_empty() {
+        let rpc_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": tool_args }
+        });
+        return match post_mcp_json_bounded(&state.http, &reg_url, &rpc_req, 30, &ns).await {
+            Ok(val) => {
+                if let Some(err) = val.get("error") {
+                    (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("MCP ({ns}) hatası: {err}") }))).into_response()
+                } else {
+                    let res = val.get("result").cloned().unwrap_or(val);
+                    Json(json!({ "ok": true, "tool": tool, "result": res })).into_response()
+                }
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
+        };
+    }
+    if reg_cmd.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("'{ns}' MCP kaydında command veya url tanımlı değil.") })),
+        )
+            .into_response();
+    }
+    let args_vec = extract_mcp_args(mcp_cfg);
     let tool_bg = tool.clone();
     let call_res = tokio::task::spawn_blocking(move || {
         let arg_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
-        mcp_client::call_tool_pooled(&ns, &command, &arg_refs, &tool_bg, tool_args)
+        mcp_client::call_tool_pooled(&ns, &reg_cmd, &arg_refs, &tool_bg, tool_args)
     })
     .await
     .unwrap_or_else(|e| Err(format!("MCP çağrı görev hatası: {e}")));

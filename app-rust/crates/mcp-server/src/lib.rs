@@ -5,7 +5,7 @@
 //! - Çoklu-IDE MCP yapılandırma içe aktarıcı (`claude mcp add ...` veya JSON)
 
 pub mod importer;
-pub use importer::{import_mcp_config, run_mcp_stdio_loop};
+pub use importer::{has_control_chars, import_mcp_config, is_valid_mcp_server_name, run_mcp_stdio_loop, run_mcp_stdio_loop_full};
 
 use minus_memory::{
     build_session_start_context, list_notes, list_skills,
@@ -26,10 +26,16 @@ pub enum McpPermissionMode {
 
 const DESTRUCTIVE_PREFIXES: &[&str] = &[
     "send_", "create_", "delete_", "remove_", "write_", "update_", "exec_", "run_", "post_",
+    "modify_", "patch_", "put_", "set_", "upload_", "install_", "uninstall_", "reset_",
+    "truncate_", "execute_", "evaluate_", "deploy_", "merge_", "navigate_", "submit_",
+    "fill_", "press_", "close_",
 ];
 
 const DESTRUCTIVE_TOKENS: &[&str] = &[
-    "delete", "remove", "write", "exec", "run", "eval", "push", "drop", "click", "type", "kill", "shell", "send", "post",
+    "delete", "remove", "write", "exec", "execute", "run", "eval", "evaluate", "push",
+    "drop", "click", "type", "kill", "shell", "send", "post", "modify", "patch", "put",
+    "set", "upload", "install", "uninstall", "format", "reset", "truncate", "rm", "mv",
+    "navigate", "submit", "fill", "press", "deploy", "merge", "close",
 ];
 
 /// Yıkıcı ön ekli veya yıkıcı fiil içeren araçlar `readOnly: true` olarak beyan edilse bile onay gerektirir.
@@ -50,7 +56,27 @@ pub fn requires_user_approval(
     }
 }
 
+/// Hassas ortam değişkeni adlarını (API anahtarı, token, parola, sır) tespit eder.
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    [
+        "API_KEY",
+        "APIKEY",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "AUTH_KEY",
+        "BEARER",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|needle| up.contains(needle))
+}
+
 /// `${NAME}`, `${NAME:-default}` ve `${env:NAME}` kalıplarını çözümler.
+/// Güvenlik: hassas ortam değişkenleri (API anahtarı, token, sır vb.) düz metin olarak açılmaz.
 pub fn expand_env_placeholders(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -62,10 +88,21 @@ pub fn expand_env_placeholders(input: &str) -> String {
             return out;
         };
         let expr = &after[..end];
+        let raw_placeholder = &rest[start..start + 2 + end + 1];
         let val = if let Some(name) = expr.strip_prefix("env:") {
-            env::var(name).unwrap_or_default()
+            if is_sensitive_env_key(name) {
+                raw_placeholder.to_string()
+            } else {
+                env::var(name).unwrap_or_default()
+            }
         } else if let Some((name, def)) = expr.split_once(":-") {
-            env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| def.to_string())
+            if is_sensitive_env_key(name) {
+                raw_placeholder.to_string()
+            } else {
+                env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| def.to_string())
+            }
+        } else if is_sensitive_env_key(expr) {
+            raw_placeholder.to_string()
         } else {
             env::var(expr).unwrap_or_default()
         };
@@ -112,8 +149,30 @@ pub fn handle_mcp_jsonrpc_full(
     skills_dir: &Path,
     rag: &RagStore,
 ) -> Value {
-    let id = req.get("id").cloned().unwrap_or(json!(1));
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if !req.is_object() {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Geçersiz JSON-RPC isteği (nesne bekleniyor)." }
+        });
+    }
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    if let Some(ver) = req.get("jsonrpc").and_then(|v| v.as_str())
+        && ver != "2.0"
+    {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32600, "message": format!("Desteklenmeyen jsonrpc sürümü: {ver}") }
+        });
+    }
+    let Some(method) = req.get("method").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32600, "message": "Eksik veya geçersiz 'method' alanı." }
+        });
+    };
 
     match method {
         "initialize" => json!({
@@ -380,9 +439,12 @@ pub fn handle_mcp_jsonrpc_full(
                     }
                 }
                 "memory_add" => {
+                    const MAX_MCP_MEMORY_CHARS: usize = 32_000;
                     let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
                     if content.is_empty() {
                         json!({ "error": "content gerekli" })
+                    } else if content.chars().count() > MAX_MCP_MEMORY_CHARS {
+                        json!({ "error": format!("content en fazla {MAX_MCP_MEMORY_CHARS} karakter olabilir") })
                     } else {
                         let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
                         let keywords = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");

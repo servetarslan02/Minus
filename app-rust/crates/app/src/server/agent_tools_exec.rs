@@ -418,22 +418,34 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             }
             let dir = state.paths.skills_dir.join(&slug);
             let md_path = dir.join("SKILL.md");
-            let next_ver = if let Ok(existing) = fs::read_to_string(&md_path) {
-                let mut cur_minor = 0u32;
-                for line in existing.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("version:") {
-                        let v_str = rest.trim().trim_matches('"').trim_matches('\'');
-                        if let Some((_, m)) = v_str.split_once('.') {
-                            cur_minor = m.parse::<u32>().unwrap_or(0);
+            let extract_ver = |src: &str| -> Option<(u32, u32)> {
+                let trimmed = src.trim_start_matches('\u{feff}');
+                let rest = trimmed.strip_prefix("---")?;
+                let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
+                let end = rest.find("\n---").or_else(|| rest.find("\r\n---"))?;
+                for line in rest[..end].lines() {
+                    if let Some(v) = line.trim().strip_prefix("version:") {
+                        let v_str = v.trim().trim_matches('"').trim_matches('\'');
+                        if let Some((maj, min)) = v_str.split_once('.')
+                            && let (Ok(maj_n), Ok(min_n)) = (maj.parse::<u32>(), min.parse::<u32>())
+                        {
+                            return Some((maj_n, min_n));
                         }
                     }
                 }
-                format!("1.{}", cur_minor + 1)
+                None
+            };
+            let next_ver = if let Ok(existing) = fs::read_to_string(&md_path) {
+                let (maj, min) = extract_ver(&existing).unwrap_or((1, 0));
+                format!("{maj}.{}", min.saturating_add(1))
             } else {
                 "1.0".to_string()
             };
-            let full_md = if body.starts_with("---") {
-                body.to_string()
+            let (full_md, effective_ver) = if body.starts_with("---") {
+                let body_ver = extract_ver(body)
+                    .map(|(maj, min)| format!("{maj}.{min}"))
+                    .unwrap_or_else(|| next_ver.clone());
+                (body.to_string(), body_ver)
             } else {
                 let clean_desc = if desc.is_empty() {
                     slug.clone()
@@ -441,8 +453,11 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                     desc.replace(['\r', '\n'], " ").trim().to_string()
                 };
                 let quoted_desc = serde_json::to_string(&clean_desc).unwrap_or_else(|_| format!("\"{slug}\""));
-                format!(
-                    "---\nname: {slug}\ndescription: {quoted_desc}\nmetadata:\n  version: \"{next_ver}\"\n---\n\n{body}\n"
+                (
+                    format!(
+                        "---\nname: {slug}\ndescription: {quoted_desc}\nmetadata:\n  version: \"{next_ver}\"\n---\n\n{body}\n"
+                    ),
+                    next_ver,
                 )
             };
             match save_skill(&state.paths.skills_dir, &slug, &full_md) {
@@ -464,7 +479,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                     json!({
                         "ok": true,
                         "skill": slug,
-                        "version": next_ver,
+                        "version": effective_ver,
                         "index_synced": index_synced,
                         "path": md_path.display().to_string()
                     })
@@ -486,6 +501,63 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
             Err(e) => format!("Araç hatası ({other}): {e}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod create_skill_module13_tests {
+    use super::*;
+
+    #[test]
+    fn create_skill_preserves_major_version_and_reports_frontmatter_version() {
+        let tmp = std::env::temp_dir().join(format!("minus_m13_create_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("data").join("beceriler")).unwrap();
+        let mut paths = AppPaths::from_env();
+        paths.root = tmp.clone();
+        paths.data_dir = tmp.join("data");
+        paths.skills_dir = tmp.join("data").join("beceriler");
+        paths.arac_index_db = tmp.join("data").join("arac-index.db");
+        let state = AppState {
+            paths,
+            http: Client::new(),
+            metrics_lock: Mutex::new(()),
+            supervisor: ProcessSupervisor::new(),
+            agent_proc: Mutex::new(None),
+            llama_proc: Mutex::new(None),
+            active_streams: Mutex::new(HashMap::new()),
+            live_metrics: Mutex::new(LiveMetrics::default()),
+        };
+
+        // Mevcut 2.3 becerisi güncellendiğinde 2.4 olmalı (1.4'e düşmemeli)
+        fs::create_dir_all(state.paths.skills_dir.join("ileri-rust")).unwrap();
+        fs::write(
+            state.paths.skills_dir.join("ileri-rust").join("SKILL.md"),
+            "---\nname: ileri-rust\ndescription: \"Eski\"\nmetadata:\n  version: \"2.3\"\n---\n# Eski\n",
+        )
+        .unwrap();
+
+        let out1 = execute_agent_tool(
+            &state,
+            "create_skill",
+            &json!({"name": "İleri Rust", "description": "Güncel rehber", "content": "# Güncel"}),
+        );
+        let v1: Value = serde_json::from_str(&out1.stdout).expect("create_skill JSON dönmeli");
+        assert_eq!(v1["ok"], json!(true));
+        assert_eq!(v1["skill"], json!("ileri-rust"));
+        assert_eq!(v1["version"], json!("2.4"), "Ana sürüm 2 korunmalı");
+
+        // Açık frontmatter ile gelen sürüm yanıt JSON'u ile uyumlu olmalı
+        let custom_md = "---\nname: ileri-rust\ndescription: \"Özel\"\nmetadata:\n  version: \"3.1\"\n---\n# Özel\n";
+        let out2 = execute_agent_tool(
+            &state,
+            "create_skill",
+            &json!({"name": "ileri-rust", "content": custom_md}),
+        );
+        let v2: Value = serde_json::from_str(&out2.stdout).expect("create_skill JSON dönmeli");
+        assert_eq!(v2["version"], json!("3.1"), "Frontmatter sürümü doğru raporlanmalı");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

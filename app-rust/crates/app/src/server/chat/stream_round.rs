@@ -270,7 +270,21 @@ pub(super) async fn run_stream_round(
                             };
                             match item {
                                 Ok(chunk) => {
+                                    const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
                                     raw_buf.extend_from_slice(&chunk);
+                                    if raw_buf.len() > MAX_SSE_LINE_BYTES {
+                                        raw_buf.clear();
+                                        let err_s = "LLM SSE satır tamponu 4 MB üst sınırını aştı".to_string();
+                                        let msg = json!({
+                                            "type": "error",
+                                            "error": err_s
+                                        });
+                                        push(Bytes::from(format!("data: {msg}\n\n")));
+                                        *sent_stopped = true;
+                                        round_error = true;
+                                        round_error_text = Some(err_s);
+                                        break;
+                                    }
                                     while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                                         let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
                                         let line = String::from_utf8_lossy(&line_bytes).trim().to_string();

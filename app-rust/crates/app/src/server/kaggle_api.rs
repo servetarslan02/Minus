@@ -55,6 +55,24 @@ pub(super) fn is_valid_kaggle_kimlik(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+const MAX_KAGGLE_CMD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid = child.id().to_string();
+        let mut tk = StdCommand::new("taskkill");
+        tk.args(["/PID", &pid, "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = tk.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_cmd_with_timeout(
     cmd: &mut StdCommand,
     timeout: Duration,
@@ -68,7 +86,7 @@ fn run_cmd_with_timeout(
         use std::io::Read;
         let mut buf = Vec::new();
         if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+            let _ = r.take(MAX_KAGGLE_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         buf
     });
@@ -76,7 +94,7 @@ fn run_cmd_with_timeout(
         use std::io::Read;
         let mut buf = Vec::new();
         if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
+            let _ = r.take(MAX_KAGGLE_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         buf
     });
@@ -86,15 +104,17 @@ fn run_cmd_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
+                    let _ = stdout_t.join();
+                    let _ = stderr_t.join();
                     return Err(format!("komut {} sn zaman aşımına uğradı", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
+                let _ = stdout_t.join();
+                let _ = stderr_t.join();
                 return Err(e.to_string());
             }
         }
@@ -139,27 +159,101 @@ fn find_python_exe(root_dir: &Path) -> String {
     if venv_py.is_file() {
         return venv_py.to_string_lossy().to_string();
     }
-    let local_py = r"C:\Users\serve\AppData\Local\Python\bin\python.exe";
-    if Path::new(local_py).exists() {
-        return local_py.to_string();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let local_py = PathBuf::from(local_app_data)
+            .join("Python")
+            .join("bin")
+            .join("python.exe");
+        if local_py.is_file() {
+            return local_py.to_string_lossy().to_string();
+        }
     }
     "python".to_string()
 }
 
 fn parse_kaggle_status(raw: &str) -> &'static str {
-    let up = raw.to_ascii_uppercase();
-    if up.contains("COMPLETE") {
-        "COMPLETE"
-    } else if up.contains("RUNNING") {
-        "RUNNING"
-    } else if up.contains("QUEUED") {
-        "QUEUED"
-    } else if up.contains("ERROR") {
-        "ERROR"
-    } else if up.contains("CANCEL") {
-        "CANCELLED"
-    } else {
-        "UNKNOWN"
+    fn match_status_token(tok: &str) -> Option<&'static str> {
+        let cleaned = tok
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+            .to_ascii_uppercase();
+        let leaf = cleaned.rsplit('.').next().unwrap_or(&cleaned);
+        match leaf {
+            "COMPLETE" | "COMPLETED" => Some("COMPLETE"),
+            "RUNNING" => Some("RUNNING"),
+            "QUEUED" | "PENDING" => Some("QUEUED"),
+            "ERROR" | "FAILED" => Some("ERROR"),
+            "CANCEL" | "CANCELLED" | "CANCELED" | "CANCEL_REQUESTED" | "CANCEL_ACKNOWLEDGED" => {
+                Some("CANCELLED")
+            }
+            _ => None,
+        }
+    }
+
+    // Önce 'has status "..."' (resmi Kaggle CLI formatı) aranır
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if let Some(idx) = low.find("has status") {
+            let rest = &trimmed[idx + "has status".len()..];
+            for part in rest.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',') {
+                if let Some(st) = match_status_token(part) {
+                    return st;
+                }
+            }
+        }
+        if let Some(st) = match_status_token(trimmed) {
+            return st;
+        }
+        // KernelWorkerStatus.COMPLETE gibi nitelikli belirteçler
+        for part in trimmed.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',') {
+            let up = part.to_ascii_uppercase();
+            if (up.contains("STATUS.") || up.starts_with("KERNELWORKERSTATUS."))
+                && let Some(st) = match_status_token(part)
+            {
+                return st;
+            }
+        }
+    }
+    "UNKNOWN"
+}
+
+struct KaggleKindGuard {
+    key: String,
+}
+
+fn kaggle_inflight_kinds() -> &'static Mutex<std::collections::HashSet<String>> {
+    static INFLIGHT: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+impl KaggleKindGuard {
+    fn try_acquire(key: &str) -> Option<Self> {
+        let norm = key.replace('/', "\\").to_ascii_lowercase();
+        let mut set = kaggle_inflight_kinds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.insert(norm.clone()) {
+            Some(Self { key: norm })
+        } else {
+            None
+        }
+    }
+
+    fn try_acquire_path(path: &Path) -> Option<Self> {
+        Self::try_acquire(&path.to_string_lossy())
+    }
+}
+
+impl Drop for KaggleKindGuard {
+    fn drop(&mut self) {
+        let mut set = kaggle_inflight_kinds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
     }
 }
 
@@ -399,9 +493,17 @@ pub(super) async fn api_kaggle_resume(
         .and_then(|v| v.get("kimlik").and_then(|x| x.as_str()).map(|x| x.to_string()))
         .unwrap_or_default();
 
+    let Some(kind_guard) = KaggleKindGuard::try_acquire_path(&pending_file) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Bu Kaggle üretim türü şu an zaten işleniyor." })),
+        )
+            .into_response();
+    };
     let root_dir = state.paths.root.clone();
     let kind_owned = kind.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _guard = kind_guard;
         if is_valid_kaggle_kimlik(&kimlik) {
             let mut st_cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
             if let Ok(out) = run_cmd_with_timeout(&mut st_cmd, Duration::from_secs(25)) {
@@ -501,10 +603,34 @@ fn mark_job_notified(path: &Path, v: &mut Value) -> bool {
     false
 }
 
+#[cfg(test)]
 fn collect_kaggle_startup_notifications_with<FStatus, FDownload>(
     pending_dir: &Path,
     session_db: &Path,
     now_secs: f64,
+    check_status: FStatus,
+    run_download: FDownload,
+) -> Vec<(String, String)>
+where
+    FStatus: FnMut(&str) -> String,
+    FDownload: FnMut(&str) -> (bool, String),
+{
+    let empty = std::collections::HashSet::new();
+    collect_kaggle_startup_notifications_filtered(
+        pending_dir,
+        session_db,
+        now_secs,
+        &empty,
+        check_status,
+        run_download,
+    )
+}
+
+fn collect_kaggle_startup_notifications_filtered<FStatus, FDownload>(
+    pending_dir: &Path,
+    session_db: &Path,
+    now_secs: f64,
+    busy_sessions: &std::collections::HashSet<String>,
     mut check_status: FStatus,
     mut run_download: FDownload,
 ) -> Vec<(String, String)>
@@ -532,6 +658,9 @@ where
         if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
             continue;
         }
+        let Some(_kind_guard) = KaggleKindGuard::try_acquire_path(&path) else {
+            continue;
+        };
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -575,6 +704,13 @@ where
 
         let sid_opt =
             resolve_kaggle_session_id(&v).filter(|sid| session_exists_in_db(session_db, sid));
+
+        // Oturum şu an aktif akıştaysa bildirimi kaybetmemek için bir sonraki döngüye bırak
+        if let Some(ref sid) = sid_opt
+            && busy_sessions.contains(sid)
+        {
+            continue;
+        }
 
         if status == "COMPLETE" {
             let (dl_ok, dl_tail) = run_download(&kind);
@@ -668,13 +804,24 @@ where
         return 0;
     }
 
+    let busy_sessions: std::collections::HashSet<String> = state
+        .active_streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(sid, job)| {
+            let running = job.inner.lock().map(|g| !g.done).unwrap_or(false);
+            if running { Some(sid.clone()) } else { None }
+        })
+        .collect();
     let session_db = state.paths.session_db.clone();
     let notifications: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
         let now_secs = now_unix_secs();
-        collect_kaggle_startup_notifications_with(
+        collect_kaggle_startup_notifications_filtered(
             &pending_dir,
             &session_db,
             now_secs,
+            &busy_sessions,
             check_status,
             run_download,
         )
@@ -735,7 +882,9 @@ where
 /// Uygulama açıldığında ve bekleyen Kaggle GPU işi varken her 60 saniyede bir durumu kontrol eder.
 /// Son durumu diske kaydeder; biten iş varsa çıktıyı indirip başlatıldığı sohbette modele tek seferlik bildirir.
 pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
-    if env::var("JARVIS_SKIP_KAGGLE_STARTUP_CHECK").unwrap_or_default() == "1" {
+    if env::var("MINUS_SKIP_KAGGLE_STARTUP_CHECK").unwrap_or_default() == "1"
+        || env::var("JARVIS_SKIP_KAGGLE_STARTUP_CHECK").unwrap_or_default() == "1"
+    {
         return;
     }
     if KAGGLE_STARTUP_NOTIFIER_RAN.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1004,5 +1153,91 @@ mod tests {
         // Pass 2: Second startup (restart) -> MUST produce ZERO notifications (strictly one-time!)
         let msgs2 = collect_kaggle_startup_notifications_with(&pending, &db, now + 60.0, status_fn, dl_fn);
         assert!(msgs2.is_empty(), "Second startup must never re-notify: {msgs2:?}");
+    }
+
+    #[test]
+    fn parse_kaggle_status_ignores_slug_false_positives() {
+        assert_eq!(
+            parse_kaggle_status("user/my-complete-error-model has status \"RUNNING\""),
+            "RUNNING"
+        );
+        assert_eq!(
+            parse_kaggle_status("Warning: deprecated error flag\nuser/slug has status \"KernelWorkerStatus.COMPLETE\""),
+            "COMPLETE"
+        );
+        assert_eq!(
+            parse_kaggle_status("user/cancel-test has status \"QUEUED\""),
+            "QUEUED"
+        );
+        assert_eq!(
+            parse_kaggle_status("user/slug has status \"ERROR\""),
+            "ERROR"
+        );
+        assert_eq!(
+            parse_kaggle_status("random warning about complete failure without status"),
+            "UNKNOWN"
+        );
+    }
+
+    #[test]
+    fn kaggle_kind_guard_prevents_concurrent_same_kind() {
+        let g1 = KaggleKindGuard::try_acquire("test_kind_lock");
+        assert!(g1.is_some());
+        assert!(KaggleKindGuard::try_acquire("test_kind_lock").is_none());
+        drop(g1);
+        assert!(KaggleKindGuard::try_acquire("test_kind_lock").is_some());
+    }
+
+    #[test]
+    fn streaming_session_defers_kaggle_notification_without_dropping_file() {
+        let tmp = std::env::temp_dir().join(format!("minus_kaggle_busy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pending = tmp.join("pending");
+        fs::create_dir_all(&pending).unwrap();
+        let db = tmp.join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", []).unwrap();
+        conn.execute("INSERT INTO sessions (id) VALUES ('sess-live')", []).unwrap();
+        drop(conn);
+
+        let now = 1_700_000_000.0;
+        fs::write(
+            pending.join("gorsel.json"),
+            json!({
+                "kimlik": "u/gorsel",
+                "hedef": r"C:\Minus\out",
+                "zaman": now - 30.0,
+                "session_id": "sess-live"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut busy = std::collections::HashSet::new();
+        busy.insert("sess-live".to_string());
+
+        let msgs1 = collect_kaggle_startup_notifications_filtered(
+            &pending,
+            &db,
+            now,
+            &busy,
+            |_| "COMPLETE".into(),
+            |_| (true, "ok".into()),
+        );
+        assert!(msgs1.is_empty(), "Busy session must defer notification");
+        assert!(pending.join("gorsel.json").exists(), "Job file must NOT be deleted while session is busy");
+
+        busy.clear();
+        let msgs2 = collect_kaggle_startup_notifications_filtered(
+            &pending,
+            &db,
+            now + 60.0,
+            &busy,
+            |_| "COMPLETE".into(),
+            |_| (true, "ok".into()),
+        );
+        assert_eq!(msgs2.len(), 1, "Deferred notification must fire once session is idle");
+        assert!(!pending.join("gorsel.json").exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

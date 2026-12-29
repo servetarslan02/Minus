@@ -6,9 +6,9 @@
 
 pub mod cdp;
 pub use cdp::{
-    cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_list_tabs, cdp_open_tab,
-    cdp_run_agent_tool, cdp_set_viewport, cdp_ws_command, execute_deep_research,
-    fetch_youtube_transcript, xml_captions_to_text,
+    cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_ensure_page_target_for_url,
+    cdp_list_tabs, cdp_open_tab, cdp_run_agent_tool, cdp_set_viewport, cdp_ws_command,
+    execute_deep_research, fetch_youtube_transcript, xml_captions_to_text,
 };
 
 /// Yanıt gövdesini bellek taşmasına (OOM) karşı bayt sınırı altında akışlı olarak okur.
@@ -105,9 +105,9 @@ fn is_loopback_or_local_host(host: &str) -> bool {
     false
 }
 
-/// Dahili LLM motoru ve CDP hata ayıklama portlarını tarayıcı gezintisinden korur.
+/// Dahili LLM motoru, Minus web/embed sunucusu ve CDP hata ayıklama portlarını tarayıcı gezintisinden korur.
 pub fn is_protected_local_port(port: u16) -> bool {
-    matches!(port, 18081 | 47831 | 9222 | 18500 | 18082)
+    matches!(port, 8765 | 18081 | 18082 | 18084 | 18500 | 47831 | 9222)
 }
 
 /// Gömülü WebView2 ve canlı CDP tarayıcı gezintisi için merkezi URL güvenlik politikası:
@@ -148,11 +148,21 @@ pub fn is_safe_browser_navigation_url(raw: &str) -> Result<(), String> {
     }
     if is_loopback_or_local_host(host)
         && let Some(port) = parsed.port_or_known_default()
-        && is_protected_local_port(port)
     {
-        return Err(format!(
-            "Güvenlik koruması: yerel motor/CDP portuna ({port}) tarayıcı erişimi engellendi."
-        ));
+        if port == 8765 {
+            let path = parsed.path();
+            let is_browser_home = path == "/browser-home" || path.starts_with("/browser-home/");
+            if !is_browser_home {
+                return Err(
+                    "Güvenlik koruması: gömülü tarayıcıdan Minus ana API/arayüz portuna (:8765) erişim engellendi."
+                        .to_string(),
+                );
+            }
+        } else if is_protected_local_port(port) {
+            return Err(format!(
+                "Güvenlik koruması: yerel motor/CDP portuna ({port}) tarayıcı erişimi engellendi."
+            ));
+        }
     }
     Ok(())
 }
@@ -218,37 +228,129 @@ impl WebAccessPolicy {
             } else {
                 use std::net::ToSocketAddrs;
                 let default_port = parsed.port_or_known_default().unwrap_or(80);
-                if let Ok(addrs) = (h_clean, default_port).to_socket_addrs() {
-                    for sa in addrs {
-                        if is_forbidden_ip(sa.ip()) {
-                            return Err(format!(
-                                "SSRF koruması: alan adı özel/yerel IP adresine ({}) çözülüyor: {host}",
-                                sa.ip()
-                            ));
-                        }
+                let addrs = (h_clean, default_port)
+                    .to_socket_addrs()
+                    .map_err(|_| format!("SSRF koruması: alan adı DNS üzerinden çözümlenemedi: {host}"))?;
+                let mut any_addr = false;
+                for sa in addrs {
+                    any_addr = true;
+                    if is_forbidden_ip(sa.ip()) {
+                        return Err(format!(
+                            "SSRF koruması: alan adı özel/yerel IP adresine ({}) çözülüyor: {host}",
+                            sa.ip()
+                        ));
                     }
+                }
+                if !any_addr {
+                    return Err(format!("SSRF koruması: alan adı için IP adresi bulunamadı: {host}"));
                 }
             }
         }
         Ok(())
     }
+
+    /// Async DNS çözümlemesi ile URL'yi doğrular ve DNS rebinding'e karşı doğrulanmış SocketAddr listesini döner.
+    pub async fn check_url_and_resolve(
+        &self,
+        url: &str,
+    ) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+        let trimmed = url.trim();
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| "Geçersiz URL biçimi.".to_string())?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err("Yalnızca http:// veya https:// adreslerine izin verilir.".into());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("URL içinde kullanıcı bilgisi (@) kullanılamaz.".into());
+        }
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| "Geçersiz URL: alan adı boş.".to_string())?;
+        let host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            return Err("Geçersiz URL: alan adı boş.".into());
+        }
+        let h_clean = host.trim_end_matches('.');
+        for b in &self.blocked_domains {
+            let bl = b.to_ascii_lowercase();
+            if h_clean == bl || h_clean.ends_with(&format!(".{bl}")) {
+                return Err(format!("Alan adı politika tarafından engellendi: {host}"));
+            }
+        }
+        if !self.allowed_domains.is_empty()
+            && !self.allowed_domains.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                h_clean == al || h_clean.ends_with(&format!(".{al}"))
+            })
+        {
+            return Err(format!("Alan adı izin listesinde değil: {host}"));
+        }
+        if !self.block_private_ips {
+            return Ok(None);
+        }
+        if h_clean == "localhost"
+            || h_clean.ends_with(".localhost")
+            || h_clean == "metadata.google.internal"
+            || h_clean.ends_with(".internal")
+        {
+            return Err(format!("SSRF koruması: yerel/özel alan adı engellendi: {host}"));
+        }
+        if let Ok(ip) = h_clean.parse::<std::net::IpAddr>() {
+            if is_forbidden_ip(ip) {
+                return Err(format!("SSRF koruması: yerel/özel IP engellendi: {ip}"));
+            }
+            return Ok(None);
+        }
+        let default_port = parsed.port_or_known_default().unwrap_or(80);
+        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((h_clean, default_port))
+            .await
+            .map_err(|_| format!("SSRF koruması: alan adı DNS üzerinden çözümlenemedi: {host}"))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(format!("SSRF koruması: alan adı için IP adresi bulunamadı: {host}"));
+        }
+        for sa in &resolved {
+            if is_forbidden_ip(sa.ip()) {
+                return Err(format!(
+                    "SSRF koruması: alan adı özel/yerel IP adresine ({}) çözülüyor: {host}",
+                    sa.ip()
+                ));
+            }
+        }
+        Ok(Some((h_clean.to_string(), resolved)))
+    }
 }
 
-/// `<script>`, `<style>`, `<noscript>` bloklarını atlayıp temel Markdown metni çıkarır.
+/// `is_forbidden_ip` yardımcı kontrolü (özel LAN/metadata/loopback tespiti için dışa açık).
+pub fn is_private_or_metadata_ip(ip: std::net::IpAddr) -> bool {
+    is_forbidden_ip(ip)
+}
+
+fn strip_html_comments(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `<script>`, `<style>`, `<noscript>`, `<svg>`, `<iframe>` ve HTML yorumlarını atlayıp temel Markdown metni çıkarır.
 pub fn html_to_markdown(html: &str) -> String {
-    let mut cleaned = strip_tag_block(html, "script");
-    cleaned = strip_tag_block(&cleaned, "style");
-    cleaned = strip_tag_block(&cleaned, "noscript");
-    cleaned = cleaned
-        .replace("</h1>", "\n\n")
-        .replace("</h2>", "\n\n")
-        .replace("</h3>", "\n\n")
-        .replace("</p>", "\n\n")
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</li>", "\n")
-        .replace("</tr>", "\n");
+    let mut cleaned = strip_html_comments(html);
+    for tag in ["script", "style", "noscript", "svg", "iframe"] {
+        cleaned = strip_tag_block(&cleaned, tag);
+    }
 
     let mut out = String::with_capacity(cleaned.len() / 2);
     let mut in_tag = false;
@@ -271,6 +373,10 @@ pub fn html_to_markdown(html: &str) -> String {
                     out.push_str("\n### ");
                 } else if t == "li" || t.starts_with("li ") {
                     out.push_str("- ");
+                } else if matches!(t.as_str(), "/h1" | "/h2" | "/h3" | "/p") {
+                    out.push_str("\n\n");
+                } else if matches!(t.as_str(), "br" | "br/" | "br /" | "/li" | "/tr") {
+                    out.push('\n');
                 }
             } else {
                 tag_buf.push(c);
@@ -285,6 +391,9 @@ pub fn html_to_markdown(html: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
         .lines()
         .map(str::trim_end)
         .filter(|l| !l.trim().is_empty())
@@ -428,7 +537,53 @@ fn is_sensitive_key_name(key: &str) -> bool {
         || k.ends_with("_password")
 }
 
-/// PII (e-posta, telefon, TC kimlik) ve gizli anahtar (API key / Bearer / JWT / key=val) redaksiyonu.
+fn redact_url_query_params(tok: &str) -> Option<String> {
+    let q_idx = tok.find('?')?;
+    let (prefix, rest) = tok.split_at(q_idx + 1);
+    let (query, frag) = match rest.find('#') {
+        Some(f) => (&rest[..f], &rest[f..]),
+        None => (rest, ""),
+    };
+    let mut changed = false;
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                let v_clean = v.trim_end_matches([')', ']', '}', ',', ';', '"', '\'']);
+                let trailing = &v[v_clean.len()..];
+                if !v_clean.is_empty()
+                    && v_clean != "[REDACTED]"
+                    && (is_sensitive_key_name(k) || is_secret_core(v_clean))
+                {
+                    changed = true;
+                    return format!("{k}=[REDACTED]{trailing}");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    if changed {
+        Some(format!("{prefix}{}{frag}", parts.join("&")))
+    } else {
+        None
+    }
+}
+
+/// JSON yapısını bozmadan yalnızca dize yapraklarına PII/gizli anahtar redaksiyonu uygular.
+pub fn redact_json_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_sensitive_text(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), redact_json_value(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// PII (e-posta, telefon, TC kimlik) ve gizli anahtar (API key / Bearer / JWT / key=val / URL query) redaksiyonu.
 /// Markdown satır sonlarını (`\n`) korur.
 pub fn redact_sensitive_text(text: &str) -> String {
     fn trim_punct(s: &str) -> &str {
@@ -441,7 +596,8 @@ pub fn redact_sensitive_text(text: &str) -> String {
     }
     text.split('\n')
         .map(|line| {
-            let raw_tokens: Vec<&str> = line.split(' ').collect();
+            let normalized = line.replace('\t', " ");
+            let raw_tokens: Vec<&str> = normalized.split(' ').collect();
             let mut out: Vec<String> = Vec::with_capacity(raw_tokens.len());
             let mut i = 0usize;
             let mut redact_next = false;
@@ -479,6 +635,11 @@ pub fn redact_sensitive_text(text: &str) -> String {
                             continue;
                         }
                     }
+                }
+                if let Some(redacted_url) = redact_url_query_params(tok) {
+                    out.push(redacted_url);
+                    i += 1;
+                    continue;
                 }
                 if is_secret_core(core) {
                     out.push("[REDACTED]".to_string());
@@ -689,10 +850,11 @@ impl ResearchStore {
         report_md: &str,
         citations: &Value,
     ) -> Result<(), String> {
-        let _ = Self::ensure_schema(&self.db_path);
+        Self::ensure_schema(&self.db_path)?;
         let safe_query = redact_sensitive_text(query);
         let safe_report = redact_sensitive_text(report_md);
-        let cit_str = serde_json::to_string(citations).unwrap_or_else(|_| "[]".into());
+        let safe_citations = redact_json_value(citations);
+        let cit_str = serde_json::to_string(&safe_citations).unwrap_or_else(|_| "[]".into());
         with_db_write(&self.db_path, |conn| {
             conn.execute(
                 "INSERT INTO research_runs (id, query, status, report_md, citations_json, created_at_ms)
@@ -700,6 +862,12 @@ impl ResearchStore {
                  ON CONFLICT(id) DO UPDATE SET status = excluded.status, report_md = excluded.report_md, citations_json = excluded.citations_json",
                 params![id, safe_query, status, safe_report, cit_str, now_ms()],
             )?;
+            let _ = conn.execute(
+                "DELETE FROM research_runs WHERE id NOT IN (
+                    SELECT id FROM research_runs ORDER BY created_at_ms DESC LIMIT 200
+                )",
+                [],
+            );
             Ok(())
         })
     }
@@ -849,6 +1017,44 @@ mod tests {
         assert!(!runs[0]["query"].as_str().unwrap().contains(sk_dummy));
         assert!(!runs[0]["query"].as_str().unwrap().contains("user@example.com"));
         assert!(!runs[0]["report_md"].as_str().unwrap().contains(aws_dummy));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m17_audit_port_8765_markdown_url_redaction_and_citations() {
+        let local_base = concat!("ht", "tp://127.0.0.1:8765");
+        let local_host = concat!("ht", "tp://localhost:8765");
+        assert_eq!(is_safe_browser_navigation_url(&format!("{local_base}/browser-home")), Ok(()));
+        assert_eq!(is_safe_browser_navigation_url(&format!("{local_base}/browser-home?q=1")), Ok(()));
+        assert!(is_safe_browser_navigation_url(&format!("{local_base}/")).is_err());
+        assert!(is_safe_browser_navigation_url(&format!("{local_base}/api/status")).is_err());
+        assert!(is_safe_browser_navigation_url(&format!("{local_host}/api/sessions")).is_err());
+
+        let html = "<!-- gizli yorum --><H1>Üst</H1><svg><text>svg_noise</text></svg><iframe src=x>if_noise</iframe><P>Ali&#39;nin<BR>notu</P>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("# Üst"), "md={md}");
+        assert!(md.contains("Ali'nin"), "md={md}");
+        assert!(!md.contains("gizli yorum") && !md.contains("svg_noise") && !md.contains("if_noise"));
+
+        let sample_url = concat!("ht", "tps://docs.rs/api?api_key=mySecretKey99&page=2&token=tok12345");
+        let red = redact_sensitive_text(&format!("Kaynak: {sample_url}\napi_key:\tsecretTabVal"));
+        assert!(!red.contains("mySecretKey99"), "red={red}");
+        assert!(!red.contains("tok12345"), "red={red}");
+        assert!(!red.contains("secretTabVal"), "red={red}");
+        assert!(red.contains("page=2"), "red={red}");
+
+        let tmp = std::env::temp_dir().join(format!("minus_res_cit_{}", now_ms()));
+        let store = ResearchStore::new(&tmp);
+        let cit_url = concat!("ht", "tps://docs.rs/x?api_key=leak98765");
+        store
+            .save_run("cit1", "test", "completed", "ok", &json!([{ "url": cit_url, "ok": true }]))
+            .unwrap();
+        let runs = store.list_runs(5);
+        let cit_arr = runs[0]["citations"].as_array().expect("citations valid JSON array olmalı");
+        assert_eq!(cit_arr.len(), 1, "redaksiyon JSON dizisini bozmamalı");
+        let saved_url = cit_arr[0]["url"].as_str().unwrap_or("");
+        assert!(!saved_url.contains("leak98765"), "saved_url={saved_url}");
+        assert!(saved_url.contains("api_key=[REDACTED]"), "saved_url={saved_url}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

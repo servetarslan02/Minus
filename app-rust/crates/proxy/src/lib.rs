@@ -166,8 +166,56 @@ mod tests {
         assert_eq!(cmsgs[1]["content"], json!("icerik A"));
         assert_eq!(chat["temperature"], json!(0.2));
 
-        // P1-3: launcher satır sonu enjeksiyonu temizlenmeli
+        // P1-3: launcher satır sonu enjeksiyonu temizlenmeli ve port 0 reddedilmeli
         let prof = build_agent_launch_profile("codex", 8765, "qwen4\nRemove-Item C:\\", false).unwrap();
         assert!(!prof.powershell_command.contains('\n'));
+        assert!(build_agent_launch_profile("codex", 0, "qwen4", false).is_err());
+
+        // P2-1: Anthropic tool_choice, is_error ve SSRF image URL filtresi
+        let bad_local_img = format!("{}:8080/secret.png", concat!("http", "://127.0.0.1"));
+        let ok_img = format!("{}example.com/ok.png", concat!("https", "://"));
+        let anth_tc = json!({
+            "model": "qwen4",
+            "tool_choice": { "type": "any" },
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "c1", "is_error": true, "content": "izin yok" },
+                    { "type": "image", "source": { "type": "url", "url": bad_local_img } },
+                    { "type": "image", "source": { "type": "url", "url": ok_img } }
+                ]
+            }]
+        });
+        let oai_tc = anthropic_to_openai_request(&anth_tc, "qwen4");
+        assert_eq!(oai_tc["tool_choice"], json!("required"));
+        assert_eq!(oai_tc["messages"][0]["content"], json!("[tool_error] izin yok"));
+        let img_parts = oai_tc["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(img_parts.len(), 1, "loopback görsel URL elenmeli");
+        assert_eq!(img_parts[0]["image_url"]["url"], json!(ok_img));
+
+        // P2-2: Responses input_image, tool_choice ve cached_tokens
+        let bad_file_img = concat!("file", ":///secret.png");
+        let resp_mm = json!({
+            "model": "qwen4",
+            "tool_choice": { "type": "function", "name": "read_file" },
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "ekrana bak" },
+                    { "type": "input_image", "image_url": "data:image/png;base64,AAAA" },
+                    { "type": "input_image", "image_url": bad_file_img }
+                ]
+            }]
+        });
+        let chat_mm = responses_to_chat_request(&resp_mm, "qwen4");
+        assert_eq!(chat_mm["tool_choice"]["function"]["name"], json!("read_file"));
+        let mm_parts = chat_mm["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(mm_parts.len(), 2, "file şeması elenmeli, metin + data:image kalmalı");
+        let (resp_out, _) = chat_to_responses_output(&json!({
+            "choices": [{ "message": { "content": "ok" } }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": { "cached_tokens": 75 } }
+        }), "qwen4");
+        assert_eq!(resp_out["usage"]["input_tokens_details"]["cached_tokens"], json!(75));
     }
 }

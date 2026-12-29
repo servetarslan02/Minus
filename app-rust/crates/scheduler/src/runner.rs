@@ -2,7 +2,9 @@
 
 use crate::ScheduledTaskStore;
 use std::{
+    collections::HashSet,
     path::Path,
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -179,8 +181,33 @@ pub fn local_time_parts(secs: u64) -> (u32, u32, u32, u32, u32) {
     unix_to_utc_parts(secs)
 }
 
+fn in_flight_tasks() -> &'static Mutex<HashSet<i64>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightGuard(i64);
+
+impl InFlightGuard {
+    fn try_acquire(task_id: i64) -> Option<Self> {
+        let mut set = in_flight_tasks().lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(task_id) {
+            Some(Self(task_id))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut set = in_flight_tasks().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
+
 /// Dakikada bir zamanı gelen görevleri **yerel saate göre** kontrol edip `on_due` geri çağrısını tetikler.
-/// Aynı dakikada daha önce çalışmış görevleri tekrar tetiklemez.
+/// Aynı dakikada daha önce çalışmış veya hâlen çalışmakta olan (`in_flight`) görevleri tekrar tetiklemez.
 pub fn tick_due_tasks<F>(data_dir: &Path, mut on_due: F) -> usize
 where
     F: FnMut(&crate::ScheduledTask) -> Result<String, String>,
@@ -201,6 +228,9 @@ where
             continue;
         }
         if cron_matches_utc(&task.schedule, min, hr, day, mon, dow) {
+            let Some(_in_flight) = InFlightGuard::try_acquire(task.id) else {
+                continue;
+            };
             let started_at_ms = minus_core::now_ms();
             let res = match on_due(&task) {
                 Ok(out) => store.record_run_with_start(task.id, started_at_ms, true, &out),
@@ -278,5 +308,20 @@ mod tests {
         store.delete(id).unwrap();
         assert!(store.list().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn in_flight_guard_prevents_concurrent_double_trigger() {
+        let g1 = InFlightGuard::try_acquire(999_001);
+        assert!(g1.is_some(), "İlk in_flight kilidi alınabilmeli");
+        assert!(
+            InFlightGuard::try_acquire(999_001).is_none(),
+            "Aynı görev çalışırken ikinci kez tetiklenmemeli"
+        );
+        drop(g1);
+        assert!(
+            InFlightGuard::try_acquire(999_001).is_some(),
+            "Görev bittikten sonra kilit serbest bırakılmalı"
+        );
     }
 }

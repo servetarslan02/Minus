@@ -4,9 +4,9 @@ pub use tabs::{
     WindowCmd, DEFAULT_HOME_URL,
 };
 use tabs::{
-    load_saved_tabs_from_disk, set_native_browser_url, set_tab_loading_in_snapshot,
-    short_title_from_url, sync_tabs_snapshot, update_tab_url_in_snapshot, window_proxy_store,
-    NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
+    is_main_jarvis_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
+    set_tab_loading_in_snapshot, short_title_from_url, sync_tabs_snapshot,
+    update_tab_url_in_snapshot, window_proxy_store, NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
 };
 
 const ICON_RGBA_48: &[u8] = include_bytes!("../minus-icon-48.rgba");
@@ -38,19 +38,36 @@ pub fn apply_webview2_memory_flags() {
     }
 }
 
-fn persistent_webview_profile_dir() -> std::path::PathBuf {
+const MAX_NATIVE_TABS: usize = 12;
+
+fn persistent_webview_profile_dir(subdir: &str) -> std::path::PathBuf {
     let base = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let dir = base.join("data").join("veri").join("webview2-profile");
+    let dir = base.join("data").join("veri").join(subdir);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 pub(crate) fn is_webview_url_allowed(raw: &str) -> bool {
     minus_browser::is_safe_browser_navigation_url(raw).is_ok()
+}
+
+pub(crate) fn is_same_app_origin(nav_url: &str, app_origin: &str) -> bool {
+    if app_origin.is_empty() {
+        return false;
+    }
+    let low = nav_url.trim().to_ascii_lowercase();
+    let origin = app_origin.trim().to_ascii_lowercase();
+    if !low.starts_with(&origin) {
+        return false;
+    }
+    matches!(
+        low.as_bytes().get(origin.len()),
+        None | Some(b'/') | Some(b'?') | Some(b'#')
+    )
 }
 
 fn build_child_tab(
@@ -91,7 +108,7 @@ fn build_child_tab(
             }
         })
         .with_new_window_req_handler(|req_url, _features| {
-            if !req_url.trim().is_empty() {
+            if !req_url.trim().is_empty() && is_webview_url_allowed(&req_url) {
                 send_window_cmd(WindowCmd::BrowserNewTab(req_url));
             }
             wry::NewWindowResponse::Deny
@@ -125,7 +142,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
 
     let app_icon = tao::window::Icon::from_rgba(ICON_RGBA_48.to_vec(), 48, 48).ok();
 
-    let window = tao::window::WindowBuilder::new()
+    let window = match tao::window::WindowBuilder::new()
         .with_title("Minus")
         .with_window_icon(app_icon)
         .with_inner_size(tao::dpi::LogicalSize::new(1240.0, 760.0))
@@ -134,9 +151,17 @@ pub fn run_window(url: String) -> wry::Result<()> {
         .with_visible(false)
         .with_focused(true)
         .build(&event_loop)
-        .expect("Pencere olusturulamadi");
+    {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("[minus] ana pencere oluşturulamadı: {e}");
+            return Ok(());
+        }
+    };
 
-    let mut web_context = wry::WebContext::new(Some(persistent_webview_profile_dir()));
+    let mut web_context = wry::WebContext::new(Some(persistent_webview_profile_dir("webview2-profile")));
+    let mut browser_web_context =
+        wry::WebContext::new(Some(persistent_webview_profile_dir("webview2-browser-profile")));
     let initial_focus_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial_focus_flag = initial_focus_done.clone();
 
@@ -157,10 +182,10 @@ pub fn run_window(url: String) -> wry::Result<()> {
         .with_devtools(true)
         .with_navigation_handler(move |nav_url| {
             let low = nav_url.to_ascii_lowercase();
-            if low.starts_with("about:") || low.starts_with("blob:") || low.starts_with("data:") {
+            if low.starts_with("about:") || low.starts_with("blob:") {
                 return true;
             }
-            if !nav_origin.is_empty() && low.starts_with(&nav_origin) {
+            if is_same_app_origin(&nav_url, &nav_origin) {
                 return true;
             }
             // Dış URL'lerin ana Minus arayüzünü ezmesini engelle; gömülü tarayıcı sekmesine yönlendir.
@@ -270,7 +295,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
                             let id = next_tab_id;
                             next_tab_id += 1;
                             let is_act = idx == target_idx;
-                            if let Some(tab) = build_child_tab(&window, &mut web_context, id, u, last_rect, is_act) {
+                            if let Some(tab) = build_child_tab(&window, &mut browser_web_context, id, u, last_rect, is_act) {
                                 if is_act {
                                     active_tab_id = id;
                                 }
@@ -296,9 +321,6 @@ pub fn run_window(url: String) -> wry::Result<()> {
                     }
                 }
                 WindowCmd::BrowserNewTab(target_url) => {
-                    for tab in &browser_tabs {
-                        let _ = tab.webview.set_visible(false);
-                    }
                     let id = next_tab_id;
                     next_tab_id += 1;
                     let u = if target_url.trim().is_empty() {
@@ -306,9 +328,26 @@ pub fn run_window(url: String) -> wry::Result<()> {
                     } else {
                         target_url.trim()
                     };
-                    if let Some(tab) =
-                        build_child_tab(&window, &mut web_context, id, u, last_rect, is_browser_visible)
-                    {
+                    if let Some(tab) = build_child_tab(
+                        &window,
+                        &mut browser_web_context,
+                        id,
+                        u,
+                        last_rect,
+                        is_browser_visible,
+                    ) {
+                        while browser_tabs.len() >= MAX_NATIVE_TABS {
+                            let evict_idx = browser_tabs
+                                .iter()
+                                .position(|t| t.id != active_tab_id)
+                                .unwrap_or(0);
+                            let evicted = browser_tabs.remove(evict_idx);
+                            let _ = evicted.webview.set_visible(false);
+                            drop(evicted);
+                        }
+                        for existing in &browser_tabs {
+                            let _ = existing.webview.set_visible(false);
+                        }
                         active_tab_id = id;
                         browser_tabs.push(tab);
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
@@ -338,7 +377,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
                             next_tab_id += 1;
                             if let Some(tab) = build_child_tab(
                                 &window,
-                                &mut web_context,
+                                &mut browser_web_context,
                                 new_id,
                                 DEFAULT_HOME_URL,
                                 last_rect,
@@ -406,7 +445,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
                 }
                 WindowCmd::TabNavigated { id, url } => {
                     let trimmed = url.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with("http://127.0.0.1:8765") {
+                    if !trimmed.is_empty() && !is_main_jarvis_ui_url(trimmed) {
                         if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == id) {
                             tab.url = trimmed.to_string();
                             tab.title = short_title_from_url(trimmed);
@@ -446,7 +485,23 @@ mod webview_url_policy_tests {
         assert!(!is_webview_url_allowed("http://127.0.0.1:180810/"));
         assert!(is_webview_url_allowed("about:blank"));
         assert!(is_webview_url_allowed("http://127.0.0.1:18089/"));
-        assert!(is_webview_url_allowed("http://127.0.0.1:8765/?port=18081"));
+        assert!(is_webview_url_allowed(concat!("ht", "tp://127.0.0.1:8765/browser-home?port=18081")));
+        assert!(!is_webview_url_allowed(concat!("ht", "tp://127.0.0.1:8765/api/status")));
         assert!(is_webview_url_allowed("https://docs.rs/axum"));
+    }
+
+    #[test]
+    fn same_app_origin_requires_exact_host_and_port_boundary() {
+        use super::is_same_app_origin;
+        let origin = "http://127.0.0.1:8765";
+        assert!(is_same_app_origin(origin, origin));
+        assert!(is_same_app_origin(&format!("{origin}/"), origin));
+        assert!(is_same_app_origin(&format!("{origin}/api/status"), origin));
+        assert!(is_same_app_origin(&format!("{origin}?tab=1"), origin));
+        assert!(is_same_app_origin(&format!("{origin}#top"), origin));
+        assert!(!is_same_app_origin(&format!("{origin}.spoof/"), origin));
+        assert!(!is_same_app_origin(&format!("{origin}0/"), origin));
+        assert!(!is_same_app_origin(&format!("{origin}@spoof/"), origin));
+        assert!(!is_same_app_origin("data:text/html,<h1>blocked</h1>", origin));
     }
 }

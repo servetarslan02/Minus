@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +113,7 @@ pub struct AdmissionController {
     slots: Arc<Semaphore>,
     high_waiting: AtomicUsize,
     preempt_low: AtomicBool,
+    high_drained: Notify,
 }
 
 struct HighWaitGuard<'a> {
@@ -123,6 +124,7 @@ impl Drop for HighWaitGuard<'_> {
     fn drop(&mut self) {
         if self.ctrl.high_waiting.fetch_sub(1, Ordering::SeqCst) <= 1 {
             self.ctrl.preempt_low.store(false, Ordering::SeqCst);
+            self.ctrl.high_drained.notify_waiters();
         }
     }
 }
@@ -133,6 +135,7 @@ impl AdmissionController {
             slots: Arc::new(Semaphore::new(max_concurrent.max(1))),
             high_waiting: AtomicUsize::new(0),
             preempt_low: AtomicBool::new(false),
+            high_drained: Notify::new(),
         })
     }
 
@@ -144,16 +147,66 @@ impl AdmissionController {
         self.high_waiting.fetch_add(1, Ordering::SeqCst);
         self.preempt_low.store(true, Ordering::SeqCst);
         let _wait_guard = HighWaitGuard { ctrl: self };
-        let permit = self.slots.clone().acquire_owned().await.expect("semaphore closed");
+        let permit = self.slots.clone().acquire_owned().await.ok();
         AdmissionPermit { _permit: permit }
     }
 
     pub async fn acquire_low(self: &Arc<Self>) -> AdmissionPermit {
-        let permit = self.slots.clone().acquire_owned().await.expect("semaphore closed");
-        AdmissionPermit { _permit: permit }
+        loop {
+            let notified = self.high_drained.notified();
+            if self.high_waiting.load(Ordering::SeqCst) > 0 {
+                notified.await;
+                continue;
+            }
+            let permit = self.slots.clone().acquire_owned().await.ok();
+            if self.high_waiting.load(Ordering::SeqCst) > 0 {
+                drop(permit);
+                tokio::task::yield_now().await;
+                continue;
+            }
+            return AdmissionPermit { _permit: permit };
+        }
     }
 }
 
 pub struct AdmissionPermit {
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdmissionController;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn acquire_low_yields_to_waiting_high_priority() {
+        let ctrl = AdmissionController::new(1);
+        let holder = ctrl.acquire_high().await;
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let c_high = ctrl.clone();
+        let o_high = order.clone();
+        let high_task = tokio::spawn(async move {
+            let _p = c_high.acquire_high().await;
+            o_high.lock().unwrap().push("high");
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(ctrl.should_preempt_low());
+
+        let c_low = ctrl.clone();
+        let o_low = order.clone();
+        let low_task = tokio::spawn(async move {
+            let _p = c_low.acquire_low().await;
+            o_low.lock().unwrap().push("low");
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(holder);
+
+        high_task.await.unwrap();
+        low_task.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["high", "low"]);
+    }
 }

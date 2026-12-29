@@ -51,6 +51,18 @@ pub struct OffloadPlan {
     pub notes: Vec<String>,
 }
 
+pub fn estimate_kv_cache_mib(model_size_mib: u64, ctx_size: u64, cache_type: &str) -> u64 {
+    let ctx_k = ctx_size.div_ceil(1024).max(1);
+    let size_gib = model_size_mib.div_ceil(1024).clamp(4, 64);
+    let mib_per_k_q8 = size_gib.saturating_mul(3);
+    let raw_kv = match cache_type {
+        "q4_0" | "q4_1" => mib_per_k_q8.saturating_mul(ctx_k) / 2,
+        "f16" => mib_per_k_q8.saturating_mul(ctx_k).saturating_mul(2),
+        _ => mib_per_k_q8.saturating_mul(ctx_k),
+    };
+    raw_kv.saturating_add(512)
+}
+
 pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) -> OffloadPlan {
     const MIN_DRIVER_HEADROOM_MIB: u64 = 512;
     let low = model_name.to_ascii_lowercase();
@@ -69,10 +81,11 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
 
     let mut notes = Vec::new();
     let cpu_only = hw.vram_total_mib == 0;
+    let clamped_vram_free = hw.vram_free_mib.min(hw.vram_total_mib);
     let usable_vram = if cpu_only {
         0
     } else {
-        hw.vram_free_mib.saturating_sub(MIN_DRIVER_HEADROOM_MIB)
+        clamped_vram_free.saturating_sub(MIN_DRIVER_HEADROOM_MIB)
     };
     let mtp = MtpConfig::detect_for_model(model_name, usable_vram.saturating_sub(model_size_mib));
     let vram_after_mtp = if mtp.enabled {
@@ -88,16 +101,20 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
         ));
     }
 
+    let req_131k_q8 = model_size_mib.saturating_add(estimate_kv_cache_mib(model_size_mib, 131_072, "q8_0"));
+    let req_65k_q4 = model_size_mib.saturating_add(estimate_kv_cache_mib(model_size_mib, 65_536, "q4_0"));
+    let req_32k_q4 = model_size_mib.saturating_add(estimate_kv_cache_mib(model_size_mib, 32_768, "q4_0"));
+
     let (cache_k, cache_v, ctx_size, n_gpu_layers, flash_attn) = if cpu_only {
         notes.push("CPU-only mod: GPU VRAM yok, tüm katmanlar RAM/CPU üzerinde çalıştırılacak.".into());
         ("q4_0".into(), "q4_0".into(), 16_384, "0".into(), false)
-    } else if vram_after_mtp >= model_size_mib + 6144 {
+    } else if vram_after_mtp >= req_131k_q8 {
         ("q8_0".into(), "q8_0".into(), 131_072, "999".into(), true)
-    } else if vram_after_mtp >= model_size_mib + 2048 {
+    } else if vram_after_mtp >= req_65k_q4 {
         ("q4_0".into(), "q4_0".into(), 65_536, "999".into(), true)
     } else {
         notes.push("VRAM sıkı: KV cache q4_0 + hibrit CPU/MoE offload önerilir.".into());
-        let ngl = if vram_after_mtp >= model_size_mib + 1024 {
+        let ngl = if vram_after_mtp >= req_32k_q4 {
             "999".into()
         } else {
             "auto".into()
@@ -129,5 +146,26 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
         driver_headroom_mib: if cpu_only { 0 } else { MIN_DRIVER_HEADROOM_MIB },
         mtp,
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_offload_clamps_vram_free_to_total_and_scales_kv_margin() {
+        let hw = HardwareBudget {
+            vram_total_mib: 8_192,
+            vram_free_mib: 99_999,
+            ram_free_mib: 32_768,
+            cpu_cores: 8,
+        };
+        let plan = plan_offload("Generic-14B", 10_000, &hw);
+        assert_eq!(plan.n_gpu_layers, "auto");
+        assert!(
+            estimate_kv_cache_mib(20_000, 131_072, "q8_0")
+                > estimate_kv_cache_mib(4_000, 131_072, "q8_0")
+        );
     }
 }

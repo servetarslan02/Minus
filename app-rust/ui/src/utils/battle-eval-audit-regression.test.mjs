@@ -41,3 +41,16 @@ test("V4EngineEvalBattle displays protocol_translation_clean, latency ms, and er
   assert.ok(evalBattleSrc.includes("const hasError = Boolean(side.data?.error);"));
   assert.ok(!evalBattleSrc.includes("Yanıt A (Hassas)"));
 });
+
+test("CompareModal and V4EngineTab cancel in-flight requests with AbortController", () => {
+  assert.ok(
+    compareSrc.includes("new AbortController()") && compareSrc.includes("signal: controller.signal"),
+    "CompareModal must pass AbortController signal to /api/chat/compare"
+  );
+  assert.ok(
+    engineTabSrc.includes("battleAbortRef") &&
+      engineTabSrc.includes("evalAbortRef") &&
+      engineTabSrc.includes("signal: controller.signal"),
+    "V4EngineTab must pass AbortController signal and clean up on unmount"
+  );
+});

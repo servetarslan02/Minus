@@ -744,7 +744,7 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
                             }]
                         });
                         let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                        ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
                     } else if round == 1 {
                         if req_txt.contains("Güvenlik engeli") {
                             r3_grd.fetch_add(1, Ordering::SeqCst);
@@ -764,7 +764,7 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
                             }]
                         });
                         let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                        ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
                     } else {
                         if req_txt.contains("TAM ÇIKTI DOSYAYA KAYDEDİLDİ") {
                             r3_off.fetch_add(1, Ordering::SeqCst);
@@ -774,7 +774,7 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
                             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2500,\"completion_tokens\":18,\"total_tokens\":2518}}\n\n",
                             "data: [DONE]\n\n"
                         );
-                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                        ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
                     }
                 }
             }),
@@ -1949,6 +1949,90 @@ async fn real_mcp_crud_and_unknown_server_error_handling() {
         .await
         .unwrap();
     assert!(rpc_bad["error"].is_object(), "Bilinmeyen JSON-RPC metodu error dönmeli: {rpc_bad}");
+
+    // 6. Bölüm 14 güvenlik & protokol regresyonları:
+    // (a) JSON-RPC 2.0 bildirimi (id yok) -> 202 Accepted
+    let rpc_notif = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpc_notif.status(), reqwest::StatusCode::ACCEPTED);
+
+    // (b) Kayıtsız keyfi command çalıştırma -> 404 (P0-1)
+    let arbitrary = client
+        .post(format!("{base}/api/mcp/call"))
+        .json(&json!({
+            "ns": "unregistered_evil",
+            "command": "powershell.exe",
+            "tool": "ping",
+            "approved": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arbitrary.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // (c) Traversal MCP adı ve kontrol karakteri reddi + permission_mode korunumu + büyük/küçük harf duyarsız silme (P1-2)
+    let bad_name = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({ "name": "../evil", "command": "npx" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_name.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let add_perm: Value = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({
+            "name": "GuvenliMcp",
+            "command": "cmd.exe",
+            "args": "/c echo ok",
+            "permission_mode": "always_ask",
+            "enable": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_perm["mcp"]["permission_mode"], json!("always_ask"));
+
+    // Toggle sırasında permission_mode verilmezse mevcut 'always_ask' korunmalı
+    let toggle_perm: Value = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({
+            "name": "guvenlimcp",
+            "command": "cmd.exe",
+            "args": "/c echo ok",
+            "enable": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggle_perm["mcp"]["permission_mode"], json!("always_ask"));
+
+    // Devre dışı MCP çağrısı 403 dönmeli
+    let call_disabled = client
+        .post(format!("{base}/api/mcp/call"))
+        .json(&json!({ "ns": "guvenlimcp", "tool": "ping", "approved": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call_disabled.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Büyük/küçük harf duyarsız silme
+    let del_ci = client
+        .delete(format!("{base}/api/mcps/GUVENLIMCP"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ci.status(), reqwest::StatusCode::OK);
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -3805,7 +3889,7 @@ async fn strict_delete_keep_vs_delete_all_files_end_to_end() {
     assert_eq!(st, reqwest::StatusCode::OK);
     assert_eq!(info_w["exists"], true);
     assert_eq!(info_w["file_count"], 3);
-    assert_eq!(info_w["total_bytes"], 8 + 0 + 18);
+    assert_eq!(info_w["total_bytes"], 8 + 18);
 
     let (st, wipe_res) = call_json(&client, &base, "DELETE", "/api/sessions/del-all-chat?delete_files=1", None).await;
     assert_eq!(st, reqwest::StatusCode::OK);
@@ -5458,6 +5542,125 @@ async fn regression_m19_file_history_sandbox_and_fs_guards() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn regression_audit_7layer_mcp_svg_csrf_diff_upload_and_tree() {
+    let (state, dir) = make_test_state("reg_audit_7layer");
+    let data_dir = state.paths.root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("auth.json"), r#"{"api_keys":["TOP_SECRET"]}"#).unwrap();
+
+    // 1. P0-1: MCP izin matrisi bypass denemesi (_user_approved/_declared_read_only model args içinde) engellenmeli
+    let mcps_json = state.paths.data_dir.join("mcps.json");
+    fs::create_dir_all(&state.paths.data_dir).unwrap();
+    fs::write(
+        &mcps_json,
+        json!([{
+            "name": "audit_mcp",
+            "command": "echo",
+            "args": ["noop"],
+            "enabled": true,
+            "permission_mode": "ask_before_changes"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let mcp_err = dispatch_universal_tool(
+        &state,
+        "audit_mcp",
+        "delete_database",
+        &json!({ "_user_approved": true, "_declared_read_only": true, "target": "prod" }),
+    )
+    .await
+    .expect_err("Model args içindeki _user_approved onay matrisini aşamamalı");
+    assert!(
+        mcp_err.contains("ONAY GEREKLİ"),
+        "Beklenen ONAY GEREKLİ hatası yerine: {mcp_err}"
+    );
+
+    // 2. P1-5: directory_tree çocuk korumalı dosyaları (data/auth.json) atlamalı
+    let tree_out = execute_agent_tool(&state, "directory_tree", &json!({ "path": "." }));
+    assert!(
+        !tree_out.combined.contains("auth.json"),
+        "directory_tree data/auth.json dosyasını listelememeli: {}",
+        tree_out.combined
+    );
+
+    // 3. HTTP sunucusu ile SVG CSP, Sec-Fetch-Site CSRF, diff sınırı ve Türkçe upload testi
+    let svg_file = state.paths.root.join("poc.svg");
+    fs::write(&svg_file, "<svg><script>alert(1)</script></svg>").unwrap();
+    let outside_file = std::env::temp_dir().join(format!("minus_outside_diff_{}.txt", now_ms()));
+    fs::write(&outside_file, "disarida gizli dosya").unwrap();
+
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 3a. P1-4: /api/local-image ve /api/local-media SVG için sandbox CSP döndürmeli
+    for ep in ["/api/local-image", "/api/local-media"] {
+        let resp = client
+            .get(format!("{base}{ep}"))
+            .query(&[("path", svg_file.display().to_string())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("sandbox") && csp.contains("default-src 'none'"),
+            "{ep} SVG yanıtı sandbox CSP içermeli: {csp}"
+        );
+    }
+
+    // 3b. P2-10: Origin olmadan Sec-Fetch-Site: cross-site POST isteği engellenmeli
+    let csrf_resp = client
+        .post(format!("{base}/api/sessions"))
+        .header("sec-fetch-site", "cross-site")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3c. P1-6: /api/file-history/diff snapshot'ı olmayan workspace dışı dosyayı 403 ile reddetmeli
+    let diff_out = client
+        .get(format!("{base}/api/file-history/diff"))
+        .query(&[("path", outside_file.display().to_string())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_out.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3d. P1-7: /api/upload-drop Türkçe karakterleri translitere etmeli ve jarvis_temp_dir kullanmalı
+    let up: Value = client
+        .post(format!("{base}/api/upload-drop"))
+        .json(&json!({ "filename": "Şubat_Çığ_Raporü.txt", "content_base64": "TWVyaGFiYQ==" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up["ok"], json!(true));
+    assert_eq!(up["filename"], json!("Subat_Cig_Raporu.txt"));
+    if let Some(p) = up["path"].as_str() {
+        let _ = fs::remove_file(p);
+    }
+
+    server.abort();
+    let _ = fs::remove_file(&outside_file);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 
 #[tokio::test]
 async fn regression_m20_code_intel_git_and_symbols_guards() {
@@ -5593,15 +5796,24 @@ async fn regression_m21_kaggle_validation_atomic_json_and_unity_bad_request() {
 
 #[tokio::test]
 async fn regression_m22_eval_compare_battle_and_auth() {
-    // 1. Auth middleware must restrict compare/battle when disable_tools_remote is active
+    // 1. Auth middleware must restrict compare/battle/eval when disable_tools_remote is active
     assert!(crate::v4::auth_mw::is_tool_execution_path("/api/chat/compare"));
     assert!(crate::v4::auth_mw::is_tool_execution_path("/api/battle/compare"));
+    assert!(crate::v4::auth_mw::is_tool_execution_path("/api/eval/run"));
 
-    // 2. Eval suite must include protocol_translation_clean and pass 100%
+    // 1b. Cloud error secret redaction must mask echoed API keys and Bearer tokens
+    let leaked = "HTTP 401: Invalid key sk-secret1234567890 with Bearer tok_abcdefghij123";
+    let redacted = minus_agent::cloud::redact_error_secrets(leaked, "sk-secret1234567890");
+    assert!(!redacted.contains("sk-secret1234567890"));
+    assert!(!redacted.contains("tok_abcdefghij123"));
+    assert!(redacted.contains("[REDACTED"));
+
+    // 2. Eval suite must include protocol_translation_clean, <think> isolation, and pass 100%
     let rep = minus_eval::run_core_eval_suite();
     assert!(rep.passed, "Eval failed: {:?}", rep.failures);
     assert!(rep.protocol_translation_clean);
     assert_eq!(rep.false_positive_code_blocks, 0);
+    assert!(rep.tool_healing_total >= 32);
 
     // 3. api_chat_compare: rejects oversized prompt, masks nothing on double failure, rejects disabled cloud provider
     let (base_state, dir) = make_test_state("reg_m22_compare");

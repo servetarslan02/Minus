@@ -135,10 +135,27 @@ export default function V4EngineTab({ toast, status, refreshTick }) {
     }
   };
 
+  const battleAbortRef = useRef(null);
+  const evalAbortRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      battleAbortRef.current?.abort();
+      evalAbortRef.current?.abort();
+    };
+  }, []);
+
   const runEval = async () => {
+    evalAbortRef.current?.abort();
+    const controller = new AbortController();
+    evalAbortRef.current = controller;
     setBusy((b) => ({ ...b, eval: true }));
     try {
-      const r = await api("/api/eval/run");
+      const r = await api("/api/eval/run", { signal: controller.signal });
+      if (!mountedRef.current || evalAbortRef.current !== controller) return;
       const rep = r.report || r;
       setEvalReport(rep);
       if (r?.ok === false || rep?.passed === false) {
@@ -147,14 +164,21 @@ export default function V4EngineTab({ toast, status, refreshTick }) {
         toast?.("Tüm kalite testleri geçti.", "ok");
       }
     } catch (e) {
+      if (e?.name === "AbortError" || !mountedRef.current) return;
       toast?.(e.message, "err");
     } finally {
-      setBusy((b) => ({ ...b, eval: false }));
+      if (mountedRef.current && evalAbortRef.current === controller) {
+        setBusy((b) => ({ ...b, eval: false }));
+        evalAbortRef.current = null;
+      }
     }
   };
 
   const runBattle = async () => {
     if (!battlePrompt.trim()) return toast?.("Karşılaştırma için bir prompt gir.", "err");
+    battleAbortRef.current?.abort();
+    const controller = new AbortController();
+    battleAbortRef.current = controller;
     setBusy((b) => ({ ...b, battle: true }));
     setBattleRes(null);
     try {
@@ -163,6 +187,7 @@ export default function V4EngineTab({ toast, status, refreshTick }) {
       const parsedMax = Number(maxTokens);
       const r = await api("/api/battle/compare", {
         method: "POST",
+        signal: controller.signal,
         body: JSON.stringify({
           prompt: battlePrompt.trim(),
           model_a: modelA.trim() || undefined,
@@ -172,14 +197,19 @@ export default function V4EngineTab({ toast, status, refreshTick }) {
           max_tokens: Number.isFinite(parsedMax) && parsedMax > 0 ? Math.floor(parsedMax) : 4096,
         }),
       });
+      if (!mountedRef.current || battleAbortRef.current !== controller) return;
       setBattleRes(r);
       if (!r.ok) {
         toast?.(r.error || "Karşılaştırma başarısız.", "err");
       }
     } catch (e) {
+      if (e?.name === "AbortError" || !mountedRef.current) return;
       toast?.(e.message, "err");
     } finally {
-      setBusy((b) => ({ ...b, battle: false }));
+      if (mountedRef.current && battleAbortRef.current === controller) {
+        setBusy((b) => ({ ...b, battle: false }));
+        battleAbortRef.current = null;
+      }
     }
   };
 

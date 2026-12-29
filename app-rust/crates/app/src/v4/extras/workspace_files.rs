@@ -14,6 +14,21 @@ use std::{
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn take_chars_with_truncated(raw: &str, limit: usize) -> (String, usize, bool) {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if count == limit {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    (out, count, truncated)
+}
+
 pub async fn api_workspace_files(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -70,6 +85,9 @@ pub async fn api_workspace_files(
                     break;
                 }
                 let p = entry.path();
+                if crate::server::is_protected_windows_path(&p) {
+                    continue;
+                }
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if p.is_dir() {
                     if depth < 6 && !ignored.contains(name) && !name.starts_with('.') {
@@ -163,8 +181,7 @@ pub async fn api_workspace_file_read(
         };
         match extracted {
             Ok(raw) => {
-                let text: String = raw.chars().take(24_000).collect();
-                let chars = text.chars().count();
+                let (text, chars, truncated) = take_chars_with_truncated(&raw, 24_000);
                 let filename = p
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -175,7 +192,7 @@ pub async fn api_workspace_file_read(
                     "path": path_str,
                     "filename": filename,
                     "chars": chars,
-                    "truncated": raw.chars().count() > 24_000,
+                    "truncated": truncated,
                     "text": text
                 })
             }
@@ -293,14 +310,13 @@ pub async fn api_chat_extract_attachment(
         let _ = std::fs::remove_file(&tmp_path);
         match extracted {
             Ok(raw_text) => {
-                let truncated: String = raw_text.chars().take(24_000).collect();
-                let chars = truncated.chars().count();
+                let (text, chars, truncated) = take_chars_with_truncated(&raw_text, 24_000);
                 json!({
                     "ok": true,
                     "filename": safe_name,
                     "chars": chars,
-                    "truncated": raw_text.chars().count() > 24_000,
-                    "text": truncated
+                    "truncated": truncated,
+                    "text": text
                 })
             }
             Err(e) => json!({ "ok": false, "error": e }),
@@ -313,7 +329,7 @@ pub async fn api_chat_extract_attachment(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_base64_simple;
+    use super::{decode_base64_simple, take_chars_with_truncated};
 
     #[test]
     fn decode_base64_simple_roundtrip_and_invalid() {
@@ -321,5 +337,13 @@ mod tests {
         assert_eq!(decode_base64_simple("TWVyaGFiYQ==").unwrap(), b"Merhaba");
         assert_eq!(decode_base64_simple("TWVy aGFi YQ==\n").unwrap(), b"Merhaba");
         assert!(decode_base64_simple("***!").is_err());
+    }
+
+    #[test]
+    fn take_chars_with_truncated_single_pass_handles_turkish_utf8() {
+        let (s1, n1, t1) = take_chars_with_truncated("İğüşöç", 6);
+        assert_eq!((s1.as_str(), n1, t1), ("İğüşöç", 6, false));
+        let (s2, n2, t2) = take_chars_with_truncated("İğüşöç!", 6);
+        assert_eq!((s2.as_str(), n2, t2), ("İğüşöç", 6, true));
     }
 }

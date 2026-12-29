@@ -55,6 +55,7 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
   window.addEventListener('unhandledrejection', (e) => {
     pushLog(window.__jarvisConsoleLog, { level: 'rejection', ts: Date.now(), text: String(e.reason?.message || e.reason || '').slice(0, 300) });
   });
+  const safeLogUrl = (u) => String(u || '').split('?')[0].split('#')[0].slice(0, 220);
   if (typeof window.fetch === 'function') {
     const origFetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
@@ -62,10 +63,10 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
       window.__minusPendingNet = (window.__minusPendingNet || 0) + 1;
       try {
         const res = await origFetch(...args);
-        if (res.status >= 400) pushLog(window.__jarvisNetLog, { kind: 'fetch', status: res.status, url: String(url).slice(0, 220), ts: Date.now() });
+        if (res.status >= 400) pushLog(window.__jarvisNetLog, { kind: 'fetch', status: res.status, url: safeLogUrl(url), ts: Date.now() });
         return res;
       } catch (err) {
-        pushLog(window.__jarvisNetLog, { kind: 'fetch_err', status: 0, url: String(url).slice(0, 220), error: String(err?.message || err).slice(0, 140), ts: Date.now() });
+        pushLog(window.__jarvisNetLog, { kind: 'fetch_err', status: 0, url: safeLogUrl(url), error: String(err?.message || err).slice(0, 140), ts: Date.now() });
         throw err;
       } finally {
         window.__minusPendingNet = Math.max(0, (window.__minusPendingNet || 1) - 1);
@@ -77,7 +78,7 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
     const origOpen = XMLHttpRequest.prototype.open;
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(m, u, ...rest) {
-      this.__minusUrl = String(u || '').slice(0, 220);
+      this.__minusUrl = safeLogUrl(u);
       return origOpen.call(this, m, u, ...rest);
     };
     XMLHttpRequest.prototype.send = function(...args) {
@@ -117,18 +118,21 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
     }, true);
   }
 
-  const SELECTORS = [
+  const EXACT_SELECTORS = [
     '#onetrust-reject-all-handler',
     '#onetrust-accept-btn-handler',
     '#CybotCookiebotDialogBodyButtonDecline',
     '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
     '#didomi-notice-disagree-button',
     '.didomi-continue-without-agreeing',
+    'form[action*="consent.google"] button'
+  ];
+  const CONSENT_SCOPES = '#onetrust-consent-sdk, #CybotCookiebotDialog, #didomi-host, .qc-cmp2-container, [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [aria-label*="cookie" i]';
+  const SCOPED_REJECT_SELECTORS = [
     'button[id*="reject" i]',
     'button[aria-label*="Reject all" i]',
     'button[aria-label*="Tümünü reddet" i]',
-    'button[aria-label*="Reddet" i]',
-    'form[action*="consent.google"] button'
+    'button[aria-label*="Reddet" i]'
   ];
   const HIDE_CONTAINERS = [
     '#onetrust-consent-sdk',
@@ -148,10 +152,19 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
   let tries = 0;
   const sweep = () => {
     tries++;
-    for (const sel of SELECTORS) {
+    for (const sel of EXACT_SELECTORS) {
       const btn = document.querySelector(sel);
       if (btn && btn.offsetParent !== null) {
         try { btn.click(); return; } catch {}
+      }
+    }
+    const scopes = document.querySelectorAll(CONSENT_SCOPES);
+    for (const scope of scopes) {
+      for (const sel of SCOPED_REJECT_SELECTORS) {
+        const btn = scope.querySelector(sel);
+        if (btn && btn.offsetParent !== null) {
+          try { btn.click(); return; } catch {}
+        }
       }
     }
     if (tries >= 3) {
@@ -245,7 +258,7 @@ pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
             arr.iter()
                 .filter_map(|u| u.as_str().map(str::trim))
                 .filter(|u| minus_browser::is_safe_browser_navigation_url(u).is_ok())
-                .take(6)
+                .take(12)
                 .map(ToString::to_string)
                 .collect()
         })
@@ -254,6 +267,8 @@ pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
 }
 
 fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
+    use std::sync::atomic::AtomicU64;
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
     if list.is_empty() {
         return;
     }
@@ -261,7 +276,8 @@ fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
     let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
     let payload = json!({ "active_idx": active_idx, "urls": urls });
     let path = tabs_persist_path();
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, payload.to_string()) {
         eprintln!("[minus-window] browser_tabs.json geçici yazım hatası: {e}");
         return;
@@ -325,7 +341,7 @@ pub(super) fn short_title_from_url(url: &str) -> String {
     }
 }
 
-fn is_main_jarvis_ui_url(url: &str) -> bool {
+pub(super) fn is_main_jarvis_ui_url(url: &str) -> bool {
     let trimmed = url.trim();
     let is_home = trimmed.starts_with("http://127.0.0.1:8765/browser-home")
         || trimmed.starts_with("http://localhost:8765/browser-home");

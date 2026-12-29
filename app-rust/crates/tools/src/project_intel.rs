@@ -20,45 +20,63 @@ const SKIP_DIRS: &[&str] = &[
     "venv",
 ];
 
-/// `.gitignore` kurallarını yükler (dizin, dosya adı, `*.uzantı`, `**/` ve göreli yol kalıpları).
-fn load_gitignore_rules(root: &Path) -> Vec<String> {
+struct GitignoreRule {
+    pattern: String,
+    negated: bool,
+}
+
+/// `.gitignore` kurallarını yükler (dizin, dosya adı, `*.uzantı`, `**/`, `!negation` ve göreli yol kalıpları).
+fn load_gitignore_rules(root: &Path) -> Vec<GitignoreRule> {
     let Ok(raw) = fs::read_to_string(root.join(".gitignore")) else {
         return Vec::new();
     };
     raw.lines()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
-        .map(|l| {
-            let mut s = l.replace('\\', "/");
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let (negated, body) = match l.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, l),
+            };
+            let mut s = body.replace('\\', "/");
             while let Some(rest) = s.strip_prefix("**/") {
                 s = rest.to_string();
             }
-            s.trim_start_matches('/').trim_end_matches('/').to_string()
+            let cleaned = s.trim_start_matches('/').trim_end_matches('/').to_string();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(GitignoreRule {
+                    pattern: cleaned,
+                    negated,
+                })
+            }
         })
-        .filter(|l| !l.is_empty())
         .collect()
 }
 
-fn matches_gitignore(name: &str, rel_path: &str, rules: &[String]) -> bool {
-    for rule in rules {
-        if let Some(suffix) = rule.strip_prefix('*') {
-            if !suffix.contains('/') && name.ends_with(suffix) {
-                return true;
-            }
-        } else if let Some((dir_part, pat_part)) = rule.split_once("/*") {
-            if let Some(parent) = rel_path.rsplit_once('/').map(|(p, _)| p)
-                && parent == dir_part && name.ends_with(pat_part) {
-                    return true;
-                }
-        } else if rule.contains('/') {
-            if rel_path == rule || rel_path.starts_with(&format!("{rule}/")) {
-                return true;
-            }
-        } else if name.eq_ignore_ascii_case(rule) {
-            return true;
+fn rule_matches(name: &str, rel_path: &str, rule: &str) -> bool {
+    if let Some(suffix) = rule.strip_prefix('*') {
+        !suffix.contains('/') && name.ends_with(suffix)
+    } else if let Some((dir_part, pat_part)) = rule.split_once("/*") {
+        rel_path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| parent == dir_part && name.ends_with(pat_part))
+    } else if rule.contains('/') {
+        rel_path == rule || rel_path.starts_with(&format!("{rule}/"))
+    } else {
+        name.eq_ignore_ascii_case(rule)
+    }
+}
+
+fn matches_gitignore(name: &str, rel_path: &str, rules: &[GitignoreRule]) -> bool {
+    let mut ignored = false;
+    for r in rules {
+        if rule_matches(name, rel_path, &r.pattern) {
+            ignored = !r.negated;
         }
     }
-    false
+    ignored
 }
 
 #[derive(Default)]
@@ -74,7 +92,7 @@ fn walk_project_stats(
     root: &Path,
     dir: &Path,
     depth: usize,
-    rules: &[String],
+    rules: &[GitignoreRule],
     state: &mut ProjectWalkState,
 ) {
     if depth > 6 || state.total_files >= 4000 {
@@ -369,6 +387,22 @@ mod tests {
         // Sadece çalışma_notu.rs taranmalı (şifreler.bak, nested_junk, app.log ve depth>6 hariç)
         assert_eq!(res["total_files_scanned"], json!(1));
         assert_eq!(res["skipped_by_gitignore"], json!(3));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn analyze_project_supports_gitignore_negation_rules() {
+        let tmp = std::env::temp_dir().join(format!("minus_gi_neg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join(".gitignore"), "*.log\n!important.log\n").unwrap();
+        fs::write(tmp.join("src").join("drop.log"), "drop").unwrap();
+        fs::write(tmp.join("src").join("important.log"), "keep").unwrap();
+
+        let res = analyze_project(&tmp);
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["total_files_scanned"], json!(1));
+        assert_eq!(res["skipped_by_gitignore"], json!(1));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

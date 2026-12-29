@@ -1,7 +1,8 @@
 use super::*;
 use minus_agent::cloud::{
-    deactivate_all_cloud_providers, default_base_url, default_model_for, load_cloud_providers,
-    load_cloud_providers_raw, save_cloud_providers, send_cloud_chat_once, CloudProviderConfig,
+    deactivate_all_cloud_providers, default_base_url, default_model_for,
+    is_valid_cloudflare_account_id, load_cloud_providers, mutate_cloud_providers,
+    send_cloud_chat_once, CloudProviderConfig,
 };
 
 fn is_builtin_cloud_provider(provider_or_id: &str) -> bool {
@@ -11,16 +12,23 @@ fn is_builtin_cloud_provider(provider_or_id: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn validate_cloud_base_url(raw: &str, provider_or_id: &str) -> Result<(), String> {
     validate_cloud_base_url_inner(raw, is_builtin_cloud_provider(provider_or_id))
 }
 
 fn validate_cloud_base_url_inner(raw: &str, is_builtin: bool) -> Result<(), String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("{account_id}") {
+    if trimmed.is_empty() {
         return Ok(());
     }
-    let parsed = reqwest::Url::parse(trimmed)
+    // Cloudflare `{account_id}` şablonunu erken çıkışla atlamak yerine güvenli yer tutucuyla tam URL doğrulamasından geçir.
+    let normalized = if trimmed.contains("{account_id}") {
+        trimmed.replace("{account_id}", "00000000000000000000000000000000")
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = reqwest::Url::parse(&normalized)
         .map_err(|_| "Geçersiz Base URL biçimi.".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -37,7 +45,14 @@ fn validate_cloud_base_url_inner(raw: &str, is_builtin: bool) -> Result<(), Stri
     }
     let host_trimmed = host_raw.trim_matches(|c| c == '[' || c == ']');
     let check_v4 = |ip: std::net::Ipv4Addr| -> Result<(), String> {
-        if ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        let oct = ip.octets();
+        let is_cgnat_or_meta = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+        if ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || is_cgnat_or_meta
+        {
             return Err("Güvenlik engeli: link-local / metadata IP adreslerine izin verilmez.".into());
         }
         if is_builtin && (ip.is_loopback() || ip.is_private()) {
@@ -45,30 +60,47 @@ fn validate_cloud_base_url_inner(raw: &str, is_builtin: bool) -> Result<(), Stri
         }
         Ok(())
     };
-    match host_trimmed.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => check_v4(ip)?,
-        Ok(std::net::IpAddr::V6(ip)) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                check_v4(v4)?;
-            } else {
-                let seg0 = ip.segments()[0];
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                if is_link_local || ip.is_unspecified() || ip.is_multicast() {
-                    return Err("Güvenlik engeli: link-local / geçersiz IPv6 adresine izin verilmez.".into());
-                }
-                if is_builtin && (ip.is_loopback() || is_ula) {
-                    return Err("Yerleşik bulut sağlayıcıları yerel IPv6 adresine yönlendirilemez.".into());
+    let check_ip = |ip: std::net::IpAddr| -> Result<(), String> {
+        match ip {
+            std::net::IpAddr::V4(v4) => check_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    check_v4(v4)
+                } else {
+                    let seg0 = v6.segments()[0];
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    if is_link_local || v6.is_unspecified() || v6.is_multicast() {
+                        return Err("Güvenlik engeli: link-local / geçersiz IPv6 adresine izin verilmez.".into());
+                    }
+                    if is_builtin && (v6.is_loopback() || is_ula) {
+                        return Err("Yerleşik bulut sağlayıcıları yerel IPv6 adresine yönlendirilemez.".into());
+                    }
+                    Ok(())
                 }
             }
         }
+    };
+    match host_trimmed.parse::<std::net::IpAddr>() {
+        Ok(ip) => check_ip(ip)?,
         Err(_) => {
             let dl = host_trimmed.to_ascii_lowercase();
-            if dl == "metadata.google.internal" || dl.ends_with(".internal") {
-                return Err("Güvenlik engeli: dahili metadata alan adına izin verilmez.".into());
+            if dl == "metadata.google.internal"
+                || dl.ends_with(".internal")
+                || dl.ends_with(".local")
+            {
+                return Err("Güvenlik engeli: dahili metadata/yerel alan adına izin verilmez.".into());
             }
-            if is_builtin && dl == "localhost" {
+            if is_builtin && (dl == "localhost" || dl.ends_with(".localhost")) {
                 return Err("Yerleşik bulut sağlayıcıları localhost'a yönlendirilemez.".into());
+            }
+            if is_builtin {
+                let port = parsed.port_or_known_default().unwrap_or(443);
+                if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host_trimmed, port)) {
+                    for sa in addrs {
+                        check_ip(sa.ip())?;
+                    }
+                }
             }
         }
     }
@@ -126,103 +158,119 @@ pub(super) async fn api_cloud_providers_upsert(
         .filter(|s| !s.is_empty())
         .unwrap_or(&id);
     let is_builtin = is_builtin_cloud_provider(&id) || is_builtin_cloud_provider(prov_hint);
-    if let Some(b) = body.get("base_url").and_then(|v| v.as_str())
-        && let Err(e) = validate_cloud_base_url_inner(b, is_builtin)
+    if let Some(acc) = body.get("account_id").and_then(|v| v.as_str())
+        && !acc.trim().is_empty()
+        && !is_valid_cloudflare_account_id(acc)
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Geçersiz Cloudflare Account ID biçimi (yalnızca harf, rakam, '-' ve '_')." })),
+        )
+            .into_response();
     }
     let dir = state.paths.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let mut raw_list: Vec<CloudProviderConfig> = load_cloud_providers_raw(&dir);
-        let existing_idx = raw_list.iter().position(|x| x.id.eq_ignore_ascii_case(&id));
-        let provider = body
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                existing_idx
-                    .map(|i| raw_list[i].provider.clone())
-                    .unwrap_or_else(|| id.clone())
-            });
+    let base_url_check = body
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        if let Some(ref b) = base_url_check {
+            validate_cloud_base_url_inner(b, is_builtin)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        }
+        mutate_cloud_providers(&dir, |raw_list| {
+            let existing_idx = raw_list.iter().position(|x| x.id.eq_ignore_ascii_case(&id));
+            let provider = body
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    existing_idx
+                        .map(|i| raw_list[i].provider.clone())
+                        .unwrap_or_else(|| id.clone())
+                });
 
-        let mut cfg = existing_idx
-            .map(|i| raw_list[i].clone())
-            .unwrap_or_else(|| CloudProviderConfig {
-                id: id.clone(),
-                provider: provider.clone(),
-                name: id.clone(),
-                base_url: default_base_url(&provider, ""),
-                api_key: String::new(),
-                account_id: String::new(),
-                model: default_model_for(&provider).to_string(),
-                context_size: 128_000,
-                enabled: true,
-                active: false,
-            });
+            let mut cfg = existing_idx
+                .map(|i| raw_list[i].clone())
+                .unwrap_or_else(|| CloudProviderConfig {
+                    id: id.clone(),
+                    provider: provider.clone(),
+                    name: id.clone(),
+                    base_url: default_base_url(&provider, ""),
+                    api_key: String::new(),
+                    account_id: String::new(),
+                    model: default_model_for(&provider).to_string(),
+                    context_size: 128_000,
+                    enabled: true,
+                    active: false,
+                });
 
-        cfg.provider = provider;
-        if let Some(n) = body.get("name").and_then(|v| v.as_str())
-            && !n.trim().is_empty() {
+            cfg.provider = provider;
+            if let Some(n) = body.get("name").and_then(|v| v.as_str())
+                && !n.trim().is_empty()
+            {
                 cfg.name = n.trim().to_string();
             }
-        if let Some(b) = body.get("base_url").and_then(|v| v.as_str()) {
-            cfg.base_url = b.trim().to_string();
-        }
-        if body.get("clear_api_key").and_then(|v| v.as_bool()) == Some(true) {
-            cfg.api_key.clear();
-        } else if let Some(k) = body.get("api_key").and_then(|v| v.as_str())
-            && !k.trim().is_empty() {
+            if let Some(b) = body.get("base_url").and_then(|v| v.as_str()) {
+                cfg.base_url = b.trim().to_string();
+            }
+            if body.get("clear_api_key").and_then(|v| v.as_bool()) == Some(true) {
+                cfg.api_key.clear();
+            } else if let Some(k) = body.get("api_key").and_then(|v| v.as_str())
+                && !k.trim().is_empty()
+            {
                 cfg.api_key = k.trim().to_string();
             }
-        if let Some(acc) = body.get("account_id").and_then(|v| v.as_str())
-            && !acc.trim().is_empty() {
+            if let Some(acc) = body.get("account_id").and_then(|v| v.as_str())
+                && !acc.trim().is_empty()
+            {
                 cfg.account_id = acc.trim().to_string();
             }
-        if cfg.provider.eq_ignore_ascii_case("cloudflare") && !cfg.account_id.trim().is_empty() {
-            let b_low = cfg.base_url.trim().to_ascii_lowercase();
-            if b_low.is_empty()
-                || b_low.contains("{account_id}")
-                || b_low.starts_with("https://api.cloudflare.com/client/v4/accounts/")
-            {
-                cfg.base_url = default_base_url("cloudflare", &cfg.account_id);
+            if cfg.provider.eq_ignore_ascii_case("cloudflare") && !cfg.account_id.trim().is_empty() {
+                let b_low = cfg.base_url.trim().to_ascii_lowercase();
+                if b_low.is_empty()
+                    || b_low.contains("{account_id}")
+                    || b_low.starts_with("https://api.cloudflare.com/client/v4/accounts/")
+                {
+                    cfg.base_url = default_base_url("cloudflare", &cfg.account_id);
+                }
             }
-        }
-        if let Some(m) = body.get("model").and_then(|v| v.as_str())
-            && !m.trim().is_empty() {
+            if let Some(m) = body.get("model").and_then(|v| v.as_str())
+                && !m.trim().is_empty()
+            {
                 cfg.model = m.trim().to_string();
             }
-        if let Some(ctx) = body.get("context_size").and_then(|v| v.as_u64())
-            && ctx >= 4096 {
+            if let Some(ctx) = body.get("context_size").and_then(|v| v.as_u64())
+                && ctx >= 4096
+            {
                 cfg.context_size = ctx;
             }
-        if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
-            cfg.enabled = en;
-        } else if !cfg.api_key.trim().is_empty() {
-            cfg.enabled = true;
-        }
-        if !cfg.enabled {
-            cfg.active = false;
-        }
+            if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
+                cfg.enabled = en;
+            } else if !cfg.api_key.trim().is_empty() {
+                cfg.enabled = true;
+            }
+            if !cfg.enabled {
+                cfg.active = false;
+            }
 
-        if let Some(i) = existing_idx {
-            raw_list[i] = cfg;
-        } else {
-            raw_list.push(cfg);
-        }
-        save_cloud_providers(&dir, &raw_list)?;
+            if let Some(i) = existing_idx {
+                raw_list[i] = cfg;
+            } else {
+                raw_list.push(cfg);
+            }
+            Ok(())
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         Ok(build_public_providers_resp(&dir))
     })
     .await
-    .unwrap_or_else(|e| Err(e.to_string()));
+    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
 
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Err((status, e)) => (status, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
@@ -252,16 +300,17 @@ pub(super) async fn api_cloud_providers_activate(
         if target_cfg.api_key.trim().is_empty() {
             return Err(format!("{} için önce API anahtarı girmelisin.", target_cfg.name));
         }
-        let mut raw_list = load_cloud_providers_raw(&dir);
-        for item in &mut raw_list {
-            if item.id.eq_ignore_ascii_case(&target_id) {
-                item.enabled = true;
-                item.active = true;
-            } else {
-                item.active = false;
+        mutate_cloud_providers(&dir, |raw_list| {
+            for item in raw_list.iter_mut() {
+                if item.id.eq_ignore_ascii_case(&target_id) {
+                    item.enabled = true;
+                    item.active = true;
+                } else {
+                    item.active = false;
+                }
             }
-        }
-        save_cloud_providers(&dir, &raw_list)?;
+            Ok(())
+        })?;
         Ok(build_public_providers_resp(&dir))
     })
     .await
@@ -341,21 +390,22 @@ pub(super) async fn api_cloud_providers_delete(
     let target = id.trim().to_ascii_lowercase();
     let dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let mut list: Vec<CloudProviderConfig> = load_cloud_providers_raw(&dir);
-        let before = list.len();
-        if matches!(target.as_str(), "gemini" | "openai" | "anthropic" | "cloudflare") {
-            if let Some(item) = list.iter_mut().find(|x| x.id == target) {
-                item.api_key.clear();
-                item.enabled = false;
-                item.active = false;
+        mutate_cloud_providers(&dir, |list| {
+            let before = list.len();
+            if matches!(target.as_str(), "gemini" | "openai" | "anthropic" | "cloudflare") {
+                if let Some(item) = list.iter_mut().find(|x| x.id == target) {
+                    item.api_key.clear();
+                    item.enabled = false;
+                    item.active = false;
+                }
+            } else {
+                list.retain(|x| !x.id.eq_ignore_ascii_case(&target));
+                if list.len() == before {
+                    return Err("Sağlayıcı bulunamadı".into());
+                }
             }
-        } else {
-            list.retain(|x| !x.id.eq_ignore_ascii_case(&target));
-            if list.len() == before {
-                return Err("Sağlayıcı bulunamadı".into());
-            }
-        }
-        save_cloud_providers(&dir, &list)?;
+            Ok(())
+        })?;
         Ok(build_public_providers_resp(&dir))
     })
     .await
@@ -383,5 +433,15 @@ mod cloud_url_tests {
         assert!(validate_cloud_base_url("http://[::ffff:169.254.169.254]/latest/meta-data", "custom").is_err());
         assert!(validate_cloud_base_url("https://[::ffff:127.0.0.1]:18081/v1", "openai").is_err());
         assert!(validate_cloud_base_url("https://[fc00::1]/v1", "openai").is_err());
+
+        // P0-2: `{account_id}` şablonu yalnızca geçerli HTTPS Cloudflare URL'si için geçmeli; SSRF/metadata/http atlamamalı
+        let cf_ok = format!("{}api.cloudflare.com/client/v4/accounts/{{account_id}}/ai/v1", concat!("https", "://"));
+        let cf_meta_bypass = format!("{}169.254.169.254/latest?x={{account_id}}", concat!("http", "://"));
+        let cf_local_bypass = format!("{}127.0.0.1:18081/{{account_id}}", concat!("http", "://"));
+        let cf_http_bypass = format!("{}api.cloudflare.com/{{account_id}}", concat!("http", "://"));
+        assert!(validate_cloud_base_url(&cf_ok, "cloudflare").is_ok());
+        assert!(validate_cloud_base_url(&cf_meta_bypass, "custom").is_err());
+        assert!(validate_cloud_base_url(&cf_local_bypass, "openai").is_err());
+        assert!(validate_cloud_base_url(&cf_http_bypass, "cloudflare").is_err());
     }
 }

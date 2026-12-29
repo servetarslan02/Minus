@@ -2,7 +2,7 @@ use crate::{AppState, StreamJob};
 use axum::{
     body::Body,
     http::{header, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use bytes::Bytes;
 use minus_core::port_open;
@@ -241,7 +241,7 @@ pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
         .header(header::CONNECTION, "close")
         .header("X-Accel-Buffering", "no")
         .body(Body::from_stream(stream))
-        .unwrap()
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[cfg(test)]

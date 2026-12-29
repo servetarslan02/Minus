@@ -128,9 +128,23 @@ use serde_json::{Map, Value};
         let mut out = String::with_capacity(code.len());
         let mut i = 0;
         let mut in_str = false;
+        let mut in_verbatim = false;
         let mut escaped = false;
         while i < chars.len() {
             let c = chars[i];
+            if in_verbatim {
+                out.push(c);
+                if c == '"' {
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    in_verbatim = false;
+                }
+                i += 1;
+                continue;
+            }
             if in_str {
                 out.push(c);
                 if escaped {
@@ -141,6 +155,13 @@ use serde_json::{Map, Value};
                     in_str = false;
                 }
                 i += 1;
+                continue;
+            }
+            if c == '@' && i + 1 < chars.len() && chars[i + 1] == '"' {
+                in_verbatim = true;
+                out.push('@');
+                out.push('"');
+                i += 2;
                 continue;
             }
             if c == '"' {
