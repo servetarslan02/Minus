@@ -50,7 +50,6 @@ pub async fn api_workspace_files(
             "yedekler",
             "cdp-profile",
             "Minus.exe.WebView2",
-            "Minus.exe.WebView2",
             "ui-dist",
             "_arsiv",
             "logs",

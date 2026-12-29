@@ -276,7 +276,8 @@ pub(crate) fn is_indexable_text_file(p: &Path) -> bool {
         .to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "md" | "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "cs" | "toml" | "yaml" | "yml" | "json" | "csv" | "html" | "css" | "sql"
+        "md" | "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "cs" | "go" | "php" | "vue" | "svelte"
+            | "sh" | "ps1" | "bat" | "xml" | "ini" | "cfg" | "toml" | "yaml" | "yml" | "json" | "csv" | "html" | "css" | "sql"
     )
 }
 

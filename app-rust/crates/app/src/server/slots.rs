@@ -418,10 +418,12 @@ pub(super) async fn api_slots(
             let model_ctx = fetch_strata_loaded_ctx(&state.http, strata_port)
                 .await
                 .unwrap_or(0);
-            let max_ctx = if model_ctx > 0 {
-                model_ctx.max(mon_ctx)
+            let max_ctx = if model_ctx > 0 && mon_ctx > 0 {
+                mon_ctx.min(model_ctx)
             } else if mon_ctx > 0 {
                 mon_ctx
+            } else if model_ctx > 0 {
+                model_ctx
             } else {
                 ctx_size
             };

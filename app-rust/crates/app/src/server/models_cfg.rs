@@ -607,6 +607,121 @@ pub(super) async fn api_strata_profile_delete(
     }
 }
 
+fn clean_release_notes(body: &str, release_tag: &str) -> Vec<String> {
+    let mut in_comment = false;
+    let mut in_tag = false;
+    let mut out: Vec<String> = Vec::new();
+    let tag_lower = release_tag.trim().trim_start_matches('v').to_ascii_lowercase();
+    for raw_line in body.lines() {
+        let mut s = raw_line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // HTML yorum bloklarını atla
+        if in_comment {
+            if s.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if s.contains("<!--") {
+            if !s.contains("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        // HTML etiketlerini satırlar arası koruyarak temizle (<p align="center">, çok satırlı <img ...>, <picture>)
+        let mut stripped = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => stripped.push(ch),
+                _ => {}
+            }
+        }
+        s = stripped.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Ayraç satırlarını atla (---, ***, ___)
+        if s.len() >= 3 && s.chars().all(|c| c == '-' || c == '*' || c == '_' || c == ' ') {
+            continue;
+        }
+        // Markdown görsel / rozet satırlarını atla
+        if s.starts_with("![") || s.starts_with("[![") {
+            continue;
+        }
+        // Başlık/madde işaretlerini ve inline markdown'ı temizle
+        let clean = s
+            .trim_start_matches(['#', '-', '*', '>', ' '])
+            .replace("**", "")
+            .replace('`', "");
+        // [metin](url) -> metin
+        let mut plain = String::with_capacity(clean.len());
+        let mut chars = clean.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '[' {
+                let mut label = String::new();
+                let mut closed = false;
+                for nc in chars.by_ref() {
+                    if nc == ']' {
+                        closed = true;
+                        break;
+                    }
+                    label.push(nc);
+                }
+                if closed && chars.peek() == Some(&'(') {
+                    chars.next();
+                    let mut depth = 1;
+                    for nc in chars.by_ref() {
+                        if nc == '(' {
+                            depth += 1;
+                        } else if nc == ')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    plain.push_str(&label);
+                } else {
+                    plain.push('[');
+                    plain.push_str(&label);
+                    if closed {
+                        plain.push(']');
+                    }
+                }
+            } else {
+                plain.push(c);
+            }
+        }
+        let plain = plain.trim();
+        if plain.is_empty() {
+            continue;
+        }
+        // Yalnızca URL olan satırları atla
+        if plain.starts_with("http://") || plain.starts_with("https://") {
+            continue;
+        }
+        // Etikette zaten yazan "Strata 0.2.45" gibi salt sürüm başlığını atla
+        let lower = plain.to_ascii_lowercase();
+        if !tag_lower.is_empty() && (lower == format!("strata {tag_lower}") || lower == format!("strata v{tag_lower}") || lower == tag_lower) {
+            continue;
+        }
+        let final_line = if plain.chars().count() > 140 {
+            format!("{}…", plain.chars().take(139).collect::<String>())
+        } else {
+            plain.to_string()
+        };
+        out.push(final_line);
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut res = tokio::task::spawn_blocking(check_strata_updates)
         .await
@@ -625,28 +740,19 @@ pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Js
         if resp.status().is_success() {
             if let Ok(rel) = resp.json::<Value>().await {
                 if let Some(obj) = res.as_object_mut() {
-                    if let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) {
-                        obj.insert("release_tag".into(), json!(tag));
+                    let tag_str = rel
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !tag_str.is_empty() {
+                        obj.insert("release_tag".into(), json!(tag_str));
                     }
                     if let Some(url) = rel.get("html_url").and_then(|v| v.as_str()) {
                         obj.insert("release_url".into(), json!(url));
                     }
                     if let Some(body) = rel.get("body").and_then(|v| v.as_str()) {
-                        let short: Vec<String> = body
-                            .lines()
-                            .map(|l| l.trim())
-                            .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
-                            .take(4)
-                            .map(|l| {
-                                let clean = l.trim_start_matches(['#', '-', '*', ' ']).trim();
-                                if clean.chars().count() > 140 {
-                                    format!("{}…", clean.chars().take(139).collect::<String>())
-                                } else {
-                                    clean.to_string()
-                                }
-                            })
-                            .filter(|l| !l.is_empty())
-                            .collect();
+                        let short = clean_release_notes(body, &tag_str);
                         if !short.is_empty() {
                             obj.insert("release_notes".into(), json!(short));
                         }
@@ -656,6 +762,10 @@ pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Js
         }
     }
     Json(res)
+}
+
+pub(super) async fn api_strata_update_progress() -> Json<Value> {
+    Json(get_strata_update_progress())
 }
 
 pub(super) async fn api_strata_update(
@@ -704,64 +814,25 @@ pub(super) async fn api_dialog_pick(Json(body): Json<Value>) -> Json<Value> {
         } else {
             "Model Klasörü Seç"
         })
-        .replace('\'', "''");
+        .to_string();
     let filter = body
         .get("filter")
         .and_then(|v| v.as_str())
         .unwrap_or("Model dosyaları (*.gguf;*.strata;*.safetensors;*.bin)|*.gguf;*.strata;*.safetensors;*.bin|Tüm dosyalar (*.*)|*.*")
-        .replace('\'', "''");
+        .to_string();
     let initial = body
         .get("initial_dir")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
-        .replace('\'', "''");
+        .to_string();
 
     let res = tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let script = if mode == "file" {
-                format!(
-                    "Add-Type -AssemblyName System.Windows.Forms; \
-                     $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost=$true;Opacity=0;ShowInTaskbar=$false;Width=1;Height=1}}; \
-                     $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
-                     $dlg.Title = '{title}'; \
-                     $dlg.Filter = '{filter}'; \
-                     $init = '{initial}'; if ($init -and (Test-Path $init)) {{ if (Test-Path $init -PathType Container) {{ $dlg.InitialDirectory = $init }} else {{ $dlg.InitialDirectory = Split-Path -Parent $init }} }}; \
-                     $owner.Show(); $owner.Activate(); \
-                     $r = $dlg.ShowDialog($owner); $owner.Close(); $owner.Dispose(); \
-                     if ($r -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($dlg.FileName) }}"
-                )
-            } else {
-                format!(
-                    "Add-Type -AssemblyName System.Windows.Forms; \
-                     $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost=$true;Opacity=0;ShowInTaskbar=$false;Width=1;Height=1}}; \
-                     $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
-                     $dlg.Title = '{title}'; \
-                     $dlg.ValidateNames = $false; \
-                     $dlg.CheckFileExists = $false; \
-                     $dlg.CheckPathExists = $true; \
-                     $dlg.FileName = 'Klasor Sec'; \
-                     $dlg.Filter = 'Klasörler|*.folder_pick_none|Model dosyaları (*.gguf;*.strata;*.safetensors;*.bin)|*.gguf;*.strata;*.safetensors;*.bin'; \
-                     $init = '{initial}'; if ($init -and (Test-Path $init)) {{ if (Test-Path $init -PathType Container) {{ $dlg.InitialDirectory = $init }} else {{ $dlg.InitialDirectory = Split-Path -Parent $init }} }}; \
-                     $owner.Show(); $owner.Activate(); \
-                     $r = $dlg.ShowDialog($owner); $owner.Close(); $owner.Dispose(); \
-                     if ($r -eq [System.Windows.Forms.DialogResult]::OK) {{ $sel = $dlg.FileName; if (-not (Test-Path $sel -PathType Container)) {{ $sel = Split-Path -Parent $sel }}; [Console]::Out.Write($sel) }}"
-                )
-            };
-            let mut cmd = std::process::Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-Sta", "-ExecutionPolicy", "Bypass", "-Command", &script])
-                .creation_flags(0x0800_0000);
-            match cmd.output() {
-                Ok(out) => {
-                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if chosen.is_empty() {
-                        json!({ "ok": true, "cancelled": true, "path": "" })
-                    } else {
-                        json!({ "ok": true, "cancelled": false, "path": chosen })
-                    }
-                }
+            match pick_path_native_win32(&mode, &title, &filter, &initial) {
+                Ok(Some(chosen)) => json!({ "ok": true, "cancelled": false, "path": chosen }),
+                Ok(None) => json!({ "ok": true, "cancelled": true, "path": "" }),
                 Err(e) => json!({ "ok": false, "error": format!("Dosya/klasör seçici açılamadı: {e}") }),
             }
         }
@@ -776,11 +847,213 @@ pub(super) async fn api_dialog_pick(Json(body): Json<Value>) -> Json<Value> {
     Json(res)
 }
 
+#[cfg(windows)]
+fn parse_dialog_filter_specs(filter: &str) -> Vec<(Vec<u16>, Vec<u16>)> {
+    use std::os::windows::ffi::OsStrExt;
+    let parts: Vec<&str> = filter.split('|').collect();
+    let mut specs = Vec::new();
+    for pair in parts.chunks_exact(2) {
+        let name = pair[0].trim();
+        let spec = pair[1].trim();
+        if name.is_empty() || spec.is_empty() {
+            continue;
+        }
+        let name_w: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let spec_w: Vec<u16> = std::ffi::OsStr::new(spec)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        specs.push((name_w, spec_w));
+    }
+    specs
+}
+
+#[cfg(windows)]
+fn pick_path_native_win32(
+    mode: &str,
+    title: &str,
+    filter: &str,
+    initial: &str,
+) -> Result<Option<String>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr_init.is_ok();
+        let _guard = scopeguard_uninit(should_uninit, CoUninitialize);
+
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            .map_err(|e| format!("IFileOpenDialog oluşturulamadı: {e}"))?;
+
+        let mut opts = dialog
+            .GetOptions()
+            .map_err(|e| format!("Dialog seçenekleri okunamadı: {e}"))?;
+        opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+        if mode != "file" {
+            opts |= FOS_PICKFOLDERS;
+        }
+        dialog
+            .SetOptions(opts)
+            .map_err(|e| format!("Dialog seçenekleri ayarlanamadı: {e}"))?;
+
+        let title_w: Vec<u16> = std::ffi::OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+
+        let filter_bufs = if mode == "file" {
+            parse_dialog_filter_specs(filter)
+        } else {
+            Vec::new()
+        };
+        if !filter_bufs.is_empty() {
+            let specs: Vec<COMDLG_FILTERSPEC> = filter_bufs
+                .iter()
+                .map(|(n, s)| COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(n.as_ptr()),
+                    pszSpec: PCWSTR(s.as_ptr()),
+                })
+                .collect();
+            let _ = dialog.SetFileTypes(&specs);
+            let _ = dialog.SetFileTypeIndex(1);
+        }
+
+        if !initial.is_empty() {
+            let p = Path::new(initial);
+            let dir_opt = if p.is_dir() {
+                Some(p)
+            } else {
+                p.parent().filter(|parent| parent.is_dir())
+            };
+            if let Some(dir) = dir_opt {
+                let dir_w: Vec<u16> = dir
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                if let Ok(folder_item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&folder_item);
+                }
+            }
+        }
+
+        if let Err(e) = dialog.Show(None) {
+            if e.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(format!("Dialog gösterilemedi: {e}"));
+        }
+
+        let item = dialog
+            .GetResult()
+            .map_err(|e| format!("Seçilen yol alınamadı: {e}"))?;
+        let raw: PWSTR = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("Yol metne çevrilemedi: {e}"))?;
+        let path_str = raw
+            .to_string()
+            .map_err(|e| format!("UTF-16 yol çözülemedi: {e}"));
+        CoTaskMemFree(Some(raw.0 as *const _));
+        let path_str = path_str?;
+        if path_str.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path_str))
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ComUninitGuard(bool);
+
+#[cfg(windows)]
+impl Drop for ComUninitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn scopeguard_uninit(active: bool, _uninit: unsafe fn()) -> ComUninitGuard {
+    ComUninitGuard(active)
+}
+
 pub(super) async fn api_gemini_control(Json(_body): Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": false,
         "running": false,
         "error": "Gemini köprüsü bu Rust sürümünde devre dışı; yerel llama-server kullanılıyor."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_release_notes;
+
+    #[test]
+    fn clean_release_notes_strips_html_badges_comments_and_title() {
+        let body = r#"
+# Strata 0.2.45
+<!--
+  hidden comment line
+  another hidden line
+-->
+<p align="center">
+<picture>
+<img
+  src="https://example.com/banner.png"
+  alt="Strata banner"
+/>
+</picture>
+</p>
+---
+[![Build](https://img.shields.io/badge/build-ok-green)](https://example.com)
+https://example.com/bare-link
+- **Faster** KV cache eviction on [RTX 4090](https://example.com/gpu)
+* Fixed `strata update` progress reporting
+- Third real note line
+- Fourth real note line
+- Fifth line should be dropped
+"#;
+        let out = clean_release_notes(body, "v0.2.45");
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], "Faster KV cache eviction on RTX 4090");
+        assert_eq!(out[1], "Fixed strata update progress reporting");
+        assert_eq!(out[2], "Third real note line");
+        assert_eq!(out[3], "Fourth real note line");
+    }
+
+    #[test]
+    fn clean_release_notes_handles_only_html_and_long_lines() {
+        assert!(clean_release_notes("<p align=\"center\"><img src=\"x\"></p>", "0.2.45").is_empty());
+        let long = "a".repeat(200);
+        let out = clean_release_notes(&long, "0.2.45");
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ends_with('…'));
+        assert_eq!(out[0].chars().count(), 140);
+    }
 }
 

@@ -1482,6 +1482,160 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
 }
 
 #[tokio::test]
+async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_survival() {
+    use axum::{routing::post, Json as AxJson, Router};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    // 1. Mock LLM sunucusu: gelen payload'ı doğrula (enable_thinking=false, reasoning_effort=none, tool_calls içeriyor)
+    // ve <think>...</think> içeren bir özet dön.
+    let captured_req: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
+    let cap_clone = captured_req.clone();
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |AxJson(body): AxJson<Value>| {
+            let cap = cap_clone.clone();
+            async move {
+                *cap.lock().unwrap() = Some(body);
+                AxJson(json!({
+                    "choices": [{
+                        "message": {
+                            "content": "<think>ic dusunce</think>### 1. Ana Hedef ve İlk Kullanıcı İstekleri\nKÖK_GÖREV_42: Tüm crate denetimi.\n### 2. Tamamlanan İşler\n`read_file` ile `crates/app/src/main.rs` incelendi.\n### 4. Şu An Nerede Kalındı\nSırada `memory_api.rs` var."
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let client = Client::new();
+    let test_msgs = vec![
+        json!({"role": "user", "content": "KÖK_GÖREV_42: Tüm crate denetimi yap"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "t1", "function": {"name": "read_file", "arguments": r#"{"path":"crates/app/src/main.rs"}"#}}]}),
+        json!({"role": "tool", "tool_call_id": "t1", "name": "read_file", "content": "fn main() {}"}),
+        json!({"role": "assistant", "content": "main.rs bitti, sırada memory_api.rs var."}),
+    ];
+    let (llm_sum, src) = generate_summary_via_llm_with_auth(
+        &client,
+        &format!("http://{mock_addr}"),
+        Some("sk-test-token"),
+        Some("qwen4-test"),
+        &test_msgs,
+        6000,
+    )
+    .await;
+    assert_eq!(src, "llm", "Mock LLM'den özet gelmeli");
+    assert!(!llm_sum.contains("<think>"), "thinking etiketi sızmamalı: {llm_sum}");
+    assert!(llm_sum.contains("KÖK_GÖREV_42") && llm_sum.contains("memory_api.rs"));
+
+    let req_body = captured_req.lock().unwrap().clone().expect("mock istek yakalanmalı");
+    assert_eq!(req_body["reasoning_effort"], json!("none"));
+    assert_eq!(req_body["chat_template_kwargs"]["enable_thinking"], json!(false));
+    assert!(req_body["max_tokens"].as_u64().unwrap_or(0) >= 900);
+    let sent_user = req_body["messages"][1]["content"].as_str().unwrap_or("");
+    assert!(sent_user.contains("read_file("), "LLM'e giden transkript tool_calls içermeli: {sent_user}");
+    mock_srv.abort();
+
+    // 2. Gerçek session.db + Axum /api/sessions/{id}/compact + LIMIT-ötesi özet koruma testi
+    let (state, dir) = make_test_state("destructive_compact_full");
+    let state_ref = state.clone();
+    let app = build_api_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+
+    let sid = "sess_destructive_compact_1";
+    let tool_hist = vec![
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c_init", "type": "function", "function": {"name": "write_file", "arguments": r#"{"path":"15-app.md"}"#}}]}),
+        json!({"role": "tool", "tool_call_id": "c_init", "name": "write_file", "content": "15-app.md başarıyla yazıldı"}),
+    ];
+    save_direct_turn_to_session_db(
+        &state_ref.paths.session_db,
+        sid,
+        "jarvis",
+        "qwen4",
+        "İLK_SİPARİŞ_999: Minus deposunu dosya dosya denetle ve 15-app.md yaz",
+        &tool_hist,
+        "15-app.md yazıldı, sırada 16-mimari.md var.",
+        "",
+        500,
+        200,
+    );
+    for i in 1..=10i64 {
+        save_direct_turn_to_session_db(
+            &state_ref.paths.session_db,
+            sid,
+            "jarvis",
+            "qwen4",
+            &format!("Tur {i} devam et"),
+            &[],
+            &format!("Tur {i} tamamlandı, KALINAN_ADIM_{i} hazır."),
+            "",
+            300,
+            150,
+        );
+    }
+
+    let comp: Value = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .json(&json!({ "keep_recent": 4, "max_chars": 4000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp["ok"], json!(true), "compact ok olmalı: {comp}");
+    assert_eq!(comp["compacted"], json!(true), "compact çalışmalı: {comp}");
+    let sum_str = comp["summary"].as_str().unwrap_or("");
+    assert!(sum_str.contains("İLK_SİPARİŞ_999"), "manuel compact ilk isteği kaybetti:\n{sum_str}");
+    assert!(sum_str.contains("15-app.md") || sum_str.contains("write_file"), "manuel compact tool çağrısını kaybetti:\n{sum_str}");
+
+    // 3. Compaction sonrası 12 yeni tur daha ekle ve `max_items = 6` (LIMIT < toplam) ile oku:
+    // özet pencere dışında kalsa bile başa otomatik eklenmeli!
+    for i in 11..=22i64 {
+        save_direct_turn_to_session_db(
+            &state_ref.paths.session_db,
+            sid,
+            "jarvis",
+            "qwen4",
+            &format!("Sonraki tur {i}"),
+            &[],
+            &format!("Sonraki yanıt {i}"),
+            "",
+            200,
+            100,
+        );
+    }
+    let reloaded = load_recent_session_messages(&state_ref.paths.session_db, sid, 6);
+    assert!(!reloaded.is_empty());
+    assert_eq!(
+        reloaded[0]["role"].as_str().unwrap_or(""),
+        "user",
+        "LLM'e giden sıkıştırılmış geçmiş katı Jinja şablonları için `user` rolüyle başlamalı"
+    );
+    let first_txt = reloaded[0]["content"].as_str().unwrap_or("");
+    assert!(
+        first_txt.contains("Bağlam Sıkıştırma Özeti") && first_txt.contains("İLK_SİPARİŞ_999"),
+        "LIMIT dışında kalan sıkıştırma özeti yeniden yüklemede başa eklenmeliydi: {first_txt}"
+    );
+
+    let conn = open_sqlite_ro(&state_ref.paths.session_db).unwrap();
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(integrity, "ok");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn real_file_api_traversal_attack_syntax_hooks_and_undo_snapshot() {
     let (state, dir) = make_test_state("file_hooks");
     fs::write(dir.join("config.json"), r#"{"ok": true}"#).unwrap();
@@ -3671,5 +3825,823 @@ async fn strict_delete_keep_vs_delete_all_files_end_to_end() {
     assert!(keep_sb.join("belgeler").join("alt_klasör_çğıöşü").join("kilitli_rapor.md").is_file());
 
     server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn destructive_chat_and_sessions_full_api_audit() {
+    let (state, dir) = make_test_state("destructive_chat_api_audit");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. 25 paralel oturum oluşturma fırtınası: benzersiz ID + SIFIR boş sandbox klasörü
+    let mut create_futs = Vec::new();
+    for i in 0..25 {
+        let c = client.clone();
+        let b = base.clone();
+        create_futs.push(async move {
+            let resp = c
+                .post(format!("{b}/api/sessions"))
+                .json(&json!({ "idx": i }))
+                .send()
+                .await
+                .expect("create session");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let v: Value = resp.json().await.expect("json");
+            v["id"].as_str().expect("sid").to_string()
+        });
+    }
+    let storm_ids = futures_util::future::join_all(create_futs).await;
+    let unique_ids: std::collections::HashSet<&String> = storm_ids.iter().collect();
+    assert_eq!(unique_ids.len(), 25, "25 paralel oturumun tamamı benzersiz ID almalı");
+
+    let sohbetler_dir = state.paths.root.join("calismalar").join("sohbetler");
+    let created_dirs = fs::read_dir(&sohbetler_dir)
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(created_dirs, 0, "Boş oturum açılışında yetim sandbox klasörü oluşturulmamalı");
+
+    // 2. Listeleme sınır / negatif limit / arama doğrulaması
+    let r_neg = client.get(format!("{base}/api/sessions?limit=-10")).send().await.unwrap();
+    assert_eq!(r_neg.status(), reqwest::StatusCode::OK);
+    let v_neg: Value = r_neg.json().await.unwrap();
+    assert_eq!(v_neg["sessions"].as_array().unwrap().len(), 0);
+
+    let r_big = client.get(format!("{base}/api/sessions?limit=99999999")).send().await.unwrap();
+    assert_eq!(r_big.status(), reqwest::StatusCode::OK);
+    let v_big: Value = r_big.json().await.unwrap();
+    assert_eq!(v_big["sessions"].as_array().unwrap().len(), 25);
+
+    // 3. Olmayan oturumda star/rename 404, boş başlık 400, 10 KB UTF-8 başlık 160 krk kırpma
+    let r_star_404 = client
+        .post(format!("{base}/api/sessions/olmayan-oturum-404/star"))
+        .json(&json!({ "starred": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_star_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let r_ren_404 = client
+        .post(format!("{base}/api/sessions/olmayan-oturum-404/rename"))
+        .json(&json!({ "title": "Deneme" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ren_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let target_sid = storm_ids[0].clone();
+    let r_ren_empty = client
+        .post(format!("{base}/api/sessions/{target_sid}/rename"))
+        .json(&json!({ "title": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ren_empty.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let huge_title = "İstanbul Şğüöçİı 🚀 ".repeat(500);
+    let r_ren_ok = client
+        .post(format!("{base}/api/sessions/{target_sid}/rename"))
+        .json(&json!({ "title": huge_title }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ren_ok.status(), reqwest::StatusCode::OK);
+    let v_ren: Value = r_ren_ok.json().await.unwrap();
+    assert_eq!(v_ren["title"].as_str().unwrap().chars().count(), 160);
+
+    let r_star_ok = client
+        .post(format!("{base}/api/sessions/{target_sid}/star"))
+        .json(&json!({ "starred": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_star_ok.status(), reqwest::StatusCode::OK);
+
+    // 4. Çok adımlı araç çağrılı tur + negatif truncate reddi + birleşik asistan turu sayımı
+    with_db_write(&state.paths.session_db, |conn| {
+        let items = [
+            (0i64, json!({ "role": "user", "content": "Tur 1 sorusu" }).to_string(), ""),
+            (1i64, json!({ "role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}] }).to_string(), ""),
+            (2i64, json!({ "role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "dosya" }).to_string(), ""),
+            (3i64, json!({ "role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "search_files", "arguments": "{}"}}] }).to_string(), ""),
+            (4i64, json!({ "role": "tool", "tool_call_id": "c2", "name": "search_files", "content": "sonuc" }).to_string(), ""),
+            (5i64, json!({ "role": "assistant", "content": "Tur 1 nihai yanıtı" }).to_string(), r#"{"context_length": 1500}"#),
+            (6i64, json!({ "role": "user", "content": "Tur 2 sorusu" }).to_string(), ""),
+            (7i64, json!({ "role": "assistant", "content": "Tur 2 yanıtı" }).to_string(), r#"{"context_length": 2400}"#),
+        ];
+        for (pos, mjson, ujson) in items {
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, ?4)",
+                params![target_sid, pos, mjson, ujson],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed multi-tool session");
+
+    // 2 görünür asistan turu metriği yaz
+    for ti in 0..2 {
+        let rm = client
+            .post(format!("{base}/api/sessions/{target_sid}/metrics"))
+            .json(&json!({ "turn_index": ti, "meta": { "contextLen": 1500 + ti * 900, "durMs": 100 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rm.status(), reqwest::StatusCode::OK);
+    }
+
+    // Negatif position & user_turn_index 400 dönmeli ve hiçbir satırı silmemeli
+    let r_neg_pos = client
+        .post(format!("{base}/api/sessions/{target_sid}/truncate"))
+        .json(&json!({ "position": -1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_neg_pos.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_neg_uidx = client
+        .post(format!("{base}/api/sessions/{target_sid}/truncate"))
+        .json(&json!({ "user_turn_index": -3 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_neg_uidx.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Tur 2'yi kes -> 3 ham assistant satırı olsa bile birleşik UI turu = 1 olmalı!
+    let r_trunc = client
+        .post(format!("{base}/api/sessions/{target_sid}/truncate"))
+        .json(&json!({ "user_turn_index": 1, "include_user": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_trunc.status(), reqwest::StatusCode::OK);
+    let v_trunc: Value = r_trunc.json().await.unwrap();
+    assert_eq!(v_trunc["deleted"], 2);
+    assert_eq!(v_trunc["remaining"], 6);
+    assert_eq!(v_trunc["assistant_turns"], 1, "Çok adımlı araç turu 1 birleşik asistan turu sayılmalı");
+    assert_eq!(v_trunc["context_len"], 1500);
+
+    let r_get_after = client.get(format!("{base}/api/sessions/{target_sid}")).send().await.unwrap();
+    let v_get_after: Value = r_get_after.json().await.unwrap();
+    assert_eq!(v_get_after["turn_metrics"].as_array().unwrap().len(), 1);
+
+    // 5. Fork doğrulaması (olmayan -> 404; mevcut -> [Dal] ön eki, doğru kesim, 0 yetim klasör)
+    let r_fork_404 = client
+        .post(format!("{base}/api/sessions/olmayan-oturum-404/fork"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fork_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let r_fork = client
+        .post(format!("{base}/api/sessions/{target_sid}/fork"))
+        .json(&json!({ "up_to_index": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fork.status(), reqwest::StatusCode::OK);
+    let v_fork: Value = r_fork.json().await.unwrap();
+    let fork_id = v_fork["id"].as_str().unwrap().to_string();
+    assert!(v_fork["title"].as_str().unwrap().starts_with("[Dal] "));
+    assert_eq!(v_fork["copied"], 6);
+    assert_eq!(v_fork["assistant_turns"], 1);
+
+    // 6. Metrics dizi şişirme koruması (turn_index: 5000 boş nesne doldurmamalı)
+    let r_bloat = client
+        .post(format!("{base}/api/sessions/{target_sid}/metrics"))
+        .json(&json!({ "turn_index": 5000, "meta": { "contextLen": 1550 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bloat.status(), reqwest::StatusCode::OK);
+    let r_get_bloat = client.get(format!("{base}/api/sessions/{target_sid}")).send().await.unwrap();
+    let v_get_bloat: Value = r_get_bloat.json().await.unwrap();
+    assert_eq!(v_get_bloat["turn_metrics"].as_array().unwrap().len(), 1, "Aşırı büyük turn_index diziyi şişirmemeli");
+
+    // 7. Aktif akış + session-todos + iç içe boş sandbox klasörü varken DELETE (delete_files=false)
+    let active_job = Arc::new(StreamJob {
+        inner: Mutex::new(StreamJobInner {
+            events: Vec::new(),
+            done: false,
+            cancelled: false,
+            start_ts: now_ms(),
+            user_text: "devam eden".into(),
+        }),
+        notify: Notify::new(),
+    });
+    state
+        .active_streams
+        .lock()
+        .unwrap()
+        .insert(target_sid.clone(), active_job.clone());
+    let todo_p = session_todos_path(&state, Some(&target_sid));
+    fs::create_dir_all(todo_p.parent().unwrap()).unwrap();
+    fs::write(&todo_p, b"[]").unwrap();
+    let nested_empty = state
+        .paths
+        .root
+        .join("calismalar")
+        .join("sohbetler")
+        .join(&target_sid)
+        .join("belgeler")
+        .join("bos_alt");
+    fs::create_dir_all(&nested_empty).unwrap();
+
+    let r_del_active = client
+        .delete(format!("{base}/api/sessions/{target_sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_del_active.status(), reqwest::StatusCode::OK);
+    assert!(
+        active_job.inner.lock().unwrap().cancelled,
+        "Oturum silinince aktif akış anında iptal edilmeli"
+    );
+    assert!(!todo_p.exists(), "Oturum silinince session-todos dosyası da temizlenmeli");
+    assert!(
+        !state.paths.root.join("calismalar").join("sohbetler").join(&target_sid).exists(),
+        "İçinde 0 dosya olan iç içe boş sandbox klasörü delete_files=false olsa bile yetim bırakılmamalı"
+    );
+
+    // 8. Send/Stream/Stop/Checkpoint/Sandbox/Retention/Clean-Images/Compact uç durumları
+    let r_empty_send = client
+        .post(format!("{base}/api/sessions/{fork_id}/send"))
+        .json(&json!({ "content": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_empty_send.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_ghost_stream = client.get(format!("{base}/api/sessions/hayalet-xyz/stream")).send().await.unwrap();
+    assert_eq!(r_ghost_stream.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let r_ghost_stop = client.post(format!("{base}/api/sessions/hayalet-xyz/stop")).send().await.unwrap();
+    assert_eq!(r_ghost_stop.status(), reqwest::StatusCode::OK);
+    let v_ghost_stop: Value = r_ghost_stop.json().await.unwrap();
+    assert_eq!(v_ghost_stop["cancelled"], false);
+
+    let r_trav_sb = client.get(format!("{base}/api/sessions/..%2F..%2Fetc/sandbox")).send().await.unwrap();
+    assert_eq!(r_trav_sb.status(), reqwest::StatusCode::OK);
+    let v_trav_sb: Value = r_trav_sb.json().await.unwrap();
+    assert_eq!(v_trav_sb["ok"], false);
+    assert_eq!(v_trav_sb["exists"], false);
+
+    let r_ret = client
+        .post(format!("{base}/api/sessions/retention"))
+        .json(&json!({ "max_age_days": 30, "dry_run": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ret.status(), reqwest::StatusCode::OK);
+
+    let r_img = client
+        .post(format!("{base}/api/sessions/clean-images"))
+        .json(&json!({ "max_age_hours": 24.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_img.status(), reqwest::StatusCode::OK);
+
+    let r_cmp = client
+        .post(format!("{base}/api/sessions/{fork_id}/compact"))
+        .json(&json!({ "keep_recent": 6 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cmp.status(), reqwest::StatusCode::OK);
+    let v_cmp: Value = r_cmp.json().await.unwrap();
+    assert_eq!(v_cmp["compacted"], false);
+
+    // 9. Kalan 24 fırtına oturumu + fork oturumunu paralel sil -> 0 yetim klasör + 0 kalan oturum
+    let mut del_ids: Vec<String> = storm_ids.into_iter().skip(1).collect();
+    del_ids.push(fork_id);
+    let del_futs = del_ids.into_iter().map(|id| {
+        let c = client.clone();
+        let b = base.clone();
+        async move {
+            let r = c.delete(format!("{b}/api/sessions/{id}?delete_files=1")).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+    });
+    futures_util::future::join_all(del_futs).await;
+
+    let r_final_list = client.get(format!("{base}/api/sessions")).send().await.unwrap();
+    let v_final_list: Value = r_final_list.json().await.unwrap();
+    assert_eq!(v_final_list["sessions"].as_array().unwrap().len(), 0);
+    let final_dirs = fs::read_dir(&sohbetler_dir)
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(final_dirs, 0, "Tüm yıkıcı testler sonrası sohbetler altında 0 klasör kalmalı");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn destructive_compact_full_lifecycle_and_edge_cases() {
+    let (state, dir) = make_test_state("destructive_compact_audit");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Olmayan oturumda /compact -> ok: false, compacted: false
+    let r_missing: Value = client
+        .post(format!("{base}/api/sessions/olmayan-compact-sid/compact"))
+        .json(&json!({ "keep_recent": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_missing["ok"], false);
+    assert_eq!(r_missing["compacted"], false);
+
+    // 2. Yeni oturum oluştur + keep_recent: 0 + kısa oturum kontrolü
+    let created: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap().to_string();
+
+    let r_zero: Value = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .json(&json!({ "keep_recent": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_zero["ok"], true);
+    assert_eq!(r_zero["compacted"], false);
+
+    // 3. Aktif akış varken /compact engeli
+    let fake_job = Arc::new(StreamJob {
+        inner: Mutex::new(StreamJobInner {
+            events: Vec::new(),
+            done: false,
+            cancelled: false,
+            start_ts: now_ms(),
+            user_text: "stream".into(),
+        }),
+        notify: Notify::new(),
+    });
+    state.active_streams.lock().unwrap().insert(sid.clone(), fake_job.clone());
+    let r_busy: Value = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .json(&json!({ "keep_recent": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_busy["ok"], false);
+    assert_eq!(r_busy["compacted"], false);
+    state.active_streams.lock().unwrap().remove(&sid);
+
+    // 4. 8 turlu (16 mesaj) + web_metrics.json'da 8 tur metriği olan oturumu sıkıştır
+    with_db_write(&state.paths.session_db, |conn| {
+        for t in 0..8i64 {
+            let u_pos = t * 2;
+            let a_pos = t * 2 + 1;
+            let u_msg = json!({ "role": "user", "content": format!("Kullanıcı tur {t} görevi: rapor_{t}.md analiz et.") });
+            let a_msg = json!({ "role": "assistant", "content": format!("Asistan tur {t} yanıtı tamamlandı.") });
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, '')",
+                params![sid, u_pos, u_msg.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, ?4)",
+                params![sid, a_pos, a_msg.to_string(), format!(r#"{{"context_length":{}}}"#, (t + 1) * 1000)],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    for t in 0..8usize {
+        client
+            .post(format!("{base}/api/sessions/{sid}/metrics"))
+            .json(&json!({ "turn_index": t, "meta": { "durMs": (t + 1) * 100, "contextLen": (t + 1) * 1000 } }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // 5. Eşzamanlı 5 /compact yarışı -> en fazla 1'i compacted: true, 500 yok, veri bozulması yok
+    let futs = (0..5).map(|_| {
+        let c = client.clone();
+        let u = format!("{base}/api/sessions/{sid}/compact");
+        async move {
+            let resp = c.post(&u).json(&json!({ "keep_recent": 6 })).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            resp.json::<Value>().await.unwrap()
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let compacted_count = results.iter().filter(|v| v["compacted"] == true).count();
+    assert_eq!(compacted_count, 1, "Eşzamanlı 5 compact isteğinden tam 1'i başarılı olmalı: {results:?}");
+
+    // 6. DB + metrik hizalaması doğrulaması
+    let after: Value = client
+        .get(format!("{base}/api/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs = after["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 7, "1 özet + 6 son öğe = 7 mesaj olmalı");
+    let first_txt = msgs[0]["message"]["content"].as_str().unwrap_or("");
+    assert!(first_txt.contains("[Bağlam Sıkıştırma Özeti]"), "İlk mesaj sıkıştırma özeti olmalı");
+    assert_eq!(msgs[1]["message"]["role"], "user", "Özetten hemen sonra korunmuş user mesajı gelmeli");
+
+    let turns = after["turn_metrics"].as_array().unwrap();
+    assert_eq!(turns.len(), 4, "1 özet (boş) + 3 kalan asistan turu = 4 metrik olmalı");
+    assert_eq!(turns[0], json!({}), "Özet mesajına eski silinen turun metriği yapışmamalı");
+    assert_eq!(turns[1]["durMs"], 600, "Kalan ilk tur (Tur 5) kendi 600ms metriğini korumalı");
+    assert_eq!(turns[2]["durMs"], 700, "Kalan ikinci tur (Tur 6) kendi 700ms metriğini korumalı");
+    assert_eq!(turns[3]["durMs"], 800, "Kalan son tur (Tur 7) kendi 800ms metriğini korumalı");
+
+    // 7. İdempotans: aynı oturumda hemen 2. /compact -> compacted: false
+    let r_second: Value = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .json(&json!({ "keep_recent": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_second["ok"], true);
+    assert_eq!(r_second["compacted"], false);
+
+    // 8. Tek kullanıcı + 10 araç döngüsü (PreserveUser) -> user[0] korunur, yetim tool olmaz
+    let c2: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = c2["id"].as_str().unwrap().to_string();
+    with_db_write(&state.paths.session_db, |conn| {
+        conn.execute(
+            "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, 0, 'message', ?2, '')",
+            params![sid2, json!({ "role": "user", "content": "Büyük projeyi baştan sona analiz et" }).to_string()],
+        )?;
+        let mut pos = 1i64;
+        for step in 0..8 {
+            let cid = format!("call_{step}");
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, '')",
+                params![sid2, pos, json!({ "role": "assistant", "content": "", "tool_calls": [{"id": cid, "function": {"name": "read_file", "arguments": "{}"}}] }).to_string()],
+            )?;
+            pos += 1;
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, '')",
+                params![sid2, pos, json!({ "role": "tool", "tool_call_id": format!("call_{step}"), "name": "read_file", "content": format!("içerik {step}") }).to_string()],
+            )?;
+            pos += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r_pu: Value = client
+        .post(format!("{base}/api/sessions/{sid2}/compact"))
+        .json(&json!({ "keep_recent": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_pu["ok"], true);
+    assert_eq!(r_pu["compacted"], true);
+    let after2: Value = client
+        .get(format!("{base}/api/sessions/{sid2}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs2 = after2["messages"].as_array().unwrap();
+    assert_eq!(msgs2[0]["message"]["role"], "user", "Tek aktif kullanıcı mesajı en başta korunmalı");
+    assert!(msgs2[1]["message"]["content"].as_str().unwrap_or("").contains("[Bağlam Sıkıştırma Özeti]"));
+    assert_ne!(msgs2[2]["message"]["role"], "tool", "Özetten hemen sonra yetim tool satırı olmamalı");
+
+    // 9. /api/sessions/compact-preview: boş liste, max_chars=0 ve dev max_chars
+    let p_empty: Value = client
+        .post(format!("{base}/api/sessions/compact-preview"))
+        .json(&json!({ "messages": [], "max_chars": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p_empty["ok"], true);
+    assert_eq!(p_empty["source"], "empty");
+    assert_eq!(p_empty["estimated_tokens"], 0);
+
+    let p_clamp: Value = client
+        .post(format!("{base}/api/sessions/compact-preview"))
+        .json(&json!({
+            "messages": [
+                { "role": "user", "content": "İstanbul Şğüöçİı 🚀 büyük bağlam testi" },
+                { "role": "assistant", "content": "Tüm modüller denetlendi ve düzeltildi." }
+            ],
+            "max_chars": 0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p_clamp["ok"], true);
+    assert!(!p_clamp["summary"].as_str().unwrap_or("").is_empty(), "max_chars=0 200'e sabitlenip boş olmayan özet dönmeli");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_kaggle_startup_notification_full_http_pipeline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Gerçek OpenAI uyumlu sahte LLM sunucusu (her çağrıyı sayar)
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_srv = llm_hits.clone();
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move |_body: Json<Value>| {
+            let hits = llm_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Kaggle çıktılarınız hazır!\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm).await;
+    });
+
+    // 2. Gerçek Minus Axum HTTP sunucusu (gerçek SQLite + gerçek /api/sessions + /api/kaggle)
+    let (base_state, dir) = make_test_state("kaggle_http_e2e");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut paths = base_state.paths.clone();
+    paths.web_port = addr.port();
+    paths.strata_port = llm_port;
+    paths.llama_port = 1;
+    let state = Arc::new(AppState {
+        paths,
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        agent_proc: Mutex::new(None),
+        llama_proc: Mutex::new(None),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    });
+    let app = build_api_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 3. Gerçek API üzerinden 2 sohbet oluştur: hedef sohbet + ilgisiz sohbet
+    let s1: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_target = s1["id"].as_str().unwrap().to_string();
+
+    let s2: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_other = s2["id"].as_str().unwrap().to_string();
+
+    // 4. Sahte Kaggle iş kayıtlarını gerçek data/veri/uretim-bekleyen altına yaz
+    let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
+    fs::create_dir_all(&pending_dir).unwrap();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    // Aynı sohbette 2 tamamlanmış iş -> tek birleşik mesaj olmalı
+    fs::write(
+        pending_dir.join("model3d.json"),
+        json!({
+            "kimlik": "test/jarvis-model3d",
+            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_target}\medya\model3d"),
+            "zaman": now_s - 300.0,
+            "session_id": sid_target
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        pending_dir.join("gorsel.json"),
+        json!({
+            "kimlik": "test/jarvis-gorsel",
+            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_target}\medya\gorsel"),
+            "zaman": now_s - 250.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Diğer sohbette hâlâ QUEUED olan iş -> dokunulmamalı, bildirim gitmemeli
+    fs::write(
+        pending_dir.join("muzik.json"),
+        json!({
+            "kimlik": "test/jarvis-muzik",
+            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_other}\medya\muzik"),
+            "zaman": now_s - 120.0,
+            "session_id": sid_other
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Diğer sohbette 26 saatlik eski bitmiş iş -> sessizce silinmeli, sohbeti uyandırmamalı
+    fs::write(
+        pending_dir.join("iskelet.json"),
+        json!({
+            "kimlik": "test/jarvis-iskelet",
+            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_other}\medya\iskelet"),
+            "zaman": now_s - 26.0 * 3600.0,
+            "session_id": sid_other
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Başlangıçta GET /api/kaggle/pending 4 iş görmeli
+    let p0: Value = client
+        .get(format!("{base}/api/kaggle/pending"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p0["jobs"].as_array().unwrap().len(), 4);
+
+    // 5. Gerçek API üzerinden açılış bildirim iş akışını çalıştır (1. açılış)
+    let sent1 = dispatch_kaggle_startup_notifications_with(
+        state.clone(),
+        Duration::from_secs(2),
+        |kimlik| match kimlik {
+            "test/jarvis-model3d" | "test/jarvis-gorsel" | "test/jarvis-iskelet" => {
+                "COMPLETE".to_string()
+            }
+            "test/jarvis-muzik" => "QUEUED".to_string(),
+            _ => "UNKNOWN".to_string(),
+        },
+        |kind| (true, format!("{kind}.glb indirildi")),
+    )
+    .await;
+    assert_eq!(sent1, 1, "Sadece hedef sohbete 1 birleşik bildirim gitmeli");
+
+    // Gerçek SSE -> SQLite yazımının tamamlanmasını bekle
+    let mut target_items = Vec::new();
+    for _ in 0..40 {
+        let sess_val: Value = client
+            .get(format!("{base}/api/sessions/{sid_target}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = sess_val["messages"].as_array().cloned().unwrap_or_default();
+        if items.len() >= 2 {
+            target_items = items;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert_eq!(target_items.len(), 2, "Hedef sohbette tam 1 bildirim + 1 model yanıtı olmalı: {target_items:?}");
+    let user_msg = target_items[0]["message"]["content"].as_str().unwrap_or("");
+    let asst_msg = target_items[1]["message"]["content"].as_str().unwrap_or("");
+    assert!(user_msg.contains("tür=gorsel") && user_msg.contains("tür=model3d"), "İki iş tek mesajda birleşmeli: {user_msg}");
+    assert!(asst_msg.contains("Kaggle çıktılarınız hazır!"), "Model yanıtı SQLite'a kaydedilmeli: {asst_msg}");
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1, "LLM tam 1 kez çağrılmalı");
+
+    // Diğer sohbet kesinlikle sabote edilmemiş olmalı (0 mesaj)
+    let other_sess: Value = client
+        .get(format!("{base}/api/sessions/{sid_other}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        other_sess["messages"].as_array().map(|a| a.len()).unwrap_or(99),
+        0,
+        "İlgisiz/QUEUED/eski sohbet kesinlikle 0 mesaj almalı"
+    );
+
+    // GET /api/kaggle/pending artık yalnızca QUEUED muzik işini göstermeli
+    let p1: Value = client
+        .get(format!("{base}/api/kaggle/pending"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jobs1 = p1["jobs"].as_array().unwrap();
+    assert_eq!(jobs1.len(), 1);
+    assert_eq!(jobs1[0]["kind"], "muzik");
+    assert_eq!(
+        jobs1[0]["status"], "QUEUED",
+        "Kaydedilen son durum PENDING'e geri dönmemeli: {jobs1:?}"
+    );
+
+    // 6. Simüle edilmiş 2. açılış -> 0 yeni bildirim, LLM çağrı sayısı hâlâ 1
+    let sent2 = dispatch_kaggle_startup_notifications_with(
+        state.clone(),
+        Duration::from_secs(2),
+        |_| "QUEUED".to_string(),
+        |_| (true, String::new()),
+    )
+    .await;
+    assert_eq!(sent2, 0);
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    // 7. Gerçek POST /api/kaggle/dismiss ile kalan işi tek tıkla temizle
+    let dm: Value = client
+        .post(format!("{base}/api/kaggle/dismiss"))
+        .json(&json!({ "kind": "muzik" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dm["ok"], true);
+    let p2: Value = client
+        .get(format!("{base}/api/kaggle/pending"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2["jobs"].as_array().unwrap().len(), 0);
+
+    server.abort();
+    llm_srv.abort();
     let _ = fs::remove_dir_all(&dir);
 }

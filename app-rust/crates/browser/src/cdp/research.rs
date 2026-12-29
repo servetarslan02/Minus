@@ -16,6 +16,9 @@ pub async fn fetch_youtube_transcript(http: &Client, video_url: &str) -> Result<
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("YouTube sayfası HTTP {} döndürdü.", resp.status()));
+    }
     let html = resp.text().await.map_err(|e| e.to_string())?;
     let marker = "\"captionTracks\":[";
     let Some(pos) = html.find(marker) else {
@@ -31,15 +34,16 @@ pub async fn fetch_youtube_transcript(http: &Client, video_url: &str) -> Result<
         return Err("Altyazı URL sonu bulunamadı.".into());
     };
     let cap_url = rest[..uend].replace("\\u0026", "&");
-    let xml = http
+    let cap_resp = http
         .get(&cap_url)
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
         .map_err(|e| e.to_string())?;
+    if !cap_resp.status().is_success() {
+        return Err(format!("YouTube altyazı XML HTTP {} döndürdü.", cap_resp.status()));
+    }
+    let xml = cap_resp.text().await.map_err(|e| e.to_string())?;
     let text = html_to_markdown(&xml);
     Ok(json!({ "ok": true, "url": video_url, "transcript": text }))
 }
@@ -74,7 +78,7 @@ pub async fn execute_deep_research(
                 let md = html_to_markdown(&body);
                 let excerpt: String = redact_sensitive_text(&md).chars().take(1800).collect();
                 sections.push(format!("## Kaynak [{}] ({url})\n{excerpt}\n", idx + 1));
-                citations.push(json!({ "index": idx + 1, "url": url, "ok": true, "chars": excerpt.len() }));
+                citations.push(json!({ "index": idx + 1, "url": url, "ok": true, "chars": excerpt.chars().count() }));
             }
             Ok(resp) => {
                 citations.push(json!({ "index": idx + 1, "url": url, "ok": false, "error": format!("HTTP {}", resp.status()) }));
@@ -92,6 +96,7 @@ pub async fn execute_deep_research(
         "ok": true,
         "id": run_id,
         "query": query,
+        "truncated_urls": urls.len().saturating_sub(6),
         "citations": cit_val,
         "report_md": report_md
     })

@@ -14,7 +14,9 @@ import {
   detectPrismLang,
 } from "./codeTheme.js";
 
-const MINUS_EXE = "C:\\Users\\serve\\Minus\\Minus.exe";
+const RELEASE_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\release\\Minus.exe";
+const ROOT_EXE = "C:\\Users\\serve\\Minus\\Minus.exe";
+const MINUS_EXE = fs.existsSync(RELEASE_EXE) ? RELEASE_EXE : ROOT_EXE;
 const PORT = 18799;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
@@ -333,7 +335,7 @@ test("LIVE 5: 40 eşzamanlı istek fırtınası + fuzzing + izole oturum tam ya�
   });
   assert.equal(starRes.status, 200);
 
-  const delRes = await fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(sid)}`, {
+  const delRes = await fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(sid)}?delete_files=1`, {
     method: "DELETE",
   });
   assert.equal(delRes.status, 200);

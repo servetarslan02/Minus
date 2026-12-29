@@ -7,7 +7,7 @@ metadata:
 
 # Varlık bulma (oyun)
 
-Komut (shell). Hedef her zaman `C:/Users/serve/Jarvis/OyunStudyo/varliklar/<tür>`:
+Komut (`powershell`). Hedef her zaman `C:/Users/serve/Jarvis/OyunStudyo/varliklar/<tür>`:
 ```
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara polyhaven "crate" --tur models
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir polyhaven wooden_crate_01 C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller
@@ -28,7 +28,7 @@ python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir itch qua
 - Gökyüzü/ışık: Poly Haven `--tur hdris`.
 - Ses/efekt: Freesound (`FREESOUND_KEY`). Ticari olmayan lisanslı sesi script reddeder.
 - Müzik: OpenGameArt (`--tur muzik`; `ses`, `2d`, `3d`, `doku` de var). Anahtarsız; yalnızca CC0, CC-BY, OGA-BY iner (GPL ve ShareAlike reddedilir). Zip paketler açılır. Döngü müzik için adda "loop" ara.
-- Fotoğraf/video: `gorsel-bulma` (Pixabay).
+- Fotoğraf/video: `gorsel-bulma` (Unsplash/Pexels).
 - Unity Asset Store: yalnızca yukarıdaki kaynaklarda olmayan hazır araç/sistem (diyalog, shader vb.) gerekirse. Paketi hesaba eklemek ("Add to My Assets") sözleşme kabulüdür ve kullanıcının işidir: ücretsiz aday paketleri bağlantı ve lisansıyla listele, kullanıcıdan eklemesini iste. Eklenince Package Manager > My Assets'ten indir, projeye aktar, `KAYNAKLAR.md`ye yaz. Asset Store sitesine bot/kazıma ile girme.
 - Karakter/animasyon: itch.io (`ara itch "rigged character"`, `indir itch quaternius/universal-animation-library ...`). Hesapsız; yalnızca sayfadaki "Asset license" CC0/CC-BY ise ve ücretsiz dosya varsa iner (ücretli sürümler atlanır). İyi kaynaklar: `quaternius/universal-animation-library` (insansı animasyonlar, Unity Humanoid; `-2` ücretli), `quaternius/universal-base-characters`, `kaylousberg/kaykit-adventurers`, `kaylousberg/kaykit-character-animations`. Kenney paketleri itch'te değil kendi sitesinden: `ara kenney "character"`, `indir kenney mini-characters ...` (CC0, hesapsız). Godot'ya özel paketleri seçme. Mixamo Adobe hesabı ister: yalnızca kullanıcı isterse.
 

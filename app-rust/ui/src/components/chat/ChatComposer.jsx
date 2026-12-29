@@ -1,18 +1,27 @@
 import ComposerPopups from "./ComposerPopups.jsx";
-import React from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Plus, ArrowUp, ArrowDown, Square, X, Mic, MicOff } from "lucide-react";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { EffortToggle } from "./ChatWidgets.jsx";
 import ContextRing from "./ContextRing.jsx";
-import TodoDock from "./TodoDock.jsx";
-import FileChangesDock from "./FileChangesDock.jsx";
+import { buildPromptHistory, loadInputHistory, pushInputHistory, stepInputHistory } from "../../utils/inputHistory.js";
 
-export default function ChatComposer({ ctx }) {
-  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, commandsList, compacting, currentSessionCtx, diffDismissedBySession, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, onAcceptOrDismissDiff, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
+export default function ChatComposer({ ctx, padClassName = "" }) {
+  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, compacting, currentSessionCtx, diffDismissedBySession, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, onAcceptOrDismissDiff, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
+  const [storedHistory, setStoredHistory] = useState(() => loadInputHistory());
+  const historyNavRef = useRef({ cursor: -1, draft: "" });
+  const promptHistory = useMemo(() => buildPromptHistory(messages, storedHistory), [messages, storedHistory]);
+
+  const recordSentPrompt = (txt) => {
+    if (String(txt || "").trim()) {
+      setStoredHistory(pushInputHistory(txt));
+    }
+    historyNavRef.current = { cursor: -1, draft: "" };
+  };
   return (
     <>
-        <div className="px-4 pb-3.5 pt-2 shrink-0 composer-fade relative z-20">
+        <div className={`px-4 sm:px-6 pb-3.5 pt-2 shrink-0 composer-fade relative z-20 transition-[padding] duration-200 ${padClassName}`}>
           <div className="max-w-[760px] mx-auto relative">
             <AnimatePresence>
               {showScrollDown && (
@@ -28,25 +37,12 @@ export default function ChatComposer({ ctx }) {
                   whileTap={{ scale: 0.94 }}
                   title="En alta in"
                   aria-label="En alta in"
-                  className="glass-panel absolute -top-12 left-1/2 -translate-x-1/2 w-8 h-8 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center z-30 cursor-pointer transition-colors"
+                  className="glass-panel absolute -top-11 left-1/2 -translate-x-1/2 w-8 h-8 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center z-30 cursor-pointer transition-colors"
                 >
                   <ArrowDown className="w-4 h-4" />
                 </motion.button>
               )}
             </AnimatePresence>
-            <TodoDock todos={todos} streaming={streaming} />
-            <FileChangesDock
-              sessionId={sessionId}
-              messages={messages}
-              streaming={streaming}
-              diffFile={diffFile}
-              onOpenDiff={openDiffDrawer}
-              revertedPaths={revertedPaths}
-              onMarkReverted={markPathsReverted}
-              dismissedSig={diffDismissedBySession?.[sessionId || "__none__"] || ""}
-              onAcceptOrDismiss={onAcceptOrDismissDiff}
-              toast={toast}
-            />
             <ComposerPopups ctx={ctx} />
             <div className="composer-dock rounded-[24px] flex flex-col">
               <AnimatePresence>
@@ -132,6 +128,7 @@ export default function ChatComposer({ ctx }) {
                 value={input}
                 onChange={(e) => {
                   const val = e.target.value;
+                  historyNavRef.current = { cursor: -1, draft: "" };
                   setInput(val);
                   e.target.style.height = "auto";
                   e.target.style.height = Math.min(220, e.target.scrollHeight) + "px";
@@ -219,8 +216,59 @@ export default function ChatComposer({ ctx }) {
                       return;
                     }
                   }
+                  if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                    const ta = e.currentTarget;
+                    const selStart = ta.selectionStart ?? 0;
+                    const selEnd = ta.selectionEnd ?? 0;
+                    const onFirstLine = !input.slice(0, selStart).includes("\n");
+                    const onLastLine = !input.slice(selEnd).includes("\n");
+                    if (e.key === "ArrowUp" && onFirstLine) {
+                      const res = stepInputHistory({
+                        history: promptHistory,
+                        cursor: historyNavRef.current.cursor,
+                        draft: historyNavRef.current.draft,
+                        currentInput: input,
+                        direction: "up",
+                      });
+                      if (res.changed) {
+                        e.preventDefault();
+                        historyNavRef.current = { cursor: res.cursor, draft: res.draft };
+                        setInput(res.nextInput);
+                        requestAnimationFrame(() => {
+                          if (!inputRef.current) return;
+                          inputRef.current.style.height = "auto";
+                          inputRef.current.style.height = Math.min(220, inputRef.current.scrollHeight) + "px";
+                          const pos = res.nextInput.length;
+                          inputRef.current.setSelectionRange(pos, pos);
+                        });
+                        return;
+                      }
+                    } else if (e.key === "ArrowDown" && historyNavRef.current.cursor !== -1 && onLastLine) {
+                      const res = stepInputHistory({
+                        history: promptHistory,
+                        cursor: historyNavRef.current.cursor,
+                        draft: historyNavRef.current.draft,
+                        currentInput: input,
+                        direction: "down",
+                      });
+                      if (res.changed) {
+                        e.preventDefault();
+                        historyNavRef.current = { cursor: res.cursor, draft: res.draft };
+                        setInput(res.nextInput);
+                        requestAnimationFrame(() => {
+                          if (!inputRef.current) return;
+                          inputRef.current.style.height = "auto";
+                          inputRef.current.style.height = Math.min(220, inputRef.current.scrollHeight) + "px";
+                          const pos = res.nextInput.length;
+                          inputRef.current.setSelectionRange(pos, pos);
+                        });
+                        return;
+                      }
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
+                    recordSentPrompt(input);
                     if (streaming && input.trim()) {
                       enqueuePrompt(input);
                     } else {
@@ -255,36 +303,16 @@ export default function ChatComposer({ ctx }) {
                       for (const f of files) attachAnyFile(f);
                     }}
                   />
-                  {commandsList.length > 0 && (
-                    <button
-                      ref={slashBtnRef}
-                      type="button"
-                      onClick={() => {
-                        setSlashOpen((v) => !v);
-                        setSlashIdx(0);
-                        inputRef.current?.focus();
-                      }}
-                      className={`h-8 px-2.5 rounded-full flex items-center gap-1 text-[11.5px] font-medium cursor-pointer shrink-0 ${
-                        slashOpen
-                          ? "glass-btn-accent"
-                          : "glass-btn text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      }`}
-                      title="Hızlı komutları aç (/)"
-                    >
-                      <span className="font-mono text-[12px]">/</span>
-                      <span className="hidden sm:inline">Komutlar</span>
-                    </button>
-                  )}
-
                 </div>
 
                 <div className="flex items-center gap-1.5">
                   <EffortToggle
                     value={effort}
                     onChange={setEffort}
-                    disabled={streaming}
+                    streaming={streaming}
                   />
                   <ContextRing
+                    sessionId={sessionId}
                     streaming={streaming}
                     slots={slots}
                     sessionCtx={currentSessionCtx}
@@ -340,7 +368,10 @@ export default function ChatComposer({ ctx }) {
                         whileHover={{ scale: 1.05 }}
                         whileTap={{ scale: 0.92 }}
                         transition={SPRING_SNAPPY}
-                        onClick={() => enqueuePrompt(input)}
+                        onClick={() => {
+                          recordSentPrompt(input);
+                          enqueuePrompt(input);
+                        }}
                         style={{
                           background: "var(--accent)",
                           color: "var(--accent-fg)",
@@ -361,7 +392,10 @@ export default function ChatComposer({ ctx }) {
                         whileHover={!input.trim() && !attachUrl && attachedDocs.length === 0 ? undefined : { scale: 1.05 }}
                         whileTap={!input.trim() && !attachUrl && attachedDocs.length === 0 ? undefined : { scale: 0.92 }}
                         transition={SPRING_SNAPPY}
-                        onClick={() => sendMessage()}
+                        onClick={() => {
+                          recordSentPrompt(input);
+                          sendMessage();
+                        }}
                         disabled={!input.trim() && !attachUrl && attachedDocs.length === 0}
                         style={{
                           background: "var(--accent)",

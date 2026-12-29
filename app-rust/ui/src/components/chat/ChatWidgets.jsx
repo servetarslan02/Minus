@@ -4,11 +4,11 @@ import { Activity, Check, Copy, ListTodo, NotebookPen, ShieldCheck, Sparkles } f
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { EFFORT_OPTIONS } from "./ContextRing.jsx";
 import { formatDuration } from "../../utils/chatHelpers.js";
-export function EffortToggle({ value, onChange, disabled }) {
+export function EffortToggle({ value, onChange, streaming = false }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
-  const normalized = value === "none" ? "off" : value === "medium" ? "high" : value;
-  const current = EFFORT_OPTIONS.find((o) => o.id === normalized) || EFFORT_OPTIONS[2];
+  const normalized = value === "none" ? "off" : value;
+  const current = EFFORT_OPTIONS.find((o) => o.id === normalized) || EFFORT_OPTIONS[3];
 
   useEffect(() => {
     if (!open) return;
@@ -30,26 +30,31 @@ export function EffortToggle({ value, onChange, disabled }) {
     <div ref={wrapRef} className="relative shrink-0">
       <button
         type="button"
-        disabled={disabled}
         onClick={() => setOpen((o) => !o)}
         style={{
           boxShadow: current.isMax ? undefined : current.level > 0 ? current.glow : "var(--surface-highlight)",
           borderColor: open
             ? "var(--border-strong)"
-            : current.level === 2
+            : current.level === 3
               ? "rgba(240, 180, 76, 0.36)"
-              : current.level === 1
-                ? "rgba(86, 180, 233, 0.34)"
-                : undefined,
+              : current.level === 2
+                ? "rgba(52, 211, 153, 0.36)"
+                : current.level === 1
+                  ? "rgba(86, 180, 233, 0.34)"
+                  : undefined,
         }}
-        className={`h-8 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)]/75 hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[11.5px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+        className={`h-8 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)]/75 hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[11.5px] font-semibold transition cursor-pointer ${
           current.isMax ? "ultrathink-pill border-[#9b8afb]/45" : ""
         }`}
-        title="Düşünme eforunu ayarla (anında geçerli olur)"
+        title={
+          streaming
+            ? "Düşünme eforunu ayarla (mevcut yanıt bitince devreye girer)"
+            : "Düşünme eforunu ayarla"
+        }
       >
         {/* Yatay kademe noktaları */}
         <span className="inline-flex items-center gap-1" aria-hidden="true">
-          {[1, 2, 3].map((step) => {
+          {[1, 2, 3, 4].map((step) => {
             const lit = current.level >= step;
             return (
               <span
@@ -61,7 +66,9 @@ export function EffortToggle({ value, onChange, disabled }) {
                         ? "#9b8afb"
                         : step === 2
                           ? "#e879a9"
-                          : "#56b4e9"
+                          : step === 3
+                            ? "#f0b44c"
+                            : "#56b4e9"
                       : lit
                         ? current.color
                         : "var(--border-strong)",
@@ -92,7 +99,7 @@ export function EffortToggle({ value, onChange, disabled }) {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 5, scale: 0.96 }}
             transition={SPRING_SNAPPY}
-            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[336px] p-3 rounded-2xl z-50 space-y-2.5"
+            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[368px] p-3 rounded-2xl z-50 space-y-2.5"
           >
             <div className="flex items-center justify-between px-0.5">
               <div className="flex items-center gap-1.5">
@@ -112,8 +119,8 @@ export function EffortToggle({ value, onChange, disabled }) {
               </span>
             </div>
 
-            {/* Yatay 4-kademeli kayan seçici */}
-            <div className="relative grid grid-cols-4 gap-1 p-1 rounded-xl bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)]">
+            {/* Yatay 5-kademeli kayan seçici */}
+            <div className="relative grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)]">
               {EFFORT_OPTIONS.map((opt) => {
                 const active = opt.id === current.id;
                 return (
@@ -121,7 +128,7 @@ export function EffortToggle({ value, onChange, disabled }) {
                     key={opt.id}
                     type="button"
                     onClick={() => onChange(opt.id)}
-                    className={`relative h-8 rounded-lg text-[11.5px] font-semibold transition cursor-pointer z-10 flex items-center justify-center ${
+                    className={`relative h-8 rounded-lg text-[11px] font-semibold transition cursor-pointer z-10 flex items-center justify-center ${
                       active
                         ? "text-[var(--text-primary)]"
                         : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
@@ -164,10 +171,6 @@ export function EffortToggle({ value, onChange, disabled }) {
                 style={!current.isMax ? { background: current.barBg } : undefined}
                 className={`h-full rounded-full ${current.isMax ? "ultrathink-bar" : ""}`}
               />
-            </div>
-
-            <div className="h-4 text-[11px] text-[var(--text-muted)] leading-4 px-0.5 truncate whitespace-nowrap">
-              {current.desc}
             </div>
           </motion.div>
         )}

@@ -284,6 +284,7 @@ pub fn offload_large_tool_output(
     if fs::write(&file_path, raw_output).is_err() {
         return (trim_head_tail(raw_output, preview_chars), None);
     }
+    prune_old_tool_outputs(&out_dir, 100, 7 * 86_400);
     let total_lines = raw_output.lines().count();
     let preview = trim_head_tail(raw_output, preview_chars);
     let compact = format!(
@@ -291,6 +292,37 @@ pub fn offload_large_tool_output(
         file_path.display()
     );
     (compact, Some(file_path))
+}
+
+fn prune_old_tool_outputs(out_dir: &std::path::Path, max_files: usize, max_age_secs: u64) {
+    let Ok(entries) = fs::read_dir(out_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if let Ok(age) = now.duration_since(mtime) {
+            if age.as_secs() > max_age_secs {
+                let _ = fs::remove_file(&p);
+                continue;
+            }
+        }
+        files.push((p, mtime));
+    }
+    if files.len() > max_files {
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+        for (old_path, _) in files.into_iter().skip(max_files) {
+            let _ = fs::remove_file(old_path);
+        }
+    }
 }
 
 /// Mesaj dizisinin tahmini toplam token sayısı (string + multimodal array + reasoning + tool_calls + şablon çerçevesi).
@@ -356,7 +388,13 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
         return changes;
     }
 
-    // 2) Sistem mesajı (index 0) hariç aşırı büyük metin içeriklerini baş+son korumalı kırp.
+    // 1.5) Son 2 mesajın dışındaki kalan araç çıktılarını da baş+son korumalı micro-compact et.
+    changes += micro_compact_tool_results(messages, 2, 600);
+    if estimate_messages_tokens(messages) <= target_tokens {
+        return changes;
+    }
+
+    // 2) Sistem mesajı (index 0) hariç aşırı büyük metin ve multimodal array içeriklerini kırp.
     let last_idx = messages.len().saturating_sub(1);
     for idx in 1..messages.len() {
         let limit_chars = if idx == last_idx { 3200 } else { 1400 };
@@ -382,6 +420,15 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
         if let Some(trimmed) = trimmed_opt {
             messages[idx]["content"] = json!(trimmed);
             changes += 1;
+        } else if let Some(arr) = messages[idx].get_mut("content").and_then(|v| v.as_array_mut()) {
+            for part in arr.iter_mut() {
+                if let Some(txt) = part.get("text").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    if txt.chars().count() > limit_chars {
+                        part["text"] = json!(trim_head_tail(&txt, limit_chars));
+                        changes += 1;
+                    }
+                }
+            }
         }
         if estimate_messages_tokens(messages) <= target_tokens {
             return changes;
@@ -391,10 +438,10 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
     // 3) Hâlâ tavanın üzerindeyse sistem (0) + son 2 mesajı koruyarak en eski ara mesajları düşür.
     // OpenAI/Strata şablonları yetim `tool` mesajını HTTP 400 ile reddettiği için
     // bir `assistant(tool_calls)` mesajı düştüğünde peşindeki `tool` yanıtlarını da birlikte düşür.
-    let mut dropped = 0usize;
+    // Düşürülen mesajlar körü körüne silinmez; yapılandırılmış özet üretilip bağlamın başına eklenir.
+    let mut dropped_msgs: Vec<Value> = Vec::new();
     while messages.len() > 3 && estimate_messages_tokens(messages) > target_tokens {
-        messages.remove(1);
-        dropped += 1;
+        dropped_msgs.push(messages.remove(1));
         changes += 1;
         while messages.len() > 2
             && messages
@@ -403,24 +450,57 @@ pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usiz
                 .and_then(|v| v.as_str())
                 == Some("tool")
         {
-            messages.remove(1);
-            dropped += 1;
+            dropped_msgs.push(messages.remove(1));
             changes += 1;
         }
     }
-    if dropped > 0 {
+    if !dropped_msgs.is_empty() {
+        let dropped = dropped_msgs.len();
+        let current_tok = estimate_messages_tokens(messages);
+        let headroom_tok = target_tokens.saturating_sub(current_tok).saturating_sub(32);
+        let summary_budget = ((headroom_tok as usize) * 2).clamp(160, 2600);
+        let structured_summary = crate::build_compaction_summary(&dropped_msgs, summary_budget);
         let notice = format!(
-            "[ACİL BAĞLAM BARİYERİ: Taşmayı önlemek için {dropped} eski mesaj bağlamdan çıkarıldı.]"
+            "[ACİL BAĞLAM BARİYERİ — {dropped} eski mesaj bağlamdan çıkarıldı, yapılandırılmış özet korundu]\n{structured_summary}"
         );
         // Sıradaki mesaj zaten string `user` ise ayrı bir `user` mesajı eklemek yerine başına birleştir
         // (katı rol-dönüşümlü Jinja şablonlarında ardışık user hatasını önler).
         if messages.get(1).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
             if let Some(existing) = messages[1].get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
                 messages[1]["content"] = json!(format!("{notice}\n\n{existing}"));
-                return changes;
+            } else {
+                messages.insert(1, json!({ "role": "user", "content": notice }));
+            }
+        } else {
+            messages.insert(1, json!({ "role": "user", "content": notice }));
+        }
+    }
+
+    // 4) Son güvenlik sıkılaştırması: bariyer notu veya dev tek mesaj yüzünden hâlâ tavan aşılıyorsa
+    // önce bariyer sonrası mesajları, yetmezse kalanları orantılı kısalt.
+    if estimate_messages_tokens(messages) > target_tokens {
+        for pass_limit in [900usize, 450, 220] {
+            for idx in (1..messages.len()).rev() {
+                if let Some(c) = messages[idx].get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    if c.chars().count() > pass_limit {
+                        messages[idx]["content"] = json!(trim_head_tail(&c, pass_limit));
+                        changes += 1;
+                    }
+                } else if let Some(arr) = messages[idx].get_mut("content").and_then(|v| v.as_array_mut()) {
+                    for part in arr.iter_mut() {
+                        if let Some(txt) = part.get("text").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                            if txt.chars().count() > pass_limit {
+                                part["text"] = json!(trim_head_tail(&txt, pass_limit));
+                                changes += 1;
+                            }
+                        }
+                    }
+                }
+                if estimate_messages_tokens(messages) <= target_tokens {
+                    return changes;
+                }
             }
         }
-        messages.insert(1, json!({ "role": "user", "content": notice }));
     }
     changes
 }

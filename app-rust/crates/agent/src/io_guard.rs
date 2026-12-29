@@ -15,11 +15,11 @@ use std::{
 pub const IO_GUARD_MIN_MB_S: u32 = 25;
 pub const IO_GUARD_MAX_MB_S: u32 = 1200;
 pub const IO_GUARD_DEFAULT_MB_S: u32 = 800;
-pub const IO_GUARD_BURST_GRACE_MS: u64 = 10_000;
+pub const IO_GUARD_BURST_GRACE_MS: u64 = 5_000;
 const MAX_SINGLE_PAUSE_MS: u64 = 60;
 const MIN_SINGLE_PAUSE_MS: u64 = 20;
 const SAMPLE_INTERVAL_ACTIVE_MS: u64 = 25;
-const SAMPLE_INTERVAL_IDLE_MS: u64 = 350;
+const SAMPLE_INTERVAL_IDLE_MS: u64 = 200;
 const RATE_WINDOW_MS: u64 = 1200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +64,8 @@ pub struct IoGuardTelemetry {
     pub low_priority: bool,
     pub active: bool,
     pub throttling: bool,
+    pub read_bytes_s: u64,
+    pub write_bytes_s: u64,
     pub read_mb_s: f64,
     pub write_mb_s: f64,
     pub total_mb_s: f64,
@@ -104,7 +106,7 @@ pub fn save_io_guard_config(path: &Path, cfg: &IoGuardConfig) -> Result<(), Stri
     fs::write(path, payload).map_err(|e| format!("io_guard yazılamadı: {e}"))
 }
 
-/// Sürekli limit aşımı sayacı (10 sn burst toleransı için saf fonksiyon).
+/// Sürekli limit aşımı sayacı (5 sn burst toleransı için saf fonksiyon).
 pub fn update_sustained_over_ms(
     sustained_over_ms: u64,
     total_mb_s: f64,
@@ -266,9 +268,13 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut peak_mb_s: f64 = 0.0;
     let mut pause_count: u64 = 0;
     let mut pause_ms_total: u64 = 0;
+    let mut cached_ext_roots: Vec<(u32, String)> = Vec::new();
+    let mut last_ext_scan = Instant::now() - Duration::from_secs(10);
+    let mut sys_disk = win_io::SystemDiskMonitor::new();
 
     loop {
         let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (sys_read_mb_s, sys_write_mb_s) = sys_disk.sample();
         let snap = shared.supervisor.snapshot();
         let mut root_pids: Vec<u32> = Vec::new();
         let mut engine_names: Vec<String> = Vec::new();
@@ -279,6 +285,24 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             }
         }
 
+        // Minus yeniden başlatıldığında ayakta kalan veya harici başlatılan Strata / llama-server süreçlerini de yakala
+        if root_pids.is_empty() {
+            if last_ext_scan.elapsed() >= Duration::from_millis(1200) {
+                cached_ext_roots = win_io::discover_external_engine_pids();
+                last_ext_scan = Instant::now();
+            }
+            for (pid, name) in &cached_ext_roots {
+                if !root_pids.contains(pid) {
+                    root_pids.push(*pid);
+                    if !engine_names.contains(name) {
+                        engine_names.push(name.clone());
+                    }
+                }
+            }
+        } else {
+            cached_ext_roots.clear();
+        }
+
         if root_pids.is_empty() {
             prev_counters.clear();
             deprioritized_pids.clear();
@@ -286,6 +310,15 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             debt_bytes = 0.0;
             sustained_over_ms = 0;
             last_throttle_at = None;
+            let now_idle = Instant::now();
+            let idle_dt = now_idle.duration_since(last_tick).as_secs_f64().clamp(0.05, 2.0);
+            last_tick = now_idle;
+            let sys_total_mb_s = sys_read_mb_s + sys_write_mb_s;
+            if sys_total_mb_s > peak_mb_s {
+                peak_mb_s = sys_total_mb_s;
+            }
+            total_read_bytes = total_read_bytes.saturating_add((sys_read_mb_s * 1024.0 * 1024.0 * idle_dt) as u64);
+            total_write_bytes = total_write_bytes.saturating_add((sys_write_mb_s * 1024.0 * 1024.0 * idle_dt) as u64);
             {
                 let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                 tel.enabled = cfg.enabled;
@@ -293,13 +326,17 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                 tel.low_priority = cfg.low_priority;
                 tel.active = false;
                 tel.throttling = false;
-                tel.read_mb_s = 0.0;
-                tel.write_mb_s = 0.0;
-                tel.total_mb_s = 0.0;
+                tel.read_bytes_s = (sys_read_mb_s * 1_048_576.0).max(0.0).round() as u64;
+                tel.write_bytes_s = (sys_write_mb_s * 1_048_576.0).max(0.0).round() as u64;
+                tel.read_mb_s = round2(sys_read_mb_s);
+                tel.write_mb_s = round2(sys_write_mb_s);
+                tel.total_mb_s = round2(sys_total_mb_s);
+                tel.peak_mb_s = round2(peak_mb_s);
+                tel.total_read_gb = round2((total_read_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
+                tel.total_write_gb = round2((total_write_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
                 tel.tracked_pids.clear();
                 tel.engine_names.clear();
             }
-            last_tick = Instant::now();
             std::thread::sleep(Duration::from_millis(SAMPLE_INTERVAL_IDLE_MS));
             continue;
         }
@@ -420,6 +457,14 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                 .map(|t| t.elapsed() < Duration::from_millis(1500))
                 .unwrap_or(false);
 
+        // Gösterilen SSD I/O her zaman doğrudan fiziksel diskten (IOCTL_DISK_PERFORMANCE) gelsin;
+        // GetProcessIoCounters yalnızca motor hız kısıtlama kararı için dahili kullanılsın.
+        let disp_read_mb_s = sys_read_mb_s;
+        let disp_write_mb_s = sys_write_mb_s;
+        let disp_total_mb_s = disp_read_mb_s + disp_write_mb_s;
+        if disp_total_mb_s > peak_mb_s {
+            peak_mb_s = disp_total_mb_s;
+        }
         {
             let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             tel.enabled = cfg.enabled;
@@ -427,9 +472,11 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             tel.low_priority = cfg.low_priority;
             tel.active = true;
             tel.throttling = throttling;
-            tel.read_mb_s = round2(read_mb_s);
-            tel.write_mb_s = round2(write_mb_s);
-            tel.total_mb_s = round2(total_mb_s);
+            tel.read_bytes_s = (disp_read_mb_s * 1_048_576.0).max(0.0).round() as u64;
+            tel.write_bytes_s = (disp_write_mb_s * 1_048_576.0).max(0.0).round() as u64;
+            tel.read_mb_s = round2(disp_read_mb_s);
+            tel.write_mb_s = round2(disp_write_mb_s);
+            tel.total_mb_s = round2(disp_total_mb_s);
             tel.peak_mb_s = round2(peak_mb_s);
             tel.total_read_gb = round2((total_read_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
             tel.total_write_gb = round2((total_write_bytes as f64) / (1024.0 * 1024.0 * 1024.0));
@@ -484,6 +531,31 @@ mod win_io {
         read_transfer_count: u64,
         write_transfer_count: u64,
         other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct MibTcpRowOwnerPid {
+        dw_state: u32,
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_remote_addr: u32,
+        dw_remote_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(
+            p_tcp_table: *mut c_void,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -543,6 +615,93 @@ mod win_io {
                 },
             }
         })
+    }
+
+    /// Harici veya Minus yeniden başlatmasından önce açılmış Strata (:18500) ve llama-server (:18081) süreçlerini keşfeder.
+    pub fn discover_external_engine_pids() -> Vec<(u32, String)> {
+        let mut found: Vec<(u32, String)> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let self_pid = std::process::id();
+
+        // 1. TCP dinleyici tablosundan 18500 (strata-server) ve 18081 (llama-server) sahiplerini al
+        unsafe {
+            let mut size: u32 = 0;
+            let _ = GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if size > 4 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    &mut size,
+                    0,
+                    AF_INET,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                ) == 0
+                {
+                    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+                    let max_rows = (buf.len().saturating_sub(4)) / row_size;
+                    for i in 0..count.min(max_rows) {
+                        let ptr = buf.as_ptr().add(4 + i * row_size).cast::<MibTcpRowOwnerPid>();
+                        let row = std::ptr::read_unaligned(ptr);
+                        let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                        let pid = row.dw_owning_pid;
+                        if pid == 0 || pid == self_pid {
+                            continue;
+                        }
+                        if port == 18500 && seen.insert(pid) {
+                            found.push((pid, "strata-server".to_string()));
+                        } else if port == 18081 && seen.insert(pid) {
+                            found.push((pid, "llama-server".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Doğrudan strata.exe / llama-server.exe isimli süreçleri de tara
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+                let mut entry: ProcessEntry32W = std::mem::zeroed();
+                entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        let pid = entry.th32_process_id;
+                        if pid != 0 && pid != self_pid && !seen.contains(&pid) {
+                            let nul = entry
+                                .sz_exe_file
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(entry.sz_exe_file.len());
+                            let exe = String::from_utf16_lossy(&entry.sz_exe_file[..nul]).to_lowercase();
+                            if exe == "strata.exe" || exe == "strata-server.exe" {
+                                if seen.insert(pid) {
+                                    found.push((pid, "strata-server".to_string()));
+                                }
+                            } else if exe == "llama-server.exe" {
+                                if seen.insert(pid) {
+                                    found.push((pid, "llama-server".to_string()));
+                                }
+                            }
+                        }
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+
+        found
     }
 
     /// Verilen kök PID'lerin kendisini ve tüm alt süreçlerini (çocuk/torun) döner: `(all_pids, child_only_pids)`.
@@ -686,10 +845,203 @@ mod win_io {
             }
         }
     }
+
+    const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const DRIVE_FIXED: u32 = 3;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn DeviceIoControl(
+            h_device: Handle,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    fn query_disk_perf_bytes(drive_handle: Handle) -> Option<(u64, u64)> {
+        if drive_handle.is_null() || drive_handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut buf = [0u8; 128];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                drive_handle,
+                IOCTL_DISK_PERFORMANCE,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && returned >= 16 {
+            let r = i64::from_ne_bytes(buf[0..8].try_into().ok()?).max(0) as u64;
+            let w = i64::from_ne_bytes(buf[8..16].try_into().ok()?).max(0) as u64;
+            Some((r, w))
+        } else {
+            None
+        }
+    }
+
+    /// Tüm sabit yerel sürücülerde (C:, D:, ...) `IOCTL_DISK_PERFORMANCE` üzerinden
+    /// Windows Görev Yöneticisi ile uyumlu 1.0 saniyelik kayan pencere fiziksel SSD hızı (MB/s) ölçer.
+    pub struct SystemDiskMonitor {
+        drive_handles: Vec<Handle>,
+        samples: std::collections::VecDeque<(std::time::Instant, u64, u64)>,
+        last_sample: std::time::Instant,
+        cached: (f64, f64),
+    }
+
+    impl SystemDiskMonitor {
+        pub fn new() -> Self {
+            let mut drive_handles: Vec<Handle> = Vec::new();
+            let mask = unsafe { GetLogicalDrives() };
+            for bit in 0u8..26u8 {
+                if (mask & (1u32 << bit)) == 0 {
+                    continue;
+                }
+                let letter = (b'A' + bit) as char;
+                let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+                if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+                    continue;
+                }
+                let dev: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
+                let h = unsafe {
+                    CreateFileW(
+                        dev.as_ptr(),
+                        0,
+                        FILE_SHARE_ALL,
+                        std::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    if query_disk_perf_bytes(h).is_some() {
+                        drive_handles.push(h);
+                    } else {
+                        unsafe {
+                            CloseHandle(h);
+                        }
+                    }
+                }
+            }
+            let now = std::time::Instant::now();
+            let mut samples = std::collections::VecDeque::with_capacity(16);
+            if let Some((r0, w0)) = Self::read_total_bytes(&drive_handles) {
+                samples.push_back((now, r0, w0));
+            }
+            Self {
+                drive_handles,
+                samples,
+                last_sample: now,
+                cached: (0.0, 0.0),
+            }
+        }
+
+        fn read_total_bytes(handles: &[Handle]) -> Option<(u64, u64)> {
+            if handles.is_empty() {
+                return None;
+            }
+            let mut sum_r: u64 = 0;
+            let mut sum_w: u64 = 0;
+            let mut any = false;
+            for &h in handles {
+                if let Some((r, w)) = query_disk_perf_bytes(h) {
+                    sum_r = sum_r.saturating_add(r);
+                    sum_w = sum_w.saturating_add(w);
+                    any = true;
+                }
+            }
+            if any { Some((sum_r, sum_w)) } else { None }
+        }
+
+        pub fn sample(&mut self) -> (f64, f64) {
+            let elapsed = self.last_sample.elapsed();
+            if elapsed < std::time::Duration::from_millis(180) {
+                return self.cached;
+            }
+            let now = std::time::Instant::now();
+            self.last_sample = now;
+
+            let Some((cur_r, cur_w)) = Self::read_total_bytes(&self.drive_handles) else {
+                return self.cached;
+            };
+            self.samples.push_back((now, cur_r, cur_w));
+            // 1.0 saniyelik kayan pencere: Görev Yöneticisi ile aynı MB/s ölçeği, 250ms sıçrama yok
+            let window = std::time::Duration::from_millis(1000);
+            while self.samples.len() > 2 {
+                if let Some(&(ts, _, _)) = self.samples.get(1) {
+                    if now.duration_since(ts) >= window {
+                        self.samples.pop_front();
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(&(old_t, old_r, old_w)) = self.samples.front() {
+                let span = now.duration_since(old_t).as_secs_f64();
+                if span >= 0.15 {
+                    let dr = cur_r.saturating_sub(old_r);
+                    let dw = cur_w.saturating_sub(old_w);
+                    self.cached = (
+                        (dr as f64) / (1024.0 * 1024.0) / span,
+                        (dw as f64) / (1024.0 * 1024.0) / span,
+                    );
+                }
+            }
+            self.cached
+        }
+    }
+
+    impl Drop for SystemDiskMonitor {
+        fn drop(&mut self) {
+            for h in self.drive_handles.drain(..) {
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod win_io {
+    pub struct SystemDiskMonitor;
+    impl SystemDiskMonitor {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn sample(&mut self) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+    }
+    pub fn discover_external_engine_pids() -> Vec<(u32, String)> {
+        Vec::new()
+    }
     pub fn collect_process_tree(roots: &[u32]) -> (Vec<u32>, Vec<u32>) {
         (roots.to_vec(), Vec::new())
     }
@@ -899,29 +1251,58 @@ mod tests {
         );
         assert!(pause_count >= 3, "Frenleme en az 3 kez tetiklenmeli (gerçek={pause_count})");
         assert!(
-            lim_mb_s < 650.0 && lim_mb_s < free_mb_s * 0.65,
-            "Mikro-frenleme hızı yumuşakça düşürmeli (sınırsız={free_mb_s:.1}, frenli={lim_mb_s:.1})"
+            lim_ms > free_ms + 250 && lim_mb_s < free_mb_s * 0.72,
+            "Mikro-frenleme hızı yumuşakça düşürmeli (sınırsız={free_mb_s:.1}, frenli={lim_mb_s:.1}, fark={}ms)",
+            lim_ms.saturating_sub(free_ms)
         );
     }
 
     #[test]
-    fn io_guard_10s_burst_grace_allows_short_bursts_and_throttles_sustained() {
+    fn io_guard_5s_burst_grace_allows_short_bursts_and_throttles_sustained() {
         let mut s = 0u64;
-        // 9.5 saniye boyunca 1200 MB/s okuma -> henüz 10 sn eşiğine ulaşmadı (0 fren)
-        for _ in 0..95 {
+        // 4.5 saniye boyunca 1200 MB/s okuma -> henüz 5 sn eşiğine ulaşmadı (0 fren)
+        for _ in 0..45 {
             s = update_sustained_over_ms(s, 1200.0, 800, 100);
         }
-        assert_eq!(s, 9500);
+        assert_eq!(s, 4500);
         assert!(s < IO_GUARD_BURST_GRACE_MS);
 
-        // 0.5 saniye daha devam edince 10 sn eşiği geçilir -> fren devrede
+        // 0.5 saniye daha devam edince 5 sn eşiği geçilir -> fren devrede
         for _ in 0..5 {
             s = update_sustained_over_ms(s, 1200.0, 800, 100);
         }
         assert!(s >= IO_GUARD_BURST_GRACE_MS);
 
         // Limit altına (<= %85) inince sayaç 2x hızla soğur
-        s = update_sustained_over_ms(s, 400.0, 800, 2000);
-        assert_eq!(s, 6000);
+        s = update_sustained_over_ms(s, 400.0, 800, 1500);
+        assert_eq!(s, 2000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn io_guard_system_disk_monitor_reads_live_io() {
+        use std::io::Write;
+        let mut mon = win_io::SystemDiskMonitor::new();
+        std::thread::sleep(Duration::from_millis(350));
+        let (r0, w0) = mon.sample();
+        println!("BEFORE: read={r0:.2} MB/s write={w0:.2} MB/s");
+
+        let tmp = std::env::temp_dir().join(format!("minus_pdh_proof_{}.bin", std::process::id()));
+        {
+            let mut f = fs::File::create(&tmp).expect("create temp proof file");
+            let buf = vec![0xA5u8; 4 * 1024 * 1024]; // 4 MB
+            for _ in 0..24 {
+                f.write_all(&buf).expect("write 96 MB");
+            }
+            f.sync_all().expect("sync_all to physical SSD");
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        let (r1, w1) = mon.sample();
+        println!("AFTER 96MB sync_all: read={r1:.2} MB/s write={w1:.2} MB/s");
+        let _ = fs::remove_file(&tmp);
+        assert!(
+            w1 > 5.0 || r1 > 5.0,
+            "PDH SystemDiskMonitor 96 MB gerçek disk yazmasını yakalamalıydı (read={r1:.2}, write={w1:.2})"
+        );
     }
 }

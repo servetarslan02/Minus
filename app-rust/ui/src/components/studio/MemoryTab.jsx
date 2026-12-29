@@ -54,7 +54,10 @@ export default function MemoryTab({
   const [graphMsg, setGraphMsg] = useState("");
   const stats = memData?.stats || {};
 
+  const graphReqSeqRef = useRef(0);
+
   const loadGraph = useCallback(async () => {
+    const seq = ++graphReqSeqRef.current;
     try {
       const qs = new URLSearchParams({
         q: graphQ.trim(),
@@ -62,8 +65,13 @@ export default function MemoryTab({
         limit: "80",
       });
       const r = await api(`/api/memory/graph?${qs.toString()}`);
+      if (seq !== graphReqSeqRef.current) return;
       setEdges(r.edges || []);
-    } catch {}
+    } catch (err) {
+      if (seq === graphReqSeqRef.current) {
+        setGraphMsg(`Bilgi grafı yüklenemedi: ${err.message}`);
+      }
+    }
   }, [graphQ, showHistory]);
 
   const loadAutoExtractCfg = useCallback(async () => {
@@ -78,9 +86,16 @@ export default function MemoryTab({
 
   useEffect(() => {
     if (memSub !== "graph" || document.hidden) return;
-    loadGraph();
+    const t = setTimeout(() => {
+      loadGraph();
+    }, 150);
+    return () => clearTimeout(t);
+  }, [memSub, loadGraph]);
+
+  useEffect(() => {
+    if (memSub !== "graph" || document.hidden) return;
     loadAutoExtractCfg();
-  }, [memSub, loadGraph, loadAutoExtractCfg]);
+  }, [memSub, loadAutoExtractCfg]);
 
   const toggleAutoExtract = async () => {
     const next = !autoExtractEnabled;

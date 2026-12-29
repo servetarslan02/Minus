@@ -31,6 +31,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
         // Memory & knowledge graph
         "hafiza_ara" => "memory_search",
         "hafiza_ekle" => "memory_add",
+        "hafiza_gecici_ekle" => "memory_add_temp",
         "hafiza_guncelle" => "memory_update",
         "hafiza_arsivle" => "memory_archive",
         "hafiza_baglam" => "memory_context",
@@ -53,6 +54,8 @@ pub fn canonical_tool_name(name: &str) -> &str {
         "not_oku" => "note_read",
         "not_yaz" => "note_write",
         "not_listele" => "notes_list",
+        "not_ara" => "note_search",
+        "sohbet_ara" => "session_search",
         // Project intelligence & expert bridges
         "proje_analiz" => "analyze_project",
         "ast_ara" => "ast_search",

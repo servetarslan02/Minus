@@ -77,15 +77,20 @@ pub(super) async fn prepare_chat_context(
                 (rules_txt, agents_md, stable_start_ctx, history)
             };
             let auto_ctx_allowed = should_inject_auto_context(&content_bg, has_live_cache || !history.is_empty());
-            // TTFT-güvenli (450 ms zaman aşımı) hibrit vektör hafıza + 2-hop graf bağlamı
+            // TTFT-güvenli (1200 ms zaman aşımı — Gemini/Cloudflare bulut embedding API için yeterli), PII-redaksiyonlu ve 2000 karakter tavanlı hibrit vektör hafıza + 2-hop graf bağlamı
             let q_mem_emb: Option<Vec<f32>> = if auto_ctx_allowed {
-                tokio::time::timeout(
-                    Duration::from_millis(450),
-                    fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &[content_bg.to_string()]),
-                )
-                .await
-                .ok()
-                .and_then(|(mut vecs, _)| vecs.as_mut().and_then(|v| v.pop()))
+                let safe_query = truncate_utf8_chars(&minus_browser::redact_sensitive_text(content_bg), 2000);
+                if safe_query.trim().is_empty() {
+                    None
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &[safe_query]),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|(mut vecs, _)| vecs.as_mut().and_then(|v| v.pop()))
+                }
             } else {
                 None
             };
@@ -139,7 +144,34 @@ pub(super) async fn prepare_chat_context(
             } else {
                 String::new()
             };
-            let dynamic_snippets = [skill_ctx, skill_hint, rag_ctx]
+            let active_todos_ctx = {
+                let todos_path = session_todos_path(state_bg, Some(sid_bg));
+                let items = todos::load_todos(&todos_path);
+                let has_open = items
+                    .iter()
+                    .any(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti");
+                if !items.is_empty() && has_open {
+                    let lines: Vec<String> = items
+                        .iter()
+                        .take(20)
+                        .map(|it| {
+                            format!(
+                                "- [{}] ({}) {}",
+                                it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
+                                it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "[AKTİF AJAN PLANI]\n{}\nKURAL: Bir adımı tamamladığında hemen `manage_todos(action='update', id='...', status='done')` ile işaretle ve sıradaki adımı `in_progress` yap. Plan tamamen bittiyse veya geçersizse `manage_todos(action='clear')` çağır.",
+                        lines.join("\n")
+                    )
+                } else {
+                    String::new()
+                }
+            };
+            let dynamic_snippets = [skill_ctx, skill_hint, rag_ctx, active_todos_ctx]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -156,7 +188,7 @@ pub(super) async fn prepare_chat_context(
             let tool_inst = if has_live_cache {
                 String::new()
             } else {
-                format!("Core tools: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, read_file, edit_file, write_file, search_files, list_directory, web_search, web_fetch_content, browser_control, desktop_control, rag_search, memory_search, memory_add, find_tool, read_skill, manage_todos. Expert tools (invoke via call_expert_tool to keep schema fixed and preserve KV-cache): analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills. For 3+ step tasks, first create a checklist with manage_todos(action='batch_create', tasks=[...]) and update progress with manage_todos(action='update', id, status='in_progress'|'done'). Use run_background_job / view_background_job / list_background_jobs / stop_background_job for long-running commands and servers. PowerShell commands exceeding 60s are auto-promoted to a background job (job_id) with automatic recall; do not poll view_background_job in a loop. Always use desktop_control (Terminator MCP) for Windows desktop/app automation. Use edit_file when modifying existing files (UI shows inline diff cards) and search_files or ast_search for code search. SESSION SANDBOX RULE: Your session workspace is `{session_sandbox_str}`. Unless the user specifies another path, save all newly created files organized under `{session_sandbox_str}` (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `write_file` creates parent folders automatically). Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.")
+                format!("Core tools: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, read_file, edit_file, write_file, search_files, list_directory, web_search, web_fetch_content, browser_control, desktop_control, rag_search, memory_search, memory_add, find_tool, read_skill, manage_todos. Expert tools (invoke via call_expert_tool to keep schema fixed and preserve KV-cache): analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, note_search, list_sessions, read_session, session_search, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills. For 3+ step tasks, first create a checklist with manage_todos(action='batch_create', tasks=[...]) and update progress with manage_todos(action='update', id, status='in_progress'|'done'). Use run_background_job / view_background_job / list_background_jobs / stop_background_job for long-running commands and servers. PowerShell commands exceeding 60s are auto-promoted to a background job (job_id) with automatic recall; do not poll view_background_job in a loop. Always use desktop_control (Terminator MCP) for Windows desktop/app automation. Use edit_file when modifying existing files (UI shows inline diff cards) and search_files or ast_search for code search. SESSION SANDBOX RULE: Your session workspace is `{session_sandbox_str}`. Unless the user specifies another path, save all newly created files organized under `{session_sandbox_str}` (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `write_file` creates parent folders automatically). Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.")
             };
             // Prefix-Stable Prompt Caching: canlı oturumda önceki byte-identical prefix korunur; aksi halde sabit önek + DB geçmişi yüklenir.
             let prompt_bundle = PrefixStablePrompt::build(
@@ -239,11 +271,11 @@ pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> boo
     if !has_history {
         return true;
     }
-    let lower = trimmed.to_lowercase();
-    // Kullanıcı açıkça geçmiş hafıza/not/belge arıyorsa izin ver
+    let lower = trimmed.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
+    // Kullanıcı açıkça geçmiş hafıza/not/belge arıyorsa izin ver (Türkçe İ/ı duyarsız)
     const EXPLICIT_RECALL: &[&str] = &[
-        "hafıza", "hafiza", "notlar", "notum", "belge", "eski sohbet",
-        "daha önce", "daha once", "hatırlıyor", "hatirliyor", "kaydettiğim",
+        "hafiza", "notlar", "notum", "belge", "eski sohbet",
+        "daha önce", "daha once", "hatirliyor", "kaydettiğim",
         "kaydettigim", "rag",
     ];
     if EXPLICIT_RECALL.iter().any(|k| lower.contains(k)) {
@@ -297,6 +329,8 @@ mod tests {
     fn allows_auto_context_on_fresh_chat_or_explicit_recall_or_domain_query() {
         assert!(should_inject_auto_context("bu tasarımına kaç puan verirsin", false));
         assert!(should_inject_auto_context("eski notlarımdaki arayüz raporunu bul", true));
+        assert!(should_inject_auto_context("ESKİ SOHBET içinde ne demiştik?", true));
+        assert!(should_inject_auto_context("KAYDETTİĞİM ayarları göster", true));
         assert!(should_inject_auto_context("Jarvis Web Arayüzü tasarım raporunu incele", true));
         assert!(!should_inject_auto_context("/yardim", false));
         assert!(!should_inject_auto_context("kısa mesaj", false));

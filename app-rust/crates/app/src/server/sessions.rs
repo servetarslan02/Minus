@@ -7,7 +7,8 @@ pub(super) async fn api_list_sessions(
     let limit = q
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(120);
+        .unwrap_or(120)
+        .clamp(0, 500);
     let res = tokio::task::spawn_blocking(move || {
     let running_ids: std::collections::HashSet<String> = {
         let map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -29,10 +30,11 @@ pub(super) async fn api_list_sessions(
             load_web_metrics(&state.paths.web_metrics_json)
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
+            let fetch_limit = (limit.saturating_mul(4)).max(250);
             let sql = if query.is_empty() {
-                "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json FROM sessions s ORDER BY s.starred DESC, s.created_at DESC LIMIT ?1"
+                "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s ORDER BY s.starred DESC, s.created_at DESC LIMIT ?1"
             } else {
-                "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json FROM sessions s WHERE s.title LIKE ?1 OR s.working_dir LIKE ?1 OR s.id LIKE ?1 ORDER BY s.starred DESC, s.created_at DESC LIMIT ?2"
+                "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s WHERE s.title LIKE ?1 OR s.working_dir LIKE ?1 OR s.id LIKE ?1 ORDER BY s.starred DESC, s.created_at DESC LIMIT ?2"
             };
             if let Ok(mut stmt) = conn.prepare(sql) {
                 let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
@@ -48,25 +50,31 @@ pub(super) async fn api_list_sessions(
                     let origin: Option<String> = r.get(9)?;
                     let item_count: i64 = r.get::<_, Option<i64>>(10)?.unwrap_or(0);
                     let last_usage_raw: Option<String> = r.get(11)?;
+                    let created_at_ms: i64 = r.get::<_, Option<i64>>(12)?.unwrap_or(0);
 
                     let mut ctx_len = metrics_map
                         .get(&id)
                         .and_then(|v| v.get("context_len"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
-                    if ctx_len == 0 {
-                        if let Some(raw) = last_usage_raw {
-                            if let Ok(lu) = serde_json::from_str::<Value>(&raw) {
+                    let mut usage_updated_ms: i64 = 0;
+                    if let Some(raw) = last_usage_raw {
+                        if let Ok(lu) = serde_json::from_str::<Value>(&raw) {
+                            if ctx_len == 0 {
                                 ctx_len = lu
                                     .get("context_length")
                                     .or_else(|| lu.get("input_tokens"))
                                     .and_then(|v| v.as_i64())
                                     .unwrap_or(0);
                             }
+                            usage_updated_ms = lu
+                                .get("updated_at_ms")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
                         }
                     }
 
-                    let updated_at_ms = metrics_map
+                    let metrics_updated_ms = metrics_map
                         .get(&id)
                         .and_then(|v| {
                             v.get("updated_at_ms")
@@ -83,13 +91,15 @@ pub(super) async fn api_list_sessions(
                                 })
                         })
                         .unwrap_or(0);
+                    let updated_at_ms = metrics_updated_ms.max(usage_updated_ms);
+                    let effective_ms = if updated_at_ms > 0 { updated_at_ms } else { created_at_ms };
 
                     let is_running = running_ids.contains(&id);
                     Ok(json!({
                         "id": id,
                         "title": title,
                         "created_at": created_at,
-                        "updated_at_ms": updated_at_ms,
+                        "updated_at_ms": effective_ms,
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
                         "cost": cost,
@@ -103,14 +113,14 @@ pub(super) async fn api_list_sessions(
                     }))
                 };
                 if query.is_empty() {
-                    if let Ok(rows) = stmt.query_map(params![limit], mapper) {
+                    if let Ok(rows) = stmt.query_map(params![fetch_limit], mapper) {
                         for row in rows.flatten() {
                             out.push(row);
                         }
                     }
                 } else {
                     let like = format!("%{query}%");
-                    if let Ok(rows) = stmt.query_map(params![like, limit], mapper) {
+                    if let Ok(rows) = stmt.query_map(params![like, fetch_limit], mapper) {
                         for row in rows.flatten() {
                             out.push(row);
                         }
@@ -119,6 +129,18 @@ pub(super) async fn api_list_sessions(
             }
         }
     }
+    out.sort_by(|a, b| {
+        let sa = a.get("starred").and_then(|v| v.as_i64()).unwrap_or(0);
+        let sb = b.get("starred").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ua = a.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ub = b.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ca = a.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        let cb = b.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        sb.cmp(&sa)
+            .then_with(|| ub.cmp(&ua))
+            .then_with(|| cb.cmp(ca))
+    });
+    out.truncate(limit.max(0) as usize);
     json!({
         "sessions": out,
         "agent_running": port_open(state.paths.agent_api_port)
@@ -176,15 +198,19 @@ pub(super) async fn api_create_session(
         )?;
         Ok(())
     }) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(json!({
-                "id": sid,
-                "title": "",
-                "working_dir": wd
-            })),
-        )
-            .into_response(),
+        Ok(()) => {
+            // Sandbox klasörü dosya yazıldığında tembel (lazy) olarak oluşturulur;
+            // boş oturumların calismalar/sohbetler altında yetim klasör biriktirmesini önler.
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": sid,
+                    "title": "",
+                    "working_dir": wd
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -489,11 +515,31 @@ pub(super) fn cleanup_session_generation_runs(data_dir: &Path, sid: &str) {
     });
 }
 
+pub(super) fn session_exists_in_db(db_path: &Path, sid: &str) -> bool {
+    if !db_path.exists() || sid.trim().is_empty() {
+        return false;
+    }
+    let Ok(conn) = open_sqlite_ro(db_path) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 1 FROM sessions WHERE id = ?1 LIMIT 1",
+        params![sid],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 pub(super) async fn api_delete_session(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    // Aktif akış varsa hemen iptal et ki arka plan görevi silinen oturumu yeniden oluşturmasın.
+    if let Some(job) = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned() {
+        job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
+        job.notify.notify_waiters();
+    }
     chat::invalidate_session_prefix_cache(&sid);
     let delete_files = q
         .get("delete_files")
@@ -522,6 +568,13 @@ pub(super) async fn api_delete_session(
         });
     }
     cleanup_session_generation_runs(&state.paths.data_dir, &sid);
+    // Oturuma ait yapılacaklar dosyası varsa temizle (genel todos.json'a dokunma).
+    if !sid.trim().is_empty() {
+        let todos_p = session_todos_path(&state, Some(&sid));
+        if todos_p != state.paths.todos_json {
+            let _ = fs::remove_file(&todos_p);
+        }
+    }
     let mut deleted_files = false;
     let mut delete_files_error: Option<String> = None;
     if delete_files {
@@ -532,6 +585,16 @@ pub(super) async fn api_delete_session(
             Ok(Err(err)) => delete_files_error = Some(err),
             Err(err) => delete_files_error = Some(format!("Klasör silme görevi başarısız: {err}")),
         }
+    } else if let Some(dir) = session_sandbox_dir(&state.paths.root, &sid) {
+        // Dosyaları koru, ancak klasör ağacı tamamen boşsa (0 dosya) yetim bırakma.
+        let root = state.paths.root.clone();
+        let sid_clone = sid.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if dir.is_dir() && dir_stats_recursive(&dir).0 == 0 {
+                let _ = remove_session_sandbox_dir(&root, &sid_clone);
+            }
+        })
+        .await;
     }
     let mut payload = json!({
         "ok": true,

@@ -143,6 +143,12 @@ fn strip_tag_block(html: &str, tag: &str) -> String {
     while let Some(rel) = low[idx..].find(&open) {
         let start = idx + rel;
         out.push_str(&html[idx..start]);
+        if let Some(gt_rel) = low[start..].find('>') {
+            if low[start..start + gt_rel].trim_end().ends_with('/') {
+                idx = start + gt_rel + 1;
+                continue;
+            }
+        }
         if let Some(end_rel) = low[start..].find(&close) {
             idx = start + end_rel + close.len();
         } else {
@@ -153,27 +159,52 @@ fn strip_tag_block(html: &str, tag: &str) -> String {
     out
 }
 
+fn is_secret_core(core: &str) -> bool {
+    let lower = core.to_ascii_lowercase();
+    lower.starts_with("sk-")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("hf_")
+        || lower.starts_with("aiza")
+        || (core.contains('@') && core.contains('.') && core.len() >= 6)
+}
+
 /// PII (e-posta, telefon) ve gizli anahtar (API key / Bearer / sk-...) redaksiyonu.
 /// Markdown satır sonlarını (`\n`) korur.
 pub fn redact_sensitive_text(text: &str) -> String {
+    fn trim_punct(s: &str) -> &str {
+        s.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ';' | ':' | '"' | '\'' | '<' | '>'
+            )
+        })
+    }
     text.split('\n')
         .map(|line| {
+            let mut prev_bearer = false;
             line.split(' ')
                 .map(|tok| {
-                    let core = tok.trim_matches(|c: char| {
-                        matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ';' | ':' | '"' | '\'' | '<' | '>')
-                    });
-                    let lower = core.to_ascii_lowercase();
-                    let is_secret = lower.starts_with("sk-")
-                        || lower.starts_with("ghp_")
-                        || lower.starts_with("hf_")
-                        || lower.starts_with("aiza")
-                        || (core.contains('@') && core.contains('.') && core.len() >= 6);
-                    if is_secret {
-                        "[REDACTED]"
-                    } else {
-                        tok
+                    let core = trim_punct(tok);
+                    if prev_bearer {
+                        prev_bearer = false;
+                        if !core.is_empty() {
+                            return "[REDACTED]".to_string();
+                        }
                     }
+                    if core.eq_ignore_ascii_case("bearer") {
+                        prev_bearer = true;
+                        return tok.to_string();
+                    }
+                    if is_secret_core(core) {
+                        return "[REDACTED]".to_string();
+                    }
+                    if let Some((lhs, rhs)) = tok.split_once('=') {
+                        let rhs_core = trim_punct(rhs);
+                        if is_secret_core(rhs_core) {
+                            return format!("{lhs}=[REDACTED]");
+                        }
+                    }
+                    tok.to_string()
                 })
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -215,11 +246,19 @@ pub fn launch_cdp_browser(
         &format!("--user-data-dir={}", profile_dir.display()),
         "--no-first-run",
         "--no-default-browser-check",
-        "--disable-features=TranslateUI",
-        "--window-size=1000,900",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-renderer-backgrounding",
         "--disable-background-timer-throttling",
+        "--disable-features=TranslateUI,OptimizationHints,MediaRouter",
+        "--metrics-recording-only",
+        "--no-pings",
+        "--window-size=1280,800",
         "--headless=new",
-        "https://www.google.com",
+        "about:blank",
     ])
     .stdout(Stdio::null())
     .stderr(Stdio::null());

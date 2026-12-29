@@ -8,7 +8,7 @@ import { BUILTIN_SLASH_COMMANDS } from "../utils/appConstants.js";
 export function useChatStream({
   status, flavor,
   input, setInput, attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
-  streaming, setStreaming, sessionId, setSessionId,
+  streaming, setStreaming, sessionId, setSessionId, setSessions,
   messages, setMessages, setTokenMeta, setSessionCtxById, setQueuedItems,
   setBrowserOpen, setBrowserRefreshTick, setSlashOpen, setAtOpen,
   setTodos, setTodoOpen,
@@ -39,7 +39,8 @@ export function useChatStream({
     }
 
     if (streamingRef) streamingRef.current = true;
-    let sid = isReattach ? reattachOpts.sid || sessionId : sessionId;
+    const currentSid = activeSessionRef ? activeSessionRef.current : sessionId;
+    let sid = isReattach ? reattachOpts.sid || currentSid : currentSid;
     if (!sid) {
       try {
         const s = await api("/api/sessions", {
@@ -60,6 +61,9 @@ export function useChatStream({
         toast(`Oturum açılamadı: ${e.message}`, "err");
         return;
       }
+    } else if (setSessions) {
+      const nowTs = Date.now();
+      setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, updated_at_ms: nowTs } : s)));
     }
 
     const cmds = status?.active?.commands || {};
@@ -238,7 +242,7 @@ export function useChatStream({
           /* yoksay */
         }
       }
-      if (!reattachNoStream && (turnMeta.durMs > 0 || turnMeta.contextLen > 0 || turnMeta.inputTokens > 0)) {
+      if (!reattachNoStream && activeSessionRef.current === sid && (turnMeta.durMs > 0 || turnMeta.contextLen > 0 || turnMeta.inputTokens > 0)) {
         api(`/api/sessions/${encodeURIComponent(sid)}/metrics`, {
           method: "POST",
           body: JSON.stringify({ turn_index: assistantTurnIndex, meta: turnMeta }),

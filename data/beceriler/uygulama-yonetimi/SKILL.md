@@ -16,7 +16,7 @@ metadata:
 ```powershell
 winget install --id <Id> --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
 ```
-- Uzun surebilir: shell `timeout` degerini 900 yap veya `run_background_job` kullan.
+- Uzun surebilir: `powershell` `timeout` degerini 900 yap veya `run_background_job` kullan.
 - Cikis kodu 0 degilse hata metnini oku; 1618 = baska kurulum suruyor (bekle, tekrar dene); UAC gerekiyorsa kullaniciya soyle.
 - Kurulumdan sonra `winget list --id <Id> --exact` ile dogrula.
 

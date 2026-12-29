@@ -8,13 +8,18 @@ export default defineConfig({
     outDir: "../crates/app/ui-dist",
     emptyOutDir: true,
     sourcemap: false,
-    minify: "esbuild",
-    rollupOptions: {
+    minify: true,
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          "vendor-react": ["react", "react-dom"],
-          "vendor-motion": ["framer-motion"],
-          "vendor-markdown": ["react-markdown", "remark-gfm", "prism-react-renderer"],
+        codeSplitting: {
+          groups: [
+            { name: "vendor-react", test: /node_modules[\\/](react|react-dom)[\\/]/ },
+            { name: "vendor-motion", test: /node_modules[\\/]framer-motion[\\/]/ },
+            {
+              name: "vendor-markdown",
+              test: /node_modules[\\/](react-markdown|remark-gfm|prism-react-renderer)[\\/]/,
+            },
+          ],
         },
       },
     },

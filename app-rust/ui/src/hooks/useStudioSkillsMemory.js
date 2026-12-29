@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { api } from "../api.js";
 
 export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
@@ -127,20 +127,24 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
     }
   };
 
+  const memReqSeqRef = useRef(0);
+
   const loadMemory = async (announce = false) => {
+    const seq = ++memReqSeqRef.current;
     setBusy("memory", true);
     try {
       const d = await api(
         `/api/memory?q=${encodeURIComponent(memQ)}&category=${encodeURIComponent(memCat)}&limit=200`
       );
+      if (seq !== memReqSeqRef.current) return;
       setMemData(d);
       const ids = new Set((d.items || d.memories || []).map((x) => x.id));
       setSelectedMems((prev) => prev.filter((id) => ids.has(id)));
       if (announce) toast(`${(d.items || d.memories || []).length} hafıza kaydı yüklendi.`);
     } catch (e) {
-      toast(e.message, "err");
+      if (seq === memReqSeqRef.current) toast(e.message, "err");
     } finally {
-      setBusy("memory", false);
+      if (seq === memReqSeqRef.current) setBusy("memory", false);
     }
   };
 

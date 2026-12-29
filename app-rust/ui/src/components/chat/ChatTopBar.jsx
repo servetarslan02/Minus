@@ -1,13 +1,13 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen, Columns2 } from "lucide-react";
+import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen } from "lucide-react";
 import { fmtCtx, getAuthHeaders } from "../../api.js";
 import { Badge, StatusDot, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import ContextRing from "./ContextRing.jsx";
 
 export default function ChatTopBar({ ctx }) {
-  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, input, latestCheckpoint, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, previewArtifact, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, sessionId, setBrowserOpen, setCmdOpen, setCompareOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
+  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, input, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, previewArtifact, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, sessionId, setBrowserOpen, setCmdOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, streaming, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
   const rightSplitOpen = Boolean(browserOpen || diffFile || previewArtifact);
   return (
     <>
@@ -196,12 +196,6 @@ export default function ChatTopBar({ ctx }) {
               </button>
             )}
 
-            {latestCheckpoint && (
-              <Badge tone="info" className="hidden md:inline-flex">
-                Checkpoint · Tur #{latestCheckpoint.round ?? 0}
-              </Badge>
-            )}
-
             {/* Birleşik Araç Grubu */}
             <div className="inline-flex items-center gap-0.5 h-8 p-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75">
               <button
@@ -276,10 +270,11 @@ export default function ChatTopBar({ ctx }) {
                 className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
               >
                 <StatusDot
-                  state={agentUp && modelUp ? "on" : agentUp ? "warn" : "off"}
+                  state={!agentUp ? "off" : !modelUp ? "warn" : streaming ? "accent" : "on"}
+                  pulse={Boolean(agentUp && modelUp && streaming)}
                   className="w-1.5 h-1.5"
                 />
-                <span>{agentUp && modelUp ? "Hazır" : agentUp ? "Model bekleniyor" : "Kapalı"}</span>
+                <span>{!agentUp ? "Kapalı" : !modelUp ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}</span>
               </button>
 
               <AnimatePresence>
@@ -340,18 +335,6 @@ export default function ChatTopBar({ ctx }) {
                 )}
               </AnimatePresence>
             </div>
-
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setCompareOpen(true)}
-              data-testid="open-compare-btn"
-              className="!h-8 !rounded-xl"
-              title="İki modeli yan yana karşılaştır (Arena)"
-            >
-              <Columns2 className="w-3.5 h-3.5" />
-              {!rightSplitOpen && <span className="hidden lg:inline">Karşılaştır</span>}
-            </Button>
 
             <Button
               size="sm"

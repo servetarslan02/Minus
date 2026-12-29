@@ -171,3 +171,146 @@ use serde_json::json;
             .unwrap_or("");
         assert_ne!(first_kept_role, "tool", "yetim tool mesajı kalmamalı: {msgs:?}");
     }
+
+    #[test]
+    fn destructive_compaction_summary_preserves_initial_goal_tools_and_where_left_off() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "serve de ki minus klasörünü dosya dosya tara ve 15-app.md raporunu yaz"}),
+        ];
+        for i in 0..45 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": {
+                        "name": if i % 2 == 0 { "read_file" } else { "write_file" },
+                        "arguments": format!(r#"{{"path":"C:\\Users\\serve\\Minus\\rapor_{i}.md"}}"#)
+                    }
+                }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{i}"),
+                "name": if i % 2 == 0 { "read_file" } else { "write_file" },
+                "content": format!("ok_{i}: {}", "veri ".repeat(400))
+            }));
+        }
+        msgs.push(json!({
+            "role": "assistant",
+            "content": "Şu an 15-app.md raporu tamamlandı, sırada 16-mimari.md denetimi kaldı."
+        }));
+
+        let summary = crate::build_compaction_summary(&msgs, 3500);
+        assert!(summary.contains("minus klasörünü"), "ilk kullanıcı hedefi kayboldu:\n{summary}");
+        assert!(summary.contains("15-app.md"), "ilk hedef dosya adı kayboldu:\n{summary}");
+        assert!(summary.contains("read_file(") || summary.contains("write_file("), "content:null tool_calls kayboldu:\n{summary}");
+        assert!(summary.contains("16-mimari.md"), "kalınan yer kayboldu:\n{summary}");
+
+        let transcript = crate::build_compaction_transcript(&msgs, 24_000);
+        assert!(transcript.contains("[İLK KULLANICI İSTEĞİ #1]"), "transkript ilk isteği başa sabitlemeli");
+        assert!(transcript.contains("16-mimari.md"), "transkript son durumu korumalı");
+        assert!(transcript.contains("read_file("), "transkript tool_calls çağrılarını içermeli");
+    }
+
+    #[test]
+    fn destructive_multi_round_recompaction_never_loses_first_turn_goal() {
+        let round1_msgs = vec![
+            json!({"role": "user", "content": "İlk hedef: ALPHA_PROJE_99 çekirdek mimarisini denetle"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": r#"{"path":"crates/core/src/lib.rs"}"#}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "core okundu"}),
+            json!({"role": "assistant", "content": "Faz 1 bitti: core crate temiz."}),
+        ];
+        let s1 = crate::build_compaction_summary(&round1_msgs, 2400);
+        assert!(s1.contains("ALPHA_PROJE_99"));
+
+        let mut round2_msgs = vec![
+            json!({"role": "assistant", "content": format!("[Bağlam Sıkıştırma Özeti]\n\n{s1}")}),
+        ];
+        for i in 0..25 {
+            round2_msgs.push(json!({"role": "user", "content": format!("Faz 2 adım {i}: {}", "x".repeat(300))}));
+            round2_msgs.push(json!({"role": "assistant", "content": format!("Faz 2 yanıt {i}")}));
+        }
+        round2_msgs.push(json!({"role": "assistant", "content": "Şimdi BETA_FAZ_77 modülünde kaldık."}));
+
+        let s2 = crate::build_compaction_summary(&round2_msgs, 3200);
+        assert!(s2.contains("ALPHA_PROJE_99"), "2. sıkıştırmada 1. tur hedefi kayboldu:\n{s2}");
+        assert!(s2.contains("BETA_FAZ_77"), "2. sıkıştırmada son kalınan yer kayboldu:\n{s2}");
+    }
+
+    #[test]
+    fn destructive_hard_clamp_context_preserves_structured_summary_of_dropped_messages() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "KÖK_HEDEF_XYZ: tüm modülleri test et ve raporla"}),
+        ];
+        for i in 0..16 {
+            msgs.push(json!({"role": "assistant", "content": format!("Adım {i} tamamlandı: {}", "k".repeat(700))}));
+            msgs.push(json!({"role": "user", "content": format!("Devam et {i}")}));
+        }
+        msgs.push(json!({"role": "user", "content": "Şimdi ne kaldı?"}));
+
+        let changed = hard_clamp_context(&mut msgs, 900);
+        assert!(changed > 0);
+        assert!(estimate_messages_tokens(&msgs) <= 900, "token tavanı aşıldı: {}", estimate_messages_tokens(&msgs));
+        let joined = msgs.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("ACİL BAĞLAM BARİYERİ"), "acil bariyer notu eksik");
+        assert!(joined.contains("KÖK_HEDEF_XYZ"), "acil bariyer ilk kullanıcı hedefini kaybetti:\n{joined}");
+    }
+
+    #[test]
+    fn destructive_anchored_iterative_merge_and_error_offload_preservation() {
+        let msgs = vec![
+            json!({"role": "assistant", "content": "[Bağlam Sıkıştırma Özeti]\n\n### 1. Ana Hedef\nİLK_ÇAPA_HEDEF_55"}),
+            json!({"role": "user", "content": "Şimdi release derle ve kopyala"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c_err", "function": {"name": "powershell", "arguments": r#"{"command":"copy Minus.exe"}"#}}]}),
+            json!({"role": "tool", "tool_call_id": "c_err", "name": "powershell", "content": "Hata: EBUSY resource busy or locked\n[TAM ÇIKTI DOSYAYA KAYDEDİLDİ: C:\\Users\\serve\\Minus\\tmp\\out_123.txt]"}),
+            json!({"role": "assistant", "content": "Minus açık olduğu için EBUSY aldık, kapatılması bekleniyor."}),
+        ];
+
+        let transcript = crate::build_compaction_transcript(&msgs, 24_000);
+        assert!(transcript.contains("<mevcut_ozet>"), "önceki özet varsa Anchored Iterative Merge (<mevcut_ozet>) kullanılmalı");
+        assert!(transcript.contains("<yeni_turlar>"), "<yeni_turlar> bloğu eksik");
+        assert!(transcript.contains("İLK_ÇAPA_HEDEF_55"), "çapa hedef kayboldu");
+
+        let summary = crate::build_compaction_summary(&msgs, 3500);
+        assert!(summary.contains("Hatalar ve Başarısız Denemeler"), "hata bölümü eksik:\n{summary}");
+        assert!(summary.contains("EBUSY"), "başarısız deneme (EBUSY) kayboldu:\n{summary}");
+        assert!(summary.contains("out_123.txt"), "diske aktarılan dosya yolu kayboldu:\n{summary}");
+    }
+
+    #[test]
+    fn hard_clamp_context_trims_multimodal_array_and_respects_tight_budget() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": format!("MULTIMODAL_GOAL: {}", "m".repeat(6000))},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]
+            }),
+            json!({"role": "assistant", "content": "a".repeat(5000)}),
+            json!({"role": "user", "content": "b".repeat(5000)}),
+            json!({"role": "assistant", "content": "c".repeat(5000)}),
+        ];
+        let changed = hard_clamp_context(&mut msgs, 800);
+        assert!(changed > 0);
+        assert!(
+            estimate_messages_tokens(&msgs) <= 800,
+            "multimodal + bariyer sonrası token tavanı aşılmamalı: {}",
+            estimate_messages_tokens(&msgs)
+        );
+    }
+
+    #[test]
+    fn dynamic_transcript_budget_and_custom_compaction_threshold() {
+        assert_eq!(crate::recommended_compaction_transcript_chars(0), 24_000);
+        assert_eq!(crate::recommended_compaction_transcript_chars(16_384), 24_000);
+        assert_eq!(crate::recommended_compaction_transcript_chars(262_144), 120_000);
+        assert!(!crate::needs_compaction_at(84, 100, 85));
+        assert!(crate::needs_compaction_at(85, 100, 85));
+        assert!(crate::is_compaction_summary_text("[OTOMATIK COMPACTION OZETI]\nx"));
+        assert!(crate::is_compaction_summary_text("[ACİL BAĞLAM BARİYERİ — 3 eski mesaj]"));
+    }

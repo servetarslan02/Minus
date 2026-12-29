@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 
 /** Lazy modal/çekmece yükleme hatalarının tüm uygulamayı çökertmesini önleyen sınır. */
 class UiErrorBoundary extends React.Component {
@@ -52,6 +52,9 @@ import ChatWelcome from "./components/chat/ChatWelcome.jsx";
 import ChatMessageList from "./components/chat/ChatMessageList.jsx";
 import ChatOutline from "./components/chat/ChatOutline.jsx";
 import ChatComposer from "./components/chat/ChatComposer.jsx";
+import TodoDock from "./components/chat/TodoDock.jsx";
+import FileChangesDock, { extractSessionFileChanges } from "./components/chat/FileChangesDock.jsx";
+import { resolveAcceptedMutationCount } from "./utils/floatingDockLayout.js";
 import { useAppTelemetry } from "./hooks/useAppTelemetry.js";
 import { useSessionActions } from "./hooks/useSessionActions.js";
 import { useChatStream } from "./hooks/useChatStream.js";
@@ -80,18 +83,61 @@ export default function App() {
   const [editingIdx, setEditingIdx] = useState(null);
   const [editDraft, setEditDraft] = useState("");
   const [input, setInput] = useState("");
-  const [effort, setEffort] = useState(() => {
+  const [effort, setEffortState] = useState(() => {
     try {
       return localStorage.getItem("minus_effort") || "high";
     } catch {
       return "high";
     }
   });
+  const effortSyncedFromModelsRef = useRef(false);
   useEffect(() => {
     try {
       localStorage.setItem("minus_effort", effort);
     } catch {}
   }, [effort]);
+  const setEffort = useCallback((next, syncBackend = true) => {
+    const raw = String(next || "high").trim().toLowerCase();
+    const norm = raw === "none" ? "off" : raw;
+    if (!["off", "low", "medium", "high", "xhigh"].includes(norm)) return;
+    effortSyncedFromModelsRef.current = true;
+    setEffortState(norm);
+    if (!syncBackend) return;
+    const activeId = modelsData?.active?.model || status?.active?.model || "";
+    if (!activeId) return;
+    api("/api/models/configure", {
+      method: "POST",
+      body: JSON.stringify({
+        id: activeId,
+        "reasoning-effort": norm,
+        activate: false,
+        restart_strata: false,
+        load_vram: false,
+        restart_agent: false,
+      }),
+    }).catch(() => {});
+  }, [modelsData, status]);
+  useEffect(() => {
+    if (effortSyncedFromModelsRef.current || !modelsData?.models?.length) return;
+    const activeId = modelsData?.active?.model || "";
+    const m =
+      modelsData.models.find((x) => x.active_strata) ||
+      modelsData.models.find((x) => x.id === activeId || x.in_ini === activeId) ||
+      modelsData.models.find((x) => x.has_strata_config) ||
+      modelsData.models[0];
+    if (!m) return;
+    const raw = String(
+      m.strata_config?.effort ||
+      m.yaml_config?.provider_opts?.extra_body?.chat_template_kwargs?.reasoning_effort ||
+      m.ini_config?.["reasoning-effort"] ||
+      ""
+    ).trim().toLowerCase();
+    const norm = raw === "none" ? "off" : raw;
+    if (["off", "low", "medium", "high", "xhigh"].includes(norm)) {
+      effortSyncedFromModelsRef.current = true;
+      setEffortState(norm);
+    }
+  }, [modelsData]);
   const [attachUrl, setAttachUrl] = useState("");
   const [attachedDocs, setAttachedDocs] = useState([]);
   const [webEnabled, setWebEnabled] = useState(() => {
@@ -120,6 +166,7 @@ export default function App() {
   const [strataUpdate, setStrataUpdate] = useState(null);
   const [strataUpdateVisible, setStrataUpdateVisible] = useState(false);
   const [strataUpdateBusy, setStrataUpdateBusy] = useState(false);
+  const [strataUpdateProgress, setStrataUpdateProgress] = useState(null);
 
   const checkStrataUpdatesNow = async (silent = false) => {
     try {
@@ -141,6 +188,22 @@ export default function App() {
 
   const runStrataUpdateAction = async (action = "update") => {
     setStrataUpdateBusy(true);
+    setStrataUpdateProgress(action === "update" ? { active: true, phase: "preparing", message: "Güncelleme başlatılıyor…", done_bytes: 0, total_bytes: 0, percent: 0, bytes_per_second: 0 } : null);
+    let pollInFlight = false;
+    let pollTimer = null;
+    if (action === "update") {
+      pollTimer = setInterval(async () => {
+        if (pollInFlight) return;
+        pollInFlight = true;
+        try {
+          const p = await api("/api/strata/update/progress");
+          if (p) setStrataUpdateProgress(p);
+        } catch {
+        } finally {
+          pollInFlight = false;
+        }
+      }, 400);
+    }
     try {
       const res = await api("/api/strata/update", {
         method: "POST",
@@ -158,7 +221,9 @@ export default function App() {
       toast(e?.message || "Güncelleme hatası.", "err");
       return null;
     } finally {
+      if (pollTimer) clearInterval(pollTimer);
       setStrataUpdateBusy(false);
+      setStrataUpdateProgress(null);
     }
   };
 
@@ -205,7 +270,15 @@ export default function App() {
   const [diffMode, setDiffMode] = useState("diff");
   const [diffAllFiles, setDiffAllFiles] = useState([]);
   const [revertedPaths, setRevertedPaths] = useState(() => new Set());
-  const [diffDismissedBySession, setDiffDismissedBySession] = useState({});
+  const [diffDismissedBySession, setDiffDismissedBySession] = useState(() => {
+    try {
+      const raw = localStorage.getItem("minus_diff_dismissed_v1");
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [compareOpen, setCompareOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
 
@@ -216,9 +289,17 @@ export default function App() {
     setDiffFile(file);
     if (Array.isArray(allFiles) && allFiles.length > 0) setDiffAllFiles(allFiles);
   };
-  const onAcceptOrDismissDiff = (sig) => {
+  const onAcceptOrDismissDiff = (acceptedCount, sig = "") => {
     const key = sessionId || "__none__";
-    setDiffDismissedBySession((prev) => ({ ...prev, [key]: sig }));
+    setDiffDismissedBySession((prev) => {
+      const prevCnt = resolveAcceptedMutationCount(prev?.[key]);
+      const nextCnt = Number.isFinite(acceptedCount) ? Math.max(prevCnt, Math.floor(acceptedCount)) : prevCnt;
+      const next = { ...prev, [key]: { acceptedCount: nextCnt, sig } };
+      try {
+        localStorage.setItem("minus_diff_dismissed_v1", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
     setDiffFile(null);
   };
   const markPathsReverted = (paths) => {
@@ -466,17 +547,17 @@ export default function App() {
 
   const { runCompactSession, runBuiltinSlashCommand } = useChatCommands({
     sessionId, activeSessionRef, compacting, setCompacting, setInput, setSlashOpen,
-    setBrowserOpen, setTheme,
+    setBrowserOpen, setTheme, setSessionCtxById,
     newChat, openSession, openStudio, loadSessions, exportChatMarkdown,
     refreshStatus, toast,
-    activeModel: status?.active?.model || "Model yükleniyor…",
+    activeModel: status?.active?.model || "",
     effort, input, messages, sessions, setEffort, streaming,
   });
 
   const { sendMessage, stopStream, steerMessage } = useChatStream({
     status, flavor,
     input, setInput, attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
-    streaming, setStreaming, sessionId, setSessionId,
+    streaming, setStreaming, sessionId, setSessionId, setSessions,
     messages, setMessages, setTokenMeta, setSessionCtxById, setQueuedItems,
     setBrowserOpen, setBrowserRefreshTick, setSlashOpen, setAtOpen,
     setTodos, setTodoOpen,
@@ -512,7 +593,7 @@ export default function App() {
     try {
       const res = await api("/api/todos", {
         method: "POST",
-        body: JSON.stringify({ aciklama }),
+        body: JSON.stringify({ aciklama, session_id: sessionId || undefined }),
       });
       if (res?.item) {
         setTodos((prev) => [...prev, res.item]);
@@ -528,7 +609,7 @@ export default function App() {
     try {
       await api("/api/todos/update", {
         method: "POST",
-        body: JSON.stringify({ id, durum }),
+        body: JSON.stringify({ id, durum, session_id: sessionId || undefined }),
       });
     } catch (e) {
       toast(`Görev güncellenemedi: ${e.message}`, "err");
@@ -540,7 +621,7 @@ export default function App() {
     try {
       await api("/api/todos/delete", {
         method: "POST",
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id, session_id: sessionId || undefined }),
       });
     } catch (e) {
       toast(`Görev silinemedi: ${e.message}`, "err");
@@ -552,10 +633,24 @@ export default function App() {
     try {
       await api("/api/todos/clear", {
         method: "POST",
-        body: JSON.stringify({ only_completed: true }),
+        body: JSON.stringify({ only_completed: true, session_id: sessionId || undefined }),
       });
     } catch (e) {
       toast(`Görevler temizlenemedi: ${e.message}`, "err");
+    }
+  };
+
+  const clearAllTodos = async () => {
+    setTodos([]);
+    setTodoOpen(false);
+    try {
+      await api("/api/todos/clear", {
+        method: "POST",
+        body: JSON.stringify({ only_completed: false, session_id: sessionId || undefined }),
+      });
+      toast("Ajan planı temizlendi.");
+    } catch (e) {
+      toast(`Plan temizlenemedi: ${e.message}`, "err");
     }
   };
 
@@ -578,15 +673,30 @@ export default function App() {
   });
   const today = localDateStr();
   const weekAgo = localDateStr(new Date(Date.now() - 7 * 864e5));
+  const sessionActivityMs = (s) => {
+    const u = Number(s?.updated_at_ms || 0);
+    if (u > 0) return u;
+    const c = Date.parse(String(s?.created_at || ""));
+    return Number.isNaN(c) ? 0 : c;
+  };
   const starredCount = sessions.filter((s) => s.starred).length;
-  const visibleSessions = sbFilter === "starred" ? sessions.filter((s) => s.starred) : sessions;
+  const visibleSessions = (sbFilter === "starred" ? sessions.filter((s) => s.starred) : sessions)
+    .slice()
+    .sort((a, b) => {
+      const starDiff = (b.starred ? 1 : 0) - (a.starred ? 1 : 0);
+      if (starDiff !== 0) return starDiff;
+      const tsDiff = sessionActivityMs(b) - sessionActivityMs(a);
+      if (tsDiff !== 0) return tsDiff;
+      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+    });
   const groups = { Yıldızlı: [], Bugün: [], "Son 7 gün": [], "Daha eski": [] };
   for (const s of visibleSessions) {
     if (s.starred) {
       groups["Yıldızlı"].push(s);
       continue;
     }
-    const d = String(s.created_at || "").slice(0, 10);
+    const actMs = sessionActivityMs(s);
+    const d = actMs > 0 ? localDateStr(new Date(actMs)) : String(s.created_at || "").slice(0, 10);
     if (d >= today) groups["Bugün"].push(s);
     else if (d >= weekAgo) groups["Son 7 gün"].push(s);
     else groups["Daha eski"].push(s);
@@ -706,24 +816,62 @@ export default function App() {
             setTimeout(() => inputRef.current?.focus(), 40);
           }}
         />
-        <ChatOutline messages={messages} scrollRef={scrollRef} />
-        {/* ================= CHAT STREAM ================= */}
-        <div
-          ref={scrollRef}
-          style={messages.length === 0 ? { backgroundImage: "var(--canvas-glow)" } : undefined}
-          className="flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-8"
-        >
-          <div ref={chatContentRef} className="max-w-[760px] mx-auto flex flex-col gap-6 min-h-full">
-            {messages.length === 0 ? (
-              <ChatWelcome ctx={ctx} />
-            ) : (
-              <ChatMessageList ctx={ctx} />
-            )}
-          </div>
-        </div>
-
-        {/* ================= COMPOSER (2-Row Command Surface) ================= */}
-        <ChatComposer ctx={ctx} />
+        {(() => {
+          const rightDrawerOpen = Boolean(browserOpen || diffFile || previewArtifact);
+          const acceptedCount = resolveAcceptedMutationCount(diffDismissedBySession?.[sessionId || "__none__"]);
+          const fileSummary = extractSessionFileChanges(messages, acceptedCount);
+          const fileDockVisible = !rightDrawerOpen && fileSummary.files.length > 0;
+          const todoDockVisible = !rightDrawerOpen && Array.isArray(todos) && todos.length > 0;
+          const hasRightDock = fileDockVisible || todoDockVisible;
+          const contentPadCls = hasRightDock
+            ? "lg:pr-[252px] xl:pl-[184px] 2xl:px-[252px]"
+            : !rightDrawerOpen && messages.length > 0
+            ? "xl:px-[184px] 2xl:px-[252px]"
+            : "";
+          return (
+            <>
+              <ChatOutline messages={messages} scrollRef={scrollRef} hidden={rightDrawerOpen} />
+              <div className="pointer-events-none absolute inset-0 z-30 pt-[64px] pr-3 pb-24 flex flex-col items-end gap-3">
+                <FileChangesDock
+                  sessionId={sessionId}
+                  messages={messages}
+                  streaming={streaming}
+                  hidden={rightDrawerOpen}
+                  diffFile={diffFile}
+                  onOpenDiff={openDiffDrawer}
+                  revertedPaths={revertedPaths}
+                  onMarkReverted={markPathsReverted}
+                  acceptedCount={acceptedCount}
+                  onAcceptOrDismiss={onAcceptOrDismissDiff}
+                  toast={toast}
+                />
+                <TodoDock
+                  todos={todos}
+                  streaming={streaming}
+                  hidden={rightDrawerOpen}
+                  hasTopDock={fileDockVisible}
+                  onClearAll={clearAllTodos}
+                />
+              </div>
+              {/* ================= CHAT STREAM ================= */}
+              <div
+                ref={scrollRef}
+                style={messages.length === 0 ? { backgroundImage: "var(--canvas-glow)" } : undefined}
+                className={`flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-12 transition-[padding] duration-200 ${contentPadCls}`}
+              >
+                <div ref={chatContentRef} className="max-w-[760px] mx-auto flex flex-col gap-6 min-h-full">
+                  {messages.length === 0 ? (
+                    <ChatWelcome ctx={ctx} />
+                  ) : (
+                    <ChatMessageList ctx={ctx} />
+                  )}
+                </div>
+              </div>
+              {/* ================= COMPOSER (2-Row Command Surface) ================= */}
+              <ChatComposer ctx={ctx} padClassName={contentPadCls} />
+            </>
+          );
+        })()}
       </main>
 
       {/* ================= STUDIO MODAL (Lazy) ================= */}
@@ -747,6 +895,8 @@ export default function App() {
               refreshStatus();
               loadModels();
             }}
+            onOpenCompare={() => setCompareOpen(true)}
+            onEffortChange={(next) => setEffort(next, false)}
             status={status}
           />
         )}
@@ -852,8 +1002,8 @@ export default function App() {
         updateInfo={strataUpdate}
         visible={strataUpdateVisible}
         busy={strataUpdateBusy}
+        progress={strataUpdateProgress}
         onUpdate={() => runStrataUpdateAction("update")}
-        onRollback={() => runStrataUpdateAction("rollback")}
         onDismiss={() => setStrataUpdateVisible(false)}
       />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />

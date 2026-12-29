@@ -1,8 +1,21 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, FileCode2, FolderOpen, Loader2, Undo2, X } from "lucide-react";
 import { Highlight } from "prism-react-renderer";
 import { api, getAuthHeaders } from "../api.js";
 import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
+import { clampDiffDrawerWidth } from "../utils/floatingDockLayout.js";
+
+const DIFF_WIDTH_STORAGE_KEY = "minus_diff_width_v1";
+
+function loadSavedDiffWidth() {
+  try {
+    const raw = Number(localStorage.getItem(DIFF_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw > 0) {
+      return clampDiffDrawerWidth(raw, typeof window !== "undefined" ? window.innerWidth : 1440);
+    }
+  } catch {}
+  return clampDiffDrawerWidth(440, typeof window !== "undefined" ? window.innerWidth : 1440);
+}
 
 /** Basit LCS tabanlı satır satır diff (önce -> sonra) */
 function computeLineDiff(beforeText, afterText) {
@@ -66,10 +79,60 @@ export default function DiffDrawer({
   const [err, setErr] = useState("");
   const [mode, setMode] = useState(initialMode);
   const [undoing, setUndoing] = useState(false);
+  const [drawerWidth, setDrawerWidth] = useState(() => loadSavedDiffWidth());
+  const [resizing, setResizing] = useState(false);
+  const resizeRef = useRef(null);
 
   useEffect(() => {
     setMode(initialMode || "diff");
   }, [initialMode, file?.path]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setDrawerWidth((w) => clampDiffDrawerWidth(w, window.innerWidth));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const startResize = (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    resizeRef.current = { startX: e.clientX, startWidth: drawerWidth };
+    setResizing(true);
+    const onMove = (ev) => {
+      const r = resizeRef.current;
+      if (!r) return;
+      const next = clampDiffDrawerWidth(r.startWidth + (r.startX - ev.clientX), window.innerWidth);
+      setDrawerWidth(next);
+    };
+    const onUp = (ev) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      const r = resizeRef.current;
+      resizeRef.current = null;
+      setResizing(false);
+      if (r) {
+        const finalW = clampDiffDrawerWidth(r.startWidth + (r.startX - ev.clientX), window.innerWidth);
+        setDrawerWidth(finalW);
+        try {
+          localStorage.setItem(DIFF_WIDTH_STORAGE_KEY, String(finalW));
+        } catch {}
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const resetDrawerWidth = () => {
+    const defW = clampDiffDrawerWidth(440, window.innerWidth);
+    setDrawerWidth(defW);
+    try {
+      localStorage.removeItem(DIFF_WIDTH_STORAGE_KEY);
+    } catch {}
+  };
 
   const loadDiff = async (targetPath) => {
     if (!targetPath) return;
@@ -190,47 +253,65 @@ export default function DiffDrawer({
   return (
     <aside
       data-testid="diff-drawer"
-      className="w-[48vw] min-w-[440px] max-w-[820px] h-screen border-l border-[var(--border)] bg-[var(--bg-sidebar)]/92 backdrop-blur-2xl flex flex-col shrink-0 z-30 shadow-[-12px_0_40px_rgba(0,0,0,0.35)]"
+      style={{ width: `${drawerWidth}px` }}
+      className={`relative h-screen border-l border-white/[0.1] bg-[var(--bg-sidebar)]/80 backdrop-blur-2xl backdrop-saturate-150 flex flex-col shrink-0 z-30 shadow-[inset_1px_0_0_rgba(255,255,255,0.06),-14px_0_40px_rgba(0,0,0,0.4)] ${
+        resizing ? "select-none" : ""
+      }`}
     >
+      {/* Sol kenar sürükleyerek boyutlandırma tutamacı */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Panel genişliğini ayarla"
+        data-testid="diff-drawer-resize-handle"
+        onPointerDown={startResize}
+        onDoubleClick={resetDrawerWidth}
+        title="Genişliği ayarlamak için sürükle (çift tıkla varsayılana dön)"
+        className={`group absolute left-0 top-0 bottom-0 w-2 -translate-x-1/2 z-40 cursor-col-resize flex items-center justify-center`}
+      >
+        <div
+          className={`w-[2px] h-full transition-colors ${
+            resizing ? "bg-[var(--accent)]" : "bg-transparent group-hover:bg-[var(--accent)]/60"
+          }`}
+        />
+      </div>
+
       {/* Üst Başlık */}
-      <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 flex items-center justify-between gap-2.5 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
-            <FileCode2 className="w-4 h-4" />
+      <div className="h-[48px] px-3 border-b border-white/[0.07] bg-white/[0.025] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-[var(--accent-soft)]/80 border border-[var(--accent-border)]/70 flex items-center justify-center text-[var(--accent-text)] shrink-0">
+            <FileCode2 className="w-3.5 h-3.5" />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-[12.5px] font-mono font-semibold text-[var(--text-primary)] truncate" title={file.path}>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[11.5px] font-mono font-medium text-[var(--text-primary)]/95 truncate" title={file.path}>
                 {file.name}
               </span>
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[10.5px] font-mono shrink-0 tabular">
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/[0.06] text-[10px] font-mono shrink-0 tabular">
                 <span className="text-[var(--success-text)]">+{stats.add}</span>
                 <span className="text-[var(--danger-text)]">-{stats.del}</span>
               </span>
-              {stats.rangeLabel && (
-                <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10px] font-mono text-[var(--accent-text)] shrink-0">
+              {drawerWidth >= 460 && stats.rangeLabel && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)]/70 text-[9.5px] font-mono text-[var(--accent-text)] shrink-0">
                   {stats.rangeLabel}
                 </span>
               )}
-              <span className="text-[10.5px] font-mono text-[var(--text-muted)] shrink-0 tabular">
-                · {(mode === "full" ? (data?.after || "").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").length : diffRows.length)} satır
-              </span>
             </div>
-            <div className="text-[10px] font-mono text-[var(--text-muted)] truncate" title={file.path}>
+            <div className="text-[9.5px] font-mono text-[var(--text-muted)]/85 truncate" title={file.path}>
               {file.path}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           {/* Segmented pill toggle: Farklar | Tam Dosya */}
-          <div className="inline-flex items-center p-0.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border)] text-[10.5px] font-mono">
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-white/[0.05] border border-white/[0.08] text-[10px] font-mono">
             <button
               type="button"
               onClick={() => setMode("diff")}
-              className={`h-7 px-2.5 rounded-lg cursor-pointer transition ${
+              className={`h-6 px-2 rounded-md cursor-pointer transition ${
                 mode === "diff"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
@@ -239,9 +320,9 @@ export default function DiffDrawer({
             <button
               type="button"
               onClick={() => setMode("full")}
-              className={`h-7 px-2.5 rounded-lg cursor-pointer transition ${
+              className={`h-6 px-2 rounded-md cursor-pointer transition ${
                 mode === "full"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
@@ -252,7 +333,7 @@ export default function DiffDrawer({
           <button
             type="button"
             onClick={handleReveal}
-            className="w-8 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
+            className="w-7 h-7 rounded-lg border border-white/[0.08] bg-white/[0.04] hover:bg-white/[0.09] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
             title="Klasörde göster"
           >
             <FolderOpen className="w-3.5 h-3.5" />
@@ -263,23 +344,23 @@ export default function DiffDrawer({
             disabled={undoing || isReverted}
             onClick={handleUndoFile}
             data-testid="diff-drawer-undo-btn"
-            className={`h-8 px-2.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+            className={`h-7 px-2 rounded-lg border text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
               isReverted
-                ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
-                : "border-[var(--warning-border)] bg-[var(--warning-soft)] hover:brightness-110 text-[var(--warning-text)]"
+                ? "border-[var(--success-border)]/70 bg-[var(--success-soft)]/70 text-[var(--success-text)]"
+                : "border-[var(--warning-border)]/70 bg-[var(--warning-soft)]/70 hover:brightness-110 text-[var(--warning-text)]"
             }`}
           >
-            {isReverted ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Undo2 className="w-3.5 h-3.5" />}
-            <span>{isReverted ? "Geri Alındı" : "Geri Al"}</span>
+            {isReverted ? <CheckCircle2 className="w-3 h-3" /> : <Undo2 className="w-3 h-3" />}
+            {drawerWidth >= 400 && <span>{isReverted ? "Geri Alındı" : "Geri Al"}</span>}
           </button>
 
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
+            className="w-7 h-7 rounded-lg hover:bg-white/[0.08] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
             title="Kapat"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

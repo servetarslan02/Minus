@@ -23,19 +23,19 @@ edition = "2024"
 
 [workspace.dependencies]
 axum = "0.8.9"
-tokio = { version = "1.54.2", features = ["full"] }
-tower-http = { version = "0.6.11", features = ["cors"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "stream", "native-tls"] }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+tokio = { version = "1.55.1", features = ["full"] }
+tower-http = { version = "0.7", features = ["cors"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "native-tls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 bytes = "1.12.2"
 futures-util = "0.3.34"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
-tao = "0.31"
-wry = "0.48"
-zstd = "0.14"
+tao = "0.38"
+wry = "0.58"
+zstd = "0.14.6"
 
 [profile.release]
 opt-level = 3

@@ -33,6 +33,12 @@ pub fn start_whisper_server(
     let mut cmd = Command::new(&paths.whisper_server_exe);
     cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
     if let Some(m) = model_path.filter(|s| !s.trim().is_empty()) {
+        if !std::path::Path::new(m).is_file() {
+            return json!({
+                "ok": false,
+                "error": format!("Whisper model dosyası bulunamadı: {m}")
+            });
+        }
         cmd.args(["-m", m]);
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());

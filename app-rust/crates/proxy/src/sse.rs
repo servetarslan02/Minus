@@ -5,6 +5,9 @@
 use minus_core::now_ms;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SSE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct AnthropicSseState {
@@ -22,9 +25,10 @@ pub struct AnthropicSseState {
 
 impl AnthropicSseState {
     pub fn new(model: String) -> Self {
+        let seq = SSE_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             model,
-            msg_id: format!("msg_{}", now_ms()),
+            msg_id: format!("msg_{}_{}", now_ms(), seq),
             ..Default::default()
         }
     }
@@ -202,11 +206,12 @@ pub struct ResponsesSseState {
 impl ResponsesSseState {
     pub fn new(model: String) -> Self {
         let ts = now_ms();
+        let seq = SSE_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             started: false,
             model,
-            resp_id: format!("resp_{ts}"),
-            item_id: format!("msg_{ts}"),
+            resp_id: format!("resp_{ts}_{seq}"),
+            item_id: format!("msg_{ts}_{seq}"),
             full_text: String::new(),
             tool_calls: BTreeMap::new(),
         }

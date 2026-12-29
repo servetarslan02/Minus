@@ -29,8 +29,11 @@ export function computeContextRingState({
   messages = [],
   cachedTokens = 0,
 }) {
-  // Gerçek Strata /metrics verisi varsa sentetik tahmine veya Math.max kilidine düşmeden birebir kullan.
+  // Gerçek Strata /metrics verisi YALNIZCA aktif akış (streaming) sırasında birebir kullanılır.
+  // Boşta (idle) iken Strata'nın global KV durumu farklı bir sohbete veya yeniden başlatma sonrası 0'a ait olabilir;
+  // bu yüzden oturumun kaydedilmiş sessionCtx değeri korunur.
   const strataFill =
+    streaming &&
     !cloudActive &&
     slots?.context_fill?.source === "strata-metrics" &&
     Number(slots.context_fill.max_context || 0) > 0

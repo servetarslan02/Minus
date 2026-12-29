@@ -100,6 +100,155 @@ pub(super) async fn api_hooks_get(
     Json(json!({ "name": name, "content": fs::read_to_string(&p).unwrap_or_default() })).into_response()
 }
 
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+struct WarmPsWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    seq: u64,
+}
+
+impl WarmPsWorker {
+    fn spawn_new() -> Result<Self, String> {
+        let mut ps_cmd = Command::new("powershell.exe");
+        ps_cmd
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"])
+            .env("JARVIS_TEMP_DIR", minus_core::jarvis_temp_dir())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            ps_cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = ps_cmd.spawn().map_err(|e| format!("Warm PS başlatma hatası: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| "Warm PS stdin yok".to_string())?;
+        let stdout = std::io::BufReader::new(
+            child.stdout.take().ok_or_else(|| "Warm PS stdout yok".to_string())?,
+        );
+        {
+            use std::io::Write;
+            writeln!(
+                stdin,
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'"
+            )
+            .map_err(|e| format!("Warm PS init yazma hatası: {e}"))?;
+            stdin.flush().map_err(|e| format!("Warm PS init flush hatası: {e}"))?;
+        }
+        Ok(Self { child, stdin, stdout, seq: 0 })
+    }
+
+    fn exec(&mut self, cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String), String> {
+        use std::io::{BufRead, Write};
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Err(format!("Warm PS kapandı: {status}"));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let marker = format!("__MINUS_PS_DONE_{}__:", self.seq);
+        let cmd_b64 = b64_encode(cmd.as_bytes());
+        let cwd_b64 = b64_encode(cwd.to_string_lossy().as_bytes());
+        let script = format!(
+            "$global:LASTEXITCODE=0; $__out=@(); $__err=@(); $__exc=''; try {{ $__cwd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cwd_b64}')); $__cmd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}')); Set-Location -LiteralPath $__cwd -ErrorAction Stop; $__raw=& ([ScriptBlock]::Create($__cmd)) 2>&1; foreach($__it in $__raw){{ if($__it -is [System.Management.Automation.ErrorRecord]){{ $__err+=$__it }} else {{ $__out+=$__it }} }} }} catch {{ $__exc=$_.ToString() + \"`n\"; if($global:LASTEXITCODE -eq 0){{ $global:LASTEXITCODE=1 }} }}; $__rc=0; if($null -ne $global:LASTEXITCODE){{ $__rc=[int]$global:LASTEXITCODE }}; $__os=''; if($__out.Count -gt 0){{ $__os=($__out | Out-String) }}; $__es=''; if($__err.Count -gt 0){{ $__es=($__err | Out-String) }}; if($__exc -ne ''){{ $__es+=$__exc }}; $__j=@{{rc=$__rc;out=$__os;err=$__es}} | ConvertTo-Json -Compress -Depth 2; [Console]::Out.WriteLine('{marker}'+$__j); [Console]::Out.Flush()"
+        );
+        writeln!(self.stdin, "{script}").map_err(|e| format!("Warm PS yazma hatası: {e}"))?;
+        self.stdin.flush().map_err(|e| format!("Warm PS flush hatası: {e}"))?;
+
+        let mut line = String::new();
+        let mut extra_out = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).map_err(|e| format!("Warm PS okuma hatası: {e}"))?;
+            if n == 0 {
+                return Err("Warm PS EOF".to_string());
+            }
+            let trimmed = line.trim_end_matches(|c| c == '\r' || c == '\n');
+            if let Some(json_str) = trimmed.strip_prefix(&marker) {
+                let v: Value = serde_json::from_str(json_str)
+                    .map_err(|e| format!("Warm PS JSON hatası: {e}"))?;
+                let rc = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                let mut out = v.get("out").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if !extra_out.is_empty() {
+                    extra_out.push_str(&out);
+                    out = extra_out;
+                }
+                let err = v.get("err").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                return Ok((rc == 0, rc, out, err));
+            } else {
+                extra_out.push_str(&line);
+            }
+        }
+    }
+
+    fn kill_quiet(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn global_warm_ps() -> &'static std::sync::Mutex<Option<WarmPsWorker>> {
+    static WARM_PS: std::sync::OnceLock<std::sync::Mutex<Option<WarmPsWorker>>> = std::sync::OnceLock::new();
+    WARM_PS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String, bool), String> {
+    if let Ok(mut slot) = global_warm_ps().lock() {
+        if slot.is_none() {
+            if let Ok(w) = WarmPsWorker::spawn_new() {
+                *slot = Some(w);
+            }
+        }
+        if let Some(worker) = slot.as_mut() {
+            match worker.exec(cmd, cwd) {
+                Ok((ok, rc, out, err)) => return Ok((ok, rc, out, err, true)),
+                Err(_) => {
+                    worker.kill_quiet();
+                    *slot = None;
+                }
+            }
+        }
+    }
+    // Güvenli soğuk yedek (sıfır hata garantisi)
+    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+    let mut ps_cmd = Command::new("powershell.exe");
+    ps_cmd
+        .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full])
+        .env("JARVIS_TEMP_DIR", minus_core::jarvis_temp_dir())
+        .current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        ps_cmd.creation_flags(0x0800_0000);
+    }
+    let o = ps_cmd.output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+    Ok((o.status.success(), o.status.code().unwrap_or(-1), stdout, stderr, false))
+}
+
 pub(super) async fn api_shell(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -129,39 +278,25 @@ pub(super) async fn api_shell(
         .filter(|p| p.exists())
         .unwrap_or_else(|| state.paths.root.clone());
     let t0 = now_ms();
+    let cmd_owned = cmd.to_string();
     let cwd_bg = cwd.clone();
-    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
-    let out_res = tokio::task::spawn_blocking(move || {
-        let mut ps_cmd = Command::new("powershell.exe");
-        ps_cmd
-            .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full])
-            .env("JARVIS_TEMP_DIR", minus_core::jarvis_temp_dir())
-            .current_dir(&cwd_bg);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            ps_cmd.creation_flags(0x0800_0000);
-        }
-        ps_cmd.output()
-    })
-    .await;
+    let out_res = tokio::task::spawn_blocking(move || run_warm_ps_with_fallback(&cmd_owned, &cwd_bg)).await;
     match out_res {
-        Ok(Ok(o)) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-            let raw_stderr = String::from_utf8_lossy(&o.stderr).to_string();
+        Ok(Ok((ok, rc, stdout, raw_stderr, warm))) => {
             let stderr = hooks::strip_ps_error_noise(&raw_stderr);
             Json(json!({
-                "ok": o.status.success(),
-                "returncode": o.status.code().unwrap_or(-1),
+                "ok": ok,
+                "returncode": rc,
                 "stdout": stdout,
                 "stderr": stderr,
                 "posix_hint": hint,
                 "duration_ms": now_ms() - t0,
+                "warm": warm,
                 "cwd": cwd.to_string_lossy()
             }))
             .into_response()
         }
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Görev hatası: {e}") }))).into_response(),
     }
 }

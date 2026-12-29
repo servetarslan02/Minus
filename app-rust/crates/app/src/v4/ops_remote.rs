@@ -65,6 +65,21 @@ pub async fn api_mcp_server_endpoint(
     Json(req): Json<Value>,
 ) -> Json<Value> {
     let paths = state.paths.clone();
+    let mcp_mem_add_content = if req.pointer("/method").and_then(|v| v.as_str()) == Some("tools/call")
+        && req.pointer("/params/name").and_then(|v| v.as_str()) == Some("memory_add")
+    {
+        req.pointer("/params/arguments/content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let is_mem_write = req.pointer("/method").and_then(|v| v.as_str()) == Some("tools/call")
+        && matches!(
+            req.pointer("/params/name").and_then(|v| v.as_str()),
+            Some("memory_add" | "memory_graph_add")
+        );
     let res = tokio::task::spawn_blocking(move || {
         let rag = RagStore::new(&paths.data_dir);
         handle_mcp_jsonrpc_full(
@@ -78,6 +93,24 @@ pub async fn api_mcp_server_endpoint(
     })
     .await
     .unwrap_or_else(|e| json!({ "jsonrpc": "2.0", "error": { "code": -32603, "message": e.to_string() } }));
+    if is_mem_write && res.pointer("/result/isError").and_then(|v| v.as_bool()) != Some(true) {
+        crate::server::invalidate_memory_tool_caches(&state);
+        if let Some(content) = mcp_mem_add_content {
+            if let Some(txt) = res.pointer("/result/content/0/text").and_then(|v| v.as_str()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
+                    if let Some(id) = parsed.get("id").and_then(|v| v.as_i64()) {
+                        crate::v4::extras::spawn_memory_embedding_for_id(
+                            state.http.clone(),
+                            state.paths.data_dir.clone(),
+                            state.paths.memory_db.clone(),
+                            id,
+                            content,
+                        );
+                    }
+                }
+            }
+        }
+    }
     Json(res)
 }
 

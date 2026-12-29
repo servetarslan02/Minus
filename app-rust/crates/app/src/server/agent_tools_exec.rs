@@ -66,6 +66,9 @@ fn execute_agent_tool_impl(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if let Some(s) = sid.filter(|v| !v.trim().is_empty()) {
+            cmd.env("MINUS_SESSION_ID", s);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -265,7 +268,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             if tool.is_empty() {
                 return "Hata: tool adı gerekli (ör. browser_navigate, browser_snapshot).".to_string();
             }
-            let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+            let mut t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
             if tool == "parallel_fetch" {
                 let urls: Vec<String> = t_args
                     .get("urls")
@@ -284,6 +287,55 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                     &serde_json::to_string_pretty(&json!({ "ok": true, "pages": pages })).unwrap_or_default(),
                     12000,
                 );
+            }
+            // Playwright MCP güvenlik gereği `file://` protokolünü engeller; güvenli yerel medya yollarını
+            // Minus'un yerel medya görüntüleyicisine (http://127.0.0.1:<port>/?media_viewer=...) çevir.
+            if matches!(tool, "browser_navigate" | "navigate") {
+                if let Some(raw_url) = t_args.get("url").and_then(|v| v.as_str()).map(str::to_string) {
+                    let trimmed = raw_url.trim();
+                    let local_candidate = if let Some(rest) = trimmed
+                        .strip_prefix("file:///")
+                        .or_else(|| trimmed.strip_prefix("FILE:///"))
+                    {
+                        Some(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().replace('/', "\\"))
+                    } else if let Some(rest) = trimmed
+                        .strip_prefix("file://")
+                        .or_else(|| trimmed.strip_prefix("FILE://"))
+                    {
+                        Some(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().replace('/', "\\"))
+                    } else if trimmed.len() > 2 && trimmed.as_bytes()[1] == b':' {
+                        Some(trimmed.replace('/', "\\"))
+                    } else {
+                        None
+                    };
+                    if let Some(local_path) = local_candidate {
+                        let pb = std::path::PathBuf::from(&local_path);
+                        let ext = pb
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let is_supported = matches!(
+                            ext.as_str(),
+                            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
+                                | "pdf" | "mp4" | "webm" | "wav" | "mp3" | "ogg" | "glb" | "gltf"
+                        );
+                        if is_supported && !is_protected_windows_path(&pb) && pb.is_file() {
+                            let encoded = percent_encoding::utf8_percent_encode(
+                                &local_path,
+                                percent_encoding::NON_ALPHANUMERIC,
+                            )
+                            .to_string();
+                            let viewer_url = format!(
+                                "http://127.0.0.1:{}/?media_viewer={}",
+                                state.paths.web_port, encoded
+                            );
+                            if let Some(obj) = t_args.as_object_mut() {
+                                obj.insert("url".to_string(), json!(viewer_url));
+                            }
+                        }
+                    }
+                }
             }
             call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, tool, &t_args)
         }

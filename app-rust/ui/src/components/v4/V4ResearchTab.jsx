@@ -5,7 +5,7 @@ import {
   Play,
   ExternalLink,
   RefreshCw,
-  Youtube,
+  SquarePlay,
   Copy,
   Check,
   Clock,
@@ -347,7 +347,7 @@ export default function V4ResearchTab({ toast, refreshTick }) {
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] flex items-center justify-center shrink-0">
-                <Youtube className="w-4 h-4 text-[var(--danger-text)]" />
+                <SquarePlay className="w-4 h-4 text-[var(--danger-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
                 YouTube Transkript

@@ -59,6 +59,47 @@ fn parse_kaggle_status(raw: &str) -> &'static str {
     }
 }
 
+const STALE_FINISHED_TTL_SECS: f64 = 24.0 * 3600.0;
+const STALE_ANY_TTL_SECS: f64 = 48.0 * 3600.0;
+
+fn now_unix_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn is_finished_status(status: &str) -> bool {
+    matches!(status, "COMPLETE" | "ERROR" | "CANCELLED")
+}
+
+fn should_auto_prune_kaggle_job(zaman: f64, now_secs: f64, status: &str) -> bool {
+    if zaman <= 0.0 || now_secs <= zaman {
+        return false;
+    }
+    let age = now_secs - zaman;
+    if age > STALE_ANY_TTL_SECS {
+        return true;
+    }
+    is_finished_status(status) && age > STALE_FINISHED_TTL_SECS
+}
+
+fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str) {
+    if status.is_empty() || status == "UNKNOWN" {
+        return;
+    }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("last_status".to_string(), json!(status));
+        if !status_raw.is_empty() {
+            obj.insert("last_status_raw".to_string(), json!(status_raw));
+        }
+        obj.insert("last_checked_at".to_string(), json!(now_unix_secs()));
+        if let Ok(serialized) = serde_json::to_string(v) {
+            let _ = fs::write(path, serialized);
+        }
+    }
+}
+
 pub(super) async fn api_kaggle_pending(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -67,7 +108,9 @@ pub(super) async fn api_kaggle_pending(
     let root_dir = state.paths.root.clone();
     let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
     let res = tokio::task::spawn_blocking(move || {
+        let now_secs = now_unix_secs();
         let mut jobs = Vec::new();
+        let mut pruned = 0usize;
         if let Ok(entries) = fs::read_dir(&pending_dir) {
             let mut files: Vec<PathBuf> = entries
                 .flatten()
@@ -84,7 +127,7 @@ pub(super) async fn api_kaggle_pending(
                 let Ok(raw) = fs::read_to_string(&path) else {
                     continue;
                 };
-                let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
                 let kimlik = v
@@ -98,8 +141,21 @@ pub(super) async fn api_kaggle_pending(
                     .unwrap_or("")
                     .to_string();
                 let zaman = v.get("zaman").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                let mut status = "PENDING".to_string();
-                let mut status_raw = String::new();
+                let mut status = v
+                    .get("last_status")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("PENDING")
+                    .to_string();
+                let mut status_raw = v
+                    .get("last_status_raw")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut checked_at = v
+                    .get("last_checked_at")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0);
                 if live && !kimlik.is_empty() {
                     let mut cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
                     if let Ok(out) = cmd.output() {
@@ -108,9 +164,20 @@ pub(super) async fn api_kaggle_pending(
                             String::from_utf8_lossy(&out.stdout),
                             String::from_utf8_lossy(&out.stderr)
                         );
-                        status = parse_kaggle_status(&txt).to_string();
-                        status_raw = txt.lines().last().unwrap_or("").trim().to_string();
+                        let parsed = parse_kaggle_status(&txt);
+                        if parsed != "UNKNOWN" {
+                            status = parsed.to_string();
+                            status_raw = txt.lines().last().unwrap_or("").trim().to_string();
+                            checked_at = now_unix_secs();
+                            persist_job_status(&path, &mut v, &status, &status_raw);
+                        }
                     }
+                }
+                if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
+                    if fs::remove_file(&path).is_ok() {
+                        pruned += 1;
+                    }
+                    continue;
                 }
                 jobs.push(json!({
                     "kind": kind,
@@ -119,14 +186,57 @@ pub(super) async fn api_kaggle_pending(
                     "zaman": zaman,
                     "status": status,
                     "status_raw": status_raw,
+                    "checked_at": checked_at,
                 }));
             }
         }
-        json!({ "ok": true, "live": live, "jobs": jobs })
+        json!({ "ok": true, "live": live, "pruned": pruned, "jobs": jobs })
     })
     .await
     .unwrap_or_else(|_| json!({ "ok": false, "jobs": [] }));
     Json(res)
+}
+
+pub(super) async fn api_kaggle_dismiss(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(kind) = body.get("kind").and_then(|v| v.as_str()) {
+        let k = kind.trim().to_lowercase();
+        if !k.is_empty() {
+            targets.push(k);
+        }
+    }
+    if let Some(arr) = body.get("kinds").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let k = s.trim().to_lowercase();
+                if !k.is_empty() && !targets.contains(&k) {
+                    targets.push(k);
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Temizlenecek Kaggle iş türü belirtilmedi." })),
+        )
+            .into_response();
+    }
+    let mut removed: Vec<String> = Vec::new();
+    for kind in targets {
+        if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        let path = pending_dir.join(format!("{kind}.json"));
+        if path.exists() && fs::remove_file(&path).is_ok() {
+            removed.push(kind);
+        }
+    }
+    Json(json!({ "ok": true, "removed": removed })).into_response()
 }
 
 pub(super) async fn api_kaggle_resume(
@@ -210,6 +320,9 @@ pub(super) async fn api_kaggle_resume(
         }
         match cmd.output() {
             Ok(out) => {
+                if out.status.success() && pending_file.exists() {
+                    let _ = fs::remove_file(&pending_file);
+                }
                 let text = format!(
                     "{}{}",
                     String::from_utf8_lossy(&out.stdout),
@@ -230,4 +343,535 @@ pub(super) async fn api_kaggle_resume(
     .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
 
     Json(res).into_response()
+}
+
+fn resolve_kaggle_session_id(v: &Value) -> Option<String> {
+    if let Some(sid) = v.get("session_id").and_then(|x| x.as_str()) {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let hedef = v.get("hedef").and_then(|x| x.as_str()).unwrap_or("");
+    let normalized = hedef.replace('\\', "/");
+    if let Some(idx) = normalized.find("/sohbetler/") {
+        let rest = &normalized[idx + "/sohbetler/".len()..];
+        let seg = rest.split('/').next().unwrap_or("").trim();
+        if !seg.is_empty() && !seg.contains("..") {
+            return Some(seg.to_string());
+        }
+    }
+    None
+}
+
+fn session_exists_in_db(db_path: &Path, sid: &str) -> bool {
+    if !db_path.exists() || sid.trim().is_empty() {
+        return false;
+    }
+    let Ok(conn) = open_sqlite_ro(db_path) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 1 FROM sessions WHERE id = ?1 LIMIT 1",
+        params![sid],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok()
+}
+
+static KAGGLE_STARTUP_NOTIFIER_RAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn mark_job_notified(path: &Path, v: &mut Value) -> bool {
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("notified_at".to_string(), json!(now_unix_secs()));
+        if let Ok(serialized) = serde_json::to_string(v) {
+            return fs::write(path, serialized).is_ok();
+        }
+    }
+    false
+}
+
+fn collect_kaggle_startup_notifications_with<FStatus, FDownload>(
+    pending_dir: &Path,
+    session_db: &Path,
+    now_secs: f64,
+    mut check_status: FStatus,
+    mut run_download: FDownload,
+) -> Vec<(String, String)>
+where
+    FStatus: FnMut(&str) -> String,
+    FDownload: FnMut(&str) -> (bool, String),
+{
+    let mut by_session: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let Ok(entries) = fs::read_dir(pending_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    for path in files {
+        let kind = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        // Tek seferlik bildirim koruması
+        if v.get("notified_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0 {
+            continue;
+        }
+        let kimlik = v
+            .get("kimlik")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let hedef = v
+            .get("hedef")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let zaman = v.get("zaman").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if kimlik.is_empty() {
+            continue;
+        }
+        let status = check_status(&kimlik);
+        if status != "UNKNOWN" {
+            persist_job_status(&path, &mut v, &status, "");
+        }
+        if !is_finished_status(&status) {
+            // 48 saati geçmiş ölü kayıtları sessizce temizle (sohbete bildirim atma)
+            if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        // 24 saati geçmiş eski bitmiş işleri sessizce temizle (eski sohbetleri uyandırma)
+        if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+
+        let sid_opt =
+            resolve_kaggle_session_id(&v).filter(|sid| session_exists_in_db(session_db, sid));
+
+        if status == "COMPLETE" {
+            let (dl_ok, dl_tail) = run_download(&kind);
+            // Tek seferlik garanti: dosya silinemedi veya damgalanamadıysa asla bildirim kuyruğuna ekleme
+            let persisted_once = if dl_ok {
+                fs::remove_file(&path).is_ok() || mark_job_notified(&path, &mut v)
+            } else {
+                mark_job_notified(&path, &mut v)
+            };
+            if persisted_once {
+                if let Some(sid) = sid_opt {
+                    let msg = if dl_ok {
+                        format!(
+                            "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nÇıktı açılışta otomatik olarak hedef klasöre indirildi:\n{dl_tail}"
+                        )
+                    } else {
+                        format!(
+                            "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nİş Kaggle'da COMPLETE oldu ancak açılıştaki otomatik indirme tamamlanamadı:\n{dl_tail}"
+                        )
+                    };
+                    by_session.entry(sid).or_default().push(msg);
+                }
+            }
+        } else {
+            // ERROR veya CANCELLED: kaydı sil (veya damgala), sohbete tek seferlik bilgi ver
+            let persisted_once = fs::remove_file(&path).is_ok() || mark_job_notified(&path, &mut v);
+            if persisted_once {
+                if let Some(sid) = sid_opt {
+                    let msg = format!(
+                        "[Kaggle GPU İşi Sonlandı] tür={kind}, kimlik={kimlik}, durum={status}"
+                    );
+                    by_session.entry(sid).or_default().push(msg);
+                }
+            }
+        }
+    }
+
+    by_session
+        .into_iter()
+        .map(|(sid, parts)| {
+            let combined = format!(
+                "{}\n\nKullanıcıya yukarıdaki Kaggle GPU iş(ler)inin sonucunu kısaca bildir.",
+                parts.join("\n\n")
+            );
+            (sid, combined)
+        })
+        .collect()
+}
+
+fn is_any_model_backend_ready(state: &AppState) -> bool {
+    minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir).is_some()
+        || port_open(state.paths.strata_port)
+        || port_open(state.paths.llama_port)
+        || port_open(state.paths.agent_api_port)
+}
+
+async fn wait_for_any_model_ready(state: &AppState, max_wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        if is_any_model_backend_ready(state) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+pub(super) async fn dispatch_kaggle_startup_notifications_with<FStatus, FDownload>(
+    state: Arc<AppState>,
+    max_model_wait: Duration,
+    check_status: FStatus,
+    run_download: FDownload,
+) -> usize
+where
+    FStatus: FnMut(&str) -> String + Send + 'static,
+    FDownload: FnMut(&str) -> (bool, String) + Send + 'static,
+{
+    let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
+    let has_pending_json = fs::read_dir(&pending_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        })
+        .unwrap_or(false);
+    if !has_pending_json {
+        return 0;
+    }
+
+    if !wait_for_any_model_ready(&state, max_model_wait).await {
+        return 0;
+    }
+
+    let session_db = state.paths.session_db.clone();
+    let notifications: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+        let now_secs = now_unix_secs();
+        collect_kaggle_startup_notifications_with(
+            &pending_dir,
+            &session_db,
+            now_secs,
+            check_status,
+            run_download,
+        )
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut sent = 0usize;
+    for (sid, msg) in notifications {
+        let is_streaming_now = state
+            .active_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sid)
+            .map(|j| j.inner.lock().map(|g| !g.done).unwrap_or(false))
+            .unwrap_or(false);
+        if is_streaming_now {
+            continue;
+        }
+        let url = format!(
+            "http://127.0.0.1:{}/api/sessions/{}/send",
+            state.paths.web_port, sid
+        );
+        let payload = json!({
+            "content": msg,
+            "web_enabled": false,
+            "reasoning_effort": "low"
+        });
+        if let Ok(resp) = state.http.post(&url).json(&payload).send().await {
+            if resp.status().is_success() {
+                sent += 1;
+            }
+        }
+    }
+    sent
+}
+
+/// Uygulama açıldığında ve bekleyen Kaggle GPU işi varken her 60 saniyede bir durumu kontrol eder.
+/// Son durumu diske kaydeder; biten iş varsa çıktıyı indirip başlatıldığı sohbette modele tek seferlik bildirir.
+pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
+    if env::var("JARVIS_SKIP_KAGGLE_STARTUP_CHECK").unwrap_or_default() == "1" {
+        return;
+    }
+    if KAGGLE_STARTUP_NOTIFIER_RAN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        // Sunucu ve model bağlantısının oturması için kısa bekleme
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let st_tick = state.clone();
+            let root_dir = st_tick.paths.root.clone();
+            let uret_py = st_tick
+                .paths
+                .data_dir
+                .join("beceriler")
+                .join("uretim")
+                .join("uret.py");
+            let _ = dispatch_kaggle_startup_notifications_with(
+                st_tick,
+                Duration::from_secs(45),
+                move |kimlik| {
+                    let mut cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", kimlik]);
+                    if let Ok(out) = cmd.output() {
+                        let txt = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        parse_kaggle_status(&txt).to_string()
+                    } else {
+                        "UNKNOWN".to_string()
+                    }
+                },
+                move |kind| {
+                    if !uret_py.exists() {
+                        return (false, "uret.py bulunamadı".to_string());
+                    }
+                    let mut dl_cmd = StdCommand::new(find_python_exe());
+                    dl_cmd.arg("-I").arg(&uret_py).arg("devam").arg(kind);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        dl_cmd.creation_flags(0x0800_0000);
+                    }
+                    match dl_cmd.output() {
+                        Ok(out) => {
+                            let text = format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            )
+                            .trim()
+                            .to_string();
+                            let tail: String = text
+                                .chars()
+                                .rev()
+                                .take(1200)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            (out.status.success(), tail)
+                        }
+                        Err(e) => (false, format!("uret.py çalıştırılamadı: {e}")),
+                    }
+                },
+            )
+            .await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_session_db(dir: &Path, session_ids: &[&str]) -> PathBuf {
+        let db_path = dir.join("sessions.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT)",
+            [],
+        )
+        .unwrap();
+        for sid in session_ids {
+            conn.execute(
+                "INSERT INTO sessions (id, title) VALUES (?1, 'Test')",
+                params![sid],
+            )
+            .unwrap();
+        }
+        db_path
+    }
+
+    #[test]
+    fn auto_prune_clears_stale_finished_and_expired_jobs_only() {
+        let now = 2_000_000.0;
+        assert!(!should_auto_prune_kaggle_job(now - 7200.0, now, "COMPLETE"));
+        assert!(!should_auto_prune_kaggle_job(now - 3600.0, now, "QUEUED"));
+        assert!(should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "COMPLETE"));
+        assert!(should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "ERROR"));
+        assert!(should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "CANCELLED"));
+        assert!(!should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "PENDING"));
+        assert!(should_auto_prune_kaggle_job(now - 49.0 * 3600.0, now, "PENDING"));
+    }
+
+    #[test]
+    fn resolve_kaggle_session_id_prefers_explicit_and_falls_back_to_hedef() {
+        let explicit = json!({
+            "session_id": "sess-explicit-1",
+            "hedef": r"C:\Users\serve\Minus\calismalar\sohbetler\other-sid\medya"
+        });
+        assert_eq!(resolve_kaggle_session_id(&explicit).as_deref(), Some("sess-explicit-1"));
+
+        let from_hedef = json!({
+            "hedef": r"C:\Users\serve\Minus\calismalar\sohbetler\1a2bcdf9887-6878-0\medya\model3d-cikti"
+        });
+        assert_eq!(resolve_kaggle_session_id(&from_hedef).as_deref(), Some("1a2bcdf9887-6878-0"));
+
+        let none = json!({ "hedef": r"C:\Users\serve\Minus\data\veri\kaggle-tum-test" });
+        assert_eq!(resolve_kaggle_session_id(&none), None);
+    }
+
+    #[test]
+    fn startup_notifier_is_strictly_one_time_merges_same_session_and_never_sabotages_chats() {
+        let tmp = std::env::temp_dir().join(format!(
+            "minus_kaggle_startup_test_{}_{}",
+            std::process::id(),
+            now_unix_secs() as u64
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let pending = tmp.join("uretim-bekleyen");
+        fs::create_dir_all(&pending).unwrap();
+        let db = make_test_session_db(&tmp, &["sess-a", "sess-b", "sess-c"]);
+        let now = 2_000_000.0;
+
+        // 1 & 2: Two completed jobs in SAME session (sess-a) -> must merge into 1 single message
+        fs::write(
+            pending.join("gorsel.json"),
+            json!({
+                "kimlik": "u/gorsel",
+                "hedef": r"C:\Minus\calismalar\sohbetler\sess-a\medya\g",
+                "zaman": now - 600.0,
+                "session_id": "sess-a"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            pending.join("muzik.json"),
+            json!({
+                "kimlik": "u/muzik",
+                "hedef": r"C:\Minus\calismalar\sohbetler\sess-a\medya\m",
+                "zaman": now - 500.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3: Complete job whose download FAILS (sess-b) -> stamped notified_at, 1 message, never repeats
+        fs::write(
+            pending.join("video.json"),
+            json!({
+                "kimlik": "u/video",
+                "hedef": r"C:\Minus\calismalar\sohbetler\sess-b\medya\v",
+                "zaman": now - 400.0,
+                "session_id": "sess-b"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 4: Still QUEUED job (sess-c) -> untouched, 0 messages
+        fs::write(
+            pending.join("model3d.json"),
+            json!({
+                "kimlik": "u/model3d",
+                "hedef": r"C:\Minus\calismalar\sohbetler\sess-c\medya\m3d",
+                "zaman": now - 300.0,
+                "session_id": "sess-c"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 5: Deleted session -> must NOT produce notification, file still cleaned up
+        fs::write(
+            pending.join("ses.json"),
+            json!({
+                "kimlik": "u/ses",
+                "hedef": r"C:\Minus\calismalar\sohbetler\deleted-sess\medya\s",
+                "zaman": now - 200.0,
+                "session_id": "deleted-sess"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 6: Stale >24h completed job -> silently pruned, 0 notifications (never wakes old chat)
+        fs::write(
+            pending.join("iskelet.json"),
+            json!({
+                "kimlik": "u/iskelet",
+                "hedef": r"C:\Minus\calismalar\sohbetler\sess-c\medya\isk",
+                "zaman": now - 26.0 * 3600.0,
+                "session_id": "sess-c"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 7: Offline / UNKNOWN status -> untouched, 0 notifications
+        fs::write(
+            pending.join("hareket.json"),
+            json!({
+                "kimlik": "u/hareket",
+                "hedef": r"C:\Minus\calismalar\sohbetler\sess-c\medya\h",
+                "zaman": now - 100.0,
+                "session_id": "sess-c"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status_fn = |kimlik: &str| -> String {
+            match kimlik {
+                "u/gorsel" | "u/muzik" | "u/video" | "u/ses" | "u/iskelet" => "COMPLETE".into(),
+                "u/model3d" => "QUEUED".into(),
+                _ => "UNKNOWN".into(),
+            }
+        };
+        let dl_fn = |kind: &str| -> (bool, String) {
+            if kind == "video" {
+                (false, "network timeout".into())
+            } else {
+                (true, format!("{kind} saved"))
+            }
+        };
+
+        // Pass 1: First startup
+        let msgs1 = collect_kaggle_startup_notifications_with(&pending, &db, now, status_fn, dl_fn);
+        assert_eq!(msgs1.len(), 2, "Only sess-a (merged) and sess-b should be notified: {msgs1:?}");
+        assert_eq!(msgs1[0].0, "sess-a");
+        assert!(msgs1[0].1.contains("tür=gorsel") && msgs1[0].1.contains("tür=muzik"));
+        assert_eq!(msgs1[1].0, "sess-b");
+        assert!(msgs1[1].1.contains("tür=video") && msgs1[1].1.contains("tamamlanamadı"));
+
+        // Verify files state after Pass 1
+        assert!(!pending.join("gorsel.json").exists(), "downloaded job removed");
+        assert!(!pending.join("muzik.json").exists(), "downloaded job removed");
+        assert!(!pending.join("ses.json").exists(), "deleted-session job removed");
+        assert!(!pending.join("iskelet.json").exists(), "stale >24h job pruned silently");
+        assert!(pending.join("model3d.json").exists(), "QUEUED job preserved");
+        assert!(pending.join("hareket.json").exists(), "UNKNOWN job preserved");
+        assert!(pending.join("video.json").exists(), "failed-download job kept with notified_at");
+        let vid_v: Value =
+            serde_json::from_str(&fs::read_to_string(pending.join("video.json")).unwrap()).unwrap();
+        assert!(vid_v.get("notified_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0);
+
+        // Pass 2: Second startup (restart) -> MUST produce ZERO notifications (strictly one-time!)
+        let msgs2 = collect_kaggle_startup_notifications_with(&pending, &db, now + 60.0, status_fn, dl_fn);
+        assert!(msgs2.is_empty(), "Second startup must never re-notify: {msgs2:?}");
+    }
 }

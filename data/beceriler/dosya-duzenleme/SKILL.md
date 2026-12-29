@@ -34,11 +34,14 @@ Get-ChildItem <klasor> -Recurse -File -ErrorAction SilentlyContinue | Sort-Objec
 Once boyuta gore grupla, sadece ayni boyuttakilerin `Get-FileHash -Algorithm SHA256` degerine bak. Silmeyi oner ama hangisinin kalacagini kullanici secsin.
 
 ## Silme
-Kalici silme YOK. Geri Donusum Kutusu'na gonder:
+Kalici silme YOK. Geri Donusum Kutusu'na gonder (onay aldiktan sonra):
 ```powershell
+$p = '<tam yol>'
+if (-not (Test-Path -LiteralPath $p)) { throw "Dosya bulunamadi: $p" }
 Add-Type -AssemblyName Microsoft.VisualBasic
-[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('<tam yol>','OnlyErrorDialogs','SendToRecycleBin')
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,'OnlyErrorDialogs','SendToRecycleBin')
 ```
+Not: PowerShell 5.1'de yerlesik `Move-ToRecycleBin` cmdlet'i olmadigi icin senkron ve guvenli olan `VisualBasic.FileIO` kullanilir; klasorler icin `DeleteDirectory` kullan.
 
 ## Bitis
 Kac dosya tasindi / ne kadar alan acildi, yeni klasor yapisini kisaca goster.

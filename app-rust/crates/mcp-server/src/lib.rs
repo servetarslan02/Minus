@@ -8,8 +8,8 @@ pub mod importer;
 pub use importer::{import_mcp_config, run_mcp_stdio_loop};
 
 use minus_memory::{
-    add_memory, build_session_start_context, list_memories, list_notes, list_skills,
-    query_memory_edges, read_note, upsert_memory_edge, LibraryStore,
+    build_session_start_context, list_notes, list_skills,
+    query_memory_edges, read_note, search_notes, upsert_memory_edge, LibraryStore,
 };
 use minus_rag::RagStore;
 use serde::{Deserialize, Serialize};
@@ -316,6 +316,19 @@ pub fn handle_mcp_jsonrpc_full(
                             "properties": { "name": { "type": "string" } },
                             "required": ["name"]
                         }
+                    },
+                    {
+                        "name": "note_search",
+                        "description": "Jarvis notları içinde Türkçe duyarlı tam metin araması yapar.",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" },
+                                "limit": { "type": "integer" }
+                            },
+                            "required": ["query"]
+                        }
                     }
                 ]
             }
@@ -326,12 +339,23 @@ pub fn handle_mcp_jsonrpc_full(
             let result_val = match name {
                 "rag_search" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-                    json!(rag.search_hybrid(q, None, lim))
+                    let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5);
+                    if raw_lim == 0 {
+                        json!([])
+                    } else {
+                        json!(rag.search_hybrid(q, None, (raw_lim as usize).clamp(1, 50)))
+                    }
                 }
                 "memory_search" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    json!(list_memories(memory_db, q, "", 20))
+                    let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("");
+                    let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+                    if raw_lim == 0 {
+                        json!([])
+                    } else {
+                        json!(minus_memory::list_memories_scoped(memory_db, q, cat, ws, (raw_lim as usize).clamp(1, 200)))
+                    }
                 }
                 "memory_add" => {
                     let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -340,8 +364,9 @@ pub fn handle_mcp_jsonrpc_full(
                     } else {
                         let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
                         let keywords = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
+                        let workspace = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
                         let importance = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.7);
-                        match add_memory(memory_db, content, category, keywords, importance) {
+                        match minus_memory::add_memory_scoped(memory_db, content, category, keywords, importance, workspace) {
                             Ok(id) => json!({ "ok": true, "id": id }),
                             Err(e) => json!({ "error": e }),
                         }
@@ -349,7 +374,11 @@ pub fn handle_mcp_jsonrpc_full(
                 }
                 "memory_graph_add" => {
                     let s = args.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                    let p = args.get("predicate").and_then(|v| v.as_str()).unwrap_or("");
+                    let p = args
+                        .get("predicate")
+                        .or_else(|| args.get("relation"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let o = args.get("object").and_then(|v| v.as_str()).unwrap_or("");
                     let conf = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85);
                     match upsert_memory_edge(memory_db, s, p, o, conf) {
@@ -360,8 +389,12 @@ pub fn handle_mcp_jsonrpc_full(
                 "memory_graph_query" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     let hist = args.get("include_history").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-                    json!(query_memory_edges(memory_db, q, hist, lim))
+                    let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+                    if raw_lim == 0 {
+                        json!([])
+                    } else {
+                        json!(query_memory_edges(memory_db, q, hist, (raw_lim as usize).clamp(1, 50)))
+                    }
                 }
                 "notes_list" => json!(list_notes(notes_dir)),
                 "note_read" => {
@@ -369,6 +402,15 @@ pub fn handle_mcp_jsonrpc_full(
                     match read_note(notes_dir, n) {
                         Ok(txt) => json!({ "name": n, "content": txt }),
                         Err(e) => json!({ "error": e }),
+                    }
+                }
+                "note_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+                    if raw_lim == 0 {
+                        json!([])
+                    } else {
+                        json!(search_notes(notes_dir, q, (raw_lim as usize).clamp(1, 50)))
                     }
                 }
                 other => json!({ "error": format!("Bilinmeyen MCP aracı: {other}") }),

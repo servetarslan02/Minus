@@ -9,7 +9,7 @@ metadata:
 
 ## 1. Kaynak Hiyerarsisi
 1. **Kutuphane / Framework API sorulari:** Once `context7` (`resolve-library-id` + `query-docs`) ile guncel resmi dokumantasyonu oku.
-2. **Guncel web bilgisi / karsilastirmalar:** `web_ara` ile resmi dokuman, GitHub repo ve birincil kaynaklari tara.
+2. **Guncel web bilgisi / karsilastirmalar:** `web_search` ve gerekirse `web_fetch_content` ile resmi dokuman, GitHub repo ve birincil kaynaklari tara.
 3. **Karmasik cok adimli kararlar:** `sequential-thinking` MCP ile problemi alt parcalara bol, varsayimlari kontrol et.
 
 ## 2. Dogrulama ve Raporlama

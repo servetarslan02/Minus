@@ -274,7 +274,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
     github: { label: 'GitHub', url: 'https://github.com/search?q=' },
     youtube: { label: 'YouTube', url: 'https://www.youtube.com/results?search_query=' }
   };
-  let eng = localStorage.getItem('jarvis-search-engine') || 'ddg';
+  let eng = localStorage.getItem('minus-search-engine') || localStorage.getItem('jarvis-search-engine') || 'ddg';
   if (!ENGINES[eng]) eng = 'ddg';
 
   const engWrap = document.getElementById('engines');
@@ -288,7 +288,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
       b.textContent = v.label;
       b.onclick = () => {
         eng = k;
-        localStorage.setItem('jarvis-search-engine', k);
+        localStorage.setItem('minus-search-engine', k);
         renderEngines();
         qInput.focus();
       };

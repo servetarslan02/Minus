@@ -8,6 +8,7 @@ pub fn kv_slot_filename(session_id: &str) -> String {
     let clean: String = session_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
         .collect();
     format!("slot_{clean}.bin")
 }

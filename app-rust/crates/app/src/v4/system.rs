@@ -211,7 +211,7 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".log") {
+            if !(name.ends_with(".log") || name.ends_with(".jsonl")) {
                 continue;
             }
             let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -291,7 +291,7 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
         }
         if paths.memory_db.is_file() {
             let _ = minus_memory::with_db_write(&paths.memory_db, |conn| {
-                conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             });
         }
         let mut files_copied = 0usize;

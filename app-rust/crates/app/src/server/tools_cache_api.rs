@@ -31,13 +31,29 @@ pub(super) async fn api_tools_call(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let cache_key = format!("{resolved_ns}.{tool_name}::{args}");
-    let cacheable = matches!(minus_tools::canonical_tool_name(&tool_name), "web_search" | "find_tool" | "list_tools");
+    let canon_name = minus_tools::canonical_tool_name(&tool_name);
+    let cache_ns: Option<&str> = match canon_name {
+        "web_search" | "find_tool" | "list_tools" | "web_fetch_content" => Some(&resolved_ns),
+        "note_read" => Some("api_notes"),
+        "memory_graph_query" => Some("api_mem"),
+        _ => match tool_name.as_str() {
+            "not_oku" => Some("api_notes"),
+            "hafiza_graf_ara" => Some("api_mem"),
+            "fetch_content" => Some(&resolved_ns),
+            _ => None,
+        },
+    };
+    let cacheable = cache_ns.is_some();
+    let cache_ttl = match canon_name {
+        "note_read" | "memory_graph_query" => 60.0,
+        _ => 300.0,
+    };
     let ym = format!("{}", now_ms() / 1000 / 86400 / 30);
     if cacheable {
-        if let Some(hit_str) = tool_cache::get_cached(&cache_db, &cache_key, &tool_name, 300.0)
+        if let Some(hit_str) = tool_cache::get_cached(&cache_db, &cache_key, &tool_name, cache_ttl)
             .or_else(|| {
-                if !query_str.is_empty() {
-                    tool_cache::get_semantic_cached(&cache_db, &tool_name, query_str, 300.0)
+                if !query_str.is_empty() && matches!(canon_name, "web_search" | "find_tool" | "memory_graph_query") {
+                    tool_cache::get_semantic_cached(&cache_db, &tool_name, query_str, cache_ttl)
                 } else {
                     None
                 }
@@ -55,11 +71,12 @@ pub(super) async fn api_tools_call(
     }
     match dispatch_universal_tool(&state, &resolved_ns, &tool_name, &args).await {
         Ok(res) => {
-            if cacheable {
+            if let Some(cns) = cache_ns {
                 if let Ok(res_str) = serde_json::to_string(&res) {
-                    let _ = tool_cache::put_cached(&cache_db, &cache_key, &tool_name, &resolved_ns, query_str, &res_str);
+                    let _ = tool_cache::put_cached(&cache_db, &cache_key, &tool_name, cns, query_str, &res_str);
                 }
             }
+            invalidate_agent_tool_cache_on_write(&state, &tool_name, &args);
             let _ = audit_and_maintenance::append_audit_log(
                 &state.paths.logs_dir,
                 &ym,
@@ -219,8 +236,8 @@ pub(super) fn agent_tool_cache_spec(
                 None,
             ))
         }
-        "not_oku" => {
-            let ad = args.get("ad").and_then(|v| v.as_str()).unwrap_or("").trim();
+        "not_oku" | "note_read" => {
+            let ad = args.get("ad").or_else(|| args.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
             if ad.is_empty() {
                 return None;
             }
@@ -233,7 +250,7 @@ pub(super) fn agent_tool_cache_spec(
                 None,
             ))
         }
-        "hafiza_graf_ara" => {
+        "hafiza_graf_ara" | "memory_graph_query" => {
             let q = args
                 .get("sorgu")
                 .or_else(|| args.get("query"))
@@ -273,13 +290,21 @@ pub(super) fn agent_tool_cache_spec(
     }
 }
 
+pub(crate) fn invalidate_memory_tool_caches(state: &AppState) {
+    let cache_db = tool_cache_db_path(state);
+    let _ = tool_cache::invalidate_ns(&cache_db, "agent_mem");
+    let _ = tool_cache::invalidate_ns(&cache_db, "api_mem");
+}
+
 pub(super) fn invalidate_agent_tool_cache_on_write(state: &AppState, name: &str, args: &Value) {
     let cache_db = tool_cache_db_path(state);
-    match name {
-        "dosya_yaz" | "write_file" | "dosya_duzenle" | "edit_file" | "not_yaz" => {
+    let canon = minus_tools::canonical_tool_name(name);
+    match canon {
+        "write_file" | "edit_file" | "note_write" => {
             let _ = tool_cache::invalidate_ns(&cache_db, "agent_fs");
+            let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
         }
-        "powershell" | "shell" => {
+        "shell" => {
             let cmd = args
                 .get("command")
                 .or_else(|| args.get("cmd"))
@@ -287,13 +312,14 @@ pub(super) fn invalidate_agent_tool_cache_on_write(state: &AppState, name: &str,
                 .unwrap_or("");
             if !tool_cache::is_readonly_shell_command(cmd) {
                 let _ = tool_cache::invalidate_ns(&cache_db, "agent_fs");
+                let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
             }
         }
         "rag_ingest" => {
             let _ = tool_cache::invalidate_ns(&cache_db, "agent_rag");
         }
-        "hafiza_ekle" | "hafiza_guncelle" | "hafiza_graf_ekle" => {
-            let _ = tool_cache::invalidate_ns(&cache_db, "agent_mem");
+        "memory_add" | "memory_add_temp" | "memory_update" | "memory_consolidate" | "memory_graph_add" => {
+            invalidate_memory_tool_caches(state);
         }
         _ => {}
     }

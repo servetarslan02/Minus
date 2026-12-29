@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(test)]
 pub(super) fn save_direct_turn_to_session_db(
     session_db: &std::path::Path,
     sid: &str,
@@ -99,7 +100,8 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
         let usage_json = json!({
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
-            "context_length": input_tokens + output_tokens
+            "context_length": input_tokens + output_tokens,
+            "updated_at_ms": now_ms()
         });
         let _ = tx.execute(
             "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, '', ?5, ?6)",
@@ -150,24 +152,45 @@ pub(super) fn load_recent_session_messages(
     sid: &str,
     max_items: i64,
 ) -> Vec<Value> {
-    let mut raw_msgs = Vec::new();
+    let mut raw_msgs: Vec<(i64, Value)> = Vec::new();
     let Ok(conn) = open_sqlite_ro(session_db) else {
-        return raw_msgs;
+        return Vec::new();
     };
     let Ok(mut stmt) = conn.prepare(
-        "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position DESC LIMIT ?2",
+        "SELECT position, message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position DESC LIMIT ?2",
     ) else {
-        return raw_msgs;
+        return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(params![sid, max_items], |r| r.get::<_, Option<String>>(0)) else {
-        return raw_msgs;
+    let Ok(rows) = stmt.query_map(params![sid, max_items], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+    }) else {
+        return Vec::new();
     };
-    for row in rows.flatten().flatten() {
-        if let Ok(v) = serde_json::from_str::<Value>(&row) {
-            raw_msgs.push(v);
+    for (pos, raw_opt) in rows.flatten() {
+        if let Some(row) = raw_opt {
+            if let Ok(v) = serde_json::from_str::<Value>(&row) {
+                raw_msgs.push((pos, v));
+            }
         }
     }
     raw_msgs.reverse();
+
+    // Oturum `max_items` sınırını aştıysa, pencere dışında kalan en güncel sıkıştırma özetini
+    // (varsa) başa ekleyerek önceki sıkıştırma bağlamının kaybolmasını önle.
+    if let Some((oldest_loaded_pos, _)) = raw_msgs.first() {
+        if let Ok(older_sum_json) = conn.query_row(
+            "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' AND position < ?2 AND summary_text IS NOT NULL AND summary_text != '' ORDER BY position DESC LIMIT 1",
+            params![sid, oldest_loaded_pos],
+            |r| r.get::<_, Option<String>>(0),
+        ) {
+            if let Some(raw_sum) = older_sum_json {
+                if let Ok(sum_val) = serde_json::from_str::<Value>(&raw_sum) {
+                    raw_msgs.insert(0, (*oldest_loaded_pos - 1, sum_val));
+                }
+            }
+        }
+    }
+    let raw_msgs: Vec<Value> = raw_msgs.into_iter().map(|(_, v)| v).collect();
 
     // Tam bağlam + KV prefix cache koruması: user, assistant, assistant(tool_calls) ve tool sonuçlarını
     // tool_runner.rs'nin canlı turda gönderdiği birebir formatta koru; yetim tool veya karşılıksız tool_calls'u temizle.
@@ -253,6 +276,31 @@ pub(super) fn load_recent_session_messages(
     }
 
     flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
+
+    // Katı rol-dönüşümlü Jinja şablonları (Qwen/Gemma/Anthropic/OpenAI) için:
+    // en baştaki sıkıştırma özeti `assistant` olarak saklandıysa LLM bağlamında `user` olarak hizala
+    // (UI gösterimi DB'den doğrudan okunduğu için etkilenmez; modelin özeti yok saymasını önler).
+    if let Some(first) = out.first() {
+        let is_leading_summary = first.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            && first
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(is_compaction_summary_text)
+                .unwrap_or(false);
+        if is_leading_summary {
+            let sum_text = out[0]["content"].as_str().unwrap_or("").to_string();
+            if out.get(1).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
+                if let Some(u_txt) = out[1].get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    out[1]["content"] = json!(format!("{sum_text}\n\n{u_txt}"));
+                    out.remove(0);
+                } else {
+                    out[0]["role"] = json!("user");
+                }
+            } else {
+                out[0]["role"] = json!("user");
+            }
+        }
+    }
     out
 }
 
@@ -437,12 +485,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "browser_control",
-                "description": "Controls the live embedded 60 FPS WebView2 browser. Tools: browser_navigate(url), browser_snapshot() [numbered ref list], browser_click(ref|selector|text|x,y), browser_type(ref|selector?,text,submit?), browser_select(ref|selector,value|label), browser_wait_for(text|selector,timeout_ms?), browser_console(), browser_network(), browser_screenshot(badges?), browser_scroll(deltaY), browser_back(), browser_forward(), browser_reload(), browser_press_key(key), browser_eval(code), browser_new_tab(url?), browser_tabs(), browser_switch_tab(id), browser_close_tab(id), browser_home(), parallel_fetch(urls).",
+                "description": "Controls the persistent headless Chrome browser via Playwright MCP (CDP :9222). Workflow: 1) browser_navigate({url}), 2) browser_snapshot({}) to read the inline YAML tree with [ref=e12] ids, 3) act by passing target='e12'. Real tools: browser_navigate({url}), browser_navigate_back({}), browser_snapshot({depth?}), browser_find({text?, regex?}), browser_click({target, element?}), browser_type({target, text, submit?, element?}), browser_fill_form({fields: [{target, name, type, value}]}), browser_select_option({target, values: [...], element?}), browser_hover({target, element?}), browser_press_key({key}), browser_wait_for({text? | textGone? | time?}), browser_take_screenshot({scale: 'css', filename?, fullPage?}), browser_evaluate({function: '() => ...'}), browser_console_messages({level: 'warning'|'info'|'error'}), browser_network_requests({static: false, filter?}), browser_tabs({action: 'list'|'new'|'select'|'close', index?, url?}), browser_resize({width, height}), browser_handle_dialog({accept, promptText?}), browser_mouse_wheel({deltaX, deltaY}), browser_mouse_click_xy({x, y}), browser_close({}). Prefer browser_snapshot over screenshots unless visual verification is needed.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string" },
-                        "args": { "type": "object" }
+                        "tool": { "type": "string", "description": "Playwright MCP tool name (e.g. browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot, browser_evaluate, browser_tabs)" },
+                        "args": { "type": "object", "description": "JSON arguments matching the tool (e.g. {url}, {target: 'e12'}, {target: 'e5', text: 'hello', submit: true}, {action: 'list'})" }
                     },
                     "required": ["tool"]
                 }
@@ -452,12 +500,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "desktop_control",
-                "description": "Controls Windows desktop applications and UI elements at high speed via pure-Rust Terminator MCP (UI Automation). Inspect first with get_applications_and_windows_list or get_window_tree; then use click_element, type_into_element, set_value, invoke_element, activate_element, select_option, scroll_element, press_key, press_key_global, open_application, highlight_element, stop_highlighting, execute_sequence, or capture_screenshot.",
+                "description": "Controls Windows desktop applications and UI elements via Terminator MCP + native Windows UI Automation bridges. Full-screen screenshot: tool='capture_screenshot', args={} (saves PNG with exact WxH resolution and passes it directly to vision). Region crop/zoom screenshot (no PowerShell needed!): tool='capture_screenshot', args={x, y, width, height} (or args={region: {x, y, width, height}}). Inspect UI elements: tool='get_window_tree' with args={process: 'explorer'} (targets real File Explorer CabinetWClass window, not Taskbar) or args={title: 'Window Title'} — returns interactive elements with both control types/names and exact center=(x, y) pixel coordinates. Open File Explorer: tool='open_application', args={app_name: 'explorer', path?: 'C:\\...'} (opens and focuses a real window). Focus any window: tool='activate_element', args={title: 'Window Title'} (or selector 'Window|...' / 'Pane|...'). OS-level shortcuts: tool='press_key_global', args={key: 'Win+E' | 'Alt+D' | 'Ctrl+L' | 'Enter'}. Click by selector ({process, selector}) or exact screen pixels ({x, y}). Also supports get_applications_and_windows_list, type_into_element, invoke_element, set_value, select_option, scroll_element, press_key, mouse_drag, and execute_sequence.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "description": "Terminator MCP tool name (e.g. get_applications_and_windows_list, get_window_tree, click_element, type_into_element)" },
-                        "args": { "type": "object", "description": "Tool arguments" }
+                        "tool": { "type": "string", "description": "Tool name (e.g. capture_screenshot, get_applications_and_windows_list, get_window_tree, open_application, activate_element, click_element, type_into_element, press_key_global)" },
+                        "args": { "type": "object", "description": "Tool arguments (capture_screenshot: {} or {x, y, width, height}; get_window_tree: {process} or {title}; activate_element: {title}; press_key_global: {key}; coordinate click: {x, y}; selector click: {process, selector})" }
                     },
                     "required": ["tool"]
                 }
@@ -539,7 +587,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "manage_todos",
-                "description": "Manages the live on-screen task checklist (Todo). For multi-step work, create steps with batch_create or add, then update each step with update(id, status: 'pending'|'in_progress'|'done').",
+                "description": "Manages this session's live on-screen task checklist (Ajan Planı). For multi-step work, create steps with batch_create or add, mark the active step 'in_progress', mark each finished step 'done' immediately, and use action='clear' (clears all tasks by default; set only_done=true to clear only completed tasks) when done.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -548,7 +596,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
                         "description": { "type": "string", "description": "Task description" },
                         "status": { "type": "string", "enum": ["pending", "in_progress", "done"] },
                         "tasks": { "type": "array", "items": { "type": "string" }, "description": "List of task descriptions for batch_create" },
-                        "replace": { "type": "boolean", "description": "Reset existing list on batch_create" }
+                        "replace": { "type": "boolean", "description": "Reset existing list on batch_create" },
+                        "only_done": { "type": "boolean", "description": "For action='clear': true clears only completed tasks; false (default) clears the entire session plan" }
                     },
                     "required": ["action"]
                 }
@@ -558,7 +607,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "call_expert_tool",
-                "description": "Invokes specialized tools without bloating the core schema: analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, list_sessions, read_session, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills.",
+                "description": "Invokes specialized tools without bloating the core schema: analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, note_search, list_sessions, read_session, session_search, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills.",
                 "parameters": {
                     "type": "object",
                     "properties": {

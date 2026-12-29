@@ -148,9 +148,14 @@ impl FileHistory {
     pub fn undo_last_edit(&self, path: &Path) -> Result<bool, String> {
         let prev = {
             let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-            let item = map.get_mut(path).and_then(|v| v.pop());
-            if map.get(path).map(|v| v.is_empty()).unwrap_or(false) {
-                map.remove(path);
+            let key = if map.contains_key(path) {
+                path.to_path_buf()
+            } else {
+                resolve_normalized_path(path)
+            };
+            let item = map.get_mut(&key).and_then(|v| v.pop());
+            if map.get(&key).map(|v| v.is_empty()).unwrap_or(false) {
+                map.remove(&key);
             }
             item
         };
@@ -179,10 +184,12 @@ impl FileHistory {
     }
 
     pub fn snapshot_count(&self, path: &Path) -> usize {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(path)
+            .or_else(|| {
+                let norm = resolve_normalized_path(path);
+                map.get(&norm)
+            })
             .map(|v| v.len())
             .unwrap_or(0)
     }
@@ -260,14 +267,19 @@ impl ComputerUsePolicy {
         if self.emergency_stopped.load(Ordering::SeqCst) {
             return Err("Computer Use acil durdurma ile kesildi.".into());
         }
-        let next = self.used_steps.fetch_add(1, Ordering::SeqCst) + 1;
-        if next > self.max_steps {
-            return Err(format!(
+        match self.used_steps.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if cur < self.max_steps {
+                Some(cur + 1)
+            } else {
+                None
+            }
+        }) {
+            Ok(prev) => Ok(prev + 1),
+            Err(_) => Err(format!(
                 "Computer Use adım bütçesi ({}) aşıldı ('{action}' engellendi).",
                 self.max_steps
-            ));
+            )),
         }
-        Ok(next)
     }
 }
 

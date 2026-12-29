@@ -13,7 +13,7 @@ metadata:
   - Gerekirse tam kullanim rehberi icin: `C:\Users\serve\Minus\tools\agent-browser\agent-browser.cmd skills get core`
 - **Konsol hatalari, ag istekleri, performans ve derin DOM/CSS inceleme:** `chrome-devtools` MCP sunucusunu (veya `agent-browser console` / `agent-browser errors`) kullan.
 - **MCP tabanli cok adimli tarayici oturumu gerektiginde:** `playwright` MCP sunucusunu kullan.
-- **Sadece metin/dokuman okuma:** Tarayici acmak yerine once `web_ara` veya `fetch` tercih et.
+- **Sadece metin/dokuman okuma:** Tarayici acmak yerine once `web_search` veya `web_fetch_content` tercih et.
 
 ## 2. agent-browser Calisma Akisi (Ac -> Snapshot -> Etkiles -> Dogrula -> Kapat)
 1. Sayfayi ac:

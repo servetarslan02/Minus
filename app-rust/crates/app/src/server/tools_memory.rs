@@ -11,28 +11,75 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "memory_status" => {
-            let items = list_memories(&state.paths.memory_db, "", "", 500);
-            format!("Aktif hafıza kaydı: {} (DB: {})", items.len(), state.paths.memory_db.display())
+            let (active_cnt, edge_cnt) = if state.paths.memory_db.exists() {
+                if let Ok(conn) = open_sqlite_ro(&state.paths.memory_db) {
+                    let mc: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM memory_items WHERE status = 'active'", [], |r| r.get(0))
+                        .unwrap_or_else(|_| list_memories(&state.paths.memory_db, "", "", 500).len() as i64);
+                    let ec: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM memory_edges WHERE status = 'active'", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    (mc, ec)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            format!("Aktif hafıza kaydı: {active_cnt}, bilgi grafı kenarı: {edge_cnt} (DB: {})", state.paths.memory_db.display())
         }
         "memory_consolidate" => {
             let pruned = prune_old_memories(&state.paths.memory_db, 90, 0.35);
             format!("Hafıza konsolide edildi: {pruned} eski/düşük önem kayıt budandı.")
         }
         "memory_archive" => {
-            match backup_memory_db(&state.paths.memory_db, &state.paths.data_dir.join("memory").join("backups")) {
+            let backup_dir = state
+                .paths
+                .memory_db
+                .parent()
+                .unwrap_or(&state.paths.data_dir)
+                .join("yedekler");
+            match backup_memory_db(&state.paths.memory_db, &backup_dir) {
                 Ok(p) => format!("Hafıza yedeklendi: {p}"),
                 Err(e) => format!("Hafıza yedekleme hatası: {e}"),
             }
         }
         "memory_add" => {
             let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("note");
+            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("genel");
+            let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("");
             let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.7);
+            let imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.7 };
             if icerik.is_empty() {
                 return Some("Error: content is empty".to_string());
             }
-            match add_memory_scoped(&state.paths.memory_db, icerik, cat, "", 0.7, ws) {
-                Ok(id) => format!("Memory saved (id={id}, category={cat})."),
+            match add_memory_scoped(&state.paths.memory_db, icerik, cat, kw, imp, ws) {
+                Ok(id) => {
+                    crate::v4::extras::spawn_memory_embedding_for_id(
+                        state.http.clone(),
+                        state.paths.data_dir.clone(),
+                        state.paths.memory_db.clone(),
+                        id,
+                        icerik.to_string(),
+                    );
+                    format!("Memory saved (id={id}, category={cat}).")
+                }
+                Err(e) => format!("Memory error: {e}"),
+            }
+        }
+        "memory_add_temp" => {
+            let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("temp");
+            let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("temp");
+            let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.25);
+            let imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 0.34) } else { 0.25 };
+            if icerik.is_empty() {
+                return Some("Error: content is empty".to_string());
+            }
+            match add_memory_scoped(&state.paths.memory_db, icerik, cat, kw, imp, ws) {
+                Ok(id) => format!("Temporary memory saved (id={id}, category={cat})."),
                 Err(e) => format!("Memory error: {e}"),
             }
         }
@@ -47,13 +94,28 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             let imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64());
             match supersede_memory(&state.paths.memory_db, old_id, icerik, cat, imp) {
-                Ok(new_id) => format!("Memory updated non-destructively: old id={old_id} (superseded) -> new id={new_id}."),
+                Ok(new_id) => {
+                    crate::v4::extras::spawn_memory_embedding_for_id(
+                        state.http.clone(),
+                        state.paths.data_dir.clone(),
+                        state.paths.memory_db.clone(),
+                        new_id,
+                        icerik.to_string(),
+                    );
+                    format!("Memory updated non-destructively: old id={old_id} (superseded) -> new id={new_id}.")
+                }
                 Err(e) => format!("Memory update error: {e}"),
             }
         }
         "memory_graph_add" => {
             let ozne = args.get("subject").or_else(|| args.get("ozne")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let iliski = args.get("relation").or_else(|| args.get("iliski")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let iliski = args
+                .get("relation")
+                .or_else(|| args.get("predicate"))
+                .or_else(|| args.get("iliski"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let nesne = args.get("object").or_else(|| args.get("nesne")).and_then(|v| v.as_str()).unwrap_or("").trim();
             let guven = args.get("confidence").or_else(|| args.get("guven")).and_then(|v| v.as_f64()).unwrap_or(0.85);
             match upsert_memory_edge(&state.paths.memory_db, ozne, iliski, nesne, guven) {
@@ -70,8 +132,12 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         "memory_graph_query" => {
             let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
             let hist = args.get("include_history").or_else(|| args.get("gecmis_dahil")).and_then(|v| v.as_bool()).unwrap_or(false);
-            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let rows = query_memory_edges(&state.paths.memory_db, q, hist, lim);
+            let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+            let rows = if raw_lim == 0 {
+                Vec::new()
+            } else {
+                query_memory_edges(&state.paths.memory_db, q, hist, raw_lim.clamp(1, 200) as usize)
+            };
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "read_skill" => {
@@ -135,6 +201,26 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 Ok(saved) => format!("Note saved: {saved}"),
                 Err(e) => format!("Note write error: {e}"),
             }
+        }
+        "note_search" => {
+            let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+            let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+            let hits = if raw_lim == 0 {
+                Vec::new()
+            } else {
+                search_notes(&state.paths.notes_dir, q, raw_lim.clamp(1, 50) as usize)
+            };
+            truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 8000)
+        }
+        "session_search" => {
+            let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+            let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+            let hits = if raw_lim == 0 {
+                Vec::new()
+            } else {
+                search_sessions_history(&state.paths.session_db, q, raw_lim.clamp(1, 50) as usize)
+            };
+            truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 8000)
         }
         "list_sessions" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 50) as i64;
@@ -240,7 +326,24 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                         return Some("Hata: id ve durum gerekli".to_string());
                     }
                     match todos::update_todo_status(&todos_path, id, durum) {
-                        Ok(true) => format!("Görev güncellendi: {id} -> {}", todos::normalize_status(durum)),
+                        Ok(true) => {
+                            let items = todos::load_todos(&todos_path);
+                            let open: Vec<String> = items
+                                .iter()
+                                .filter(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti")
+                                .map(|it| format!(
+                                    "[{}] ({}) {}",
+                                    it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
+                                    it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
+                                ))
+                                .collect();
+                            if open.is_empty() {
+                                format!("Görev güncellendi: {id} -> {} (Tüm plan tamamlandı; gerekirse action='clear' ile temizle.)", todos::normalize_status(durum))
+                            } else {
+                                format!("Görev güncellendi: {id} -> {}\nKalan adımlar:\n{}", todos::normalize_status(durum), open.join("\n"))
+                            }
+                        }
                         Ok(false) => format!("Görev bulunamadı: {id}"),
                         Err(e) => format!("Todo hatası: {e}"),
                     }
@@ -251,15 +354,34 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                         return Some("Hata: id gerekli".to_string());
                     }
                     match todos::delete_todo(&todos_path, id) {
-                        Ok(true) => format!("Görev silindi: {id}"),
+                        Ok(true) => format!("Görev silindi: {id} (kalan: {})", todos::load_todos(&todos_path).len()),
                         Ok(false) => format!("Görev bulunamadı: {id}"),
                         Err(e) => format!("Todo hatası: {e}"),
                     }
                 }
                 "clear" | "temizle" => {
-                    let only_done = args.get("only_done").or_else(|| args.get("sadece_bitenler")).and_then(|v| v.as_bool()).unwrap_or(true);
+                    let clear_all = args
+                        .get("all")
+                        .or_else(|| args.get("hepsi"))
+                        .and_then(|v| v.as_bool());
+                    let only_done = if clear_all == Some(true) {
+                        false
+                    } else {
+                        args.get("only_done")
+                            .or_else(|| args.get("only_completed"))
+                            .or_else(|| args.get("sadece_bitenler"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    };
                     match todos::clear_todos(&todos_path, only_done) {
-                        Ok(n) => format!("{n} görev temizlendi."),
+                        Ok(n) => {
+                            let rem = todos::load_todos(&todos_path).len();
+                            if rem > 0 && only_done {
+                                format!("{n} tamamlanan görev temizlendi (kalan bekleyen: {rem}). Tümünü temizlemek için only_done=false kullan.")
+                            } else {
+                                format!("{n} görev temizlendi (kalan: {rem}).")
+                            }
+                        }
                         Err(e) => format!("Todo hatası: {e}"),
                     }
                 }

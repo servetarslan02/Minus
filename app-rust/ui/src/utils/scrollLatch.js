@@ -39,12 +39,7 @@ export function onContainerScroll(state, { scrollTop, scrollHeight, clientHeight
   if (movedUp) {
     state.atBottom = false;
     state.upwardLockUntil = now + UPWARD_LOCK_MS;
-  } else if (state.atBottom) {
-    // Zaten en alttayken içerik büyümeden uzaklaşıldıysa çöz
-    if (dist > REATTACH_THRESHOLD_PX * 2) {
-      state.atBottom = false;
-    }
-  } else if (movedDown && dist <= REATTACH_THRESHOLD_PX && now >= state.upwardLockUntil) {
+  } else if (!state.atBottom && movedDown && dist <= REATTACH_THRESHOLD_PX && now >= state.upwardLockUntil) {
     // Kullanıcı bilerek aşağı kaydırıp en alta ulaştıysa tekrar yapış
     state.atBottom = true;
   }

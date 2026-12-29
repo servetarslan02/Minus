@@ -85,7 +85,7 @@ impl EngineRouter {
                 return Some(ep.clone());
             }
         }
-        self.endpoints.first().cloned()
+        None
     }
 
     pub fn route(&self, paths: &AppPaths, task: TaskClass) -> Option<RouteDecision> {

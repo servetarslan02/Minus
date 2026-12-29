@@ -123,7 +123,12 @@ impl CharacterStore {
                  ON CONFLICT(name) DO UPDATE SET system_prompt = excluded.system_prompt, first_message = excluded.first_message, tags = excluded.tags",
                 params![name, system_prompt, first_message, tags],
             )?;
-            Ok(conn.last_insert_rowid())
+            let id: i64 = conn.query_row(
+                "SELECT id FROM characters WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )?;
+            Ok(id)
         })
     }
 

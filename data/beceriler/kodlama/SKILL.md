@@ -9,7 +9,7 @@ metadata:
 
 ## 1. Anla
 - Proje kokunde `AGENTS.md`, `README.md`, paket dosyasini (`package.json`, `pyproject.toml`, `go.mod`, `*.csproj` vb.) oku: dil, calistirma ve test komutlari.
-- `git status --short` ve `git log --oneline -10` (shell) ile mevcut durumu gor. Kullanicinin kaydedilmemis degisiklikleri varsa onlari bozma.
+- `git status --short` ve `git log --oneline -10` (`powershell`) ile mevcut durumu gor. Kullanicinin kaydedilmemis degisiklikleri varsa onlari bozma.
 - Degistirecegin kodu ve onu cagiran yerleri `search_files` ile bul ve `read_file` ile OKU; tahminle kod yazma.
 - Cok dosyali buyuk kod tabanlarinda sembol tanimi, referans agaci veya guvenli yeniden adlandirma gerekiyorsa `call_expert_tool` uzerinden `serena` MCP sunucusunu (`initial_instructions` / `serena_repl`) kullanabilirsin.
 

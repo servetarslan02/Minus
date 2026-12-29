@@ -197,8 +197,34 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     };
     let model_backend = if strata_up { "strata" } else { "llama" };
 
+    let active_strata_info = get_active_strata_info(&state);
+    let strata_active_cfg = active_strata_info
+        .as_ref()
+        .and_then(|v| v.get("config_path").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let strata_active_id = active_strata_info
+        .as_ref()
+        .and_then(|v| v.get("model_id").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let strata_active_name = active_strata_info
+        .as_ref()
+        .and_then(|v| v.get("shape_title").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+
     let active_cloud = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir);
-    let active_model_disp = active_cloud.as_ref().map(|c| c.resolved_model()).unwrap_or(model);
+    let active_model_disp = active_cloud
+        .as_ref()
+        .map(|c| c.resolved_model())
+        .unwrap_or_else(|| {
+            if (strata_up || strata_starting) && !strata_active_id.is_empty() {
+                strata_active_id.clone()
+            } else {
+                model
+            }
+        });
     let active_ctx_disp = active_cloud.as_ref().map(|c| c.context_size).unwrap_or(ctx);
 
     Json(json!({
@@ -220,6 +246,9 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
                 "port": state.paths.strata_port,
                 "managed_by_minus": strata_managed,
                 "installed": find_strata_runtime().is_some(),
+                "active_config_path": strata_active_cfg,
+                "active_model_id": strata_active_id,
+                "active_model_name": strata_active_name,
                 "live": strata_live_val,
                 "log_tail": strata_log_tail
             },

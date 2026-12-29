@@ -433,10 +433,11 @@ test("computeContextRingState uses exact Strata context_fill during live reading
   assert.equal(r2.pct, 23);
   assert.equal(r2.strataAnswer, 1000);
 
-  // 3) motor yeniden başlatıldığında idle -> 0'a inebilmeli (eski 61k'da takılı kalmamalı)
+  // 3) boşta (idle) iken Strata 0 veya başka bir oturumun değerini dönse bile kayıtlı sessionCtx korunmalı
   const r3 = computeContextRingState({
     streaming: false,
     sessionCtx: 61000,
+    maxCtx: 262144,
     slots: {
       phase: "idle",
       context_fill: {
@@ -452,6 +453,29 @@ test("computeContextRingState uses exact Strata context_fill during live reading
       },
     },
   });
-  assert.equal(r3.totalUsed, 0);
-  assert.equal(r3.pct, 0);
+  assert.equal(r3.totalUsed, 61000);
+  assert.equal(r3.pct, 23);
+  assert.equal(Boolean(r3.isStrataExact), false);
+
+  // 4) boşta iken başka bir sohbetten kalan Strata değeri (29000) kayıtlı oturum değerini (5000) ezmemeli
+  const r4 = computeContextRingState({
+    streaming: false,
+    sessionCtx: 5000,
+    maxCtx: 262144,
+    slots: {
+      phase: "idle",
+      context_fill: {
+        source: "strata-metrics",
+        state: "idle",
+        max_context: 262144,
+        used: 29000,
+        pct: 11,
+        cached: 29000,
+        reading: 0,
+        answer: 0,
+        free: 233144,
+      },
+    },
+  });
+  assert.equal(r4.totalUsed, 5000);
 });

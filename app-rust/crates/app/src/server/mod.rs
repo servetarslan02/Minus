@@ -16,13 +16,18 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use minus_agent::{
     adopt_strata_model_profile, apply_strata_update, check_strata_updates,
+    get_strata_update_progress,
     clear_old_tool_results, delete_strata_profile, dynamic_offload_limits,
     estimate_messages_tokens, estimate_tokens,
-    extract_healed_tool_calls, find_strata_config_for_model, find_strata_runtime,
-    generate_summary_via_llm, get_io_guard_status, hard_clamp_context, heal_tool_arguments,
-    is_context_overflow_error, is_read_only_tool, is_strata_managed_by_minus,
-    list_strata_native_configs, load_instruction_files, needs_compaction,
-    offload_large_tool_output, pipe_job_response, rollback_strata_engine,
+    extract_healed_tool_calls, find_strata_config_for_folder, find_strata_config_for_model,
+    find_strata_runtime, generate_summary_via_llm_with_budget,
+    get_active_strata_info, get_io_guard_status, get_strata_api_key,
+    hard_clamp_context, heal_tool_arguments, build_compaction_summary,
+    is_compaction_summary_text, is_context_overflow_error, is_read_only_tool,
+    is_strata_managed_by_minus, is_strata_url,
+    list_strata_native_configs, load_instruction_files, needs_compaction_at,
+    offload_large_tool_output, pipe_job_response, recommended_compaction_transcript_chars,
+    rollback_strata_engine,
     scan_strata_model_path, send_llama_chat_stream, start_agent_api, start_llama_server,
     start_strata_server, stop_agent_api, stop_llama_server, stop_strata_server, trim_head_tail,
     update_io_guard_config, update_strata_native_config, AppState, GenerationRunStore,
@@ -38,16 +43,16 @@ use minus_scheduler::tick_due_tasks;
 use minus_mcp_server::McpRegistryStore;
 use minus_core::{
     find_available_port, find_blocking_pid_windows, now_ms, parse_ini_sections, port_open,
-    read_active_model_from_yaml, safe_resolve_under, write_ini_sections, AppPaths, PidLock,
-    ProcessSupervisor,
+    read_active_model_from_yaml, read_compaction_threshold_from_yaml, safe_resolve_under,
+    write_ini_sections, AppPaths, PidLock, ProcessSupervisor,
 };
 use minus_memory::{
-    add_memory, add_memory_scoped, backup_memory_db, build_auto_context, build_prompt_context,
+    add_memory_scoped, backup_memory_db, build_auto_context, build_prompt_context,
     build_prompt_context_hybrid, build_session_start_context, build_skill_catalog,
     clean_old_images, delete_memory, delete_skill, list_memories, list_memories_scoped, list_notes, list_skills,
     load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
-    retention_clean_sessions, resolve_skill_mentions, save_global_summary, save_note, save_skill,
-    save_web_metrics, supersede_memory, upsert_memory_edge, with_db_write,
+    record_memory_episode, retention_clean_sessions, resolve_skill_mentions, save_global_summary, save_note, save_skill,
+    save_web_metrics, search_notes, search_sessions_history, supersede_memory, upsert_memory_edge, with_db_write,
 };
 use minus_tools::{
     audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client,
@@ -95,6 +100,7 @@ mod sessions_ops;
 mod slots;
 mod status;
 mod tools_cache_api;
+pub(crate) use tools_cache_api::invalidate_memory_tool_caches;
 mod tools_dispatch;
 
 use agent_mcp_bridge::*;
@@ -364,6 +370,9 @@ pub fn start_backend_thread() -> String {
                 });
             }
 
+            // İlk açılışta biten Kaggle GPU işlerini başlatıldığı sohbette modele tek seferlik bildir
+            spawn_kaggle_startup_notifier(state.clone());
+
             // Arka plan cron + otomatik disk/WAL/log/temp bakım döngüsü
             {
                 let cron_paths = state.paths.clone();
@@ -381,11 +390,11 @@ pub fn start_backend_thread() -> String {
                     interval.tick().await;
                     loop {
                         interval.tick().await;
-                        tick_count += 1;
                         let adm = crate::v4::engine::global_admission().clone();
                         if adm.should_preempt_low() {
                             continue;
                         }
+                        tick_count += 1;
                         let _permit = adm.acquire_low().await;
                         let dir = cron_data_dir.clone();
                         let m_paths = cron_paths.clone();
@@ -467,11 +476,18 @@ pub fn start_backend_thread() -> String {
                 });
             }
             let _ = tx.send(format!("http://127.0.0.1:{port}/"));
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
     });
     rx.recv().expect("Backend baslatilamadi")
 }
+
+#[cfg(test)]
+use minus_agent::generate_summary_via_llm_with_auth;
 
 #[cfg(test)]
 mod tests;

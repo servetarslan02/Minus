@@ -164,7 +164,7 @@ export function useAppTelemetry({
         }
         const strataExactUsed =
           d.context_fill?.source === "strata-metrics" ? Number(d.context_fill.used || 0) : null;
-        if (strataExactUsed !== null && sidNow && (streamingRef.current || d.is_processing)) {
+        if (strataExactUsed !== null && sidNow && streamingRef.current) {
           setSessionCtxById((prev) =>
             prev[sidNow] === strataExactUsed ? prev : { ...prev, [sidNow]: strataExactUsed }
           );
@@ -375,7 +375,7 @@ export function useAppTelemetry({
     loadSessions("");
     const iv = setInterval(() => {
       if (!document.hidden) refreshStatus();
-    }, 6000);
+    }, 1500);
     const onVis = () => {
       if (!document.hidden) refreshStatus();
     };

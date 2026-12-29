@@ -2,9 +2,9 @@
 name: guvenlik-kontrolu
 description: Guvenlik denetimi - Defender, guvenlik duvari, Windows Update, acilis ogeleri, supheli surecler, portlar.
 context: fork
-allowed-tools: shell
+allowed-tools: powershell
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Guvenlik denetimi (sadece okuma)
@@ -17,18 +17,25 @@ Hicbir ayari degistirme; yalnizca raporla ve oner.
    Get-MpThreatDetection | Select-Object -First 10 InitialDetectionTime,ThreatID,ActionSuccess
    ```
 2. Guvenlik duvari: `Get-NetFirewallProfile | Select-Object Name,Enabled`
-3. Bekleyen guncellemeler:
+3. Bekleyen guncellemeler (yavas olabilir; timeout 60s):
    ```powershell
-   $s=New-Object -ComObject Microsoft.Update.Session; $r=$s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0'); $r.Updates | Select-Object Title
+   try {
+     $s = New-Object -ComObject Microsoft.Update.Session
+     $r = $s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
+     $r.Updates | Select-Object Title
+   } catch { "Windows Update sorgusu atlandi: $($_.Exception.Message)" }
    ```
 4. Acilis ogeleri ve zamanlanmis gorevler (Microsoft disi):
    ```powershell
    Get-CimInstance Win32_StartupCommand | Select-Object Name,Command,Location
    Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' } | Select-Object TaskName,TaskPath,State
    ```
-5. Imzasiz calisan surecler (ilk 20):
+5. Imzasiz calisan surecler (benzersiz exe yolu basina bir kez, ilk 20):
    ```powershell
-   Get-Process | Where-Object Path | ForEach-Object { $s=Get-AuthenticodeSignature $_.Path; if($s.Status -ne 'Valid'){ [pscustomobject]@{Ad=$_.Name;Yol=$_.Path;Imza=$s.Status} } } | Select-Object -First 20
+   Get-Process | Where-Object Path | Select-Object -Unique Name,Path | ForEach-Object {
+     $s = Get-AuthenticodeSignature -LiteralPath $_.Path -ErrorAction SilentlyContinue
+     if ($s -and $s.Status -ne 'Valid') { [pscustomobject]@{Ad=$_.Name;Yol=$_.Path;Imza=$s.Status} }
+   } | Select-Object -First 20
    ```
 6. Dinleyen portlar: `Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess -First 30`
 

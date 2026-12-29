@@ -5,8 +5,18 @@ pub(super) async fn api_memory_list(
 ) -> Json<Value> {
     let search = q.get("q").cloned().unwrap_or_default();
     let cat = q.get("category").cloned().unwrap_or_default();
+    let workspace = q.get("workspace").cloned().unwrap_or_default();
+    let raw_limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(200);
+    let limit = if raw_limit == 0 { 0 } else { raw_limit.clamp(1, 500) };
     let res = tokio::task::spawn_blocking(move || {
-    let items = list_memories(&state.paths.memory_db, &search, &cat, 200);
+    let items = if limit == 0 {
+        Vec::new()
+    } else {
+        list_memories_scoped(&state.paths.memory_db, &search, &cat, &workspace, limit)
+    };
 
     let mut memory_items_count: i64 = items.len() as i64;
     let mut episodes_count: i64 = 0;
@@ -56,9 +66,20 @@ pub(super) async fn api_memory_list(
                 if let Ok(c) = conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get::<_, i64>(0)) {
                     episodes_count = c;
                 }
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT id, COALESCE(title, ''), COALESCE(summary, ''), COALESCE(event_date, ''), COALESCE(created_at, '') FROM episodes ORDER BY id DESC LIMIT 100",
-                ) {
+                let ep_cols: Vec<String> = conn
+                    .prepare("PRAGMA table_info(episodes)")
+                    .ok()
+                    .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).ok().map(|rs| rs.flatten().collect()))
+                    .unwrap_or_default();
+                let ev_expr = if ep_cols.iter().any(|c| c == "event_date") {
+                    "COALESCE(event_date, '')"
+                } else {
+                    "''"
+                };
+                let ep_sql = format!(
+                    "SELECT id, COALESCE(title, ''), COALESCE(summary, ''), {ev_expr}, COALESCE(created_at, '') FROM episodes ORDER BY id DESC LIMIT 100"
+                );
+                if let Ok(mut stmt) = conn.prepare(&ep_sql) {
                     if let Ok(rows) = stmt.query_map([], |r| {
                         Ok(json!({
                             "id": r.get::<_, i64>(0).unwrap_or(0),
@@ -99,11 +120,16 @@ pub(super) async fn api_memory_list(
                 let sz_mb = meta
                     .as_ref()
                     .map(|m| {
-                        if m.is_file() {
-                            ((m.len() as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0
+                        let bytes = if m.is_file() {
+                            m.len()
+                        } else if m.is_dir() {
+                            fs::metadata(ent.path().join("minus-memory.db"))
+                                .map(|bm| bm.len())
+                                .unwrap_or(0)
                         } else {
-                            0.0
-                        }
+                            0
+                        };
+                        ((bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0
                     })
                     .unwrap_or(0.0);
                 let modified = meta
@@ -151,15 +177,27 @@ pub(super) async fn api_memory_add(
 ) -> Response {
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
     if content.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "İçerik boş" }))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "İçerik boş" }))).into_response();
     }
-    let category = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
+    let raw_cat = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel").trim();
+    let category = if raw_cat.is_empty() { "genel" } else { raw_cat };
     let keywords = body.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
-    let importance = body.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.8);
+    let raw_imp = body.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.8);
+    let importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.8 };
     let workspace = body.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
     match add_memory_scoped(&state.paths.memory_db, content, category, keywords, importance, workspace) {
-        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Ok(id) => {
+            tools_cache_api::invalidate_memory_tool_caches(&state);
+            crate::v4::extras::spawn_memory_embedding_for_id(
+                state.http.clone(),
+                state.paths.data_dir.clone(),
+                state.paths.memory_db.clone(),
+                id,
+                content.to_string(),
+            );
+            Json(json!({ "ok": true, "id": id })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
@@ -168,7 +206,12 @@ pub(super) async fn api_memory_del(
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     match delete_memory(&state.paths.memory_db, id) {
-        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Ok(deleted) => {
+            if deleted > 0 {
+                tools_cache_api::invalidate_memory_tool_caches(&state);
+            }
+            Json(json!({ "ok": true, "deleted": deleted })).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
@@ -178,19 +221,25 @@ pub(super) async fn api_memory_context(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
-    let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+    let raw_limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(5);
+    if raw_limit == 0 {
+        return Json(json!({ "ok": true, "items": [], "count": 0 }));
+    }
+    let limit = raw_limit.clamp(1, 50) as usize;
     let items = build_auto_context(&state.paths.memory_db, query, limit);
     Json(json!({ "ok": true, "items": items, "count": items.len() }))
 }
 
 pub(super) async fn api_memory_backup(State(state): State<Arc<AppState>>) -> Response {
-    let backup_dir = state
-        .paths
-        .memory_db
+    let db_path = state.paths.memory_db.clone();
+    let backup_dir = db_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("yedekler");
-    match backup_memory_db(&state.paths.memory_db, &backup_dir) {
+    let res = tokio::task::spawn_blocking(move || backup_memory_db(&db_path, &backup_dir))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(path) => Json(json!({ "ok": true, "path": path })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
@@ -200,9 +249,13 @@ pub(super) async fn api_memory_prune(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let max_age_days = body.get("max_age_days").and_then(|v| v.as_i64()).unwrap_or(30);
-    let max_importance = body.get("max_importance").and_then(|v| v.as_f64()).unwrap_or(0.4);
+    let max_age_days = body.get("max_age_days").and_then(|v| v.as_i64()).unwrap_or(30).max(0);
+    let raw_imp = body.get("max_importance").and_then(|v| v.as_f64()).unwrap_or(0.4);
+    let max_importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.4 };
     let deleted = prune_old_memories(&state.paths.memory_db, max_age_days, max_importance);
+    if deleted > 0 {
+        tools_cache_api::invalidate_memory_tool_caches(&state);
+    }
     Json(json!({ "ok": true, "deleted": deleted, "max_age_days": max_age_days, "max_importance": max_importance }))
 }
 
@@ -216,8 +269,29 @@ pub(super) async fn api_memory_prompt_hook(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-    let context = build_prompt_context(&state.paths.memory_db, prompt);
-    Json(json!({ "ok": true, "context": context }))
+    let use_hybrid = body.get("hybrid").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (context, used_embedding) = if use_hybrid && prompt.trim().chars().count() >= 12 {
+        let safe_prompt = truncate_utf8_chars(&minus_browser::redact_sensitive_text(prompt), 2000);
+        let q_emb: Option<Vec<f32>> = if safe_prompt.trim().is_empty() {
+            None
+        } else {
+            tokio::time::timeout(
+                Duration::from_millis(2500),
+                fetch_embeddings_smart(&state.http, &state.paths.data_dir, &[safe_prompt]),
+            )
+            .await
+            .ok()
+            .and_then(|(mut vecs, _)| vecs.as_mut().and_then(|v| v.pop()))
+        };
+        let has_emb = q_emb.is_some();
+        (
+            build_prompt_context_hybrid(&state.paths.memory_db, prompt, q_emb.as_deref()),
+            has_emb,
+        )
+    } else {
+        (build_prompt_context(&state.paths.memory_db, prompt), false)
+    };
+    Json(json!({ "ok": true, "context": context, "used_embedding": used_embedding }))
 }
 
 pub(super) async fn api_sessions_retention(
@@ -253,25 +327,91 @@ pub(super) async fn api_sessions_clean_images(
     ))
 }
 
+static COMPACT_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+
+pub(super) fn is_session_compacting(sid: &str) -> bool {
+    let Some(lock) = COMPACT_IN_FLIGHT.get() else {
+        return false;
+    };
+    lock.lock().unwrap_or_else(|e| e.into_inner()).contains(sid)
+}
+
+struct CompactSessionGuard {
+    sid: String,
+}
+
+impl CompactSessionGuard {
+    fn try_acquire(sid: &str) -> Option<Self> {
+        let lock = COMPACT_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.insert(sid.to_string()) {
+            Some(Self { sid: sid.to_string() })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for CompactSessionGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = COMPACT_IN_FLIGHT.get() {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(&self.sid);
+        }
+    }
+}
+
 pub(super) async fn api_compact_session(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> Json<Value> {
+    {
+        let map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = map.get(&sid) {
+            let running = !job.inner.lock().unwrap_or_else(|e| e.into_inner()).done;
+            if running {
+                return Json(json!({
+                    "ok": false,
+                    "compacted": false,
+                    "error": "Oturumda aktif akış varken bağlam sıkıştırılamaz."
+                }));
+            }
+        }
+    }
+    let Some(_compact_guard) = CompactSessionGuard::try_acquire(&sid) else {
+        return Json(json!({
+            "ok": false,
+            "compacted": false,
+            "error": "Bu oturum için sıkıştırma zaten devam ediyor."
+        }));
+    };
     chat::invalidate_session_prefix_cache(&sid);
-    let keep_recent = body
+    let raw_keep_recent = body
         .as_ref()
         .and_then(|b| b.get("keep_recent"))
         .and_then(|v| v.as_u64())
-        .unwrap_or(6) as usize;
+        .unwrap_or(6);
+    if raw_keep_recent == 0 {
+        return Json(json!({
+            "ok": true,
+            "compacted": false,
+            "reason": "keep_recent en az 1 olmalıdır."
+        }));
+    }
+    let keep_recent = raw_keep_recent.clamp(1, 100) as usize;
     let max_chars = body
         .as_ref()
         .and_then(|b| b.get("max_chars"))
         .and_then(|v| v.as_u64())
-        .unwrap_or(2200) as usize;
+        .unwrap_or(6000)
+        .clamp(1200, 12000) as usize;
 
     if !state.paths.session_db.exists() {
         return Json(json!({ "ok": false, "compacted": false, "error": "session.db bulunamadı." }));
+    }
+    if !session_exists_in_db(&state.paths.session_db, &sid) {
+        return Json(json!({ "ok": false, "compacted": false, "error": "Oturum bulunamadı." }));
     }
 
     let rows: Vec<(i64, String)> = {
@@ -317,33 +457,105 @@ pub(super) async fn api_compact_session(
     let first_kept_pos = rows[kept_start_idx].0;
     let preserved_user_pos = preserved_user_idx.map(|i| rows[i].0);
 
+    // Tüm rolleri (`user`, `assistant` + `tool_calls`, `tool`) koru; böylece özetleyici
+    // hangi araçların çalıştırıldığını, hangi dosyaların okunduğunu/yazıldığını tam görür.
     let mut older_msgs: Vec<Value> = Vec::new();
     for &idx in &older_indices {
         if let Ok(v) = serde_json::from_str::<Value>(&rows[idx].1) {
             let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
             let content = extract_message_content_text(&v);
-            if (role == "user" || role == "assistant") && !content.trim().is_empty() {
-                older_msgs.push(json!({ "role": role, "content": content }));
+            match role {
+                "user" => {
+                    if !content.trim().is_empty() {
+                        older_msgs.push(json!({ "role": "user", "content": content }));
+                    }
+                }
+                "assistant" => {
+                    let tcs = v.get("tool_calls").and_then(|x| x.as_array()).filter(|a| !a.is_empty());
+                    if tcs.is_some() || !content.trim().is_empty() {
+                        let mut m = json!({ "role": "assistant", "content": content });
+                        if let Some(arr) = tcs {
+                            m["tool_calls"] = Value::Array(arr.clone());
+                        }
+                        older_msgs.push(m);
+                    }
+                }
+                "tool" => {
+                    if !content.trim().is_empty() {
+                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
+                        older_msgs.push(json!({ "role": "tool", "name": name, "content": content }));
+                    }
+                }
+                _ => {}
             }
         }
     }
+    if older_msgs.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "compacted": false,
+            "reason": "Özetlenecek anlamlı eski mesaj bulunamadı."
+        }));
+    }
+    // Oturumun aktif ajan planı (`session-todos`) varsa özetleyiciye ekle ki tamamlanan/kalan adımlar kaybolmasın.
+    let todos_path = session_todos_path(&state, Some(&sid));
+    let todo_items = todos::load_todos(&todos_path);
+    if !todo_items.is_empty() {
+        let lines: Vec<String> = todo_items
+            .iter()
+            .take(20)
+            .map(|it| {
+                format!(
+                    "- [{}] ({}) {}",
+                    it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                    it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
+                    it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            })
+            .collect();
+        older_msgs.push(json!({
+            "role": "assistant",
+            "content": format!("[AKTİF AJAN PLANI DURUMU]\n{}", lines.join("\n"))
+        }));
+    }
 
-    let llm_base = if port_open(state.paths.strata_port) {
+    let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir);
+    let llm_base = if let Some(ref cp) = cloud_provider {
+        cp.resolved_base_url()
+    } else if port_open(state.paths.strata_port) {
         state.paths.strata_base()
     } else {
         format!("http://127.0.0.1:{}", state.paths.llama_port)
     };
-    let (active_model, agent_name, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
-    let model_opt = body
-        .as_ref()
-        .and_then(|b| b.get("model"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| if active_model.is_empty() { None } else { Some(active_model.clone()) });
+    let (active_model, agent_name, yaml_ctx) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let ctx_size = if let Some(ref cp) = cloud_provider {
+        cp.context_size.max(8192)
+    } else {
+        yaml_ctx
+    };
+    let model_opt = if let Some(ref cp) = cloud_provider {
+        Some(cp.resolved_model())
+    } else {
+        body.as_ref()
+            .and_then(|b| b.get("model"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if active_model.is_empty() { None } else { Some(active_model.clone()) })
+    };
+    let cloud_key = cloud_provider.as_ref().map(|c| c.api_key.as_str());
+    let transcript_budget = recommended_compaction_transcript_chars(ctx_size);
 
-    let (summary, source) =
-        generate_summary_via_llm(&state.http, &llm_base, model_opt.as_deref(), &older_msgs, max_chars).await;
+    let (summary, source) = generate_summary_via_llm_with_budget(
+        &state.http,
+        &llm_base,
+        cloud_key,
+        model_opt.as_deref(),
+        &older_msgs,
+        max_chars,
+        transcript_budget,
+    )
+    .await;
     let summary_text = format!("[Bağlam Sıkıştırma Özeti]\n\n{summary}");
     let summary_msg = json!({ "role": "assistant", "content": summary_text });
     let est_tok = estimate_tokens(&summary_text);
@@ -360,6 +572,7 @@ pub(super) async fn api_compact_session(
     let (new_context_len, token_source) = match measure_messages_tokens_via_llm(
         &state.http,
         &llm_base,
+        cloud_key,
         model_opt.as_deref(),
         &measure_msgs,
     )
@@ -367,25 +580,15 @@ pub(super) async fn api_compact_session(
     {
         Some(real_tok) => (
             real_tok,
-            if port_open(state.paths.strata_port) {
+            if cloud_provider.is_some() {
+                "cloud"
+            } else if port_open(state.paths.strata_port) {
                 "strata"
             } else {
                 "llama"
             },
         ),
-        None => {
-            let kept_tokens: usize = rows[kept_start_idx..]
-                .iter()
-                .chain(preserved_user_idx.map(|i| &rows[i]))
-                .map(|(_, raw)| {
-                    serde_json::from_str::<Value>(raw)
-                        .ok()
-                        .map(|v| estimate_tokens(&extract_message_content_text(&v)) + 8)
-                        .unwrap_or(0)
-                })
-                .sum();
-            ((est_tok + kept_tokens + 8) as u64, "estimate")
-        }
+        None => (estimate_messages_tokens(&measure_msgs).max(1) as u64, "estimate"),
     };
 
     let write_res = apply_compacted_summary_tx(
@@ -399,8 +602,36 @@ pub(super) async fn api_compact_session(
         preserved_user_pos,
     );
 
+    let mut episode_id: Option<i64> = None;
     if write_res.is_ok() {
-        persist_session_context_len(&state, &sid, new_context_len);
+        // Yazım sonrası canlı KV-cache önekini tekrar temizle ki sonraki tur yeni özetle başlasın.
+        chat::invalidate_session_prefix_cache(&sid);
+        align_web_metrics_after_compact(&state, &sid, &rows[kept_start_idx..], Some(new_context_len));
+        episode_id = record_memory_episode(
+            &state.paths.memory_db,
+            &sid,
+            &format!("Oturum Sıkıştırma: {sid}"),
+            &summary,
+        )
+        .ok();
+        let compact_user_transcript: String = older_msgs
+            .iter()
+            .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+            .filter_map(|m| m.get("content").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extract_input = if compact_user_transcript.chars().count() >= 25 {
+            compact_user_transcript
+        } else {
+            summary.clone()
+        };
+        crate::v4::extras::spawn_background_memory_extraction(
+            state.http.clone(),
+            state.paths.data_dir.clone(),
+            state.paths.memory_db.clone(),
+            extract_input,
+            summary.clone(),
+        );
     }
 
     match write_res {
@@ -413,15 +644,129 @@ pub(super) async fn api_compact_session(
             "summary": summary,
             "summary_tokens": est_tok,
             "new_context_len": new_context_len,
-            "token_source": token_source
+            "token_source": token_source,
+            "episode_id": episode_id
         })),
         Err(e) => Json(json!({ "ok": false, "compacted": false, "error": e })),
     }
 }
 
+pub(super) async fn api_notes_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let query = q.get("q").or_else(|| q.get("query")).map(|s| s.as_str()).unwrap_or("");
+    let raw_limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(15);
+    if raw_limit == 0 {
+        return Json(json!({ "ok": true, "count": 0, "items": [] }));
+    }
+    let limit = raw_limit.clamp(1, 50);
+    let items = search_notes(&state.paths.notes_dir, query, limit);
+    Json(json!({ "ok": true, "count": items.len(), "items": items }))
+}
+
+pub(super) async fn api_sessions_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let query = q.get("q").or_else(|| q.get("query")).map(|s| s.as_str()).unwrap_or("");
+    let raw_limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(15);
+    if raw_limit == 0 {
+        return Json(json!({ "ok": true, "count": 0, "items": [] }));
+    }
+    let limit = raw_limit.clamp(1, 50);
+    let items = search_sessions_history(&state.paths.session_db, query, limit);
+    Json(json!({ "ok": true, "count": items.len(), "items": items }))
+}
+
+fn align_web_metrics_after_compact(
+    state: &AppState,
+    sid: &str,
+    kept_rows: &[(i64, String)],
+    new_context_len: Option<u64>,
+) {
+    let mut kept_asst_turns = 0usize;
+    let mut in_asst = false;
+    for (_, raw) in kept_rows {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            match v.get("role").and_then(|x| x.as_str()) {
+                Some("user") => in_asst = false,
+                Some("assistant") => {
+                    if !in_asst {
+                        kept_asst_turns += 1;
+                        in_asst = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let kept_starts_with_user = kept_rows
+        .first()
+        .map(|(_, r)| is_user_message_json(r))
+        .unwrap_or(false);
+    let summary_is_standalone_turn = kept_starts_with_user || kept_asst_turns == 0;
+    let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load_web_metrics(&state.paths.web_metrics_json);
+    let entry = all
+        .entry(sid.to_string())
+        .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
+    if let Some(obj) = entry.as_object_mut() {
+        let prev_turns = obj
+            .get("turns")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let tail_start = prev_turns.len().saturating_sub(kept_asst_turns);
+        let mut aligned = Vec::with_capacity(kept_asst_turns + usize::from(summary_is_standalone_turn));
+        if summary_is_standalone_turn {
+            aligned.push(json!({}));
+        }
+        aligned.extend(prev_turns.into_iter().skip(tail_start));
+        obj.insert("turns".into(), Value::Array(aligned));
+        if let Some(ctx_len) = new_context_len {
+            obj.insert("context_len".into(), json!(ctx_len as i64));
+        }
+        obj.insert("updated_at_ms".into(), json!(now_ms()));
+    }
+    save_web_metrics(&state.paths.web_metrics_json, &all);
+}
+
 /// Otomatik Kademe-2 sıkıştırmasını `session.db` içine kalıcı olarak yazar;
 /// böylece sonraki turlarda eski şişkin mesajlar geri yüklenmez ve KV-cache korunur.
+#[cfg(test)]
 pub(super) fn persist_compacted_summary_to_db(
+    session_db: &Path,
+    sid: &str,
+    agent_name: &str,
+    active_model: &str,
+    keep_recent: usize,
+    summary: &str,
+) -> Result<usize, String> {
+    persist_compacted_summary_inner(None, session_db, sid, agent_name, active_model, keep_recent, summary)
+}
+
+pub(super) fn persist_compacted_summary_with_state(
+    state: &AppState,
+    sid: &str,
+    agent_name: &str,
+    active_model: &str,
+    keep_recent: usize,
+    summary: &str,
+) -> Result<usize, String> {
+    persist_compacted_summary_inner(
+        Some(state),
+        &state.paths.session_db,
+        sid,
+        agent_name,
+        active_model,
+        keep_recent,
+        summary,
+    )
+}
+
+fn persist_compacted_summary_inner(
+    state_opt: Option<&AppState>,
     session_db: &Path,
     sid: &str,
     agent_name: &str,
@@ -432,6 +777,9 @@ pub(super) fn persist_compacted_summary_to_db(
     if !session_db.exists() || summary.trim().is_empty() {
         return Ok(0);
     }
+    let Some(_compact_guard) = CompactSessionGuard::try_acquire(sid) else {
+        return Ok(0);
+    };
     let rows: Vec<(i64, String)> = {
         let conn = open_sqlite_ro(session_db).map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -470,6 +818,23 @@ pub(super) fn persist_compacted_summary_to_db(
         first_kept_pos,
         preserved_user_pos,
     )?;
+    chat::invalidate_session_prefix_cache(sid);
+    if let Some(st) = state_opt {
+        align_web_metrics_after_compact(st, sid, &rows[kept_start_idx..], None);
+        let _ = record_memory_episode(
+            &st.paths.memory_db,
+            sid,
+            &format!("Otomatik Sıkıştırma: {sid}"),
+            summary,
+        );
+        crate::v4::extras::spawn_background_memory_extraction(
+            st.http.clone(),
+            st.paths.data_dir.clone(),
+            st.paths.memory_db.clone(),
+            summary.to_string(),
+            summary.to_string(),
+        );
+    }
     Ok(removed_count)
 }
 
@@ -482,27 +847,60 @@ pub(super) async fn api_sessions_compact_preview(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    if messages.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "summary": "",
+            "source": "empty",
+            "estimated_tokens": 0,
+            "token_source": "estimate"
+        }));
+    }
     let max_chars = body
         .get("max_chars")
         .and_then(|v| v.as_u64())
-        .unwrap_or(1800) as usize;
-    let llm_base = if port_open(state.paths.strata_port) {
+        .unwrap_or(1800)
+        .clamp(200, 12000) as usize;
+    let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir);
+    let llm_base = if let Some(ref cp) = cloud_provider {
+        cp.resolved_base_url()
+    } else if port_open(state.paths.strata_port) {
         state.paths.strata_base()
     } else {
         format!("http://127.0.0.1:{}", state.paths.llama_port)
     };
-    let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
-    let model_opt = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| if active_model.is_empty() { None } else { Some(active_model) });
-    let (summary, source) = generate_summary_via_llm(&state.http, &llm_base, model_opt.as_deref(), &messages, max_chars).await;
+    let (active_model, _, yaml_ctx) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let ctx_size = if let Some(ref cp) = cloud_provider {
+        cp.context_size.max(8192)
+    } else {
+        yaml_ctx
+    };
+    let model_opt = if let Some(ref cp) = cloud_provider {
+        Some(cp.resolved_model())
+    } else {
+        body.get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if active_model.is_empty() { None } else { Some(active_model) })
+    };
+    let cloud_key = cloud_provider.as_ref().map(|c| c.api_key.as_str());
+    let transcript_budget = recommended_compaction_transcript_chars(ctx_size);
+    let (summary, source) = generate_summary_via_llm_with_budget(
+        &state.http,
+        &llm_base,
+        cloud_key,
+        model_opt.as_deref(),
+        &messages,
+        max_chars,
+        transcript_budget,
+    )
+    .await;
     let preview_msgs = [json!({ "role": "assistant", "content": &summary })];
     let (tok_count, token_source) = match measure_messages_tokens_via_llm(
         &state.http,
         &llm_base,
+        cloud_key,
         model_opt.as_deref(),
         &preview_msgs,
     )
@@ -510,7 +908,9 @@ pub(super) async fn api_sessions_compact_preview(
     {
         Some(real_tok) => (
             real_tok,
-            if port_open(state.paths.strata_port) {
+            if cloud_provider.is_some() {
+                "cloud"
+            } else if port_open(state.paths.strata_port) {
                 "strata"
             } else {
                 "llama"
@@ -573,6 +973,7 @@ fn build_measure_messages(rows: &[&(i64, String)]) -> Vec<Value> {
 async fn measure_messages_tokens_via_llm(
     http: &reqwest::Client,
     llm_base: &str,
+    api_key: Option<&str>,
     model_opt: Option<&str>,
     messages: &[Value],
 ) -> Option<u64> {
@@ -583,19 +984,30 @@ async fn measure_messages_tokens_via_llm(
         "messages": messages,
         "max_tokens": 1,
         "stream": false,
-        "temperature": 0.0
+        "temperature": 0.0,
+        "reasoning_effort": "none",
+        "chat_template_kwargs": { "enable_thinking": false }
     });
     if let Some(m) = model_opt.filter(|s| !s.trim().is_empty()) {
         payload["model"] = json!(m);
     }
-    let url = format!("{}/v1/chat/completions", llm_base.trim_end_matches('/'));
-    let resp = http
+    let base = llm_base.trim_end_matches('/');
+    if is_strata_url(base) {
+        payload["cache_prompt"] = json!(true);
+    }
+    let url = format!("{base}/v1/chat/completions");
+    let mut req = http
         .post(&url)
         .json(&payload)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(key);
+    } else if is_strata_url(base) {
+        if let Some(key) = get_strata_api_key() {
+            req = req.bearer_auth(key);
+        }
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -618,8 +1030,22 @@ fn is_user_message_json(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_tool_message_json(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("role").and_then(|x| x.as_str()).map(|r| r == "tool"))
+        .unwrap_or(false)
+}
+
+fn advance_past_orphan_tools(rows: &[(i64, String)], mut idx: usize) -> usize {
+    while idx < rows.len() && is_tool_message_json(&rows[idx].1) {
+        idx += 1;
+    }
+    idx
+}
+
 /// Sıkıştırma sınırını en yakın `user` mesajına hizalar; tek aktif kullanıcı turunda ise
-/// kullanıcı mesajını koruyup aradaki araç/asistan adımlarını sıkıştırır.
+/// kullanıcı mesajını koruyup aradaki araç/asistan adımlarını sıkıştırır (yetim `tool` bırakmaz).
 fn plan_compact_split(rows: &[(i64, String)], keep_recent: usize) -> Option<CompactPlan> {
     if rows.len() <= keep_recent || keep_recent == 0 {
         return None;
@@ -631,13 +1057,23 @@ fn plan_compact_split(rows: &[(i64, String)], keep_recent: usize) -> Option<Comp
         }
     }
     if let Some(prev_user) = (1..=target).rev().find(|&i| is_user_message_json(&rows[i].1)) {
+        let safe_target = advance_past_orphan_tools(rows, target);
+        if rows.len().saturating_sub(prev_user) > keep_recent.saturating_mul(2)
+            && safe_target > prev_user + 1
+            && safe_target < rows.len()
+        {
+            return Some(CompactPlan::PreserveUser {
+                user_idx: prev_user,
+                target: safe_target,
+            });
+        }
         if (0..prev_user).any(|j| is_user_message_json(&rows[j].1)) {
             return Some(CompactPlan::SplitAt(prev_user));
         }
-        if target > 1 || prev_user > 0 {
+        if safe_target > prev_user + 1 && safe_target < rows.len() {
             return Some(CompactPlan::PreserveUser {
                 user_idx: prev_user,
-                target,
+                target: safe_target,
             });
         }
         return None;
@@ -646,13 +1082,19 @@ fn plan_compact_split(rows: &[(i64, String)], keep_recent: usize) -> Option<Comp
         return Some(CompactPlan::SplitAt(next_user));
     }
     if is_user_message_json(&rows[0].1) {
-        return if target > 1 {
-            Some(CompactPlan::PreserveUser { user_idx: 0, target })
+        let safe_target = advance_past_orphan_tools(rows, target);
+        return if safe_target > 1 && safe_target < rows.len() {
+            Some(CompactPlan::PreserveUser { user_idx: 0, target: safe_target })
         } else {
             None
         };
     }
-    Some(CompactPlan::SplitAt(target))
+    let safe_target = advance_past_orphan_tools(rows, target);
+    if safe_target < rows.len() {
+        Some(CompactPlan::SplitAt(safe_target))
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -666,8 +1108,41 @@ fn apply_compacted_summary_tx(
     first_kept_pos: i64,
     preserved_user_pos: Option<i64>,
 ) -> Result<(), String> {
+    if let Some(u_pos) = preserved_user_pos {
+        if first_kept_pos <= u_pos {
+            return Err("Geçersiz sıkıştırma sınırı: korunan kullanıcı mesajı kept aralığıyla çakışıyor.".to_string());
+        }
+    }
     with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM sessions WHERE id = ?1 LIMIT 1", params![sid], |_| Ok(()))
+            .is_ok();
+        if !exists {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        let kept_still_there: bool = tx
+            .query_row(
+                "SELECT 1 FROM session_items WHERE session_id = ?1 AND position = ?2 LIMIT 1",
+                params![sid, first_kept_pos],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !kept_still_there {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if let Some(u_pos) = preserved_user_pos {
+            let preserved_still_there: bool = tx
+                .query_row(
+                    "SELECT 1 FROM session_items WHERE session_id = ?1 AND position = ?2 LIMIT 1",
+                    params![sid, u_pos],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if !preserved_still_there {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         if let Some(u_pos) = preserved_user_pos {
             tx.execute(
                 "DELETE FROM session_items WHERE session_id = ?1 AND position < ?2 AND position != ?3",
@@ -714,6 +1189,15 @@ fn apply_compacted_summary_tx(
             ],
         )?;
         tx.commit()
+    })
+    .map_err(|e| {
+        if e.contains("no rows") || e.contains("QueryReturnedNoRows") {
+            "Oturum artık mevcut değil; sıkıştırma iptal edildi.".to_string()
+        } else if e.contains("InvalidQuery") || e.contains("Query is not read-only") {
+            "Oturum sıkıştırma sırasında değişti; işlem güvenli şekilde iptal edildi.".to_string()
+        } else {
+            e
+        }
     })
 }
 
@@ -781,6 +1265,26 @@ mod tests {
     }
 
     #[test]
+    fn compact_split_preserve_user_never_lands_on_orphan_tool() {
+        let rows = vec![
+            row(0, "user"),
+            row(1, "assistant"),
+            row(2, "tool"),
+            row(3, "assistant"),
+            row(4, "tool"), // target = 10 - 6 = 4 (tool!) -> 5'e kaymalı!
+            row(5, "assistant"),
+            row(6, "tool"),
+            row(7, "assistant"),
+            row(8, "tool"),
+            row(9, "assistant"),
+        ];
+        assert_eq!(
+            plan_compact_split(&rows, 6),
+            Some(CompactPlan::PreserveUser { user_idx: 0, target: 5 })
+        );
+    }
+
+    #[test]
     fn compact_split_aligns_forward_when_no_prior_user_after_zero() {
         let rows = vec![
             row(0, "user"),
@@ -793,6 +1297,60 @@ mod tests {
             row(7, "assistant"),
         ];
         assert_eq!(plan_compact_split(&rows, 6), Some(CompactPlan::SplitAt(6)));
+    }
+
+    #[test]
+    fn compact_split_never_collides_when_single_user_at_target_after_old_summary() {
+        let rows = vec![
+            row(0, "assistant"),
+            row(1, "user"),
+            row(2, "assistant"),
+            row(3, "tool"),
+            row(4, "assistant"),
+            row(5, "tool"),
+            row(6, "assistant"),
+        ];
+        assert_eq!(plan_compact_split(&rows, 6), None);
+    }
+
+    #[test]
+    fn compact_split_trims_huge_active_user_turn_instead_of_keeping_all() {
+        let mut rows = vec![row(0, "user"), row(1, "assistant"), row(2, "user")];
+        for i in 3..25i64 {
+            rows.push(row(i, if i % 2 == 1 { "assistant" } else { "tool" }));
+        }
+        // 25 öğe, prev_user=2 -> son tur 23 öğe (> keep_recent*2=12); target=19 (assistant)
+        assert_eq!(
+            plan_compact_split(&rows, 6),
+            Some(CompactPlan::PreserveUser { user_idx: 2, target: 19 })
+        );
+    }
+
+    #[test]
+    fn compact_session_guard_rejects_concurrent_duplicate_lock() {
+        let g1 = super::CompactSessionGuard::try_acquire("lock_test_sid");
+        assert!(g1.is_some());
+        assert!(super::is_session_compacting("lock_test_sid"));
+        assert!(super::CompactSessionGuard::try_acquire("lock_test_sid").is_none());
+        drop(g1);
+        assert!(!super::is_session_compacting("lock_test_sid"));
+        assert!(super::CompactSessionGuard::try_acquire("lock_test_sid").is_some());
+    }
+
+    #[test]
+    fn compact_split_rejects_all_tool_tail_instead_of_orphaning_last_tool() {
+        let rows = vec![
+            row(0, "user"),
+            row(1, "assistant"),
+            row(2, "tool"),
+            row(3, "tool"),
+            row(4, "tool"),
+            row(5, "tool"),
+            row(6, "tool"),
+            row(7, "tool"),
+        ];
+        // target=2 (tool), sonuna kadar tamamı tool -> yetim tool bırakmak yerine None dönmeli
+        assert_eq!(plan_compact_split(&rows, 6), None);
     }
 }
 

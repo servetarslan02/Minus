@@ -1,18 +1,45 @@
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+
+    const MCP_DEFAULT_INIT_TIMEOUT_SECS: u64 = 45;
+    const MCP_DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
+
+    fn configured_mcp_timeout(default_secs: u64) -> Duration {
+        let secs = std::env::var("MINUS_MCP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s >= 2 && s <= 600)
+            .unwrap_or(default_secs);
+        Duration::from_secs(secs)
+    }
 
     pub struct McpClient {
         pub ns: String,
         child: Child,
         stdin: ChildStdin,
-        stdout: BufReader<ChildStdout>,
+        rx: Receiver<Result<String, String>>,
         next_id: AtomicU64,
     }
 
     impl McpClient {
         pub fn spawn(ns: &str, program: &str, args: &[&str]) -> Result<Self, String> {
+            Self::spawn_with_timeout(
+                ns,
+                program,
+                args,
+                configured_mcp_timeout(MCP_DEFAULT_INIT_TIMEOUT_SECS),
+            )
+        }
+
+        pub fn spawn_with_timeout(
+            ns: &str,
+            program: &str,
+            args: &[&str],
+            init_timeout: Duration,
+        ) -> Result<Self, String> {
             let mut cmd = Command::new(program);
             cmd.args(args)
                 .stdin(Stdio::piped())
@@ -34,14 +61,40 @@
                 .stdout
                 .take()
                 .ok_or_else(|| format!("{ns} stdout kanalı açılamadı"))?;
+            let (tx, rx) = mpsc::channel::<Result<String, String>>();
+            let ns_reader = ns.to_string();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(Err(format!(
+                                "{ns_reader} sunucusu beklenmedik şekilde kapandı"
+                            )));
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Ok(line.clone())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("{ns_reader} okuma hatası: {e}")));
+                            break;
+                        }
+                    }
+                }
+            });
             let mut client = Self {
                 ns: ns.to_string(),
                 child,
                 stdin,
-                stdout: BufReader::new(stdout),
+                rx,
                 next_id: AtomicU64::new(1),
             };
-            client.initialize()?;
+            client.initialize_with_timeout(init_timeout)?;
             Ok(client)
         }
 
@@ -50,6 +103,19 @@
         }
 
         pub fn send_request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.send_request_with_timeout(
+                method,
+                params,
+                configured_mcp_timeout(MCP_DEFAULT_CALL_TIMEOUT_SECS),
+            )
+        }
+
+        pub fn send_request_with_timeout(
+            &mut self,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value, String> {
             let id = self.next_rpc_id();
             let req = json!({
                 "jsonrpc": "2.0",
@@ -64,16 +130,33 @@
 
             const MAX_SKIPPED_LINES: usize = 4096;
             let mut skipped = 0usize;
-            let mut buf = String::new();
+            let deadline = Instant::now() + timeout;
             loop {
-                buf.clear();
-                let n = self
-                    .stdout
-                    .read_line(&mut buf)
-                    .map_err(|e| format!("{} okuma hatası: {e}", self.ns))?;
-                if n == 0 {
-                    return Err(format!("{} sunucusu beklenmedik şekilde kapandı", self.ns));
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = self.child.kill();
+                    return Err(format!(
+                        "{} zaman aşımına uğradı ({} sn, yöntem: {method})",
+                        self.ns,
+                        timeout.as_secs().max(1)
+                    ));
                 }
+                let rem = deadline.saturating_duration_since(now);
+                let buf = match self.rx.recv_timeout(rem) {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err(e),
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = self.child.kill();
+                        return Err(format!(
+                            "{} zaman aşımına uğradı ({} sn, yöntem: {method})",
+                            self.ns,
+                            timeout.as_secs().max(1)
+                        ));
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(format!("{} sunucusu beklenmedik şekilde kapandı", self.ns));
+                    }
+                };
                 let trimmed = buf.trim();
                 if trimmed.is_empty() {
                     skipped += 1;
@@ -115,14 +198,15 @@
                 .map_err(|e| format!("{} bildirim hatası: {e}", self.ns))
         }
 
-        fn initialize(&mut self) -> Result<(), String> {
-            let _ = self.send_request(
+        fn initialize_with_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+            let _ = self.send_request_with_timeout(
                 "initialize",
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
                     "clientInfo": { "name": "jarvis-rust-kopru", "version": "1.0" }
                 }),
+                timeout,
             )?;
             self.send_notification("notifications/initialized")
         }
@@ -608,5 +692,20 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             assert!(schema["properties"]["url"].get("default").is_none());
             assert!(schema["properties"]["url"]["description"].as_str().unwrap().chars().count() <= PARAM_DESC_MAX_CHARS + 1);
             assert_eq!(schema["properties"]["mode"]["enum"], json!(["fast", "full"]));
+        }
+
+        #[test]
+        fn client_rejects_hung_server_via_timeout_and_kills_child() {
+            let t0 = Instant::now();
+            let err = McpClient::spawn_with_timeout(
+                "test_hung_init",
+                "powershell.exe",
+                &["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+                Duration::from_millis(500),
+            );
+            let elapsed = t0.elapsed();
+            let msg = err.err().expect("Donan MCP başlatması zaman aşımı hatası dönmeli");
+            assert!(msg.contains("zaman aşımına uğradı"), "Beklenen timeout hatası: {msg}");
+            assert!(elapsed < Duration::from_secs(5), "Timeout 5 sn'den kısa sürede kesmeli: {elapsed:?}");
         }
     }

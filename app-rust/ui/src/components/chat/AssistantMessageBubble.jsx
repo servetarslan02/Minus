@@ -65,7 +65,10 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                               : b.endedAt && b.startedAt
                               ? b.endedAt - b.startedAt
                               : 0;
-                          const dur = formatDuration(durMsVal);
+                          const dur =
+                            durMsVal > 0 && durMsVal < 1000
+                              ? `${Math.round(durMsVal)}ms`
+                              : formatDuration(durMsVal);
                           const cmdPreview = summarizeToolArgs(b.args);
                           const hasErr = !!b.isError || isBgFailed || isBgKilled;
                           const hasSplitStreams = Boolean(b.stdout || b.stderr);
@@ -77,16 +80,16 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                             ? "danger"
                             : "success";
                           const badgeText = !b.done
-                            ? "Running"
+                            ? "Çalışıyor"
                             : isBgRunning
-                            ? "Running in Background"
+                            ? "Arka Planda"
                             : isBgKilled
-                            ? "Stopped"
+                            ? "Durduruldu"
                             : hasErr
                             ? b.exitCode !== null && b.exitCode !== undefined
-                              ? `Error · ${b.exitCode}`
-                              : "Error"
-                            : "Done";
+                              ? `Hata · ${b.exitCode}`
+                              : "Hata"
+                            : "Tamamlandı";
                           return (
                             <AnimatedAccordionCard
                               key={`${keyPrefix}-${b.id || bi}`}
@@ -111,7 +114,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       className="w-1.5 h-1.5 shrink-0"
                                     />
                                     <span className="text-[var(--text-primary)] font-medium shrink-0">
-                                      {b.partial ? `Preparing: ${b.name}` : b.name}
+                                      {b.partial ? `Hazırlanıyor: ${b.name}` : b.name}
                                     </span>
                                     {cmdPreview && (
                                       <span className="truncate text-[11px] text-[var(--text-muted)] font-normal">
@@ -120,11 +123,11 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                     )}
                                     {b.isBackground && (
                                       <Badge tone="info">
-                                        <Layers className="w-3 h-3" /> Background
+                                        <Layers className="w-3 h-3" /> Arka Plan
                                       </Badge>
                                     )}
                                     {b.cached && (
-                                      <Badge tone="success">Cached</Badge>
+                                      <Badge tone="success">Önbellek</Badge>
                                     )}
                                     {b.offloadedPath && (
                                       <button
@@ -132,13 +135,13 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           navigator.clipboard?.writeText(b.offloadedPath)
-                                            ?.then(() => toast?.("Full output file path copied."))
+                                            ?.then(() => toast?.("Tam çıktı dosya yolu kopyalandı."))
                                             ?.catch(() => {});
                                         }}
-                                        title={`Full output offloaded to file (click to copy path): ${b.offloadedPath}`}
+                                        title={`Tam çıktı dosyaya aktarıldı (yolu kopyalamak için tıkla): ${b.offloadedPath}`}
                                         className="cursor-pointer"
                                       >
-                                        <Badge tone="warn">Offloaded</Badge>
+                                        <Badge tone="warn">Dosyada</Badge>
                                       </button>
                                     )}
                                   </span>
@@ -1087,14 +1090,14 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                       {!m.live && (m.blocks?.length > 0 || m.meta?.durMs || m.meta?.inputTokens || m.meta?.outputTokens) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-0.5 border-t border-[var(--border-subtle)]/60">
                           <div className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] font-mono tabular text-[var(--text-muted)]">
+                            {m.meta?.durMs ? (
+                              <span title="Toplam süre">{formatDuration(m.meta.durMs) || "<1sn"}</span>
+                            ) : null}
                             {m.meta?.inputTokens ? (
                               <span title="Toplam giriş token (Strata Prompt)">↓{m.meta.inputTokens.toLocaleString()}</span>
                             ) : null}
                             {m.meta?.outputTokens ? (
                               <span title="Toplam çıkış token (Strata Output)">↑{m.meta.outputTokens.toLocaleString()}</span>
-                            ) : null}
-                            {m.meta?.durMs ? (
-                              <span title="Toplam süre">{formatDuration(m.meta.durMs) || "<1sn"}</span>
                             ) : null}
                             {m.meta?.measuredReadSpeed > 0 ? (
                               <span className="text-[var(--info-text)]" title="Strata gerçek okuma (prefill) hızı">
@@ -1123,6 +1126,9 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                             ) : null}
                             {m.meta?.status === "İptal" ? (
                               <span className="text-[var(--danger-text)]">İptal</span>
+                            ) : null}
+                            {m.meta?.saat ? (
+                              <span title="Bitiş saati">{m.meta.saat}</span>
                             ) : null}
                           </div>
 

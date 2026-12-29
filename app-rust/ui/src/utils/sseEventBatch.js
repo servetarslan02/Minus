@@ -155,7 +155,7 @@ export function createApplyEventBatch({
           const st = isReattach ? startTs : Date.now();
           meta.startTs = st;
           turnMeta.startTs = st;
-          nextTokenMeta = "Yanıt üretiliyor…";
+          nextTokenMeta = "";
         } else if (t === "mcp_init_started") {
           nextTokenMeta = "Araçlar yükleniyor…";
         } else if (t === "stream_stopped") {

@@ -27,15 +27,21 @@ pub(super) async fn api_star_session(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
+    if !state.paths.session_db.exists() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response();
+    }
     let starred = body.get("starred").and_then(|v| v.as_bool()).unwrap_or(true);
-    let _ = with_db_write(&state.paths.session_db, |conn| {
+    match with_db_write(&state.paths.session_db, |conn| {
         conn.execute(
             "UPDATE sessions SET starred = ?1 WHERE id = ?2",
             params![if starred { 1 } else { 0 }, sid],
         )
-    });
-    Json(json!({ "ok": true, "starred": starred }))
+    }) {
+        Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response(),
+        Ok(_) => Json(json!({ "ok": true, "starred": starred })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 pub(super) async fn api_rename_session(
@@ -51,14 +57,20 @@ pub(super) async fn api_rename_session(
     if title.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Başlık boş olamaz" }))).into_response();
     }
+    if !state.paths.session_db.exists() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response();
+    }
     let clipped: String = title.chars().take(160).collect();
-    let _ = with_db_write(&state.paths.session_db, |conn| {
+    match with_db_write(&state.paths.session_db, |conn| {
         conn.execute(
             "UPDATE sessions SET title = ?1 WHERE id = ?2",
             params![clipped, sid],
         )
-    });
-    Json(json!({ "ok": true, "title": clipped })).into_response()
+    }) {
+        Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response(),
+        Ok(_) => Json(json!({ "ok": true, "title": clipped })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 pub(super) async fn api_truncate_session(
@@ -66,6 +78,13 @@ pub(super) async fn api_truncate_session(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if is_session_compacting(&sid) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
+        )
+            .into_response();
+    }
     if let Some(job) = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned() {
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
@@ -77,6 +96,9 @@ pub(super) async fn api_truncate_session(
     let include_user = body.get("include_user").and_then(|v| v.as_bool()).unwrap_or(true);
     let init_target_pos = body.get("position").and_then(|v| v.as_i64());
     let uidx_opt = body.get("user_turn_index").and_then(|v| v.as_i64());
+    if init_target_pos.is_some_and(|p| p < 0) || uidx_opt.is_some_and(|u| u < 0) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Negatif position veya user_turn_index geçersiz" }))).into_response();
+    }
 
     let outcome = with_db_write(&state.paths.session_db, |conn| {
         let mut target_pos = init_target_pos;
@@ -138,6 +160,7 @@ pub(super) async fn api_truncate_session(
         };
 
         let mut rem_assistant = 0usize;
+        let mut in_assistant_turn = false;
         let mut new_ctx = 0i64;
         let mut remaining = 0usize;
         if let Ok(mut stmt) = conn.prepare(
@@ -162,8 +185,28 @@ pub(super) async fn api_truncate_session(
                     }
                     if let Some(m_raw) = row.0 {
                         if let Ok(m) = serde_json::from_str::<Value>(&m_raw) {
-                            if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-                                rem_assistant += 1;
+                            match m.get("role").and_then(|v| v.as_str()) {
+                                Some("user") => {
+                                    let visible = m
+                                        .get("content")
+                                        .map(|v| match v {
+                                            Value::String(s) => !s.is_empty(),
+                                            Value::Array(a) => !a.is_empty(),
+                                            _ => false,
+                                        })
+                                        .unwrap_or(false)
+                                        || m.get("multi_content").is_some();
+                                    if visible {
+                                        in_assistant_turn = false;
+                                    }
+                                }
+                                Some("assistant") => {
+                                    if !in_assistant_turn {
+                                        rem_assistant += 1;
+                                        in_assistant_turn = true;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -229,7 +272,7 @@ pub(super) async fn api_session_metrics(
             }
             if let Some(turns) = obj.get_mut("turns").and_then(|v| v.as_array_mut()) {
                 if let Some(ti) = turn_index {
-                    if ti <= 10_000 {
+                    if ti <= 2_000 && ti <= turns.len().saturating_add(64) {
                         while turns.len() <= ti {
                             turns.push(json!({}));
                         }
@@ -239,7 +282,7 @@ pub(super) async fn api_session_metrics(
                         }
                         turns[ti] = Value::Object(merged);
                     }
-                } else {
+                } else if turns.len() < 2_000 {
                     turns.push(Value::Object(meta.clone()));
                 }
             }
@@ -251,6 +294,7 @@ pub(super) async fn api_session_metrics(
             if cl > 0 {
                 obj.insert("context_len".into(), json!(cl));
             }
+            obj.insert("updated_at_ms".into(), json!(now_ms()));
         }
         let cl = entry.get("context_len").and_then(|v| v.as_i64()).unwrap_or(0);
         save_web_metrics(&state.paths.web_metrics_json, &all);
@@ -271,6 +315,7 @@ pub(super) fn persist_session_context_len(state: &Arc<AppState>, sid: &str, ctx_
         .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
     if let Some(obj) = entry.as_object_mut() {
         obj.insert("context_len".into(), json!(ctx_len as i64));
+        obj.insert("updated_at_ms".into(), json!(now_ms()));
     }
     save_web_metrics(&state.paths.web_metrics_json, &all);
 }

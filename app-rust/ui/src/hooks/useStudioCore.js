@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api } from "../api.js";
 
-export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus }) {
+export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus, onEffortChange }) {
   // MODELS
   const [modelsData, setModelsData] = useState(null);
   const [selectedModel, setSelectedModel] = useState(null);
+  const selectedModelRef = useRef(null);
   const [modelForm, setModelForm] = useState({});
   const [iniRaw, setIniRaw] = useState("");
 
@@ -38,16 +39,20 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       setModelsData(d);
       setIniRaw(d.ini_raw || "");
       const star = d.ini_sections?.["*"] || {};
-      const matchCurrent = selectedModel
-        ? d.models?.find((m) => m.id === selectedModel.id && m.path === selectedModel.path)
+      const cur = selectedModelRef.current;
+      const curCfg = String(cur?.strata_config?.config_path || "").toLowerCase();
+      const matchCurrent = cur
+        ? (curCfg && d.models?.find((m) => String(m?.strata_config?.config_path || "").toLowerCase() === curCfg)) ||
+          d.models?.find((m) => m.id === cur.id && m.path === cur.path) ||
+          d.models?.find((m) => m.id === cur.id)
         : null;
       const isStrataItem = (m) => m?.provider === "strata" || m?.kind === "strata";
       const first =
-        (matchCurrent && isStrataItem(matchCurrent) ? matchCurrent : null) ||
+        matchCurrent ||
         d.models?.find((m) => m.active_strata) ||
+        d.models?.find((m) => m.starting_strata) ||
         d.models?.find((m) => isStrataItem(m) && m.has_strata_config) ||
         d.models?.find((m) => isStrataItem(m)) ||
-        matchCurrent ||
         d.models?.[0];
       if (first) selectModelForEdit(first, star, d);
       if (announce) toast(`${(d.models || []).length} model tarandı.`);
@@ -71,6 +76,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     );
     const effortNorm = rawEffort === "none" ? "off" : rawEffort;
     const samp = sc.sampling || {};
+    selectedModelRef.current = m;
     setSelectedModel(m);
     setModelForm({
       id: m.in_ini || m.id,
@@ -155,6 +161,10 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
             : `'${r.id}' parametreleri kaydedildi.`
         );
       }
+      if (modelForm["reasoning-effort"]) {
+        const rawEff = String(modelForm["reasoning-effort"]).trim().toLowerCase();
+        onEffortChange?.(rawEff === "none" ? "off" : rawEff);
+      }
       await loadModels();
       onRefreshStatus?.();
     } catch (e) {
@@ -196,7 +206,8 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     try {
       const payload = { action, model };
       if (type === "strata") {
-        const cfgPath = selectedModel?.strata_config?.config_path || modelForm?.strata_config_path || "";
+        const cur = selectedModelRef.current || selectedModel;
+        const cfgPath = cur?.strata_config?.config_path || modelForm?.strata_config_path || "";
         if (cfgPath) payload.config_path = cfgPath;
       }
       const r = await api(map[type], {
@@ -206,7 +217,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       if (r.ok === false) toast(r.output || r.error || "İşlem başarısız", "err");
       else toast(r.output || `${type}: ${action} tamamlandı.`);
       onRefreshStatus?.();
-      if (tab === "models") loadModels();
+      if (tab === "models") await loadModels();
     } catch (e) {
       toast(e.message, "err");
     } finally {

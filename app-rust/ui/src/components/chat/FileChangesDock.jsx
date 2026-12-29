@@ -1,110 +1,34 @@
 import React, { useMemo, useState } from "react";
-import { Check, CheckCircle2, FileCode2, Undo2, X } from "lucide-react";
+import { Check, CheckCircle2, ChevronDown, ChevronUp, FileCode2, Undo2, X } from "lucide-react";
 import { api } from "../../api.js";
+import FloatingDockShell from "./FloatingDockShell.jsx";
+import { extractSessionFileChanges } from "../../utils/floatingDockLayout.js";
 
-const FILE_MUTATION_TOOLS = new Set(["dosya_duzenle", "dosya_yaz", "edit_file", "write_file"]);
-
-export function extractSessionFileChanges(messages) {
-  const map = new Map();
-  let lastMutationMsgIdx = -1;
-  (messages || []).forEach((m, idx) => {
-    if (m?.role !== "assistant") return;
-    for (const b of m.blocks || []) {
-      if (b?.type !== "tool" || !FILE_MUTATION_TOOLS.has(b.name)) continue;
-      let p = "";
-      let parsedArgs = null;
-      if (b.args) {
-        try {
-          parsedArgs = typeof b.args === "string" ? JSON.parse(b.args) : b.args;
-          p = String(parsedArgs?.dosya || parsedArgs?.path || parsedArgs?.file_path || "").trim();
-        } catch {}
-      }
-      if (!p && typeof b.result === "string") {
-        const match = b.result.match(/(?:Düzenlendi|Yazıldı):\s*([^\r\n(]+)/);
-        if (match) p = match[1].trim();
-      }
-      if (!p) continue;
-      lastMutationMsgIdx = idx;
-      const name = p.split(/[\\/]/).pop() || p;
-      let added = 0;
-      let removed = 0;
-      let toolDiff = "";
-      if (typeof b.result === "string" && b.result.includes("```diff\n")) {
-        const i = b.result.indexOf("```diff\n");
-        const rest = b.result.slice(i + 8);
-        const end = rest.lastIndexOf("```");
-        toolDiff = (end >= 0 ? rest.slice(0, end) : rest).replace(/\n$/, "");
-        for (const ln of toolDiff.split("\n")) {
-          if (ln.startsWith("+") && !ln.startsWith("+++")) added += 1;
-          else if (ln.startsWith("-") && !ln.startsWith("---")) removed += 1;
-        }
-      } else if (
-        (b.name === "dosya_yaz" || b.name === "write_file") &&
-        parsedArgs &&
-        typeof parsedArgs.content === "string"
-      ) {
-        const norm = parsedArgs.content.replace(/\r\n/g, "\n");
-        const lineCnt = norm.length === 0 ? 0 : norm.replace(/\n$/, "").split("\n").length;
-        added += lineCnt;
-      }
-      const prev = map.get(p);
-      const isWriteTool = b.name === "dosya_yaz" || b.name === "write_file";
-      if (isWriteTool) {
-        // Yeni dosya yazıldıysa (veya baştan üzerine yazıldıysa) net satır sayısı yazılan içerik kadardır
-        map.set(p, {
-          path: p,
-          name,
-          added,
-          removed: 0,
-          createdInSession: true,
-          toolDiff: prev?.toolDiff || "",
-        });
-      } else if (prev?.createdInSession) {
-        // Bu oturumda sıfırdan yazılıp ardından düzenlenen dosya: net satır sayısını tutarlı hesapla
-        const netAdded = Math.max(0, (prev.added || 0) + added - removed);
-        map.set(p, {
-          path: p,
-          name,
-          added: netAdded,
-          removed: 0,
-          createdInSession: true,
-          toolDiff: toolDiff || prev.toolDiff || "",
-        });
-      } else {
-        map.set(p, {
-          path: p,
-          name,
-          added: (prev?.added || 0) + added,
-          removed: (prev?.removed || 0) + removed,
-          createdInSession: false,
-          toolDiff: toolDiff || prev?.toolDiff || "",
-        });
-      }
-    }
-  });
-  return { files: Array.from(map.values()), signature: `${lastMutationMsgIdx}:${map.size}` };
-}
+export { extractSessionFileChanges };
 
 export default function FileChangesDock({
   sessionId,
   messages,
   streaming,
+  hidden = false,
   diffFile,
   onOpenDiff,
   revertedPaths,
   onMarkReverted,
-  dismissedSig,
+  acceptedCount = 0,
   onAcceptOrDismiss,
   toast,
 }) {
   const [undoingAll, setUndoingAll] = useState(false);
-  const { files, signature } = useMemo(
-    () => (streaming ? { files: [], signature: "" } : extractSessionFileChanges(messages)),
-    [messages, streaming]
+  const [collapsed, setCollapsed] = useState(false);
+
+  // Yalnızca onay sonrası (acceptedCount'tan sonraki) canlı dosya değişimlerini çıkar
+  const { files, signature, totalMutations } = useMemo(
+    () => extractSessionFileChanges(messages, acceptedCount),
+    [messages, acceptedCount]
   );
 
-  if (streaming || files.length === 0) return null;
-  if (dismissedSig && dismissedSig === signature) return null;
+  if (hidden || files.length === 0) return null;
 
   const activeFiles = files.filter((f) => !revertedPaths.has(f.path));
   const allReverted = activeFiles.length === 0;
@@ -131,97 +55,129 @@ export default function FileChangesDock({
   };
 
   return (
-    <div
-      data-testid="file-changes-dock"
-      data-session-id={sessionId || ""}
-      className="mb-2 h-10 px-2 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)]/90 backdrop-blur-xl flex items-center justify-between gap-2 shadow-[var(--shadow-card)] overflow-hidden"
+    <FloatingDockShell
+      storageKey="file_changes"
+      widthClass="w-[232px]"
+      zIndexClass="z-30"
+      testId="file-changes-dock"
+      dataSessionId={sessionId || ""}
+      headerLeft={
+        <div className="flex items-center gap-1 min-w-0">
+          <FileCode2 className="w-3 h-3 text-[var(--info-text)]/90 shrink-0" />
+          <span className="text-[11px] font-medium tracking-[-0.01em] text-[var(--text-primary)]/90 truncate">
+            Değişim Günlüğü
+          </span>
+          <span className="text-[9.5px] font-mono tabular px-1.5 py-0.2 rounded-full bg-white/[0.07] text-[var(--text-secondary)]/85 shrink-0">
+            {files.length}
+          </span>
+          {streaming && (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse shrink-0"
+              title="Canlı izleniyor"
+            />
+          )}
+        </div>
+      }
+      headerRight={
+        <>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            className="w-5 h-5 rounded-md hover:bg-white/[0.08] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+            title={collapsed ? "Genişlet" : "Daralt"}
+          >
+            {collapsed ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => onAcceptOrDismiss(totalMutations, signature)}
+            data-testid="turn-dismiss-btn"
+            title="Kapat (yalnızca yeni değişiklikleri göster)"
+            className="w-5 h-5 rounded-md hover:bg-white/[0.08] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </>
+      }
     >
-      {/* Sol: Tek satır yatay kaydırılabilir dosya rozetleri (çok dosya birikse bile taşmaz) */}
-      <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {files.map((f) => {
-          const isReverted = revertedPaths.has(f.path);
-          const isSelected = diffFile?.path === f.path;
-          return (
-            <div
-              key={f.path}
-              data-testid="changed-file-pill"
-              className={`inline-flex items-center rounded-xl border text-[11px] font-mono overflow-hidden shrink-0 transition-all ${
-                isSelected
-                  ? "border-[var(--info-border)] bg-[var(--info-soft)] text-[var(--info-text)]"
-                  : isReverted
-                  ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)] opacity-80 line-through"
-                  : "border-[var(--border)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
+      {!collapsed && (
+        <>
+          <div className="px-1.5 py-1.5 space-y-0.5 max-h-44 overflow-y-auto">
+            {files.map((f) => {
+              const isReverted = revertedPaths.has(f.path);
+              const isSelected = diffFile?.path === f.path;
+              return (
+                <div
+                  key={f.path}
+                  data-testid="changed-file-pill"
+                  className={`flex items-center justify-between gap-1 rounded-lg text-[10.5px] font-normal overflow-hidden transition-colors ${
+                    isSelected
+                      ? "bg-[var(--info-soft)]/80 text-[var(--info-text)]"
+                      : isReverted
+                      ? "bg-[var(--success-soft)]/50 text-[var(--success-text)]/80 line-through"
+                      : "hover:bg-white/[0.06] text-[var(--text-primary)]/85"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenDiff(f, files, "full")}
+                    data-testid="changed-file-name-btn"
+                    title={`${f.path} — dosyanın tamamını sağ panelde aç`}
+                    className="flex-1 min-w-0 inline-flex items-center gap-1.5 px-1.5 py-1 cursor-pointer transition text-left"
+                  >
+                    <FileCode2 className="w-3 h-3 text-[var(--info-text)]/75 shrink-0" />
+                    <span className="font-mono font-normal truncate">{f.name}</span>
+                  </button>
+                  {(f.added > 0 || f.removed > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenDiff(f, files, "diff")}
+                      data-testid="changed-file-diff-btn"
+                      title="Satır farklarını aç"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-1 hover:bg-white/[0.08] rounded-md text-[9.5px] font-mono font-normal tabular shrink-0 cursor-pointer transition"
+                    >
+                      {f.added > 0 && <span className="text-[var(--success-text)]/90">+{f.added}</span>}
+                      {f.removed > 0 && <span className="text-[var(--danger-text)]/90">-{f.removed}</span>}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="px-2 py-1.5 border-t border-white/[0.07] bg-white/[0.02] flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                onAcceptOrDismiss(totalMutations, signature);
+                toast("Değişiklikler onaylandı — bundan sonra yalnızca yeni değişimler görünecek.");
+              }}
+              data-testid="turn-accept-btn"
+              title="Değişiklikleri onayla ve listeden kaldır"
+              className="h-6 px-2 rounded-lg border border-[var(--success-border)]/70 bg-[var(--success-soft)]/70 hover:brightness-110 text-[var(--success-text)] text-[10px] font-medium inline-flex items-center gap-1 cursor-pointer transition"
+            >
+              <Check className="w-2.5 h-2.5" />
+              <span>Onayla</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={undoingAll || allReverted || streaming}
+              onClick={handleUndoAll}
+              data-testid="turn-undo-btn"
+              title="Değişiklikleri eski haline geri al"
+              className={`h-6 px-2 rounded-lg border text-[10px] font-medium inline-flex items-center gap-1 cursor-pointer transition disabled:opacity-50 ${
+                allReverted
+                  ? "border-[var(--success-border)]/70 bg-[var(--success-soft)]/70 text-[var(--success-text)]"
+                  : "border-[var(--warning-border)]/70 bg-[var(--warning-soft)]/70 hover:brightness-110 text-[var(--warning-text)]"
               }`}
             >
-              <button
-                type="button"
-                onClick={() => onOpenDiff(f, files, "full")}
-                data-testid="changed-file-name-btn"
-                title={`${f.path} — dosyanın tamamını sağ panelde aç`}
-                className="inline-flex items-center gap-1.5 pl-2 pr-1.5 h-6.5 hover:bg-[var(--bg-hover)] cursor-pointer transition"
-              >
-                <FileCode2 className="w-3 h-3 text-[var(--info-text)] shrink-0" />
-                <span className="font-medium truncate max-w-[140px]">{f.name}</span>
-              </button>
-              {(f.added > 0 || f.removed > 0) && (
-                <button
-                  type="button"
-                  onClick={() => onOpenDiff(f, files, "diff")}
-                  data-testid="changed-file-diff-btn"
-                  title="Kırmızı/yeşil satır farklarını sağ panelde aç"
-                  className="inline-flex items-center gap-1 px-1.5 h-6.5 border-l border-[var(--border)] hover:bg-[var(--bg-hover)] text-[10.5px] font-semibold tabular cursor-pointer transition"
-                >
-                  {f.added > 0 && <span className="text-[var(--success-text)]">+{f.added}</span>}
-                  {f.removed > 0 && <span className="text-[var(--danger-text)]">-{f.removed}</span>}
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Sağ: Sabit tek satır aksiyon grubu */}
-      <div className="flex items-center gap-1 pl-2 border-l border-[var(--border)] shrink-0">
-        <button
-          type="button"
-          onClick={() => {
-            onAcceptOrDismiss(signature, true);
-            toast("Değişiklikler onaylandı.");
-          }}
-          data-testid="turn-accept-btn"
-          title="Değişiklikleri onayla ve bu çubuğu kapat"
-          className="h-6.5 px-2 rounded-lg border border-[var(--success-border)] bg-[var(--success-soft)] hover:brightness-110 text-[var(--success-text)] text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition"
-        >
-          <Check className="w-3 h-3" />
-          <span>Onayla</span>
-        </button>
-
-        <button
-          type="button"
-          disabled={undoingAll || allReverted}
-          onClick={handleUndoAll}
-          data-testid="turn-undo-btn"
-          title="Değişiklikleri eski haline geri al"
-          className={`h-6.5 px-2 rounded-lg border text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
-            allReverted
-              ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
-              : "border-[var(--warning-border)] bg-[var(--warning-soft)] hover:brightness-110 text-[var(--warning-text)]"
-          }`}
-        >
-          {allReverted ? <CheckCircle2 className="w-3 h-3" /> : <Undo2 className="w-3 h-3" />}
-          <span>{allReverted ? "Geri Alındı" : undoingAll ? "…" : "Geri Al"}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onAcceptOrDismiss(signature, false)}
-          data-testid="turn-dismiss-btn"
-          title="Bu çubuğu kapat"
-          className="w-6.5 h-6.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
-    </div>
+              {allReverted ? <CheckCircle2 className="w-2.5 h-2.5" /> : <Undo2 className="w-2.5 h-2.5" />}
+              <span>{allReverted ? "Geri Alındı" : undoingAll ? "…" : "Geri Al"}</span>
+            </button>
+          </div>
+        </>
+      )}
+    </FloatingDockShell>
   );
 }

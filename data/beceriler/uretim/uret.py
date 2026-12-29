@@ -195,7 +195,8 @@ def gonder_bekle(tur, siparis, hedef):
         hata("gonderilemedi: " + c[-400:])
     print("gonderildi:", kimlik, flush=True)
     os.makedirs(BEKLEYEN, exist_ok=True)
-    json.dump({"kimlik": kimlik, "hedef": hedef, "komut": sys.argv[1:], "zaman": time.time()},
+    json.dump({"kimlik": kimlik, "hedef": hedef, "komut": sys.argv[1:], "zaman": time.time(),
+               "session_id": os.environ.get("MINUS_SESSION_ID", "")},
               open(os.path.join(BEKLEYEN, tur + ".json"), "w", encoding="utf-8"), ensure_ascii=False)
     bekle_indir(kimlik, tur, hedef)
     shutil.rmtree(is_dizin, ignore_errors=True)

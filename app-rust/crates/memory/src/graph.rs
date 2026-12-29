@@ -41,34 +41,46 @@ pub fn upsert_memory_edge(
     let ns = normalize_tr_lower(s);
     let np = normalize_tr_lower(p);
     let no = normalize_tr_lower(o);
+    let conf = if confidence.is_finite() { confidence.clamp(0.0, 1.0) } else { 0.85 };
     with_db_write(db_path, |conn| {
         ensure_memory_edges_schema(conn)?;
-        if let Ok(existing_id) = conn.query_row(
+        let tx = conn.transaction()?;
+        if let Ok(existing_id) = tx.query_row(
             "SELECT id FROM memory_edges
              WHERE norm_subject = ?1 AND norm_predicate = ?2 AND norm_object = ?3 AND status = 'active'
              LIMIT 1",
             params![ns, np, no],
             |r| r.get::<_, i64>(0),
         ) {
+            tx.execute(
+                "UPDATE memory_edges SET confidence = MAX(confidence, ?1) WHERE id = ?2",
+                params![conf, existing_id],
+            )?;
+            tx.commit()?;
             return Ok((existing_id, 0));
         }
-        let superseded = conn.execute(
+        let superseded = tx.execute(
             "UPDATE memory_edges
              SET status = 'superseded', valid_until = datetime('now')
              WHERE norm_subject = ?1 AND norm_predicate = ?2 AND norm_object != ?3 AND status = 'active'",
             params![ns, np, no],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO memory_edges (subject, predicate, object, norm_subject, norm_predicate, norm_object, confidence, status, valid_from, valid_until)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', datetime('now'), NULL)",
-            params![s, p, o, ns, np, no, confidence.clamp(0.0, 1.0)],
+            params![s, p, o, ns, np, no, conf],
         )?;
-        Ok((conn.last_insert_rowid(), superseded))
+        let new_id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok((new_id, superseded))
     })
 }
 
 /// Çift-zamanlı bilgi grafından bir kenarı kimliğine göre siler.
 pub fn delete_memory_edge(db_path: &Path, id: i64) -> Result<usize, String> {
+    if !db_path.exists() {
+        return Ok(0);
+    }
     with_db_write(db_path, |conn| {
         if table_exists(conn, "memory_edges") {
             conn.execute("DELETE FROM memory_edges WHERE id = ?1", params![id])
@@ -118,22 +130,26 @@ pub(crate) fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
     for (x, y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
         let xf = *x as f64;
         let yf = *y as f64;
         dot += xf * yf;
         na += xf * xf;
         nb += yf * yf;
     }
-    if na == 0.0 || nb == 0.0 {
+    if na <= 0.0 || nb <= 0.0 || !na.is_finite() || !nb.is_finite() {
         0.0
     } else {
-        dot / (na.sqrt() * nb.sqrt())
+        let res = dot / (na.sqrt() * nb.sqrt());
+        if res.is_finite() { res } else { 0.0 }
     }
 }
 
 /// `memory_items` kaydının bulut/yerel embedding vektörünü geriye dönük uyumlu olarak saklar.
 pub fn set_memory_embedding(db_path: &Path, id: i64, vec: &[f32]) -> Result<(), String> {
-    if vec.is_empty() {
+    if vec.is_empty() || !vec.iter().all(|v| v.is_finite()) {
         return Ok(());
     }
     let blob = encode_f32_le_bytes(vec);
@@ -158,7 +174,7 @@ pub fn query_memory_edges(
     include_history: bool,
     limit: usize,
 ) -> Vec<Value> {
-    if !db_path.exists() {
+    if !db_path.exists() || limit == 0 {
         return Vec::new();
     }
     let Ok(conn) = open_sqlite_ro(db_path) else {
@@ -177,8 +193,8 @@ pub fn query_memory_edges(
         "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once", "sonra", "değil",
         "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim", "aradın", "aradin",
         "kafan", "gitti", "puan", "puanla", "verirsin", "hakkında", "hakkinda", "ilgili",
-        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
-        "you", "your", "what", "how", "why", "who", "can", "not",
+        "bak", "yap", "ver", "gel", "git", "the", "and", "for", "with", "that", "this",
+        "from", "are", "was", "were", "you", "your", "what", "how", "why", "who", "can", "not",
     ];
     let query_trimmed = query.trim();
     let tokens: Vec<String> = normalize_tr_lower(query_trimmed)
@@ -266,11 +282,12 @@ pub fn query_memory_edges(
         frontier.insert(no);
         results.push(val);
     }
-    // 2-hop komşu yürüyüşü (sadece aktif graf aramasında ve anlamlı sorguda)
+    // 2-hop komşu yürüyüşü (sadece aktif graf aramasında, anlamlı sorguda ve limit bütçesi içinde)
     if !include_history && !tokens.is_empty() && !frontier.is_empty() {
         let mut hops_added = 0usize;
+        let max_hops = limit.saturating_sub(results.len()).min(5);
         for (id, s, p, o, ns, _np, no, conf, status, vf, vu) in all_edges {
-            if hops_added >= 5 {
+            if hops_added >= max_hops {
                 break;
             }
             if seen_ids.contains(&id) || status != "active" {

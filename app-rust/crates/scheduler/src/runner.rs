@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn field_matches(field: &str, value: u32) -> bool {
+fn field_matches(field: &str, value: u32, min_val: u32) -> bool {
     let f = field.trim();
     if f == "*" {
         return true;
@@ -15,7 +15,7 @@ fn field_matches(field: &str, value: u32) -> bool {
         let p = part.trim();
         if let Some(step_str) = p.strip_prefix("*/") {
             if let Ok(step) = step_str.parse::<u32>() {
-                if step > 0 && value % step == 0 {
+                if step > 0 && value >= min_val && (value - min_val) % step == 0 {
                     return true;
                 }
             }
@@ -40,12 +40,19 @@ pub fn cron_matches_utc(expr: &str, minute: u32, hour: u32, day: u32, month: u32
     if parts.len() != 5 {
         return false;
     }
-    let dow_match = field_matches(parts[4], dow) || (dow == 0 && field_matches(parts[4], 7));
-    field_matches(parts[0], minute)
-        && field_matches(parts[1], hour)
-        && field_matches(parts[2], day)
-        && field_matches(parts[3], month)
-        && dow_match
+    let day_wild = parts[2].trim() == "*";
+    let dow_wild = parts[4].trim() == "*";
+    let day_match = field_matches(parts[2], day, 1);
+    let dow_match = field_matches(parts[4], dow, 0) || (dow == 0 && field_matches(parts[4], 7, 0));
+    let date_match = if !day_wild && !dow_wild {
+        day_match || dow_match
+    } else {
+        day_match && dow_match
+    };
+    field_matches(parts[0], minute, 0)
+        && field_matches(parts[1], hour, 0)
+        && field_matches(parts[3], month, 1)
+        && date_match
 }
 
 /// Unix saniyeyi `(minute, hour, day, month, dow)` UTC bileşenlerine çevirir.
@@ -87,12 +94,13 @@ where
             continue;
         }
         if cron_matches_utc(&task.schedule, min, hr, day, mon, dow) {
+            let started_at_ms = minus_core::now_ms();
             match on_due(&task) {
                 Ok(out) => {
-                    let _ = store.record_run(task.id, true, &out);
+                    let _ = store.record_run_with_start(task.id, started_at_ms, true, &out);
                 }
                 Err(err) => {
-                    let _ = store.record_run(task.id, false, &err);
+                    let _ = store.record_run_with_start(task.id, started_at_ms, false, &err);
                 }
             }
             ran += 1;

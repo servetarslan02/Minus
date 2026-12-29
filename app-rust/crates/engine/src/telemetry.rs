@@ -49,7 +49,7 @@ impl UsageTelemetry {
         if let Some(t) = v.get("timings") {
             self.source = "timings".to_string();
             if let Some(cn) = t.get("cache_n").and_then(|x| x.as_u64()) {
-                self.cached_tokens = cn;
+                self.cached_tokens = self.cached_tokens.max(cn);
             }
             if let Some(pn) = t.get("prompt_n").and_then(|x| x.as_u64()) {
                 let total = pn.saturating_add(self.cached_tokens);

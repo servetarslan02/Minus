@@ -4,7 +4,7 @@ import { useStudioKnowledge } from "../hooks/useStudioKnowledge.js";
 import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "./MotionPrimitives.jsx";
-import { X, RefreshCw } from "lucide-react";
+import { X, RefreshCw, Columns2 } from "lucide-react";
 import { MinusLogo, StatusDot, Button } from "./ui.jsx";
 import V4HubPanel from "./v4/V4HubPanel.jsx";
 import ModelsTab from "./studio/ModelsTab.jsx";
@@ -16,7 +16,7 @@ import NotesTab from "./studio/NotesTab.jsx";
 import SystemTab from "./studio/SystemTab.jsx";
 
 
-export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, status }) {
+export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, onOpenCompare, onEffortChange, status }) {
   const [tab, setTab] = useState(initialTab || "models");
   const [busyMap, setBusyMap] = useState({});
   const [v4RefreshKey, setV4RefreshKey] = useState(0);
@@ -24,7 +24,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
   const setBusy = (key, val) => setBusyMap((prev) => ({ ...prev, [key]: val }));
   const isBusy = (key) => Boolean(busyMap[key]);
 
-  const core = useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus });
+  const core = useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus, onEffortChange });
   const kn = useStudioKnowledge({ setBusy, toast, confirmAction: core.confirmAction });
   const {
     modelsData, selectedModel, modelForm, setModelForm, iniRaw, setIniRaw,
@@ -243,6 +243,19 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {tab === "models" && onOpenCompare && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="!h-8 !rounded-xl"
+                      onClick={onOpenCompare}
+                      data-testid="open-compare-btn"
+                      title="İki modeli yan yana karşılaştır (Arena)"
+                    >
+                      <Columns2 className="w-3.5 h-3.5" />
+                      Karşılaştır
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="secondary"

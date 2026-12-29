@@ -298,7 +298,8 @@ pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
         obj.remove("stream_options");
         let mapped_effort = match effort.as_str() {
             "low" => Some("low"),
-            "high" => Some("medium"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
             "xhigh" => Some("high"),
             _ => None,
         };
@@ -354,6 +355,7 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
         .to_ascii_lowercase();
     let thinking_budget: Option<u64> = match effort.as_str() {
         "low" => Some(1024),
+        "medium" => Some(2048),
         "high" => Some(4096),
         "xhigh" => Some(8192),
         _ => None,

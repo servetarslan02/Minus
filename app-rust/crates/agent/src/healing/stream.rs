@@ -272,7 +272,40 @@ fn partial_tag_suffix_len(s: &str, tag: &str) -> usize {
 pub struct RepetitionGuard {
     max_same_tool_calls: usize,
     tool_counts: HashMap<String, usize>,
+    last_sig: Option<String>,
+    consecutive_same: usize,
     recent_lines: VecDeque<String>,
+}
+
+fn is_stateful_observe_call(name: &str, args: &Value) -> bool {
+    match name {
+        "desktop_control" | "masaustu_kontrol" => {
+            let sub = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            matches!(
+                sub,
+                "capture_screenshot"
+                    | "get_applications_and_windows_list"
+                    | "get_window_tree"
+                    | "validate_element"
+                    | "wait_for_element"
+                    | "delay"
+            )
+        }
+        "browser_control" | "tarayici_kontrol" => {
+            let sub = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            matches!(
+                sub,
+                "browser_snapshot"
+                    | "browser_take_screenshot"
+                    | "browser_tabs"
+                    | "browser_console_messages"
+                    | "browser_network_requests"
+                    | "browser_wait_for"
+            )
+        }
+        "view_background_job" | "list_background_jobs" => true,
+        _ => false,
+    }
 }
 
 impl RepetitionGuard {
@@ -280,12 +313,34 @@ impl RepetitionGuard {
         Self {
             max_same_tool_calls: max_same_tool_calls.max(2),
             tool_counts: HashMap::new(),
+            last_sig: None,
+            consecutive_same: 0,
             recent_lines: VecDeque::with_capacity(16),
         }
     }
 
     pub fn check_tool_call(&mut self, name: &str, args: &Value) -> Result<(), String> {
         let sig = format!("{name}::{}", serde_json::to_string(args).unwrap_or_default());
+        if self.last_sig.as_deref() == Some(sig.as_str()) {
+            self.consecutive_same += 1;
+        } else {
+            self.last_sig = Some(sig.clone());
+            self.consecutive_same = 1;
+        }
+
+        // Ekran görüntüsü / UI ağacı / tarayıcı snapshot gibi durum gözlem çağrıları
+        // araya başka bir eylem (tıklama, yazma, navigasyon) girdiğinde sıfırlanır;
+        // yalnızca art arda aynı çağrı yapıldığında tekrar koruması tetiklenir.
+        if is_stateful_observe_call(name, args) {
+            if self.consecutive_same > self.max_same_tool_calls {
+                return Err(format!(
+                    "Tekrar koruması: '{name}' aracını araya başka işlem yapmadan aynı argümanlarla art arda {} kez çağırdın — tekrara girdin. Mevcut sonuçlarla ilerle veya farklı bir eylem dene.",
+                    self.consecutive_same
+                ));
+            }
+            return Ok(());
+        }
+
         let cnt = self.tool_counts.entry(sig).or_insert(0);
         *cnt += 1;
         if *cnt > self.max_same_tool_calls {

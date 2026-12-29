@@ -68,6 +68,23 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 return Some("Hata: path boş".to_string());
             }
             let abs = resolve_fs_tool_path(state, sid, p_str, false);
+            let ext_lower = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+                return Some(match fs::metadata(&abs) {
+                    Ok(meta) => {
+                        let ps = abs.display().to_string();
+                        format!(
+                            "Görsel dosyası yüklendi ({} bayt): {ps}\n\n![Görsel]({ps})",
+                            meta.len()
+                        )
+                    }
+                    Err(e) => format!("Görsel okuma hatası ({}): {e}", abs.display()),
+                });
+            }
             match fs::read_to_string(&abs) {
                 Ok(txt) => {
                     const MAX_READ_CHARS: usize = 64_000;

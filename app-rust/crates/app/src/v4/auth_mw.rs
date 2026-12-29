@@ -93,6 +93,7 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/mcp"
     ) || path.starts_with("/api/file/")
         || path.starts_with("/api/hooks/")
+        || path.starts_with("/api/remote/")
 }
 
 fn attach_security_headers(mut resp: Response) -> Response {
@@ -136,8 +137,14 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
                 || req.headers().contains_key("forwarded")
                 || req.headers().contains_key("cf-connecting-ip");
             let host_only = extract_host_only(host);
-            let is_direct_local =
-                !forwarded && matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "::1");
+            let peer_is_loopback = req
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0.ip().is_loopback())
+                .unwrap_or(!cfg.bind_lan);
+            let is_direct_local = !forwarded
+                && peer_is_loopback
+                && matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "::1");
             if is_direct_local {
                 Ok(())
             } else if !host.is_empty() && !cfg.is_host_allowed(host) {

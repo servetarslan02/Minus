@@ -187,6 +187,7 @@ pub fn analyze_project(root: &Path) -> Value {
         "root": root.display().to_string(),
         "tech_stack": stack,
         "total_files_scanned": total_files,
+        "truncated": total_files >= 4000,
         "skipped_by_gitignore": skipped_gitignore,
         "gitignore_rules_loaded": rules.len(),
         "top_directories": top_dirs,
@@ -229,6 +230,10 @@ pub fn run_ast_grep(
         cmd.creation_flags(0x0800_0000);
     }
     let out = cmd.output().map_err(|e| format!("sg.exe çalıştırma hatası: {e}"))?;
+    if !out.status.success() && out.status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("sg.exe hata kodu {:?}: {stderr}", out.status.code()));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed: Vec<Value> = serde_json::from_str(&stdout).unwrap_or_default();
     let total = parsed.len();

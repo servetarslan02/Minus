@@ -20,6 +20,16 @@ pub(super) async fn api_send_message(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if sid.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçersiz oturum kimliği" }))).into_response();
+    }
+    if is_session_compacting(&sid) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
+        )
+            .into_response();
+    }
     let content = body
         .get("content")
         .and_then(|v| v.as_str())
@@ -171,12 +181,27 @@ pub(super) async fn api_send_message(
                     .await
                     .and_then(|m| m.pointer("/context/maxTokens").and_then(|v| v.as_u64()))
                     .unwrap_or(0);
-                let best = model_ctx.max(mon_ctx);
+                let best = if mon_ctx > 0 && model_ctx > 0 {
+                    mon_ctx.min(model_ctx)
+                } else if mon_ctx > 0 {
+                    mon_ctx
+                } else {
+                    model_ctx
+                };
                 if best > 0 { best } else { ctx_size }
             } else {
                 ctx_size
             };
+            let compaction_pct = read_compaction_threshold_from_yaml(&state_bg.paths.qwen_yaml, &active_model);
+            let tier1_pct = compaction_pct.saturating_sub(7).max(50);
+            let tier3_pct = compaction_pct.saturating_add(3).min(98);
             let tools_schema = builtin_agent_tools_schema();
+            let tools_tok: u64 = if tools_schema.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                estimate_tokens(&tools_schema.to_string()) as u64
+            } else {
+                0
+            };
+            let est_total_initial = est_tokens.saturating_add(tools_tok);
             let engine_label = if let Some(ref cp) = cloud_provider {
                 format!("cloud-{}", cp.provider)
             } else if use_strata {
@@ -188,9 +213,10 @@ pub(super) async fn api_send_message(
                 "type": "agent_meta",
                 "engine": engine_label,
                 "model": request_model,
-                "estimated_tokens": est_tokens,
+                "estimated_tokens": est_total_initial,
                 "ctx_size": ctx_size,
-                "needs_compaction": needs_compaction(est_tokens, ctx_size),
+                "compaction_threshold_pct": compaction_pct,
+                "needs_compaction": needs_compaction_at(est_total_initial, ctx_size, compaction_pct),
                 "tools_enabled": true,
                 "web_enabled": true
             });
@@ -217,9 +243,9 @@ pub(super) async fn api_send_message(
             let run_store = GenerationRunStore::new(&state_bg.paths.data_dir);
             let run_id = format!("run_{}_{}", sid_bg, now_ms());
             let mut completed_rounds: u32 = 0;
-            let mut calibration_ratio: f64 = 1.0;
             let mut overflow_retried = false;
             let mut text_loop_nudges: u8 = 0;
+            let mut pending_db_compaction_summary: Option<String> = None;
             let mut last_persisted_ctx: u64 = est_tokens;
             let mut prev_cached_ctx: u64 = {
                 let _g = state_bg.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -229,6 +255,14 @@ pub(super) async fn api_send_message(
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0)
             };
+            // Oturum yeniden açıldığında 0. turda gerçek Strata/llama token ölçeğini kullan (HTTP 400 taşmasını önler).
+            let mut calibration_ratio: f64 = if prev_cached_ctx > 0 && est_total_initial > 0 {
+                ((prev_cached_ctx as f64) / (est_total_initial as f64)).clamp(0.85, 2.00)
+            } else {
+                1.0
+            };
+            let mut last_real_prompt_tok: u64 = 0;
+            let mut last_raw_est_with_tools: u64 = 0;
 
             for _round in 0usize.. {
                 completed_rounds = (_round + 1) as u32;
@@ -243,34 +277,43 @@ pub(super) async fn api_send_message(
                 for recall_txt in crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg) {
                     messages.push(json!({ "role": "user", "content": recall_txt }));
                 }
-                let raw_est_tok = estimate_messages_tokens(&messages);
+                let raw_est_tok = estimate_messages_tokens(&messages).saturating_add(tools_tok);
                 let mut round_prompt_tok = ((raw_est_tok as f64) * calibration_ratio).round().max(1.0) as u64;
-                // Kademe 1 (KV-Cache Dostu — ≥ %88): Eski (son 8 mesajdan önceki) büyük araç çıktılarını tek satırlık
-                // mezar taşına indirge (dosya referansını koru) ve eski reasoning bloklarını temizle.
-                // %0–%88 aralığında geçmişe hiç dokunulmaz → Strata KV prefix önbelleği kırılmaz.
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(88) {
+                // Bir önceki turda motordan gelen gerçek prompt token sayısını taban (floor) al + yeni mesaj farkını ekle;
+                // böylece tahmin sapması veya araç şeması yüzünden gerçek bağlam doluluğu asla düşük hesaplanmaz.
+                if last_real_prompt_tok > 0 && last_raw_est_with_tools > 0 {
+                    let delta_raw = raw_est_tok.saturating_sub(last_raw_est_with_tools);
+                    let delta_cal = ((delta_raw as f64) * calibration_ratio).round().max(0.0) as u64;
+                    round_prompt_tok = round_prompt_tok.max(last_real_prompt_tok.saturating_add(delta_cal));
+                }
+                // Kademe 1 (KV-Cache Dostu — tier1_pct..compaction_pct): Yalnızca Kademe 2 eşiğinin altındayken eski büyük araç
+                // çıktılarını mezar taşına indirge; ≥ compaction_pct ise önce Kademe 2 LLM özetleyici gerçek araç çıktılarını görsün.
+                if ctx_size > 0
+                    && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(tier1_pct)
+                    && round_prompt_tok.saturating_mul(100) < ctx_size.saturating_mul(compaction_pct)
+                {
                     if clear_old_tool_results(&mut messages, 8, 1200) > 0 {
-                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                        last_real_prompt_tok = 0;
+                        last_raw_est_with_tools = 0;
+                        let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
+                        round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
                     }
                 }
-                // Kademe 2 (≥ %95): Kalıcı otomatik LLM compaction (az mesajda %82'ye acil budama)
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(95) {
+                // Kademe 2 (≥ compaction_pct): Kalıcı otomatik LLM compaction (az mesajda %82'ye acil budama)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(compaction_pct) {
                     let before_tok = round_prompt_tok;
-                    if messages.len() > 8 {
-                        let mut split_at = messages.len().saturating_sub(6);
-                        // Bölme noktası bir `tool` mesajının ortasına denk gelmesin (yetim tool koruması)
-                        while split_at < messages.len().saturating_sub(1)
-                            && messages[split_at].get("role").and_then(|v| v.as_str()) == Some("tool")
-                        {
-                            split_at += 1;
-                        }
+                    if let Some(split_at) = find_safe_auto_compact_split(&messages, 6) {
                         let old_slice = messages[1..split_at].to_vec();
-                        let (summary, _src) = generate_summary_via_llm(
+                        let cloud_key = cloud_provider.as_ref().map(|c| c.api_key.as_str());
+                        let transcript_budget = recommended_compaction_transcript_chars(ctx_size);
+                        let (summary, _src) = generate_summary_via_llm_with_budget(
                             &state_bg.http,
                             &backend_base,
+                            cloud_key,
                             Some(&request_model),
                             &old_slice,
-                            2400,
+                            6000,
+                            transcript_budget,
                         )
                         .await;
                         let mut compacted = Vec::with_capacity(8);
@@ -297,18 +340,30 @@ pub(super) async fn api_send_message(
                         }
                         compacted.extend(tail);
                         messages = compacted;
-                        let persisted = persist_compacted_summary_to_db(
-                            &state_bg.paths.session_db,
-                            &sid_bg,
-                            &agent_name,
-                            &active_model,
-                            6,
-                            &summary,
-                        )
-                        .map(|n| n > 0)
-                        .unwrap_or(false);
+                        // Bellek/DB sınır kaymasını önlemek için: tur içi araç/kullanıcı geçmişi henüz DB'ye yazılmadıysa
+                        // kalıcı DB sıkıştırmasını tur sonuna (`save_direct_turn_to_session_db_with_llm_user` sonrasına) ertele.
+                        let persisted = if _round == 0 && db_tool_history.is_empty() {
+                            persist_compacted_summary_with_state(
+                                &state_bg,
+                                &sid_bg,
+                                &agent_name,
+                                &active_model,
+                                6,
+                                &summary,
+                            )
+                            .map(|n| n > 0)
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !persisted {
+                            pending_db_compaction_summary = Some(summary.clone());
+                        }
                         turn_telem.prompt_tokens = 0;
-                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                        last_real_prompt_tok = 0;
+                        last_raw_est_with_tools = 0;
+                        let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
+                        round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
                         let ev_c = json!({
                             "type": "context_compacted",
                             "tier": 2,
@@ -319,10 +374,14 @@ pub(super) async fn api_send_message(
                         push(Bytes::from(format!("data: {ev_c}\n\n")));
                     } else {
                         let target_82 = ctx_size.saturating_mul(82) / 100;
-                        let target_raw = ((target_82 as f64) / calibration_ratio.max(0.75)).round() as u64;
-                        if hard_clamp_context(&mut messages, target_raw) > 0 {
+                        let target_raw = ((target_82 as f64) / calibration_ratio.max(0.75)).round().max(0.0) as u64;
+                        let target_msgs = target_raw.saturating_sub(tools_tok).max(2048);
+                        if hard_clamp_context(&mut messages, target_msgs) > 0 {
                             turn_telem.prompt_tokens = 0;
-                            round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                            last_real_prompt_tok = 0;
+                            last_raw_est_with_tools = 0;
+                            let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
+                            round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
                             let ev_c = json!({
                                 "type": "context_compacted",
                                 "tier": 2,
@@ -334,14 +393,18 @@ pub(super) async fn api_send_message(
                         }
                     }
                 }
-                // Kademe 3: Acil Taşma Bariyeri (bağlam hâlâ ≥ %98 ise deterministik tavan → %85)
-                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(98) {
+                // Kademe 3: Acil Taşma Bariyeri (bağlam hâlâ ≥ tier3_pct ise deterministik tavan → %85)
+                if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(tier3_pct) {
                     let before_tok = round_prompt_tok;
                     let target_85 = ctx_size.saturating_mul(85) / 100;
-                    let target_raw = ((target_85 as f64) / calibration_ratio.max(0.75)).round() as u64;
-                    if hard_clamp_context(&mut messages, target_raw) > 0 {
+                    let target_raw = ((target_85 as f64) / calibration_ratio.max(0.75)).round().max(0.0) as u64;
+                    let target_msgs = target_raw.saturating_sub(tools_tok).max(2048);
+                    if hard_clamp_context(&mut messages, target_msgs) > 0 {
                         turn_telem.prompt_tokens = 0;
-                        round_prompt_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                        last_real_prompt_tok = 0;
+                        last_raw_est_with_tools = 0;
+                        let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
+                        round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
                         let ev_c = json!({
                             "type": "context_compacted",
                             "tier": 3,
@@ -352,7 +415,7 @@ pub(super) async fn api_send_message(
                         push(Bytes::from(format!("data: {ev_c}\n\n")));
                     }
                 }
-                let round_raw_before_call = estimate_messages_tokens(&messages).max(1);
+                let round_raw_before_call = estimate_messages_tokens(&messages).saturating_add(tools_tok).max(1);
                 let _ = run_store.save_checkpoint(
                     &run_id,
                     &sid_bg,
@@ -407,21 +470,57 @@ pub(super) async fn api_send_message(
                     }
                 }
                 text_loop_nudges = 0;
-                if outcome.context_overflow && !overflow_retried {
+                // Model düşünürken bağlam tavanına (finish_reason == "length") çarpıp boş cevap + 0 araçla durduysa
+                // sessizce kesilmek yerine otomatik sıkıştırma + yeniden deneme tetikle.
+                let round_live_ctx_pre = if turn_telem.prompt_tokens > 0 {
+                    turn_telem.prompt_tokens.saturating_add(turn_telem.completion_tokens.max(total_gen_tok))
+                } else {
+                    round_prompt_tok.saturating_add(total_gen_tok)
+                };
+                let length_truncated_empty = outcome.finish_reason.as_deref() == Some("length")
+                    && outcome.round_text.trim().is_empty()
+                    && outcome.calls_to_run.is_empty()
+                    && (ctx_size == 0 || round_live_ctx_pre.saturating_mul(100) >= ctx_size.saturating_mul(85));
+                if (outcome.context_overflow || length_truncated_empty) && !overflow_retried {
                     overflow_retried = true;
-                    let before_tok = round_prompt_tok;
+                    let before_tok = round_prompt_tok.max(turn_telem.prompt_tokens);
                     let target_70 = if ctx_size > 0 {
-                        ctx_size.saturating_mul(70) / 100
+                        let raw_70 = ((ctx_size.saturating_mul(70) / 100) as f64 / calibration_ratio.max(0.75)).round().max(0.0) as u64;
+                        raw_70.saturating_sub(tools_tok)
                     } else {
-                        round_raw_before_call.saturating_mul(65) / 100
+                        round_raw_before_call.saturating_sub(tools_tok).saturating_mul(65) / 100
                     };
+                    if let Some(split_at) = find_safe_auto_compact_split(&messages, 6) {
+                        let old_slice = messages[1..split_at].to_vec();
+                        let summary = build_compaction_summary(&old_slice, 4200);
+                        let summary_block = format!("[OTOMATIK COMPACTION OZETI]\n{summary}");
+                        let mut compacted = Vec::with_capacity(8);
+                        compacted.push(messages[0].clone());
+                        let mut tail = messages[split_at..].to_vec();
+                        if tail.first().and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
+                            if let Some(existing) = tail[0].get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                                tail[0]["content"] = json!(format!("{summary_block}\n\n{existing}"));
+                            } else {
+                                compacted.push(json!({ "role": "user", "content": summary_block }));
+                            }
+                        } else {
+                            compacted.push(json!({ "role": "user", "content": summary_block }));
+                        }
+                        compacted.extend(tail);
+                        messages = compacted;
+                        pending_db_compaction_summary = Some(summary);
+                    }
                     let _ = hard_clamp_context(&mut messages, target_70.max(2048));
                     turn_telem.prompt_tokens = 0;
-                    let after_tok = ((estimate_messages_tokens(&messages) as f64) * calibration_ratio).round().max(1.0) as u64;
+                    turn_telem.completion_tokens = 0;
+                    last_real_prompt_tok = 0;
+                    last_raw_est_with_tools = 0;
+                    let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
+                    let after_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
                     let ev_c = json!({
                         "type": "context_compacted",
                         "tier": 3,
-                        "reason": "overflow_retry",
+                        "reason": if outcome.context_overflow { "overflow_retry" } else { "length_exhausted_retry" },
                         "before_tokens": before_tok,
                         "after_tokens": after_tok,
                         "persisted": false
@@ -431,9 +530,11 @@ pub(super) async fn api_send_message(
                 }
                 // Gerçek Strata/llama prompt token sayısına göre sonraki turları kalibre et
                 if turn_telem.prompt_tokens > 0 {
+                    last_real_prompt_tok = turn_telem.prompt_tokens;
+                    last_raw_est_with_tools = round_raw_before_call;
                     let measured_ratio = (turn_telem.prompt_tokens as f64) / (round_raw_before_call as f64);
                     if measured_ratio.is_finite() && measured_ratio > 0.2 {
-                        calibration_ratio = measured_ratio.clamp(0.75, 1.50);
+                        calibration_ratio = measured_ratio.clamp(0.75, 2.20);
                     }
                 }
                 let round_live_ctx = if turn_telem.prompt_tokens > 0 {
@@ -601,8 +702,11 @@ pub(super) async fn api_send_message(
                     messages.push(json!({ "role": "assistant", "content": assistant_to_save }));
                 }
             }
-            snapshot_session_live_messages(&sid_bg, &messages);
-            if !full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty() {
+            let deleted_mid_stream = was_cancelled && !session_exists_in_db(&state_bg.paths.session_db, &sid_bg);
+            if !deleted_mid_stream {
+                snapshot_session_live_messages(&sid_bg, &messages);
+            }
+            if !deleted_mid_stream && (!full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty()) {
                 if was_cancelled {
                     let db_path = state_bg.paths.session_db.clone();
                     let sid_save = sid_bg.clone();
@@ -612,6 +716,8 @@ pub(super) async fn api_send_message(
                     let llm_user_save = llm_user_text_bg.clone();
                     let tools_save = db_tool_history.clone();
                     let reasoning_save = full_reasoning.clone();
+                    let deferred_save = pending_db_compaction_summary.clone();
+                    let state_save = state_bg.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         save_direct_turn_to_session_db_with_llm_user(
                             &db_path,
@@ -626,6 +732,16 @@ pub(super) async fn api_send_message(
                             actual_in as i64,
                             actual_out as i64,
                         );
+                        if let Some(ref deferred_summary) = deferred_save {
+                            let _ = persist_compacted_summary_with_state(
+                                &state_save,
+                                &sid_save,
+                                &agent_save,
+                                &model_save,
+                                6,
+                                deferred_summary,
+                            );
+                        }
                     })
                     .await;
                 } else {
@@ -642,6 +758,16 @@ pub(super) async fn api_send_message(
                         actual_in as i64,
                         actual_out as i64,
                     );
+                    if let Some(ref deferred_summary) = pending_db_compaction_summary {
+                        let _ = persist_compacted_summary_with_state(
+                            &state_bg,
+                            &sid_bg,
+                            &agent_name,
+                            &active_model,
+                            6,
+                            deferred_summary,
+                        );
+                    }
                     crate::v4::extras::spawn_background_memory_extraction(
                         state_bg.http.clone(),
                         state_bg.paths.data_dir.clone(),
@@ -734,7 +860,7 @@ pub(super) async fn api_send_message(
         }
         drop(map);
         let trailing_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
-        if !trailing_recalls.is_empty() {
+        if !trailing_recalls.is_empty() && session_exists_in_db(&state_bg.paths.session_db, &sid_bg) {
             let url = format!(
                 "http://127.0.0.1:{}/api/sessions/{}/send",
                 state_bg.paths.web_port, sid_bg
@@ -754,4 +880,94 @@ pub(super) async fn api_send_message(
 
     pipe_job_response(job)
 }
+
+/// Otomatik sıkıştırma (Kademe 2 & overflow_retry) için yetim `tool` mesajı oluşturmayan
+/// güvenli bölme indeksini (`messages[1..split_at]` özetlenir, `messages[split_at..]` korunur) bulur.
+fn find_safe_auto_compact_split(messages: &[Value], keep_recent: usize) -> Option<usize> {
+    if messages.len() <= keep_recent.saturating_add(2) {
+        return None;
+    }
+    let is_tool = |idx: usize| -> bool {
+        messages
+            .get(idx)
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str())
+            == Some("tool")
+    };
+    let target = messages.len().saturating_sub(keep_recent);
+    if target <= 1 {
+        return None;
+    }
+    let mut forward = target;
+    while forward < messages.len() && is_tool(forward) {
+        forward += 1;
+    }
+    if forward > 1 && forward < messages.len() {
+        return Some(forward);
+    }
+    // Kuyruk tamamen `tool` mesajlarından oluşuyorsa: geriye yürüyüp bu araç çağrılarının
+    // sahibi olan `assistant` mesajını kuyruğa dahil et (asla yetim `tool` üretme).
+    let mut back = target;
+    while back > 1 && is_tool(back) {
+        back -= 1;
+    }
+    if back > 1 && !is_tool(back) {
+        Some(back)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod auto_compact_split_tests {
+    use super::find_safe_auto_compact_split;
+    use serde_json::{json, Value};
+
+    fn msg(role: &str) -> Value {
+        json!({ "role": role, "content": "x" })
+    }
+
+    #[test]
+    fn auto_compact_split_backs_up_to_owning_assistant_on_all_tool_tail() {
+        // system + user + asst + tool + asst(tc) + 6x tool = 11 mesaj
+        let mut msgs = vec![msg("system"), msg("user"), msg("assistant"), msg("tool"), msg("assistant")];
+        for _ in 0..6 {
+            msgs.push(msg("tool"));
+        }
+        let split = find_safe_auto_compact_split(&msgs, 6).expect("owning assistant bulunmalı");
+        assert_eq!(split, 4, "tüm 6 tool mesajının sahibi olan assistant(idx=4) korunmalı");
+        assert_eq!(msgs[split]["role"], "assistant");
+    }
+
+    #[test]
+    fn auto_compact_split_returns_none_when_no_safe_boundary_exists() {
+        // system + assistant(idx=1) + 7x tool = 9 mesaj -> index 1'i bölmeden yetimsiz sınır yok
+        let mut msgs = vec![msg("system"), msg("assistant")];
+        for _ in 0..7 {
+            msgs.push(msg("tool"));
+        }
+        assert_eq!(find_safe_auto_compact_split(&msgs, 6), None);
+    }
+
+    #[test]
+    fn auto_compact_split_skips_mid_tool_block_forward_when_non_tool_follows() {
+        let msgs = vec![
+            msg("system"),
+            msg("user"),
+            msg("assistant"),
+            msg("tool"),
+            msg("tool"),
+            msg("user"),
+            msg("assistant"),
+            msg("user"),
+            msg("assistant"),
+            msg("user"),
+        ];
+        // len=10, target=4 (tool) -> forward=5 (user)
+        let split = find_safe_auto_compact_split(&msgs, 6).expect("ileri kullanıcı sınırı");
+        assert_eq!(split, 5);
+        assert_eq!(msgs[split]["role"], "user");
+    }
+}
+
 

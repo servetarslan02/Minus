@@ -182,10 +182,14 @@ impl AppPaths {
                 data_dir.join("veri").join("web-todos.json"),
                 root.join("veri").join("web-todos.json"),
             ),
-            memory_db: prefer_existing(
-                data_dir.join("memory").join("minus-memory.db"),
-                data_dir.join("memory").join("minus-memory.db"),
-            ),
+            memory_db: env::var("JARVIS_MEMORY_DB")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    prefer_existing(
+                        data_dir.join("memory").join("minus-memory.db"),
+                        root.join("memory").join("minus-memory.db"),
+                    )
+                }),
             skills_dir: prefer_existing(data_dir.join("beceriler"), root.join("beceriler")),
             notes_dir: prefer_existing(data_dir.join("notlar"), root.join("notlar")),
             hooks_dir: prefer_existing(
@@ -365,7 +369,77 @@ pub fn read_active_model_from_yaml(path: &Path) -> (String, String, u64) {
     }
 
     // Önce aktif modelin qwen4.yaml içindeki context_size değerini oku (Strata için 262144)
+    let stripped_active = active_model
+        .strip_prefix("strata-")
+        .unwrap_or(&active_model)
+        .to_ascii_lowercase();
     let mut yaml_ctx: Option<u64> = None;
+    let mut yaml_ctx_fuzzy: Option<u64> = None;
+    let mut in_models = false;
+    let mut in_exact_model = false;
+    let mut in_fuzzy_model = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_models = t == "models:";
+            in_exact_model = false;
+            in_fuzzy_model = false;
+            continue;
+        }
+        if in_models && indent == 2 && t.ends_with(':') {
+            let name = t.trim_end_matches(':').trim();
+            in_exact_model = name == active_model;
+            let name_low = name.to_ascii_lowercase();
+            in_fuzzy_model = !in_exact_model
+                && !stripped_active.is_empty()
+                && (name_low == stripped_active || name_low.starts_with(&stripped_active));
+            continue;
+        }
+        if in_models && (in_exact_model || in_fuzzy_model) && indent >= 4 {
+            if let Some(rest) = t.strip_prefix("context_size:") {
+                let val = rest.split('#').next().unwrap_or(rest);
+                if let Ok(v) = val.trim().parse::<u64>() {
+                    if in_exact_model {
+                        yaml_ctx = Some(v);
+                        break;
+                    } else if yaml_ctx_fuzzy.is_none() {
+                        yaml_ctx_fuzzy = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    let yaml_ctx = yaml_ctx.or(yaml_ctx_fuzzy);
+
+    let ctx_size = if let Some(v) = yaml_ctx {
+        v
+    } else if let Ok(ini_raw) = fs::read_to_string(
+        path.parent()
+            .unwrap_or(Path::new("."))
+            .join("modeller.ini"),
+    ) {
+        let secs = parse_ini_sections(&ini_raw);
+        secs.get(&active_model)
+            .and_then(|s| s.get("ctx-size"))
+            .or_else(|| secs.get("*").and_then(|s| s.get("ctx-size")))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(262144)
+    } else {
+        262144
+    };
+    (active_model, agent_name, ctx_size)
+}
+
+/// Aktif modelin `qwen4.yaml` içindeki `compaction_threshold` değerini yüzde (50..=98) olarak okur.
+/// `0.95` gibi ondalık değerleri `95`'e çevirir; bulunamazsa `95` döner.
+pub fn read_compaction_threshold_from_yaml(path: &Path, active_model: &str) -> u64 {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 95;
+    };
     let mut in_models = false;
     let mut in_target_model = false;
     for line in raw.lines() {
@@ -385,33 +459,22 @@ pub fn read_active_model_from_yaml(path: &Path) -> (String, String, u64) {
             continue;
         }
         if in_models && in_target_model && indent >= 4 {
-            if let Some(rest) = t.strip_prefix("context_size:") {
-                let val = rest.split('#').next().unwrap_or(rest);
-                if let Ok(v) = val.trim().parse::<u64>() {
-                    yaml_ctx = Some(v);
-                    break;
+            if let Some(rest) = t.strip_prefix("compaction_threshold:") {
+                let val = rest.split('#').next().unwrap_or(rest).trim().trim_matches('"').trim_matches('\'');
+                if let Ok(f) = val.parse::<f64>() {
+                    if f.is_finite() && f > 0.0 {
+                        let pct = if f <= 1.0 {
+                            (f * 100.0).round() as u64
+                        } else {
+                            f.round() as u64
+                        };
+                        return pct.clamp(50, 98);
+                    }
                 }
             }
         }
     }
-
-    let ctx_size = if let Some(v) = yaml_ctx {
-        v
-    } else if let Ok(ini_raw) = fs::read_to_string(
-        path.parent()
-            .unwrap_or(Path::new("."))
-            .join("modeller.ini"),
-    ) {
-        let secs = parse_ini_sections(&ini_raw);
-        secs.get(&active_model)
-            .and_then(|s| s.get("ctx-size"))
-            .or_else(|| secs.get("*").and_then(|s| s.get("ctx-size")))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(262144)
-    } else {
-        262144
-    };
-    (active_model, agent_name, ctx_size)
+    95
 }
 
 /// Geçici test scriptleri, ekler ve ara dosyalar için `%TEMP%\minus` dizini.
@@ -472,13 +535,15 @@ mod tests {
         let yaml_path = dir.join("qwen4.yaml");
         fs::write(
             &yaml_path,
-            "models:\n  demo-model:\n    provider_opts:\n      context_size: 131072 # 128K\nagents:\n  jarvis:\n    model: demo-model # aktif\n",
+            "models:\n  demo-model:\n    compaction_threshold: 0.85 # %85\n    provider_opts:\n      context_size: 131072 # 128K\nagents:\n  jarvis:\n    model: demo-model # aktif\n",
         )
         .unwrap();
         let (model, agent, ctx) = read_active_model_from_yaml(&yaml_path);
         assert_eq!(model, "demo-model");
         assert_eq!(agent, "jarvis");
         assert_eq!(ctx, 131072);
+        assert_eq!(read_compaction_threshold_from_yaml(&yaml_path, "demo-model"), 85);
+        assert_eq!(read_compaction_threshold_from_yaml(&yaml_path, "other-model"), 95);
         let _ = fs::remove_dir_all(&dir);
     }
 }

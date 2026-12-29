@@ -38,7 +38,7 @@ function extractHeadings(markdown) {
   return out;
 }
 
-export default function ChatOutline({ messages = [], scrollRef }) {
+export default function ChatOutline({ messages = [], scrollRef, hidden = false }) {
   const [activeKey, setActiveKey] = useState("");
 
   const items = useMemo(() => {
@@ -134,10 +134,12 @@ export default function ChatOutline({ messages = [], scrollRef }) {
     setActiveKey(item.key);
   };
 
+  if (hidden) return null;
+
   return (
     <nav
       aria-label="Sohbet Başlıkları"
-      className="hidden xl:flex flex-col gap-1 absolute left-3.5 top-1/2 -translate-y-1/2 z-20 w-44 max-h-[58vh] overflow-y-auto select-none"
+      className="hidden xl:flex flex-col gap-1 absolute left-3 top-1/2 -translate-y-1/2 z-20 w-40 max-h-[58vh] overflow-y-auto select-none"
       style={{ scrollbarWidth: "none" }}
     >
       {items.map((it) => {

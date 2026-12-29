@@ -58,9 +58,26 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     (out, truncated)
 }
 
-/// Türkçe büyük `İ` harfi `to_lowercase()` sonrası `i\u{0307}` ürettiği için birleştirici noktayı temizler.
+/// Türkçe `İ`/`I`/`ı`/`i` ve İngilizce `I`/`i` harflerini hem arama hem tekilleştirmede
+/// tutarlı eşleşecek şekilde küçük harfe indirger.
 pub(crate) fn normalize_tr_lower(s: &str) -> String {
-    s.to_lowercase().replace('\u{0307}', "")
+    s.to_lowercase().replace('\u{0307}', "").replace('ı', "i")
+}
+
+pub(crate) fn merge_keywords_tr(a: &str, b: &str) -> String {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in a.split(',').chain(b.split(',')) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_tr_lower(trimmed);
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.join(", ")
 }
 
 pub fn open_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -104,18 +121,123 @@ pub(crate) fn ensure_memory_workspace_column(conn: &Connection) {
     if !table_exists(conn, "memory_items") {
         return;
     }
-    let has_col = conn
+    let cols: Vec<String> = conn
         .prepare("PRAGMA table_info(memory_items)")
         .ok()
         .and_then(|mut stmt| {
             stmt.query_map([], |r| r.get::<_, String>(1))
                 .ok()
-                .map(|rows| rows.flatten().any(|n| n == "workspace"))
+                .map(|rows| rows.flatten().collect())
         })
-        .unwrap_or(false);
-    if !has_col {
+        .unwrap_or_default();
+    if !cols.iter().any(|n| n == "workspace") {
         let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN workspace TEXT NOT NULL DEFAULT '';");
     }
+    if !cols.iter().any(|n| n == "access_count") {
+        let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;");
+    }
+    if !cols.iter().any(|n| n == "last_accessed_at") {
+        let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN last_accessed_at TEXT;");
+    }
+    ensure_memory_fts_table(conn);
+}
+
+pub(crate) fn ensure_memory_fts_table(conn: &Connection) {
+    if !table_exists(conn, "memory_items") {
+        return;
+    }
+    let created = conn
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+                norm_content,
+                norm_keywords,
+                norm_category,
+                tokenize='unicode61'
+            );",
+        )
+        .is_ok();
+    if !created {
+        return;
+    }
+    let fts_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM memory_items_fts", [], |r| r.get(0))
+        .unwrap_or(0);
+    if fts_cnt == 0 {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, COALESCE(content, ''), COALESCE(keywords, ''), COALESCE(category, 'genel')
+             FROM memory_items WHERE status = 'active'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                for (id, c, kw, cat) in rows.flatten() {
+                    let _ = sync_memory_fts_row(conn, id, &c, &kw, &cat);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_memory_fts_row(
+    conn: &Connection,
+    id: i64,
+    content: &str,
+    keywords: &str,
+    category: &str,
+) -> Result<(), rusqlite::Error> {
+    if !table_exists(conn, "memory_items_fts") {
+        return Ok(());
+    }
+    let _ = conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id]);
+    conn.execute(
+        "INSERT INTO memory_items_fts (rowid, norm_content, norm_keywords, norm_category) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            id,
+            normalize_tr_lower(content),
+            normalize_tr_lower(keywords),
+            normalize_tr_lower(category)
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_memory_fts_row(conn: &Connection, id: i64) {
+    if table_exists(conn, "memory_items_fts") {
+        let _ = conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id]);
+    }
+}
+
+/// Bağlama enjekte edilen aktif hafıza kayıtlarının erişim sayacını ve son erişim zamanını günceller.
+pub fn touch_memory_access(db_path: &Path, ids: &[i64]) {
+    if ids.is_empty() || !db_path.exists() {
+        return;
+    }
+    let _ = with_db_write(db_path, |conn| {
+        if !table_exists(conn, "memory_items") {
+            return Ok(());
+        }
+        let mut migrated = false;
+        for &id in ids {
+            let res = conn.execute(
+                "UPDATE memory_items SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = datetime('now') WHERE id = ?1",
+                params![id],
+            );
+            if res.is_err() && !migrated {
+                ensure_memory_workspace_column(conn);
+                migrated = true;
+                let _ = conn.execute(
+                    "UPDATE memory_items SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = datetime('now') WHERE id = ?1",
+                    params![id],
+                );
+            }
+        }
+        Ok(())
+    });
 }
 
 pub fn list_memories(db_path: &Path, search: &str, category: &str, limit: usize) -> Vec<Value> {
@@ -137,35 +259,42 @@ pub fn list_memories_scoped(
     }
     if let Ok(conn) = open_sqlite_ro(db_path) {
         let use_items = table_exists(&conn, "memory_items");
-        let has_cat = !category.is_empty();
-        let scan_limit: i64 = if s_low.is_empty() {
+        let cat_norm = normalize_tr_lower(category.trim());
+        let has_cat = !cat_norm.is_empty();
+        let scan_limit: i64 = if s_low.is_empty() && ws_norm.is_empty() && !has_cat {
             limit as i64
         } else {
             (limit.saturating_mul(20)).max(2000) as i64
         };
-        let has_ws_col = use_items
-            && conn
-                .prepare("PRAGMA table_info(memory_items)")
+        let cols: Vec<String> = if use_items {
+            conn.prepare("PRAGMA table_info(memory_items)")
                 .ok()
                 .and_then(|mut s| {
                     s.query_map([], |r| r.get::<_, String>(1))
                         .ok()
-                        .map(|rows| rows.flatten().any(|n| n == "workspace"))
+                        .map(|rows| rows.flatten().collect())
                 })
-                .unwrap_or(false);
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_ws_col = cols.iter().any(|n| n == "workspace");
+        let has_acc_col = cols.iter().any(|n| n == "access_count");
+        let has_last_acc = cols.iter().any(|n| n == "last_accessed_at");
+        let has_emb_col = cols.iter().any(|n| n == "embedding");
+        let has_upd_col = cols.iter().any(|n| n == "updated_at");
         let sql = if use_items {
             let ws_sel = if has_ws_col { "COALESCE(workspace, '')" } else { "''" };
-            if has_cat {
-                format!("SELECT id, content, category, keywords, importance, created_at, memory_type, status, {ws_sel} FROM memory_items WHERE status = 'active' AND category = ?1 ORDER BY importance DESC, id DESC LIMIT ?2")
-            } else {
-                format!("SELECT id, content, category, keywords, importance, created_at, memory_type, status, {ws_sel} FROM memory_items WHERE status = 'active' ORDER BY importance DESC, id DESC LIMIT ?1")
-            }
+            let acc_sel = if has_acc_col { "COALESCE(access_count, 0)" } else { "0" };
+            let la_sel = if has_last_acc { "COALESCE(last_accessed_at, '')" } else { "''" };
+            let emb_sel = if has_emb_col { "CASE WHEN embedding IS NOT NULL AND length(embedding) > 0 THEN 1 ELSE 0 END" } else { "0" };
+            let upd_sel = if has_upd_col { "COALESCE(updated_at, created_at, '')" } else { "COALESCE(created_at, '')" };
+            format!(
+                "SELECT id, content, category, keywords, importance, created_at, memory_type, status, {ws_sel}, {acc_sel}, {la_sel}, {emb_sel}, {upd_sel} \
+                 FROM memory_items WHERE status = 'active' ORDER BY importance DESC, id DESC LIMIT ?1"
+            )
         } else if table_exists(&conn, "memories") {
-            if has_cat {
-                "SELECT id, content, category, keywords, importance, created_at, 'semantic', 'active', '' FROM memories WHERE category = ?1 ORDER BY id DESC LIMIT ?2".to_string()
-            } else {
-                "SELECT id, content, category, keywords, importance, created_at, 'semantic', 'active', '' FROM memories ORDER BY id DESC LIMIT ?1".to_string()
-            }
+            "SELECT id, content, category, keywords, importance, created_at, 'semantic', 'active', '', 0, '', 0, created_at FROM memories ORDER BY id DESC LIMIT ?1".to_string()
         } else {
             return items;
         };
@@ -182,19 +311,22 @@ pub fn list_memories_scoped(
                     r.get::<_, String>(6).unwrap_or_else(|_| "semantic".into()),
                     r.get::<_, String>(7).unwrap_or_else(|_| "active".into()),
                     r.get::<_, String>(8).unwrap_or_default(),
+                    r.get::<_, i64>(9).unwrap_or(0),
+                    r.get::<_, String>(10).unwrap_or_default(),
+                    r.get::<_, i64>(11).unwrap_or(0) > 0,
+                    r.get::<_, String>(12).unwrap_or_default(),
                 ))
             };
-            let rows_res = if has_cat {
-                stmt.query_map(params![category, scan_limit], map_row)
-            } else {
-                stmt.query_map(params![scan_limit], map_row)
-            };
+            let rows_res = stmt.query_map(params![scan_limit], map_row);
             let mut ws_matched: Vec<Value> = Vec::new();
             let mut global_matched: Vec<Value> = Vec::new();
             if let Ok(rows) = rows_res {
-                for (id, content, cat, keywords, importance, created_at, memory_type, status, row_ws) in
+                for (id, content, cat, keywords, importance, created_at, memory_type, status, row_ws, access_count, last_accessed_at, has_embedding, updated_at) in
                     rows.flatten()
                 {
+                    if has_cat && normalize_tr_lower(cat.trim()) != cat_norm {
+                        continue;
+                    }
                     if !s_low.is_empty()
                         && !normalize_tr_lower(&content).contains(&s_low)
                         && !normalize_tr_lower(&keywords).contains(&s_low)
@@ -212,17 +344,24 @@ pub fn list_memories_scoped(
                         "keywords": keywords,
                         "importance": importance,
                         "created_at": created_at,
+                        "updated_at": updated_at,
                         "memory_type": memory_type,
                         "status": status,
-                        "workspace": row_ws
+                        "workspace": row_ws,
+                        "access_count": access_count,
+                        "last_accessed_at": last_accessed_at,
+                        "has_embedding": has_embedding
                     });
                     if !ws_norm.is_empty() && row_ws_norm == ws_norm {
                         ws_matched.push(obj);
-                    } else {
+                        if ws_matched.len() >= limit {
+                            break;
+                        }
+                    } else if global_matched.len() < limit {
                         global_matched.push(obj);
-                    }
-                    if ws_matched.len() + global_matched.len() >= limit.saturating_mul(2) {
-                        break;
+                        if ws_norm.is_empty() && global_matched.len() >= limit {
+                            break;
+                        }
                     }
                 }
             }
@@ -252,7 +391,15 @@ pub fn add_memory_scoped(
     importance: f64,
     workspace: &str,
 ) -> Result<i64, String> {
+    let content_clean = content.trim();
+    if content_clean.is_empty() {
+        return Err("Hafıza içeriği boş olamaz".into());
+    }
+    let cat_clean = if category.trim().is_empty() { "genel" } else { category.trim() };
+    let kw_clean = keywords.trim();
+    let imp = if importance.is_finite() { importance.clamp(0.0, 1.0) } else { 0.7 };
     let ws_clean = workspace.trim();
+    let ws_norm = normalize_tr_lower(ws_clean);
     with_db_write(db_path, |conn| {
         if !table_exists(conn, "memory_items") && !table_exists(conn, "memories") {
             let _ = conn.execute_batch(
@@ -275,46 +422,54 @@ pub fn add_memory_scoped(
         }
         if table_exists(conn, "memory_items") {
             ensure_memory_workspace_column(conn);
-            let norm = normalize_tr_lower(content.trim());
-            if let Ok((existing_id, existing_kw)) = conn.query_row(
-                "SELECT id, COALESCE(keywords, '') FROM memory_items
-                 WHERE status = 'active' AND normalized_content = ?1
-                 ORDER BY id DESC LIMIT 1",
-                params![norm],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            ) {
-                let merged_kw = if keywords.trim().is_empty() {
-                    existing_kw
-                } else if existing_kw.trim().is_empty() {
-                    keywords.trim().to_string()
-                } else {
-                    let mut parts: Vec<String> = existing_kw
-                        .split(',')
-                        .chain(keywords.split(','))
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    parts.sort();
-                    parts.dedup();
-                    parts.join(", ")
-                };
+            ensure_memory_fts_table(conn);
+            let norm = normalize_tr_lower(content_clean);
+            let existing_match: Option<(i64, String, String)> = conn
+                .prepare(
+                    "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel') FROM memory_items
+                     WHERE status = 'active' AND normalized_content = ?1
+                     ORDER BY id DESC",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    st.query_map(params![norm], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .ok()
+                    .and_then(|rows| {
+                        rows.flatten()
+                            .find(|(_, _, rws, _)| normalize_tr_lower(rws.trim()) == ws_norm)
+                            .map(|(id, kw, _, cat)| (id, kw, cat))
+                    })
+                });
+            if let Some((existing_id, existing_kw, existing_cat)) = existing_match {
+                let merged_kw = merge_keywords_tr(&existing_kw, kw_clean);
                 conn.execute(
                     "UPDATE memory_items
-                     SET importance = MAX(importance, ?1), keywords = ?2, workspace = CASE WHEN ?3 != '' THEN ?3 ELSE workspace END, updated_at = datetime('now')
-                     WHERE id = ?4",
-                    params![importance, merged_kw, ws_clean, existing_id],
+                     SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now')
+                     WHERE id = ?3",
+                    params![imp, merged_kw, existing_id],
                 )?;
+                let _ = sync_memory_fts_row(conn, existing_id, content_clean, &merged_kw, &existing_cat);
                 return Ok(existing_id);
             }
             conn.execute(
                 "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, workspace, valid_from, created_at, updated_at) \
                  VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', ?6, datetime('now'), datetime('now'), datetime('now'))",
-                params![category, content, norm, keywords, importance, ws_clean],
+                params![cat_clean, content_clean, norm, kw_clean, imp, ws_clean],
             )?;
+            let new_id = conn.last_insert_rowid();
+            let _ = sync_memory_fts_row(conn, new_id, content_clean, kw_clean, cat_clean);
+            return Ok(new_id);
         } else {
             conn.execute(
                 "INSERT INTO memories (content, category, keywords, importance, created_at) VALUES (?1, ?2, ?3, ?4, datetime('now'))",
-                params![content, category, keywords, importance],
+                params![content_clean, cat_clean, kw_clean, imp],
             )?;
         }
         Ok(conn.last_insert_rowid())
@@ -322,11 +477,18 @@ pub fn add_memory_scoped(
 }
 
 pub fn delete_memory(db_path: &Path, id: i64) -> Result<usize, String> {
+    if !db_path.exists() {
+        return Ok(0);
+    }
     with_db_write(db_path, |conn| {
         if table_exists(conn, "memory_items") {
-            conn.execute("DELETE FROM memory_items WHERE id = ?1", params![id])
-        } else {
+            let n = conn.execute("DELETE FROM memory_items WHERE id = ?1", params![id])?;
+            delete_memory_fts_row(conn, id);
+            Ok(n)
+        } else if table_exists(conn, "memories") {
             conn.execute("DELETE FROM memories WHERE id = ?1", params![id])
+        } else {
+            Ok(0)
         }
     })
 }
@@ -339,59 +501,115 @@ pub fn supersede_memory(
     category: Option<&str>,
     importance: Option<f64>,
 ) -> Result<i64, String> {
+    let new_clean = new_content.trim();
+    if new_clean.is_empty() {
+        return Err("Yeni hafıza içeriği boş olamaz".into());
+    }
+    if !db_path.exists() {
+        return Err(format!("Güncellenecek hafıza kaydı bulunamadı (id={old_id})"));
+    }
     with_db_write(db_path, |conn| {
+        if table_exists(conn, "memory_items") {
+            ensure_memory_workspace_column(conn);
+            ensure_memory_fts_table(conn);
+        }
         let tx = conn.transaction()?;
-        let mut old_cat = "genel".to_string();
-        let mut old_imp = 0.7f64;
-        let mut old_kw = String::new();
         let use_items = table_exists(&tx, "memory_items");
-        if use_items {
-            if let Ok((c, imp, kw)) = tx.query_row(
-                "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, '')
-                 FROM memory_items WHERE id = ?1",
+        let (old_cat, old_imp, old_kw, old_ws) = if use_items {
+            let row = tx.query_row(
+                "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, ''), COALESCE(workspace, '')
+                 FROM memory_items WHERE id = ?1 AND status = 'active'",
                 params![old_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)),
-            ) {
-                old_cat = c;
-                old_imp = imp;
-                old_kw = kw;
-            }
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
             tx.execute(
                 "UPDATE memory_items SET status = 'superseded', updated_at = datetime('now') WHERE id = ?1",
                 params![old_id],
             )?;
-        }
-        let final_cat = category.unwrap_or(&old_cat);
-        let final_imp = importance.unwrap_or(old_imp);
+            delete_memory_fts_row(&tx, old_id);
+            row
+        } else if table_exists(&tx, "memories") {
+            tx.query_row(
+                "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, ''), ''
+                 FROM memories WHERE id = ?1",
+                params![old_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+        } else {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        };
+        let final_cat = category.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&old_cat);
+        let raw_imp = importance.unwrap_or(old_imp);
+        let final_imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { old_imp.clamp(0.0, 1.0) };
         let new_id = if use_items {
-            let norm = normalize_tr_lower(new_content.trim());
-            if let Ok(existing_id) = tx.query_row(
-                "SELECT id FROM memory_items WHERE status = 'active' AND normalized_content = ?1 ORDER BY id DESC LIMIT 1",
-                params![norm],
-                |r| r.get::<_, i64>(0),
-            ) {
+            let norm = normalize_tr_lower(new_clean);
+            let old_ws_norm = normalize_tr_lower(old_ws.trim());
+            let existing_match: Option<(i64, String, String)> = tx
+                .prepare(
+                    "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel') FROM memory_items
+                     WHERE status = 'active' AND normalized_content = ?1
+                     ORDER BY id DESC",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    st.query_map(params![norm], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                    })
+                    .ok()
+                    .and_then(|rows| {
+                        rows.flatten()
+                            .find(|(_, _, rws, _)| normalize_tr_lower(rws.trim()) == old_ws_norm)
+                            .map(|(id, kw, _, cat)| (id, kw, cat))
+                    })
+                });
+            if let Some((eid, ekw, ecat)) = existing_match {
+                let merged_kw = merge_keywords_tr(&ekw, &old_kw);
                 tx.execute(
-                    "UPDATE memory_items SET importance = MAX(importance, ?1), updated_at = datetime('now') WHERE id = ?2",
-                    params![final_imp, existing_id],
+                    "UPDATE memory_items SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now') WHERE id = ?3",
+                    params![final_imp, merged_kw, eid],
                 )?;
-                existing_id
+                let _ = sync_memory_fts_row(&tx, eid, new_clean, &merged_kw, &ecat);
+                eid
             } else {
                 tx.execute(
-                    "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, valid_from, created_at, updated_at) \
-                     VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', datetime('now'), datetime('now'), datetime('now'))",
-                    params![final_cat, new_content, norm, old_kw, final_imp],
+                    "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, workspace, valid_from, created_at, updated_at) \
+                     VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', ?6, datetime('now'), datetime('now'), datetime('now'))",
+                    params![final_cat, new_clean, norm, old_kw, final_imp, old_ws],
                 )?;
-                tx.last_insert_rowid()
+                let nid = tx.last_insert_rowid();
+                let _ = sync_memory_fts_row(&tx, nid, new_clean, &old_kw, final_cat);
+                nid
             }
         } else {
             tx.execute(
                 "INSERT INTO memories (content, category, keywords, importance, created_at) VALUES (?1, ?2, ?3, ?4, datetime('now'))",
-                params![new_content, final_cat, old_kw, final_imp],
+                params![new_clean, final_cat, old_kw, final_imp],
             )?;
             tx.last_insert_rowid()
         };
         tx.commit()?;
         Ok(new_id)
+    })
+    .map_err(|e| {
+        if e.contains("no rows") || e.contains("QueryReturnedNoRows") {
+            format!("Güncellenecek hafıza kaydı bulunamadı (id={old_id})")
+        } else {
+            e
+        }
     })
 }
 
@@ -409,11 +627,12 @@ pub use graph::{
 };
 use graph::{cosine_sim_f32, decode_f32_le_bytes};
 pub use maintenance::{
-    backup_memory_db, clean_old_images, prune_old_memories, retention_clean_sessions,
-    retention_find_old_sessions,
+    backup_memory_db, clean_old_images, prune_old_memories, record_memory_episode,
+    retention_clean_sessions, retention_find_old_sessions, search_sessions_history,
 };
 pub use notes_skills::{
     delete_skill, list_notes, list_skills, read_note, save_global_summary, save_note, save_skill,
+    search_notes,
 };
 
 #[cfg(test)]
@@ -448,5 +667,438 @@ mod workspace_tests {
         assert_eq!(contents_a[0], "Proje A kurali", "Proje eşleşmesi genel kayıttan önce gelmeli");
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn destructive_memory_full_invariants_workspace_dedup_supersede_graph_backup_and_concurrency() {
+        let base = std::env::temp_dir().join(format!(
+            "minus_mem_destructive_{}_{}",
+            std::process::id(),
+            minus_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let missing_db = base.join("never-created.db");
+
+        // 1. Olmayan DB üzerinde delete/prune/query boş dosya oluşturmamalı ve hata fırlatmamalı
+        assert_eq!(delete_memory(&missing_db, 1).unwrap(), 0);
+        assert_eq!(delete_memory_edge(&missing_db, 1).unwrap(), 0);
+        assert_eq!(prune_old_memories(&missing_db, 30, 0.4), 0);
+        assert!(list_memories(&missing_db, "", "", 20).is_empty());
+        assert!(query_memory_edges(&missing_db, "test", true, 10).is_empty());
+        assert!(supersede_memory(&missing_db, 1, "yeni", None, None).is_err());
+        assert!(!missing_db.exists(), "Olmayan DB üzerinde silme/budama boş .db dosyası oluşturmamalı");
+
+        // 2. Workspace dedup izolasyonu: Proje B aynı metni ekleyince Proje A'yı gasp edememeli
+        let db = base.join("memory.db");
+        let id_a = add_memory_scoped(&db, "Rust derleyici 1.85 kullan", "karar", "rust", 0.8, "C:\\ProjA").unwrap();
+        let id_b = add_memory_scoped(&db, "Rust derleyici 1.85 kullan", "karar", "rust", 0.9, "C:\\ProjB").unwrap();
+        let id_g = add_memory_scoped(&db, "Rust derleyici 1.85 kullan", "karar", "rust", 0.7, "").unwrap();
+        assert_ne!(id_a, id_b, "Farklı workspace kayıtları birbirini gasp etmemeli");
+        assert_ne!(id_a, id_g, "Genel kayıt proje kaydını gasp etmemeli");
+        // Aynı workspace içinde Türkçe İ/ı normalize tekilleştirme + importance yükseltme
+        let id_a2 = add_memory_scoped(&db, "RUST DERLEYİCİ 1.85 KULLAN", "karar", "cargo", 0.95, "c:\\proja").unwrap();
+        assert_eq!(id_a, id_a2, "Aynı workspace içinde büyük/küçük Türkçe harf tekilleşmeli");
+
+        // 3. Scan-limit açlığı koruması: 50 yüksek öncelikli Proje B kaydı varken Proje A kaydı görünmeli
+        for i in 0..50 {
+            add_memory_scoped(&db, &format!("ProjB dolgu kuralı #{i}"), "karar", "dolgu", 1.0, "C:\\ProjB").unwrap();
+        }
+        let proj_a_list = list_memories_scoped(&db, "", "", "C:\\ProjA", 10);
+        assert!(
+            proj_a_list.iter().any(|v| v["id"].as_i64() == Some(id_a)),
+            "50 yüksek öncelikli başka workspace kaydı Proje A listesini aç bırakmamalı"
+        );
+
+        // 4. NaN / Infinity / sınır dışı importance + boş kategori sanitizasyonu
+        let id_nan = add_memory_scoped(&db, "NaN koruma testi içeriği", "   ", "nan", f64::NAN, "").unwrap();
+        let nan_row = list_memories(&db, "NaN koruma", "", 5);
+        assert_eq!(nan_row.len(), 1);
+        assert_eq!(nan_row[0]["id"].as_i64(), Some(id_nan));
+        assert_eq!(nan_row[0]["category"].as_str(), Some("genel"));
+        assert!((nan_row[0]["importance"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+
+        // 5. supersede_memory: olmayan ID reddedilmeli; var olan ID tahribatsız güncellenmeli
+        assert!(supersede_memory(&db, 999_999, "hayalet", None, None).is_err());
+        let id_sup = supersede_memory(&db, id_a, "Rust derleyici 1.86 kullan", None, Some(1.5)).unwrap();
+        assert_ne!(id_sup, id_a);
+        // Zaten superseded olmuş id_a tekrar supersede edilememeli (çift çatallanma koruması)
+        assert!(
+            supersede_memory(&db, id_a, "Çift supersede engeli", None, None).is_err(),
+            "Zaten superseded olan kayıt tekrar güncellenememeli"
+        );
+        // 25 yüksek önemli global kayıt varken workspace='C:\\ProjA' limit=5 isteğinde proje kaydı erken kesilmemeli
+        for i in 0..25 {
+            add_memory_scoped(&db, &format!("Global baskın kayıt #{i}"), "genel", "global", 1.0, "").unwrap();
+        }
+        let ws_priority = list_memories_scoped(&db, "", "KARAR", "C:\\ProjA", 5);
+        assert!(
+            ws_priority.iter().any(|v| v["id"].as_i64() == Some(id_sup)),
+            "25 global kayıt ve büyük harfli kategori filtresi varken proje kaydı düşmemeli"
+        );
+        // Keyword case-insensitive dedup doğrulaması
+        let id_kw = add_memory_scoped(&db, "Keyword dedup hedefi", "not", "Rust, İstanbul", 0.7, "").unwrap();
+        let id_kw2 = add_memory_scoped(&db, "keyword dedup hedefi", "not", "rust, istanbul, GPU", 0.8, "").unwrap();
+        assert_eq!(id_kw, id_kw2);
+        let kw_row = list_memories(&db, "Keyword dedup", "", 5);
+        assert_eq!(kw_row[0]["keywords"].as_str(), Some("Rust, İstanbul, GPU"));
+
+        // 5b. prune_old_memories: eski düşük önemli aktif temp kaydı budanmalı, yüksek önemli eski kayıt korunmalı
+        let id_old_temp = add_memory_scoped(&db, "Eski geçici not budanmalı", "temp", "temp", 0.25, "").unwrap();
+        let id_old_hi = add_memory_scoped(&db, "Eski kritik karar korunmalı", "karar", "kritik", 0.95, "").unwrap();
+        with_db_write(&db, |conn| {
+            conn.execute(
+                "UPDATE memory_items SET created_at = datetime('now', '-120 days') WHERE id IN (?1, ?2)",
+                params![id_old_temp, id_old_hi],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let pruned_cnt = prune_old_memories(&db, 90, 0.35);
+        assert!(pruned_cnt >= 1, "Eski düşük önemli temp kaydı budanmalı");
+        assert!(list_memories(&db, "Eski geçici not budanmalı", "", 5).is_empty());
+        assert_eq!(list_memories(&db, "Eski kritik karar korunmalı", "", 5).len(), 1);
+
+        // 6. Bi-temporal graf: NaN confidence koruması, supersede, limit=0, limit=1 tavanı, 2-hop yürüyüş
+        let (e1, s1) = upsert_memory_edge(&db, "Minus", "motor", "llama-v1", f64::NAN).unwrap();
+        assert_eq!(s1, 0);
+        let (e2, s2) = upsert_memory_edge(&db, "Minus", "motor", "Strata-v2", 0.95).unwrap();
+        assert_eq!(s2, 1, "Eski aktif kenar superseded olmalı");
+        assert_ne!(e1, e2);
+        let (_, _) = upsert_memory_edge(&db, "Strata-v2", "port", "18500", 0.9).unwrap();
+        assert!(query_memory_edges(&db, "Minus", false, 0).is_empty(), "limit=0 boş dönmeli");
+        assert!(query_memory_edges(&db, "Minus", false, 1).len() <= 1, "2-hop limit=1 tavanını aşmamalı");
+        let two_hop = query_memory_edges(&db, "Minus", false, 5);
+        assert!(two_hop.iter().any(|e| e["object"] == "Strata-v2" && e["hop"] == 1));
+        assert!(two_hop.iter().any(|e| e["object"] == "18500" && e["hop"] == 2));
+        let with_hist = query_memory_edges(&db, "Minus", true, 10);
+        assert!(with_hist.iter().any(|e| e["object"] == "llama-v1" && e["status"] == "superseded"));
+
+        // 7. Hibrit embedding + NaN/Inf vektör koruması + prompt-hook + session-start
+        set_memory_embedding(&db, id_sup, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        // Bozuk NaN/Inf vektör mevcut geçerli embedding'i ezmemeli ve cosine_sim_f32 0.0 dönmeli
+        set_memory_embedding(&db, id_sup, &[f32::NAN, 1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(cosine_sim_f32(&[f32::NAN, 1.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_sim_f32(&[f32::INFINITY, 1.0], &[1.0, 1.0]), 0.0);
+        let hybrid = build_prompt_context_hybrid(&db, "Bu tamamen alakasız bir vektör sorgusu", Some(&[0.99, 0.05, 0.0, 0.0]));
+        assert!(hybrid.contains("Rust derleyici 1.86 kullan"), "Hibrit vektör araması eşleşmeli: {hybrid}");
+        assert!(build_prompt_context(&db, "/compact").is_empty());
+        assert!(build_prompt_context(&db, "kısa").is_empty());
+        save_global_summary(&db, "Ana proje Minus Rust masaüstü ajanıdır.").unwrap();
+        let ss = build_session_start_context(&db);
+        assert!(ss.contains("Ana proje Minus Rust masaüstü ajanıdır."));
+
+        // 8. VACUUM INTO atomik yedekleme + aynı gün ikinci yedek + artık .tmp kalmaması
+        let backup_dir = base.join("yedekler");
+        let bpath = backup_memory_db(&db, &backup_dir).unwrap();
+        let bpath2 = backup_memory_db(&db, &backup_dir).unwrap();
+        assert!(Path::new(&bpath).is_file(), "Yedek dosyası oluşmalı: {bpath}");
+        assert!(Path::new(&bpath2).is_file(), "İkinci yedek dosyası sağlam kalmalı: {bpath2}");
+        assert!(std::fs::metadata(&bpath2).unwrap().len() > 0);
+        let parent_bak = Path::new(&bpath2).parent().unwrap();
+        let has_tmp = std::fs::read_dir(parent_bak)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "Atomik yedekleme sonrası .tmp dosyası kalmamalı");
+
+        // 9. 12 iş parçacığı eşzamanlı yazma + graf fırtınası (sıfır SQLITE_BUSY)
+        let mut handles = Vec::new();
+        for t in 0..12 {
+            let db_c = db.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..8 {
+                    add_memory_scoped(
+                        &db_c,
+                        &format!("Paralel stres t{t}-i{i} İSTANBUL"),
+                        "stres",
+                        "paralel",
+                        0.85,
+                        if t % 2 == 0 { "C:\\WS1" } else { "C:\\WS2" },
+                    )
+                    .expect("paralel hafıza yazma hatasız olmalı");
+                    upsert_memory_edge(&db_c, &format!("Node{t}"), "bag", &format!("Hedef{i}"), 0.9)
+                        .expect("paralel graf yazma hatasız olmalı");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let stress_rows = list_memories(&db, "paralel stres", "", 200);
+        assert_eq!(stress_rows.len(), 96, "12x8 paralel yazımın tamamı eksiksiz kalmalı");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fts5_bm25_access_recency_episodes_notes_and_session_search() {
+        let base = std::env::temp_dir().join(format!(
+            "minus_mem_vnext_{}_{}",
+            std::process::id(),
+            minus_core::now_ms()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = base.join("memory.db");
+        let notes_dir = base.join("notlar");
+        let session_db = base.join("session.db");
+
+        // 1. FTS5/BM25 + recency + access_count artışı
+        let old_id = add_memory_scoped(
+            &db,
+            "Rust derleme sistemi için cargo workspace ayarı eskiden yapıldı",
+            "karar",
+            "rust,cargo",
+            0.8,
+            "",
+        )
+        .unwrap();
+        let fresh_id = add_memory_scoped(
+            &db,
+            "Rust derleme sistemi için cargo workspace ayarı güncel olarak onaylandı",
+            "karar",
+            "rust,cargo",
+            0.8,
+            "",
+        )
+        .unwrap();
+        // Eski kaydın tarihini 120 gün geriye al
+        with_db_write(&db, |conn| {
+            conn.execute(
+                "UPDATE memory_items SET created_at = datetime('now', '-120 days'), updated_at = datetime('now', '-120 days') WHERE id = ?1",
+                params![old_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let hits = build_auto_context(&db, "rust cargo workspace derleme", 5);
+        assert!(hits.len() >= 2, "FTS5/BM25 her iki kaydı da bulmalı");
+        assert_eq!(
+            hits[0]["id"].as_i64(),
+            Some(fresh_id),
+            "Eşit önemde taze kayıt recency decay nedeniyle önde olmalı"
+        );
+
+        // touch_memory_access çalıştığını doğrula (access_count >= 1, last_accessed_at dolu)
+        let listed = list_memories(&db, "cargo workspace", "", 10);
+        let fresh_row = listed.iter().find(|r| r["id"].as_i64() == Some(fresh_id)).unwrap();
+        assert!(
+            fresh_row["access_count"].as_i64().unwrap_or(0) >= 1,
+            "build_auto_context sonrası access_count artmalı"
+        );
+        assert!(
+            !fresh_row["last_accessed_at"].as_str().unwrap_or("").is_empty(),
+            "last_accessed_at dolmalı"
+        );
+        assert_eq!(fresh_row["has_embedding"].as_bool(), Some(false));
+
+        // 2. record_memory_episode
+        let ep_id = record_memory_episode(
+            &db,
+            "sess-ep-1",
+            "Oturum Sıkıştırma: sess-ep-1",
+            "PostgreSQL 16 kararını sabitledik ve Redis önbellek aktif edildi.",
+        )
+        .unwrap();
+        assert!(ep_id > 0);
+
+        // 3. search_notes (Türkçe İ/ı duyarsız)
+        save_note(&notes_dir, "mimari-not.md", "# Mimari\nİSTANBUL sunucusu için Iğdır yedekleme planı.").unwrap();
+        save_note(&notes_dir, "diger.md", "Alakasız içerik burada.").unwrap();
+        let nhits = search_notes(&notes_dir, "istanbul ığdır", 10);
+        assert_eq!(nhits.len(), 1);
+        assert_eq!(nhits[0]["name"].as_str(), Some("mimari-not.md"));
+
+        // 4. search_sessions_history (başlık + özet + mesaj + Türkçe İ/ı)
+        with_db_write(&session_db, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, item_type TEXT, summary_text TEXT, message_json TEXT, position INTEGER);",
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at) VALUES ('s1', 'İstanbul Dağıtım Planı', datetime('now'))",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, item_type, summary_text, message_json, position) VALUES ('s1', 'message', NULL, '{\"role\":\"user\",\"content\":\"Kıbrıs sunucusuna Docker kurulumu yaptık\"}', 0)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at) VALUES ('s2', 'Genel Sohbet', datetime('now'))",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, item_type, summary_text, message_json, position) VALUES ('s2', 'summary', 'Iğdır sensör verisi özetlendi', NULL, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let sh1 = search_sessions_history(&session_db, "kıbrıs docker", 10);
+        assert_eq!(sh1.len(), 1);
+        assert_eq!(sh1[0]["session_id"].as_str(), Some("s1"));
+
+        let sh2 = search_sessions_history(&session_db, "IĞDIR sensör", 10);
+        assert_eq!(sh2.len(), 1);
+        assert_eq!(sh2[0]["session_id"].as_str(), Some("s2"));
+        assert_eq!(sh2[0]["matched_in"].as_str(), Some("summary"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_regression_edge_cases_pass() {
+        let base = std::env::temp_dir().join(format!(
+            "minus_mem_audit_reg_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let db = base.join("mem.db");
+        let session_db = base.join("sessions.db");
+        let notes_dir = base.join("notes");
+        let _ = std::fs::create_dir_all(&notes_dir);
+
+        // 1. Legacy episodes şeması (event_date kolonu yok) -> record_memory_episode otomatik eklemeli
+        with_db_write(&db, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE episodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at TEXT DEFAULT (datetime('now'))
+                );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let ep_id = record_memory_episode(&db, "legacy-s1", "Eski Şema", "Otomatik event_date göçü testi").unwrap();
+        assert!(ep_id > 0);
+
+        // 2. 310+ satır varken 300 limitinin gerisinde kalan eski FTS5 kaydı + bozuk UTF-8 timestamp panik yapmamalı
+        let deep_token = "KuvantumKatalogDerin991";
+        let deep_id = add_memory(
+            &db,
+            &format!("Eski kritik kayıt: {deep_token} yapılandırması"),
+            "fact",
+            deep_token,
+            0.9,
+        )
+        .unwrap();
+        // Eski timestamp + bozuk UTF-8 timestamp testi
+        with_db_write(&db, |conn| {
+            conn.execute(
+                "UPDATE memory_items SET updated_at = '2020-01-01 00:00:00', created_at = '2020-01-01 00:00:00' WHERE id = ?1",
+                rusqlite::params![deep_id],
+            )?;
+            // 305 daha yeni kayıt ekle ki deep_id ilk 300 dışına düşsün
+            for i in 0..305 {
+                let ts = if i == 0 {
+                    "Şubat-2026-bozuk-UTF8-tarih".to_string()
+                } else {
+                    "2026-12-01 12:00:00".to_string()
+                };
+                conn.execute(
+                    "INSERT INTO memory_items (category, content, keywords, importance, confidence, status, created_at, updated_at)
+                     VALUES ('note', ?1, 'bulk', 0.5, 0.8, 'active', ?2, ?2)",
+                    rusqlite::params![format!("dolgu kaydı numara {i}"), ts],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let ctx = build_auto_context(&db, &format!("{deep_token} nedir?"), 10);
+        assert!(
+            ctx.iter().any(|v| v["content"].as_str().unwrap_or("").contains(deep_token)),
+            "300 satır limitinin dışındaki FTS5 kaydı build_auto_context içinde bulunmalı; ctx={ctx:?}"
+        );
+
+        // 3. search_sessions_history: orphan session_items hariç tutulmalı, content dizisi eşleşmeli, limit=0 boş dönmeli
+        with_db_write(&session_db, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, item_type TEXT, summary_text TEXT, message_json TEXT, position INTEGER);",
+            )?;
+            // Orphan session_item (sessions tablosunda karşılığı yok)
+            conn.execute(
+                "INSERT INTO session_items (session_id, item_type, summary_text, message_json, position)
+                 VALUES ('ghost-session', 'message', NULL, '{\"role\":\"user\",\"content\":\"HayaletToken777\"}', 0)",
+                [],
+            )?;
+            // OpenAI/Anthropic content array formatı
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at) VALUES ('arr-sess', 'Dizi Mesaj Testi', datetime('now'))",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, item_type, summary_text, message_json, position)
+                 VALUES ('arr-sess', 'message', NULL, '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"AnthropicArrayToken888 bulundu\"}]}', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            search_sessions_history(&session_db, "HayaletToken777", 10).is_empty(),
+            "Orphan session_items sonuçlara sızmamalı"
+        );
+        let arr_hits = search_sessions_history(&session_db, "AnthropicArrayToken888", 10);
+        assert_eq!(arr_hits.len(), 1);
+        assert_eq!(arr_hits[0]["session_id"].as_str(), Some("arr-sess"));
+        assert!(
+            search_sessions_history(&session_db, "AnthropicArrayToken888", 0).is_empty(),
+            "limit=0 boş dönmeli"
+        );
+        save_note(&notes_dir, "kucuk.md", "NotAramaToken555").unwrap();
+        assert!(
+            search_notes(&notes_dir, "NotAramaToken555", 0).is_empty(),
+            "search_notes limit=0 boş dönmeli"
+        );
+
+        // 4. Hibrit bağlam: 3 sözlüksel eşleşme doluyken bile yüksek kosinüs benzerlikli vektör kaydı ezilmemeli
+        //    ve aşırı uzun (>600 karakter) kayıtlar promptu şişirmeden kırpılmalı
+        let hyb_db = base.join("hyb.db");
+        for idx in 1..=3 {
+            let long_pad = "x".repeat(750);
+            add_memory(
+                &hyb_db,
+                &format!("SözlükselAday{idx} AlfaBetaSorgu {long_pad}"),
+                "genel",
+                "AlfaBetaSorgu",
+                0.7,
+            )
+            .unwrap();
+        }
+        let sem_id = add_memory(
+            &hyb_db,
+            "AnlamsalZirveKaydi999: tamamen farklı kelimeler ama aynı kavram",
+            "karar",
+            "kavram",
+            0.9,
+        )
+        .unwrap();
+        set_memory_embedding(&hyb_db, sem_id, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        let hyb_ctx = build_prompt_context_hybrid(
+            &hyb_db,
+            "AlfaBetaSorgu hakkında bilgi ver",
+            Some(&[0.99, 0.01, 0.0, 0.0]),
+        );
+        assert!(
+            hyb_ctx.contains("AnlamsalZirveKaydi999"),
+            "3 sözlüksel kayıt doluyken yüksek benzerlikli vektör kaydı 1 yuva alabilmeli; ctx={hyb_ctx}"
+        );
+        assert!(
+            hyb_ctx.contains("…"),
+            "600 karakteri aşan hafıza içeriği prompt şişmesini önlemek için kırpılmalı"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -109,6 +109,86 @@ pub fn save_note(notes_dir: &Path, raw_name: &str, content: &str) -> Result<Stri
     Ok(name)
 }
 
+/// `notlar/` klasöründeki `.md`/`.txt` dosyalarda Türkçe `İ/ı` duyarsız tam metin araması yapar.
+pub fn search_notes(notes_dir: &Path, query: &str, limit: usize) -> Vec<Value> {
+    if limit == 0 || !notes_dir.is_dir() {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = crate::normalize_tr_lower(query.trim())
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(ToString::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(f64, Value)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(notes_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let low_name = name.to_ascii_lowercase();
+            if !(low_name.ends_with(".md") || low_name.ends_with(".txt")) {
+                continue;
+            }
+            // 2 MB üstü ham dosyaları belleğe yükleyip arama gecikmesi / OOM yaratma
+            if e.metadata().map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let norm_name = crate::normalize_tr_lower(&name);
+            let norm_text = crate::normalize_tr_lower(&text);
+            let mut score = 0.0f64;
+            for t in &tokens {
+                if norm_name.contains(t) {
+                    score += 3.0;
+                }
+                if norm_text.contains(t) {
+                    score += 2.0;
+                }
+            }
+            if score <= 0.0 {
+                continue;
+            }
+            let mut snippet = String::new();
+            for line in text.lines() {
+                let nl = crate::normalize_tr_lower(line);
+                if tokens.iter().any(|t| nl.contains(t)) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let (cut, _) = crate::truncate_chars(trimmed, 220);
+                        snippet = cut;
+                        break;
+                    }
+                }
+            }
+            if snippet.is_empty() {
+                let (cut, _) = crate::truncate_chars(text.trim(), 220);
+                snippet = cut;
+            }
+            hits.push((
+                score,
+                json!({
+                    "name": name,
+                    "score": score,
+                    "snippet": snippet
+                }),
+            ));
+        }
+    }
+    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    hits.into_iter().take(limit).map(|(_, v)| v).collect()
+}
+
 /// `bulut_ozet.py` / `global_ozet.py` yazma tarafı: `global_summary` (id=1) tablosunu oluşturur/günceller.
 pub fn save_global_summary(db_path: &Path, content: &str) -> Result<(), String> {
     with_db_write(db_path, |conn| {

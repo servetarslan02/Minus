@@ -488,7 +488,7 @@ pub(super) async fn run_round_tools(
                             let mut args_exec = parsed_args.clone();
                             if matches!(
                                 nm_exec.as_str(),
-                                "todo_yonet" | "todo" | "todo_listele" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
+                                "manage_todos" | "todo_yonet" | "todo" | "todo_listele" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
                             ) {
                                 if let Some(obj) = args_exec.as_object_mut() {
                                     obj.insert("_session_id".to_string(), json!(session_id));
@@ -579,7 +579,7 @@ pub(super) async fn run_round_tools(
                     }
                     if matches!(
                         nm.as_str(),
-                        "todo_yonet" | "todo" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
+                        "manage_todos" | "todo_yonet" | "todo" | "todo_ekle" | "todo_guncelle" | "todo_sil" | "todo_temizle" | "create_todos" | "update_todos"
                     ) {
                         let todos_path = session_todos_path(state_bg, Some(session_id));
                         let latest_todos = todos::load_todos(&todos_path);
@@ -606,7 +606,11 @@ pub(super) async fn run_round_tools(
                 });
                 db_tool_history.push(a_msg.clone());
                 messages.push(a_msg);
+                let mut tool_image_paths: Vec<PathBuf> = Vec::new();
                 for tm in tool_msgs {
+                    if let Some(txt) = tm.get("content").and_then(|v| v.as_str()) {
+                        collect_markdown_image_paths(txt, &mut tool_image_paths);
+                    }
                     db_tool_history.push(tm.clone());
                     messages.push(json!({
                         "role": "tool",
@@ -614,4 +618,89 @@ pub(super) async fn run_round_tools(
                         "content": tm.get("content").cloned().unwrap_or(json!(""))
                     }));
                 }
+                if !tool_image_paths.is_empty() {
+                    if let Some(vision_msg) = build_tool_images_user_message(&tool_image_paths) {
+                        messages.push(vision_msg);
+                    }
+                }
+}
+
+fn collect_markdown_image_paths(text: &str, out: &mut Vec<PathBuf>) {
+    let mut rest = text;
+    while let Some(start) = rest.find("![") {
+        rest = &rest[start + 2..];
+        let Some(mid) = rest.find("](") else { break; };
+        rest = &rest[mid + 2..];
+        let Some(end) = rest.find(')') else { break; };
+        let raw_path = rest[..end].trim();
+        rest = &rest[end + 1..];
+        if raw_path.is_empty()
+            || raw_path.starts_with("http://")
+            || raw_path.starts_with("https://")
+            || raw_path.starts_with("data:")
+        {
+            continue;
+        }
+        let pb = PathBuf::from(raw_path);
+        let ext = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+            && pb.is_file()
+            && !out.contains(&pb)
+        {
+            out.push(pb);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+}
+
+fn build_tool_images_user_message(paths: &[PathBuf]) -> Option<Value> {
+    use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+    const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    let mut parts: Vec<Value> = Vec::new();
+    let mut attached: Vec<String> = Vec::new();
+    for pb in paths {
+        let Ok(bytes) = std::fs::read(pb) else { continue; };
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            continue;
+        }
+        let ext = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/png",
+        };
+        let b64 = B64_STD.encode(&bytes);
+        let data_url = format!("data:{mime};base64,{b64}");
+        attached.push(pb.display().to_string());
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": data_url }
+        }));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut content = vec![json!({
+        "type": "text",
+        "text": format!(
+            "[Sistem: Araç çıktısındaki görsel doğrudan eklendi ({}). Görseli doğrudan inceleyebilirsin.]",
+            attached.join(", ")
+        )
+    })];
+    content.extend(parts);
+    Some(json!({
+        "role": "user",
+        "content": content
+    }))
 }

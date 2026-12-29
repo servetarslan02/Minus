@@ -134,16 +134,27 @@ impl ScheduledTaskStore {
 
     pub fn record_run(&self, task_id: i64, ok: bool, output: &str) -> Result<(), String> {
         let ts = now_ms();
+        self.record_run_with_start(task_id, ts, ok, output)
+    }
+
+    pub fn record_run_with_start(
+        &self,
+        task_id: i64,
+        started_at_ms: i64,
+        ok: bool,
+        output: &str,
+    ) -> Result<(), String> {
+        let finished_at_ms = now_ms();
         let status = if ok { "ok" } else { "error" };
         with_db_write(&self.db_path, |conn| {
             conn.execute(
                 "INSERT INTO task_runs (task_id, started_at_ms, finished_at_ms, ok, output)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![task_id, ts, ts, if ok { 1 } else { 0 }, output],
+                params![task_id, started_at_ms, finished_at_ms, if ok { 1 } else { 0 }, output],
             )?;
             conn.execute(
                 "UPDATE scheduled_tasks SET last_run_ms = ?1, last_status = ?2 WHERE id = ?3",
-                params![ts, status, task_id],
+                params![finished_at_ms, status, task_id],
             )?;
             Ok(())
         })
@@ -183,12 +194,7 @@ impl ToolTaskQueue {
                 .iter()
                 .filter(|(_, t)| t.status != "running")
                 .min_by_key(|(_, t)| t.finished_at_ms.unwrap_or(t.started_at_ms))
-                .map(|(k, _)| k.clone())
-                .or_else(|| {
-                    map.iter()
-                        .min_by_key(|(_, t)| t.started_at_ms)
-                        .map(|(k, _)| k.clone())
-                });
+                .map(|(k, _)| k.clone());
             if let Some(k) = evict {
                 map.remove(&k);
             } else {

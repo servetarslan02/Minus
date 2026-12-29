@@ -12,6 +12,10 @@ data/qwen4.yaml
 data/kurallar.md
 data/auth.json
 data/cloud-providers.json
+data/embed-config.json
+data/memory-extract-config.json
+data/tarayici-ayar.json
+data/io_guard.json
 
 # === Tarayıcı Profilleri, Önbellekler ve Çalışma Veritabanları ===
 data/veri/cdp-profile/
@@ -43,6 +47,8 @@ Microsoft/
 /lib/
 /tools/
 araclar/
+calismalar/
+.serena/
 
 # === Derleme Çıktıları ve Bağımlılıklar ===
 app-rust/target/

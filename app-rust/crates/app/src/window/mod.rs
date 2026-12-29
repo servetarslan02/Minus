@@ -84,10 +84,11 @@ fn build_child_tab(
     } else {
         url.trim()
     };
-    let wv = wry::WebViewBuilder::with_web_context(web_context)
+    let wv = wry::WebViewBuilder::new_with_web_context(web_context)
         .with_url(clean_url)
         .with_bounds(rect)
         .with_visible(visible)
+        .with_devtools(true)
         .with_initialization_script(COOKIE_CONSENT_AUTO_DISMISS_JS)
         .with_navigation_handler(move |nav_url| {
             if !is_webview_url_allowed(&nav_url) {
@@ -107,11 +108,11 @@ fn build_child_tab(
                 }
             }
         })
-        .with_new_window_req_handler(|req_url| {
+        .with_new_window_req_handler(|req_url, _features| {
             if !req_url.trim().is_empty() {
                 send_window_cmd(WindowCmd::BrowserNewTab(req_url));
             }
-            false
+            wry::NewWindowResponse::Deny
         })
         .build_as_child(window)
         .ok()?;
@@ -157,10 +158,41 @@ pub fn run_window(url: String) -> wry::Result<()> {
     let initial_focus_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial_focus_flag = initial_focus_done.clone();
 
-    let webview = wry::WebViewBuilder::with_web_context(&mut web_context)
+    let app_origin = {
+        let low = url.to_ascii_lowercase();
+        if let Some(scheme_end) = low.find("://") {
+            let rest = &low[scheme_end + 3..];
+            let host_port = rest.split('/').next().unwrap_or("");
+            format!("{}{}", &low[..scheme_end + 3], host_port)
+        } else {
+            String::new()
+        }
+    };
+    let nav_origin = app_origin.clone();
+    let webview = wry::WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&url)
         .with_background_color((24, 24, 28, 255))
-        .with_devtools(cfg!(debug_assertions))
+        .with_devtools(true)
+        .with_navigation_handler(move |nav_url| {
+            let low = nav_url.to_ascii_lowercase();
+            if low.starts_with("about:") || low.starts_with("blob:") || low.starts_with("data:") {
+                return true;
+            }
+            if !nav_origin.is_empty() && low.starts_with(&nav_origin) {
+                return true;
+            }
+            // Dış URL'lerin ana Minus arayüzünü ezmesini engelle; gömülü tarayıcı sekmesine yönlendir.
+            if is_webview_url_allowed(&nav_url) {
+                send_window_cmd(WindowCmd::BrowserNewTab(nav_url));
+            }
+            false
+        })
+        .with_new_window_req_handler(move |req_url, _features| {
+            if !req_url.trim().is_empty() && is_webview_url_allowed(&req_url) {
+                send_window_cmd(WindowCmd::BrowserNewTab(req_url));
+            }
+            wry::NewWindowResponse::Deny
+        })
         .with_on_page_load_handler(move |ev, _| {
             if matches!(ev, wry::PageLoadEvent::Finished)
                 && !initial_focus_flag.swap(true, std::sync::atomic::Ordering::SeqCst)

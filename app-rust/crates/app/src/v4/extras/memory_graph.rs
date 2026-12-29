@@ -72,38 +72,88 @@ pub async fn api_memory_graph_list(
         .get("include_history")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let limit = q
+    let raw_limit = q
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50)
-        .clamp(1, 200);
-    let edges = query_memory_edges(&state.paths.memory_db, query, include_history, limit);
+        .unwrap_or(50);
+    let edges = if raw_limit == 0 {
+        Vec::new()
+    } else {
+        query_memory_edges(&state.paths.memory_db, query, include_history, raw_limit.clamp(1, 200))
+    };
     Json(json!({ "ok": true, "edges": edges }))
 }
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
 pub async fn api_memory_graph_add(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let subject = body.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let predicate = body.get("predicate").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let predicate = body
+        .get("predicate")
+        .or_else(|| body.get("relation"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     let object = body.get("object").and_then(|v| v.as_str()).unwrap_or("").trim();
     let raw_conf = body.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.9);
     let confidence = if raw_conf.is_finite() { raw_conf.clamp(0.0, 1.0) } else { 0.9 };
     match upsert_memory_edge(&state.paths.memory_db, subject, predicate, object, confidence) {
-        Ok((id, superseded)) => Json(json!({ "ok": true, "id": id, "superseded": superseded })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Ok((id, superseded)) => {
+            crate::server::invalidate_memory_tool_caches(&state);
+            Json(json!({ "ok": true, "id": id, "superseded": superseded })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
 pub async fn api_memory_graph_delete(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<i64>,
-) -> Json<Value> {
+) -> Response {
     match delete_memory_edge(&state.paths.memory_db, id) {
-        Ok(removed) => Json(json!({ "ok": true, "removed": removed })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Ok(removed) => {
+            if removed > 0 {
+                crate::server::invalidate_memory_tool_caches(&state);
+            }
+            Json(json!({ "ok": true, "removed": removed })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
+}
+
+/// Yeni eklenen veya güncellenen bir hafıza kaydı için mevcut bulut gömme API'si
+/// (`fetch_embeddings_smart`: Gemini / Cloudflare Workers AI) üzerinden arka planda
+/// sıfır yerel VRAM kullanımıyla embedding hesaplayıp `memory_items.embedding` sütununa yazar.
+pub fn spawn_memory_embedding_for_id(
+    http: reqwest::Client,
+    data_dir: PathBuf,
+    memory_db: PathBuf,
+    id: i64,
+    content: String,
+) {
+    let trimmed = content.trim().to_string();
+    if id <= 0 || trimmed.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let safe_text = minus_browser::redact_sensitive_text(&trimmed);
+        if safe_text.trim().is_empty() {
+            return;
+        }
+        let (mut vecs, _) = fetch_embeddings_smart(&http, &data_dir, &[safe_text]).await;
+        if let Some(emb) = vecs.as_mut().and_then(|v| v.pop()) {
+            if !emb.is_empty() {
+                let _ = set_memory_embedding(&memory_db, id, &emb);
+            }
+        }
+    });
 }
 
 /// Sohbet turu sonrası sıfır gecikmeli, PII-redaksiyonlu bulut API hafıza ve bilgi grafı çıkarımı.
@@ -122,7 +172,10 @@ pub fn spawn_background_memory_extraction(
     if !load_memory_extract_enabled(&data_dir) {
         return;
     }
-    tokio::spawn(async move {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
         let safe_user = minus_browser::redact_sensitive_text(&u);
         let safe_asst: String = minus_browser::redact_sensitive_text(&assistant_text)
             .chars()
@@ -247,9 +300,12 @@ pub fn spawn_background_memory_extraction(
                 }
                 if let Ok(id) = add_memory(&memory_db, content, cat, kw, imp) {
                     mem_added += 1;
-                    let (mut vecs, _) = fetch_embeddings_smart(&http, &data_dir, &[content.to_string()]).await;
-                    if let Some(emb) = vecs.as_mut().and_then(|v| v.pop()) {
-                        let _ = set_memory_embedding(&memory_db, id, &emb);
+                    let safe_emb_text = minus_browser::redact_sensitive_text(content);
+                    if !safe_emb_text.trim().is_empty() {
+                        let (mut vecs, _) = fetch_embeddings_smart(&http, &data_dir, &[safe_emb_text]).await;
+                        if let Some(emb) = vecs.as_mut().and_then(|v| v.pop()) {
+                            let _ = set_memory_embedding(&memory_db, id, &emb);
+                        }
                     }
                 }
             }
@@ -272,6 +328,20 @@ pub fn spawn_background_memory_extraction(
                 }
                 if upsert_memory_edge(&memory_db, s, p, o, conf).is_ok() {
                     edges_added += 1;
+                }
+            }
+        }
+        if mem_added > 0 || edges_added > 0 {
+            let p1 = data_dir.join("veri").join("tool-onbellek.db");
+            if p1.exists() {
+                let _ = minus_tools::tool_cache::invalidate_ns(&p1, "agent_mem");
+                let _ = minus_tools::tool_cache::invalidate_ns(&p1, "api_mem");
+            }
+            if let Some(root_dir) = data_dir.parent() {
+                let p2 = root_dir.join("veri").join("tool-onbellek.db");
+                if p2.exists() && p2 != p1 {
+                    let _ = minus_tools::tool_cache::invalidate_ns(&p2, "agent_mem");
+                    let _ = minus_tools::tool_cache::invalidate_ns(&p2, "api_mem");
                 }
             }
         }

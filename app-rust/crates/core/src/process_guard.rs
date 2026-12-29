@@ -305,7 +305,6 @@ impl SelfKillGuard {
 
         const PROTECTED_IMAGES: &[&str] = &[
             "minus",
-            "minus",
             "llama-server",
             "whisper-server",
             "audiocpp_server",

@@ -307,11 +307,12 @@ impl RagStore {
         // sıfır-tahsisli byte dilimi üzerinden kosinüs hesaplanır; content/path yalnızca kazanan adaylar için çekilir)
         let q_norm = q_vec.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
         let mut vec_scores: Vec<(i64, f64)> = Vec::new();
+        let mut dim_mismatches: usize = 0;
         if let Ok(mut stmt) = conn.prepare("SELECT id, embedding FROM chunks") {
             if let Ok(rows) = stmt.query_map([], |r| {
                 let id: i64 = r.get(0)?;
                 let blob_ref = r.get_ref(1)?;
-                let sim = match blob_ref.as_bytes_or_null() {
+                let (sim, mismatched) = match blob_ref.as_bytes_or_null() {
                     Ok(Some(bytes)) if q_norm > 0.0 && bytes.len() == q_vec.len() * 4 => {
                         let mut dot = 0.0f64;
                         let mut nb = 0.0f64;
@@ -320,16 +321,27 @@ impl RagStore {
                             dot += (*qa as f64) * b;
                             nb += b * b;
                         }
-                        if nb > 0.0 { dot / (q_norm * nb.sqrt()) } else { 0.0 }
+                        let s = if nb > 0.0 { dot / (q_norm * nb.sqrt()) } else { 0.0 };
+                        (s, false)
                     }
-                    _ => 0.0,
+                    Ok(Some(bytes)) if q_norm > 0.0 && !bytes.is_empty() => (0.0, true),
+                    _ => (0.0, false),
                 };
-                Ok((id, sim))
+                Ok((id, sim, mismatched))
             }) {
-                for pair in rows.flatten() {
-                    vec_scores.push(pair);
+                for (id, sim, mismatched) in rows.flatten() {
+                    if mismatched {
+                        dim_mismatches += 1;
+                    }
+                    vec_scores.push((id, sim));
                 }
             }
+        }
+        if dim_mismatches > 0 {
+            eprintln!(
+                "[minus-rag] Uyarı: {dim_mismatches} blok gömme boyutu sorgu vektörüyle ({} dim) uyuşmadı; bu bloklar yalnız FTS ile değerlendirildi.",
+                q_vec.len()
+            );
         }
         vec_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 

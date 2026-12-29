@@ -344,6 +344,9 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if let Some(s) = sid.filter(|v| !v.trim().is_empty()) {
+                cmd.env("MINUS_SESSION_ID", s);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;

@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { api } from "../api.js";
 
 export function useVoiceMic({
@@ -245,6 +246,17 @@ export function useVoiceMic({
       toast(`Mikrofon açılamadı: ${e.message}`, "err");
     }
   };
+
+  useEffect(() => {
+    return () => {
+      cleanupVad();
+      try {
+        if (mediaRecRef.current && mediaRecRef.current.state === "recording") {
+          mediaRecRef.current.stop();
+        }
+      } catch {}
+    };
+  }, []);
 
   return { blobToWavBase64, cleanupVad, toggleMic };
 }

@@ -115,7 +115,7 @@ pub(super) fn resolve_local_npm_mcp(state: &AppState, ns: &str) -> Option<(Strin
             }
             return Some(("cmd.exe".into(), vec!["/c".into(), "npx".into(), "-y".into(), "shadcn@latest".into(), "mcp".into()]));
         }
-        "tarayici" => {
+        "playwright" | "browser" | "tarayici" => {
             let script = npm_modules.join("@playwright").join("mcp").join("cli.js");
             if script.exists() {
                 let out_dir = state.paths.data_dir.join("veri").join("tarayici");
@@ -211,15 +211,69 @@ pub(super) async fn dispatch_universal_tool(
     if is_builtin || ns == "core" {
         if tool_name == "manage_todos" {
             let todos_path = state.paths.data_dir.join("veri").join("todos.json");
-            let action = args.get("action").or_else(|| args.get("islem")).and_then(|v| v.as_str()).unwrap_or("list");
-            if matches!(action, "create" | "add" | "olustur" | "ekle") {
-                let desc = args.get("description").or_else(|| args.get("text")).or_else(|| args.get("aciklama")).and_then(|v| v.as_str()).unwrap_or("").trim();
-                if desc.is_empty() {
-                    return Err("manage_todos requires 'description'".into());
+            let action = args.get("action").or_else(|| args.get("islem")).and_then(|v| v.as_str()).unwrap_or("list").trim().to_ascii_lowercase();
+            return match action.as_str() {
+                "add" | "olustur" | "ekle" => {
+                    let desc = args.get("title").or_else(|| args.get("description")).or_else(|| args.get("text")).or_else(|| args.get("aciklama")).or_else(|| args.get("baslik")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if desc.is_empty() {
+                        return Err("manage_todos requires 'description'".into());
+                    }
+                    todos::add_todo(&todos_path, desc)
                 }
-                return todos::add_todo(&todos_path, desc);
-            }
-            return Ok(json!({ "todos": todos::load_todos(&todos_path) }));
+                "batch_create" | "toplu_olustur" | "create" | "set" => {
+                    let replace = args.get("replace").or_else(|| args.get("degistir")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut entries: Vec<(String, String)> = Vec::new();
+                    if let Some(arr) = args.get("tasks").or_else(|| args.get("todos")).or_else(|| args.get("items")).or_else(|| args.get("gorevler")).and_then(|v| v.as_array()) {
+                        for it in arr {
+                            if let Some(s) = it.as_str() {
+                                entries.push((s.to_string(), "bekliyor".to_string()));
+                            } else if let Some(obj) = it.as_object() {
+                                let desc = obj.get("title").or_else(|| obj.get("description")).or_else(|| obj.get("text")).or_else(|| obj.get("aciklama")).or_else(|| obj.get("baslik")).and_then(|v| v.as_str()).unwrap_or("");
+                                let st = obj.get("status").or_else(|| obj.get("durum")).and_then(|v| v.as_str()).unwrap_or("bekliyor");
+                                entries.push((desc.to_string(), st.to_string()));
+                            }
+                        }
+                    }
+                    if entries.is_empty() {
+                        return Err("manage_todos batch_create requires non-empty 'tasks'".into());
+                    }
+                    let items = todos::create_todos_batch(&todos_path, &entries, replace)?;
+                    Ok(json!({ "ok": true, "todos": items }))
+                }
+                "update" | "guncelle" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let status = args.get("status").or_else(|| args.get("durum")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if id.is_empty() || status.is_empty() {
+                        return Err("manage_todos update requires 'id' and 'status'".into());
+                    }
+                    if !todos::update_todo_status(&todos_path, id, status)? {
+                        return Err(format!("Görev bulunamadı: {id}"));
+                    }
+                    Ok(json!({ "ok": true, "id": id, "status": todos::normalize_status(status), "todos": todos::load_todos(&todos_path) }))
+                }
+                "delete" | "sil" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if id.is_empty() {
+                        return Err("manage_todos delete requires 'id'".into());
+                    }
+                    if !todos::delete_todo(&todos_path, id)? {
+                        return Err(format!("Görev bulunamadı: {id}"));
+                    }
+                    Ok(json!({ "ok": true, "deleted": id, "todos": todos::load_todos(&todos_path) }))
+                }
+                "clear" | "temizle" => {
+                    let clear_all = args.get("all").or_else(|| args.get("hepsi")).and_then(|v| v.as_bool());
+                    let only_done = if clear_all == Some(true) {
+                        false
+                    } else {
+                        args.get("only_done").or_else(|| args.get("only_completed")).or_else(|| args.get("sadece_bitenler")).and_then(|v| v.as_bool()).unwrap_or(false)
+                    };
+                    let cleared = todos::clear_todos(&todos_path, only_done)?;
+                    Ok(json!({ "ok": true, "cleared": cleared, "todos": todos::load_todos(&todos_path) }))
+                }
+                "list" | "listele" | "" => Ok(json!({ "todos": todos::load_todos(&todos_path) })),
+                other => Err(format!("Unsupported manage_todos action: {other}")),
+            };
         }
         if tool_name == "analyze_project" {
             let target = args
@@ -266,49 +320,168 @@ pub(super) async fn dispatch_universal_tool(
     }
 
     // Local Rust memory tools
-    if ns == "memory" || tool_name.starts_with("memory_") {
-        return match tool_name {
+    let canon_mem = minus_tools::canonical_tool_name(tool_name);
+    if ns == "memory" || canon_mem.starts_with("memory_") {
+        return match canon_mem {
             "memory_search" | "memory_context" => {
                 let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
                 let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("");
-                let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                Ok(json!({ "items": list_memories(&state.paths.memory_db, q, cat, lim) }))
+                let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+                let items = if raw_lim == 0 {
+                    Vec::new()
+                } else {
+                    list_memories_scoped(&state.paths.memory_db, q, cat, ws, raw_lim.clamp(1, 500) as usize)
+                };
+                Ok(json!({ "items": items }))
             }
             "memory_add" => {
                 let content = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
                 if content.is_empty() {
                     return Err("memory_add requires 'content'".into());
                 }
-                let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("general");
+                let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("genel");
                 let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("");
-                let imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.7);
-                let id = add_memory(&state.paths.memory_db, content, cat, kw, imp)?;
+                let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.7);
+                let imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.7 };
+                let id = add_memory_scoped(&state.paths.memory_db, content, cat, kw, imp, ws)?;
+                crate::v4::extras::spawn_memory_embedding_for_id(
+                    state.http.clone(),
+                    state.paths.data_dir.clone(),
+                    state.paths.memory_db.clone(),
+                    id,
+                    content.to_string(),
+                );
                 Ok(json!({ "ok": true, "id": id }))
             }
+            "memory_add_temp" => {
+                let content = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                if content.is_empty() {
+                    return Err("memory_add_temp requires 'content'".into());
+                }
+                let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("temp");
+                let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("temp");
+                let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.25);
+                let imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 0.34) } else { 0.25 };
+                let id = add_memory_scoped(&state.paths.memory_db, content, cat, kw, imp, ws)?;
+                Ok(json!({ "ok": true, "id": id, "temporary": true, "category": cat }))
+            }
             "memory_status" => {
-                let items = list_memories(&state.paths.memory_db, "", "", 500);
-                Ok(json!({ "ok": true, "active_records": items.len(), "aktif_kayit": items.len(), "db": state.paths.memory_db.display().to_string() }))
+                let (active_cnt, edge_cnt) = if state.paths.memory_db.exists() {
+                    if let Ok(conn) = open_sqlite_ro(&state.paths.memory_db) {
+                        let mc: i64 = conn
+                            .query_row("SELECT COUNT(*) FROM memory_items WHERE status = 'active'", [], |r| r.get(0))
+                            .unwrap_or_else(|_| list_memories(&state.paths.memory_db, "", "", 500).len() as i64);
+                        let ec: i64 = conn
+                            .query_row("SELECT COUNT(*) FROM memory_edges WHERE status = 'active'", [], |r| r.get(0))
+                            .unwrap_or(0);
+                        (mc, ec)
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                };
+                Ok(json!({
+                    "ok": true,
+                    "active_records": active_cnt,
+                    "aktif_kayit": active_cnt,
+                    "active_edges": edge_cnt,
+                    "aktif_kenar": edge_cnt,
+                    "db": state.paths.memory_db.display().to_string()
+                }))
             }
             "memory_consolidate" => {
                 let pruned = prune_old_memories(&state.paths.memory_db, 90, 0.35);
                 Ok(json!({ "ok": true, "pruned": pruned, "budanan": pruned }))
             }
             "memory_archive" => {
-                let backup = backup_memory_db(&state.paths.memory_db, &state.paths.data_dir.join("memory").join("backups"))?;
+                let db_path = state.paths.memory_db.clone();
+                let backup_dir = db_path
+                    .parent()
+                    .unwrap_or(&state.paths.data_dir)
+                    .join("yedekler");
+                let backup = tokio::task::spawn_blocking(move || backup_memory_db(&db_path, &backup_dir))
+                    .await
+                    .map_err(|e| e.to_string())??;
                 Ok(json!({ "ok": true, "backup": backup, "yedek": backup }))
+            }
+            "memory_update" => {
+                let Some(old_id) = args.get("id").and_then(|v| v.as_i64()) else {
+                    return Err("memory_update requires 'id'".into());
+                };
+                let content = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                if content.is_empty() {
+                    return Err("memory_update requires 'content'".into());
+                }
+                let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64());
+                let new_id = supersede_memory(&state.paths.memory_db, old_id, content, cat, imp)?;
+                crate::v4::extras::spawn_memory_embedding_for_id(
+                    state.http.clone(),
+                    state.paths.data_dir.clone(),
+                    state.paths.memory_db.clone(),
+                    new_id,
+                    content.to_string(),
+                );
+                Ok(json!({ "ok": true, "old_id": old_id, "id": new_id }))
+            }
+            "memory_graph_add" => {
+                let subj = args.get("subject").or_else(|| args.get("ozne")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                let rel = args
+                    .get("relation")
+                    .or_else(|| args.get("predicate"))
+                    .or_else(|| args.get("iliski"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let obj = args.get("object").or_else(|| args.get("nesne")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                let conf = args.get("confidence").or_else(|| args.get("guven")).and_then(|v| v.as_f64()).unwrap_or(0.85);
+                let (id, superseded) = upsert_memory_edge(&state.paths.memory_db, subj, rel, obj, conf)?;
+                Ok(json!({ "ok": true, "id": id, "superseded": superseded, "subject": subj, "relation": rel, "object": obj }))
+            }
+            "memory_graph_query" => {
+                let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+                let hist = args.get("include_history").or_else(|| args.get("gecmis_dahil")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+                let edges = if raw_lim == 0 {
+                    Vec::new()
+                } else {
+                    query_memory_edges(&state.paths.memory_db, q, hist, raw_lim.clamp(1, 200) as usize)
+                };
+                Ok(json!({ "ok": true, "edges": edges }))
             }
             _ => Err(format!("Unsupported memory tool: {tool_name}")),
         };
     }
 
-    // Local Rust notes tools
-    if ns == "notes" || tool_name.starts_with("note_") || tool_name == "notes_list" {
-        return match tool_name {
+    // Local Rust notes & session search tools
+    if canon_mem == "session_search" {
+        let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+        let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+        let items = if raw_lim == 0 {
+            Vec::new()
+        } else {
+            search_sessions_history(&state.paths.session_db, q, raw_lim.clamp(1, 50) as usize)
+        };
+        return Ok(json!({ "ok": true, "count": items.len(), "items": items }));
+    }
+    if ns == "notes" || canon_mem.starts_with("note_") || canon_mem == "notes_list" {
+        return match canon_mem {
             "notes_list" => Ok(json!({ "notes": list_notes(&state.paths.notes_dir) })),
             "note_read" => {
                 let n = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
                 if n.is_empty() {
                     return Err("note_read requires 'name'".into());
+                }
+                let exists = safe_resolve_under(&state.paths.notes_dir, n).map(|p| p.is_file()).unwrap_or(false)
+                    || (!n.ends_with(".md") && !n.ends_with(".txt") && [".md", ".txt"].iter().any(|ext| {
+                        safe_resolve_under(&state.paths.notes_dir, &format!("{n}{ext}")).map(|p| p.is_file()).unwrap_or(false)
+                    }));
+                if !exists {
+                    return Err(format!("Not bulunamadı: {n}"));
                 }
                 let txt = read_note(&state.paths.notes_dir, n)?;
                 Ok(json!({ "name": n, "content": txt }))
@@ -319,8 +492,18 @@ pub(super) async fn dispatch_universal_tool(
                 if n.is_empty() {
                     return Err("not_yaz için 'ad' veya 'name' gerekli".into());
                 }
-                save_note(&state.paths.notes_dir, n, c)?;
-                Ok(json!({ "ok": true, "name": n }))
+                let saved = save_note(&state.paths.notes_dir, n, c)?;
+                Ok(json!({ "ok": true, "name": saved }))
+            }
+            "note_search" => {
+                let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+                let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
+                let items = if raw_lim == 0 {
+                    Vec::new()
+                } else {
+                    search_notes(&state.paths.notes_dir, q, raw_lim.clamp(1, 50) as usize)
+                };
+                Ok(json!({ "ok": true, "count": items.len(), "items": items }))
             }
             _ => Err(format!("Desteklenmeyen not aracı: {tool_name}")),
         };
@@ -353,8 +536,14 @@ pub(super) async fn dispatch_universal_tool(
                 .await
                 .map_err(|e| format!("Web isteği hatası: {e}"))?;
             let status = resp.status().as_u16();
+            let content_type = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             let body_txt = resp.text().await.unwrap_or_default();
-            let preview: String = body_txt.chars().take(6000).collect();
+            let cleaned = if content_type.contains("html") || body_txt.trim_start().starts_with('<') {
+                strip_html_to_text(&body_txt)
+            } else {
+                body_txt
+            };
+            let preview: String = cleaned.chars().take(6000).collect();
             return Ok(json!({ "url": url, "status": status, "content": preview }));
         }
     }
@@ -416,7 +605,16 @@ pub(super) async fn dispatch_universal_tool(
             if let Some(err) = val.get("error") {
                 return Err(format!("MCP ({ns}) hatası: {err}"));
             }
-            return Ok(val.get("result").cloned().unwrap_or(val));
+            let result_val = val.get("result").cloned().unwrap_or(val);
+            if result_val.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                let err_txt = result_val
+                    .get("content")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.iter().find_map(|it| it.get("text").and_then(|t| t.as_str())))
+                    .unwrap_or("MCP aracı isError=true döndürdü");
+                return Err(format!("MCP ({ns}.{tool_name}) hatası: {err_txt}"));
+            }
+            return Ok(result_val);
         }
         let cmd = mcp_cfg.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if !cmd.is_empty() {
@@ -424,12 +622,21 @@ pub(super) async fn dispatch_universal_tool(
             let ns_owned = ns.to_string();
             let tool_owned = tool_name.to_string();
             let args_owned = args.clone();
-            return tokio::task::spawn_blocking(move || {
+            let result_val = tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
                 mcp_client::call_tool_pooled(&ns_owned, &cmd, &refs, &tool_owned, args_owned)
             })
             .await
-            .map_err(|e| format!("MCP görev hatası: {e}"))?;
+            .map_err(|e| format!("MCP görev hatası: {e}"))??;
+            if result_val.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                let err_txt = result_val
+                    .get("content")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.iter().find_map(|it| it.get("text").and_then(|t| t.as_str())))
+                    .unwrap_or("MCP aracı isError=true döndürdü");
+                return Err(format!("MCP ({ns}.{tool_name}) hatası: {err_txt}"));
+            }
+            return Ok(result_val);
         }
     }
 
@@ -438,12 +645,21 @@ pub(super) async fn dispatch_universal_tool(
         let ns_owned = ns.to_string();
         let tool_owned = tool_name.to_string();
         let args_owned = args.clone();
-        return tokio::task::spawn_blocking(move || {
+        let result_val = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
             mcp_client::call_tool_pooled(&ns_owned, &program, &refs, &tool_owned, args_owned)
         })
         .await
-        .map_err(|e| format!("MCP görev hatası: {e}"))?;
+        .map_err(|e| format!("MCP görev hatası: {e}"))??;
+        if result_val.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+            let err_txt = result_val
+                .get("content")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| arr.iter().find_map(|it| it.get("text").and_then(|t| t.as_str())))
+                .unwrap_or("MCP aracı isError=true döndürdü");
+            return Err(format!("MCP ({ns}.{tool_name}) hatası: {err_txt}"));
+        }
+        return Ok(result_val);
     }
 
     Err(format!(

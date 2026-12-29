@@ -132,10 +132,21 @@ impl RemoteAuthConfig {
     pub fn generate_api_key(&mut self) -> String {
         let mut bytes = [0u8; 32];
         if !fill_csprng(&mut bytes) {
-            // Son çare yedek entropi: zaman damgası + PID + rastgele hash
+            // Son çare yedek entropi: zaman damgası (ns) + atomik sayaç + PID + rastgele hash
             use std::collections::hash_map::RandomState;
             use std::hash::{BuildHasher, Hasher};
-            let mut acc = now_ms() as u64 ^ (std::process::id() as u64).rotate_left(17);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let mut acc = (now_ms() as u64)
+                ^ nanos.rotate_left(13)
+                ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (std::process::id() as u64).rotate_left(17);
             for chunk in bytes.chunks_mut(8) {
                 let mut h = RandomState::new().build_hasher();
                 h.write_u64(acc);
@@ -152,6 +163,10 @@ impl RemoteAuthConfig {
         }
         self.api_keys.insert(hex.clone());
         hex
+    }
+
+    pub fn revoke_api_key(&mut self, key: &str) -> bool {
+        self.api_keys.remove(key.trim())
     }
 }
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Cpu, RefreshCw, Download, ChevronDown, ChevronUp } from "lucide-react";
+import { Cpu, RefreshCw, Download, ChevronDown, ChevronUp, X, Trash2 } from "lucide-react";
 import { api } from "../../api.js";
 
 const STATUS_STYLE = {
@@ -7,8 +7,11 @@ const STATUS_STYLE = {
   RUNNING: "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]",
   QUEUED: "bg-[var(--warning-soft)] text-[var(--warning-text)] border-[var(--warning-border)]",
   ERROR: "bg-[var(--danger-soft)] text-[var(--danger-text)] border-[var(--danger-border)]",
+  CANCELLED: "bg-[var(--danger-soft)] text-[var(--danger-text)] border-[var(--danger-border)]",
   PENDING: "bg-[var(--bg-hover)] text-[var(--text-muted)] border-[var(--border)]",
 };
+
+const FINISHED_STATUSES = new Set(["COMPLETE", "ERROR", "CANCELLED"]);
 
 const KIND_LABELS = {
   gorsel: "Görsel",
@@ -26,6 +29,7 @@ export default function KaggleJobsWidget({ toast }) {
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
   const [resumingKind, setResumingKind] = useState(null);
+  const [clearing, setClearing] = useState(false);
 
   const fetchPending = async (live = false) => {
     if (live) setChecking(true);
@@ -43,13 +47,16 @@ export default function KaggleJobsWidget({ toast }) {
 
   useEffect(() => {
     fetchPending(false);
-    const id = setInterval(() => fetchPending(false), 45000);
+    const id = setInterval(() => fetchPending(false), 20000);
     return () => clearInterval(id);
   }, []);
 
   if (!jobs.length) return null;
 
   const readyCount = jobs.filter((j) => j.status === "COMPLETE").length;
+  const finishedKinds = jobs
+    .filter((j) => FINISHED_STATUSES.has(j.status))
+    .map((j) => j.kind);
 
   const handleResume = async (kind) => {
     setResumingKind(kind);
@@ -76,6 +83,30 @@ export default function KaggleJobsWidget({ toast }) {
     }
   };
 
+  const handleDismiss = async (kinds) => {
+    const list = Array.isArray(kinds) ? kinds : [kinds];
+    if (!list.length) return;
+    setClearing(true);
+    try {
+      const res = await api("/api/kaggle/dismiss", {
+        method: "POST",
+        body: JSON.stringify({ kinds: list }),
+      });
+      if (res?.ok) {
+        setJobs((prev) => prev.filter((j) => !list.includes(j.kind)));
+        toast?.(
+          list.length > 1
+            ? `${list.length} biten Kaggle işi temizlendi.`
+            : `${KIND_LABELS[list[0]] || list[0]} listeden kaldırıldı.`
+        );
+      }
+    } catch (e) {
+      toast?.(`Temizleme hatası: ${e.message}`, "err");
+    } finally {
+      setClearing(false);
+    }
+  };
+
   return (
     <div className="border-t border-[var(--border)] px-2.5 py-2 shrink-0">
       <div className="rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] overflow-hidden">
@@ -91,15 +122,26 @@ export default function KaggleJobsWidget({ toast }) {
           >
             <Cpu className={`w-3.5 h-3.5 shrink-0 ${readyCount > 0 ? "text-[var(--success-text)]" : "text-[var(--accent-text)]"}`} />
             <span className="text-[11.5px] font-medium text-[var(--text-primary)] truncate">
-              Kaggle GPU · {jobs.length} iş
+              {readyCount > 0 ? "Kaggle GPU" : `Kaggle GPU · ${jobs.length} iş`}
             </span>
             {readyCount > 0 && (
-              <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success-text)]">
-                {readyCount} hazır
+              <span className="shrink-0 whitespace-nowrap leading-none text-[10px] font-medium px-1.5 py-1 rounded-full bg-[var(--success-soft)] text-[var(--success-text)]">
+                {jobs.length > readyCount ? `${readyCount}/${jobs.length} hazır` : `${readyCount} hazır`}
               </span>
             )}
           </button>
           <div className="flex items-center gap-0.5 shrink-0">
+            {finishedKinds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleDismiss(finishedKinds)}
+                disabled={clearing}
+                className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+                title="Biten işleri temizle"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => fetchPending(true)}
@@ -125,14 +167,14 @@ export default function KaggleJobsWidget({ toast }) {
         </div>
 
         {open && (
-          <div className="px-2 pb-2 pt-1 space-y-1 border-t border-[var(--border-subtle)]">
+          <div className="px-2 pb-2 pt-1 space-y-1 max-h-48 overflow-y-auto border-t border-[var(--border-subtle)]">
             {jobs.map((j) => {
               const stClass = STATUS_STYLE[j.status] || STATUS_STYLE.PENDING;
               const busy = resumingKind === j.kind;
               return (
                 <div
                   key={j.kind}
-                  className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-[var(--bg-surface)]/70 border border-[var(--border-subtle)] text-[11px]"
+                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-[var(--bg-surface)]/70 border border-[var(--border-subtle)] text-[11px]"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-[var(--text-primary)] truncate">
@@ -148,11 +190,20 @@ export default function KaggleJobsWidget({ toast }) {
                   <button
                     type="button"
                     onClick={() => handleResume(j.kind)}
-                    disabled={busy}
+                    disabled={busy || clearing}
                     className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--bg-hover)] transition cursor-pointer shrink-0"
                     title="Durumu kontrol et ve hazırsa indir"
                   >
                     <Download className={`w-3 h-3 ${busy ? "animate-bounce" : ""}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDismiss(j.kind)}
+                    disabled={busy || clearing}
+                    className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--bg-hover)] transition cursor-pointer shrink-0"
+                    title="Listeden kaldır"
+                  >
+                    <X className="w-3 h-3" />
                   </button>
                 </div>
               );

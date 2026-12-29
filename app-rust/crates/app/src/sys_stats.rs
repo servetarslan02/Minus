@@ -1,14 +1,145 @@
-//! Windows sistem telemetrisi (RAM, CPU, Disk ve önbellekli `nvidia-smi` GPU).
+//! Windows sistem telemetrisi (1 saniyelik arka plan örnekleyici: RAM, CPU + sıcaklık, Disk, NVML GPU).
 
 use serde_json::{json, Value};
 use std::{
     process::Command,
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
-#[cfg(windows)]
+#[derive(Clone, Default)]
+struct LiveHwSnapshot {
+    gpu: Option<Value>,
+    cpu: Option<Value>,
+    ram: Option<Value>,
+    disk: Option<Value>,
+}
+
+static HW_SNAPSHOT: OnceLock<Arc<Mutex<LiveHwSnapshot>>> = OnceLock::new();
+
+fn hw_snapshot_cell() -> &'static Arc<Mutex<LiveHwSnapshot>> {
+    HW_SNAPSHOT.get_or_init(|| {
+        let initial = LiveHwSnapshot {
+            gpu: query_gpu_stats_live(),
+            cpu: query_cpu_stats_live_once(),
+            ram: query_system_ram_live(),
+            disk: query_disk_stats_live(),
+        };
+        let shared = Arc::new(Mutex::new(initial));
+        let worker = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("minus-hw-telemetry".into())
+            .spawn(move || run_hw_telemetry_loop(worker));
+        shared
+    })
+}
+
+fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
+    #[cfg(windows)]
+    let mut prev_cpu_times = read_system_times();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    #[cfg(windows)]
+    let mut cached_cpu_temp: Option<f64> = query_cpu_temp_celsius();
+    let mut tick: u64 = 0;
+
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        tick = tick.wrapping_add(1);
+
+        #[cfg(windows)]
+        let cpu_val = {
+            if tick % 2 == 0 {
+                if let Some(t) = query_cpu_temp_celsius() {
+                    cached_cpu_temp = Some(t);
+                }
+            }
+            let cur = read_system_times();
+            let mut util_pct = 0.0f64;
+            if let (Some(prev), Some(now)) = (prev_cpu_times, cur) {
+                let idle_d = now.0.saturating_sub(prev.0);
+                let total_d = now
+                    .1
+                    .saturating_sub(prev.1)
+                    .saturating_add(now.2.saturating_sub(prev.2));
+                if total_d > 0 {
+                    let busy = total_d.saturating_sub(idle_d);
+                    util_pct = ((busy as f64 / total_d as f64) * 100.0).clamp(0.0, 100.0);
+                }
+            }
+            if cur.is_some() {
+                prev_cpu_times = cur;
+            }
+            let mut obj = json!({
+                "util_pct": (util_pct * 10.0).round() / 10.0,
+                "cores": cores
+            });
+            if let Some(tc) = cached_cpu_temp {
+                obj["temp_c"] = json!((tc * 10.0).round() / 10.0);
+            }
+            Some(obj)
+        };
+        #[cfg(not(windows))]
+        let cpu_val: Option<Value> = None;
+
+        let gpu_val = query_gpu_stats_live();
+        let ram_val = query_system_ram_live();
+        let disk_val = if tick % 5 == 0 {
+            query_disk_stats_live()
+        } else {
+            None
+        };
+
+        if let Ok(mut guard) = shared.lock() {
+            if cpu_val.is_some() {
+                guard.cpu = cpu_val;
+            }
+            if gpu_val.is_some() {
+                guard.gpu = gpu_val;
+            }
+            if ram_val.is_some() {
+                guard.ram = ram_val;
+            }
+            if disk_val.is_some() {
+                guard.disk = disk_val;
+            }
+        }
+    }
+}
+
 pub fn query_system_ram() -> Option<Value> {
+    hw_snapshot_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.ram.clone())
+        .or_else(query_system_ram_live)
+}
+
+pub fn query_cpu_stats() -> Option<Value> {
+    hw_snapshot_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.cpu.clone())
+}
+
+pub fn query_disk_stats() -> Option<Value> {
+    hw_snapshot_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.disk.clone())
+        .or_else(query_disk_stats_live)
+}
+
+pub fn query_gpu_stats_cached() -> Option<Value> {
+    hw_snapshot_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.gpu.clone())
+}
+
+#[cfg(windows)]
+fn query_system_ram_live() -> Option<Value> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -48,12 +179,12 @@ pub fn query_system_ram() -> Option<Value> {
 }
 
 #[cfg(not(windows))]
-pub fn query_system_ram() -> Option<Value> {
+fn query_system_ram_live() -> Option<Value> {
     None
 }
 
 #[cfg(windows)]
-pub fn query_cpu_stats() -> Option<Value> {
+fn read_system_times() -> Option<(u64, u64, u64)> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct FileTime {
@@ -72,41 +203,224 @@ pub fn query_cpu_stats() -> Option<Value> {
             lp_user_time: *mut FileTime,
         ) -> i32;
     }
-    fn sample() -> Option<(u64, u64, u64)> {
-        let mut idle = FileTime { low: 0, high: 0 };
-        let mut kernel = FileTime { low: 0, high: 0 };
-        let mut user = FileTime { low: 0, high: 0 };
-        if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
-            return None;
-        }
-        Some((idle.to_u64(), kernel.to_u64(), user.to_u64()))
+    let mut idle = FileTime { low: 0, high: 0 };
+    let mut kernel = FileTime { low: 0, high: 0 };
+    let mut user = FileTime { low: 0, high: 0 };
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
     }
-    static PREV: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
-    let cell = PREV.get_or_init(|| Mutex::new(None));
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
-    let now = sample()?;
-    let mut util_pct = 0.0f64;
-    if let Ok(mut guard) = cell.lock() {
-        if let Some(prev) = *guard {
-            let idle_d = now.0.saturating_sub(prev.0);
-            let total_d = now.1.saturating_sub(prev.1).saturating_add(now.2.saturating_sub(prev.2));
-            if total_d > 0 {
-                let busy = total_d.saturating_sub(idle_d);
-                util_pct = ((busy as f64 / total_d as f64) * 100.0).clamp(0.0, 100.0);
-            }
-        }
-        *guard = Some(now);
-    }
-    Some(json!({ "util_pct": (util_pct * 10.0).round() / 10.0, "cores": cores }))
+    Some((idle.to_u64(), kernel.to_u64(), user.to_u64()))
 }
 
-#[cfg(not(windows))]
-pub fn query_cpu_stats() -> Option<Value> {
+#[cfg(windows)]
+fn wmi_query_f64_values(namespace: &str, query: &str, prop: &str) -> Vec<f64> {
+    use windows::core::{BSTR, Interface};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::System::Wmi::{
+        IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
+        WBEM_INFINITE,
+    };
+
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const RPC_C_AUTHZ_NONE: u32 = 0;
+
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr_init.is_ok();
+        let out = (|| -> Vec<f64> {
+            let Ok(locator) = CoCreateInstance::<_, IWbemLocator>(&WbemLocator, None, CLSCTX_INPROC_SERVER) else {
+                return Vec::new();
+            };
+            let Ok(svc) = locator.ConnectServer(
+                &BSTR::from(namespace),
+                &BSTR::new(),
+                &BSTR::new(),
+                &BSTR::new(),
+                0,
+                &BSTR::new(),
+                None,
+            ) else {
+                return Vec::new();
+            };
+            let _ = CoSetProxyBlanket(
+                &svc,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                None,
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            );
+            let Ok(enumerator) = svc.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            ) else {
+                return Vec::new();
+            };
+            let _ = CoSetProxyBlanket(
+                &enumerator,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                None,
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            );
+            let mut vals = Vec::new();
+            loop {
+                let mut objs = [None];
+                let mut returned = 0u32;
+                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                if hr.is_err() || returned == 0 {
+                    break;
+                }
+                if let Some(obj) = &objs[0] {
+                    let mut val = VARIANT::default();
+                    if obj
+                        .Get(&windows::core::HSTRING::from(prop), 0, &mut val, None, None)
+                        .is_ok()
+                    {
+                        let raw_opt: Option<f64> = u32::try_from(&val)
+                            .map(|v| v as f64)
+                            .ok()
+                            .or_else(|| i32::try_from(&val).map(|v| v as f64).ok())
+                            .or_else(|| u64::try_from(&val).map(|v| v as f64).ok())
+                            .or_else(|| i64::try_from(&val).map(|v| v as f64).ok())
+                            .or_else(|| f64::try_from(&val).ok())
+                            .or_else(|| u16::try_from(&val).map(|v| v as f64).ok())
+                            .or_else(|| i16::try_from(&val).map(|v| v as f64).ok())
+                            .or_else(|| {
+                                BSTR::try_from(&val)
+                                    .ok()
+                                    .and_then(|s| s.to_string().trim().parse::<f64>().ok())
+                            });
+                        if let Some(raw) = raw_opt {
+                            vals.push(raw);
+                        }
+                    }
+                }
+            }
+            let _ = Interface::as_raw(&svc);
+            vals
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+fn query_cpu_temp_wmi(namespace: &str, query: &str, prop: &str, tenths_kelvin: bool) -> Option<f64> {
+    let mut best_c: Option<f64> = None;
+    for raw in wmi_query_f64_values(namespace, query, prop) {
+        let c = if tenths_kelvin {
+            (raw / 10.0) - 273.15
+        } else if raw > 200.0 {
+            raw - 273.15
+        } else {
+            raw
+        };
+        if (15.0..=115.0).contains(&c) {
+            best_c = Some(best_c.map_or(c, |prev| prev.max(c)));
+        }
+    }
+    best_c
+}
+
+#[cfg(windows)]
+fn query_wmi_gpu_engine_util() -> Option<f64> {
+    let vals = wmi_query_f64_values(
+        "ROOT\\CIMV2",
+        "SELECT UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine",
+        "UtilizationPercentage",
+    );
+    if vals.is_empty() {
+        return None;
+    }
+    let sum: f64 = vals.into_iter().filter(|v| v.is_finite() && *v > 0.0).sum();
+    Some(sum.clamp(0.0, 100.0))
+}
+
+#[cfg(windows)]
+fn query_cpu_temp_celsius() -> Option<f64> {
+    // 1. Öncelik: Yönetici yetkisi gerektirmeyen Windows ThermalZoneInformation (Kelvin)
+    if let Some(c) = query_cpu_temp_wmi(
+        "ROOT\\CIMV2",
+        "SELECT Temperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
+        "Temperature",
+        false,
+    ) {
+        return Some(c);
+    }
+    // 2. Yedek: ACPI ThermalZone (0.1 Kelvin — yönetici izni varsa)
+    if let Some(c) = query_cpu_temp_wmi(
+        "ROOT\\WMI",
+        "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
+        "CurrentTemperature",
+        true,
+    ) {
+        return Some(c);
+    }
+    // 3. Yedek: LibreHardwareMonitor / OpenHardwareMonitor çalışıyorsa gerçek CPU paket sıcaklığı
+    for ns in ["ROOT\\LibreHardwareMonitor", "ROOT\\OpenHardwareMonitor"] {
+        if let Some(c) = query_cpu_temp_wmi(
+            ns,
+            "SELECT Value FROM Sensor WHERE SensorType='Temperature' AND Name LIKE '%CPU%'",
+            "Value",
+            false,
+        ) {
+            return Some(c);
+        }
+    }
     None
 }
 
 #[cfg(windows)]
-pub fn query_disk_stats() -> Option<Value> {
+fn query_cpu_stats_live_once() -> Option<Value> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let t1 = read_system_times()?;
+    std::thread::sleep(Duration::from_millis(80));
+    let t2 = read_system_times().unwrap_or(t1);
+    let idle_d = t2.0.saturating_sub(t1.0);
+    let total_d = t2
+        .1
+        .saturating_sub(t1.1)
+        .saturating_add(t2.2.saturating_sub(t1.2));
+    let util_pct = if total_d > 0 {
+        let busy = total_d.saturating_sub(idle_d);
+        ((busy as f64 / total_d as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut obj = json!({
+        "util_pct": (util_pct * 10.0).round() / 10.0,
+        "cores": cores
+    });
+    if let Some(tc) = query_cpu_temp_celsius() {
+        obj["temp_c"] = json!((tc * 10.0).round() / 10.0);
+    }
+    Some(obj)
+}
+
+#[cfg(not(windows))]
+fn query_cpu_stats_live_once() -> Option<Value> {
+    None
+}
+
+#[cfg(windows)]
+fn query_disk_stats_live() -> Option<Value> {
     unsafe extern "system" {
         fn GetDiskFreeSpaceExW(
             lp_directory_name: *const u16,
@@ -119,7 +433,14 @@ pub fn query_disk_stats() -> Option<Value> {
     let mut free_avail: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut total_free: u64 = 0;
-    if unsafe { GetDiskFreeSpaceExW(ROOT.as_ptr(), &mut free_avail, &mut total_bytes, &mut total_free) } == 0
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            ROOT.as_ptr(),
+            &mut free_avail,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    } == 0
         || total_bytes == 0
     {
         return None;
@@ -134,7 +455,7 @@ pub fn query_disk_stats() -> Option<Value> {
 }
 
 #[cfg(not(windows))]
-pub fn query_disk_stats() -> Option<Value> {
+fn query_disk_stats_live() -> Option<Value> {
     None
 }
 
@@ -160,6 +481,7 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     type NvmlDeviceGetMemoryInfo = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
     type NvmlDeviceGetUtilizationRates =
         unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+    type NvmlDeviceGetEngineUtil = unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32) -> i32;
     type NvmlDeviceGetTemperature = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
     type NvmlDeviceGetPowerUsage = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
     type NvmlDeviceGetClockInfo = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
@@ -169,6 +491,8 @@ fn query_gpu_stats_nvml() -> Option<Value> {
         get_name: NvmlDeviceGetName,
         get_memory: NvmlDeviceGetMemoryInfo,
         get_util: NvmlDeviceGetUtilizationRates,
+        get_enc_util: Option<NvmlDeviceGetEngineUtil>,
+        get_dec_util: Option<NvmlDeviceGetEngineUtil>,
         get_temp: Option<NvmlDeviceGetTemperature>,
         get_power: Option<NvmlDeviceGetPowerUsage>,
         get_clock: Option<NvmlDeviceGetClockInfo>,
@@ -210,12 +534,13 @@ fn query_gpu_stats_nvml() -> Option<Value> {
                 get_name: std::mem::transmute(sym(b"nvmlDeviceGetName\0")?),
                 get_memory: std::mem::transmute(sym(b"nvmlDeviceGetMemoryInfo\0")?),
                 get_util: std::mem::transmute(sym(b"nvmlDeviceGetUtilizationRates\0")?),
-                get_temp: sym(b"nvmlDeviceGetTemperature\0")
-                    .map(|p| unsafe { std::mem::transmute(p) }),
-                get_power: sym(b"nvmlDeviceGetPowerUsage\0")
-                    .map(|p| unsafe { std::mem::transmute(p) }),
-                get_clock: sym(b"nvmlDeviceGetClockInfo\0")
-                    .map(|p| unsafe { std::mem::transmute(p) }),
+                get_enc_util: sym(b"nvmlDeviceGetEncoderUtilization\0")
+                    .map(|p| std::mem::transmute(p)),
+                get_dec_util: sym(b"nvmlDeviceGetDecoderUtilization\0")
+                    .map(|p| std::mem::transmute(p)),
+                get_temp: sym(b"nvmlDeviceGetTemperature\0").map(|p| std::mem::transmute(p)),
+                get_power: sym(b"nvmlDeviceGetPowerUsage\0").map(|p| std::mem::transmute(p)),
+                get_clock: sym(b"nvmlDeviceGetClockInfo\0").map(|p| std::mem::transmute(p)),
             })
         })
         .as_ref()?;
@@ -243,6 +568,26 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     }
     let mut util = NvmlUtilization { gpu: 0, memory: 0 };
     let _ = unsafe { (api.get_util)(dev, &mut util) };
+    let mut enc_util: u32 = 0;
+    let mut dec_util: u32 = 0;
+    let mut sampling_us: u32 = 0;
+    if let Some(f) = api.get_enc_util {
+        if unsafe { f(dev, &mut enc_util, &mut sampling_us) } != 0 {
+            enc_util = 0;
+        }
+    }
+    if let Some(f) = api.get_dec_util {
+        if unsafe { f(dev, &mut dec_util, &mut sampling_us) } != 0 {
+            dec_util = 0;
+        }
+    }
+    // Görev Yöneticisi ile uyumlu: NVML (3D/CUDA/NVENC/NVDEC) + Windows WDDM GPU Engine sayacı
+    let nvml_util = util.gpu.max(enc_util).max(dec_util).min(100) as f64;
+    let overall_gpu_util = if nvml_util > 0.0 {
+        nvml_util
+    } else {
+        query_wmi_gpu_engine_util().unwrap_or(0.0).max(nvml_util)
+    };
 
     let mut temp_c: u32 = 0;
     if let Some(f) = api.get_temp {
@@ -265,7 +610,7 @@ fn query_gpu_stats_nvml() -> Option<Value> {
         "name": name,
         "vram_used_mb": vram_used_mb,
         "vram_total_mb": vram_total_mb,
-        "util_pct": util.gpu as f64,
+        "util_pct": (overall_gpu_util * 10.0).round() / 10.0,
         "mem_util_pct": util.memory as f64,
         "temp_c": temp_c as f64,
         "power_w": power_w,
@@ -273,27 +618,14 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     }))
 }
 
-pub fn query_gpu_stats_cached() -> Option<Value> {
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<Value>)>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new((None, None)));
-    if let Ok(guard) = cell.lock() {
-        if let Some(ts) = guard.0 {
-            if ts.elapsed() < Duration::from_secs(3) {
-                return guard.1.clone();
-            }
-        }
-    }
-
+fn query_gpu_stats_live() -> Option<Value> {
     #[cfg(windows)]
     if let Some(nvml_gpu) = query_gpu_stats_nvml() {
-        if let Ok(mut guard) = cell.lock() {
-            *guard = (Some(Instant::now()), Some(nvml_gpu.clone()));
-        }
         return Some(nvml_gpu);
     }
 
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=name,memory.used,memory.total,utilization.gpu,utilization.memory,temperature.gpu,power.draw,clocks.sm",
@@ -301,7 +633,7 @@ pub fn query_gpu_stats_cached() -> Option<Value> {
     ]);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let gpu = cmd.output().ok().and_then(|out| {
+    cmd.output().ok().and_then(|out| {
         if !out.status.success() {
             return None;
         }
@@ -321,9 +653,25 @@ pub fn query_gpu_stats_cached() -> Option<Value> {
             "power_w": parts[6].parse::<f64>().unwrap_or(0.0),
             "clock_mhz": parts[7].parse::<f64>().unwrap_or(0.0)
         }))
-    });
-    if let Ok(mut guard) = cell.lock() {
-        *guard = (Some(Instant::now()), gpu.clone());
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sys_stats_live_telemetry_check() {
+        let gpu = query_gpu_stats_live();
+        let cpu = query_cpu_stats_live_once();
+        let ram = query_system_ram_live();
+        let disk = query_disk_stats_live();
+        println!("GPU: {:?}", gpu);
+        println!("CPU: {:?}", cpu);
+        println!("RAM: {:?}", ram);
+        println!("DISK: {:?}", disk);
+        assert!(cpu.is_some());
+        assert!(ram.is_some());
+        assert!(disk.is_some());
     }
-    gpu
 }

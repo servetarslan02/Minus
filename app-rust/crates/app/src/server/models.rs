@@ -43,10 +43,42 @@ fn read_strata_model_opts_from_yaml(yaml_path: &Path, folder_low: &str) -> Value
     Value::Object(cfg)
 }
 pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value> {
+    // Harici Strata çalışıyorsa ve aktif config bilinmiyorsa canlı /v1/models kimliğini al
+    let live_strata_model_id: String = if port_open(state.paths.strata_port) {
+        let mut req = state
+            .http
+            .get(format!("{}/v1/models", state.paths.strata_base()))
+            .timeout(Duration::from_millis(800));
+        if let Some(key) = get_strata_api_key() {
+            req = req.bearer_auth(key);
+        }
+        match req.send().await.ok().and_then(|r| r.error_for_status().ok()) {
+            Some(r) => {
+                let v = r.json::<Value>().await.unwrap_or(Value::Null);
+                v.get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|m| m.get("id"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            }
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+
     let state_scan = state.clone();
+    let live_strata_id_clone = live_strata_model_id.clone();
     let (
         hf_dir,
         strata_running,
+        strata_starting,
+        active_strata_cfg_path,
+        active_strata_model_id,
+        active_strata_model_name,
         llama_running,
         active_model,
         agent_name,
@@ -64,6 +96,27 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
     let (active_model, agent_name, ctx_size) = read_active_model_from_yaml(&state.paths.qwen_yaml);
     let llama_running = port_open(state.paths.llama_port);
     let strata_running = port_open(state.paths.strata_port);
+    let strata_starting = is_strata_managed_by_minus(&state) && !strata_running;
+    let active_strata_info = get_active_strata_info(&state);
+    let active_strata_cfg_path = active_strata_info
+        .as_ref()
+        .and_then(|v| v.get("config_path").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let mut active_strata_model_id = active_strata_info
+        .as_ref()
+        .and_then(|v| v.get("model_id").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if active_strata_model_id.is_empty() && !live_strata_id_clone.is_empty() {
+        active_strata_model_id = live_strata_id_clone.clone();
+    }
+    let active_strata_model_name = active_strata_info
+        .as_ref()
+        .and_then(|v| v.get("shape_title").and_then(|x| x.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| active_strata_model_id.clone());
     let hf_dir = find_hf_hub_dir();
 
     let norm_path = |s: &str| -> String {
@@ -145,11 +198,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 .map(|(p, _)| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string())
                 .unwrap_or_else(|| folder_name.clone());
             let quant = detect_quant_from_name(&primary_name);
-            let active_low = active_model.to_ascii_lowercase();
             let folder_low = folder_name.to_ascii_lowercase();
-            let active_match = active_low == format!("strata-{folder_low}")
-                || (active_low == folder_low)
-                || (strata_running && !llama_running && active_low.contains(&folder_low));
             let display_name = format!("Strata — {folder_name}");
             let id = format!("strata-{folder_name}");
             let strata_yaml_cfg = read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &folder_low);
@@ -170,7 +219,33 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                     shard_ok = false;
                 }
             }
-            let strata_native_cfg = find_strata_config_for_model(&folder_name);
+            let strata_native_cfg = find_strata_config_for_folder(&dir, &folder_name);
+            let running_cfg_norm = norm_path(&active_strata_cfg_path);
+            let running_id_low = active_strata_model_id.trim().to_ascii_lowercase();
+            let this_cfg_norm = strata_native_cfg
+                .as_ref()
+                .and_then(|c| c.get("config_path").and_then(|v| v.as_str()))
+                .map(&norm_path)
+                .unwrap_or_default();
+            let this_mn_low = strata_native_cfg
+                .as_ref()
+                .and_then(|c| c.get("model_name").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let active_match = if !running_cfg_norm.is_empty() && !this_cfg_norm.is_empty() {
+                this_cfg_norm == running_cfg_norm
+            } else if !running_id_low.is_empty() {
+                (!this_mn_low.is_empty() && this_mn_low == running_id_low)
+                    || running_id_low == folder_low
+                    || running_id_low == format!("strata-{folder_low}")
+            } else {
+                let active_low = active_model.to_ascii_lowercase();
+                (!this_mn_low.is_empty()
+                    && (active_low == this_mn_low || active_low == format!("strata-{this_mn_low}")))
+                    || active_low == format!("strata-{folder_low}")
+                    || active_low == folder_low
+            };
             models.push(json!({
                 "id": id,
                 "name": display_name,
@@ -186,6 +261,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "shards": format!("{shard_cnt}/{shard_cnt}"),
                 "kind": "strata",
                 "active_strata": active_match && strata_running && !llama_running,
+                "starting_strata": active_match && strata_starting,
                 "has_strata_config": strata_native_cfg.is_some(),
                 "ini_config": strata_yaml_cfg,
                 "strata_config": strata_native_cfg
@@ -198,25 +274,42 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
         let existing_cfg_paths: std::collections::HashSet<String> = models
             .iter()
             .filter_map(|m| m.pointer("/strata_config/config_path").and_then(|v| v.as_str()))
-            .map(|s| s.to_ascii_lowercase())
+            .map(|s| norm_path(s))
             .collect();
         let existing_model_names: std::collections::HashSet<String> = models
             .iter()
             .filter_map(|m| m.pointer("/strata_config/model_name").and_then(|v| v.as_str()))
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let mut seen_extra_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Deterministik sıralama: model_name'e göre tekilleştir (port 18500 öncelikli) ve alfabetik sırala
+        let mut dedup_extra: BTreeMap<String, Value> = BTreeMap::new();
         for cfg in list_strata_native_configs() {
-            let cfg_path = cfg.get("config_path").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let cfg_path = norm_path(cfg.get("config_path").and_then(|v| v.as_str()).unwrap_or(""));
             let model_name = cfg.get("model_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let mn_low = model_name.to_ascii_lowercase();
             if model_name.is_empty()
                 || existing_cfg_paths.contains(&cfg_path)
                 || existing_model_names.contains(&mn_low)
-                || !seen_extra_names.insert(mn_low.clone())
             {
                 continue;
             }
+            let is_18500 = cfg.get("port").and_then(|v| v.as_u64()) == Some(18500);
+            let replace = match dedup_extra.get(&mn_low) {
+                None => true,
+                Some(prev) => {
+                    let prev_18500 = prev.get("port").and_then(|v| v.as_u64()) == Some(18500);
+                    is_18500 && !prev_18500
+                }
+            };
+            if replace {
+                dedup_extra.insert(mn_low, cfg);
+            }
+        }
+        let running_cfg_norm = norm_path(&active_strata_cfg_path);
+        let running_id_low = active_strata_model_id.trim().to_ascii_lowercase();
+        for (mn_low, cfg) in dedup_extra {
+            let model_name = cfg.get("model_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let this_cfg_norm = norm_path(cfg.get("config_path").and_then(|v| v.as_str()).unwrap_or(""));
             let shape_title = cfg.get("shape_title").and_then(|v| v.as_str()).unwrap_or(&model_name);
             let native_path = cfg.get("native_path").and_then(|v| v.as_str()).unwrap_or("");
             let quant = detect_quant_from_name(if !native_path.is_empty() { native_path } else { &model_name });
@@ -225,8 +318,14 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             } else {
                 0
             };
-            let active_low = active_model.to_ascii_lowercase();
-            let active_match = strata_running && !llama_running && (active_low == mn_low || active_low == format!("strata-{mn_low}"));
+            let active_match = if !running_cfg_norm.is_empty() && !this_cfg_norm.is_empty() {
+                this_cfg_norm == running_cfg_norm
+            } else if !running_id_low.is_empty() {
+                mn_low == running_id_low || format!("strata-{mn_low}") == running_id_low
+            } else {
+                let active_low = active_model.to_ascii_lowercase();
+                active_low == mn_low || active_low == format!("strata-{mn_low}")
+            };
             models.push(json!({
                 "id": format!("strata-{model_name}"),
                 "name": format!("Strata — {shape_title}"),
@@ -241,7 +340,8 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "size_gb": round2(size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                 "shards": "1/1",
                 "kind": "strata",
-                "active_strata": active_match,
+                "active_strata": active_match && strata_running && !llama_running,
+                "starting_strata": active_match && strata_starting,
                 "has_strata_config": true,
                 "ini_config": read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &mn_low),
                 "strata_config": cfg
@@ -461,6 +561,10 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
     (
         hf_dir,
         strata_running,
+        strata_starting,
+        active_strata_cfg_path,
+        active_strata_model_id,
+        active_strata_model_name,
         llama_running,
         active_model,
         agent_name,
@@ -477,6 +581,10 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
     .unwrap_or_else(|_| (
         PathBuf::new(),
         false,
+        false,
+        String::new(),
+        String::new(),
+        String::new(),
         false,
         String::new(),
         String::new(),
@@ -513,9 +621,13 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
         "ok": true,
         "hf_dir": hf_dir.to_string_lossy(),
         "strata_running": strata_running,
+        "strata_starting": strata_starting,
         "strata_managed": is_strata_managed_by_minus(&state),
         "strata_installed": find_strata_runtime().is_some(),
         "strata_port": state.paths.strata_port,
+        "active_strata_config_path": active_strata_cfg_path,
+        "active_strata_model_id": active_strata_model_id,
+        "active_strata_model_name": active_strata_model_name,
         "llama_running": llama_running,
         "llama_models": llama_models,
         "active": { "model": active_model, "agent": agent_name, "ctx_size": ctx_size },

@@ -201,7 +201,7 @@ test("A2Z-B: Oturumlar, 20 paralel SQLite yazma fırtınası, 10 KB başlık ve 
 
   // 20 oturumu paralel sil
   const dels = await Promise.all(
-    ids.map((id) => fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }))
+    ids.map((id) => fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(id)}?delete_files=1`, { method: "DELETE" }))
   );
   for (const r of dels) {
     assert.equal(r.status, 200);
@@ -635,7 +635,11 @@ test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tav
     body: JSON.stringify({ urls: ["file:///C:/Windows/win.ini", "ftp://example.com/a"] }),
   });
   assert.equal(ssrfFile.status, 200);
-  assert.equal((await ssrfFile.json()).ok, false, "file:// ve ftp:// şemaları reddedilmeli");
+  const ssrfJ = await ssrfFile.json();
+  assert.ok(
+    ssrfJ.ok === false || (Array.isArray(ssrfJ.pages) && ssrfJ.pages.length === 2 && ssrfJ.pages.every((p) => p.ok === false)),
+    "file:// ve ftp:// şemaları reddedilmeli"
+  );
 
   // 5. ChatComposer tek-buton & enqueuePrompt sözleşme doğrulaması
   const composerSrc = fs.readFileSync(
@@ -643,6 +647,6 @@ test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tav
     "utf8"
   );
   assert.match(composerSrc, /streaming && !input\.trim\(\) \?/, "Durdur butonu sadece kutu boşken görünmeli");
-  assert.match(composerSrc, /key="queue-send-btn"[\s\S]*?onClick=\{\(\) => enqueuePrompt\(input\)\}/, "Akışta gönder ikonu enqueuePrompt(input) çağırmalı");
+  assert.match(composerSrc, /key="queue-send-btn"[\s\S]*?enqueuePrompt\(input\)/, "Akışta gönder ikonu enqueuePrompt(input) çağırmalı");
   assert.doesNotMatch(composerSrc, /<span>Gönder<\/span>/, "Fazladan Gönder metin butonu olmamalı");
 });

@@ -5,6 +5,7 @@ import { fmtCtx } from "../../api.js";
 import { computeContextRingState } from "../../utils/contextMath.js";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 export default function ContextRing({
+  sessionId,
   streaming,
   slots,
   sessionCtx,
@@ -20,6 +21,12 @@ export default function ContextRing({
   const [pinned, setPinned] = useState(false);
   const [compactFeedback, setCompactFeedback] = useState(null);
   const wrapRef = useRef(null);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+
+  useEffect(() => {
+    setCompactFeedback(null);
+  }, [sessionId]);
 
   useEffect(() => {
     if (!pinned) return;
@@ -56,11 +63,6 @@ export default function ContextRing({
     strataAnswer = 0,
     activeLimit,
     currentCtx,
-    effectiveCached,
-    cacheHitPct,
-    isReading,
-    prefillDone,
-    prefillTotal,
     tokSystem,
     tokUser,
     tokAssistant,
@@ -112,7 +114,7 @@ export default function ContextRing({
                 : undefined,
         }}
         className="h-8 px-2.5 rounded-lg border border-[var(--border)] hover:border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-hover)] flex items-center gap-2 transition cursor-pointer"
-        aria-label={`Bağlam kullanımı %${pct}`}
+        aria-label={`Context %${pct}`}
       >
         <div className="w-12 h-1.5 rounded-full bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] overflow-hidden flex">
           {activeCats.map((c) => {
@@ -148,7 +150,7 @@ export default function ContextRing({
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                  Bağlam Kullanımı
+                  Context
                 </div>
                 <div className="text-[11px] font-mono tabular text-[var(--text-muted)] mt-0.5">
                   {totalUsed.toLocaleString()} / {fmtCtx(activeLimit)} token
@@ -225,32 +227,6 @@ export default function ContextRing({
               </div>
             </div>
 
-            {isReading && prefillTotal > 0 && (
-              <div className="space-y-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)]/75 border border-[var(--border-subtle)]">
-                <div className="flex items-center justify-between text-[10.5px] font-mono tabular text-[var(--text-secondary)]">
-                  <span>Okunuyor (Prefill)</span>
-                  <span className="text-[var(--text-primary)] font-semibold">
-                    {fmtCtx(Math.min(prefillDone, prefillTotal))} / {fmtCtx(prefillTotal)}
-                  </span>
-                </div>
-                <div className="h-1 w-full rounded-full bg-[var(--bg-sidebar)] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#56b4e9] transition-all duration-200"
-                    style={{ width: `${Math.min(100, Math.round((prefillDone / prefillTotal) * 100))}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {effectiveCached > 0 && (
-              <div className="flex items-center justify-between text-[10.5px] font-mono tabular px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)]/75 border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                <span>KV Önbellek (Cache)</span>
-                <span className="text-[var(--success-text)] font-semibold">
-                  {fmtCtx(effectiveCached)} tok{cacheHitPct > 0 ? ` (%${cacheHitPct})` : ""}
-                </span>
-              </div>
-            )}
-
             {compactFeedback && (
               <div
                 className={`px-2.5 py-2 rounded-xl border text-[11px] leading-snug ${
@@ -271,9 +247,11 @@ export default function ContextRing({
                 disabled={streaming || compacting || !canCompact}
                 onClick={async () => {
                   setPinned(true);
+                  const clickedSid = sessionId;
                   const beforeTok = totalUsed;
                   setCompactFeedback(null);
                   const res = await onCompact();
+                  if (sessionIdRef.current !== clickedSid) return;
                   if (res?.ok && res.compacted) {
                     const afterTok = Number(res.new_context_len || res.summary_tokens || 0);
                     const prefix = res.token_source === "estimate" ? "~" : "";
@@ -304,8 +282,8 @@ export default function ContextRing({
                 {compacting
                   ? "Sıkıştırılıyor…"
                   : pct >= 75
-                  ? `Bağlamı Sıkıştır (%${pct})`
-                  : "Bağlamı Sıkıştır"}
+                  ? `Context'i Sıkıştır (%${pct})`
+                  : "Context'i Sıkıştır"}
               </button>
             )}
           </motion.div>
@@ -318,9 +296,8 @@ export default function ContextRing({
 export const EFFORT_OPTIONS = [
   {
     id: "off",
-    label: "Kapalı",
-    short: "Kapalı",
-    desc: "Düşünme kapalı · en hızlı doğrudan yanıt",
+    label: "Off",
+    short: "Off",
     level: 0,
     fillPct: 0,
     color: "var(--text-muted)",
@@ -330,23 +307,32 @@ export const EFFORT_OPTIONS = [
   },
   {
     id: "low",
-    label: "Düşük",
-    short: "Düşük",
-    desc: "Hafif muhakeme · kısa ve dengeli düşünme",
+    label: "Low",
+    short: "Low",
     level: 1,
-    fillPct: 33,
+    fillPct: 25,
     color: "#56b4e9",
     glow: "0 0 12px -2px rgba(86, 180, 233, 0.36)",
     barBg: "linear-gradient(90deg, #56b4e9, #7cc4fa)",
     isMax: false,
   },
   {
-    id: "high",
-    label: "Yüksek",
-    short: "Yüksek",
-    desc: "Derin analiz · adım adım doğrulama",
+    id: "medium",
+    label: "Medium",
+    short: "Medium",
     level: 2,
-    fillPct: 67,
+    fillPct: 50,
+    color: "#34d399",
+    glow: "0 0 13px -2px rgba(52, 211, 153, 0.38)",
+    barBg: "linear-gradient(90deg, #34d399, #56b4e9)",
+    isMax: false,
+  },
+  {
+    id: "high",
+    label: "High",
+    short: "High",
+    level: 3,
+    fillPct: 75,
     color: "#f0b44c",
     glow: "0 0 14px -2px rgba(240, 180, 76, 0.40)",
     barBg: "linear-gradient(90deg, #f0b44c, #ee8c58, #e86068)",
@@ -354,10 +340,9 @@ export const EFFORT_OPTIONS = [
   },
   {
     id: "xhigh",
-    label: "xhigh",
-    short: "xhigh",
-    desc: "Ultrathink · maksimum muhakeme derinliği",
-    level: 3,
+    label: "X-High",
+    short: "X-High",
+    level: 4,
     fillPct: 100,
     color: "#9b8afb",
     glow: "0 0 18px -2px rgba(155, 138, 251, 0.48)",

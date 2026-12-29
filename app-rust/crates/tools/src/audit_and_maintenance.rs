@@ -40,7 +40,7 @@
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(".log") {
+            if !(name.ends_with(".log") || name.ends_with(".jsonl")) {
                 continue;
             }
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);

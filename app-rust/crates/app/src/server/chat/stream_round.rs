@@ -5,6 +5,7 @@ pub(super) struct StreamRoundOutcome {
     pub(super) calls_to_run: Vec<(String, String, Value, Option<String>)>,
     pub(super) should_break: bool,
     pub(super) context_overflow: bool,
+    pub(super) finish_reason: Option<String>,
     pub(super) text_loop_warning: Option<String>,
 }
 
@@ -59,12 +60,7 @@ pub(super) async fn run_stream_round(
                     "chat_template_kwargs": chat_template_kwargs
                 });
                 let req_start = std::time::Instant::now();
-                let tools_tok = if tools_schema.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-                    estimate_tokens(&tools_schema.to_string()) as u64
-                } else {
-                    0
-                };
-                let est_total_prompt_tok = round_prompt_tok.saturating_add(tools_tok).max(1);
+                let est_total_prompt_tok = round_prompt_tok.max(1);
                 let uncached_prompt_tok = if prev_cached_ctx > 0 {
                     est_total_prompt_tok.saturating_sub(prev_cached_ctx).max(256)
                 } else {
@@ -89,6 +85,7 @@ pub(super) async fn run_stream_round(
                     std::collections::BTreeMap::new();
                 let mut round_error = false;
                 let mut text_loop_warning: Option<String> = None;
+                let mut last_finish_reason: Option<String> = None;
 
                 let stream_outcome: Result<minus_agent::cloud::ChatByteStream, (u16, String)> = tokio::select! {
                     biased;
@@ -109,6 +106,7 @@ pub(super) async fn run_stream_round(
                             calls_to_run: Vec::new(),
                             should_break: true,
                             context_overflow: false,
+                            finish_reason: last_finish_reason,
                             text_loop_warning: None,
                         };
                     }
@@ -179,6 +177,13 @@ pub(super) async fn run_stream_round(
                                             }
                                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                                                 turn_telem.ingest_chunk(&v);
+                                                if let Some(fr) = v
+                                                    .pointer("/choices/0/finish_reason")
+                                                    .and_then(|x| x.as_str())
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    last_finish_reason = Some(fr.to_string());
+                                                }
                                                 let rc_opt = v
                                                     .pointer("/choices/0/delta/reasoning_content")
                                                     .or_else(|| v.pointer("/choices/0/delta/reasoning"))
@@ -350,14 +355,14 @@ pub(super) async fn run_stream_round(
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
                 if let Some(warn) = text_loop_warning {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, text_loop_warning: Some(warn) };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, finish_reason: last_finish_reason, text_loop_warning: Some(warn) };
                 }
                 if context_overflow {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true, text_loop_warning: None };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true, finish_reason: last_finish_reason, text_loop_warning: None };
                 }
                 if *sent_stopped || round_error {
                     should_break = true;
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false, text_loop_warning: None };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false, finish_reason: last_finish_reason, text_loop_warning: None };
                 }
 
                 // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
@@ -475,6 +480,7 @@ pub(super) async fn run_stream_round(
         calls_to_run,
         should_break,
         context_overflow: false,
+        finish_reason: last_finish_reason,
         text_loop_warning: None,
     }
 }

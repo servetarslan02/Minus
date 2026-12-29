@@ -2,7 +2,7 @@ import { api } from "../api.js";
 
 export function useChatCommands({
   sessionId, activeSessionRef, compacting, setCompacting, setInput, setSlashOpen,
-  setBrowserOpen, setTheme,
+  setBrowserOpen, setTheme, setSessionCtxById,
   newChat, openSession, openStudio, loadSessions, exportChatMarkdown,
   refreshStatus, toast,
   activeModel, effort, input, messages, sessions, setEffort, streaming,
@@ -21,11 +21,19 @@ export function useChatCommands({
     toast("Bağlam sıkıştırılıyor…", "info");
     const targetSid = sessionId;
     try {
+      const payload = { keep_recent: 6, max_chars: 6000 };
+      if (activeModel && typeof activeModel === "string" && activeModel.trim() && !activeModel.includes("yükleniyor")) {
+        payload.model = activeModel.trim();
+      }
       const res = await api(`/api/sessions/${encodeURIComponent(targetSid)}/compact`, {
         method: "POST",
-        body: JSON.stringify({ keep_recent: 6, max_chars: 2200, model: activeModel }),
+        body: JSON.stringify(payload),
       });
       if (res?.ok && res.compacted) {
+        const nextCtx = Number(res.new_context_len || res.summary_tokens || 0);
+        if (nextCtx > 0) {
+          setSessionCtxById?.((prev) => ({ ...prev, [targetSid]: nextCtx }));
+        }
         toast(
           `Sıkıştırıldı: ${res.removed_items} öğe → ~${res.summary_tokens || 0} token (${res.source}).`,
           "ok"

@@ -772,7 +772,11 @@ pub(super) async fn api_notes_save(
     let raw_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
     match save_note(&state.paths.notes_dir, raw_name, content) {
-        Ok(name) => Json(json!({ "ok": true, "name": name })).into_response(),
+        Ok(name) => {
+            let cache_db = tool_cache_db_path(&state);
+            let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
+            Json(json!({ "ok": true, "name": name })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
