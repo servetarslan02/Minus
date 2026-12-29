@@ -70,7 +70,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/memory/{id}", delete(api_memory_del))
                 .route("/api/notes", get(api_notes_list).post(api_notes_save))
                 .route("/api/notes/search", get(api_notes_search))
-                .route("/api/notes/{name}", get(api_notes_get))
+                .route("/api/notes/{name}", get(api_notes_get).delete(api_notes_delete))
                 .route("/api/todos", get(api_todos).post(api_todos_add))
                 .route("/api/todos/update", post(api_todos_update))
                 .route("/api/todos/delete", post(api_todos_delete))

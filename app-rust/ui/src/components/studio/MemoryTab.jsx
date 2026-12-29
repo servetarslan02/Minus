@@ -105,7 +105,7 @@ export default function MemoryTab({
         method: "POST",
         body: JSON.stringify({ enabled: next }),
       });
-      setGraphMsg(next ? "Bulut oto-çıkarım açıldı (PII redaksiyonlu)." : "Bulut oto-çıkarım kapatıldı.");
+      setGraphMsg(next ? "Otomatik bilgi çıkarımı açıldı (kişisel veriler gizlenir)." : "Otomatik bilgi çıkarımı kapatıldı.");
     } catch (err) {
       setAutoExtractEnabled(!next);
       setGraphMsg(`Ayar güncellenemedi: ${err.message}`);
@@ -123,7 +123,7 @@ export default function MemoryTab({
       if (r.ok) {
         setGraphMsg(
           r.superseded > 0
-            ? `Eklendi (${r.superseded} eski çelişen kayıt superseded yapıldı).`
+            ? `Eklendi (${r.superseded} eski çelişen kayıt güncellendi).`
             : "Bilgi grafına eklendi."
         );
         setNewEdge({ subject: "", predicate: "", object: "" });
@@ -201,7 +201,7 @@ export default function MemoryTab({
       tone: "text-[var(--info-text)] bg-[var(--info-soft)] border-[var(--info-border)]",
       label: "Olay / Bölüm",
       value: stats.episodes ?? 0,
-      sub: "episodik özet",
+      sub: "sohbet özeti",
     },
     {
       icon: MessageSquare,
@@ -254,7 +254,7 @@ export default function MemoryTab({
           onChange={setMemSub}
           options={[
             { value: "items", label: "Kayıtlar", icon: Brain },
-            { value: "graph", label: "Bilgi Grafı (Bi-Temporal)", icon: GitBranch },
+            { value: "graph", label: "Bilgi Grafı (İlişkiler)", icon: GitBranch },
           ]}
         />
         {memSub === "graph" && (
@@ -264,7 +264,7 @@ export default function MemoryTab({
               variant={autoExtractEnabled ? "primary" : "secondary"}
               className="!h-8 !rounded-xl"
               onClick={toggleAutoExtract}
-              title="PII redaksiyonlu arka plan Gemini/Cloudflare çıkarımı"
+              title="Kişisel bilgileri gizleyerek sohbetlerden otomatik bilgi çıkarır"
             >
               <Sparkles className="w-3.5 h-3.5" />
               Oto-Çıkarım: {autoExtractEnabled ? "Açık" : "Kapalı"}
@@ -375,7 +375,7 @@ export default function MemoryTab({
                 onChange={(e) => setNewMem({ ...newMem, keywords: e.target.value })}
                 onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }}
                 placeholder="etiket1, etiket2"
-                className="w-full ui-input !h-9 !rounded-xl pl-8 text-xs font-mono"
+                className="w-full ui-input !h-9 !rounded-xl !pl-8 text-xs font-mono"
               />
             </div>
             <Button

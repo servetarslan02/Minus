@@ -31,11 +31,10 @@ pub async fn api_workspace_files(
         .unwrap_or(25)
         .clamp(1, 60);
 
-    if let Some(ref r) = req_root {
-        if crate::server::is_protected_windows_path(r) {
+    if let Some(ref r) = req_root
+        && crate::server::is_protected_windows_path(r) {
             return Json(json!({ "ok": false, "error": "Korumalı sistem dizini listelenemez." }));
         }
-    }
     let res = tokio::task::spawn_blocking(move || {
         let root = req_root.filter(|p| p.is_dir()).unwrap_or(default_root);
         let ignored: HashSet<&str> = [
@@ -142,11 +141,10 @@ pub async fn api_workspace_file_read(
                 }
             }
         };
-        if let Ok(canon) = std::fs::canonicalize(&p) {
-            if crate::server::is_protected_windows_path(&canon) {
+        if let Ok(canon) = std::fs::canonicalize(&p)
+            && crate::server::is_protected_windows_path(&canon) {
                 return json!({ "ok": false, "error": "Korumalı sistem dosyası okunamaz." });
             }
-        }
         if !p.is_file() {
             return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
         }
@@ -253,18 +251,28 @@ pub async fn api_chat_extract_attachment(
         .get("content_base64")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim();
-    let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64);
-    if b64_body.is_empty() {
+        .trim()
+        .to_string();
+    if raw_b64.is_empty() {
         return Json(json!({ "ok": false, "error": "Dosya içeriği boş." }));
     }
-    let bytes = match decode_base64_simple(b64_body) {
-        Ok(b) => b,
-        Err(e) => return Json(json!({ "ok": false, "error": e })),
-    };
     let res = tokio::task::spawn_blocking(move || {
+        let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(&raw_b64);
+        if b64_body.is_empty() {
+            return json!({ "ok": false, "error": "Dosya içeriği boş." });
+        }
+        const MAX_ATTACH_B64_BYTES: usize = 32 * 1024 * 1024;
+        if b64_body.len() > MAX_ATTACH_B64_BYTES {
+            return json!({ "ok": false, "error": "Ek dosya boyutu 24 MB sınırını aşıyor." });
+        }
+        let bytes = match decode_base64_simple(b64_body) {
+            Ok(b) => b,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
         let tmp_dir = minus_core::jarvis_temp_dir().join("attach");
-        let _ = std::fs::create_dir_all(&tmp_dir);
+        if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+            return json!({ "ok": false, "error": format!("Geçici ek klasörü oluşturulamadı: {e}") });
+        }
         let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = tmp_dir.join(format!("{}_{}_{}", now_ms(), seq, safe_name));
         if let Err(e) = std::fs::write(&tmp_path, &bytes) {

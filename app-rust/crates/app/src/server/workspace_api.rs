@@ -78,11 +78,10 @@ pub(super) async fn api_local_image(
         }
     };
     const MAX_IMG_BYTES: u64 = 25 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(&canon) {
-        if meta.len() > MAX_IMG_BYTES {
+    if let Ok(meta) = std::fs::metadata(&canon)
+        && meta.len() > MAX_IMG_BYTES {
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "görsel 25 MB sınırını aşıyor" }))).into_response();
         }
-    }
     match tokio::fs::read(&canon).await {
         Ok(bytes) => (
             StatusCode::OK,
@@ -178,9 +177,9 @@ pub(super) async fn api_local_media(
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "medya 2 GB sınırını aşıyor" }))).into_response();
     }
 
-    if total_len > 0 {
-        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-            if let Some(spec) = range_val.strip_prefix("bytes=") {
+    if total_len > 0
+        && let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+            && let Some(spec) = range_val.strip_prefix("bytes=") {
                 let first_range = spec.split(',').next().unwrap_or("").trim();
                 let mut parts = first_range.splitn(2, '-');
                 let start_s = parts.next().unwrap_or("").trim();
@@ -204,8 +203,8 @@ pub(super) async fn api_local_media(
                     };
                     if start < total_len && start <= end {
                         let len = (end - start + 1) as usize;
-                        if let Ok(mut f) = tokio::fs::File::open(&canon).await {
-                            if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                        if let Ok(mut f) = tokio::fs::File::open(&canon).await
+                            && f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
                                 let mut buf = vec![0u8; len];
                                 if f.read_exact(&mut buf).await.is_ok() {
                                     return (
@@ -222,7 +221,6 @@ pub(super) async fn api_local_media(
                                         .into_response();
                                 }
                             }
-                        }
                     } else if start >= total_len {
                         return (
                             StatusCode::RANGE_NOT_SATISFIABLE,
@@ -232,8 +230,6 @@ pub(super) async fn api_local_media(
                     }
                 }
             }
-        }
-    }
 
     match tokio::fs::File::open(&canon).await {
         Ok(file) => {
@@ -306,8 +302,8 @@ pub(super) async fn api_reveal_file(
             cmd.raw_arg(format!("/select,\"{safe_win}\""));
         }
         match cmd.spawn() {
-            Ok(_) => return Json(json!({ "ok": true, "path": clean_win })).into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+            Ok(_) => Json(json!({ "ok": true, "path": clean_win })).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
         }
     }
     #[cfg(not(windows))]
@@ -315,57 +311,98 @@ pub(super) async fn api_reveal_file(
 }
 
 pub(super) async fn api_upload_drop(
+    State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let raw_name = body.get("filename").and_then(|v| v.as_str()).unwrap_or("dosya.bin").trim();
-    let b64_raw = body.get("content_base64").and_then(|v| v.as_str()).unwrap_or("").trim();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let raw_name = body
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .unwrap_or("dosya.bin")
+        .trim()
+        .to_string();
+    let b64_raw = body
+        .get("content_base64")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let session_id = body
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     if b64_raw.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "content_base64 boş" }))).into_response();
     }
-    let b64_clean = b64_raw.split_once(',').map(|(_, d)| d).unwrap_or(b64_raw);
-    if b64_clean.len() > 140 * 1024 * 1024 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "ok": false, "error": "dosya 100 MB sınırını aşıyor" }))).into_response();
+    let root = state.paths.root.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), (StatusCode, String)> {
+        let b64_clean = b64_raw.split_once(',').map(|(_, d)| d).unwrap_or(&b64_raw);
+        if b64_clean.len() > 140 * 1024 * 1024 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "dosya 100 MB sınırını aşıyor".to_string()));
+        }
+        let bytes = crate::v4::extras::decode_base64_simple(b64_clean)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "geçersiz base64".to_string()))?;
+        if bytes.len() > 100 * 1024 * 1024 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "dosya 100 MB sınırını aşıyor".to_string()));
+        }
+        let mut safe_name: String = std::path::Path::new(&raw_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dosya.bin")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .take(120)
+            .collect();
+        if safe_name.trim_matches('.').is_empty() {
+            safe_name = "dosya.bin".to_string();
+        }
+        let drop_dir = if let Some(ref sid) = session_id
+            && let Some(sb) = session_sandbox_dir(&root, sid)
+        {
+            sb.join(tools_fs::sandbox_category_for_file(&safe_name))
+        } else {
+            std::env::temp_dir().join("minus").join("drops")
+        };
+        std::fs::create_dir_all(&drop_dir)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let ts = now_ms();
+        let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let out_name = format!("{ts}_{seq}_{safe_name}");
+        let out_path = drop_dir.join(&out_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&out_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err((StatusCode::FORBIDDEN, "symlink üzerine yazılamaz".to_string()));
+        }
+        std::fs::write(&out_path, &bytes)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        Ok((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "path": out_path.display().to_string(),
+                "filename": safe_name,
+                "ext": ext,
+                "size": bytes.len()
+            }),
+        ))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((status, val))) => (status, Json(val)).into_response(),
+        Ok(Err((status, err))) => (status, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
-    let Ok(bytes) = crate::v4::extras::decode_base64_simple(b64_clean) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "geçersiz base64" }))).into_response();
-    };
-    if bytes.len() > 100 * 1024 * 1024 {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "ok": false, "error": "dosya 100 MB sınırını aşıyor" }))).into_response();
-    }
-    let mut safe_name: String = std::path::Path::new(raw_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("dosya.bin")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
-        .take(120)
-        .collect();
-    if safe_name.trim_matches('.').is_empty() {
-        safe_name = "dosya.bin".to_string();
-    }
-    let drop_dir = std::env::temp_dir().join("minus").join("drops");
-    if let Err(e) = std::fs::create_dir_all(&drop_dir) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response();
-    }
-    let ts = now_ms();
-    let out_name = format!("{ts}_{safe_name}");
-    let out_path = drop_dir.join(&out_name);
-    if let Err(e) = tokio::fs::write(&out_path, &bytes).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response();
-    }
-    let ext = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    Json(json!({
-        "ok": true,
-        "path": out_path.display().to_string(),
-        "filename": safe_name,
-        "ext": ext,
-        "size": bytes.len()
-    }))
-    .into_response()
 }
 
 pub(super) async fn api_undo_revert_files(
@@ -384,20 +421,25 @@ pub(super) async fn api_undo_revert_files(
     if paths.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Geri alınacak dosya listesi boş." }))).into_response();
     }
-    let mut reverted = Vec::new();
-    let mut errors = Vec::new();
-    for p in paths {
-        let pb = PathBuf::from(&p);
-        if is_protected_windows_path(&pb) {
-            errors.push(format!("{p}: korumalı sistem yolu"));
-            continue;
+    let (reverted, errors) = tokio::task::spawn_blocking(move || {
+        let mut reverted = Vec::new();
+        let mut errors = Vec::new();
+        for p in paths {
+            let pb = PathBuf::from(&p);
+            if is_protected_windows_path(&pb) {
+                errors.push(format!("{p}: korumalı sistem yolu"));
+                continue;
+            }
+            match crate::v4::system::global_file_history().undo_last_edit(&pb) {
+                Ok(true) => reverted.push(p),
+                Ok(false) => errors.push(format!("{p}: geri alınacak snapshot yok")),
+                Err(e) => errors.push(format!("{p}: {e}")),
+            }
         }
-        match crate::v4::system::global_file_history().undo_last_edit(&pb) {
-            Ok(true) => reverted.push(p),
-            Ok(false) => errors.push(format!("{p}: geri alınacak snapshot yok")),
-            Err(e) => errors.push(format!("{p}: {e}")),
-        }
-    }
+        (reverted, errors)
+    })
+    .await
+    .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]));
     Json(json!({
         "ok": !reverted.is_empty(),
         "reverted": reverted,
@@ -409,40 +451,75 @@ pub(super) async fn api_undo_revert_files(
 pub(super) async fn api_file_history_diff(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let raw_path = q.get("path").map(|s| s.trim()).unwrap_or("");
+    let raw_path = q.get("path").map(|s| s.trim()).unwrap_or("").to_string();
     if raw_path.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
     }
-    let pb = PathBuf::from(raw_path);
+    let pb = PathBuf::from(&raw_path);
     if is_protected_windows_path(&pb) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Korumalı sistem yolu" }))).into_response();
     }
-    let before = crate::v4::system::global_file_history().latest_snapshot(&pb);
-    let after = tokio::fs::read_to_string(&pb).await.ok();
-    let filename = pb
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw_path)
-        .to_string();
-    Json(json!({
-        "ok": true,
-        "path": pb.display().to_string(),
-        "filename": filename,
-        "has_snapshot": before.is_some(),
-        "before": before.unwrap_or_default(),
-        "after": after.unwrap_or_default()
-    }))
-    .into_response()
+    let diff_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let before = crate::v4::system::global_file_history().latest_snapshot(&pb);
+        let after = match std::fs::symlink_metadata(&pb) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err((StatusCode::FORBIDDEN, "Sembolik bağ (symlink) için diff alınamaz.".to_string()));
+            }
+            Ok(meta) if meta.len() > minus_tools::sandbox::FILE_HISTORY_MAX_BYTES => {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Dosya {} MB diff sınırını aşıyor.",
+                        minus_tools::sandbox::FILE_HISTORY_MAX_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+            Ok(_) => std::fs::read_to_string(&pb).ok(),
+            Err(_) => None,
+        };
+        let filename = pb
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&raw_path)
+            .to_string();
+        Ok(json!({
+            "ok": true,
+            "path": pb.display().to_string(),
+            "filename": filename,
+            "has_snapshot": before.is_some(),
+            "before": before.unwrap_or_default(),
+            "after": after.unwrap_or_default()
+        }))
+    })
+    .await;
+    match diff_res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err((status, err))) => (status, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    }
 }
 
 pub(super) async fn api_chat_compare(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
+    const MAX_COMPARE_PROMPT_CHARS: usize = 32_000;
     let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if prompt.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Karşılaştırma istemi boş." }))).into_response();
     }
+    if prompt.chars().count() > MAX_COMPARE_PROMPT_CHARS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("Karşılaştırma istemi en fazla {MAX_COMPARE_PROMPT_CHARS} karakter olabilir.") })),
+        )
+            .into_response();
+    }
+    let max_tokens = body
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 32_768))
+        .unwrap_or(4096);
     let targets = body
         .get("targets")
         .and_then(|v| v.as_array())
@@ -452,10 +529,23 @@ pub(super) async fn api_chat_compare(
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "En az 1 hedef model seçin." }))).into_response();
     }
     let cloud_providers = minus_agent::cloud::load_cloud_providers(&state.paths.data_dir);
+    let strata_port = state.paths.strata_port;
+    let llama_port = state.paths.llama_port;
+    let (strata_up, llama_up) = tokio::task::spawn_blocking(move || (port_open(strata_port), port_open(llama_port)))
+        .await
+        .unwrap_or((false, false));
+    let strata_key = if strata_up {
+        minus_agent::get_strata_api_key()
+    } else {
+        None
+    };
+    let (yaml_default_model, _, _) = minus_core::read_active_model_from_yaml(&state.paths.qwen_yaml);
     let futs = targets.into_iter().take(2).map(|t| {
         let state = state.clone();
         let prompt = prompt.clone();
         let cloud_providers = cloud_providers.clone();
+        let strata_key = strata_key.clone();
+        let yaml_default_model = yaml_default_model.clone();
         async move {
             let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("model").to_string();
             let label = t.get("label").and_then(|v| v.as_str()).unwrap_or(&tid).to_string();
@@ -468,9 +558,13 @@ pub(super) async fn api_chat_compare(
                 let Some((cp, _)) = cloud_providers.iter().find(|(p, _)| p.id.eq_ignore_ascii_case(&provider_id)) else {
                     return json!({ "id": tid, "label": label, "model": model, "ok": false, "error": "Bulut sağlayıcı bulunamadı", "ms": started.elapsed().as_millis() as u64 });
                 };
+                if !cp.enabled || cp.api_key.trim().is_empty() {
+                    return json!({ "id": tid, "label": label, "model": model, "ok": false, "error": "Bulut sağlayıcı devre dışı veya API anahtarı eksik", "ms": started.elapsed().as_millis() as u64 });
+                }
                 let eff_model = if model.is_empty() { cp.resolved_model() } else { model.clone() };
                 let payload = json!({
                     "model": eff_model,
+                    "max_tokens": max_tokens,
                     "messages": [{ "role": "user", "content": prompt }]
                 });
                 let res = minus_agent::cloud::send_cloud_chat_once(&state.http, cp, &payload).await;
@@ -480,39 +574,92 @@ pub(super) async fn api_chat_compare(
                         let txt = val
                             .pointer("/choices/0/message/content")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                val.pointer("/choices/0/message/reasoning_content")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
                             .unwrap_or("")
                             .to_string();
-                        json!({ "id": tid, "label": label, "model": eff_model, "ok": true, "text": txt, "ms": ms })
+                        let usage = val.get("usage").cloned().unwrap_or(Value::Null);
+                        json!({ "id": tid, "label": label, "model": eff_model, "ok": true, "text": txt, "usage": usage, "ms": ms })
                     }
                     Err(e) => json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": e, "ms": ms }),
                 }
             } else {
-                let use_strata = port_open(state.paths.strata_port);
-                let base = if use_strata { state.paths.strata_base() } else { state.paths.llama_base() };
-                let eff_model = if model.is_empty() { "strata".to_string() } else { model.clone() };
+                if !strata_up && !llama_up {
+                    return json!({
+                        "id": tid,
+                        "label": label,
+                        "model": model,
+                        "ok": false,
+                        "error": "Aktif yerel motor (strata / llama.cpp) bulunamadı.",
+                        "ms": started.elapsed().as_millis() as u64
+                    });
+                }
+                let base = if strata_up { state.paths.strata_base() } else { state.paths.llama_base() };
+                let eff_model = if !model.is_empty() {
+                    model.clone()
+                } else if !yaml_default_model.trim().is_empty() {
+                    yaml_default_model.clone()
+                } else if strata_up {
+                    "strata".to_string()
+                } else {
+                    "default".to_string()
+                };
                 let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
-                let res = state.http.post(&url)
+                let mut req = state.http.post(&url)
                     .timeout(Duration::from_secs(90))
                     .json(&json!({
                         "model": eff_model,
+                        "max_tokens": max_tokens,
                         "stream": false,
                         "messages": [{ "role": "user", "content": prompt }]
-                    }))
-                    .send()
-                    .await;
+                    }));
+                if let Some(tk) = strata_key {
+                    req = req.bearer_auth(tk);
+                }
+                let res = req.send().await;
                 let ms = started.elapsed().as_millis() as u64;
                 match res {
                     Ok(resp) => {
                         let status = resp.status();
-                        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                         if !status.is_success() {
-                            return json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": format!("HTTP {status}"), "ms": ms });
+                            let err_body = resp.text().await.unwrap_or_default();
+                            let snippet: String = err_body.chars().take(200).collect();
+                            let err_msg = if snippet.trim().is_empty() {
+                                format!("HTTP {status}")
+                            } else {
+                                format!("HTTP {status}: {snippet}")
+                            };
+                            return json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": err_msg, "ms": ms });
                         }
+                        let val: Value = match resp.json().await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return json!({
+                                    "id": tid,
+                                    "label": label,
+                                    "model": eff_model,
+                                    "ok": false,
+                                    "error": format!("Geçersiz JSON yanıtı: {e}"),
+                                    "ms": ms
+                                });
+                            }
+                        };
                         let txt = val.pointer("/choices/0/message/content")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                val.pointer("/choices/0/message/reasoning_content")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
                             .unwrap_or("")
                             .to_string();
-                        json!({ "id": tid, "label": label, "model": eff_model, "ok": true, "text": txt, "ms": ms })
+                        let usage = val.get("usage").cloned().unwrap_or(Value::Null);
+                        json!({ "id": tid, "label": label, "model": eff_model, "ok": true, "text": txt, "usage": usage, "ms": ms })
                     }
                     Err(e) => json!({ "id": tid, "label": label, "model": eff_model, "ok": false, "error": e.to_string(), "ms": ms }),
                 }
@@ -520,7 +667,12 @@ pub(super) async fn api_chat_compare(
         }
     });
     let results = futures_util::future::join_all(futs).await;
-    Json(json!({ "ok": true, "results": results })).into_response()
+    let any_ok = results.iter().any(|r| r.get("ok").and_then(|v| v.as_bool()) == Some(true));
+    let mut out = json!({ "ok": any_ok, "results": results });
+    if !any_ok {
+        out["error"] = json!("Tüm hedef modeller başarısız oldu.");
+    }
+    Json(out).into_response()
 }
 
 pub(super) async fn api_workspace_symbols(
@@ -528,7 +680,10 @@ pub(super) async fn api_workspace_symbols(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let root_raw = q.get("root").map(|s| s.trim()).unwrap_or("");
-    let query = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let query = q
+        .get("q")
+        .map(|s| minus_memory::normalize_tr_lower(s.trim()))
+        .unwrap_or_default();
     let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(20).clamp(1, 60);
     let base = if root_raw.is_empty() {
         state.paths.root.clone()
@@ -566,7 +721,7 @@ pub(super) async fn api_workspace_symbols(
             const SKIP_DIRS: &[&str] = &[
                 ".git", "target", "node_modules", "dist", "build", "ui-dist", "_arsiv",
                 ".venv", "__pycache__", ".next", "araclar", "yedekler", "cdp-profile",
-                "Minus.exe.WebView2", "veri",
+                "Minus.exe.WebView2", "veri", "logs",
             ];
             const EXTS: &[&str] = &["rs", "js", "jsx", "ts", "tsx", "py", "cs"];
             let mut stack = vec![base.clone()];
@@ -583,8 +738,12 @@ pub(super) async fn api_workspace_symbols(
                         break;
                     }
                     let p = entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+                    if meta.file_type().is_symlink() || is_protected_windows_path(&p) {
+                        continue;
+                    }
                     let fname = entry.file_name().to_string_lossy().to_string();
-                    if p.is_dir() {
+                    if meta.is_dir() {
                         if !SKIP_DIRS.iter().any(|s| fname.eq_ignore_ascii_case(s)) {
                             stack.push(p);
                         }
@@ -594,13 +753,13 @@ pub(super) async fn api_workspace_symbols(
                     if !EXTS.contains(&ext.as_str()) {
                         continue;
                     }
-                    if std::fs::metadata(&p).map(|m| m.len() > 262_144).unwrap_or(true) {
+                    if meta.len() > 262_144 {
                         continue;
                     }
                     scanned_files += 1;
                     let Ok(content) = std::fs::read_to_string(&p) else { continue };
                     let rel = p.strip_prefix(&base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                    let rel_lower = rel.to_lowercase();
+                    let rel_lower = minus_memory::normalize_tr_lower(&rel);
                     let path_str = p.display().to_string();
                     for (idx, line) in content.lines().enumerate() {
                         if built.len() >= 2500 {
@@ -645,7 +804,7 @@ pub(super) async fn api_workspace_symbols(
                             }
                             built.push(CachedSym {
                                 name: name.to_string(),
-                                name_lower: name.to_lowercase(),
+                                name_lower: minus_memory::normalize_tr_lower(name),
                                 kind,
                                 rel: rel.clone(),
                                 rel_lower: rel_lower.clone(),
@@ -700,13 +859,29 @@ pub(super) async fn api_workspace_symbol_body(
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
     }
     let pb = PathBuf::from(raw_path);
-    if is_protected_windows_path(&pb) || !pb.is_file() {
+    if is_protected_windows_path(&pb) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+    }
+    const MAX_SYMBOL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    match tokio::fs::symlink_metadata(&pb).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Sembolik bağ (symlink) okunamaz" }))).into_response();
+        }
+        Ok(meta) if !meta.is_file() => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+        }
+        Ok(meta) if meta.len() > MAX_SYMBOL_FILE_BYTES => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "ok": false, "error": "Dosya çok büyük (>16 MB)" }))).into_response();
+        }
+        Err(_) => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+        }
+        _ => {}
     }
     match tokio::fs::read_to_string(&pb).await {
         Ok(content) => {
             let lines: Vec<&str> = content.lines().collect();
-            let start = line.saturating_sub(2);
+            let start = line.saturating_sub(2).min(lines.len());
             let end = (start + span).min(lines.len());
             let body = lines[start..end]
                 .iter()
@@ -759,7 +934,12 @@ pub(super) async fn api_notes_get(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    match read_note(&state.paths.notes_dir, &name) {
+    let dir = state.paths.notes_dir.clone();
+    let name_c = name.clone();
+    let res = tokio::task::spawn_blocking(move || read_note(&dir, &name_c))
+        .await
+        .unwrap_or(Err("Not okunamadı"));
+    match res {
         Ok(content) => Json(json!({ "name": name, "content": content })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -769,15 +949,41 @@ pub(super) async fn api_notes_save(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let raw_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
-    match save_note(&state.paths.notes_dir, raw_name, content) {
-        Ok(name) => {
-            let cache_db = tool_cache_db_path(&state);
-            let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
-            Json(json!({ "ok": true, "name": name })).into_response()
-        }
+    let raw_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let dir = state.paths.notes_dir.clone();
+    let cache_db = tool_cache_db_path(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        let saved = save_note(&dir, &raw_name, &content)?;
+        let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
+        Ok::<String, String>(saved)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(name) => Json(json!({ "ok": true, "name": name })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub(super) async fn api_notes_delete(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let dir = state.paths.notes_dir.clone();
+    let cache_db = tool_cache_db_path(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        let removed = delete_note(&dir, &name)?;
+        if removed {
+            let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
+        }
+        Ok::<bool, &'static str>(removed)
+    })
+    .await
+    .unwrap_or(Err("Not silinemedi"));
+    match res {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 

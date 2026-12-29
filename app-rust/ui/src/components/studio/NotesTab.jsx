@@ -10,6 +10,7 @@ import {
   NotebookPen,
   Plus,
   Save,
+  Trash2,
 } from "lucide-react";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
@@ -23,6 +24,7 @@ export default function NotesTab({
   setNoteContent,
   openNote,
   saveNote,
+  deleteNote,
   todosData,
   newTodoText,
   setNewTodoText,
@@ -64,11 +66,17 @@ export default function NotesTab({
     [todosData]
   );
 
-  const isTodoDone = (item) =>
-    item?.durum === "tamamlandi" ||
-    item?.durum === "done" ||
-    item?.status === "done" ||
-    Boolean(item?.done);
+  const isTodoDone = (item) => {
+    const st = String(item?.durum ?? item?.status ?? "").trim().toLowerCase();
+    return (
+      st === "bitti" ||
+      st === "tamamlandi" ||
+      st === "tamamlandı" ||
+      st === "completed" ||
+      st === "done" ||
+      Boolean(item?.done)
+    );
+  };
 
   const doneCount = useMemo(() => rawTodos.filter(isTodoDone).length, [rawTodos]);
   const openCount = rawTodos.length - doneCount;
@@ -141,7 +149,7 @@ export default function NotesTab({
 
         <div className="flex-1 grid grid-cols-1 md:grid-cols-12 min-h-0">
           {/* Note List Sidebar */}
-          <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col min-h-0">
+          <div className="md:col-span-5 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col min-h-0">
             <div className="h-[48px] px-3 border-b border-[var(--border-subtle)] flex items-center shrink-0">
               <SearchInput value={noteQ} onChange={setNoteQ} placeholder="Not ara…" className="w-full" />
             </div>
@@ -155,11 +163,9 @@ export default function NotesTab({
                   const name = typeof n === "string" ? n : n.name;
                   const active = noteName === name;
                   return (
-                    <button
+                    <div
                       key={name}
-                      type="button"
-                      onClick={() => openNote(name)}
-                      className={`relative w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-xl text-[11.5px] font-mono transition cursor-pointer ${
+                      className={`group relative w-full flex items-center gap-1 rounded-xl transition ${
                         active
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -168,9 +174,29 @@ export default function NotesTab({
                       {active && (
                         <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
                       )}
-                      <FileText className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                      <span className="truncate">{name}</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => openNote(name)}
+                        className="flex-1 min-w-0 text-left flex items-center gap-2 px-2.5 py-2 text-[11.5px] font-mono cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                        <span className="truncate">{name}</span>
+                      </button>
+                      {deleteNote && (
+                        <button
+                          type="button"
+                          title="Notu sil"
+                          disabled={isBusy("deleteNote")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteNote(name);
+                          }}
+                          className="w-6 h-6 mr-1 rounded-lg flex items-center justify-center opacity-0 group-hover:opacity-100 text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] transition cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   );
                 })
               )}
@@ -178,7 +204,7 @@ export default function NotesTab({
           </div>
 
           {/* Markdown Editor */}
-          <div className="md:col-span-8 flex flex-col min-h-0">
+          <div className="md:col-span-7 flex flex-col min-h-0">
             <div className="h-[48px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 bg-[var(--bg-surface)] shrink-0">
               <input
                 value={noteName}

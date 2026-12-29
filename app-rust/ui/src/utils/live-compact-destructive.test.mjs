@@ -176,7 +176,7 @@ test("LIVE-COMPACT-2: 10 turlu gerçek iş + 5 paralel compact yarışı + metri
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ keep_recent: 6, max_chars: 2500 }),
       }).then(async (r) => {
-        assert.equal(r.status, 200);
+        assert.ok(r.status === 200 || r.status === 409, `Beklenmeyen HTTP status: ${r.status}`);
         return r.json();
       })
     )

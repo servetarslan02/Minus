@@ -25,7 +25,7 @@ export default function SystemHistorySubTab({
             <Undo2 className="w-4 h-4 text-[var(--accent-text)]" />
           </span>
           <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-            Dosya Değişiklik Geçmişi (FileHistory Undo)
+            Dosya Değişiklik Geçmişi (Geri Al)
           </span>
           <Badge tone="neutral" className="tabular shrink-0">
             {fileHist.length} dosya · {snapshotCount} sürüm
@@ -61,7 +61,7 @@ export default function SystemHistorySubTab({
           <div className="min-h-[48px] px-4 py-2 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className="text-xs font-semibold text-[var(--text-primary)]">
-                Araç Önbelleği (L1 + Semantik L2 Tool Cache)
+                Araç Önbelleği (Hızlı Tekrar Erişim)
               </span>
               <Badge tone="info" className="tabular">{cacheStats?.hit_rate_pct ?? 0}% isabet</Badge>
             </div>
@@ -88,13 +88,13 @@ export default function SystemHistorySubTab({
               </div>
             </div>
             <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3.5 py-2.5">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Semantik Hit</div>
+              <div className="text-[10.5px] text-[var(--text-muted)]">Benzer Eşleşme</div>
               <div className="text-base font-bold tabular text-[var(--info-text)] mt-0.5">
                 {cacheStats?.semantic_hits ?? 0}
               </div>
             </div>
             <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3.5 py-2.5">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Miss</div>
+              <div className="text-[10.5px] text-[var(--text-muted)]">Önbellekte Yok</div>
               <div className="text-base font-bold tabular text-[var(--text-secondary)] mt-0.5">
                 {cacheStats?.misses ?? 0}
               </div>
@@ -105,8 +105,8 @@ export default function SystemHistorySubTab({
         {fileHist.length === 0 ? (
           <EmptyState
             icon={Undo2}
-            title="Henüz düzenleme anlık görüntüsü yok"
-            desc="/api/file üzerinden bir dosya kaydedildiğinde önceki sürüm otomatik olarak burada yedeklenir ve tek tıkla geri alınabilir."
+            title="Henüz kayıtlı dosya yedeği yok"
+            desc="Bir dosya düzenlenip kaydedildiğinde önceki hali otomatik olarak saklanır ve tek tıkla geri alınabilir."
           />
         ) : (
           <div className="space-y-2">

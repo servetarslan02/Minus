@@ -103,4 +103,33 @@ mod tests {
             "iptal edilen high waiter sonrası preempt_low temizlenmeli"
         );
     }
+
+    #[test]
+    fn offload_planner_handles_cpu_only_and_oom_warning_and_kv_slot_default() {
+        let cpu_hw = HardwareBudget {
+            vram_total_mib: 0,
+            vram_free_mib: 0,
+            ram_free_mib: 8_192,
+            cpu_cores: 8,
+        };
+        let plan = plan_offload("Qwen4-35B-A3B", 20_000, &cpu_hw);
+        assert_eq!(plan.n_gpu_layers, "0");
+        assert!(!plan.flash_attn);
+        assert_eq!(plan.driver_headroom_mib, 0);
+        assert!(
+            plan.notes.iter().any(|n| n.contains("CPU-only")),
+            "CPU-only notu eksik: {:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(|n| n.contains("Bellek uyarısı")),
+            "OOM bellek uyarısı eksik: {:?}",
+            plan.notes
+        );
+
+        assert_eq!(kv_slot_filename(""), "slot_default.bin");
+        assert_eq!(kv_slot_filename("   "), "slot_default.bin");
+        assert_eq!(kv_slot_filename("...///"), "slot_default.bin");
+        assert_eq!(kv_slot_filename("sess-1"), "slot_sess-1.bin");
+    }
 }

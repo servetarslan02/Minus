@@ -297,11 +297,67 @@ use serde_json::json;
         ];
         let changed = hard_clamp_context(&mut msgs, 800);
         assert!(changed > 0);
-        assert!(
-            estimate_messages_tokens(&msgs) <= 800,
-            "multimodal + bariyer sonrası token tavanı aşılmamalı: {}",
-            estimate_messages_tokens(&msgs)
-        );
+        assert!(estimate_messages_tokens(&msgs) <= 800);
+        // Ardışık user/user rol hatası oluşmamalı (multimodal user dahil)
+        for w in msgs.windows(2) {
+            let r0 = w[0].get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let r1 = w[1].get("role").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(!(r0 == "user" && r1 == "user"), "multimodal compaction sonrası ardışık user/user oluştu");
+        }
+    }
+
+    #[test]
+    fn hard_clamp_context_never_leaves_orphan_tool_when_len_is_four() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "tc1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                    {"id": "tc2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "tc1", "content": "x".repeat(4000)}),
+            json!({"role": "tool", "tool_call_id": "tc2", "content": "y".repeat(4000)}),
+        ];
+        let _ = hard_clamp_context(&mut msgs, 200);
+        // Yetim tool mesajı (önünde assistant tool_calls olmadan) asla kalamaz
+        for (i, m) in msgs.iter().enumerate() {
+            if m.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                assert!(i > 0, "index 0'da tool olamaz");
+                let prev_role = msgs[i - 1].get("role").and_then(|v| v.as_str()).unwrap_or("");
+                assert!(
+                    prev_role == "tool" || (prev_role == "assistant" && msgs[i - 1].get("tool_calls").is_some()),
+                    "yetim tool mesajı kaldı: {:?}",
+                    msgs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn healing_rejects_non_object_args_and_handles_commonmark_fences_and_raw_newlines() {
+        assert!(crate::heal_tool_arguments("123").is_err());
+        assert!(crate::heal_tool_arguments("[1,2,3]").is_err());
+        assert!(crate::heal_tool_arguments("\"plain\"").is_err());
+        let (v, healed) = crate::heal_tool_arguments("{\"content\": \"satir1\nsatir2\tsekme\"}").unwrap();
+        assert!(healed);
+        assert_eq!(v["content"].as_str(), Some("satir1\nsatir2\tsekme"));
+
+        // 4-backtick, tilde fence, çift backtick inline, gömülü ``` ve recall: yanlış pozitif vermemeli
+        assert!(crate::extract_healed_tool_calls(
+            "````md\n```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"dir\"}}</tool_call>\n```\n````"
+        ).is_empty());
+        assert!(crate::extract_healed_tool_calls(
+            "~~~xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"dir\"}}</tool_call>\n~~~"
+        ).is_empty());
+        assert!(crate::extract_healed_tool_calls(
+            "``<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"dir\"}}</tool_call>``"
+        ).is_empty());
+        assert!(crate::extract_healed_tool_calls(
+            "recall: powershell{\"command\":\"dir\"}"
+        ).is_empty());
     }
 
     #[test]
@@ -313,4 +369,116 @@ use serde_json::json;
         assert!(crate::needs_compaction_at(85, 100, 85));
         assert!(crate::is_compaction_summary_text("[OTOMATIK COMPACTION OZETI]\nx"));
         assert!(crate::is_compaction_summary_text("[ACİL BAĞLAM BARİYERİ — 3 eski mesaj]"));
+    }
+
+    #[test]
+    fn hard_clamp_context_drops_all_trailing_tools_on_multi_tool_pair_without_orphan() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "x".repeat(900)}),
+            json!({"role": "assistant", "content": "y".repeat(900), "tool_calls": [
+                {"id": "c1", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "c2", "function": {"name": "search_files", "arguments": "{}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "t1 ".repeat(400)}),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "search_files", "content": "t2 ".repeat(400)}),
+        ];
+        let _ = hard_clamp_context(&mut msgs, 220);
+        for (i, m) in msgs.iter().enumerate() {
+            if m["role"] == "tool" {
+                let prev_has_tc = i > 0
+                    && msgs[i - 1]["role"] == "assistant"
+                    && msgs[i - 1].get("tool_calls").is_some();
+                let prev_is_tool = i > 0 && msgs[i - 1]["role"] == "tool";
+                assert!(
+                    prev_has_tc || prev_is_tool,
+                    "yetim tool mesajı index {i}'de kaldı: {msgs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hard_clamp_context_merges_notice_into_multimodal_user_without_consecutive_users() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": format!("ESKI_HEDEF: {}", "u".repeat(1200))}),
+            json!({"role": "assistant", "content": "a".repeat(1200)}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "ekran görüntüsünü incele"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]
+            }),
+            json!({"role": "assistant", "content": "inceliyorum"}),
+        ];
+        let _ = hard_clamp_context(&mut msgs, 450);
+        for w in msgs.windows(2) {
+            assert!(
+                !(w[0]["role"] == "user" && w[1]["role"] == "user"),
+                "ardışık user/user oluşmamalı: {msgs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_clamp_context_handles_systemless_messages_and_trim_head_tail_tiny_limit() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "a".repeat(5000)}),
+            json!({"role": "assistant", "content": "b".repeat(5000)}),
+            json!({"role": "user", "content": "son soru"}),
+        ];
+        let changed = hard_clamp_context(&mut msgs, 500);
+        assert!(changed > 0);
+        assert!(estimate_messages_tokens(&msgs) <= 500);
+
+        let tiny = crate::trim_head_tail("abcdefghijklmnopqrstuvwxyz", 10);
+        assert_eq!(tiny.chars().count(), 10);
+        assert_eq!(tiny, "abcdefghij");
+        assert_eq!(crate::trim_head_tail("abc", 0), "");
+    }
+
+    #[test]
+    fn redact_compaction_secrets_masks_api_keys_and_bearer_tokens() {
+        let key_oa = concat!("sk-", "proj-1234567890abcdef123456");
+        let key_gm = concat!("AIza", "SyD1234567890abcdef1234567890");
+        let jwt_1 = concat!("eyJhbGciOi", "JIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def");
+        let raw = format!(
+            "Türkçe İİİİİİ öçşğü OpenAI key {key_oa} ve Gemini {key_gm} ve header Bearer {jwt_1} ile C:\\Users\\serve\\Minus\\rapor.md okundu."
+        );
+        let clean = crate::redact_compaction_secrets(&raw);
+        assert!(!clean.contains(concat!("sk-", "proj-1234567890")));
+        assert!(!clean.contains(concat!("AIza", "SyD1234567890")));
+        assert!(!clean.contains(concat!("eyJhbGciOi", "JIUzI1Ni")));
+        assert!(clean.contains("[REDACTED_SECRET]"));
+        assert!(clean.contains("Bearer [REDACTED_TOKEN]"));
+        assert!(clean.contains("C:\\Users\\serve\\Minus\\rapor.md"));
+    }
+
+    #[test]
+    fn offload_large_tool_output_redacts_secrets_on_disk_and_records_metrics() {
+        let key_oa2 = concat!("sk-", "proj-9876543210abcdef98765432");
+        let jwt_2 = concat!("eyJhbGciOi", "JIUzI1NiIsInR5cCI6IkpXVCJ9.xyz.123");
+        let secret_payload = format!(
+            "ENV_DUMP: {key_oa2}\nAuthorization: Bearer {jwt_2}\n{}",
+            "log satiri ".repeat(120)
+        );
+        let (preview, path_opt) = offload_large_tool_output("powershell", "sec_test", &secret_payload, 200, 150);
+        let p = path_opt.expect("offload file should be written");
+        let on_disk = fs::read_to_string(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert!(!on_disk.contains(concat!("sk-", "proj-9876543210")), "API anahtarı diske açık yazılmamalı");
+        assert!(!on_disk.contains(concat!("eyJhbGciOi", "JIUzI1Ni")), "Bearer token diske açık yazılmamalı");
+        assert!(on_disk.contains("[REDACTED_SECRET]"));
+        assert!(on_disk.contains("Bearer [REDACTED_TOKEN]"));
+        assert!(!preview.contains(concat!("sk-", "proj-9876543210")));
+
+        let before = compaction_metrics_snapshot();
+        record_compaction_metric("tier2", 1500);
+        record_compaction_metric("overflow_retry", 500);
+        let after = compaction_metrics_snapshot();
+        assert_eq!(after["tier2_auto"].as_u64().unwrap(), before["tier2_auto"].as_u64().unwrap() + 1);
+        assert_eq!(after["overflow_retries"].as_u64().unwrap(), before["overflow_retries"].as_u64().unwrap() + 1);
+        assert!(after["tokens_saved"].as_u64().unwrap() >= before["tokens_saved"].as_u64().unwrap() + 2000);
     }

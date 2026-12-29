@@ -6,6 +6,7 @@ import {
   Plus,
   Copy,
   Check,
+  Trash2,
 } from "lucide-react";
 import { api } from "../../api.js";
 import { Panel, Badge, Button } from "../ui.jsx";
@@ -107,7 +108,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
       });
       const list = r.sentences || [];
       setStreamSentences(list);
-      toast?.(`${list.length} cümleye ayrıldı (SentenceStreamBuffer).`);
+      toast?.(`${list.length} cümleye ayrıldı.`);
       if ("speechSynthesis" in window && list.length > 0) {
         window.speechSynthesis.cancel();
         for (const s of list) {
@@ -169,6 +170,28 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
     }
   };
 
+  const deleteCharacter = async (id) => {
+    if (!id) return;
+    try {
+      await api(`/api/characters/${encodeURIComponent(id)}`, { method: "DELETE" });
+      toast?.("Karakter silindi.");
+      loadAll();
+    } catch (e) {
+      toast?.(e.message, "err");
+    }
+  };
+
+  const deleteTemplate = async (id) => {
+    if (!id) return;
+    try {
+      await api(`/api/library/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+      toast?.("Şablon silindi.");
+      loadAll();
+    } catch (e) {
+      toast?.(e.message, "err");
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* Row 1: Audio Pipeline */}
@@ -212,8 +235,14 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
               rows={2}
               value={charForm.system_prompt}
               onChange={(e) => setCharForm({ ...charForm, system_prompt: e.target.value })}
-              placeholder="Sistem talimatı (persona)…"
+              placeholder="Karakterin rolü ve davranış talimatı…"
               className="w-full ui-input !rounded-xl text-xs resize-y"
+            />
+            <input
+              value={charForm.first_message}
+              onChange={(e) => setCharForm({ ...charForm, first_message: e.target.value })}
+              placeholder="İlk karşılama mesajı (isteğe bağlı)…"
+              className="w-full ui-input !h-9 !rounded-xl text-xs"
             />
             <div className="flex justify-end">
               <Button
@@ -247,25 +276,42 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
                     <div className="text-[10.5px] text-[var(--text-muted)] line-clamp-2 mt-0.5">
                       {c.system_prompt}
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    title="Sistem talimatını kopyala"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(c.system_prompt || "")?.catch?.(() => {});
-                      setCopiedTpl(`char_${c.id || i}`);
-                      toast?.("Karakter talimatı kopyalandı.");
-                      clearTimeout(copyTimerRef.current);
-                      copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
-                    }}
-                    className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition"
-                  >
-                    {copiedTpl === `char_${c.id || i}` ? (
-                      <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
+                    {c.first_message && (
+                      <div className="text-[10px] text-[var(--text-secondary)] italic line-clamp-1 mt-0.5">
+                        İlk mesaj: {c.first_message}
+                      </div>
                     )}
-                  </button>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      title="Sistem talimatını kopyala"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(c.system_prompt || "")?.catch?.(() => {});
+                        setCopiedTpl(`char_${c.id || i}`);
+                        toast?.("Karakter talimatı kopyalandı.");
+                        clearTimeout(copyTimerRef.current);
+                        copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
+                      }}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                    >
+                      {copiedTpl === `char_${c.id || i}` ? (
+                        <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    {c.id && (
+                      <button
+                        type="button"
+                        title="Karakteri sil"
+                        onClick={() => deleteCharacter(c.id)}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))
             )}
@@ -279,7 +325,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
                 <BookMarked className="w-4 h-4 text-[var(--warning-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
-                Prompt Şablon Kütüphanesi ({templates.length})
+                Hazır Komut Şablonları ({templates.length})
               </h3>
             </div>
           </div>
@@ -338,23 +384,36 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
                       {t.content}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(t.content || "")?.catch?.(() => {});
-                      setCopiedTpl(t.id || i);
-                      toast?.("Şablon kopyalandı.");
-                      clearTimeout(copyTimerRef.current);
-                      copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
-                    }}
-                    className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition"
-                  >
-                    {copiedTpl === (t.id || i) ? (
-                      <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      title="Şablonu kopyala"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(t.content || "")?.catch?.(() => {});
+                        setCopiedTpl(t.id || i);
+                        toast?.("Şablon kopyalandı.");
+                        clearTimeout(copyTimerRef.current);
+                        copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
+                      }}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                    >
+                      {copiedTpl === (t.id || i) ? (
+                        <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    {t.id && (
+                      <button
+                        type="button"
+                        title="Şablonu sil"
+                        onClick={() => deleteTemplate(t.id)}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     )}
-                  </button>
+                  </div>
                 </div>
               ))
             )}
@@ -370,10 +429,10 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
               <Code2 className="w-4 h-4 text-[var(--accent-text)]" />
             </span>
             <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-              Canlı İzole Canvas Önizleme
+              Canlı Sayfa Önizleme
             </h3>
           </div>
-          <Badge tone="neutral" className="shrink-0">sandbox="allow-scripts"</Badge>
+          <Badge tone="neutral" className="shrink-0">Güvenli Alan</Badge>
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <textarea

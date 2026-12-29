@@ -30,7 +30,7 @@ use minus_agent::{
     rollback_strata_engine,
     scan_strata_model_path, send_llama_chat_stream, start_agent_api, start_llama_server,
     start_strata_server, stop_agent_api, stop_llama_server, stop_strata_server, trim_head_tail,
-    update_io_guard_config, update_strata_native_config, AppState, GenerationRunStore,
+    update_io_guard_config, AppState, GenerationRunStore,
     LiveMetrics, PrefixStablePrompt, RepetitionGuard, StreamJob, StreamJobInner,
     ThinkingStreamSplitter,
 };
@@ -43,16 +43,20 @@ use minus_scheduler::tick_due_tasks;
 use minus_mcp_server::McpRegistryStore;
 use minus_core::{
     find_available_port, find_blocking_pid_windows, now_ms, parse_ini_sections, port_open,
-    read_active_model_from_yaml, read_compaction_threshold_from_yaml, safe_resolve_under,
-    write_ini_sections, AppPaths, PidLock, ProcessSupervisor,
+    read_active_model_from_yaml, read_compaction_threshold_from_yaml, read_max_tokens_from_yaml,
+    read_reasoning_effort_from_yaml, safe_resolve_under, write_ini_sections, AppPaths, PidLock,
+    ProcessSupervisor,
 };
 use minus_memory::{
     add_memory_scoped, backup_memory_db, build_auto_context, build_prompt_context,
-    build_prompt_context_hybrid, build_session_start_context, build_skill_catalog,
-    clean_old_images, delete_memory, delete_skill, list_memories, list_memories_scoped, list_notes, list_skills,
+    build_prompt_context_hybrid, build_prompt_context_hybrid_with_hits,
+    build_session_start_context, build_session_start_context_scoped, build_skill_catalog,
+    clean_old_images, delete_memory, delete_note, delete_skill, list_memories,
+    list_memories_scoped, list_notes, list_skills,
     load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
-    record_memory_episode, retention_clean_sessions, resolve_skill_mentions, save_global_summary, save_note, save_skill,
-    save_web_metrics, search_notes, search_sessions_history, supersede_memory, upsert_memory_edge, with_db_write,
+    record_memory_episode, resolve_skill_mentions, save_global_summary, save_note, save_skill,
+    save_web_metrics, search_notes, search_sessions_history, supersede_memory, touch_memory_access,
+    upsert_memory_edge, with_db_write,
 };
 use minus_tools::{
     audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client,
@@ -75,6 +79,23 @@ use tower_http::cors::CorsLayer;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
 
+static ACTUAL_WEB_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static ACTUAL_BIND_LAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn record_actual_server_bind(port: u16, bind_lan: bool) {
+    ACTUAL_WEB_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    ACTUAL_BIND_LAN.store(bind_lan, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn actual_web_port() -> Option<u16> {
+    let p = ACTUAL_WEB_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    if p > 0 { Some(p) } else { None }
+}
+
+pub(crate) fn actual_bind_lan() -> bool {
+    ACTUAL_BIND_LAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 
 mod agent_mcp_bridge;
 mod agent_schema;
@@ -87,7 +108,7 @@ mod kaggle_api;
 mod ops_api;
 mod routes;
 mod skills_api;
-mod tools_fs;
+pub(crate) mod tools_fs;
 pub(crate) use tools_fs::is_protected_windows_path;
 mod tools_memory;
 mod workspace_api;
@@ -129,13 +150,50 @@ use status::*;
 use tools_cache_api::*;
 use tools_dispatch::*;
 
-async fn api_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let want_prom = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("text/plain") || s.contains("openmetrics"))
+        .unwrap_or(false);
+    let compact_stats = minus_agent::context::compaction_metrics_snapshot();
+    if want_prom {
+        let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let active_streams = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let body = format!(
+            "# HELP minus_prompt_tokens_total Toplam prompt token sayısı\n\
+             # TYPE minus_prompt_tokens_total counter\n\
+             minus_prompt_tokens_total {}\n\
+             # HELP minus_output_tokens_total Toplam üretilen token sayısı\n\
+             # TYPE minus_output_tokens_total counter\n\
+             minus_output_tokens_total {}\n\
+             # HELP minus_active_streams Aktif sohbet akış sayısı\n\
+             # TYPE minus_active_streams gauge\n\
+             minus_active_streams {}\n\
+             # HELP minus_decode_tokens_per_second Son üretim hızı (tok/s)\n\
+             # TYPE minus_decode_tokens_per_second gauge\n\
+             minus_decode_tokens_per_second {:.2}\n",
+            lm.prompt_tokens, lm.output_tokens, active_streams, lm.decode_tps
+        );
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+            body,
+        )
+            .into_response();
+    }
     if port_open(state.paths.strata_port) {
-        if let Some(m) = fetch_strata_monitor_json_fresh(&state.http, state.paths.strata_port, false).await {
-            return Json(m);
+        if let Some(mut m) = fetch_strata_monitor_json_fresh(&state.http, state.paths.strata_port, false).await {
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("compaction".to_string(), compact_stats);
+            }
+            return Json(m).into_response();
         }
-        if let Some(m) = fetch_strata_metrics_json(&state.http).await {
-            return Json(m);
+        if let Some(mut m) = fetch_strata_metrics_json(&state.http).await {
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("compaction".to_string(), compact_stats);
+            }
+            return Json(m).into_response();
         }
     }
     let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -149,42 +207,58 @@ async fn api_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "active": lm.active,
         "phase": lm.phase,
         "prompt_tokens_seconds": lm.prompt_tps,
-        "predicted_tokens_seconds": lm.decode_tps
+        "predicted_tokens_seconds": lm.decode_tps,
+        "compaction": compact_stats
     }))
+    .into_response()
 }
 
-pub fn start_backend_thread() -> String {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+pub fn try_start_backend_thread() -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
+        let rt = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
-            .max_blocking_threads(8)
+            .max_blocking_threads(24)
             .enable_all()
             .build()
-            .expect("Tokio runtime baslatilamadi");
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(Err(format!("Tokio runtime başlatılamadı: {e}")));
+                return;
+            }
+        };
         rt.block_on(async move {
             let paths = AppPaths::from_env();
-            let http = Client::builder()
-                .pool_max_idle_per_host(8)
-                .build()
-                .expect("reqwest client olusturulamadi");
+            let http = match Client::builder().pool_max_idle_per_host(8).build() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("HTTP istemcisi oluşturulamadı: {e}")));
+                    return;
+                }
+            };
 
             let supervisor = ProcessSupervisor::new();
             if let Ok(mut skg) = crate::v4::system::global_self_kill_guard().lock() {
                 for port in [paths.llama_port, paths.strata_port] {
-                    if port_open(port) {
-                        if let Some(pid) = minus_core::find_blocking_pid_windows(port) {
-                            skg.protect_pid(pid);
-                        }
+                    if port_open(port)
+                        && let Some(pid) = minus_core::find_blocking_pid_windows(port)
+                    {
+                        skg.protect_pid(pid);
                     }
                 }
             }
-            if let Ok(mut slot) = supervisor_slot().lock() {
+            {
+                let mut slot = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Some(supervisor.clone());
             }
-            if let Ok(lock) = PidLock::acquire(&paths.logs_dir.join("minus.pid")) {
-                if let Ok(mut pl) = pid_lock_slot().lock() {
+            match PidLock::acquire(&paths.logs_dir.join("minus.pid")) {
+                Ok(lock) => {
+                    let mut pl = pid_lock_slot().lock().unwrap_or_else(|e| e.into_inner());
                     *pl = Some(lock);
+                }
+                Err(e) => {
+                    eprintln!("[minus] PID kilidi alınamadı (ikinci örnek uyarısı): {e}");
                 }
             }
 
@@ -398,22 +472,71 @@ pub fn start_backend_thread() -> String {
                         let _permit = adm.acquire_low().await;
                         let dir = cron_data_dir.clone();
                         let m_paths = cron_paths.clone();
-                        let run_maint = tick_count % 360 == 0;
+                        let run_maint = tick_count.is_multiple_of(360);
                         let _ = tokio::task::spawn_blocking(move || {
                             if run_maint {
                                 let _ = crate::v4::system::run_auto_maintenance(&m_paths);
                             }
                             tick_due_tasks(&dir, |task| {
-                                if task.action_kind == "rag_sync" {
-                                    let root = serde_json::from_str::<Value>(&task.payload_json)
-                                        .ok()
-                                        .and_then(|v| v.get("root").and_then(|r| r.as_str()).map(String::from))
-                                        .unwrap_or_else(|| dir.join("notlar").to_string_lossy().to_string());
-                                    let rag = RagStore::new(&dir);
-                                    let res = rag.sync_folder(&PathBuf::from(root))?;
-                                    Ok(res.to_string())
-                                } else {
-                                    Ok(format!("Tetiklendi: {} ({})", task.name, task.action_kind))
+                                let payload = serde_json::from_str::<Value>(&task.payload_json)
+                                    .unwrap_or_else(|_| json!({}));
+                                match task.action_kind.as_str() {
+                                    "rag_sync" => {
+                                        let root = payload
+                                            .get("root")
+                                            .or_else(|| payload.get("prompt"))
+                                            .and_then(|r| r.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(String::from)
+                                            .unwrap_or_else(|| {
+                                                dir.join("notlar").to_string_lossy().to_string()
+                                            });
+                                        if is_protected_windows_path(Path::new(&root)) {
+                                            return Err("Güvenlik engeli: korumalı dizinde cron rag_sync çalıştırılamaz.".into());
+                                        }
+                                        let rag = RagStore::new(&dir);
+                                        let res = rag.sync_folder(&PathBuf::from(root))?;
+                                        Ok(res.to_string())
+                                    }
+                                    "prompt" => {
+                                        let prompt = payload
+                                            .get("prompt")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .unwrap_or("");
+                                        if prompt.is_empty() {
+                                            return Err("Prompt içeriği boş.".to_string());
+                                        }
+                                        let qstore = minus_agent::GenerationRunStore::new(&dir);
+                                        let qid = qstore.enqueue_prompt("default", prompt)?;
+                                        Ok(format!("Kuyruğa eklendi (#{qid}): {prompt}"))
+                                    }
+                                    "health" => {
+                                        let dbs = [
+                                            ("session.db", m_paths.session_db.clone()),
+                                            ("memory.db", m_paths.memory_db.clone()),
+                                            ("rag.db", dir.join("veri").join("rag.db")),
+                                            (
+                                                "scheduled_tasks.db",
+                                                dir.join("veri").join("scheduled_tasks.db"),
+                                            ),
+                                        ];
+                                        let mut report = serde_json::Map::new();
+                                        for (label, p) in dbs {
+                                            let sz = std::fs::metadata(&p)
+                                                .map(|m| m.len())
+                                                .unwrap_or(0);
+                                            report.insert(
+                                                label.to_string(),
+                                                json!({ "exists": p.exists(), "bytes": sz }),
+                                            );
+                                        }
+                                        Ok(json!({ "ok": true, "dbs": report }).to_string())
+                                    }
+                                    other => {
+                                        Ok(format!("Tetiklendi: {} ({other})", task.name))
+                                    }
                                 }
                             });
                         })
@@ -432,14 +555,38 @@ pub fn start_backend_thread() -> String {
                     hiz_paths.web_port, blocker, chosen_port
                 );
             }
-            let bind_addr = format!("127.0.0.1:{chosen_port}");
+            let want_bind_lan = crate::v4::auth_mw::global_auth_config()
+                .read()
+                .map(|g| g.bind_lan)
+                .unwrap_or(false);
+            let bind_host = if want_bind_lan { "0.0.0.0" } else { "127.0.0.1" };
+            let bind_addr = format!("{bind_host}:{chosen_port}");
             let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
                 Ok(l) => l,
-                Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
+                Err(_) => match tokio::net::TcpListener::bind(format!("{bind_host}:0"))
                     .await
-                    .expect("Yerel port baglanamadi"),
+                    .or_else(|_| {
+                        std::net::TcpListener::bind("127.0.0.1:0").and_then(|s| {
+                            s.set_nonblocking(true)?;
+                            tokio::net::TcpListener::from_std(s)
+                        })
+                    }) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Yerel port bağlanamadı: {e}")));
+                        return;
+                    }
+                },
             };
-            let port = listener.local_addr().expect("Port okunamadi").port();
+            let local_addr = match listener.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("Dinlenen port okunamadı: {e}")));
+                    return;
+                }
+            };
+            let port = local_addr.port();
+            record_actual_server_bind(port, local_addr.ip().is_unspecified());
             if env::var("JARVIS_AUTO_HIZ").unwrap_or_default() == "1" {
                 let p_clone = hiz_paths.clone();
                 std::thread::spawn(move || {
@@ -468,14 +615,24 @@ pub fn start_backend_thread() -> String {
                             cmd.creation_flags(0x0800_0000);
                         }
                         if let Ok(child) = cmd.spawn() {
-                            if let Ok(mut guard) = hiz_child_slot().lock() {
-                                *guard = Some(child);
+                            let mut pending = Some(child);
+                            {
+                                let guard = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(sup) = guard.as_ref()
+                                    && let Some(c) = pending.take()
+                                {
+                                    sup.register_child("qwen4-hiz-rust", c, true);
+                                }
+                            }
+                            if let Some(c) = pending {
+                                let mut guard = hiz_child_slot().lock().unwrap_or_else(|e| e.into_inner());
+                                *guard = Some(c);
                             }
                         }
                     }
                 });
             }
-            let _ = tx.send(format!("http://127.0.0.1:{port}/"));
+            let _ = tx.send(Ok(format!("http://127.0.0.1:{port}/")));
             let _ = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -483,7 +640,8 @@ pub fn start_backend_thread() -> String {
             .await;
         });
     });
-    rx.recv().expect("Backend baslatilamadi")
+    rx.recv()
+        .map_err(|e| format!("Arka uç başlatma kanalı beklenmedik şekilde kapandı: {e}"))?
 }
 
 #[cfg(test)]

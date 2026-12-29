@@ -66,6 +66,25 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     }
   };
 
+  const deleteNote = async (name) => {
+    const target = String(name || "").trim();
+    if (!target) return;
+    setBusy("deleteNote", true);
+    try {
+      await api(`/api/notes/${encodeURIComponent(target)}`, { method: "DELETE" });
+      if (noteName === target) {
+        setNoteName("");
+        setNoteContent("");
+      }
+      toast(`'${target}' silindi.`);
+      await loadNotes();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy("deleteNote", false);
+    }
+  };
+
   const loadTodos = async () => {
     try {
       const d = await api("/api/todos");
@@ -94,12 +113,15 @@ export function useStudioNotesSystem({ setBusy, toast }) {
   const toggleTodo = async (item) => {
     const id = item?.id;
     if (!id) return;
+    const st = String(item.durum ?? item.status ?? "").trim().toLowerCase();
     const isDone =
-      item.durum === "tamamlandi" ||
-      item.durum === "done" ||
-      item.status === "done" ||
-      item.done;
-    const nextStatus = isDone ? "bekliyor" : "tamamlandi";
+      st === "bitti" ||
+      st === "tamamlandi" ||
+      st === "tamamlandı" ||
+      st === "completed" ||
+      st === "done" ||
+      Boolean(item.done);
+    const nextStatus = isDone ? "bekliyor" : "bitti";
     try {
       await api("/api/todos/update", {
         method: "POST",
@@ -231,7 +253,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     psCmd, setPsCmd, psOut, setPsOut,
     logs, logName, logQ, setLogQ, logContent,
     hooks, hookName, hookContent,
-    loadNotes, openNote, saveNote, loadTodos, addTodo, toggleTodo,
+    loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, loadHooks, openHook, runPs, runQuickAction,
   };
 }

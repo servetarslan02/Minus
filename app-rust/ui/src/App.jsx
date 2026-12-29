@@ -163,6 +163,7 @@ export default function App() {
   };
   const [queuedItems, setQueuedItems] = useState([]);
   const [compacting, setCompacting] = useState(false);
+  const [modelSwitching, setModelSwitching] = useState(false);
   const [strataUpdate, setStrataUpdate] = useState(null);
   const [strataUpdateVisible, setStrataUpdateVisible] = useState(false);
   const [strataUpdateBusy, setStrataUpdateBusy] = useState(false);
@@ -446,13 +447,28 @@ export default function App() {
   };
 
   const toast = (msg, kind = "ok") => {
-    const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev.slice(-3), { id, msg, kind }]);
-    const timer = setTimeout(() => {
-      toastTimersRef.current.delete(id);
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
-    toastTimersRef.current.set(id, timer);
+    const text = String(msg || "").trim();
+    if (!text) return;
+    setToasts((prev) => {
+      const existing = prev.find((t) => t.msg === text && t.kind === kind);
+      if (existing) {
+        const oldTimer = toastTimersRef.current.get(existing.id);
+        if (oldTimer) clearTimeout(oldTimer);
+        const timer = setTimeout(() => {
+          toastTimersRef.current.delete(existing.id);
+          setToasts((cur) => cur.filter((t) => t.id !== existing.id));
+        }, 3600);
+        toastTimersRef.current.set(existing.id, timer);
+        return prev;
+      }
+      const id = Date.now() + Math.random();
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((cur) => cur.filter((t) => t.id !== id));
+      }, 3600);
+      toastTimersRef.current.set(id, timer);
+      return [...prev.slice(-2), { id, msg: text, kind }];
+    });
   };
 
   const askConfirm = (opts) =>
@@ -498,8 +514,14 @@ export default function App() {
   };
 
   const sendMessageRef = useRef(null);
+  const enqueuePromptRef = useRef(null);
+  const compactingRef = useRef(false);
+  const modelLoadingRef = useRef(false);
+  const pendingBusyDrainRef = useRef(false);
+  const busyDrainInFlightRef = useRef(false);
   const newChatRef = useRef(null);
   const openSessionRef = useRef(null);
+  compactingRef.current = compacting;
 
   const openStudio = (tab = "models") => {
     setStudioTab(tab);
@@ -536,7 +558,7 @@ export default function App() {
     sessionId, setSessionId, sessions, setSessions,
     messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
     setTokenMeta, streaming, setStreaming, setEditingIdx, setEditDraft,
-    setRenamingId, setRenameDraft, setModelPopOpen, setSvcPopOpen,
+    setRenamingId, setRenameDraft, setModelPopOpen, setSvcPopOpen, setModelSwitching,
     setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
     abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
     resetTurnMetrics, loadSessions, loadModels, refreshStatus,
@@ -563,6 +585,7 @@ export default function App() {
     setTodos, setTodoOpen,
     webEnabled, effort, workDir,
     abortRef, streamingRef, activeSessionRef, atBottomRef, autoSpeakRef, turnRef, inputRef, sendMessageRef,
+    compactingRef, modelLoadingRef, enqueuePromptRef,
     resetTurnMetrics, loadSessions, toast, runBuiltinSlashCommand,
   });
   sendMessageRef.current = sendMessage;
@@ -659,11 +682,16 @@ export default function App() {
     enqueuePrompt, cancelQueuedPrompt, selectWorkspaceDir,
   } = useAttachments({
     workDir, setWorkDir, setWsDraft, setWsPopOpen, setRecentDirs,
-    sessionId, activeSessionRef, setSessionId, setQueuedItems,
-    setAttachUrl, setAttachedDocs,
+    sessionId, activeSessionRef, setSessionId, setSessionCtxById, loadSessions, setQueuedItems,
+    setAttachUrl, attachedDocs, setAttachedDocs,
     atOpen, atQuery, setAtFiles, setAtOpen, setAtIdx, setAtQuery,
-    input, setInput, inputRef, toast,
+    input, setInput, inputRef, compactingRef, modelLoadingRef,
+    onEnqueuedDuringBusy: () => {
+      pendingBusyDrainRef.current = true;
+    },
+    toast,
   });
+  enqueuePromptRef.current = enqueuePrompt;
 
   const { blobToWavBase64, cleanupVad, toggleMic } = useVoiceMic({
     listening, setListening, setInput,
@@ -712,6 +740,66 @@ export default function App() {
   const llamaUp = Boolean(status?.services?.llama_server?.running);
   const strataUp = Boolean(status?.services?.strata?.running);
   const modelUp = llamaUp || strataUp;
+  const cloudActive = Boolean(status?.active?.cloud_provider);
+  const strataStarting = Boolean(status?.services?.strata?.starting);
+  const strataNotReady = Boolean(status?.services?.strata?.running && status?.services?.strata?.ready === false);
+  const modelLoading = Boolean(
+    modelSwitching ||
+    (!cloudActive && (
+      status?.services?.model_loading ||
+      strataStarting ||
+      strataNotReady ||
+      (!status && !modelUp)
+    ))
+  );
+  modelLoadingRef.current = modelLoading;
+
+  useEffect(() => {
+    if (compacting || modelLoading) {
+      if (queuedItems.length > 0) {
+        pendingBusyDrainRef.current = true;
+      }
+      return;
+    }
+    if (
+      !pendingBusyDrainRef.current ||
+      busyDrainInFlightRef.current ||
+      streaming ||
+      streamingRef.current ||
+      !sessionId ||
+      queuedItems.length === 0
+    ) {
+      return;
+    }
+    const targetSid = sessionId;
+    pendingBusyDrainRef.current = false;
+    busyDrainInFlightRef.current = true;
+    api(`/api/queue/${encodeURIComponent(targetSid)}/pop`, { method: "POST" })
+      .then((qRes) => {
+        if (activeSessionRef.current !== targetSid) return;
+        const nextContent = qRes?.item?.content;
+        if (nextContent) {
+          setQueuedItems((prev) => prev.filter((it) => it.id !== qRes.item.id));
+          toast("Kuyruktaki mesaj otomatik gönderiliyor…");
+          setTimeout(() => {
+            if (
+              activeSessionRef.current === targetSid &&
+              !compactingRef.current &&
+              !modelLoadingRef.current &&
+              !streamingRef.current
+            ) {
+              sendMessageRef.current?.(nextContent);
+            }
+          }, 120);
+        } else {
+          setQueuedItems([]);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        busyDrainInFlightRef.current = false;
+      });
+  }, [compacting, modelLoading, streaming, sessionId, queuedItems.length]);
   const activeEngineLabel = status?.active?.cloud_provider
     ? (status.active.cloud_name || status.active.cloud_provider)
     : (strataUp ? "Strata" : llamaUp ? "GGUF" : "");
@@ -766,7 +854,7 @@ export default function App() {
     }
   };
 
-  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, compareOpen, completedUnreadIds, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, diffAllFiles, diffDismissedBySession, diffFile, diffMode, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, forkFromMessage, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, markPathsReverted, mediaRecRef, messages, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, onAcceptOrDismissDiff, openDiffDrawer, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, revertedPaths, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, runningSessionIds, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setCompareOpen, setCompletedUnreadIds, setConfirmDialog, setDiffAllFiles, setDiffFile, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRevertedPaths, setRightPaneWidth, setRunningSessionIds, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, steerMessage, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
+  const ctx = { abortRef, activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, activeSessionRef, addTodoItem, agentUp, askConfirm, atBottomRef, atFiles, atIdx, atOpen, atQuery, attachAnyFile, attachedDocs, attachImageFile, attachUrl, autoSpeak, autoSpeakRef, backendCommands, blobToWavBase64, browserOpen, browserRefreshTick, BUILTIN_SLASH_COMMANDS, cancelEditMessage, cancelQueuedPrompt, cancelRenameSession, chatContentRef, cleanupVad, clearCompletedTodos, cmdOpen, commandsList, commitRenameSession, compacting, compareOpen, completedUnreadIds, confirmDialog, confirmResolverRef, currentSessionCtx, deleteSession, deleteTodoItem, didMountSearchRef, diffAllFiles, diffDismissedBySession, diffFile, diffMode, dismissToast, dragOver, editDraft, editingIdx, effort, enqueuePrompt, exportChatMarkdown, fileRef, filteredCommands, flavor, forkFromMessage, greeting, groups, hourNow, input, inputRef, inputTextRef, latestCheckpoint, listening, liveMetrics, llamaUp, loadModels, loadSessions, markPathsReverted, mediaRecRef, messages, modelLoading, modelPopOpen, modelPopRef, modelsData, modelUp, newChat, onAcceptOrDismissDiff, openDiffDrawer, openSession, openStudio, pickWorkspaceFile, previewArtifact, queuedItems, quickSvc, recentDirs, refreshStatus, regenerateFromAssistant, renameDraft, renamingId, requestDeleteSession, resetTurnMetrics, resolveConfirm, revertedPaths, rewindMessage, rightPaneWidth, runBuiltinSlashCommand, runCompactSession, runningSessionIds, saveEditAndResend, sbFilter, sbOpen, sbSearch, scrollRef, scrollToBottom, seenCmdKeys, selectWorkspaceDir, sendMessage, sessionCtxById, sessionId, sessions, setAtFiles, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setAutoSpeak, setBrowserOpen, setBrowserRefreshTick, setCmdOpen, setCompacting, setCompareOpen, setCompletedUnreadIds, setConfirmDialog, setDiffAllFiles, setDiffFile, setDragOver, setEditDraft, setEditingIdx, setEffort, setFlavor, setInput, setLatestCheckpoint, setListening, setLiveMetrics, setMessages, setModelPopOpen, setModelsData, setPreviewArtifact, setQueuedItems, setRecentDirs, setRenameDraft, setRenamingId, setRevertedPaths, setRightPaneWidth, setRunningSessionIds, setSbFilter, setSbOpen, setSbSearch, setSessionCtxById, setSessionId, setSessions, setShowScrollDown, setSlashIdx, setSlashOpen, setSlots, setStatus, setStreaming, setStudioOpen, setStudioTab, setSvcPopOpen, setTheme, setToasts, setTodoOpen, setTodos, setTokenMeta, setWebEnabled, setWorkDir, setWsDraft, setWsPopOpen, showScrollDown, SIDEBAR_TOOLS, slashBtnRef, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slashQuery, slots, slotSampleRef, starredCount, startEditMessage, startRenameSession, status, steerMessage, stopStream, strataUp, streaming, streamingRef, studioOpen, studioTab, svcPopOpen, svcPopRef, theme, toast, toasts, toastTimersRef, today, todoOpen, todos, toggleAutoSpeak, toggleMic, toggleStarSession, toggleWebEnabled, tokenMeta, truncateFromIndex, turnRef, updateTodoItem, vadAudioCtxRef, vadTimerRef, visibleSessions, webEnabled, weekAgo, workDir, wsDraft, wsPopOpen, wsPopRef };
   return (
     <div className="flex h-screen w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
       <AnimatePresence>

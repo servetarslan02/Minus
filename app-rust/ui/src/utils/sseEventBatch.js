@@ -216,7 +216,9 @@ export function createApplyEventBatch({
           const note =
             ev.reason === "overflow_retry"
               ? `\n\n> **Bağlam taşması önlendi:** ${before.toLocaleString()} → ${after.toLocaleString()} token (otomatik yeniden deneniyor)\n\n`
-              : `\n\n> **Bağlam otomatik sıkıştırıldı (Kademe ${ev.tier || 2}):** ${before.toLocaleString()} → ${after.toLocaleString()} token${ev.persisted ? " · kalıcı kaydedildi" : ""}\n\n`;
+              : ev.reason === "length_exhausted_retry"
+                ? `\n\n> **Çıktı uzunluk sınırına ulaşıldı:** ${before.toLocaleString()} → ${after.toLocaleString()} token (otomatik sıkıştırılıp yeniden deneniyor)\n\n`
+                : `\n\n> **Bağlam otomatik sıkıştırıldı (Kademe ${ev.tier || 2}):** ${before.toLocaleString()} → ${after.toLocaleString()} token${ev.persisted ? " · kalıcı kaydedildi" : ""}\n\n`;
           blocks = appendBlock(blocks, "text", note);
           if (after > 0) nextCtxLen = after;
         }

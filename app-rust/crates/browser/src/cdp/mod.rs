@@ -3,14 +3,15 @@
 mod agent_tools;
 mod research;
 pub use agent_tools::cdp_run_agent_tool;
-pub use research::{execute_deep_research, fetch_youtube_transcript};
+pub use research::{execute_deep_research, fetch_youtube_transcript, xml_captions_to_text};
 use crate::WebAccessPolicy;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    time::Duration,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 
 fn parse_localhost_ws_url(ws_url: &str) -> Result<(u16, String), String> {
@@ -73,7 +74,11 @@ fn read_ws_frame<R: Read>(stream: &mut R) -> Result<(bool, u8, Vec<u8>), String>
         _ => {
             let mut ext = [0u8; 8];
             stream.read_exact(&mut ext).map_err(|e| format!("WS len64: {e}"))?;
-            u64::from_be_bytes(ext) as usize
+            let len64 = u64::from_be_bytes(ext);
+            if len64 > 20 * 1024 * 1024 {
+                return Err(format!("WS çerçevesi çok büyük: {len64} bayt"));
+            }
+            len64 as usize
         }
     };
     if len > 20 * 1024 * 1024 {
@@ -136,13 +141,21 @@ pub fn cdp_ws_command(ws_url: &str, method: &str, params: Value) -> Result<Value
 
     let req = json!({ "id": 1, "method": method, "params": params });
     let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-    let frame = encode_ws_masked_text_frame(&req_bytes, [0x13, 0x37, 0x42, 0x9A]);
+    static MASK_SEQ: AtomicU32 = AtomicU32::new(0x1337_429A);
+    let mask_val = MASK_SEQ
+        .fetch_add(0x9E37_79B9, Ordering::Relaxed)
+        ^ (minus_core::now_ms() as u32);
+    let frame = encode_ws_masked_text_frame(&req_bytes, mask_val.to_be_bytes());
     stream
         .write_all(&frame)
         .map_err(|e| format!("CDP komut yazma: {e}"))?;
 
+    let deadline = Instant::now() + Duration::from_secs(12);
     let mut msg_buf: Vec<u8> = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..1000 {
+        if Instant::now() > deadline {
+            return Err(format!("CDP komutu zaman aşımı: {method}"));
+        }
         let (fin, opcode, data) = read_ws_frame(&mut stream)?;
         match opcode {
             0x08 => return Err("CDP WebSocket bağlantısı kapandı.".into()),
@@ -167,14 +180,13 @@ pub fn cdp_ws_command(ws_url: &str, method: &str, params: Value) -> Result<Value
                 msg_buf.clear();
                 msg_buf.extend_from_slice(&data);
                 if fin {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&msg_buf) {
-                        if v.get("id").and_then(|x| x.as_i64()) == Some(1) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&msg_buf)
+                        && v.get("id").and_then(|x| x.as_i64()) == Some(1) {
                             if let Some(err) = v.get("error") {
                                 return Err(err.to_string());
                             }
                             return Ok(v.get("result").cloned().unwrap_or(json!({})));
                         }
-                    }
                     msg_buf.clear();
                 }
             }
@@ -184,14 +196,13 @@ pub fn cdp_ws_command(ws_url: &str, method: &str, params: Value) -> Result<Value
                 }
                 msg_buf.extend_from_slice(&data);
                 if fin {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&msg_buf) {
-                        if v.get("id").and_then(|x| x.as_i64()) == Some(1) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&msg_buf)
+                        && v.get("id").and_then(|x| x.as_i64()) == Some(1) {
                             if let Some(err) = v.get("error") {
                                 return Err(err.to_string());
                             }
                             return Ok(v.get("result").cloned().unwrap_or(json!({})));
                         }
-                    }
                     msg_buf.clear();
                 }
             }
@@ -204,8 +215,8 @@ pub fn cdp_ws_command(ws_url: &str, method: &str, params: Value) -> Result<Value
 /// Çalışan CDP tarayıcıda aktif `page` sekmesini döner (Jarvis UI :8765 sekmesini ASLA seçmez!).
 pub async fn cdp_ensure_page_target(http: &Client, cdp_port: u16) -> Result<Value, String> {
     let tabs = cdp_list_tabs(http, cdp_port).await?;
-    if let Some(arr) = tabs.as_array() {
-        if let Some(page) = arr.iter().find(|t| {
+    if let Some(arr) = tabs.as_array()
+        && let Some(page) = arr.iter().find(|t| {
             let is_page = t.get("type").and_then(|v| v.as_str()) == Some("page");
             let has_ws = t
                 .get("webSocketDebuggerUrl")
@@ -222,7 +233,6 @@ pub async fn cdp_ensure_page_target(http: &Client, cdp_port: u16) -> Result<Valu
         }) {
             return Ok(page.clone());
         }
-    }
     Err("Sağ tarayıcı sekmesi henüz açık değil.".to_string())
 }
 
@@ -261,9 +271,10 @@ pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Resul
             if url.is_empty() {
                 return Err("URL gerekli.".into());
             }
-            if !url.starts_with("http://") && !url.starts_with("https://") && url != "about:blank" {
+            if !url.contains("://") && !url.eq_ignore_ascii_case("about:blank") {
                 url = format!("https://{url}");
             }
+            crate::is_safe_browser_navigation_url(&url)?;
             cdp_ws_command(ws_url, "Page.navigate", json!({ "url": url }))
         }
         "reload" => cdp_ws_command(ws_url, "Page.reload", json!({})),
@@ -367,6 +378,29 @@ pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Resul
     }
 }
 
+/// Çalışan CDP tarayıcıdaki açık sekmeleri listeler (`http://127.0.0.1:{port}/json/list`).
+pub async fn cdp_list_tabs(http: &Client, cdp_port: u16) -> Result<Value, String> {
+    let resp = http
+        .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+/// CDP tarayıcıda yeni bir URL sekmesi açar (`PUT /json/new?{url}`).
+pub async fn cdp_open_tab(http: &Client, cdp_port: u16, url: &str, policy: &WebAccessPolicy) -> Result<Value, String> {
+    policy.check_url(url)?;
+    let resp = http
+        .put(format!("http://127.0.0.1:{cdp_port}/json/new?{url}"))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod ws_tests {
     use super::*;
@@ -399,28 +433,48 @@ mod ws_tests {
         assert_eq!(op2, 0x01);
         assert_eq!(dec2.len(), 300);
     }
-}
 
-/// Çalışan CDP tarayıcıdaki açık sekmeleri listeler (`http://127.0.0.1:{port}/json/list`).
-pub async fn cdp_list_tabs(http: &Client, cdp_port: u16) -> Result<Value, String> {
-    let resp = http
-        .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    resp.json::<Value>().await.map_err(|e| e.to_string())
-}
+    #[test]
+    fn ws_frame_rejects_oversized_64bit_length_and_navigate_enforces_policy() {
+        let mut bad = vec![0x81, 127];
+        bad.extend_from_slice(&(u64::MAX / 2).to_be_bytes());
+        assert!(read_ws_frame(&mut Cursor::new(bad)).is_err());
 
-/// CDP tarayıcıda yeni bir URL sekmesi açar (`PUT /json/new?{url}`).
-pub async fn cdp_open_tab(http: &Client, cdp_port: u16, url: &str, policy: &WebAccessPolicy) -> Result<Value, String> {
-    policy.check_url(url)?;
-    let resp = http
-        .put(format!("http://127.0.0.1:{cdp_port}/json/new?{url}"))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+        // cdp_dispatch_action("navigate") yerel motor/CDP portlarını ve tehlikeli şemaları reddetmeli
+        assert!(cdp_dispatch_action("ws://127.0.0.1:9222/x", "navigate", &json!({ "url": "javascript:alert(1)" })).is_err());
+        assert!(cdp_dispatch_action("ws://127.0.0.1:9222/x", "navigate", &json!({ "url": "file:///C:/Windows/win.ini" })).is_err());
+        assert!(cdp_dispatch_action("ws://127.0.0.1:9222/x", "navigate", &json!({ "url": "http://127.0.0.1:18081/v1/models" })).is_err());
+        assert!(cdp_dispatch_action("ws://127.0.0.1:9222/x", "navigate", &json!({ "url": "http://127.0.0.1:9222/json/list" })).is_err());
+
+        // cdp_run_agent_tool("browser_navigate") özel/loopback ağlara erişimi engellemeli
+        assert!(cdp_run_agent_tool("ws://127.0.0.1:9222/x", "browser_navigate", &json!({ "url": "http://127.0.0.1:8765/" })).is_err());
+        assert!(cdp_run_agent_tool("ws://127.0.0.1:9222/x", "browser_navigate", &json!({ "url": "http://10.0.0.1/admin" })).is_err());
+    }
+
+    #[test]
+    fn cdp_screenshot_extracts_top_level_data_from_mock_ws_server() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            );
+            let _ = read_ws_frame(&mut sock).unwrap();
+            let resp_json = br#"{"id":1,"result":{"data":"ZmFrZWpwZWc="}}"#;
+            let mut out = vec![0x81, resp_json.len() as u8];
+            out.extend_from_slice(resp_json);
+            let _ = sock.write_all(&out);
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/test");
+        let res = cdp_run_agent_tool(&ws_url, "browser_screenshot", &json!({ "badges": false })).unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["data_url"], json!("data:image/jpeg;base64,ZmFrZWpwZWc="));
+        let _ = srv.join();
+    }
 }
 

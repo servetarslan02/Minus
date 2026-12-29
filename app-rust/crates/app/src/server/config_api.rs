@@ -38,6 +38,11 @@ pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
+    for it in &mut items {
+        if let Some(obj) = it.as_object_mut() {
+            obj.entry("source".to_string()).or_insert_with(|| json!("json"));
+        }
+    }
     let reg = McpRegistryStore::new(&state.paths.data_dir);
     for entry in reg.list() {
         let ename = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -57,7 +62,18 @@ pub(super) fn save_mcps(state: &AppState, items: &[Value]) -> Result<(), String>
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let s = serde_json::to_string_pretty(&Value::Array(items.to_vec())).map_err(|e| e.to_string())?;
+    let clean: Vec<Value> = items
+        .iter()
+        .map(|it| {
+            let mut v = it.clone();
+            if let Some(obj) = v.as_object_mut()
+                && obj.get("source").and_then(|s| s.as_str()) == Some("json") {
+                    obj.remove("source");
+                }
+            v
+        })
+        .collect();
+    let s = serde_json::to_string_pretty(&Value::Array(clean)).map_err(|e| e.to_string())?;
     fs::write(&p, s).map_err(|e| e.to_string())
 }
 
@@ -103,7 +119,25 @@ pub(super) async fn api_mcps_add(
     let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let args_str = body.get("args").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let enable = body.get("enable").and_then(|v| v.as_bool()).unwrap_or(true);
+    if command.is_empty() && url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "command veya url gerekli" })),
+        )
+            .into_response();
+    }
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "url http:// veya https:// ile başlamalı" })),
+        )
+            .into_response();
+    }
+    let enable = body
+        .get("enable")
+        .or_else(|| body.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let mut items = load_mcps(&state);
     items.retain(|it| it.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
     let entry = json!({
@@ -111,15 +145,34 @@ pub(super) async fn api_mcps_add(
         "command": command,
         "args": args_str,
         "url": url,
-        "enable": enable
+        "enable": enable,
+        "source": "json"
     });
     items.push(entry.clone());
-    let name_for_reset = name.clone();
-    let _ = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset))).await;
-    match save_mcps(&state, &items) {
-        Ok(()) => Json(json!({ "ok": true, "mcp": entry, "mcps": items })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    if let Err(e) = save_mcps(&state, &items) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response();
     }
+    let name_for_reset = name.clone();
+    let pool_closed = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset)))
+        .await
+        .unwrap_or(0);
+    let mut restarted = false;
+    if body.get("restart_agent").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let st1 = state.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_agent_api(&st1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let st2 = state.clone();
+        let _ = tokio::task::spawn_blocking(move || start_agent_api(&st2)).await;
+        restarted = true;
+    }
+    Json(json!({
+        "ok": true,
+        "mcp": entry,
+        "mcps": items,
+        "pool_closed": pool_closed,
+        "agent_restarted": restarted
+    }))
+    .into_response()
 }
 
 pub(super) async fn api_mcps_delete(
@@ -304,11 +357,10 @@ pub(super) fn parse_qwen_yaml_summary(raw: &str) -> Value {
             }
         }
     }
-    if in_use_toolsets && !sub_section.is_empty() {
-        if let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
+    if in_use_toolsets && !sub_section.is_empty()
+        && let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
             a.insert("use_toolsets".into(), json!(current_agent_toolsets));
         }
-    }
 
     json!({
         "models": models,
@@ -334,21 +386,63 @@ pub(super) async fn api_get_config(State(state): State<Arc<AppState>>) -> Json<V
     Json(res)
 }
 
+fn validate_qwen_yaml(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("YAML içeriği boş olamaz.".to_string());
+    }
+    let mut has_mapping = false;
+    for (idx, line) in raw.lines().enumerate() {
+        let leading: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        if leading.contains('\t') {
+            return Err(format!("Satır {}: YAML girintilemesinde sekme (tab) kullanılamaz.", idx + 1));
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("---") || t == "..." {
+            continue;
+        }
+        if t.starts_with('-') {
+            continue;
+        }
+        if !t.contains(':') {
+            return Err(format!("Satır {}: geçerli YAML anahtar:değer sözdizimi bulunamadı.", idx + 1));
+        }
+        has_mapping = true;
+    }
+    if !has_mapping {
+        return Err("Geçerli bir YAML anahtar:değer tanımı bulunamadı.".to_string());
+    }
+    Ok(())
+}
+
 pub(super) async fn api_post_config(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let mut playwright_reset = false;
     if let Some(t_raw) = body.get("tarayici_ayar").and_then(|v| v.as_str()) {
         if let Err(e) = serde_json::from_str::<Value>(t_raw) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Geçersiz JSON: {e}") }))).into_response();
         }
-        let _ = fs::write(&state.paths.tarayici_json, t_raw);
+        if let Err(e) = fs::write(&state.paths.tarayici_json, t_raw) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+        let _ = tokio::task::spawn_blocking(|| mcp_client::pool_reset(Some("playwright"))).await;
+        playwright_reset = true;
     }
     if let Some(y_raw) = body.get("yaml_raw").and_then(|v| v.as_str()) {
-        let _ = fs::write(&state.paths.qwen_yaml, y_raw);
+        if let Err(e) = validate_qwen_yaml(y_raw) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Geçersiz YAML: {e}") }))).into_response();
+        }
+        if let Err(e) = fs::write(&state.paths.qwen_yaml, y_raw) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        }
     }
     if let Some(k_raw) = body.get("kurallar").and_then(|v| v.as_str()) {
-        let _ = fs::write(&state.paths.kurallar_md, k_raw);
+        if let Err(e) = fs::write(&state.paths.kurallar_md, k_raw) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+        crate::server::chat::clear_all_session_prefix_caches();
     }
     let mut restarted = false;
     if body.get("restart_agent").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -361,7 +455,11 @@ pub(super) async fn api_post_config(
         let _ = tokio::task::spawn_blocking(move || start_agent_api(&st2)).await;
         restarted = true;
     }
-    Json(json!({ "ok": true, "agent_restarted": restarted })).into_response()
+    Json(json!({
+        "ok": true,
+        "agent_restarted": restarted,
+        "playwright_reset": playwright_reset
+    })).into_response()
 }
 
 pub(super) async fn api_tools(

@@ -7,8 +7,11 @@ fn read_strata_model_opts_from_yaml(yaml_path: &Path, folder_low: &str) -> Value
     let Ok(raw) = fs::read_to_string(yaml_path) else {
         return Value::Object(cfg);
     };
+    let mut exact_cfg = serde_json::Map::new();
+    let mut fuzzy_cfg = serde_json::Map::new();
     let mut in_models = false;
-    let mut in_target = false;
+    let mut in_exact = false;
+    let mut in_fuzzy = false;
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
@@ -17,28 +20,35 @@ fn read_strata_model_opts_from_yaml(yaml_path: &Path, folder_low: &str) -> Value
         let indent = line.len() - line.trim_start().len();
         if indent == 0 {
             in_models = t == "models:";
-            in_target = false;
+            in_exact = false;
+            in_fuzzy = false;
             continue;
         }
         if in_models && indent == 2 && t.ends_with(':') {
             let sec = t.trim_end_matches(':').trim().to_ascii_lowercase();
-            in_target = sec == format!("strata-{folder_low}") || sec.contains(folder_low);
+            in_exact = sec == format!("strata-{folder_low}") || sec == folder_low;
+            in_fuzzy = !in_exact && !folder_low.is_empty() && sec.contains(folder_low);
             continue;
         }
-        if in_target {
-            if let Some((k, v)) = t.split_once(':') {
-                let val = v.trim().trim_matches('"').trim_matches('\'');
+        if (in_exact || in_fuzzy)
+            && let Some((k, v)) = t.split_once(':') {
+                let val = v.split('#').next().unwrap_or(v).trim().trim_matches('"').trim_matches('\'');
+                let target = if in_exact { &mut exact_cfg } else { &mut fuzzy_cfg };
                 match k.trim() {
-                    "context_size" => { cfg.insert("ctx-size".into(), json!(val)); }
-                    "temperature" => { cfg.insert("temp".into(), json!(val)); }
-                    "top_p" => { cfg.insert("top-p".into(), json!(val)); }
-                    "top_k" => { cfg.insert("top-k".into(), json!(val)); }
-                    "reasoning_effort" => { cfg.insert("reasoning-effort".into(), json!(val)); }
-                    "max_tokens" => { cfg.insert("max_tokens".into(), json!(val)); }
+                    "context_size" => { target.insert("ctx-size".into(), json!(val)); }
+                    "temperature" => { target.insert("temp".into(), json!(val)); }
+                    "top_p" => { target.insert("top-p".into(), json!(val)); }
+                    "top_k" => { target.insert("top-k".into(), json!(val)); }
+                    "reasoning_effort" => { target.insert("reasoning-effort".into(), json!(val)); }
+                    "max_tokens" => { target.insert("max_tokens".into(), json!(val)); }
+                    "compaction_threshold" => { target.insert("compaction_threshold".into(), json!(val)); }
                     _ => {}
                 }
             }
-        }
+    }
+    let chosen = if !exact_cfg.is_empty() { exact_cfg } else { fuzzy_cfg };
+    for (k, v) in chosen {
+        cfg.insert(k, v);
     }
     Value::Object(cfg)
 }
@@ -263,7 +273,8 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "active_strata": active_match && strata_running && !llama_running,
                 "starting_strata": active_match && strata_starting,
                 "has_strata_config": strata_native_cfg.is_some(),
-                "ini_config": strata_yaml_cfg,
+                "ini_config": strata_yaml_cfg.clone(),
+                "yaml_config": strata_yaml_cfg,
                 "strata_config": strata_native_cfg
             }));
         }
@@ -274,7 +285,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
         let existing_cfg_paths: std::collections::HashSet<String> = models
             .iter()
             .filter_map(|m| m.pointer("/strata_config/config_path").and_then(|v| v.as_str()))
-            .map(|s| norm_path(s))
+            .map(&norm_path)
             .collect();
         let existing_model_names: std::collections::HashSet<String> = models
             .iter()
@@ -344,6 +355,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "starting_strata": active_match && strata_starting,
                 "has_strata_config": true,
                 "ini_config": read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &mn_low),
+                "yaml_config": read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &mn_low),
                 "strata_config": cfg
             }));
         }

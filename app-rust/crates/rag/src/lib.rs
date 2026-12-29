@@ -47,11 +47,27 @@ pub struct RagStore {
 impl RagStore {
     pub fn new(data_dir: &Path) -> Self {
         let db_path = data_dir.join("veri").join("rag.db");
-        let _ = Self::ensure_schema(&db_path);
+        if !db_path.exists() {
+            let _ = Self::ensure_schema(&db_path);
+        } else {
+            Self::ensure_schema_once(&db_path);
+        }
         Self { db_path }
     }
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+    fn ensure_schema_once(path: &Path) {
+        use std::sync::{Mutex, OnceLock};
+        static INIT_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        let set = INIT_DBS.get_or_init(|| Mutex::new(HashSet::new()));
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            return;
+        }
+        if Self::ensure_schema(path).is_ok() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
     }
     fn ensure_schema(path: &Path) -> Result<(), String> {
         with_db_write(path, |conn| {
@@ -80,6 +96,11 @@ impl RagStore {
                     path TEXT PRIMARY KEY,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     last_sync_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS doc_embed_sig (
+                    doc_path TEXT PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    embed_sig TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);",
             )
@@ -160,28 +181,29 @@ impl RagStore {
             return 0;
         }
         with_db_write(&self.db_path, |conn| {
-            let mut dead_doc_ids: Vec<i64> = Vec::new();
-            if let Ok(mut st) = conn.prepare("SELECT id, path FROM documents WHERE source_kind = 'file'") {
-                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            let mut dead_docs: Vec<(i64, String)> = Vec::new();
+            if let Ok(mut st) = conn.prepare("SELECT id, path FROM documents WHERE source_kind = 'file'")
+                && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
                     for (id, path) in rows.flatten() {
                         let p = Path::new(&path);
                         if p.is_absolute() && !p.exists() {
-                            dead_doc_ids.push(id);
+                            dead_docs.push((id, path));
                         }
                     }
                 }
-            }
-            for id in &dead_doc_ids {
-                let _ = conn.execute(
-                    "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = ?1)",
+            let tx = conn.transaction()?;
+            for (id, path) in &dead_docs {
+                tx.execute(
+                    "INSERT INTO chunks_fts(chunks_fts, rowid, content) SELECT 'delete', id, content FROM chunks WHERE doc_id = ?1",
                     params![id],
-                );
-                let _ = conn.execute("DELETE FROM chunks WHERE doc_id = ?1", params![id]);
-                let _ = conn.execute("DELETE FROM documents WHERE id = ?1", params![id]);
+                )?;
+                tx.execute("DELETE FROM chunks WHERE doc_id = ?1", params![id])?;
+                tx.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+                tx.execute("DELETE FROM doc_embed_sig WHERE doc_path = ?1", params![path])?;
             }
             let mut dead_roots: Vec<String> = Vec::new();
-            if let Ok(mut st) = conn.prepare("SELECT path FROM sync_roots") {
-                if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+            if let Ok(mut st) = tx.prepare("SELECT path FROM sync_roots")
+                && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
                     for rp in rows.flatten() {
                         let p = Path::new(&rp);
                         if p.is_absolute() && !p.exists() {
@@ -189,13 +211,63 @@ impl RagStore {
                         }
                     }
                 }
-            }
             for rp in dead_roots {
-                let _ = conn.execute("DELETE FROM sync_roots WHERE path = ?1", params![rp]);
+                tx.execute("DELETE FROM sync_roots WHERE path = ?1", params![rp])?;
             }
-            Ok(dead_doc_ids.len())
+            tx.commit()?;
+            Ok(dead_docs.len())
         })
         .unwrap_or(0)
+    }
+    /// Belge değişmemişse ve aynı `embed_sig` ile indekslenmişse kayıtlı vektör bayt uzunluğunu döndürür.
+    pub fn unchanged_doc_matches_sig(&self, doc_path: &str, text: &str, embed_sig: &str) -> bool {
+        if !self.db_path.exists() {
+            return false;
+        }
+        let Ok(conn) = open_sqlite_ro(&self.db_path) else {
+            return false;
+        };
+        let hash = fnv1a_hex(text.as_bytes());
+        conn.query_row(
+            "SELECT 1
+             FROM documents d
+             JOIN doc_embed_sig s ON s.doc_path = d.path
+             WHERE d.path = ?1 AND d.content_hash = ?2
+               AND s.content_hash = ?2 AND s.embed_sig = ?3
+               AND EXISTS (SELECT 1 FROM chunks c WHERE c.doc_id = d.id)
+             LIMIT 1",
+            params![doc_path, hash, embed_sig],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+    pub(crate) fn record_doc_embed_sig(&self, doc_path: &str, text: &str, embed_sig: &str) {
+        let hash = fnv1a_hex(text.as_bytes());
+        let _ = with_db_write(&self.db_path, |conn| {
+            conn.execute(
+                "INSERT INTO doc_embed_sig (doc_path, content_hash, embed_sig)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(doc_path) DO UPDATE SET
+                   content_hash = excluded.content_hash,
+                   embed_sig = excluded.embed_sig",
+                params![doc_path, hash, embed_sig],
+            )?;
+            Ok(())
+        });
+    }
+    pub(crate) fn embed_sig_for_config(cfg: &EmbedConfig) -> String {
+        match cfg.provider.as_str() {
+            "disabled" => "disabled".to_string(),
+            "local" => "local".to_string(),
+            "gemini" => format!("gemini:{}", cfg.model.trim()),
+            "cloudflare" => format!("cloudflare:{}", cfg.cf_model.trim()),
+            "cloud" => format!(
+                "cloud:{}:{}",
+                cfg.api_url.trim().trim_end_matches('/'),
+                cfg.model.trim()
+            ),
+            _ => format!("auto:{}:{}", cfg.model.trim(), cfg.cf_model.trim()),
+        }
     }
     /// Belgeyi chunk'lara böler, vektörlerini üretir ve `rag.db` içine artımlı kaydeder.
     pub fn ingest_text(
@@ -224,11 +296,10 @@ impl RagStore {
                  FROM documents d WHERE d.path = ?1",
                 params![doc_path],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            ) {
-                if existing_hash == hash && existing_blob_len == expected_blob_len {
+            )
+                && existing_hash == hash && existing_blob_len == expected_blob_len {
                     return Ok(0);
                 }
-            }
             let tx = conn.transaction()?;
             tx.execute(
                 "INSERT INTO documents (path, source_kind, content_hash, mtime_ms, updated_at_ms)
@@ -291,25 +362,23 @@ impl RagStore {
         // 1) FTS5 BM25 sıralaması
         let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
         let fts_query = sanitize_fts_query(query);
-        if !fts_query.is_empty() {
-            if let Ok(mut stmt) = conn.prepare(
+        if !fts_query.is_empty()
+            && let Ok(mut stmt) = conn.prepare(
                 "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts) LIMIT 40",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![fts_query], |r| r.get::<_, i64>(0)) {
+            )
+                && let Ok(rows) = stmt.query_map(params![fts_query], |r| r.get::<_, i64>(0)) {
                     for (rank, id) in rows.flatten().enumerate() {
                         fts_ranks.insert(id, rank + 1);
                     }
                 }
-            }
-        }
 
         // 2) Vektör kosinüs sıralaması (iki aşamalı: önce sadece id+embedding taranır,
         // sıfır-tahsisli byte dilimi üzerinden kosinüs hesaplanır; content/path yalnızca kazanan adaylar için çekilir)
         let q_norm = q_vec.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
         let mut vec_scores: Vec<(i64, f64)> = Vec::new();
         let mut dim_mismatches: usize = 0;
-        if let Ok(mut stmt) = conn.prepare("SELECT id, embedding FROM chunks") {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        if let Ok(mut stmt) = conn.prepare("SELECT id, embedding FROM chunks")
+            && let Ok(rows) = stmt.query_map([], |r| {
                 let id: i64 = r.get(0)?;
                 let blob_ref = r.get_ref(1)?;
                 let (sim, mismatched) = match blob_ref.as_bytes_or_null() {
@@ -336,7 +405,6 @@ impl RagStore {
                     vec_scores.push((id, sim));
                 }
             }
-        }
         if dim_mismatches > 0 {
             eprintln!(
                 "[minus-rag] Uyarı: {dim_mismatches} blok gömme boyutu sorgu vektörüyle ({} dim) uyuşmadı; bu bloklar yalnız FTS ile değerlendirildi.",
@@ -372,7 +440,7 @@ impl RagStore {
         candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         candidates.truncate(limit.max(1));
 
-        // 4) Yalnızca nihai kazanan adayların metin ve belge yollarını çek
+        // 4) Yalnızca nihai kazanan adayların metin ve belge yollarını çek (silinmiş mutlak dosyaları ele)
         let mut fused: Vec<RagHit> = Vec::with_capacity(candidates.len());
         if let Ok(mut stmt) = conn.prepare(
             "SELECT d.path, c.chunk_index, c.content, d.source_kind
@@ -389,7 +457,16 @@ impl RagStore {
                         source_kind: r.get(3)?,
                     })
                 }) {
+                    if hit.source_kind == "file" {
+                        let p = Path::new(&hit.doc_path);
+                        if p.is_absolute() && !p.exists() {
+                            continue;
+                        }
+                    }
                     fused.push(hit);
+                    if fused.len() >= limit.max(1) {
+                        break;
+                    }
                 }
             }
         }
@@ -420,15 +497,19 @@ impl RagStore {
         while let Some(dir) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = entry.path();
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if p.is_dir() {
+                if ft.is_dir() {
                     if !ignored_dirs.contains(name) && !name.starts_with('.') {
                         stack.push(p);
                     }
                     continue;
                 }
-                if !is_indexable_text_file(&p) {
+                if is_sensitive_filename(name) || !is_indexable_text_file(&p) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
@@ -486,19 +567,25 @@ impl RagStore {
         .into_iter()
         .collect();
 
+        let cfg = load_embed_config(data_dir);
+        let embed_sig = Self::embed_sig_for_config(&cfg);
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = entry.path();
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if p.is_dir() {
+                if ft.is_dir() {
                     if !ignored_dirs.contains(name) && !name.starts_with('.') {
                         stack.push(p);
                     }
                     continue;
                 }
-                if !is_indexable_text_file(&p) {
+                if is_sensitive_filename(name) || !is_indexable_text_file(&p) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
@@ -508,7 +595,7 @@ impl RagStore {
                 let Ok(text) = fs::read_to_string(&p) else { continue };
                 files_scanned += 1;
                 let doc_path_str = p.to_string_lossy().to_string();
-                if self.has_unchanged_document(&doc_path_str, &text) {
+                if self.unchanged_doc_matches_sig(&doc_path_str, &text, &embed_sig) {
                     continue;
                 }
                 let mtime_ms = meta
@@ -521,6 +608,11 @@ impl RagStore {
                 let (vecs, mode) = fetch_embeddings_smart(http, data_dir, &chunks).await;
                 last_mode = mode;
                 chunks_added += self.ingest_text(&doc_path_str, "file", &text, mtime_ms, vecs.as_deref())?;
+                // Yalnızca gerçek embedding üretildiğinde (veya disabled modda) imza damgala;
+                // geçici çevrimdışı fts5_hash düşüşünde belgeyi bulutla gömülmüş gibi kilitleme!
+                if vecs.is_some() || cfg.provider == "disabled" {
+                    self.record_doc_embed_sig(&doc_path_str, &text, &embed_sig);
+                }
             }
         }
 
@@ -562,6 +654,17 @@ impl RagStore {
             .unwrap_or(0);
         json!({ "documents": docs, "chunks": chunks, "sync_roots": roots })
     }
+}
+
+fn is_sensitive_filename(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "auth.json" | "cloud-providers.json" | "embed-config.json" | ".env" | "secrets.json" | "credentials.json"
+    ) || low.starts_with(".env.")
+        || low.starts_with("id_rsa")
+        || low.ends_with(".pem")
+        || low.ends_with(".key")
 }
 
 /// Uzak/yerel `/v1/embeddings` ucundan (opsiyonel Bearer API anahtarıyla, 64'lü partiler halinde) vektör çeker.

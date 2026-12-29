@@ -83,7 +83,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       path: m.path || "",
       mmproj: ic.mmproj || m.suggested_mmproj || "",
       "ctx-size": String(sc.max_context || ic["ctx-size"] || opts.context_size || star["ctx-size"] || 131072),
-      max_tokens: String(yc.max_tokens || 12288),
+      max_tokens: String(yc.max_tokens || ic.max_tokens || 12288),
       "n-gpu-layers": String(ic["n-gpu-layers"] || star["n-gpu-layers"] || "auto"),
       "flash-attn": String(ic["flash-attn"] || star["flash-attn"] || "on"),
       "cache-type-k": String(ic["cache-type-k"] || star["cache-type-k"] || "q4_0"),
@@ -94,7 +94,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       temp: String(samp.temperature ?? ic.temp ?? yc.temperature ?? star.temp ?? 0.8),
       "top-p": String(samp.top_p ?? ic["top-p"] ?? yc.top_p ?? star["top-p"] ?? 0.95),
       "top-k": String(samp.top_k ?? ic["top-k"] ?? opts.top_k ?? star["top-k"] ?? 64),
-      compaction_threshold: String(yc.compaction_threshold ?? 0.95),
+      compaction_threshold: String(yc.compaction_threshold ?? ic.compaction_threshold ?? 0.95),
       "reasoning-effort": ["off", "low", "medium", "high", "xhigh", "max"].includes(effortNorm) ? effortNorm : "high",
       strata_config_path: sc.config_path || "",
       strata_kv: String(sc.kv || "int8"),
@@ -128,7 +128,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       strata_prefill: String(sc.prefill || "4096"),
       strata_spec: String(sc.spec ?? "3"),
       strata_spec_min_p: String(sc.spec_min_p || "0.5"),
-      strata_resource_profile: String(sc.resource_profile || "work"),
+      strata_resource_profile: sc.resource_profile === "performance" ? "performance" : "work",
       strata_vision: sc.vision !== undefined ? Boolean(sc.vision) : true,
       strata_ram_keep_gib: String(sc.ram_keep_gib || "5"),
     });
@@ -418,6 +418,35 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     }
   };
 
+  const toggleMcpEnabled = async (mcp) => {
+    const name = String(mcp?.name || "").trim();
+    if (!name) return;
+    const currentlyEnabled = mcp?.enabled !== false && mcp?.enable !== false;
+    const nextEnabled = !currentlyEnabled;
+    const argsStr = Array.isArray(mcp?.args) ? mcp.args.join(" ") : String(mcp?.args || "");
+    setBusy(`toggleMcp:${name}`, true);
+    try {
+      await api("/api/mcps", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          command: String(mcp?.command || ""),
+          args: argsStr,
+          url: String(mcp?.url || ""),
+          enable: nextEnabled,
+          restart_agent: true,
+        }),
+      });
+      toast(`MCP '${name}' ${nextEnabled ? "etkinleştirildi" : "pasifleştirildi"}.`);
+      await loadTools();
+      onRefreshStatus?.();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      setBusy(`toggleMcp:${name}`, false);
+    }
+  };
+
   return {
     modelsData, selectedModel, modelForm, setModelForm, iniRaw, setIniRaw,
     yamlRaw, setYamlRaw, kurallar, setKurallar, tarayiciAyar, setTarayiciAyar,
@@ -426,6 +455,6 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
     loadModels, selectModelForEdit, saveModelConfig, saveIniRaw, svcAction,
     loadConfig, saveConfig, loadTools, runTool, fetchSelectedToolSchema,
-    saveMcp, confirmAction, deleteMcp, bulkDeleteMcps,
+    saveMcp, toggleMcpEnabled, confirmAction, deleteMcp, bulkDeleteMcps,
   };
 }

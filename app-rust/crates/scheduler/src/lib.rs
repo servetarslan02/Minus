@@ -1,7 +1,7 @@
 //! Zamanlanmış görev deposu (`scheduled_tasks.db`) ve arka plan araç iş kuyruğu (`tool_tasks`).
 
 pub mod runner;
-pub use runner::{cron_matches_utc, tick_due_tasks};
+pub use runner::{cron_matches_utc, is_valid_cron, local_time_parts, tick_due_tasks};
 
 use minus_core::now_ms;
 use minus_memory::{open_sqlite_ro, with_db_write};
@@ -31,11 +31,43 @@ pub struct ScheduledTaskStore {
     db_path: PathBuf,
 }
 
+const MAX_TASK_RUNS_PER_TASK: i64 = 200;
+const MAX_TASK_RUN_OUTPUT_BYTES: usize = 8192;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 impl ScheduledTaskStore {
     pub fn new(data_dir: &Path) -> Self {
         let db_path = data_dir.join("veri").join("scheduled_tasks.db");
-        let _ = Self::ensure_schema(&db_path);
+        if !db_path.exists() {
+            let _ = Self::ensure_schema(&db_path);
+        } else {
+            Self::ensure_schema_once(&db_path);
+        }
         Self { db_path }
+    }
+
+    fn ensure_schema_once(path: &Path) {
+        use std::collections::HashSet;
+        use std::sync::OnceLock;
+        static INIT_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        let set = INIT_DBS.get_or_init(|| Mutex::new(HashSet::new()));
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            return;
+        }
+        if Self::ensure_schema(path).is_ok() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
     }
 
     fn ensure_schema(path: &Path) -> Result<(), String> {
@@ -93,8 +125,8 @@ impl ScheduledTaskStore {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, name, schedule, action_kind, payload_json, enabled, last_run_ms, last_status
              FROM scheduled_tasks ORDER BY id DESC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        )
+            && let Ok(rows) = stmt.query_map([], |r| {
                 Ok(ScheduledTask {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -110,7 +142,6 @@ impl ScheduledTaskStore {
                     out.push(row);
                 }
             }
-        }
         out
     }
 
@@ -126,8 +157,10 @@ impl ScheduledTaskStore {
 
     pub fn delete(&self, id: i64) -> Result<(), String> {
         with_db_write(&self.db_path, |conn| {
-            conn.execute("DELETE FROM task_runs WHERE task_id = ?1", params![id])?;
-            conn.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM task_runs WHERE task_id = ?1", params![id])?;
+            tx.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -146,16 +179,27 @@ impl ScheduledTaskStore {
     ) -> Result<(), String> {
         let finished_at_ms = now_ms();
         let status = if ok { "ok" } else { "error" };
+        let clipped_output = truncate_utf8_bytes(output, MAX_TASK_RUN_OUTPUT_BYTES);
         with_db_write(&self.db_path, |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO task_runs (task_id, started_at_ms, finished_at_ms, ok, output)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![task_id, started_at_ms, finished_at_ms, if ok { 1 } else { 0 }, output],
+                params![task_id, started_at_ms, finished_at_ms, if ok { 1 } else { 0 }, clipped_output],
             )?;
-            conn.execute(
+            // Aynı dakikada çift tetiklemeyi önlemek için last_run_ms olarak started_at_ms kaydedilir.
+            tx.execute(
                 "UPDATE scheduled_tasks SET last_run_ms = ?1, last_status = ?2 WHERE id = ?3",
-                params![finished_at_ms, status, task_id],
+                params![started_at_ms, status, task_id],
             )?;
+            // Sınırsız disk büyümesini önlemek için görev başına en yeni 200 koşuyu tut.
+            tx.execute(
+                "DELETE FROM task_runs WHERE task_id = ?1 AND id NOT IN (
+                    SELECT id FROM task_runs WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2
+                )",
+                params![task_id, MAX_TASK_RUNS_PER_TASK],
+            )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -217,8 +261,8 @@ impl ToolTaskQueue {
 
     pub fn append_output(&self, id: &str, chunk: &str) {
         let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = map.get_mut(id) {
-            if t.output.len() < TOOL_TASK_MAX_OUTPUT_BYTES {
+        if let Some(t) = map.get_mut(id)
+            && t.output.len() < TOOL_TASK_MAX_OUTPUT_BYTES {
                 let remain = TOOL_TASK_MAX_OUTPUT_BYTES - t.output.len();
                 let mut take = remain.min(chunk.len());
                 while take > 0 && !chunk.is_char_boundary(take) {
@@ -226,7 +270,6 @@ impl ToolTaskQueue {
                 }
                 t.output.push_str(&chunk[..take]);
             }
-        }
     }
 
     pub fn finish(&self, id: &str, ok: bool) {
@@ -251,6 +294,11 @@ impl ToolTaskQueue {
             return true;
         }
         false
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        let map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(id).map(|t| t.cancelled).unwrap_or(false)
     }
 
     pub fn list(&self) -> Value {
@@ -305,5 +353,27 @@ mod tests {
         let list = arr.as_array().unwrap();
         assert_eq!(list.len(), TOOL_TASK_MAX_ENTRIES);
         assert!(list.iter().all(|v| v["output"].as_str().unwrap().len() <= TOOL_TASK_MAX_OUTPUT_BYTES));
+    }
+
+    #[test]
+    fn task_runs_prunes_history_to_cap_and_truncates_large_turkish_output() {
+        let tmp = std::env::temp_dir().join(format!("jarvis_sched_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = ScheduledTaskStore::new(&tmp);
+        let id = store.create("Yoğun Görev", "* * * * *", "noop", &json!({})).unwrap();
+        let big_tr = "İstanbul şğüöçı ".repeat(1200);
+        for _ in 0..215 {
+            store.record_run(id, true, &big_tr).unwrap();
+        }
+        let conn = open_sqlite_ro(&tmp.join("veri").join("scheduled_tasks.db")).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_runs WHERE task_id = ?1", params![id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, MAX_TASK_RUNS_PER_TASK);
+        let out_len: i64 = conn
+            .query_row("SELECT LENGTH(CAST(output AS BLOB)) FROM task_runs WHERE task_id = ?1 LIMIT 1", params![id], |r| r.get(0))
+            .unwrap();
+        assert!((out_len as usize) <= MAX_TASK_RUN_OUTPUT_BYTES);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

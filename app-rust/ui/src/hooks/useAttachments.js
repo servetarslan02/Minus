@@ -9,10 +9,10 @@ const RICH_DROP_EXTS = new Set([
 
 export function useAttachments({
   workDir, setWorkDir, setWsDraft, setWsPopOpen, setRecentDirs,
-  sessionId, activeSessionRef, setSessionId, setQueuedItems,
-  setAttachUrl, setAttachedDocs,
+  sessionId, activeSessionRef, setSessionId, setSessionCtxById, loadSessions, setQueuedItems,
+  setAttachUrl, attachedDocs, setAttachedDocs,
   atOpen, atQuery, setAtFiles, setAtOpen, setAtIdx, setAtQuery,
-  input, setInput, inputRef, toast,
+  input, setInput, inputRef, compactingRef, modelLoadingRef, onEnqueuedDuringBusy, toast,
 }) {
   const attachImageFile = (file) => {
     if (!file || !file.type?.startsWith("image/")) return;
@@ -193,13 +193,43 @@ export function useAttachments({
   };
 
   const enqueuePrompt = async (txt) => {
-    const clean = (txt || "").trim();
-    const sid = activeSessionRef?.current || sessionId;
-    if (!clean || !sid) return;
+    const rawClean = (txt || "").trim();
+    const docsSnap = Array.isArray(attachedDocs) ? attachedDocs : [];
+    if (!rawClean && docsSnap.length === 0) return;
+    let clean = rawClean;
+    if (docsSnap.length > 0) {
+      const prefix = docsSnap
+        .map((d) => `[Ekli Belge: ${d.filename}]\n${d.text}`)
+        .join("\n\n");
+      clean = `${prefix}\n\n${rawClean || "Bu dosyaları incele ve özetle."}`;
+    }
     // Çift tıklama / hızlı Enter tekrarında çift kuyruk kaydını önlemek için girdiyi anında temizle
     setInput("");
+    if (docsSnap.length > 0) setAttachedDocs([]);
     if (inputRef?.current) {
       inputRef.current.style.height = "auto";
+    }
+    let sid = activeSessionRef?.current || sessionId;
+    if (!sid) {
+      try {
+        const s = await api("/api/sessions", {
+          method: "POST",
+          body: JSON.stringify({ working_dir: workDir }),
+        });
+        sid = s.id;
+        if (activeSessionRef) activeSessionRef.current = sid;
+        setSessionId?.(sid);
+        try {
+          localStorage.setItem("minus-last-session", sid);
+        } catch {}
+        setSessionCtxById?.((prev) => ({ ...prev, [sid]: 0 }));
+        loadSessions?.();
+      } catch (e) {
+        setInput(rawClean);
+        if (docsSnap.length > 0) setAttachedDocs(docsSnap);
+        toast(`Oturum açılamadı: ${e.message}`, "err");
+        return;
+      }
     }
     try {
       const res = await api(`/api/queue/${encodeURIComponent(sid)}`, {
@@ -207,7 +237,8 @@ export function useAttachments({
         body: JSON.stringify({ content: clean }),
       });
       if (res?.ok === false) {
-        setInput(clean);
+        setInput(rawClean);
+        if (docsSnap.length > 0) setAttachedDocs(docsSnap);
         toast(res.error || "Mesaj kuyruğa eklenemedi.", "err");
         return;
       }
@@ -222,9 +253,18 @@ export function useAttachments({
           })
           .catch(() => {});
       }
-      toast("Mesaj kuyruğa eklendi — buradan yönlendirebilir veya yanıt bitince otomatik gönderebilirsin.");
+      if (compactingRef?.current) {
+        onEnqueuedDuringBusy?.();
+        toast("Sıkıştırma devam ediyor — mesajın kuyruğa alındı, bitince otomatik gönderilecek.");
+      } else if (modelLoadingRef?.current) {
+        onEnqueuedDuringBusy?.();
+        toast("Model yükleniyor — mesajın kuyruğa alındı, hazır olunca otomatik gönderilecek.");
+      } else {
+        toast("Mesaj kuyruğa eklendi — buradan yönlendirebilir veya yanıt bitince otomatik gönderebilirsin.");
+      }
     } catch (e) {
-      setInput(clean);
+      setInput(rawClean);
+      if (docsSnap.length > 0) setAttachedDocs(docsSnap);
       toast(e.message, "err");
     }
   };

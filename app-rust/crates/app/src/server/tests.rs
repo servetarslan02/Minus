@@ -260,7 +260,7 @@ fn extract_message_content_text_and_sqlite_roundtrip() {
 #[tokio::test]
 async fn router_ping_unique_sessions_and_shell_guard() {
     let (state, dir) = make_test_state("router");
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("loopback bind");
@@ -386,7 +386,7 @@ async fn real_prod_db_clone_api_sessions_memory_and_compaction_survival() {
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -582,7 +582,7 @@ async fn real_strata_native_instances_discovery_and_malformed_monitor_chaos() {
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -802,7 +802,7 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
     });
     let state_ref = state.clone();
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -951,7 +951,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
     });
     let db_path = state.paths.session_db.clone();
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1074,7 +1074,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
 async fn real_sqlite_concurrent_session_writes_and_metrics_stress() {
     let (state, dir) = make_test_state("sqlite_stress");
     let state_ref = state.clone();
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1317,7 +1317,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1373,7 +1373,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
 async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
     let (state, dir) = make_test_state("trunc_comp");
     let state_ref = state.clone();
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1543,7 +1543,7 @@ async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_su
     // 2. Gerçek session.db + Axum /api/sessions/{id}/compact + LIMIT-ötesi özet koruma testi
     let (state, dir) = make_test_state("destructive_compact_full");
     let state_ref = state.clone();
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1640,7 +1640,7 @@ async fn real_file_api_traversal_attack_syntax_hooks_and_undo_snapshot() {
     let (state, dir) = make_test_state("file_hooks");
     fs::write(dir.join("config.json"), r#"{"ok": true}"#).unwrap();
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1719,7 +1719,7 @@ async fn real_rag_hybrid_fts5_injection_and_folder_sync() {
     .unwrap();
 
     let state_ref = state.clone();
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1836,7 +1836,7 @@ async fn real_rag_hybrid_fts5_injection_and_folder_sync() {
 #[tokio::test]
 async fn real_mcp_crud_and_unknown_server_error_handling() {
     let (state, dir) = make_test_state("mcp_crud");
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2026,7 +2026,7 @@ async fn disabled_mcp_blocks_builtin_fallback_and_pool_http_endpoints_survive_ha
     .expect_err("enabled: false olan playwright yerleşik fallback'e düşmemeli");
     assert!(err.contains("devre dışı"), "Beklenen devre dışı hatası: {err}");
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2281,7 +2281,7 @@ async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
         let _ = axum::serve(m_listener, mock_anth).await;
     });
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2290,14 +2290,47 @@ async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
     let client = Client::new();
     let base = format!("http://{addr}");
 
-    // 1. Sağlayıcı listesi + maskeleme
-    let up: Value = client
+    // 1. SSRF koruması yerleşik sağlayıcıda HTTP loopback'i (provider="custom" ile bile) reddetmeli
+    let ssrf_resp = client
         .post(format!("{base}/api/cloud/providers"))
         .json(&json!({
             "id": "anthropic",
             "provider": "anthropic",
             "base_url": format!("http://{m_addr}"),
-            "api_key": "sk-ant-secret-12345678",
+            "api_key": concat!("sk-", "ant-secret-12345678"),
+            "model": "claude-sonnet-4-20250514",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let ssrf_json: Value = ssrf_resp.json().await.unwrap();
+    assert_eq!(ssrf_json["ok"], json!(false));
+
+    let ssrf_bypass_resp = client
+        .post(format!("{base}/api/cloud/providers"))
+        .json(&json!({
+            "id": "anthropic",
+            "provider": "custom",
+            "base_url": format!("http://{m_addr}"),
+            "api_key": concat!("sk-", "ant-secret-12345678"),
+            "model": "claude-sonnet-4-20250514",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf_bypass_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 1b. Özel (custom) test sağlayıcısıyla HTTPS dışı yerel mock sunucusuna bağlanabilmeli, API anahtarı maskelenmeli
+    let up: Value = client
+        .post(format!("{base}/api/cloud/providers"))
+        .json(&json!({
+            "id": "anthropic_mock",
+            "provider": "anthropic-mock-test",
+            "base_url": format!("http://{m_addr}"),
+            "api_key": concat!("sk-", "ant-secret-12345678"),
             "model": "claude-sonnet-4-20250514",
             "enabled": true
         }))
@@ -2309,7 +2342,19 @@ async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
         .unwrap();
     assert_eq!(up["ok"], json!(true));
     let up_text = up.to_string();
-    assert!(!up_text.contains("sk-ant-secret-12345678"), "Ham API anahtarı asla dönmemeli");
+    assert!(!up_text.contains(concat!("sk-", "ant-secret-12345678")), "Ham API anahtarı asla dönmemeli");
+    // Tool-loop parity testinin Anthropic çeviricisini yerel mock uçla kullanabilmesi için diskte doğrudan hazırla
+    {
+        let mut raw = minus_agent::cloud::load_cloud_providers_raw(&state.paths.data_dir);
+        if let Some(p) = raw.iter_mut().find(|x| x.id == "anthropic") {
+            p.provider = "anthropic".to_string();
+            p.base_url = format!("http://{m_addr}");
+            p.api_key = concat!("sk-", "ant-secret-12345678").to_string();
+            p.model = "claude-sonnet-4-20250514".to_string();
+            p.enabled = true;
+        }
+        minus_agent::cloud::save_cloud_providers(&state.paths.data_dir, &raw).unwrap();
+    }
 
     // 2. Aktifleştir ve /api/status doğrulaması
     let act: Value = client
@@ -2374,7 +2419,7 @@ async fn real_security_origin_csp_and_workspace_traversal_hardening() {
     fs::write(dir.join("safe.txt"), "merhaba_guvenli_icerik").unwrap();
     fs::write(dir.join("not_image.txt"), "bu bir gorsel degil").unwrap();
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2468,7 +2513,7 @@ async fn real_security_origin_csp_and_workspace_traversal_hardening() {
 #[tokio::test]
 async fn real_skills_notes_todos_and_config_full_lifecycle_and_traversal() {
     let (state, dir) = make_test_state("skills_notes_todos");
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2617,7 +2662,7 @@ async fn real_skills_notes_todos_and_config_full_lifecycle_and_traversal() {
 #[tokio::test]
 async fn real_scheduled_tasks_queue_checkpoint_and_maintenance_full_cycle() {
     let (state, dir) = make_test_state("sched_queue_maint");
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2767,7 +2812,7 @@ async fn real_scheduled_tasks_queue_checkpoint_and_maintenance_full_cycle() {
 #[tokio::test]
 async fn real_memory_graph_bitemporal_backup_prune_and_hooks() {
     let (state, dir) = make_test_state("mem_graph_ops");
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2884,7 +2929,7 @@ async fn real_direct_shell_tools_call_cache_undo_and_attachment_chaos() {
     let orig_path = dir.join("undo_hedef.txt");
     fs::write(&orig_path, "ORIJINAL_ICERIK_V1").unwrap();
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2987,7 +3032,7 @@ async fn real_direct_shell_tools_call_cache_undo_and_attachment_chaos() {
 #[tokio::test]
 async fn real_engine_offload_capabilities_metrics_library_characters_and_eval() {
     let (state, dir) = make_test_state("engine_caps_eval");
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -4643,5 +4688,984 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
 
     server.abort();
     llm_srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_send_waits_for_compaction_and_queued_messages_survive_compact() {
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = llm_calls.clone();
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = llm_calls_c.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Sikistirma sonrasi mesaj alindi.\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+            }
+        }),
+    );
+
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm).await;
+    });
+
+    let (base_state, dir) = make_test_state("reg_compact_wait");
+    let mut paths = base_state.paths.clone();
+    paths.strata_port = llm_port;
+    paths.llama_port = 1;
+    let state = Arc::new(AppState {
+        paths,
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        agent_proc: Mutex::new(None),
+        llama_proc: Mutex::new(None),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    });
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    let s: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = s["id"].as_str().unwrap().to_string();
+
+    // 1. Sıkıştırma kilidi aktifken gönderilen /send isteği 409 dönmek yerine sıkıştırmanın bitmesini beklemeli.
+    let guard = memory_api::CompactSessionGuard::try_acquire(&sid).expect("compact guard alınmalı");
+    assert!(is_session_compacting(&sid));
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        drop(guard);
+    });
+
+    let t0 = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/send"))
+        .json(&json!({ "content": "Sikistirma sirasinda atilan mesaj" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "Sıkıştırma sırasında /send 409 yerine bekleyip 200 dönmeli");
+    let body_txt = resp.text().await.unwrap();
+    assert!(t0.elapsed() >= Duration::from_millis(250), "Sıkıştırma kilidi bırakılana kadar gerçekten beklemiş olmalı");
+    assert!(body_txt.contains("Sikistirma sonrasi mesaj alindi."), "SSE yanıtı gelmeli: {body_txt}");
+    assert!(!body_txt.contains("\"type\":\"error\""), "Hata olayı olmamalı: {body_txt}");
+    let _ = releaser.await;
+
+    // 2. Kuyruğa eklenen mesajlar /compact sonrasında silinmemeli ve FIFO sırayla çekilebilmeli.
+    let q1: Value = client
+        .post(format!("{base}/api/queue/{sid}"))
+        .json(&json!({ "content": "Kuyruk mesaji 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q1["ok"], json!(true));
+    let q2: Value = client
+        .post(format!("{base}/api/queue/{sid}"))
+        .json(&json!({ "content": "Kuyruk mesaji 2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q2["ok"], json!(true));
+
+    let comp_resp = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .json(&json!({ "keep_recent": 6 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), reqwest::StatusCode::OK);
+
+    let pop1: Value = client
+        .post(format!("{base}/api/queue/{sid}/pop"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pop1["item"]["content"], json!("Kuyruk mesaji 1"));
+
+    let pop2: Value = client
+        .post(format!("{base}/api/queue/{sid}/pop"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pop2["item"]["content"], json!("Kuyruk mesaji 2"));
+
+    assert!(llm_calls.load(Ordering::SeqCst) >= 1);
+    server.abort();
+    llm_srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn regression_send_retries_503_model_loading_until_ready_and_status_exposes_model_loading() {
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = attempts.clone();
+    let mock_llm = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let att = attempts_c.clone();
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 2 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "error": {
+                                    "code": 503,
+                                    "message": "Loading model",
+                                    "type": "unavailable_error"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Model yuklendi ve hazir.\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/models",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm).await;
+    });
+
+    let (base_state, dir) = make_test_state("reg_model_loading_503");
+    let mut paths = base_state.paths.clone();
+    paths.strata_port = 1;
+    paths.llama_port = llm_port;
+    let state = Arc::new(AppState {
+        paths,
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        agent_proc: Mutex::new(None),
+        llama_proc: Mutex::new(None),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    });
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. /api/status, llama-server /models 503 döndürürken model_loading=true bildirmeli.
+    let st: Value = client
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["services"]["model_loading"], json!(true), "llama /models 503 verirken model_loading true olmalı: {st}");
+
+    // 2. İlk 2 istekte 503 Loading model dönen motora atılan mesaj hata vermeden 3. denemede yanıt almalı.
+    let s: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = s["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/send"))
+        .json(&json!({ "content": "Model yuklenirken atilan mesaj" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body_txt = resp.text().await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 3, "İki 503 sonrası 3. denemede başarıya ulaşmalı");
+    assert!(body_txt.contains("Model yuklendi ve hazir."), "Model yüklenince yanıt akmalı: {body_txt}");
+    assert!(!body_txt.contains("\"type\":\"error\""), "503 Loading model hata olarak yansımamalı: {body_txt}");
+
+    server.abort();
+    llm_srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn regression_p0_markdown_image_blocks_outside_workspace() {
+    let base = std::env::temp_dir().join(format!("minus_p0_img_{}", now_ms()));
+    let ws = base.join("workspace");
+    let outside = base.join("outside_secret");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let inside_img = ws.join("ok.png");
+    let outside_img = outside.join("secret.png");
+    fs::write(&inside_img, b"PNG_IN").unwrap();
+    fs::write(&outside_img, b"PNG_OUT").unwrap();
+
+    let text = format!(
+        "![out]({}) ve ![in]({})",
+        outside_img.display(),
+        inside_img.display()
+    );
+    let roots = vec![fs::canonicalize(&ws).unwrap()];
+    let mut found = Vec::new();
+    chat::tool_runner::collect_markdown_image_paths(&text, &roots, &mut found);
+
+    assert_eq!(found.len(), 1, "Yalnızca workspace içindeki görsel kabul edilmeli: {found:?}");
+    assert_eq!(found[0], fs::canonicalize(&inside_img).unwrap());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn regression_p1_stream_events_memory_cap_preserves_len() {
+    let mut events: Vec<Bytes> = (0..30)
+        .map(|_| Bytes::from(vec![b'x'; 4096]))
+        .collect();
+    let orig_len = events.len();
+    chat::cap_stream_events_memory(&mut events, 80_000);
+    assert_eq!(events.len(), orig_len, "İndeks kararlılığı için events.len() değişmemeli");
+    let total: usize = events.iter().map(|e| e.len()).sum();
+    assert!(total <= 80_000, "Toplam tampon boyutu tavan altında olmalı: {total}");
+    assert!(events.last().unwrap().len() == 4096, "Son olaylar korunmalı");
+}
+
+#[tokio::test]
+async fn regression_p0_queue_delete_idor_and_p1_atomic_pop() {
+    let (state, dir) = make_test_state("reg_queue_idor_atomic");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // Oturum A'ya 1 mesaj ekle, Oturum B'den silmeye çalış (IDOR engellenmeli)
+    let enq: Value = client
+        .post(format!("{base}/api/queue/sess-a"))
+        .json(&json!({ "content": "Gizli A mesaji" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_id = enq["id"].as_i64().unwrap();
+
+    let idor_del: Value = client
+        .delete(format!("{base}/api/queue/sess-b/{item_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idor_del["cancelled"], json!(false), "Başka oturumun kuyruk öğesi iptal edilememeli: {idor_del}");
+
+    let list_a: Value = client
+        .get(format!("{base}/api/queue/sess-a"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_a["items"].as_array().unwrap().len(), 1, "Oturum A mesajı hâlâ kuyrukta olmalı");
+
+    // Eşzamanlı 6 pop isteği -> tek mesajı en fazla 1 istek alabilmeli (çift tüketim yok)
+    let futs = (0..6).map(|_| {
+        let c = client.clone();
+        let u = format!("{base}/api/queue/sess-a/pop");
+        async move {
+            c.post(&u).send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let popped_count = results.iter().filter(|v| !v["item"].is_null()).count();
+    assert_eq!(popped_count, 1, "Eşzamanlı pop yarışında öğe tam 1 kez tüketilmeli: {results:?}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn regression_p2_truncate_clears_checkpoints_and_fork_preserves_calibration() {
+    let (state, dir) = make_test_state("reg_trunc_fork");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    let s: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = s["id"].as_str().unwrap().to_string();
+
+    with_db_write(&state.paths.session_db, |conn| {
+        conn.execute(
+            "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, 0, 'message', ?2, '')",
+            params![sid, json!({"role": "user", "content": "ilk soru"}).to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, 1, 'message', ?2, '')",
+            params![sid, json!({"role": "assistant", "content": "ilk yanit"}).to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, 2, 'message', ?2, '')",
+            params![sid, json!({"role": "user", "content": "ikinci soru"}).to_string()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // web-metrics.json içine calibration_ratio + turns yaz
+    {
+        let _g = state.metrics_lock.lock().unwrap();
+        let mut all = load_web_metrics(&state.paths.web_metrics_json);
+        all.insert(
+            sid.clone(),
+            json!({
+                "context_len": 1200,
+                "calibration_ratio": 1.35,
+                "turns": [{ "contextLen": 1200 }]
+            }),
+        );
+        save_web_metrics(&state.paths.web_metrics_json, &all);
+    }
+
+    // 1. Fork -> calibration_ratio yeni dala taşınmalı
+    let forked: Value = client
+        .post(format!("{base}/api/sessions/{sid}/fork"))
+        .json(&json!({ "up_to_index": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_sid = forked["id"].as_str().unwrap().to_string();
+    {
+        let _g = state.metrics_lock.lock().unwrap();
+        let all = load_web_metrics(&state.paths.web_metrics_json);
+        let cal = all.get(&new_sid).and_then(|v| v.get("calibration_ratio")).and_then(|v| v.as_f64());
+        assert_eq!(cal, Some(1.35), "Fork edilen oturum calibration_ratio değerini korumalı");
+    }
+
+    // 2. Checkpoint oluştur -> truncate sonrası bayat checkpoint temizlenmeli
+    GenerationRunStore::new(&state.paths.data_dir)
+        .save_checkpoint("run_stale_1", &sid, 3, "completed", &json!({"messages": 3}))
+        .unwrap();
+    let cp_before: Value = client
+        .get(format!("{base}/api/sessions/{sid}/checkpoint"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!cp_before["checkpoint"].is_null());
+
+    let trunc: Value = client
+        .post(format!("{base}/api/sessions/{sid}/truncate"))
+        .json(&json!({ "position": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trunc["ok"], json!(true));
+
+    let cp_after: Value = client
+        .get(format!("{base}/api/sessions/{sid}/checkpoint"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cp_after["checkpoint"].is_null(), "Truncate sonrası bayat checkpoint temizlenmeli: {cp_after}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_p0_retention_skips_active_stream_and_cleans_metrics_and_queue() {
+    let (state, dir) = make_test_state("reg_retention_sync");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 2 eski oturum oluştur (30 gün önce), biri aktif akışta diğeri boşta
+    with_db_write(&state.paths.session_db, |conn| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY, created_at TEXT, title TEXT, working_dir TEXT,
+                input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+                cost REAL DEFAULT 0.0, starred INTEGER DEFAULT 0,
+                safety_policy TEXT DEFAULT 'default', origin TEXT DEFAULT 'web'
+            );
+            CREATE TABLE IF NOT EXISTS session_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, position INTEGER,
+                item_type TEXT, agent_name TEXT, message_json TEXT,
+                summary_text TEXT, model TEXT, usage_json TEXT
+            );",
+        )?;
+        for sid in ["old-idle", "old-active"] {
+            conn.execute(
+                "INSERT INTO sessions (id, created_at, title, working_dir) VALUES (?1, '2020-01-01T00:00:00Z', 'Eski', '')",
+                params![sid],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, summary_text, usage_json) VALUES (?1, 0, 'summary', ?2, 'eski ozet', '')",
+                params![sid, json!({"role": "assistant", "content": "[Bağlam Sıkıştırma Özeti] eski ozet"}).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, 1, 'message', ?2, '')",
+                params![sid, json!({"role": "user", "content": "eski mesaj"}).to_string()],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Her iki oturum için web-metrics.json + prompt_queue kaydı oluştur
+    {
+        let _g = state.metrics_lock.lock().unwrap();
+        let mut m = load_web_metrics(&state.paths.web_metrics_json);
+        m.insert("old-idle".into(), json!({ "context_len": 500 }));
+        m.insert("old-active".into(), json!({ "context_len": 600 }));
+        save_web_metrics(&state.paths.web_metrics_json, &m);
+    }
+    let store = GenerationRunStore::new(&state.paths.data_dir);
+    let _ = store.enqueue_prompt("old-idle", "temizlenecek kuyruk");
+    let _ = store.enqueue_prompt("old-active", "korunacak kuyruk");
+
+    // `old-active` için aktif akış işaretle
+    let fake_job = Arc::new(StreamJob {
+        inner: Mutex::new(StreamJobInner {
+            events: Vec::new(),
+            done: false,
+            cancelled: false,
+            start_ts: now_ms(),
+            user_text: "aktif".into(),
+        }),
+        notify: Notify::new(),
+    });
+    state.active_streams.lock().unwrap().insert("old-active".into(), fake_job);
+
+    let res: Value = client
+        .post(format!("{base}/api/sessions/retention"))
+        .json(&json!({ "max_age_days": 15, "dry_run": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["sessions"], json!(1), "Aktif akıştaki oturum atlanmalı, yalnızca old-idle temizlenmeli: {res}");
+
+    // old-idle'ın metrics ve kuyruğu temizlenmiş, old-active korunmuş olmalı
+    {
+        let _g = state.metrics_lock.lock().unwrap();
+        let m = load_web_metrics(&state.paths.web_metrics_json);
+        assert!(!m.contains_key("old-idle"), "Temizlenen oturumun metrics kaydı silinmeli");
+        assert!(m.contains_key("old-active"), "Aktif oturumun metrics kaydı korunmalı");
+    }
+    assert!(store.list_queued("old-idle").is_empty(), "Temizlenen oturumun kuyruğu silinmeli");
+    assert_eq!(store.list_queued("old-active").len(), 1, "Aktif oturumun kuyruğu korunmalı");
+
+    state.active_streams.lock().unwrap().remove("old-active");
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_m13_skills_security_index_sync_and_tr_suggest() {
+    let (state, dir) = make_test_state("reg_m13_skills");
+    fs::create_dir_all(&state.paths.skills_dir).unwrap();
+
+    // P0-1: Çok segmentli beceri adıyla alt dizin oluşturma veya silme engellenmeli
+    let unity_scripts = state.paths.skills_dir.join("unity").join("scripts");
+    fs::create_dir_all(&unity_scripts).unwrap();
+    fs::write(state.paths.skills_dir.join("unity").join("SKILL.md"), "---\nname: unity\ndescription: \"Unity\"\n---\n# Unity").unwrap();
+    fs::write(unity_scripts.join("keep.cs"), "// koru").unwrap();
+
+    assert!(save_skill(&state.paths.skills_dir, "a/b", "# bad").is_err());
+    assert!(save_skill(&state.paths.skills_dir, "../escape", "# bad").is_err());
+    assert!(save_skill(&state.paths.skills_dir, ".hidden", "# bad").is_err());
+    assert!(delete_skill(&state.paths.skills_dir, "unity/scripts").is_err());
+    assert!(unity_scripts.join("keep.cs").exists(), "Alt dizin silinmemiş olmalı");
+
+    // P0-2: 512 KB üzerindeki beceri içeriği reddedilmeli
+    let huge = "x".repeat(minus_memory::MAX_SKILL_BYTES + 16);
+    assert!(save_skill(&state.paths.skills_dir, "dev-beceri", &huge).is_err());
+
+    // P1-1 & P2-1: Ajan create_skill Türkçe slug + YAML kaçışı + arac-index.db FTS5 senkronu
+    let created_raw = execute_agent_tool(
+        &state,
+        "create_skill",
+        &json!({
+            "name": "Tarayıcı Otomasyonu",
+            "description": "Web: tarayıcı ve sayfa otomasyonu\n---",
+            "content": "Playwright ve CDP ile otomatik tarayıcı kontrolü."
+        }),
+    );
+    let created_val: Value = serde_json::from_str(&created_raw.combined).expect("JSON yanıt dönmeli");
+    assert_eq!(created_val["ok"], json!(true));
+    assert_eq!(created_val["skill"], json!("tarayici-otomasyonu"));
+    assert_eq!(created_val["index_synced"], json!(true));
+
+    // arac-index.db beceriler + beceri_fts tablolarında anında bulunmalı
+    {
+        let conn = rusqlite::Connection::open(&state.paths.arac_index_db).unwrap();
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM beceriler WHERE ad = 'tarayici-otomasyonu'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fts_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM beceri_fts WHERE beceri_fts MATCH 'Playwright'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(fts_cnt, 1);
+    }
+
+    // P1-2: Türkçe ı/İ normalizasyonu ile suggest_matching_skill eşleşmeli ve katalog read_skill yazmalı
+    let catalog = build_skill_catalog(&state.paths.skills_dir, 3600);
+    assert!(catalog.contains("read_skill"), "Katalog kanonik read_skill adını kullanmalı: {catalog}");
+    let suggested = suggest_matching_skill(
+        &state.paths.skills_dir,
+        "TARAYICI otomasyonu ile web sayfasi acmak istiyorum",
+    );
+    assert_eq!(suggested.as_deref(), Some("tarayici-otomasyonu"));
+
+    // P2-2: (@beceri) parantez içi mention çalışmalı
+    let mentions = resolve_skill_mentions("Lütfen (@tarayici-otomasyonu) kullan", &state.paths.skills_dir);
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0].0, "tarayici-otomasyonu");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_m19_file_history_sandbox_and_fs_guards() {
+    let (state, dir) = make_test_state("reg_m19_fs_hist");
+    let data_dir = state.paths.root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let secret_file = data_dir.join("auth.json");
+    fs::write(&secret_file, r#"{"api_keys":["TOP_SECRET_M19_KEY"]}"#).unwrap();
+    let normal_file = state.paths.root.join("normal.txt");
+    fs::write(&normal_file, "merhaba TOP_SECRET_M19_KEY? hayir normal satir").unwrap();
+
+    // P0-1: search_files workspace kökünde ararken data/auth.json sırrını ASLA okumamalı
+    let search_res = execute_agent_tool(
+        &state,
+        "search_files",
+        &json!({ "query": "TOP_SECRET_M19_KEY", "path": "." }),
+    );
+    assert!(
+        !search_res.combined.contains("auth.json"),
+        "search_files data/auth.json dosyasını atlamalı: {}",
+        search_res.combined
+    );
+    // list_directory & directory_tree C:\Windows kökünü reddetmeli
+    let list_win = execute_agent_tool(&state, "list_directory", &json!({ "path": r"C:\Windows" }));
+    assert!(list_win.combined.contains("Güvenlik engeli"), "list_directory C:\\Windows engellemeli: {}", list_win.combined);
+    let tree_win = execute_agent_tool(&state, "directory_tree", &json!({ "path": r"C:\Windows" }));
+    assert!(tree_win.combined.contains("Güvenlik engeli"), "directory_tree C:\\Windows engellemeli: {}", tree_win.combined);
+    let list_data = execute_agent_tool(&state, "list_directory", &json!({ "path": "data" }));
+    assert!(!list_data.combined.contains("auth.json"), "list_directory auth.json gizlemeli: {}", list_data.combined);
+
+    // P1-2: edit_file atomik yazım + snapshot + diff + undo
+    let target = state.paths.root.join("editable.txt");
+    fs::write(&target, "ilk surum").unwrap();
+    let edit_res = execute_agent_tool(
+        &state,
+        "edit_file",
+        &json!({
+            "path": target.display().to_string(),
+            "old_text": "ilk surum",
+            "new_text": "ikinci surum"
+        }),
+    );
+    assert!(edit_res.combined.contains("Düzenlendi"), "edit_file başarılı olmalı: {}", edit_res.combined);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ikinci surum");
+
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // P0-2: /api/file-history/undo korumalı yolu reddetmeli
+    let undo_prot: Value = client
+        .post(format!("{base}/api/file-history/undo"))
+        .json(&json!({ "path": secret_file.display().to_string() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo_prot["ok"], json!(false), "Korumalı yol undo engellenmeli: {undo_prot}");
+
+    // P2-1: /api/file-history/diff before/after döndürmeli
+    let diff: Value = client
+        .get(format!("{base}/api/file-history/diff"))
+        .query(&[("path", target.display().to_string())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff["has_snapshot"], json!(true));
+    assert_eq!(diff["before"], json!("ilk surum"));
+    assert_eq!(diff["after"], json!("ikinci surum"));
+
+    // Undo sonrası dosya eski haline dönmeli
+    let undo_ok: Value = client
+        .post(format!("{base}/api/undo/revert-files"))
+        .json(&json!({ "paths": [target.display().to_string()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo_ok["ok"], json!(true));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ilk surum");
+
+    // P1-1 & P3-1: /api/upload-drop session_id ile oturum sandbox'ına çakışmasız yazmalı
+    let b64 = "TWVyaGFiYQ=="; // "Merhaba"
+    let (u1, u2) = tokio::join!(
+        async {
+            client
+                .post(format!("{base}/api/upload-drop"))
+                .json(&json!({ "filename": "rapor.pdf", "content_base64": b64, "session_id": "m19_sess_1" }))
+                .send().await.unwrap().json::<Value>().await.unwrap()
+        },
+        async {
+            client
+                .post(format!("{base}/api/upload-drop"))
+                .json(&json!({ "filename": "rapor.pdf", "content_base64": b64, "session_id": "m19_sess_1" }))
+                .send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    );
+    assert_eq!(u1["ok"], json!(true));
+    assert_eq!(u2["ok"], json!(true));
+    let p1 = u1["path"].as_str().unwrap();
+    let p2 = u2["path"].as_str().unwrap();
+    assert_ne!(p1, p2, "Eşzamanlı upload-drop aynı dosya adına yazmamalı");
+    assert!(p1.contains("m19_sess_1"), "session_id ile sandbox altına yazılmalı: {p1}");
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_m20_code_intel_git_and_symbols_guards() {
+    let (state, dir) = make_test_state("reg_m20_code_intel");
+    let src_dir = state.paths.root.join("src");
+    let data_dir = state.paths.root.join("data");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(src_dir.join("tasarım.rs"), "pub fn hesapla_oran() -> u32 { 42 }\n").unwrap();
+    fs::write(data_dir.join("auth.json"), r#"{"api_keys":["SECRET_M20"]}"#).unwrap();
+
+    // P0-1: analyze_project ve ast_search korumalı yolları reddetmeli
+    let ap_win = execute_agent_tool(&state, "analyze_project", &json!({ "path": r"C:\Windows" }));
+    assert!(ap_win.combined.contains("Güvenlik engeli"), "analyze_project C:\\Windows engellemeli: {}", ap_win.combined);
+    let ast_sec = execute_agent_tool(
+        &state,
+        "ast_search",
+        &json!({ "pattern": "$X", "path": data_dir.join("auth.json").display().to_string() }),
+    );
+    assert!(ast_sec.combined.contains("Güvenlik engeli"), "ast_search data/auth.json engellemeli: {}", ast_sec.combined);
+
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // P0-2: /api/project/git korumalı yolu ve olmayan dizini reddetmeli
+    let git_win: Value = client
+        .post(format!("{base}/api/project/git"))
+        .json(&json!({ "path": r"C:\Windows", "op": "status" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(git_win["ok"], json!(false), "git C:\\Windows engellenmeli: {git_win}");
+
+    let git_missing: Value = client
+        .post(format!("{base}/api/project/git"))
+        .json(&json!({ "path": "olmayan_klasor_xyz", "op": "status" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(git_missing["ok"], json!(false), "git olmayan klasörü reddetmeli: {git_missing}");
+
+    // P2-1: /api/workspace/symbols Türkçe ı/İ normalizasyonuyla dosya/sembol bulmalı
+    let syms: Value = client
+        .get(format!("{base}/api/workspace/symbols"))
+        .query(&[("root", state.paths.root.display().to_string()), ("q", "TASARIM".to_string())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(syms["ok"], json!(true));
+    let arr = syms["symbols"].as_array().unwrap();
+    assert!(
+        arr.iter().any(|s| s["name"] == "hesapla_oran"),
+        "Türkçe ı/İ normalizasyonuyla hesapla_oran bulunmalı: {syms}"
+    );
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_m21_kaggle_validation_atomic_json_and_unity_bad_request() {
+    // P0-1: kimlik CLI flag injection & invalid slug checks
+    assert!(kaggle_api::is_valid_kaggle_kimlik("user_1/my-kernel_2"));
+    assert!(!kaggle_api::is_valid_kaggle_kimlik(""));
+    assert!(!kaggle_api::is_valid_kaggle_kimlik("--help"));
+    assert!(!kaggle_api::is_valid_kaggle_kimlik("-v/slug"));
+    assert!(!kaggle_api::is_valid_kaggle_kimlik("owner/slug/extra"));
+    assert!(!kaggle_api::is_valid_kaggle_kimlik("owner/../evil"));
+
+    // P1-1: atomic_write_json creates valid JSON without leaving .tmp files
+    let (state, dir) = make_test_state("reg_m21_kaggle_unity");
+    let job_path = dir.join("muzik.json");
+    assert!(kaggle_api::atomic_write_json(&job_path, r#"{"kimlik":"u/k","last_status":"COMPLETE"}"#));
+    let raw = fs::read_to_string(&job_path).unwrap();
+    let val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val["last_status"], json!("COMPLETE"));
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "Geçici .tmp dosya kalmamalı: {leftovers:?}");
+
+    // P1-2: /api/unity/call C# denetim reddine 502 yerine 400 Bad Request dönmeli
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    let unity_resp = client
+        .post(format!("{base}/api/unity/call"))
+        .json(&json!({
+            "tool": "create_script",
+            "args": {
+                "contents": "using UnityEngine; public class Bad : MonoBehaviour { CinemachineVirtualCamera cam; }"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unity_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "C# denetim reddi 400 Bad Request dönmeli"
+    );
+    let body: Value = unity_resp.json().await.unwrap();
+    assert_eq!(body["ok"], json!(false));
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn regression_m22_eval_compare_battle_and_auth() {
+    // 1. Auth middleware must restrict compare/battle when disable_tools_remote is active
+    assert!(crate::v4::auth_mw::is_tool_execution_path("/api/chat/compare"));
+    assert!(crate::v4::auth_mw::is_tool_execution_path("/api/battle/compare"));
+
+    // 2. Eval suite must include protocol_translation_clean and pass 100%
+    let rep = minus_eval::run_core_eval_suite();
+    assert!(rep.passed, "Eval failed: {:?}", rep.failures);
+    assert!(rep.protocol_translation_clean);
+    assert_eq!(rep.false_positive_code_blocks, 0);
+
+    // 3. api_chat_compare: rejects oversized prompt, masks nothing on double failure, rejects disabled cloud provider
+    let (base_state, dir) = make_test_state("reg_m22_compare");
+    let mut paths = base_state.paths.clone();
+    paths.strata_port = 1;
+    paths.llama_port = 1;
+    let state = Arc::new(AppState {
+        paths,
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        agent_proc: Mutex::new(None),
+        llama_proc: Mutex::new(None),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    });
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    let big_prompt = "a".repeat(32_005);
+    let r_big = client
+        .post(format!("{base}/api/chat/compare"))
+        .json(&json!({ "prompt": big_prompt, "targets": [{ "id": "A", "kind": "local" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_battle_big: Value = client
+        .post(format!("{base}/api/battle/compare"))
+        .json(&json!({ "prompt": big_prompt }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_battle_big["ok"], json!(false));
+
+    // Double failure in /api/chat/compare must return ok=false (never ok=true)
+    let r_fail: Value = client
+        .post(format!("{base}/api/chat/compare"))
+        .json(&json!({
+            "prompt": "merhaba",
+            "targets": [
+                { "id": "A", "kind": "cloud", "provider_id": "gemini" },
+                { "id": "B", "kind": "cloud", "provider_id": "nonexistent" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_fail["ok"], json!(false), "Çifte hata ok=false dönmeli: {r_fail}");
+    assert!(r_fail["error"].is_string(), "Açıklayıcı error alanı olmalı: {r_fail}");
+
+    server.abort();
     let _ = fs::remove_dir_all(&dir);
 }

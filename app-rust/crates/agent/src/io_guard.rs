@@ -83,17 +83,25 @@ struct IoGuardShared {
     telemetry: Mutex<IoGuardTelemetry>,
     config_path: PathBuf,
     supervisor: Arc<ProcessSupervisor>,
+    strata_port: u16,
+    llama_port: u16,
     started: AtomicBool,
+    reset_requested: AtomicBool,
 }
 
 static IO_GUARD: OnceLock<Arc<IoGuardShared>> = OnceLock::new();
 
 pub fn load_io_guard_config(path: &Path) -> IoGuardConfig {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<IoGuardConfig>(&raw).ok())
-        .map(IoGuardConfig::normalized)
-        .unwrap_or_default()
+    match fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str::<IoGuardConfig>(&raw) {
+            Ok(cfg) => cfg.normalized(),
+            Err(e) => {
+                eprintln!("[minus-io-guard] io_guard.json bozuk ({e}); varsayılan ayarlar kullanılıyor.");
+                IoGuardConfig::default()
+            }
+        },
+        _ => IoGuardConfig::default(),
+    }
 }
 
 pub fn save_io_guard_config(path: &Path, cfg: &IoGuardConfig) -> Result<(), String> {
@@ -103,7 +111,16 @@ pub fn save_io_guard_config(path: &Path, cfg: &IoGuardConfig) -> Result<(), Stri
     let normalized = cfg.clone().normalized();
     let payload = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("io_guard JSON hatası: {e}"))?;
-    fs::write(path, payload).map_err(|e| format!("io_guard yazılamadı: {e}"))
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".io_guard.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, &payload).map_err(|e| format!("io_guard geçici dosyaya yazılamadı: {e}"))?;
+    if fs::rename(&tmp, path).is_err() {
+        let res = fs::write(path, &payload);
+        let _ = fs::remove_file(&tmp);
+        res.map_err(|e| format!("io_guard yazılamadı: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Sürekli limit aşımı sayacı (5 sn burst toleransı için saf fonksiyon).
@@ -147,6 +164,15 @@ pub fn compute_throttle_step(
 }
 
 pub fn ensure_io_guard_started(data_dir: &Path, supervisor: Arc<ProcessSupervisor>) {
+    ensure_io_guard_started_with_ports(data_dir, supervisor, 18500, 18081);
+}
+
+pub fn ensure_io_guard_started_with_ports(
+    data_dir: &Path,
+    supervisor: Arc<ProcessSupervisor>,
+    strata_port: u16,
+    llama_port: u16,
+) {
     let shared = IO_GUARD.get_or_init(|| {
         let config_path = data_dir.join("io_guard.json");
         let cfg = load_io_guard_config(&config_path);
@@ -161,7 +187,10 @@ pub fn ensure_io_guard_started(data_dir: &Path, supervisor: Arc<ProcessSuperviso
             telemetry: Mutex::new(initial_telemetry),
             config_path,
             supervisor,
+            strata_port,
+            llama_port,
             started: AtomicBool::new(false),
+            reset_requested: AtomicBool::new(false),
         })
     });
 
@@ -174,7 +203,12 @@ pub fn ensure_io_guard_started(data_dir: &Path, supervisor: Arc<ProcessSuperviso
 }
 
 pub fn ensure_io_guard_for_state(state: &crate::AppState) {
-    ensure_io_guard_started(&state.paths.data_dir, state.supervisor.clone());
+    ensure_io_guard_started_with_ports(
+        &state.paths.data_dir,
+        state.supervisor.clone(),
+        state.paths.strata_port,
+        state.paths.llama_port,
+    );
 }
 
 pub fn get_io_guard_status(state: &crate::AppState) -> Value {
@@ -239,6 +273,7 @@ pub fn update_io_guard_config(state: &crate::AppState, patch: &Value) -> Value {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
+            shared.reset_requested.store(true, Ordering::Release);
             tel.peak_mb_s = 0.0;
             tel.pause_count = 0;
             tel.pause_ms_total = 0;
@@ -273,6 +308,11 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut sys_disk = win_io::SystemDiskMonitor::new();
 
     loop {
+        if shared.reset_requested.swap(false, Ordering::AcqRel) {
+            peak_mb_s = 0.0;
+            pause_count = 0;
+            pause_ms_total = 0;
+        }
         let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (sys_read_mb_s, sys_write_mb_s) = sys_disk.sample();
         let snap = shared.supervisor.snapshot();
@@ -288,7 +328,8 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         // Minus yeniden başlatıldığında ayakta kalan veya harici başlatılan Strata / llama-server süreçlerini de yakala
         if root_pids.is_empty() {
             if last_ext_scan.elapsed() >= Duration::from_millis(1200) {
-                cached_ext_roots = win_io::discover_external_engine_pids();
+                cached_ext_roots =
+                    win_io::discover_external_engine_pids(shared.strata_port, shared.llama_port);
                 last_ext_scan = Instant::now();
             }
             for (pid, name) in &cached_ext_roots {
@@ -586,7 +627,7 @@ mod win_io {
     fn nt_api() -> &'static NtApi {
         static API: OnceLock<NtApi> = OnceLock::new();
         API.get_or_init(|| unsafe {
-            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
             if ntdll.is_null() {
                 return NtApi {
                     suspend: None,
@@ -594,9 +635,9 @@ mod win_io {
                     set_info: None,
                 };
             }
-            let p_sus = GetProcAddress(ntdll, b"NtSuspendProcess\0".as_ptr());
-            let p_res = GetProcAddress(ntdll, b"NtResumeProcess\0".as_ptr());
-            let p_set = GetProcAddress(ntdll, b"NtSetInformationProcess\0".as_ptr());
+            let p_sus = GetProcAddress(ntdll, c"NtSuspendProcess".as_ptr().cast());
+            let p_res = GetProcAddress(ntdll, c"NtResumeProcess".as_ptr().cast());
+            let p_set = GetProcAddress(ntdll, c"NtSetInformationProcess".as_ptr().cast());
             NtApi {
                 suspend: if p_sus.is_null() {
                     None
@@ -617,8 +658,8 @@ mod win_io {
         })
     }
 
-    /// Harici veya Minus yeniden başlatmasından önce açılmış Strata (:18500) ve llama-server (:18081) süreçlerini keşfeder.
-    pub fn discover_external_engine_pids() -> Vec<(u32, String)> {
+    /// Harici veya Minus yeniden başlatmasından önce açılmış Strata ve llama-server süreçlerini dinamik portlarla keşfeder.
+    pub fn discover_external_engine_pids(strata_port: u16, llama_port: u16) -> Vec<(u32, String)> {
         let mut found: Vec<(u32, String)> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
         let self_pid = std::process::id();
@@ -656,9 +697,9 @@ mod win_io {
                         if pid == 0 || pid == self_pid {
                             continue;
                         }
-                        if port == 18500 && seen.insert(pid) {
+                        if (port == strata_port || port == 18500 || port == 47831) && seen.insert(pid) {
                             found.push((pid, "strata-server".to_string()));
-                        } else if port == 18081 && seen.insert(pid) {
+                        } else if (port == llama_port || port == 18081) && seen.insert(pid) {
                             found.push((pid, "llama-server".to_string()));
                         }
                     }
@@ -686,11 +727,10 @@ mod win_io {
                                 if seen.insert(pid) {
                                     found.push((pid, "strata-server".to_string()));
                                 }
-                            } else if exe == "llama-server.exe" {
-                                if seen.insert(pid) {
+                            } else if exe == "llama-server.exe"
+                                && seen.insert(pid) {
                                     found.push((pid, "llama-server".to_string()));
                                 }
-                            }
                         }
                         if Process32NextW(snap, &mut entry) == 0 {
                             break;
@@ -992,12 +1032,11 @@ mod win_io {
             // 1.0 saniyelik kayan pencere: Görev Yöneticisi ile aynı MB/s ölçeği, 250ms sıçrama yok
             let window = std::time::Duration::from_millis(1000);
             while self.samples.len() > 2 {
-                if let Some(&(ts, _, _)) = self.samples.get(1) {
-                    if now.duration_since(ts) >= window {
+                if let Some(&(ts, _, _)) = self.samples.get(1)
+                    && now.duration_since(ts) >= window {
                         self.samples.pop_front();
                         continue;
                     }
-                }
                 break;
             }
             if let Some(&(old_t, old_r, old_w)) = self.samples.front() {
@@ -1039,7 +1078,7 @@ mod win_io {
             (0.0, 0.0)
         }
     }
-    pub fn discover_external_engine_pids() -> Vec<(u32, String)> {
+    pub fn discover_external_engine_pids(_strata_port: u16, _llama_port: u16) -> Vec<(u32, String)> {
         Vec::new()
     }
     pub fn collect_process_tree(roots: &[u32]) -> (Vec<u32>, Vec<u32>) {
@@ -1093,7 +1132,7 @@ mod tests {
     fn io_guard_token_bucket_throttles_excess_and_caps_pause() {
         // Limit 100 MB/s, 0.15s penceresinde 15 MB izinli; 150 MB okunursa frenleme tetiklenmeli ama <= 350ms kalmalı
         let (debt, pause_ms) = compute_throttle_step(0.0, 150 * 1024 * 1024, 0.15, 100);
-        assert!(pause_ms >= MIN_SINGLE_PAUSE_MS && pause_ms <= MAX_SINGLE_PAUSE_MS);
+        assert!((MIN_SINGLE_PAUSE_MS..=MAX_SINGLE_PAUSE_MS).contains(&pause_ms));
         assert!(debt >= 0.0);
 
         // Limit altındaki okuma (5 MB / 0.15s < 15 MB) frenleme yapmamalı

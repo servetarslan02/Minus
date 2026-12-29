@@ -23,7 +23,11 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
           : "bg-[var(--bg-canvas)]/70 border-[var(--border)] hover:bg-[var(--bg-elevated)]/70 hover:border-[var(--border-strong)]"
       }`}
     >
-      <div className="mt-0.5 shrink-0">
+      <div
+        className={`mt-0.5 shrink-0 transition-opacity ${
+          checked ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+        }`}
+      >
         <Checkbox checked={checked} onChange={(val) => onToggle(m.id, val)} />
       </div>
 

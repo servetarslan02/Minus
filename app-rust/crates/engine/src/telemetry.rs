@@ -182,8 +182,8 @@ impl ProfileStatsStore {
                     SUM(prompt_tokens), SUM(completion_tokens),
                     SUM(tool_calls), SUM(tool_healed), SUM(tool_errors)
              FROM turn_stats GROUP BY model, backend ORDER BY runs DESC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        )
+            && let Ok(rows) = stmt.query_map([], |r| {
                 Ok(json!({
                     "model": r.get::<_, String>(0)?,
                     "backend": r.get::<_, String>(1)?,
@@ -202,15 +202,14 @@ impl ProfileStatsStore {
                     by_model.push(row);
                 }
             }
-        }
 
         let mut recent = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT ts_ms, session_id, model, backend, prompt_tokens, cached_tokens,
                     completion_tokens, ttft_ms, decode_tps, cache_hit_pct, client
              FROM turn_stats ORDER BY id DESC LIMIT ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+        )
+            && let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
                 Ok(json!({
                     "ts_ms": r.get::<_, i64>(0)?,
                     "session_id": r.get::<_, String>(1)?,
@@ -229,7 +228,6 @@ impl ProfileStatsStore {
                     recent.push(row);
                 }
             }
-        }
         json!({ "by_model": by_model, "recent": recent })
     }
 }

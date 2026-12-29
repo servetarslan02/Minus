@@ -6,11 +6,17 @@ use std::time::Duration;
 
 pub fn kv_slot_filename(session_id: &str) -> String {
     let clean: String = session_id
+        .trim()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .take(64)
         .collect();
-    format!("slot_{clean}.bin")
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() {
+        "slot_default.bin".to_string()
+    } else {
+        format!("slot_{clean}.bin")
+    }
 }
 
 pub async fn save_llama_kv_slot(
@@ -56,10 +62,9 @@ pub async fn restore_llama_kv_slot(
 }
 
 pub fn attach_stream_usage_option(payload: &mut Value) {
-    if payload.get("stream").and_then(|v| v.as_bool()) == Some(true) {
-        if let Some(obj) = payload.as_object_mut() {
+    if payload.get("stream").and_then(|v| v.as_bool()) == Some(true)
+        && let Some(obj) = payload.as_object_mut() {
             obj.entry("stream_options")
                 .or_insert_with(|| json!({ "include_usage": true }));
         }
-    }
 }

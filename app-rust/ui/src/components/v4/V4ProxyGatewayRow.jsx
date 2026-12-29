@@ -95,7 +95,7 @@ export default function V4ProxyGatewayRow({
                 onChange={(e) => setLean(e.target.checked)}
                 className="accent-[var(--accent)]"
               />
-              Lean Mod (Düşük Bağlam)
+              Lean Mod (Az Bellek Kullan)
             </label>
           </div>
 

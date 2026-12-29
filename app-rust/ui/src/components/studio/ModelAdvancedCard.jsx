@@ -19,7 +19,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <div className="space-y-1.5">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              KV Cache Formatı (--kv)
+              Konuşma Hafızası Formatı
             </span>
             <div className="grid grid-cols-2 gap-1.5">
               {STRATA_KV_TYPES.map((t) => (
@@ -41,7 +41,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
 
           <div className="space-y-1.5">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              Görsel İşleme (--vision)
+              Görsel Okuma Desteği
             </span>
             <div className="grid grid-cols-2 gap-1.5">
               {[
@@ -66,8 +66,8 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
 
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[12.5px]">
-              <span className="font-medium text-[var(--text-secondary)]">Expert Cache (--expert-cache)</span>
-              <span className="text-[11px] font-mono text-[var(--text-muted)]">auto veya slot</span>
+              <span className="font-medium text-[var(--text-secondary)]">Uzman Önbelleği</span>
+              <span className="text-[11px] font-mono text-[var(--text-muted)]">auto veya sayı</span>
             </div>
             <input
               value={modelForm.strata_expert_cache || ""}
@@ -79,7 +79,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
 
           <div className="space-y-1.5">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              Prefill Parçası (--prefill)
+              İlk Okuma Parça Boyutu
             </span>
             <div className="grid grid-cols-3 gap-1.5">
               {STRATA_PREFILL_PRESETS.map((p) => (
@@ -101,8 +101,8 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
 
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[12.5px]">
-              <span className="font-medium text-[var(--text-secondary)]">VRAM Rezerv (MiB)</span>
-              <span className="text-[11px] font-mono text-[var(--text-muted)]">--vram-reserve-mib</span>
+              <span className="font-medium text-[var(--text-secondary)]">Ekran Kartı Boşluk Payı (MiB)</span>
+              <span className="text-[11px] font-mono text-[var(--text-muted)]">sistem için ayrılır</span>
             </div>
             <input
               value={modelForm.strata_vram_reserve || ""}
@@ -114,8 +114,8 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
 
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[12.5px]">
-              <span className="font-medium text-[var(--text-secondary)]">RAM Koruma (GiB)</span>
-              <span className="text-[11px] font-mono text-[var(--text-muted)]">SSD paging koruma</span>
+              <span className="font-medium text-[var(--text-secondary)]">RAM Güvenlik Payı (GiB)</span>
+              <span className="text-[11px] font-mono text-[var(--text-muted)]">disk takasını önler</span>
             </div>
             <input
               value={modelForm.strata_ram_keep_gib || ""}
@@ -127,7 +127,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
 
           <div className="space-y-1.5 sm:col-span-2">
             <div className="flex items-center justify-between text-[12.5px]">
-              <span className="font-medium text-[var(--text-secondary)]">MTP Speculative Decoding (--spec)</span>
+              <span className="font-medium text-[var(--text-secondary)]">Hızlı Tahminli Yazım</span>
               <span className="text-[11px] font-mono text-[var(--text-muted)]">0 = kapalı · 3 = hızlı</span>
             </div>
             <div className="grid grid-cols-3 gap-1.5">
@@ -142,7 +142,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
                       : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  {sp === "0" ? "Kapalı (0)" : `${sp} token`}
+                  {sp === "0" ? "Kapalı (0)" : `${sp} kelime parçası`}
                 </button>
               ))}
             </div>
@@ -152,7 +152,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
           <div className="space-y-1">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              GPU Katmanları (n-gpu-layers)
+              Ekran Kartına Yüklenecek Katman Sayısı
             </span>
             <input
               value={modelForm["n-gpu-layers"] || ""}
@@ -163,7 +163,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
           </div>
           <div className="space-y-1">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              Batch / UBatch Boyutu
+              Toplu İşleme Boyutu (Genel / Alt)
             </span>
             <div className="grid grid-cols-2 gap-2">
               <input
@@ -182,7 +182,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
           </div>
           <div className="space-y-1.5">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              KV Cache K Tipi
+              Konuşma Hafızası K Tipi
             </span>
             <div className="grid grid-cols-3 gap-1.5">
               {kvTypes.map((t) => (
@@ -203,7 +203,7 @@ export default function ModelAdvancedCard({ modelForm, setModelForm, kvTypes, is
           </div>
           <div className="space-y-1.5">
             <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-              KV Cache V Tipi
+              Konuşma Hafızası V Tipi
             </span>
             <div className="grid grid-cols-3 gap-1.5">
               {kvTypes.map((t) => (

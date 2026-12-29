@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Columns2, Loader2, Play, Sparkles, X } from "lucide-react";
 import { api } from "../api.js";
 import MarkdownBlock from "./MarkdownBlock.jsx";
@@ -11,18 +11,33 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState([]);
   const [error, setError] = useState("");
+  const runIdRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     api("/api/cloud/providers")
       .then((res) => {
+        if (cancelled) return;
         const list = Array.isArray(res?.providers) ? res.providers : [];
-        setCloudProviders(list);
-        if (list.length > 0 && targetB === "local") {
-          setTargetB(`cloud:${list[0].id}`);
-        }
+        const usable = list.filter((p) => p && p.enabled && p.has_key);
+        setCloudProviders(usable);
+        setTargetB((prev) => {
+          if (prev === "local" && usable.length > 0) {
+            return `cloud:${usable[0].id}`;
+          }
+          if (prev.startsWith("cloud:") && !usable.some((p) => `cloud:${p.id}` === prev)) {
+            return usable.length > 0 ? `cloud:${usable[0].id}` : "local";
+          }
+          return prev;
+        });
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [open]);
 
   useEffect(() => {
@@ -40,7 +55,7 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
     { value: "local", label: `Yerel: ${activeModel || "Strata"}`, kind: "local", model: activeModel || "strata", provider_id: "" },
     ...cloudProviders.map((p) => ({
       value: `cloud:${p.id}`,
-      label: `Bulut: ${p.name || p.kind} (${p.model || "varsayılan"})`,
+      label: `Bulut: ${p.name || p.provider} (${p.model || "varsayılan"})`,
       kind: "cloud",
       model: p.model || "",
       provider_id: p.id,
@@ -61,6 +76,7 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
   const runCompare = async () => {
     const clean = prompt.trim();
     if (!clean || running) return;
+    const myRunId = ++runIdRef.current;
     setRunning(true);
     setError("");
     setResults([]);
@@ -72,15 +88,20 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
           targets: [resolveOpt(targetA, "A"), resolveOpt(targetB, "B")],
         }),
       });
-      if (res?.ok && Array.isArray(res.results)) {
+      if (!openRef.current || runIdRef.current !== myRunId) return;
+      if (Array.isArray(res?.results)) {
         setResults(res.results);
-      } else {
+      }
+      if (!res?.ok) {
         setError(res?.error || "Karşılaştırma başarısız.");
       }
     } catch (e) {
+      if (!openRef.current || runIdRef.current !== myRunId) return;
       setError(e.message || "Bağlantı hatası.");
     } finally {
-      setRunning(false);
+      if (runIdRef.current === myRunId) {
+        setRunning(false);
+      }
     }
   };
 

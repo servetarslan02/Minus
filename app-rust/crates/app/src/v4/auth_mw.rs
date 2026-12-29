@@ -73,6 +73,18 @@ pub fn is_allowed_origin(origin: &str) -> bool {
     let authority = rest.split('/').next().unwrap_or("");
     let host = extract_host_only(authority);
     if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        // Aktif sunucu portu biliniyorsa yalnızca o port (ve Vite dev 5173/5174) kabul edilir;
+        // yerel makinedeki ilgisiz portlardaki sayfalardan çapraz köken POST saldırısını engeller.
+        if let Some(active_port) = crate::server::actual_web_port() {
+            let port_opt = if let Some(rest_v6) = authority.strip_prefix('[') {
+                rest_v6.split_once("]:").and_then(|(_, p)| p.parse::<u16>().ok())
+            } else {
+                authority.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+            };
+            if let Some(p) = port_opt {
+                return p == active_port || p == 5173 || p == 5174;
+            }
+        }
         return true;
     }
     let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
@@ -85,15 +97,30 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
         "/api/shell"
             | "/api/tools/call"
             | "/api/mcp/call"
+            | "/api/mcps"
             | "/api/unity/call"
+            | "/api/chat/compare"
+            | "/api/battle/compare"
             | "/api/file"
+            | "/api/local-media"
+            | "/api/local-image"
+            | "/api/reveal-file"
             | "/api/agent/control"
             | "/api/models/server"
             | "/api/strata/server"
+            | "/api/scheduled-tasks"
             | "/mcp"
     ) || path.starts_with("/api/file/")
         || path.starts_with("/api/hooks/")
         || path.starts_with("/api/remote/")
+        || path.starts_with("/api/mcp/")
+        || path.starts_with("/api/mcps/")
+        || path.starts_with("/api/cloud/")
+        || path.starts_with("/api/workspace/")
+        || path.starts_with("/api/project/git")
+        || path.starts_with("/api/browser/")
+        || path.starts_with("/api/cdp/")
+        || (path.starts_with("/api/sessions/") && path.ends_with("/send"))
 }
 
 fn attach_security_headers(mut resp: Response) -> Response {
@@ -109,13 +136,16 @@ fn attach_security_headers(mut resp: Response) -> Response {
 
 pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    let is_protected = path.starts_with("/api/") || path.starts_with("/v1/") || path == "/mcp";
+    let is_protected = path.starts_with("/api/")
+        || path.starts_with("/v1/")
+        || path.starts_with("/lean/v1/")
+        || path == "/mcp";
     if !is_protected || path == "/api/ping" || path == "/api/capabilities" {
         return attach_security_headers(next.run(req).await);
     }
 
-    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
-        if !origin.trim().is_empty() && !is_allowed_origin(origin) {
+    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
+        && !origin.trim().is_empty() && !is_allowed_origin(origin) {
             return attach_security_headers(
                 (
                     StatusCode::FORBIDDEN,
@@ -124,19 +154,23 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
                     .into_response(),
             );
         }
-    }
 
     let check: Result<(), (StatusCode, &'static str)> = {
         let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
+        let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let host_only = extract_host_only(host);
         if !cfg.enabled {
-            Ok(())
+            // DNS rebinding koruması: uzaktan erişim kapalıyken bile Host başlığı yalnızca yerel loopback olabilir.
+            if !host.is_empty() && !matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "::1") {
+                Err((StatusCode::FORBIDDEN, "DNS rebinding engeli: yalnızca yerel Host başlığına izin verilir."))
+            } else {
+                Ok(())
+            }
         } else {
-            let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
             let forwarded = req.headers().contains_key("x-forwarded-for")
                 || req.headers().contains_key("x-real-ip")
                 || req.headers().contains_key("forwarded")
                 || req.headers().contains_key("cf-connecting-ip");
-            let host_only = extract_host_only(host);
             let peer_is_loopback = req
                 .extensions()
                 .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -180,10 +214,13 @@ pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
 
 pub async fn api_remote_config_get() -> Json<Value> {
     let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
+    let active_bind_lan = crate::server::actual_bind_lan();
     Json(json!({
         "ok": true,
         "enabled": cfg.enabled,
         "bind_lan": cfg.bind_lan,
+        "active_bind_lan": active_bind_lan,
+        "restart_required": cfg.bind_lan != active_bind_lan,
         "disable_tools_remote": cfg.disable_tools_remote,
         "key_count": cfg.api_keys.len()
     }))
@@ -206,10 +243,13 @@ pub async fn api_remote_config_post(Json(body): Json<Value>) -> Json<Value> {
         None
     };
     let persisted = save_auth_config(&cfg).is_ok();
+    let active_bind_lan = crate::server::actual_bind_lan();
     Json(json!({
         "ok": true,
         "enabled": cfg.enabled,
         "bind_lan": cfg.bind_lan,
+        "active_bind_lan": active_bind_lan,
+        "restart_required": cfg.bind_lan != active_bind_lan,
         "disable_tools_remote": cfg.disable_tools_remote,
         "key_count": cfg.api_keys.len(),
         "new_api_key": generated_key,

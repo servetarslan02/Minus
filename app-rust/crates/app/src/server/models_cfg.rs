@@ -150,44 +150,51 @@ pub(super) fn update_model_in_yaml(
         }
         if in_models && in_target && indent >= 4 {
             let prefix = &line[..indent];
-            if let Some(v) = max_tokens.filter(|s| !s.is_empty()) {
-                if t.starts_with("max_tokens:") {
+            if let Some(v) = max_tokens.filter(|s| !s.is_empty())
+                && t.starts_with("max_tokens:") {
                     *line = format!("{prefix}max_tokens: {v}");
                     changed = true;
                     continue;
                 }
-            }
-            if let Some(v) = temp.filter(|s| !s.is_empty()) {
-                if t.starts_with("temperature:") {
+            if let Some(v) = temp.filter(|s| !s.is_empty())
+                && t.starts_with("temperature:") {
                     *line = format!("{prefix}temperature: {v}");
                     changed = true;
                     continue;
                 }
-            }
-            if let Some(v) = top_p.filter(|s| !s.is_empty()) {
-                if t.starts_with("top_p:") {
+            if let Some(v) = top_p.filter(|s| !s.is_empty())
+                && t.starts_with("top_p:") {
                     *line = format!("{prefix}top_p: {v}");
                     changed = true;
                     continue;
                 }
-            }
-            if let Some(v) = top_k.filter(|s| !s.is_empty()) {
-                if t.starts_with("top_k:") {
+            if let Some(v) = top_k.filter(|s| !s.is_empty())
+                && t.starts_with("top_k:") {
                     *line = format!("{prefix}top_k: {v}");
                     changed = true;
                     continue;
                 }
-            }
-            if let Some(v) = ctx_size.filter(|s| !s.is_empty()) {
-                if t.starts_with("context_size:") {
+            if let Some(v) = ctx_size.filter(|s| !s.is_empty())
+                && t.starts_with("context_size:") {
                     *line = format!("{prefix}context_size: {v}");
                     changed = true;
                     continue;
                 }
-            }
             if let Some(v) = reasoning_effort.filter(|s| !s.is_empty()) {
+                let low = v.trim().to_ascii_lowercase();
+                let thinking_on = !(low == "off" || low == "none");
                 if t.starts_with("reasoning_effort:") {
-                    *line = format!("{prefix}reasoning_effort: {v}");
+                    *line = format!("{prefix}reasoning_effort: {}", if thinking_on { low.as_str() } else { "off" });
+                    changed = true;
+                    continue;
+                }
+                if t.starts_with("enable_thinking:") {
+                    *line = format!("{prefix}enable_thinking: {thinking_on}");
+                    changed = true;
+                    continue;
+                }
+                if t.starts_with("preserve_thinking:") {
+                    *line = format!("{prefix}preserve_thinking: {thinking_on}");
                     changed = true;
                     continue;
                 }
@@ -297,11 +304,10 @@ pub(super) async fn api_models_configure(
             entry.insert("mmproj".to_string(), mmproj);
         }
         for k in ini_keys {
-            if let Some(s) = get_str_field(k) {
-                if !s.is_empty() {
+            if let Some(s) = get_str_field(k)
+                && !s.is_empty() {
                     entry.insert(k.to_string(), s);
                 }
-            }
         }
         let _ = write_ini_sections(&state.paths.modeller_ini, &sections);
     }
@@ -345,7 +351,7 @@ pub(super) async fn api_models_configure(
         });
 
         if let Some(ref cfg_p) = resolved_cfg {
-            match update_strata_native_config(cfg_p, &body) {
+            match minus_agent::strata_mgr::update_strata_native_config(cfg_p, &body) {
                 Ok(updated) => {
                     strata_cfg_updated = Some(updated);
                 }
@@ -736,10 +742,9 @@ pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Js
         .timeout(Duration::from_secs(4))
         .send()
         .await
-    {
-        if resp.status().is_success() {
-            if let Ok(rel) = resp.json::<Value>().await {
-                if let Some(obj) = res.as_object_mut() {
+        && resp.status().is_success()
+            && let Ok(rel) = resp.json::<Value>().await
+                && let Some(obj) = res.as_object_mut() {
                     let tag_str = rel
                         .get("tag_name")
                         .and_then(|v| v.as_str())
@@ -758,9 +763,6 @@ pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Js
                         }
                     }
                 }
-            }
-        }
-    }
     Json(res)
 }
 
@@ -852,7 +854,7 @@ fn parse_dialog_filter_specs(filter: &str) -> Vec<(Vec<u16>, Vec<u16>)> {
     use std::os::windows::ffi::OsStrExt;
     let parts: Vec<&str> = filter.split('|').collect();
     let mut specs = Vec::new();
-    for pair in parts.chunks_exact(2) {
+    for pair in parts.as_chunks::<2>().0 {
         let name = pair[0].trim();
         let spec = pair[1].trim();
         if name.is_empty() || spec.is_empty() {

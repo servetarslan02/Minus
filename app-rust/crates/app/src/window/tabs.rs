@@ -227,11 +227,15 @@ fn tabs_persist_path() -> std::path::PathBuf {
 
 pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
     let p = tabs_persist_path();
-    let Ok(raw) = std::fs::read_to_string(p) else {
+    let Ok(raw) = std::fs::read_to_string(&p) else {
         return (0, Vec::new());
     };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return (0, Vec::new());
+    let v: Value = match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        Err(e) => {
+            eprintln!("[minus-window] browser_tabs.json bozuk ({}): {e}", p.display());
+            return (0, Vec::new());
+        }
     };
     let active_idx = v.get("active_idx").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let urls: Vec<String> = v
@@ -240,7 +244,7 @@ pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
         .map(|arr| {
             arr.iter()
                 .filter_map(|u| u.as_str().map(str::trim))
-                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .filter(|u| minus_browser::is_safe_browser_navigation_url(u).is_ok())
                 .take(6)
                 .map(ToString::to_string)
                 .collect()
@@ -256,7 +260,19 @@ fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
     let active_idx = list.iter().position(|t| t.id == active_id).unwrap_or(0);
     let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
     let payload = json!({ "active_idx": active_idx, "urls": urls });
-    let _ = std::fs::write(tabs_persist_path(), payload.to_string());
+    let path = tabs_persist_path();
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, payload.to_string()) {
+        eprintln!("[minus-window] browser_tabs.json geçici yazım hatası: {e}");
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            eprintln!("[minus-window] browser_tabs.json atomik rename hatası: {e}");
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 pub(super) fn window_proxy_store() -> &'static Mutex<Option<tao::event_loop::EventLoopProxy<WindowCmd>>> {
@@ -346,11 +362,10 @@ pub(super) fn update_tab_url_in_snapshot(tab_id: u32, url: &str) {
 }
 
 pub(super) fn set_tab_loading_in_snapshot(tab_id: u32, loading: bool) {
-    if let Ok(mut g) = native_tabs_snapshot_store().lock() {
-        if let Some(t) = g.1.iter_mut().find(|x| x.id == tab_id) {
+    if let Ok(mut g) = native_tabs_snapshot_store().lock()
+        && let Some(t) = g.1.iter_mut().find(|x| x.id == tab_id) {
             t.loading = loading;
         }
-    }
 }
 
 pub(super) fn sync_tabs_snapshot(active_id: u32, tabs: &[NativeTab]) {
@@ -418,11 +433,10 @@ pub fn send_window_cmd(cmd: WindowCmd) -> bool {
     if let WindowCmd::SetBrowserLayout { visible, .. } = cmd {
         NATIVE_BROWSER_VISIBLE.store(visible, Ordering::Relaxed);
     }
-    if let Ok(g) = window_proxy_store().lock() {
-        if let Some(ref proxy) = *g {
+    if let Ok(g) = window_proxy_store().lock()
+        && let Some(ref proxy) = *g {
             return proxy.send_event(cmd).is_ok();
         }
-    }
     false
 }
 

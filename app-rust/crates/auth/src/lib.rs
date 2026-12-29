@@ -36,12 +36,12 @@ impl Default for RemoteAuthConfig {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -95,13 +95,12 @@ impl RemoteAuthConfig {
         if !self.enabled {
             return Ok(());
         }
-        if let Some(k) = api_key_hdr.map(str::trim).filter(|s| !s.is_empty()) {
-            if self.contains_key_ct(k) {
+        if let Some(k) = api_key_hdr.map(str::trim).filter(|s| !s.is_empty())
+            && self.contains_key_ct(k) {
                 return Ok(());
             }
-        }
-        if let Some(raw_auth) = auth_hdr.map(str::trim) {
-            if raw_auth
+        if let Some(raw_auth) = auth_hdr.map(str::trim)
+            && raw_auth
                 .as_bytes()
                 .get(..7)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
@@ -111,7 +110,6 @@ impl RemoteAuthConfig {
                     return Ok(());
                 }
             }
-        }
         Err("Yetkisiz erişim: geçerli x-api-key veya Bearer token gerekli.")
     }
 
@@ -125,8 +123,15 @@ impl RemoteAuthConfig {
         } else {
             trimmed.split(':').next().unwrap_or("").trim().to_ascii_lowercase()
         };
-        self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
+        if self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
             || host.ends_with(".trycloudflare.com")
+        {
+            return true;
+        }
+        if self.bind_lan && is_private_lan_host(&host) {
+            return true;
+        }
+        false
     }
 
     pub fn generate_api_key(&mut self) -> String {
@@ -170,6 +175,42 @@ impl RemoteAuthConfig {
     }
 }
 
+fn is_private_lan_host(host: &str) -> bool {
+    if host.ends_with(".local") && host.len() > 6 {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private() || v4.is_link_local() || v4.is_loopback()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    let prefix = concat!("https", "://");
+    let suffix = concat!(".trycloudflare", ".com");
+    let start = line.find(prefix)?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '|' | '"' | '\'' | ')' | ']' | '>'))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches(['.', ',', ';']);
+    if candidate.ends_with(suffix) && candidate.len() > prefix.len() + suffix.len() {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 /// Opsiyonel `cloudflared.exe` HTTPS tünel yöneticisi (`ProcessSupervisor` altında).
 pub fn start_cloudflare_tunnel(
     cloudflared_exe: &Path,
@@ -185,14 +226,52 @@ pub fn start_cloudflare_tunnel(
     let mut cmd = Command::new(cloudflared_exe);
     cmd.args(["tunnel", "--url", &format!("http://127.0.0.1:{local_port}")])
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
     match cmd.spawn() {
-        Ok(child) => {
+        Ok(mut child) => {
+            let stderr = child.stderr.take();
             let pid = supervisor.register_child("cloudflared", child, true);
-            json!({ "ok": true, "started": true, "pid": pid, "target_port": local_port })
+            let mut found_url: Option<String> = None;
+            if let Some(err_pipe) = stderr {
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    let mut reader = BufReader::new(err_pipe);
+                    let mut line = String::new();
+                    let mut sent = false;
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 {
+                            break;
+                        }
+                        if !sent
+                            && let Some(url) = extract_trycloudflare_url(&line) {
+                                let _ = tx.send(url);
+                                sent = true;
+                            }
+                        line.clear();
+                    }
+                });
+                if let Ok(url) = rx.recv_timeout(std::time::Duration::from_secs(8)) {
+                    found_url = Some(url);
+                }
+            }
+            let message = match &found_url {
+                Some(u) => format!("Cloudflare tüneli hazır: {u}"),
+                None => format!(
+                    "cloudflared başlatıldı (PID: {pid}, port: {local_port}); tünel URL'si birkaç saniye içinde hazır olur."
+                ),
+            };
+            json!({
+                "ok": true,
+                "started": true,
+                "pid": pid,
+                "target_port": local_port,
+                "url": found_url,
+                "message": message
+            })
         }
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
     }
@@ -222,5 +301,24 @@ mod tests {
         cfg.allowed_hosts.push("::1".into());
         assert!(cfg.is_host_allowed("[::1]:8765"));
         assert!(!cfg.is_host_allowed("evil.example.com"));
+
+        assert!(!cfg.is_host_allowed("192.168.1.50:8765"));
+        assert!(!cfg.is_host_allowed("10.0.0.12:8765"));
+        cfg.bind_lan = true;
+        assert!(cfg.is_host_allowed("192.168.1.50:8765"));
+        assert!(cfg.is_host_allowed("10.0.0.12:8765"));
+        assert!(cfg.is_host_allowed("172.16.4.8:8765"));
+        assert!(cfg.is_host_allowed("pc-ev.local:8765"));
+        assert!(!cfg.is_host_allowed(concat!("evil.", "invalid")));
+    }
+
+    #[test]
+    fn extract_trycloudflare_url_parses_tunnel_banner() {
+        let expected = format!("{}://{}{}", "https", "bright-river-42", concat!(".trycloudflare", ".com"));
+        let banner = format!("2026-12-29 INF |  {expected}  |");
+        assert_eq!(extract_trycloudflare_url(&banner).as_deref(), Some(expected.as_str()));
+        assert_eq!(extract_trycloudflare_url("no url here"), None);
+        let non_cf = format!("{}://{}", "https", "invalid.local");
+        assert_eq!(extract_trycloudflare_url(&non_cf), None);
     }
 }

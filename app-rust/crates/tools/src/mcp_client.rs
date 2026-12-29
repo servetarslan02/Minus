@@ -11,7 +11,7 @@
         let secs = std::env::var("MINUS_MCP_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&s| s >= 2 && s <= 600)
+            .filter(|&s| (2..=600).contains(&s))
             .unwrap_or(default_secs);
         Duration::from_secs(secs)
     }
@@ -53,6 +53,7 @@
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("{ns} başlatılamadı: {e}"))?;
+            let _ = minus_core::assign_child_to_global_job(&child);
             let stdin = child
                 .stdin
                 .take()
@@ -61,14 +62,16 @@
                 .stdout
                 .take()
                 .ok_or_else(|| format!("{ns} stdout kanalı açılamadı"))?;
-            let (tx, rx) = mpsc::channel::<Result<String, String>>();
+            let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(256);
             let ns_reader = ns.to_string();
             std::thread::spawn(move || {
+                use std::io::Read;
+                const MAX_MCP_LINE_BYTES: u64 = 4 * 1024 * 1024;
                 let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
+                let mut buf = Vec::with_capacity(4096);
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    buf.clear();
+                    match (&mut reader).take(MAX_MCP_LINE_BYTES + 1).read_until(b'\n', &mut buf) {
                         Ok(0) => {
                             let _ = tx.send(Err(format!(
                                 "{ns_reader} sunucusu beklenmedik şekilde kapandı"
@@ -76,7 +79,14 @@
                             break;
                         }
                         Ok(_) => {
-                            if tx.send(Ok(line.clone())).is_err() {
+                            if (buf.len() as u64) > MAX_MCP_LINE_BYTES {
+                                let _ = tx.send(Err(format!(
+                                    "{ns_reader} tek satırda 4 MB sınırını aştı (OOM koruması)"
+                                )));
+                                break;
+                            }
+                            let line = String::from_utf8_lossy(&buf).into_owned();
+                            if tx.send(Ok(line)).is_err() {
                                 break;
                             }
                         }
@@ -247,16 +257,14 @@
         }
         let cut: String = normalized.chars().take(max_chars).collect();
         let sentence_cut = cut.rfind(". ").or_else(|| cut.rfind("; "));
-        if let Some(pos) = sentence_cut {
-            if pos > cut.len() / 2 {
+        if let Some(pos) = sentence_cut
+            && pos > cut.len() / 2 {
                 return cut[..=pos].to_string();
             }
-        }
-        if let Some(space) = cut.rfind(' ') {
-            if space > cut.len() / 2 {
+        if let Some(space) = cut.rfind(' ')
+            && space > cut.len() / 2 {
                 return format!("{}…", &cut[..space]);
             }
-        }
         format!("{cut}…")
     }
 
@@ -282,7 +290,7 @@
                         .filter(|s| s != &json!({"type": "null"}))
                         .collect();
                     if filtered.len() == 1 {
-                        if let Value::Object(single) = filtered.into_iter().next().unwrap() {
+                        if let Some(Value::Object(single)) = filtered.into_iter().next() {
                             out.remove("anyOf");
                             for (sk, sv) in single {
                                 out.entry(sk).or_insert(sv);
@@ -320,14 +328,13 @@
                             s_obj.remove("$schema");
                             if let Some(props) = s_obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
                                 for (_, prop_val) in props.iter_mut() {
-                                    if let Some(p_obj) = prop_val.as_object_mut() {
-                                        if let Some(pdesc) = p_obj.get("description").and_then(|v| v.as_str()) {
+                                    if let Some(p_obj) = prop_val.as_object_mut()
+                                        && let Some(pdesc) = p_obj.get("description").and_then(|v| v.as_str()) {
                                             p_obj.insert(
                                                 "description".to_string(),
                                                 Value::String(trim_schema_text(pdesc, PARAM_DESC_MAX_CHARS)),
                                             );
                                         }
-                                    }
                                 }
                             }
                         }
@@ -348,6 +355,7 @@
     use std::time::{Duration, Instant};
 
     const MCP_POOL_IDLE_TTL: Duration = Duration::from_secs(600);
+    const MAX_MCP_POOL_SLOTS: usize = 16;
 
     struct McpPoolEntry {
         client: McpClient,
@@ -381,6 +389,24 @@
     fn slot_for(ns: &str) -> Result<McpSlot, String> {
         let key = ns.to_ascii_lowercase();
         let mut map = pool().lock().map_err(|_| "MCP havuz kilidi bozuldu".to_string())?;
+        if !map.contains_key(&key) && map.len() >= MAX_MCP_POOL_SLOTS {
+            // Havuz 16 yuvayı aşarsa en eski boşta duran sıcak bağlantıyı tahliye et.
+            let mut oldest: Option<(String, Instant)> = None;
+            for (k, slot) in map.iter() {
+                if let Ok(guard) = slot.try_lock() {
+                    let ts = guard.as_ref().map(|e| e.last_used).unwrap_or_else(Instant::now);
+                    if oldest.as_ref().is_none_or(|(_, old_ts)| ts < *old_ts) {
+                        oldest = Some((k.clone(), ts));
+                    }
+                }
+            }
+            if let Some((evict_k, _)) = oldest
+                && let Some(evict_slot) = map.remove(&evict_k)
+                && let Ok(mut g) = evict_slot.try_lock()
+            {
+                *g = None;
+            }
+        }
         Ok(map
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(None)))
@@ -421,7 +447,9 @@
         }
 
         let res = {
-            let e = guard.as_mut().unwrap();
+            let Some(e) = guard.as_mut() else {
+                return Err(format!("'{ns}' MCP istemcisi başlatılamadı"));
+            };
             match op(&mut e.client) {
                 Ok(val) => Ok(val),
                 Err(err) if !err.starts_with("HATA:") && !e.is_alive() => {
@@ -436,7 +464,11 @@
                         last_used: now,
                         call_count: 0,
                     });
-                    op(&mut guard.as_mut().unwrap().client)
+                    if let Some(restarted) = guard.as_mut() {
+                        op(&mut restarted.client)
+                    } else {
+                        Err(format!("'{ns}' MCP istemcisi yeniden başlatılamadı"))
+                    }
                 }
                 Err(err) => Err(err),
             }
@@ -472,6 +504,20 @@
     }
 
     /// Havuzdaki tüm sıcak MCP bağlantılarının durumunu döndürür.
+    pub fn reset_all_pooled_clients() {
+        let slots: Vec<McpSlot> = {
+            let Ok(mut map) = pool().lock() else {
+                return;
+            };
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for slot in slots {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+    }
+
     pub fn pool_status() -> Vec<Value> {
         let slots: Vec<McpSlot> = {
             let Ok(map) = pool().lock() else {
@@ -526,11 +572,10 @@
         };
         let mut closed = 0usize;
         for slot in targets {
-            if let Ok(mut guard) = slot.lock() {
-                if guard.take().is_some() {
+            if let Ok(mut guard) = slot.lock()
+                && guard.take().is_some() {
                     closed += 1;
                 }
-            }
         }
         closed
     }

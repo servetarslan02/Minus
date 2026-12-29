@@ -34,7 +34,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
     loadModels, selectModelForEdit, saveModelConfig, saveIniRaw, svcAction,
     loadConfig, saveConfig, loadTools, runTool, fetchSelectedToolSchema,
-    saveMcp, deleteMcp, bulkDeleteMcps,
+    saveMcp, toggleMcpEnabled, deleteMcp, bulkDeleteMcps,
   } = core;
   const {
     skills, selectedSkill, setSelectedSkill, skillContent, setSkillContent,
@@ -49,7 +49,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     hooks, hookName, hookContent,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
     loadMemory, addMemory, delMemory, bulkDeleteMems, backupMemory, pruneMemory,
-    loadNotes, openNote, saveNote, loadTodos, addTodo, toggleTodo,
+    loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, loadHooks, openHook, runPs, runQuickAction,
   } = kn;
   const prefetchedRef = useRef(false);
@@ -358,6 +358,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       mcpForm={mcpForm}
                       setMcpForm={setMcpForm}
                       saveMcp={saveMcp}
+                      toggleMcpEnabled={toggleMcpEnabled}
                       deleteMcp={deleteMcp}
                       bulkDeleteMcps={bulkDeleteMcps}
                       isBusy={isBusy}
@@ -378,6 +379,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       newSkillForm={newSkillForm}
                       setNewSkillForm={setNewSkillForm}
                       createSkill={createSkill}
+                      confirmAction={core.confirmAction}
                       saveSkill={saveSkill}
                       deleteSkill={deleteSkill}
                       bulkDeleteSkills={bulkDeleteSkills}
@@ -416,6 +418,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       setNoteContent={setNoteContent}
                       openNote={openNote}
                       saveNote={saveNote}
+                      deleteNote={deleteNote}
                       todosData={todosData}
                       newTodoText={newTodoText}
                       setNewTodoText={setNewTodoText}

@@ -82,7 +82,7 @@ export default function TodoDock({ todos = [], streaming = false, hidden = false
                 ? activeStep.aciklama
                 : "Ajan Planı"}
           </span>
-          <span className="text-[9.5px] font-mono tabular px-1.5 py-0.2 rounded-full bg-white/[0.07] text-[var(--text-secondary)]/85 shrink-0">
+          <span className="text-[9.5px] font-mono tabular px-1.5 py-0.5 rounded-full bg-[var(--bg-hover)] text-[var(--text-secondary)] shrink-0">
             {doneCount}/{total}
           </span>
         </div>
@@ -92,7 +92,7 @@ export default function TodoDock({ todos = [], streaming = false, hidden = false
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
-            className="w-5 h-5 rounded-md hover:bg-white/[0.08] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+            className="w-5 h-5 rounded-md hover:bg-[var(--bg-hover)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
             title={collapsed ? "Genişlet" : "Daralt"}
           >
             {collapsed ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
@@ -100,7 +100,7 @@ export default function TodoDock({ todos = [], streaming = false, hidden = false
           <button
             type="button"
             onClick={() => setVisible(false)}
-            className="w-5 h-5 rounded-md hover:bg-white/[0.08] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+            className="w-5 h-5 rounded-md hover:bg-[var(--bg-hover)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
             title="Gizle"
           >
             <X className="w-3 h-3" />
@@ -109,7 +109,7 @@ export default function TodoDock({ todos = [], streaming = false, hidden = false
       }
     >
       <div className="px-2.5 pt-1.5 pb-0.5">
-        <div className="w-full h-[3px] rounded-full bg-white/[0.07] overflow-hidden">
+        <div className="w-full h-[3px] rounded-full bg-[var(--bg-hover)] overflow-hidden">
           <div
             className="h-full rounded-full transition-all duration-300"
             style={{

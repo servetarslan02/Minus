@@ -67,7 +67,7 @@ export default function FileChangesDock({
           <span className="text-[11px] font-medium tracking-[-0.01em] text-[var(--text-primary)]/90 truncate">
             Değişim Günlüğü
           </span>
-          <span className="text-[9.5px] font-mono tabular px-1.5 py-0.2 rounded-full bg-white/[0.07] text-[var(--text-secondary)]/85 shrink-0">
+          <span className="text-[9.5px] font-mono tabular px-1.5 py-0.5 rounded-full bg-[var(--bg-hover)] text-[var(--text-secondary)] shrink-0">
             {files.length}
           </span>
           {streaming && (
@@ -83,7 +83,7 @@ export default function FileChangesDock({
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
-            className="w-5 h-5 rounded-md hover:bg-white/[0.08] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+            className="w-5 h-5 rounded-md hover:bg-[var(--bg-hover)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
             title={collapsed ? "Genişlet" : "Daralt"}
           >
             {collapsed ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
@@ -93,7 +93,7 @@ export default function FileChangesDock({
             onClick={() => onAcceptOrDismiss(totalMutations, signature)}
             data-testid="turn-dismiss-btn"
             title="Kapat (yalnızca yeni değişiklikleri göster)"
-            className="w-5 h-5 rounded-md hover:bg-white/[0.08] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
+            className="w-5 h-5 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
           >
             <X className="w-3 h-3" />
           </button>
@@ -115,7 +115,7 @@ export default function FileChangesDock({
                       ? "bg-[var(--info-soft)]/80 text-[var(--info-text)]"
                       : isReverted
                       ? "bg-[var(--success-soft)]/50 text-[var(--success-text)]/80 line-through"
-                      : "hover:bg-white/[0.06] text-[var(--text-primary)]/85"
+                      : "hover:bg-[var(--bg-hover)] text-[var(--text-primary)]/85"
                   }`}
                 >
                   <button

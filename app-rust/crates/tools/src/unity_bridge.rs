@@ -64,12 +64,9 @@ use std::path::Path;
             .timeout(Duration::from_secs(3))
             .send()
             .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(tools) = val.get("result").and_then(|r| r.get("tools")) {
+            && let Ok(val) = resp.json::<Value>().await
+                && let Some(tools) = val.get("result").and_then(|r| r.get("tools")) {
                     return tools.clone();
                 }
-            }
-        }
         load_unity_tools(root, data_dir)
     }

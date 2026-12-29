@@ -58,8 +58,8 @@ pub(super) async fn api_list_sessions(
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
                     let mut usage_updated_ms: i64 = 0;
-                    if let Some(raw) = last_usage_raw {
-                        if let Ok(lu) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(raw) = last_usage_raw
+                        && let Ok(lu) = serde_json::from_str::<Value>(&raw) {
                             if ctx_len == 0 {
                                 ctx_len = lu
                                     .get("context_length")
@@ -72,7 +72,6 @@ pub(super) async fn api_list_sessions(
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0);
                         }
-                    }
 
                     let metrics_updated_ms = metrics_map
                         .get(&id)
@@ -251,11 +250,10 @@ pub(super) fn strip_heavy_base64_for_ui(val: &mut Value) {
                 strip_heavy_base64_for_ui(item);
             }
         }
-        Value::String(s) => {
-            if s.len() > 16_384 && (s.starts_with("data:image/") || s.contains(";base64,")) {
+        Value::String(s)
+            if s.len() > 16_384 && (s.starts_with("data:image/") || s.contains(";base64,")) => {
                 *s = "[Görsel]".to_string();
             }
-        }
         _ => {}
     }
 }
@@ -308,8 +306,8 @@ pub(super) async fn api_get_session(
                 let mut items = Vec::new();
                 if let Ok(mut stmt) = conn.prepare(
                     "SELECT id, position, item_type, agent_name, message_json, summary_text, model, usage_json FROM session_items WHERE session_id = ?1 ORDER BY position DESC LIMIT ?2",
-                ) {
-                    if let Ok(rows) = stmt.query_map(params![sid, limit], |r| {
+                )
+                    && let Ok(rows) = stmt.query_map(params![sid, limit], |r| {
                         let msg_raw: Option<String> = r.get(4)?;
                         let usage_raw: Option<String> = r.get(7)?;
                         let mut msg = msg_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
@@ -335,7 +333,6 @@ pub(super) async fn api_get_session(
                             items.push(row);
                         }
                     }
-                }
                 items.reverse();
                 let m_entry = metrics_map.get(&sid);
                 let turns = m_entry
@@ -375,7 +372,14 @@ pub(super) async fn api_session_checkpoint(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
 ) -> Json<Value> {
-    let ckpt = GenerationRunStore::new(&state.paths.data_dir).load_latest_checkpoint(&sid);
+    let data_dir = state.paths.data_dir.clone();
+    let sid_c = sid.clone();
+    let ckpt = tokio::task::spawn_blocking(move || {
+        GenerationRunStore::new(&data_dir).load_latest_checkpoint(&sid_c)
+    })
+    .await
+    .ok()
+    .flatten();
     Json(json!({
         "ok": true,
         "session_id": sid,
@@ -490,11 +494,10 @@ pub(super) fn remove_session_sandbox_dir(root: &Path, sid: &str) -> Result<bool,
         return Err("Oturum yolu bir klasör değil.".to_string());
     }
     let parent = root.join("calismalar").join("sohbetler");
-    if let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(&parent), fs::canonicalize(&dir)) {
-        if !canon_dir.starts_with(&canon_parent) || canon_dir == canon_parent {
+    if let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(&parent), fs::canonicalize(&dir))
+        && (!canon_dir.starts_with(&canon_parent) || canon_dir == canon_parent) {
             return Err("Oturum klasörü sandbox dışına işaret ediyor; silme engellendi.".to_string());
         }
-    }
     clear_readonly_recursive(&dir);
     fs::remove_dir_all(&dir).map_err(|e| format!("Oturum klasörü silinemedi: {e}"))?;
     if dir.exists() {
@@ -534,17 +537,51 @@ pub(super) async fn api_delete_session(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
-    // Aktif akış varsa hemen iptal et ki arka plan görevi silinen oturumu yeniden oluşturmasın.
-    if let Some(job) = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned() {
+) -> Response {
+    if is_session_compacting(&sid) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
+        )
+            .into_response();
+    }
+    // Aktif akış varsa hemen iptal et ve kapanmasını bekle ki arka plan görevi silinen oturumu yeniden oluşturmasın.
+    let active_job = state
+        .active_streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&sid)
+        .cloned();
+    if let Some(job) = active_job {
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+            loop {
+                let notified = job.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if job.inner.lock().unwrap_or_else(|e| e.into_inner()).done {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
     }
-    chat::invalidate_session_prefix_cache(&sid);
     let delete_files = q
         .get("delete_files")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    // Önce DB'den sil, sonra metrics/prefix/recall temizle (yarış halinde oturum dirilmesini engeller).
+    if state.paths.session_db.exists() {
+        let _ = with_db_write(&state.paths.session_db, |conn| {
+            conn.execute("DELETE FROM session_items WHERE session_id = ?1", params![sid])?;
+            conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+            Ok(())
+        });
+    }
+    chat::invalidate_session_prefix_cache(&sid);
+    let _ = crate::server::bg_jobs::take_pending_bg_recalls(&sid);
     {
         let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = load_web_metrics(&state.paths.web_metrics_json);
@@ -559,13 +596,6 @@ pub(super) async fn api_delete_session(
             .timeout(Duration::from_secs(5))
             .send()
             .await;
-    }
-    if state.paths.session_db.exists() {
-        let _ = with_db_write(&state.paths.session_db, |conn| {
-            let _ = conn.execute("DELETE FROM session_items WHERE session_id = ?1", params![sid]);
-            let _ = conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid]);
-            Ok(())
-        });
     }
     cleanup_session_generation_runs(&state.paths.data_dir, &sid);
     // Oturuma ait yapılacaklar dosyası varsa temizle (genel todos.json'a dokunma).
@@ -603,7 +633,7 @@ pub(super) async fn api_delete_session(
     if let Some(err) = delete_files_error {
         payload["delete_files_error"] = Value::String(err);
     }
-    Json(payload)
+    Json(payload).into_response()
 }
 
 fn row_role_and_user_visible(mjson: Option<&str>) -> (String, bool) {
@@ -713,12 +743,11 @@ fn count_ui_assistant_turns(rows: &[ForkRow]) -> usize {
         let (role, visible) = row_role_and_user_visible(mjson.as_deref());
         match role.as_str() {
             "user" if visible => in_assistant_turn = false,
-            "assistant" => {
-                if !in_assistant_turn {
+            "assistant"
+                if !in_assistant_turn => {
                     count += 1;
                     in_assistant_turn = true;
                 }
-            }
             _ => {}
         }
     }
@@ -779,7 +808,8 @@ fn fork_session_in_db(
             let mut stmt = tx.prepare(
                 "SELECT item_type, message_json, summary_text, agent_name, model, usage_json, position FROM session_items WHERE session_id = ?1 ORDER BY position ASC, id ASC",
             )?;
-            let mapped = stmt
+            
+            stmt
                 .query_map(params![clean_sid], |r| {
                     Ok((
                         r.get(0)?,
@@ -792,8 +822,7 @@ fn fork_session_in_db(
                     ))
                 })?
                 .flatten()
-                .collect();
-            mapped
+                .collect()
         };
 
         let take_count = compute_fork_cutoff(&rows, up_to_index, up_to_position);
@@ -829,6 +858,13 @@ pub(super) async fn api_fork_session(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if is_session_compacting(&sid) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
+        )
+            .into_response();
+    }
     let up_to_index = body.get("up_to_index").and_then(|v| v.as_i64()).unwrap_or(-1);
     let up_to_position = body.get("up_to_position").and_then(|v| v.as_i64());
     static FORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -862,6 +898,12 @@ pub(super) async fn api_fork_session(
                     let mut forked = json!({
                         "updated_at_ms": now_ms(),
                     });
+                    if let Some(cal) = src_metrics.get("calibration_ratio").and_then(|v| v.as_f64())
+                        && cal.is_finite()
+                        && cal > 0.2
+                    {
+                        forked["calibration_ratio"] = json!(cal);
+                    }
                     if let Some(turns) = src_metrics.get("turns").and_then(|v| v.as_array()) {
                         let sliced: Vec<Value> = turns.iter().take(assistant_turns).cloned().collect();
                         if !sliced.is_empty() {

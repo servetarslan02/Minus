@@ -27,6 +27,30 @@ static BG_RECALLS: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new
 static BG_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 static BG_RECALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[allow(dead_code)]
+pub(super) fn clear_pending_bg_recalls(sid: &str) {
+    if sid.is_empty() {
+        return;
+    }
+    if let Some(m) = BG_RECALLS.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(sid);
+    }
+}
+
+pub(super) fn kill_all_bg_jobs() {
+    if let Some(m) = BG_JOBS.get() {
+        let jobs: Vec<Arc<BgJob>> = m.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for job in jobs {
+            if let Ok(mut cg) = job.child.lock()
+                && let Some(mut ch) = cg.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+        }
+    }
+}
+
 pub(super) fn bg_telemetry_snapshot() -> (usize, u64, Vec<Value>) {
     let jobs: Vec<Arc<BgJob>> = jobs_map()
         .lock()
@@ -122,8 +146,8 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, job: Arc<BgJob>, i
 
 fn refresh_job_status(job: &BgJob) {
     let mut child_guard = job.child.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(child) = child_guard.as_mut() {
-        if let Ok(Some(exit_status)) = child.try_wait() {
+    if let Some(child) = child_guard.as_mut()
+        && let Ok(Some(exit_status)) = child.try_wait() {
             let code = exit_status.code();
             *job.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
             *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
@@ -137,7 +161,6 @@ fn refresh_job_status(job: &BgJob) {
             }
             *child_guard = None;
         }
-    }
 }
 
 fn tail_utf8_chars(s: &str, max_chars: usize) -> String {
@@ -175,6 +198,7 @@ fn prune_finished_jobs(map: &mut HashMap<String, Arc<BgJob>>) {
 fn spawn_completion_watcher(job: Arc<BgJob>, state_opt: Option<Arc<AppState>>) {
     let Some(sid) = job.session_id.clone() else { return };
     let Some(state) = state_opt else { return };
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
         loop {
             refresh_job_status(&job);
@@ -205,31 +229,42 @@ fn spawn_completion_watcher(job: Arc<BgJob>, state_opt: Option<Arc<AppState>>) {
                     job.id, st, exit_code, elapsed_ms, job.command, tail
                 );
 
-                let is_streaming_now = state
-                    .active_streams
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&sid)
-                    .map(|j| j.inner.lock().map(|g| !g.done).unwrap_or(false))
-                    .unwrap_or(false);
+                // Atomik kilit sırası (active_streams -> BG_RECALLS) ile kayıp recall yarışını önle.
+                let pushed_to_active = {
+                    let streams = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
+                    let is_streaming_now = streams
+                        .get(&sid)
+                        .map(|j| j.inner.lock().map(|g| !g.done).unwrap_or(false))
+                        .unwrap_or(false);
+                    if is_streaming_now {
+                        let mut rmap = recalls_map().lock().unwrap_or_else(|e| e.into_inner());
+                        rmap.entry(sid.clone()).or_default().push(recall_msg.clone());
+                        BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                };
 
-                if is_streaming_now {
-                    let mut rmap = recalls_map().lock().unwrap_or_else(|e| e.into_inner());
-                    rmap.entry(sid).or_default().push(recall_msg);
+                if !pushed_to_active {
+                    // Silinmiş oturuma recall gönderip hayalet oturum oluşturma.
+                    if !session_exists_in_db(&state.paths.session_db, &sid) {
+                        return;
+                    }
                     BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let url = format!(
-                        "http://127.0.0.1:{}/api/sessions/{}/send",
-                        state.paths.web_port, sid
-                    );
+                    let port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
+                    let url = format!("http://127.0.0.1:{port}/api/sessions/{sid}/send");
                     let http = state.http.clone();
                     let payload = json!({
                         "content": recall_msg,
                         "web_enabled": false,
                         "reasoning_effort": "low"
                     });
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    if let Some(ref handle) = rt_handle {
+                        handle.spawn(async move {
+                            let _ = http.post(&url).json(&payload).send().await;
+                        });
+                    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
                             let _ = http.post(&url).json(&payload).send().await;
                         });
@@ -328,12 +363,36 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
             if let Err(reason) = state.supervisor.check_shell_command(cmd_str) {
                 return Some(json!({ "ok": false, "error": format!("Güvenlik engeli: {reason}") }).to_string());
             }
+            const MAX_CONCURRENT_BG_JOBS: usize = 8;
+            {
+                let running_cnt = jobs_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|j| {
+                        refresh_job_status(j);
+                        *j.status.lock().unwrap_or_else(|e| e.into_inner()) == "running"
+                    })
+                    .count();
+                if running_cnt >= MAX_CONCURRENT_BG_JOBS {
+                    return Some(
+                        json!({
+                            "ok": false,
+                            "error": format!("Eşzamanlı arka plan işi sınırına ({MAX_CONCURRENT_BG_JOBS}) ulaşıldı; önce bitenleri bekleyin veya stop_background_job ile durdurun.")
+                        })
+                        .to_string(),
+                    );
+                }
+            }
             let cwd = args
                 .get("cwd")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| state.paths.root.clone());
+            if is_protected_windows_path(&cwd) {
+                return Some(json!({ "ok": false, "error": "Güvenlik engeli: korumalı sistem dizininde arka plan işi başlatılamaz." }).to_string());
+            }
 
             let full_cmd = format!(
                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd_str}"
@@ -355,6 +414,7 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
 
             match cmd.spawn() {
                 Ok(mut child) => {
+                    let _ = minus_core::assign_child_to_global_job(&child);
                     let pid = child.id();
                     let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
                     let job_id = format!("job_{seq}");
@@ -545,6 +605,7 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
                     .creation_flags(0x0800_0000);
                 let _ = tk.spawn();
             }
+            *job.recall_notified.lock().unwrap_or_else(|e| e.into_inner()) = true;
             *job.status.lock().unwrap_or_else(|e| e.into_inner()) = "killed".to_string();
             *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
 

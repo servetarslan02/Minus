@@ -18,14 +18,14 @@ pub use browser_live::{
     record_live_browser_action,
 };
 pub use library_queue::{
-    api_characters_list, api_characters_upsert, api_library_add, api_library_list,
-    api_queue_delete, api_queue_enqueue, api_queue_list, api_queue_pop,
-    api_rag_archive_sessions, api_rag_ingest_file,
+    api_characters_delete, api_characters_list, api_characters_upsert, api_library_add,
+    api_library_delete, api_library_list, api_queue_delete, api_queue_enqueue, api_queue_list,
+    api_queue_pop, api_rag_archive_sessions, api_rag_ingest_file,
 };
 pub use memory_graph::{
     api_memory_auto_extract_config_get, api_memory_auto_extract_config_post, api_memory_graph_add,
     api_memory_graph_delete, api_memory_graph_list, spawn_background_memory_extraction,
-    spawn_memory_embedding_for_id,
+    spawn_background_memory_extraction_scoped, spawn_memory_embedding_for_id,
 };
 pub use research_battle::{
     api_battle_compare, api_mcp_import, api_research_run, api_youtube_transcript,

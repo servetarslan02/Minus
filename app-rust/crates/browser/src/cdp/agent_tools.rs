@@ -29,7 +29,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             if url.is_empty() {
                 return Err("url gerekli".into());
             }
-            crate::WebAccessPolicy::default().check_url(url)?;
+            crate::WebAccessPolicy::for_public_web().check_url(url)?;
             let nav_res = cdp_dispatch_action(ws_url, "navigate", &json!({ "url": url }))?;
             let _ = eval_js("window.__minusWaitIdle ? window.__minusWaitIdle(240, 2000) : true");
             Ok(nav_res)
@@ -309,7 +309,11 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 let _ = eval_js("document.querySelectorAll('.__jarvis-som-badge').forEach(e => e.remove())");
             }
             let res = shot?;
-            let b64 = res.pointer("/result/data").and_then(|v| v.as_str()).unwrap_or("");
+            let b64 = res
+                .get("data")
+                .or_else(|| res.pointer("/result/data"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if b64.is_empty() {
                 return Err("Ekran görüntüsü alınamadı".into());
             }

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { api } from "../api.js";
 
 export function useVoiceMic({
@@ -7,6 +7,9 @@ export function useVoiceMic({
   streamingRef, inputTextRef, inputRef, sendMessageRef,
   sendMessage, enqueuePrompt, toast,
 }) {
+  const mountedRef = useRef(true);
+  const startGenRef = useRef(0);
+  const discardOnStopRef = useRef(false);
   const blobToWavBase64 = async (blob) => {
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -102,6 +105,7 @@ export function useVoiceMic({
 
   const toggleMic = async () => {
     if (listening) {
+      startGenRef.current += 1;
       cleanupVad();
       try {
         if (mediaRecRef.current && mediaRecRef.current.state !== "inactive") {
@@ -125,6 +129,8 @@ export function useVoiceMic({
       }
     } catch {}
 
+    const myGen = ++startGenRef.current;
+    discardOnStopRef.current = false;
     let stream = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
@@ -134,6 +140,10 @@ export function useVoiceMic({
           autoGainControl: true,
         },
       });
+      if (!mountedRef.current || startGenRef.current !== myGen) {
+        stream?.getTracks?.().forEach((tr) => tr.stop());
+        return;
+      }
       const chunks = [];
       const mr = new MediaRecorder(stream);
       mediaRecRef.current = mr;
@@ -142,8 +152,12 @@ export function useVoiceMic({
       };
       mr.onstop = async () => {
         cleanupVad();
+        stream?.getTracks?.().forEach((tr) => tr.stop());
+        if (!mountedRef.current || discardOnStopRef.current) {
+          discardOnStopRef.current = false;
+          return;
+        }
         setListening(false);
-        stream.getTracks().forEach((tr) => tr.stop());
         if (chunks.length === 0) return;
         const blob = new Blob(chunks, { type: mr.mimeType || "audio/webm" });
         toast("Ses yazıya çevriliyor…", "info");
@@ -186,6 +200,9 @@ export function useVoiceMic({
         const AC = window.AudioContext || window.webkitAudioContext;
         if (AC) {
           const ac = new AC();
+          if (ac.state === "suspended") {
+            ac.resume?.().catch(() => {});
+          }
           vadAudioCtxRef.current = ac;
           const src = ac.createMediaStreamSource(stream);
           const analyser = ac.createAnalyser();
@@ -248,7 +265,11 @@ export function useVoiceMic({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      startGenRef.current += 1;
+      discardOnStopRef.current = true;
       cleanupVad();
       try {
         if (mediaRecRef.current && mediaRecRef.current.state === "recording") {

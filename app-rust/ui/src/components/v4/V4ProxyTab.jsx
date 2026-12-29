@@ -220,7 +220,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
                 <Activity className="w-4 h-4 text-[var(--info-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Canlı API İzleyici & Önbellek Telemetrisi
+                Canlı Bağlantı İzleyici ve Önbellek
               </h3>
             </div>
             <Button
@@ -241,7 +241,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
               <div className="text-sm font-mono font-semibold mt-0.5 tabular">{stats.total_turns ?? 0}</div>
             </div>
             <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Cache Hit</div>
+              <div className="text-[10.5px] text-[var(--text-muted)]">Önbellekten</div>
               <div className="text-sm font-mono font-semibold text-[var(--success-text)] mt-0.5 tabular">
                 %{Math.round(stats.avg_cache_hit_pct || 0)}
               </div>
@@ -261,7 +261,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] overflow-hidden">
             {monitor.length === 0 ? (
               <div className="p-4 text-center text-[11px] text-[var(--text-muted)]">
-                Henüz dış /v1 proxy çağrısı kaydedilmedi.
+                Henüz dış programlardan gelen istek kaydedilmedi.
               </div>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)] max-h-52 overflow-y-auto">
@@ -281,7 +281,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
                         <span>{tok} tok</span>
                         {e.id && (
                           <Button size="xs" variant="ghost" onClick={() => inspectReplay(e.id)} className="!h-7 !rounded-lg">
-                            Yük
+                            İncele
                           </Button>
                         )}
                       </div>
@@ -294,7 +294,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
           {replayView && (
             <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] space-y-2">
               <div className="flex items-center justify-between text-[10.5px] font-mono">
-                <span className="text-[var(--accent-text)] truncate">Replay: {replayView.id}</span>
+                <span className="text-[var(--accent-text)] truncate">Kayıt: {replayView.id}</span>
                 <Button size="xs" variant="ghost" onClick={() => setReplayView(null)} className="!h-7 !rounded-lg">
                   Kapat
                 </Button>
@@ -302,7 +302,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
               <VsCodeOutputBox
                 text={replayView.error ? replayView.error : JSON.stringify(replayView.payload, null, 2)}
                 language={replayView.error ? "terminal" : "json"}
-                label={replayView.error ? "Hata" : "JSON Yük"}
+                label={replayView.error ? "Hata" : "İstek İçeriği"}
                 maxHeightClass="max-h-48"
               />
             </div>
@@ -316,11 +316,11 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
                 <Shield className="w-4 h-4 text-[var(--warning-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Uzaktan Erişim & Tünel
+                Uzaktan Erişim ve Tünel
               </h3>
             </div>
             <Badge tone={remote?.enabled ? "success" : "neutral"} className="shrink-0">
-              {remote?.enabled ? "Bearer Korumalı" : "Sadece Yerel"}
+              {remote?.enabled ? "Anahtar Korumalı" : "Sadece Yerel"}
             </Badge>
           </div>
 
@@ -329,12 +329,12 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
               <div className="min-w-0">
                 <div className="text-[11.5px] font-medium">API Anahtarı Doğrulaması</div>
                 <div className="text-[10px] text-[var(--text-muted)]">
-                  Dış erişimde Bearer token zorunluluğu
+                  Dışarıdan bağlantıda erişim anahtarı sorulur
                 </div>
               </div>
               <Button
                 size="xs"
-                variant={remote?.enabled ? "danger" : "primary"}
+                variant={remote?.enabled ? "danger" : "accentSoft"}
                 disabled={busy.remote}
                 onClick={() => updateRemote({ enabled: !remote?.enabled })}
                 className="!h-8 !rounded-xl shrink-0"
@@ -347,7 +347,13 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
               <div className="min-w-0">
                 <div className="text-[11.5px] font-medium">Yerel Ağ (LAN) Dinleme</div>
                 <div className="text-[10px] text-[var(--text-muted)]">
-                  {remote?.bind_lan ? "0.0.0.0 açık" : "127.0.0.1 yerel"}
+                  {remote?.bind_lan
+                    ? remote?.restart_required
+                      ? "0.0.0.0 ayarlı · yeniden başlatma gerekir"
+                      : "0.0.0.0 aktif"
+                    : remote?.restart_required
+                    ? "127.0.0.1 ayarlı · yeniden başlatma gerekir"
+                    : "127.0.0.1 yerel"}
                 </div>
               </div>
               <Button
@@ -363,7 +369,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
 
             <div className="space-y-1.5">
               <FieldLabel right={remote?.key_count ? `${remote.key_count} kayıtlı` : undefined}>
-                Bearer API Anahtarı
+                Erişim Anahtarı (API Key)
               </FieldLabel>
               <div className="flex items-center gap-2">
                 <input
@@ -403,7 +409,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11.5px] font-medium flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-[var(--info-text)]" />
-                  Cloudflare Quick Tunnel
+                  Cloudflare Hızlı Tünel
                 </span>
                 <Button
                   size="xs"

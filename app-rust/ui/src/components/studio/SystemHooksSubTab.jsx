@@ -17,14 +17,14 @@ export default function SystemHooksSubTab({
               <Code2 className="w-4 h-4 text-[var(--accent-text)]" />
             </span>
             <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-              Kayıtlı Hook Dosyaları
+              Kayıtlı Kanca (Hook) Dosyaları
             </span>
           </div>
           <Badge tone="neutral" className="tabular">{hooks.length}</Badge>
         </div>
         <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-1">
           {hooks.length === 0 ? (
-            <EmptyState icon={Code2} title="Hook dosyası yok" />
+            <EmptyState icon={Code2} title="Kanca dosyası yok" />
           ) : (
             hooks.map((h) => {
               const active = hookName === h.name;
@@ -62,7 +62,7 @@ export default function SystemHooksSubTab({
       <div className="lg:col-span-8 flex flex-col min-h-0">
         <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2 shrink-0">
           <span className="font-mono text-xs font-semibold truncate text-[var(--text-primary)]">
-            {hookName || "Hook Önizleme"}
+            {hookName || "Kanca Önizleme"}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <Button
@@ -96,10 +96,10 @@ export default function SystemHooksSubTab({
             hookContent ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
           }`}
         >
-          {hookContent || "Sol taraftan incelemek istediğin hook dosyasını seç."}
+          {hookContent || "Sol taraftan incelemek istediğin kanca dosyasını seç."}
         </pre>
         <div className="h-9 px-4 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between text-[10.5px] font-mono text-[var(--text-muted)] shrink-0">
-          <span className="truncate">{hookName || "Seçili hook yok"}</span>
+          <span className="truncate">{hookName || "Seçili dosya yok"}</span>
           <span className="tabular">{countLines(hookContent)} satır</span>
         </div>
       </div>

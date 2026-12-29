@@ -64,22 +64,25 @@ pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
         }
         let content_start = start + "<tool_call>".len();
         let after = &text[content_start..];
-        let (snippet, advance) = if let Some(end_rel) = after.find("</tool_call>") {
-            (&after[..end_rel], content_start + end_rel + "</tool_call>".len())
-        } else {
-            let next_open = after.find("<tool_call>").unwrap_or(after.len());
-            (&after[..next_open], content_start + next_open)
+        let next_open = after.find("<tool_call>");
+        let end_rel = after.find("</tool_call>");
+        let (snippet, advance) = match (end_rel, next_open) {
+            (Some(e), Some(no)) if no < e => (&after[..no], content_start + no),
+            (Some(e), _) => (&after[..e], content_start + e + "</tool_call>".len()),
+            (None, Some(no)) => (&after[..no], content_start + no),
+            (None, None) => (after, content_start + after.len()),
         };
 
         if let Some(xml_call) = parse_xml_function_call(snippet) {
             out.push(xml_call);
-        } else if let Some(val) = repair_relaxed_json(snippet) {
-            if let Some(name) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                let args = match val.get("arguments").or_else(|| val.get("parameters")) {
+        } else if let Some(val) = repair_relaxed_json(snippet)
+            && let Some(name) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let raw_args = match val.get("arguments").or_else(|| val.get("parameters")) {
                     Some(Value::String(s)) => repair_relaxed_json(s).unwrap_or_else(|| json!({})),
                     Some(v) => v.clone(),
                     None => json!({}),
                 };
+                let args = if raw_args.is_object() { raw_args } else { json!({}) };
                 out.push(HealedToolCall {
                     name: name.to_string(),
                     arguments: args,
@@ -87,7 +90,6 @@ pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
                     format: "tool_call_tag",
                 });
             }
-        }
         search_from = advance.max(content_start);
     }
 
@@ -119,6 +121,7 @@ pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
 
     // 3) Gemma `call:tool_name{...}` formatı
     if out.is_empty() {
+        let bytes = text.as_bytes();
         let mut idx = 0usize;
         while let Some(rel) = text[idx..].find("call:") {
             let start = idx + rel;
@@ -126,26 +129,33 @@ pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
                 idx = start + 5;
                 continue;
             }
+            // Kelime sınırı kontrolü: `recall:`, `syscall:` gibi ifadeleri dışla.
+            if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                idx = start + 5;
+                continue;
+            }
             let after = &text[start + 5..];
             if let Some(brace) = after.find('{') {
-                let name = after[..brace].trim();
-                let valid_name = !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
-                if valid_name {
-                    if let Some(obj_str) = extract_first_balanced_object(&after[brace..]) {
-                        if let Some(args) = repair_relaxed_json(obj_str) {
-                            out.push(HealedToolCall {
-                                name: name.to_string(),
-                                arguments: args,
-                                healed: true,
-                                format: "gemma_call",
-                            });
-                            idx = start + 5 + brace + obj_str.len();
-                            continue;
-                        }
-                    }
+                let raw_name = &after[..brace];
+                if !raw_name.contains('\n') && !raw_name.contains('\r') {
+                    let name = raw_name.trim();
+                    let valid_name = !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+                    if valid_name
+                        && let Some(obj_str) = extract_first_balanced_object(&after[brace..])
+                            && let Some(args) = repair_relaxed_json(obj_str)
+                                && args.is_object() {
+                                    out.push(HealedToolCall {
+                                        name: name.to_string(),
+                                        arguments: args,
+                                        healed: true,
+                                        format: "gemma_call",
+                                    });
+                                    idx = start + 5 + brace + obj_str.len();
+                                    continue;
+                                }
                 }
             }
             idx = start + 5;
@@ -308,6 +318,26 @@ fn is_stateful_observe_call(name: &str, args: &Value) -> bool {
     }
 }
 
+fn canonical_rep_tool_name(name: &str) -> &str {
+    match name {
+        "dosya_oku" => "read_file",
+        "dosya_duzenle" => "edit_file",
+        "dosya_yaz" => "write_file",
+        "dosya_ara" => "search_files",
+        "dizin_listele" => "list_directory",
+        "tarayici_kontrol" => "browser_control",
+        "masaustu_kontrol" => "desktop_control",
+        "hafiza_ara" => "memory_search",
+        "hafiza_ekle" => "memory_add",
+        "arac_bul" => "find_tool",
+        "beceri_oku" => "read_skill",
+        "not_oku" => "note_read",
+        "not_yaz" => "note_write",
+        "todo_yonet" | "todo" => "manage_todos",
+        other => other,
+    }
+}
+
 impl RepetitionGuard {
     pub fn new(max_same_tool_calls: usize) -> Self {
         Self {
@@ -320,7 +350,8 @@ impl RepetitionGuard {
     }
 
     pub fn check_tool_call(&mut self, name: &str, args: &Value) -> Result<(), String> {
-        let sig = format!("{name}::{}", serde_json::to_string(args).unwrap_or_default());
+        let canon = canonical_rep_tool_name(name);
+        let sig = format!("{canon}::{}", serde_json::to_string(args).unwrap_or_default());
         if self.last_sig.as_deref() == Some(sig.as_str()) {
             self.consecutive_same += 1;
         } else {
@@ -435,7 +466,7 @@ mod tests {
         let mut g = RepetitionGuard::new(2);
         let a = json!({"path": "a.rs"});
         assert!(g.check_tool_call("dosya_oku", &a).is_ok());
-        assert!(g.check_tool_call("dosya_oku", &a).is_ok());
+        assert!(g.check_tool_call("read_file", &a).is_ok());
         assert!(g.check_tool_call("dosya_oku", &a).is_err());
 
         let loop_txt = "Bu cümle gereksiz yere kendini tekrar ediyor.\n".repeat(6);
@@ -471,5 +502,26 @@ mod tests {
         let (r2, c2) = sp.flush();
         assert_eq!(format!("{r1}{r2}"), "şğüöç");
         assert_eq!(format!("{c1}{c2}"), "Yanıt");
+    }
+
+    #[test]
+    fn module11_healing_regressions_unclosed_followed_by_closed_and_non_object_args() {
+        // P1-2 regresyon: ilk <tool_call> kapanmadan ikincisi gelirse ikisi de çıkarılmalı
+        let mixed = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.rs\"}}</tool_call>";
+        let calls = extract_healed_tool_calls(mixed);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments["path"], json!("a.rs"));
+        assert_eq!(calls[1].arguments["path"], json!("b.rs"));
+
+        // P0-3 regresyon: nesne-dışı arguments (array/null) daima {} nesnesine normalize edilmeli
+        let non_obj = "<tool_call>{\"name\":\"list_directory\",\"arguments\":[1,2,3]}</tool_call>";
+        let c = extract_healed_tool_calls(non_obj);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].arguments.is_object());
+
+        // P1-1 regresyon: büyük harfli ```JSON çiti ve ':' sonrası kırpılma onarılmalı
+        assert!(repair_relaxed_json("```JSON\n{\"a\": 1,}\n```").is_some());
+        let trunc_colon = repair_relaxed_json("{\"path\":").expect("':' sonrası null tamamlanmalı");
+        assert_eq!(trunc_colon["path"], Value::Null);
     }
 }

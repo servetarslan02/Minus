@@ -8,42 +8,113 @@ pub use stream::{extract_healed_tool_calls, RepetitionGuard, ThinkingStreamSplit
 use serde_json::{json, Value};
 
 
-/// Markdown kod blokları (``` ... ```) ve satır içi kod (`...`) aralıklarını çıkarır.
+/// Markdown kod blokları (CommonMark satır-başı ```` ``` ```` / `~~~`, 3+ uzunluk) ve
+/// çoklu backtick satır içi kod (`...`, ``...``) aralıklarını çıkarır.
 /// Bu aralıkların içindeki `<tool_call>` veya JSON parçaları asla gerçek araç çağrısı sayılmaz.
 pub fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut spans = Vec::new();
-    let mut i = 0;
+    let mut i = 0usize;
 
     while i < len {
-        // Üçlü backtick (```)
-        if i + 2 < len && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
-            let start = i;
-            i += 3;
-            while i < len {
-                if i + 2 < len && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
-                    i += 3;
-                    break;
-                }
-                i += 1;
+        // Satır başında (en fazla 3 boşluk girintili) fenced code block kontrolü: ```+ veya ~~~+
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start {
+            let mut indent = 0usize;
+            while i + indent < len && indent < 3 && bytes[i + indent] == b' ' {
+                indent += 1;
             }
-            spans.push((start, i));
-            continue;
+            let fstart = i + indent;
+            if fstart < len && (bytes[fstart] == b'`' || bytes[fstart] == b'~') {
+                let fchar = bytes[fstart];
+                let mut flen = 0usize;
+                while fstart + flen < len && bytes[fstart + flen] == fchar {
+                    flen += 1;
+                }
+                if flen >= 3 {
+                    // Info string'de backtick fence için backtick bulunamaz (CommonMark kuralı)
+                    let mut line_end = fstart + flen;
+                    let mut info_has_backtick = false;
+                    while line_end < len && bytes[line_end] != b'\n' {
+                        if fchar == b'`' && bytes[line_end] == b'`' {
+                            info_has_backtick = true;
+                        }
+                        line_end += 1;
+                    }
+                    if !info_has_backtick {
+                        let span_start = i;
+                        let mut cur = if line_end < len { line_end + 1 } else { len };
+                        let mut span_end = len;
+                        while cur < len {
+                            let mut c_indent = 0usize;
+                            while cur + c_indent < len && c_indent < 3 && bytes[cur + c_indent] == b' ' {
+                                c_indent += 1;
+                            }
+                            let cf = cur + c_indent;
+                            let mut cflen = 0usize;
+                            while cf + cflen < len && bytes[cf + cflen] == fchar {
+                                cflen += 1;
+                            }
+                            let mut next_nl = cf + cflen;
+                            let mut trailing_ws_only = true;
+                            while next_nl < len && bytes[next_nl] != b'\n' {
+                                if !matches!(bytes[next_nl], b' ' | b'\t' | b'\r') {
+                                    trailing_ws_only = false;
+                                }
+                                next_nl += 1;
+                            }
+                            let after_line = if next_nl < len { next_nl + 1 } else { len };
+                            if cflen >= flen && trailing_ws_only {
+                                span_end = after_line;
+                                break;
+                            }
+                            cur = after_line;
+                        }
+                        spans.push((span_start, span_end));
+                        i = span_end;
+                        continue;
+                    }
+                }
+            }
         }
-        // Tekli backtick (`...`)
+
+        // Satır içi çoklu/tekli backtick (`...`, ``...``, ```...```)
         if bytes[i] == b'`' {
             let start = i;
-            i += 1;
-            while i < len && bytes[i] != b'`' && bytes[i] != b'\n' {
-                i += 1;
+            let mut ticks = 0usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
             }
-            if i < len && bytes[i] == b'`' {
-                i += 1;
-                spans.push((start, i));
+            let mut j = i + ticks;
+            let mut closed = None;
+            while j < len {
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                if bytes[j] == b'`' {
+                    let mut close_ticks = 0usize;
+                    while j + close_ticks < len && bytes[j + close_ticks] == b'`' {
+                        close_ticks += 1;
+                    }
+                    if close_ticks == ticks {
+                        closed = Some(j + close_ticks);
+                        break;
+                    }
+                    j += close_ticks;
+                    continue;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                spans.push((start, end));
+                i = end;
+            } else {
+                i += ticks;
             }
             continue;
         }
+
         i += 1;
     }
     spans
@@ -59,10 +130,12 @@ pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
     if s.is_empty() {
         return None;
     }
-    if let Some(rest) = s.strip_prefix("```json") {
-        s = rest.trim().to_string();
-    } else if let Some(rest) = s.strip_prefix("```") {
-        s = rest.trim().to_string();
+    if s.starts_with("```") {
+        if let Some(nl) = s.find('\n') {
+            s = s[nl + 1..].trim().to_string();
+        } else {
+            s = s.trim_start_matches('`').trim().to_string();
+        }
     }
     if let Some(rest) = s.strip_suffix("```") {
         s = rest.trim().to_string();
@@ -72,8 +145,8 @@ pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
         return Some(v);
     }
 
-    // 1) Yorumları (// ve /* */) string dışında temizle
-    let no_comments = strip_json_comments(&s);
+    // 1) Yorumları (// ve /* */) string dışında temizle ve string içi ham kontrol karakterlerini kaçışla
+    let no_comments = escape_raw_control_chars_in_strings(&strip_json_comments(&s));
     if let Ok(v) = serde_json::from_str::<Value>(&no_comments) {
         return Some(v);
     }
@@ -100,6 +173,40 @@ pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
         }
     }
     None
+}
+
+fn escape_raw_control_chars_in_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in input.chars() {
+        if in_str {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                out.push(c);
+                escaped = true;
+            } else if c == '"' {
+                out.push(c);
+                in_str = false;
+            } else if c == '\n' {
+                out.push_str("\\n");
+            } else if c == '\r' {
+                out.push_str("\\r");
+            } else if c == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(c);
+            }
+        } else {
+            if c == '"' {
+                in_str = true;
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn strip_json_comments(input: &str) -> String {
@@ -276,11 +383,10 @@ fn auto_close_brackets(input: &str) -> String {
             '"' => in_str = true,
             '{' => stack.push('}'),
             '[' => stack.push(']'),
-            '}' | ']' => {
-                if stack.last() == Some(&c) {
+            '}' | ']'
+                if stack.last() == Some(&c) => {
                     stack.pop();
                 }
-            }
             _ => {}
         }
     }
@@ -290,6 +396,8 @@ fn auto_close_brackets(input: &str) -> String {
             out.push('\\');
         }
         out.push('"');
+    } else if out.trim_end().ends_with(':') {
+        out.push_str(" null");
     }
     while let Some(close) = stack.pop() {
         out.push(close);
@@ -338,16 +446,23 @@ pub struct HealedToolCall {
 }
 
 /// Native `delta.tool_calls` argüman dizesini onarır (boşsa `{}`, bozuksa `repair_relaxed_json`).
+/// Yalnızca JSON nesnesi (`Value::Object`) kabul edilir; primitif/dizi HTTP 400'e yol açacağı için reddedilir.
 pub fn heal_tool_arguments(raw: &str) -> Result<(Value, bool), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok((json!({}), false));
     }
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return Ok((v, false));
+        if v.is_object() {
+            return Ok((v, false));
+        }
+        return Err("JSON argümanları bir nesne (object) olmalıdır".to_string());
     }
     if let Some(v) = repair_relaxed_json(trimmed) {
-        return Ok((v, true));
+        if v.is_object() {
+            return Ok((v, true));
+        }
+        return Err("Onarılan JSON argümanları bir nesne (object) olmalıdır".to_string());
     }
     let preview: String = trimmed.chars().take(200).collect();
     Err(format!("JSON onarılamadı: {preview}"))

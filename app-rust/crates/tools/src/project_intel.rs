@@ -46,11 +46,10 @@ fn matches_gitignore(name: &str, rel_path: &str, rules: &[String]) -> bool {
                 return true;
             }
         } else if let Some((dir_part, pat_part)) = rule.split_once("/*") {
-            if let Some(parent) = rel_path.rsplit_once('/').map(|(p, _)| p) {
-                if parent == dir_part && name.ends_with(pat_part) {
+            if let Some(parent) = rel_path.rsplit_once('/').map(|(p, _)| p)
+                && parent == dir_part && name.ends_with(pat_part) {
                     return true;
                 }
-            }
         } else if rule.contains('/') {
             if rel_path == rule || rel_path.starts_with(&format!("{rule}/")) {
                 return true;
@@ -62,18 +61,23 @@ fn matches_gitignore(name: &str, rel_path: &str, rules: &[String]) -> bool {
     false
 }
 
+#[derive(Default)]
+struct ProjectWalkState {
+    ext_counts: BTreeMap<String, usize>,
+    top_dirs: Vec<String>,
+    manifests: Vec<String>,
+    total_files: usize,
+    skipped_gitignore: usize,
+}
+
 fn walk_project_stats(
     root: &Path,
     dir: &Path,
     depth: usize,
     rules: &[String],
-    ext_counts: &mut BTreeMap<String, usize>,
-    top_dirs: &mut Vec<String>,
-    manifests: &mut Vec<String>,
-    total_files: &mut usize,
-    skipped_gitignore: &mut usize,
+    state: &mut ProjectWalkState,
 ) {
-    if depth > 6 || *total_files >= 4000 {
+    if depth > 6 || state.total_files >= 4000 {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -85,51 +89,46 @@ fn walk_project_stats(
             continue;
         }
         let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let rel = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| name.clone());
         if matches_gitignore(&name, &rel, rules) {
-            *skipped_gitignore += 1;
+            state.skipped_gitignore += 1;
             continue;
         }
-        if path.is_dir() {
+        if meta.is_dir() {
             if SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 continue;
             }
             if depth == 0 {
-                top_dirs.push(name);
+                state.top_dirs.push(name);
             }
-            walk_project_stats(
-                root,
-                &path,
-                depth + 1,
-                rules,
-                ext_counts,
-                top_dirs,
-                manifests,
-                total_files,
-                skipped_gitignore,
-            );
-        } else if path.is_file() {
-            *total_files += 1;
+            walk_project_stats(root, &path, depth + 1, rules, state);
+        } else if meta.is_file() {
+            state.total_files += 1;
             let low = name.to_ascii_lowercase();
-            if matches!(
+            if (matches!(
                 low.as_str(),
                 "cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "requirements.txt"
             ) || low.ends_with(".csproj")
-                || low.ends_with(".sln")
+                || low.ends_with(".sln"))
+                && state.manifests.len() < 20
             {
-                if manifests.len() < 20 {
-                    manifests.push(path.to_string_lossy().to_string());
-                }
+                state.manifests.push(path.to_string_lossy().to_string());
             }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("other")
                 .to_ascii_lowercase();
-            *ext_counts.entry(ext).or_insert(0) += 1;
+            *state.ext_counts.entry(ext).or_insert(0) += 1;
         }
     }
 }
@@ -140,22 +139,15 @@ pub fn analyze_project(root: &Path) -> Value {
         return json!({ "ok": false, "error": format!("Klasör bulunamadı: {}", root.display()) });
     }
     let rules = load_gitignore_rules(root);
-    let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut top_dirs: Vec<String> = Vec::new();
-    let mut manifests: Vec<String> = Vec::new();
-    let mut total_files: usize = 0;
-    let mut skipped_gitignore: usize = 0;
-    walk_project_stats(
-        root,
-        root,
-        0,
-        &rules,
-        &mut ext_counts,
-        &mut top_dirs,
-        &mut manifests,
-        &mut total_files,
-        &mut skipped_gitignore,
-    );
+    let mut state = ProjectWalkState::default();
+    walk_project_stats(root, root, 0, &rules, &mut state);
+    let ProjectWalkState {
+        ext_counts,
+        mut top_dirs,
+        manifests,
+        total_files,
+        skipped_gitignore,
+    } = state;
 
     let mut stack: Vec<&'static str> = Vec::new();
     if manifests.iter().any(|m| m.ends_with("Cargo.toml")) {
@@ -178,7 +170,7 @@ pub fn analyze_project(root: &Path) -> Value {
     }
 
     let mut top_exts: Vec<(String, usize)> = ext_counts.into_iter().collect();
-    top_exts.sort_by(|a, b| b.1.cmp(&a.1));
+    top_exts.sort_by_key(|a| std::cmp::Reverse(a.1));
     top_exts.truncate(12);
     top_dirs.sort();
 
@@ -223,18 +215,62 @@ pub fn run_ast_grep(
     if !lang.trim().is_empty() {
         cmd.args(["--lang", lang.trim()]);
     }
-    cmd.arg(search_path);
+    cmd.arg("--").arg(search_path);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| format!("sg.exe çalıştırma hatası: {e}"))?;
-    if !out.status.success() && out.status.code() != Some(1) {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("sg.exe hata kodu {:?}: {stderr}", out.status.code()));
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("sg.exe çalıştırma hatası: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("ast-grep 20 sn zaman aşımına uğradı.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("sg.exe bekleme hatası: {e}"));
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    if !status.success() && status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let detail = if stderr.is_empty() { "bilinmeyen hata" } else { &stderr };
+        return Err(format!("sg.exe hata kodu {:?}: {detail}", status.code()));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let parsed: Vec<Value> = serde_json::from_str(&stdout).unwrap_or_default();
     let total = parsed.len();
     let compact: Vec<Value> = parsed

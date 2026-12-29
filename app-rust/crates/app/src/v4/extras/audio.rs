@@ -6,13 +6,55 @@ use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
+const MAX_STT_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+const MAX_STT_BASE64_CHARS: usize = (MAX_STT_AUDIO_BYTES / 3 + 2) * 4;
+
+fn sanitize_audio_lang(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("tr")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(16)
+        .collect();
+    if cleaned.is_empty() {
+        "tr".to_string()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+fn is_stt_silence_hallucination(text: &str) -> bool {
+    // Türkçe 'İ'.to_lowercase() 'i\u{0307}' ürettiği için birleştirici noktayı temizle
+    let lower: String = text
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|&c| c != '\u{0307}')
+        .collect();
+    lower.contains("izlediğiniz için teşekkür")
+        || lower.contains("izlediginiz icin tesekkur")
+        || lower.contains("abone olmayı unutmayın")
+        || lower.contains("abone olmayi unutmayin")
+        || lower == "altyazı m.k."
+        || lower == "altyazi m.k."
+}
+
 pub async fn api_audio_tts(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
     match state.http.post(&url).json(&body).timeout(Duration::from_secs(120)).send().await {
-        Ok(resp) => Json(json!({ "ok": resp.status().is_success(), "status": resp.status().as_u16() })),
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            if ok {
+                Json(json!({ "ok": true, "status": status }))
+            } else {
+                Json(json!({ "ok": false, "status": status, "error": format!("TTS sunucusu HTTP {status} döndürdü.") }))
+            }
+        }
         Err(e) => Json(json!({ "ok": false, "error": format!("TTS sunucusu kapalı veya erişilemiyor: {e}") })),
     }
 }
@@ -40,10 +82,11 @@ pub async fn api_audio_tts_stream_sentences(
         .await
         .unwrap_or(false);
     let mut tts_dispatched = 0usize;
+    let mut tts_failed = 0usize;
     if send_to_tts && tts_running {
         let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
         for s in &sentences {
-            if let Ok(resp) = state
+            match state
                 .http
                 .post(&url)
                 .json(&json!({ "input": s, "voice": voice }))
@@ -51,9 +94,8 @@ pub async fn api_audio_tts_stream_sentences(
                 .send()
                 .await
             {
-                if resp.status().is_success() {
-                    tts_dispatched += 1;
-                }
+                Ok(resp) if resp.status().is_success() => tts_dispatched += 1,
+                _ => tts_failed += 1,
             }
         }
     }
@@ -62,6 +104,7 @@ pub async fn api_audio_tts_stream_sentences(
         "sentences": sentences,
         "count": sentences.len(),
         "tts_dispatched": tts_dispatched,
+        "tts_failed": tts_failed,
         "tts_server_running": tts_running
     }))
 }
@@ -91,7 +134,13 @@ pub async fn api_audio_stt(
         .unwrap_or("")
         .trim();
     let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64);
+    if b64_body.len() > MAX_STT_BASE64_CHARS {
+        return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (maksimum 25 MiB)." }));
+    }
     let bytes = match decode_base64_simple(b64_body) {
+        Ok(b) if b.len() > MAX_STT_AUDIO_BYTES => {
+            return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (maksimum 25 MiB)." }));
+        }
         Ok(b) if !b.is_empty() => b,
         Ok(_) => return Json(json!({ "ok": false, "error": "Ses verisi boş." })),
         Err(e) => return Json(json!({ "ok": false, "error": e })),
@@ -113,12 +162,7 @@ pub async fn api_audio_stt(
     } else {
         clean_mime_owned.as_str()
     };
-    let lang = body
-        .get("language")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tr");
+    let lang = sanitize_audio_lang(body.get("language").and_then(|v| v.as_str()));
     let fname = if clean_mime.contains("wav") {
         "audio.wav"
     } else if clean_mime.contains("ogg") {
@@ -147,7 +191,7 @@ pub async fn api_audio_stt(
         payload.extend_from_slice(&bytes);
         payload.extend_from_slice(
             format!(
-                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{boundary}--\r\n"
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n--{boundary}--\r\n"
             )
             .as_bytes(),
         );
@@ -171,6 +215,9 @@ pub async fn api_audio_stt(
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                if is_stt_silence_hallucination(&text) {
+                    return Json(json!({ "ok": true, "engine": "whisper_local", "text": "", "filtered_hallucination": true }));
+                }
                 return Json(json!({ "ok": true, "engine": "whisper_local", "text": text }));
             }
             Ok(resp) => {
@@ -210,17 +257,7 @@ pub async fn api_audio_stt(
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    // Türkçe 'İ'.to_lowercase() 'i\u{0307}' ürettiği için birleştirici noktayı temizle
-                    let lower: String = text
-                        .to_lowercase()
-                        .chars()
-                        .filter(|&c| c != '\u{0307}')
-                        .collect();
-                    let is_silence_hallucination = lower.contains("izlediğiniz için teşekkür")
-                        || lower.contains("izlediginiz icin tesekkur")
-                        || lower.contains("abone olmayı unutmayın")
-                        || lower == "altyazı m.k.";
-                    if !text.is_empty() && !is_silence_hallucination {
+                    if !text.is_empty() && !is_stt_silence_hallucination(&text) {
                         return Json(json!({
                             "ok": true,
                             "engine": "cloudflare_whisper",
@@ -237,7 +274,7 @@ pub async fn api_audio_stt(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let txt = resp.text().await.unwrap_or_default();
-                last_err = format!("cloudflare_whisper HTTP {code}: {}", &txt.chars().take(180).collect::<String>());
+                last_err = format!("cloudflare_whisper HTTP {code}: {}", txt.chars().take(180).collect::<String>());
             }
             Err(e) => {
                 last_err = format!("cloudflare_whisper: {e}");
@@ -250,10 +287,15 @@ pub async fn api_audio_stt(
         let gem_url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
         );
+        let prompt_text = if lang == "tr" {
+            "Bu ses kaydındaki konuşmayı yalnızca Türkçe metin olarak yaz. Konuşma yoksa boş döndür.".to_string()
+        } else {
+            format!("Transcribe the speech in this audio strictly in language '{lang}'. Return empty if there is no speech.")
+        };
         let g_body = json!({
             "contents": [{
                 "parts": [
-                    { "text": "Bu ses kaydındaki konuşmayı yalnızca Türkçe metin olarak yaz. Konuşma yoksa boş döndür." },
+                    { "text": prompt_text },
                     { "inline_data": { "mime_type": clean_mime, "data": b64_body } }
                 ]
             }]
@@ -306,5 +348,22 @@ pub async fn api_audio_stt(
             format!("Ses tanıma başarısız ({last_err})")
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_audio_lang_and_hallucination_filter_work() {
+        assert_eq!(sanitize_audio_lang(Some("TR\r\n--evil")), "tr--evil");
+        assert_eq!(sanitize_audio_lang(Some("  EN-US  ")), "en-us");
+        assert_eq!(sanitize_audio_lang(Some("")), "tr");
+        assert_eq!(sanitize_audio_lang(None), "tr");
+        assert!(is_stt_silence_hallucination("İzlediğiniz için teşekkür ederiz."));
+        assert!(is_stt_silence_hallucination("Abone olmayı unutmayın!"));
+        assert!(is_stt_silence_hallucination("Altyazı M.K."));
+        assert!(!is_stt_silence_hallucination("Bugün hava çok güzel."));
+    }
 }
 

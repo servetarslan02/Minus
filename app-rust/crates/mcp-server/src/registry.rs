@@ -12,8 +12,26 @@ pub struct McpRegistryStore {
 impl McpRegistryStore {
     pub fn new(data_dir: &Path) -> Self {
         let db_path = data_dir.join("veri").join("mcp_servers.db");
-        let _ = Self::ensure_schema(&db_path);
+        if !db_path.exists() {
+            let _ = Self::ensure_schema(&db_path);
+        } else {
+            Self::ensure_schema_once(&db_path);
+        }
         Self { db_path }
+    }
+
+    fn ensure_schema_once(path: &Path) {
+        use std::collections::HashSet;
+        use std::sync::{Mutex, OnceLock};
+        static INIT_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        let set = INIT_DBS.get_or_init(|| Mutex::new(HashSet::new()));
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            return;
+        }
+        if Self::ensure_schema(path).is_ok() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
     }
 
     fn ensure_schema(path: &Path) -> Result<(), String> {
@@ -119,6 +137,22 @@ mod tests {
         assert!(requires_user_approval(
             McpPermissionMode::AskBeforeChanges,
             "send_email",
+            true
+        ));
+        // Ön ek olmasa bile yıkıcı token içeren araç adları readOnlyHint'i ezmeli
+        assert!(requires_user_approval(
+            McpPermissionMode::AskBeforeChanges,
+            "file_delete",
+            true
+        ));
+        assert!(requires_user_approval(
+            McpPermissionMode::AskBeforeChanges,
+            "git_push",
+            true
+        ));
+        assert!(requires_user_approval(
+            McpPermissionMode::AskBeforeChanges,
+            "click_element",
             true
         ));
         assert!(!requires_user_approval(

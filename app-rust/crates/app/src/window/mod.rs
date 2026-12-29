@@ -50,25 +50,7 @@ fn persistent_webview_profile_dir() -> std::path::PathBuf {
 }
 
 pub(crate) fn is_webview_url_allowed(raw: &str) -> bool {
-    let low = raw.trim().to_ascii_lowercase();
-    if low == "about:blank" {
-        return true;
-    }
-    if minus_browser::WebAccessPolicy::default().check_url(&low).is_err() {
-        return false;
-    }
-    // Yerel kritik LLM motor portlarına (18081, 47831) doğrudan tarayıcı gezintisini tam port eşleşmesiyle engelle
-    let after_scheme = low.split("://").nth(1).unwrap_or("");
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if let Some((host, port_str)) = host_port.rsplit_once(':') {
-        if matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-            && matches!(port_str, "18081" | "47831")
-        {
-            return false;
-        }
-    }
-    true
+    minus_browser::is_safe_browser_navigation_url(raw).is_ok()
 }
 
 fn build_child_tab(
@@ -295,12 +277,11 @@ pub fn run_window(url: String) -> wry::Result<()> {
                                 browser_tabs.push(tab);
                             }
                         }
-                        if active_tab_id == 0 {
-                            if let Some(first) = browser_tabs.first() {
+                        if active_tab_id == 0
+                            && let Some(first) = browser_tabs.first() {
                                 active_tab_id = first.id;
                                 let _ = first.webview.set_visible(true);
                             }
-                        }
                         if !browser_tabs.is_empty() {
                             sync_tabs_snapshot(active_tab_id, &browser_tabs);
                         }
@@ -383,6 +364,9 @@ pub fn run_window(url: String) -> wry::Result<()> {
                     }
                 }
                 WindowCmd::BrowserNavigate(target_url) => {
+                    if !is_webview_url_allowed(&target_url) {
+                        return;
+                    }
                     set_native_browser_url(&target_url);
                     if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == active_tab_id) {
                         tab.url = target_url.clone();
@@ -452,10 +436,16 @@ mod webview_url_policy_tests {
         assert!(!is_webview_url_allowed("http://127.0.0.1:18081/v1/chat"));
         assert!(!is_webview_url_allowed("http://localhost:47831/v1/models"));
         assert!(!is_webview_url_allowed("http://[::1]:18081/"));
+        assert!(!is_webview_url_allowed("http://[::ffff:127.0.0.1]:47831/"));
+        assert!(!is_webview_url_allowed("http://2130706433:18081/"));
+        assert!(!is_webview_url_allowed("http://127.0.0.1:9222/json/list"));
+        assert!(!is_webview_url_allowed("http://127.0.0.1:18500/v1/embeddings"));
+        assert!(!is_webview_url_allowed("http://169.254.169.254/latest/meta-data"));
         assert!(!is_webview_url_allowed("JAVASCRIPT:alert(1)"));
         assert!(!is_webview_url_allowed("file:///C:/Windows/win.ini"));
+        assert!(!is_webview_url_allowed("http://127.0.0.1:180810/"));
         assert!(is_webview_url_allowed("about:blank"));
-        assert!(is_webview_url_allowed("http://127.0.0.1:180810/"));
+        assert!(is_webview_url_allowed("http://127.0.0.1:18089/"));
         assert!(is_webview_url_allowed("http://127.0.0.1:8765/?port=18081"));
         assert!(is_webview_url_allowed("https://docs.rs/axum"));
     }

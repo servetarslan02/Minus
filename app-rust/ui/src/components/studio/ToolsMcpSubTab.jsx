@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Globe, Plus, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
+import { Globe, Plus, Power, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
 import { getAuthHeaders } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { BulkBar, Checkbox, EmptyState } from "./StudioPrimitives.jsx";
 
 export default function ToolsMcpSubTab({
   mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
-  mcpTransport, setMcpTransport, saveMcp, deleteMcp, bulkDeleteMcps, isBusy,
+  mcpTransport, setMcpTransport, saveMcp, toggleMcpEnabled, deleteMcp, bulkDeleteMcps, isBusy,
 }) {
   const [poolMap, setPoolMap] = useState({});
   const [resetting, setResetting] = useState("");
@@ -139,8 +139,8 @@ export default function ToolsMcpSubTab({
       {mcps.length === 0 ? (
         <EmptyState
           icon={Server}
-          title="Kayıtlı MCP sunucusu yok"
-          desc="Yukarıdan stdio veya HTTP MCP sunucusu ekleyebilirsin."
+          title="Kayıtlı harici araç sunucusu yok"
+          desc="Yukarıdan bilgisayarındaki bir komutu veya internet adresini ekleyerek dış araç bağlayabilirsin."
         />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -154,18 +154,26 @@ export default function ToolsMcpSubTab({
             return (
               <div
                 key={m.name}
-                className="p-4 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] transition space-y-3"
+                className="group p-4 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] transition space-y-3"
               >
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Checkbox
-                      checked={checked}
-                      onChange={(val) =>
-                        setSelectedMcps((prev) =>
-                          val ? [...prev, m.name] : prev.filter((x) => x !== m.name)
-                        )
-                      }
-                    />
+                    <div
+                      className={`shrink-0 transition-opacity ${
+                        checked || selectedMcps.length > 0
+                          ? "opacity-100"
+                          : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+                      }`}
+                    >
+                      <Checkbox
+                        checked={checked}
+                        onChange={(val) =>
+                          setSelectedMcps((prev) =>
+                            val ? [...prev, m.name] : prev.filter((x) => x !== m.name)
+                          )
+                        }
+                      />
+                    </div>
                     <div className="w-8 h-8 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
                       {isHttp ? (
                         <Globe className="w-4 h-4 text-[var(--info-text)]" />
@@ -198,6 +206,18 @@ export default function ToolsMcpSubTab({
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {typeof toggleMcpEnabled === "function" && (
+                      <Button
+                        size="xs"
+                        variant={m.enabled !== false && m.enable !== false ? "secondary" : "ghost"}
+                        title={m.enabled !== false && m.enable !== false ? "MCP sunucusunu pasifleştir" : "MCP sunucusunu etkinleştir"}
+                        disabled={isBusy(`toggleMcp:${m.name}`)}
+                        onClick={() => toggleMcpEnabled(m)}
+                        className="!h-8 !w-8 !p-0 !rounded-xl"
+                      >
+                        <Power className={`w-3.5 h-3.5 ${m.enabled !== false && m.enable !== false ? "text-[var(--success-text)]" : "text-[var(--text-muted)]"}`} />
+                      </Button>
+                    )}
                     {warmInfo && (
                       <Button
                         size="xs"

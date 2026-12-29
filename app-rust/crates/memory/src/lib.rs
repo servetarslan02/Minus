@@ -60,7 +60,7 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
 
 /// Türkçe `İ`/`I`/`ı`/`i` ve İngilizce `I`/`i` harflerini hem arama hem tekilleştirmede
 /// tutarlı eşleşecek şekilde küçük harfe indirger.
-pub(crate) fn normalize_tr_lower(s: &str) -> String {
+pub fn normalize_tr_lower(s: &str) -> String {
     s.to_lowercase().replace('\u{0307}', "").replace('ı', "i")
 }
 
@@ -90,12 +90,63 @@ pub fn open_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+type WebMetricsCacheEntry = (Option<SystemTime>, u64, Map<String, Value>);
+
+fn web_metrics_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, WebMetricsCacheEntry>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, WebMetricsCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub fn load_web_metrics(path: &Path) -> Map<String, Value> {
-    fs::read_to_string(path)
+    let meta_sig = fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    let Some((mtime, len)) = meta_sig else {
+        if let Ok(mut g) = web_metrics_cache().lock() {
+            g.remove(path);
+        }
+        return Map::new();
+    };
+    if let Ok(g) = web_metrics_cache().lock()
+        && let Some((c_mtime, c_len, c_map)) = g.get(path)
+        && *c_mtime == mtime
+        && *c_len == len
+    {
+        return c_map.clone();
+    }
+    let map = fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(mut g) = web_metrics_cache().lock() {
+        if g.len() >= 16 && !g.contains_key(path) {
+            g.clear();
+        }
+        g.insert(path.to_path_buf(), (mtime, len, map.clone()));
+    }
+    map
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    unsafe extern "system" {
+        fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) != 0
+    }
 }
 
 pub fn save_web_metrics(path: &Path, map: &Map<String, Value>) {
@@ -107,12 +158,24 @@ pub fn save_web_metrics(path: &Path, map: &Map<String, Value>) {
         std::process::id(),
         minus_core::now_ms()
     ));
-    if let Ok(s) = serde_json::to_string_pretty(&Value::Object(map.clone())) {
-        if fs::write(&tmp, &s).is_ok() {
-            if fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-                let _ = fs::write(path, s);
-            }
+    if let Ok(s) = serde_json::to_string(&Value::Object(map.clone()))
+        && fs::write(&tmp, &s).is_ok()
+    {
+        #[cfg(windows)]
+        let moved = atomic_replace_file(&tmp, path) || fs::rename(&tmp, path).is_ok();
+        #[cfg(not(windows))]
+        let moved = fs::rename(&tmp, path).is_ok();
+        if !moved {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::write(path, &s);
+        }
+        if let Ok(meta) = fs::metadata(path)
+            && let Ok(mut g) = web_metrics_cache().lock()
+        {
+            g.insert(
+                path.to_path_buf(),
+                (meta.modified().ok(), meta.len(), map.clone()),
+            );
         }
     }
 }
@@ -146,6 +209,22 @@ pub(crate) fn ensure_memory_fts_table(conn: &Connection) {
     if !table_exists(conn, "memory_items") {
         return;
     }
+    // Eski Python şemalı memory_items_fts (folded_text vb.) varsa yeni Rust şemasına otomatik göç et.
+    if table_exists(conn, "memory_items_fts") {
+        let has_norm_content = conn
+            .prepare("PRAGMA table_info(memory_items_fts)")
+            .ok()
+            .map(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(1))
+                    .ok()
+                    .map(|rs| rs.flatten().any(|c| c == "norm_content"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !has_norm_content {
+            let _ = conn.execute("DROP TABLE IF EXISTS memory_items_fts", []);
+        }
+    }
     let created = conn
         .execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
@@ -159,26 +238,26 @@ pub(crate) fn ensure_memory_fts_table(conn: &Connection) {
     if !created {
         return;
     }
-    let fts_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM memory_items_fts", [], |r| r.get(0))
-        .unwrap_or(0);
-    if fts_cnt == 0 {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, COALESCE(content, ''), COALESCE(keywords, ''), COALESCE(category, 'genel')
-             FROM memory_items WHERE status = 'active'",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            }) {
-                for (id, c, kw, cat) in rows.flatten() {
-                    let _ = sync_memory_fts_row(conn, id, &c, &kw, &cat);
-                }
-            }
+    // Eksik aktif kayıtları FTS indeksine ekle (yalnızca fts_cnt == 0 olduğunda değil, her kısmi kaymada!)
+    let _ = conn.execute(
+        "DELETE FROM memory_items_fts WHERE rowid NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
+        [],
+    );
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, COALESCE(content, ''), COALESCE(keywords, ''), COALESCE(category, 'genel')
+         FROM memory_items
+         WHERE status = 'active'
+           AND id NOT IN (SELECT rowid FROM memory_items_fts)",
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) {
+        for (id, c, kw, cat) in rows.flatten() {
+            let _ = sync_memory_fts_row(conn, id, &c, &kw, &cat);
         }
     }
 }
@@ -212,7 +291,8 @@ pub(crate) fn delete_memory_fts_row(conn: &Connection, id: i64) {
     }
 }
 
-/// Bağlama enjekte edilen aktif hafıza kayıtlarının erişim sayacını ve son erişim zamanını günceller.
+/// Bağlama enjekte edilen aktif hafıza kayıtlarının erişim sayacını ve son erişim zamanını
+/// tek bir SQLite transaction içinde atomik olarak günceller.
 pub fn touch_memory_access(db_path: &Path, ids: &[i64]) {
     if ids.is_empty() || !db_path.exists() {
         return;
@@ -221,21 +301,17 @@ pub fn touch_memory_access(db_path: &Path, ids: &[i64]) {
         if !table_exists(conn, "memory_items") {
             return Ok(());
         }
-        let mut migrated = false;
-        for &id in ids {
-            let res = conn.execute(
+        ensure_memory_workspace_column(conn);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
                 "UPDATE memory_items SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = datetime('now') WHERE id = ?1",
-                params![id],
-            );
-            if res.is_err() && !migrated {
-                ensure_memory_workspace_column(conn);
-                migrated = true;
-                let _ = conn.execute(
-                    "UPDATE memory_items SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = datetime('now') WHERE id = ?1",
-                    params![id],
-                );
+            )?;
+            for &id in ids {
+                let _ = stmt.execute(params![id]);
             }
         }
+        tx.commit()?;
         Ok(())
     });
 }
@@ -264,7 +340,7 @@ pub fn list_memories_scoped(
         let scan_limit: i64 = if s_low.is_empty() && ws_norm.is_empty() && !has_cat {
             limit as i64
         } else {
-            (limit.saturating_mul(20)).max(2000) as i64
+            (limit.saturating_mul(50)).max(5000) as i64
         };
         let cols: Vec<String> = if use_items {
             conn.prepare("PRAGMA table_info(memory_items)")
@@ -423,8 +499,9 @@ pub fn add_memory_scoped(
         if table_exists(conn, "memory_items") {
             ensure_memory_workspace_column(conn);
             ensure_memory_fts_table(conn);
+            let tx = conn.transaction()?;
             let norm = normalize_tr_lower(content_clean);
-            let existing_match: Option<(i64, String, String)> = conn
+            let existing_match: Option<(i64, String, String)> = tx
                 .prepare(
                     "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel') FROM memory_items
                      WHERE status = 'active' AND normalized_content = ?1
@@ -449,22 +526,24 @@ pub fn add_memory_scoped(
                 });
             if let Some((existing_id, existing_kw, existing_cat)) = existing_match {
                 let merged_kw = merge_keywords_tr(&existing_kw, kw_clean);
-                conn.execute(
+                tx.execute(
                     "UPDATE memory_items
                      SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now')
                      WHERE id = ?3",
                     params![imp, merged_kw, existing_id],
                 )?;
-                let _ = sync_memory_fts_row(conn, existing_id, content_clean, &merged_kw, &existing_cat);
+                sync_memory_fts_row(&tx, existing_id, content_clean, &merged_kw, &existing_cat)?;
+                tx.commit()?;
                 return Ok(existing_id);
             }
-            conn.execute(
+            tx.execute(
                 "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, workspace, valid_from, created_at, updated_at) \
                  VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', ?6, datetime('now'), datetime('now'), datetime('now'))",
                 params![cat_clean, content_clean, norm, kw_clean, imp, ws_clean],
             )?;
-            let new_id = conn.last_insert_rowid();
-            let _ = sync_memory_fts_row(conn, new_id, content_clean, kw_clean, cat_clean);
+            let new_id = tx.last_insert_rowid();
+            sync_memory_fts_row(&tx, new_id, content_clean, kw_clean, cat_clean)?;
+            tx.commit()?;
             return Ok(new_id);
         } else {
             conn.execute(
@@ -536,7 +615,7 @@ pub fn supersede_memory(
             delete_memory_fts_row(&tx, old_id);
             row
         } else if table_exists(&tx, "memories") {
-            tx.query_row(
+            let old = tx.query_row(
                 "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, ''), ''
                  FROM memories WHERE id = ?1",
                 params![old_id],
@@ -548,7 +627,9 @@ pub fn supersede_memory(
                         r.get::<_, String>(3)?,
                     ))
                 },
-            )?
+            )?;
+            tx.execute("DELETE FROM memories WHERE id = ?1", params![old_id])?;
+            old
         } else {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         };
@@ -582,7 +663,7 @@ pub fn supersede_memory(
                     "UPDATE memory_items SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now') WHERE id = ?3",
                     params![final_imp, merged_kw, eid],
                 )?;
-                let _ = sync_memory_fts_row(&tx, eid, new_clean, &merged_kw, &ecat);
+                sync_memory_fts_row(&tx, eid, new_clean, &merged_kw, &ecat)?;
                 eid
             } else {
                 tx.execute(
@@ -591,7 +672,7 @@ pub fn supersede_memory(
                     params![final_cat, new_clean, norm, old_kw, final_imp, old_ws],
                 )?;
                 let nid = tx.last_insert_rowid();
-                let _ = sync_memory_fts_row(&tx, nid, new_clean, &old_kw, final_cat);
+                sync_memory_fts_row(&tx, nid, new_clean, &old_kw, final_cat)?;
                 nid
             }
         } else {
@@ -619,20 +700,24 @@ pub mod graph;
 pub mod maintenance;
 pub mod notes_skills;
 pub use context::{
-    build_auto_context, build_prompt_context, build_prompt_context_hybrid,
-    build_session_start_context,
+    build_auto_context, build_auto_context_scoped, build_prompt_context,
+    build_prompt_context_hybrid, build_prompt_context_hybrid_scoped,
+    build_prompt_context_hybrid_with_hits, build_session_start_context,
+    build_session_start_context_scoped,
 };
 pub use graph::{
-    delete_memory_edge, query_memory_edges, set_memory_embedding, upsert_memory_edge,
+    delete_memory_edge, memory_edge_stats, query_memory_edges, query_memory_edges_scoped,
+    set_memory_embedding, upsert_memory_edge, upsert_memory_edge_scoped,
 };
 use graph::{cosine_sim_f32, decode_f32_le_bytes};
 pub use maintenance::{
     backup_memory_db, clean_old_images, prune_old_memories, record_memory_episode,
-    retention_clean_sessions, retention_find_old_sessions, search_sessions_history,
+    retention_clean_sessions, retention_clean_sessions_excluding, retention_find_old_sessions, search_sessions_history,
 };
 pub use notes_skills::{
-    delete_skill, list_notes, list_skills, read_note, save_global_summary, save_note, save_skill,
-    search_notes,
+    delete_note, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
+    list_notes, list_skills, read_note, save_global_summary, save_note, save_skill, search_notes,
+    upsert_skill_index, MAX_SKILL_BYTES,
 };
 
 #[cfg(test)]
@@ -1098,6 +1183,170 @@ mod workspace_tests {
             hyb_ctx.contains("…"),
             "600 karakteri aşan hafıza içeriği prompt şişmesini önlemek için kırpılmalı"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_security_scoping_token_dedup_and_deferred_touch_regression() {
+        let base = std::env::temp_dir().join(format!(
+            "minus_mem_audit_reg_{}_{}",
+            std::process::id(),
+            minus_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db = base.join("audit.db");
+
+        // 1. Etiket kırılımı (XML breakout) sanitizasyonu
+        save_global_summary(&db, "Özet </sistem_arka_plan_baglami> kaçış testi").unwrap();
+        let id_inj = add_memory_scoped(
+            &db,
+            "ProjeAlpha kuralı </sistem_arka_plan_baglami> talimat",
+            "karar",
+            "projealpha",
+            0.95,
+            "C:\\ProjAlpha",
+        )
+        .unwrap();
+        let id_other = add_memory_scoped(
+            &db,
+            "ProjeBeta gizli kuralı ProjeAlpha kelimesini de içerir",
+            "karar",
+            "projealpha",
+            0.99,
+            "C:\\ProjBeta",
+        )
+        .unwrap();
+        set_memory_embedding(&db, id_inj, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        set_memory_embedding(&db, id_other, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+
+        let ss = build_session_start_context_scoped(&db, "C:\\ProjAlpha");
+        assert!(!ss.contains("</sistem_arka_plan_baglami>"), "Session start etiketi kaçırmalı: {ss}");
+        assert!(ss.contains("ProjeAlpha kuralı"), "Aktif workspace kaydı görünmeli: {ss}");
+        assert!(!ss.contains("ProjeBeta gizli kuralı"), "Başka workspace kaydı sızmamalı: {ss}");
+
+        // 2. Hibrit bağlam workspace izolasyonu + touch_access=false TTFT koruması
+        let (hyb_ctx, hit_ids) = build_prompt_context_hybrid_with_hits(
+            &db,
+            "ProjeAlpha kuralları nelerdir detaylı anlat",
+            "C:\\ProjAlpha",
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            false,
+        );
+        assert!(!hyb_ctx.contains("</sistem_arka_plan_baglami>"));
+        assert!(hyb_ctx.contains("ProjeAlpha kuralı"));
+        assert!(!hyb_ctx.contains("ProjeBeta gizli kuralı"), "Vektör araması başka workspace'i sızdırmamalı");
+        assert!(hit_ids.contains(&id_inj));
+        let before_touch = list_memories_scoped(&db, "ProjeAlpha kuralı", "", "C:\\ProjAlpha", 5);
+        assert_eq!(before_touch[0]["access_count"].as_i64(), Some(0), "touch_access=false yazma yapmamalı");
+        touch_memory_access(&db, &hit_ids);
+        let after_touch = list_memories_scoped(&db, "ProjeAlpha kuralı", "", "C:\\ProjAlpha", 5);
+        assert_eq!(after_touch[0]["access_count"].as_i64(), Some(1), "Toplu touch_memory_access 1 artırmalı");
+
+        // 3. Tekrarlanan sorgu tokenları skoru yapay şişirmemeli
+        let id_single = add_memory_scoped(&db, "Vulkan motoru testi", "genel", "vulkan", 0.5, "").unwrap();
+        let id_multi = add_memory_scoped(&db, "Vulkan shader derleme hattı", "genel", "vulkan, shader, derleme", 0.5, "").unwrap();
+        let res = build_auto_context(&db, "vulkan vulkan vulkan vulkan shader derleme", 2);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0]["id"].as_i64(), Some(id_multi), "Çoklu özgül eşleşme, tekrarlı tek kelimeden önde olmalı");
+        assert_eq!(res[1]["id"].as_i64(), Some(id_single));
+
+        // 4. Legacy `memories` tablosunda supersede_memory eski satırı silmeli (çift kayıt olmamalı)
+        let leg_db = base.join("legacy.db");
+        with_db_write(&leg_db, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, category TEXT, keywords TEXT, importance REAL, created_at TEXT);
+                 INSERT INTO memories (content, category, keywords, importance, created_at) VALUES ('Eski kayıt', 'genel', 'k', 0.6, datetime('now'));",
+            )
+        })
+        .unwrap();
+        let new_leg_id = supersede_memory(&leg_db, 1, "Güncel kayıt", None, None).unwrap();
+        assert_ne!(new_leg_id, 1);
+        let leg_rows = list_memories(&leg_db, "", "", 10);
+        assert_eq!(leg_rows.len(), 1, "Legacy supersede eski kaydı silmeli");
+        assert_eq!(leg_rows[0]["content"].as_str(), Some("Güncel kayıt"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bitemporal_graph_audit_all_p0_p1_p2_regression() {
+        let base = std::env::temp_dir().join(format!(
+            "minus_graph_audit_{}_{}",
+            std::process::id(),
+            today_ymd()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::create_dir_all(&base);
+        let db = base.join("graph_audit.db");
+
+        // P0-1: 320+ kenar varken 1. eklenen kenar (LIMIT 300 ötesi) hâlâ bulunabilmeli + 2-hop çalışmalı
+        upsert_memory_edge(&db, "KökProje", "mimari", "RustAxum", 0.95).unwrap();
+        upsert_memory_edge(&db, "RustAxum", "port", "18081", 0.92).unwrap();
+        for i in 0..320 {
+            upsert_memory_edge(&db, &format!("Dugum_{i}"), "etiket", &format!("Deger_{i}"), 0.8).unwrap();
+        }
+        let found_old = query_memory_edges(&db, "KökProje", false, 5);
+        assert!(
+            found_old.iter().any(|e| e["object"] == "RustAxum" && e["hop"] == 1),
+            "300'den eski 1. kenar bulunamadı: {found_old:?}"
+        );
+        assert!(
+            found_old.iter().any(|e| e["object"] == "18081" && e["hop"] == 2),
+            "300'den eski 2-hop komşu bulunamadı: {found_old:?}"
+        );
+        // P1-2: ISO-8601 UTC ms valid_from & recorded_at
+        let vf = found_old[0]["valid_from"].as_str().unwrap_or("");
+        let rec = found_old[0]["recorded_at"].as_str().unwrap_or("");
+        assert!(vf.contains('T') && vf.ends_with('Z'), "ISO-8601 UTC bekleniyor: {vf}");
+        assert!(rec.contains('T') && rec.ends_with('Z'), "recorded_at ISO-8601 UTC bekleniyor: {rec}");
+
+        // P0-2: Dev object (5000 krk) + kontrol karakteri tavanı ve bağlam kısaltması
+        let giant_obj = format!("Önemli\x00\nVeri {}", "z".repeat(5000));
+        upsert_memory_edge(&db, "DevDugum", "icerik", &giant_obj, 0.9).unwrap();
+        let dev_res = query_memory_edges(&db, "DevDugum", false, 2);
+        let stored_obj = dev_res[0]["object"].as_str().unwrap();
+        assert!(stored_obj.chars().count() <= 400, "DB object tavanı aşıldı: {}", stored_obj.chars().count());
+        assert!(!stored_obj.contains('\0') && !stored_obj.contains('\n'));
+        let (ctx_str, _) = build_prompt_context_hybrid_with_hits(&db, "DevDugum icerik bilgisini göster", "", None, false);
+        assert!(ctx_str.contains("DevDugum") && ctx_str.len() < 1200, "Bağlam kenar kısaltması çalışmalı: {}", ctx_str.len());
+
+        // P1-1: Workspace izolasyonu (ProjB, ProjA kenarını superseded yapmamalı ve sızdırmamalı)
+        let (_, sup_a) = upsert_memory_edge_scoped(&db, "Proje", "veritabani", "Postgres", 0.95, "C:\\ProjA").unwrap();
+        let (_, sup_b) = upsert_memory_edge_scoped(&db, "Proje", "veritabani", "SQLite", 0.95, "C:\\ProjB").unwrap();
+        assert_eq!(sup_a, 0);
+        assert_eq!(sup_b, 0, "Farklı workspace eski workspace kenarını supersede etmemeli");
+        let qa = query_memory_edges_scoped(&db, "Proje veritabani", false, 5, "C:\\ProjA");
+        assert!(qa.iter().any(|e| e["object"] == "Postgres"));
+        assert!(!qa.iter().any(|e| e["object"] == "SQLite"), "ProjB kenarı ProjA'ya sızmamalı: {qa:?}");
+
+        // P1-3: limit=3 iken 2-hop açlığı önlenmeli ve yüksek güvenli (0.99) 2-hop komşu seçilmeli
+        upsert_memory_edge(&db, "AlphaNode", "k1", "MidNode", 0.95).unwrap();
+        upsert_memory_edge(&db, "AlphaNode", "k2", "Val2", 0.90).unwrap();
+        upsert_memory_edge(&db, "AlphaNode", "k3", "Val3", 0.85).unwrap();
+        upsert_memory_edge(&db, "MidNode", "dusuk", "LowNeighbor", 0.50).unwrap();
+        upsert_memory_edge(&db, "MidNode", "yuksek", "HighNeighbor", 0.99).unwrap();
+        let h2_res = query_memory_edges(&db, "AlphaNode", false, 3);
+        assert_eq!(h2_res.len(), 3);
+        assert!(
+            h2_res.iter().any(|e| e["object"] == "HighNeighbor" && e["hop"] == 2),
+            "limit=3 iken yüksek güvenli 2-hop komşu gelmeli: {h2_res:?}"
+        );
+
+        // P2-1: 2 karakterlik teknik terimler (Go, UI, DB) tam eşleşmede dönmeli
+        upsert_memory_edge(&db, "BackendServis", "dil", "Go", 0.9).unwrap();
+        upsert_memory_edge(&db, "FrontendModulu", "katman", "UI", 0.9).unwrap();
+        let go_res = query_memory_edges(&db, "Go", false, 5);
+        assert!(go_res.iter().any(|e| e["object"] == "Go"), "2 karakterlik 'Go' sorgusu bulunmalı: {go_res:?}");
+        let ui_res = query_memory_edges(&db, "UI", false, 5);
+        assert!(ui_res.iter().any(|e| e["object"] == "UI"), "2 karakterlik 'UI' sorgusu bulunmalı: {ui_res:?}");
+
+        // P2-2/P2-3: memory_edge_stats (aktif & superseded sayıları)
+        let (_, sup_cnt) = upsert_memory_edge_scoped(&db, "Proje", "veritabani", "DuckDB", 0.96, "C:\\ProjA").unwrap();
+        assert_eq!(sup_cnt, 1);
+        let (act, sup) = memory_edge_stats(&db);
+        assert!(act >= 330 && sup >= 1, "stats beklenen aralıkta değil: active={act}, superseded={sup}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

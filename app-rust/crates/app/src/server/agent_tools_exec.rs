@@ -77,6 +77,7 @@ fn execute_agent_tool_impl(
         let started_ms = now_ms();
         return match cmd.spawn() {
             Ok(mut child) => {
+                let _ = minus_core::assign_child_to_global_job(&child);
                 use std::io::Read;
                 let shared_out = Arc::new(Mutex::new(String::new()));
                 let stdout_buf = Arc::new(Mutex::new(String::new()));
@@ -138,8 +139,8 @@ fn execute_agent_tool_impl(
                         }
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
-                    if let Some(h) = out_handle { if h.is_finished() { let _ = h.join(); } }
-                    if let Some(h) = err_handle { if h.is_finished() { let _ = h.join(); } }
+                    if let Some(h) = out_handle && h.is_finished() { let _ = h.join(); }
+                    if let Some(h) = err_handle && h.is_finished() { let _ = h.join(); }
                     let duration_ms = started.elapsed().as_millis() as u64;
                     let stdout_raw = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
                     let stderr_raw = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
@@ -290,8 +291,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             }
             // Playwright MCP güvenlik gereği `file://` protokolünü engeller; güvenli yerel medya yollarını
             // Minus'un yerel medya görüntüleyicisine (http://127.0.0.1:<port>/?media_viewer=...) çevir.
-            if matches!(tool, "browser_navigate" | "navigate") {
-                if let Some(raw_url) = t_args.get("url").and_then(|v| v.as_str()).map(str::to_string) {
+            if matches!(tool, "browser_navigate" | "navigate")
+                && let Some(raw_url) = t_args.get("url").and_then(|v| v.as_str()).map(str::to_string) {
                     let trimmed = raw_url.trim();
                     let local_candidate = if let Some(rest) = trimmed
                         .strip_prefix("file:///")
@@ -336,7 +337,6 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                         }
                     }
                 }
-            }
             call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, tool, &t_args)
         }
         "call_sculta" => {
@@ -359,9 +359,16 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             let target = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = std::path::PathBuf::from(s);
+                    if p.is_absolute() { p } else { state.paths.root.join(p) }
+                })
                 .unwrap_or_else(|| state.paths.root.clone());
+            if is_protected_windows_path(&target) {
+                return "Güvenlik engeli: Korumalı sistem veya sır dizini analiz edilemez.".to_string();
+            }
             let v = minus_tools::project_intel::analyze_project(&target);
             truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000)
         }
@@ -371,8 +378,17 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             let target = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = std::path::PathBuf::from(s);
+                    if p.is_absolute() { p } else { state.paths.root.join(p) }
+                });
+            if let Some(ref t) = target
+                && is_protected_windows_path(t)
+            {
+                return "Güvenlik engeli: Korumalı sistem veya sır yolunda AST araması yapılamaz.".to_string();
+            }
             let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             match minus_tools::project_intel::run_ast_grep(
                 &state.paths.root,
@@ -389,18 +405,18 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             let raw_name = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
             let desc = args.get("description").or_else(|| args.get("aciklama")).and_then(|v| v.as_str()).unwrap_or("").trim();
             let body = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let slug: String = raw_name
-                .to_lowercase()
+            let slug: String = minus_memory::normalize_tr_lower(raw_name)
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
                 .collect::<String>()
-                .trim_matches('-')
-                .to_string();
-            if slug.is_empty() || body.is_empty() {
-                return "Hata: beceri_olustur için 'ad' ve 'icerik' gerekli.".to_string();
+                .trim_matches(|c| c == '-' || c == '_')
+                .chars()
+                .take(64)
+                .collect();
+            if slug.is_empty() || !minus_memory::is_valid_skill_name(&slug) || body.is_empty() {
+                return "Hata: beceri_olustur için geçerli 'ad' ve 'icerik' gerekli.".to_string();
             }
             let dir = state.paths.skills_dir.join(&slug);
-            let _ = fs::create_dir_all(&dir);
             let md_path = dir.join("SKILL.md");
             let next_ver = if let Ok(existing) = fs::read_to_string(&md_path) {
                 let mut cur_minor = 0u32;
@@ -419,13 +435,41 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             let full_md = if body.starts_with("---") {
                 body.to_string()
             } else {
+                let clean_desc = if desc.is_empty() {
+                    slug.clone()
+                } else {
+                    desc.replace(['\r', '\n'], " ").trim().to_string()
+                };
+                let quoted_desc = serde_json::to_string(&clean_desc).unwrap_or_else(|_| format!("\"{slug}\""));
                 format!(
-                    "---\nname: {slug}\ndescription: {}\nmetadata:\n  version: \"{next_ver}\"\n---\n\n{body}\n",
-                    if desc.is_empty() { &slug } else { desc }
+                    "---\nname: {slug}\ndescription: {quoted_desc}\nmetadata:\n  version: \"{next_ver}\"\n---\n\n{body}\n"
                 )
             };
-            match fs::write(&md_path, full_md) {
-                Ok(()) => json!({ "ok": true, "skill": slug, "version": next_ver, "path": md_path.display().to_string() }).to_string(),
+            match save_skill(&state.paths.skills_dir, &slug, &full_md) {
+                Ok(()) => {
+                    let index_synced = match minus_memory::upsert_skill_index(
+                        &state.paths.arac_index_db,
+                        &slug,
+                        &md_path,
+                        &full_md,
+                    ) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("[minus] create_skill index hatası ({slug}): {e}");
+                            false
+                        }
+                    };
+                    let cache_db = tool_cache_db_path(state);
+                    let _ = tool_cache::invalidate_ns(&cache_db, "api_skills");
+                    json!({
+                        "ok": true,
+                        "skill": slug,
+                        "version": next_ver,
+                        "index_synced": index_synced,
+                        "path": md_path.display().to_string()
+                    })
+                    .to_string()
+                }
                 Err(e) => format!("Beceri yazma hatası: {e}"),
             }
         }

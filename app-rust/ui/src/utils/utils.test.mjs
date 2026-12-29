@@ -154,11 +154,13 @@ test("createApplyEventBatch handles context_compacted and updates sessionCtxById
 
   applyBatch([
     { type: "context_compacted", tier: 2, before_tokens: 120000, after_tokens: 34000, persisted: true },
+    { type: "context_compacted", tier: 3, reason: "length_exhausted_retry", before_tokens: 128000, after_tokens: 41000 },
   ]);
 
-  assert.equal(ctxMap.s1, 34000);
+  assert.equal(ctxMap.s1, 41000);
   assert.equal(messages[0].blocks.length, 1);
   assert.match(messages[0].blocks[0].text, /Bağlam otomatik sıkıştırıldı/);
+  assert.match(messages[0].blocks[0].text, /Çıktı uzunluk sınırına ulaşıldı/);
 });
 
 import { computeContextRingState, estimateTextTokens, mergeSessionContextsFromServer } from "./contextMath.js";

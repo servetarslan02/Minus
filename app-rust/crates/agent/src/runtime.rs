@@ -60,11 +60,10 @@ pub fn start_llama_server(state: &AppState) -> Value {
     cmd.creation_flags(0x0800_0000);
 
     let mut path_parts: Vec<String> = Vec::new();
-    if let Some(llama_dir) = state.paths.llama_server_exe.parent() {
-        if llama_dir.is_dir() {
+    if let Some(llama_dir) = state.paths.llama_server_exe.parent()
+        && llama_dir.is_dir() {
             path_parts.push(llama_dir.to_string_lossy().to_string());
         }
-    }
     if state.paths.cuda_lib_dir.is_dir() {
         path_parts.push(state.paths.cuda_lib_dir.to_string_lossy().to_string());
     }

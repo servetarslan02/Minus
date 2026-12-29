@@ -14,6 +14,7 @@ export function useChatStream({
   setTodos, setTodoOpen,
   webEnabled, effort, workDir,
   abortRef, streamingRef, activeSessionRef, atBottomRef, autoSpeakRef, turnRef, inputRef, sendMessageRef,
+  compactingRef, modelLoadingRef, enqueuePromptRef,
   resetTurnMetrics, loadSessions, toast, runBuiltinSlashCommand,
 }) {
   const pendingSteerRef = useRef(null);
@@ -36,6 +37,11 @@ export function useChatStream({
         if (inputRef.current) inputRef.current.style.height = "auto";
         return;
       }
+    }
+
+    if (!isReattach && !isSteer && (compactingRef?.current || modelLoadingRef?.current) && enqueuePromptRef?.current) {
+      await enqueuePromptRef.current(text);
+      return;
     }
 
     if (streamingRef) streamingRef.current = true;

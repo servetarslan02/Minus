@@ -420,13 +420,13 @@ export default function AgentBrowserDrawer({
             {tabs.length}
           </span>
         )}
-        <button type="button" onClick={() => sendAction({ action: "new_tab" })} className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-primary)] cursor-pointer shrink-0" title="Yeni sekme (Ctrl+T)">
+        <button type="button" onClick={() => sendAction({ action: "new_tab" })} aria-label="Yeni sekme" className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-primary)] cursor-pointer shrink-0" title="Yeni sekme (Ctrl+T)">
           <Plus className="w-3.5 h-3.5" />
         </button>
-        <button type="button" onClick={toggleExpand} className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title={expanded ? "Normal boyut" : "Genişlet"}>
+        <button type="button" onClick={toggleExpand} aria-label={expanded ? "Normal boyut" : "Genişlet"} className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title={expanded ? "Normal boyut" : "Genişlet"}>
           {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
         </button>
-        <button type="button" onClick={onClose} className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title="Tarayıcı panelini kapat">
+        <button type="button" onClick={onClose} aria-label="Tarayıcı panelini kapat" className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title="Tarayıcı panelini kapat">
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
@@ -434,10 +434,10 @@ export default function AgentBrowserDrawer({
       {/* Adres & Araç Çubuğu — Tüm kontroller 32px (h-8 rounded-xl) simetrisinde */}
       <form onSubmit={handleNavigate} className="relative h-11 px-2.5 border-b border-[var(--border-subtle)] flex items-center gap-1.5 shrink-0 bg-[var(--bg-canvas)]/75">
         <div className="flex items-center gap-0.5 shrink-0">
-          <button type="button" onClick={() => sendAction({ action: "back" })} className="h-8 w-8 rounded-xl hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Geri"><ArrowLeft className="w-3.5 h-3.5" /></button>
-          <button type="button" onClick={() => sendAction({ action: "forward" })} className="h-8 w-8 rounded-xl hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="İleri"><ArrowRight className="w-3.5 h-3.5" /></button>
-          <button type="button" onClick={() => sendAction({ action: "reload" })} className="h-8 w-8 rounded-xl hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Yenile"><RotateCw className="w-3.5 h-3.5" /></button>
-          <button type="button" onClick={() => sendAction({ action: "home" })} className="h-8 w-8 rounded-xl hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Minus Başlangıç Sayfası"><Home className="w-3.5 h-3.5" /></button>
+          <button type="button" onClick={() => sendAction({ action: "back" })} aria-label="Geri" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Geri"><ArrowLeft className="w-3.5 h-3.5" /></button>
+          <button type="button" onClick={() => sendAction({ action: "forward" })} aria-label="İleri" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="İleri"><ArrowRight className="w-3.5 h-3.5" /></button>
+          <button type="button" onClick={() => sendAction({ action: "reload" })} aria-label="Yenile" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Yenile"><RotateCw className="w-3.5 h-3.5" /></button>
+          <button type="button" onClick={() => sendAction({ action: "home" })} aria-label="Başlangıç Sayfası" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Minus Başlangıç Sayfası"><Home className="w-3.5 h-3.5" /></button>
         </div>
 
         <div className="flex-1 min-w-0 h-8 px-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border)] focus-within:border-[var(--accent-border)] flex items-center gap-1.5 transition">
@@ -481,11 +481,11 @@ export default function AgentBrowserDrawer({
               type="button"
               disabled={extracting}
               onClick={handleExtractToChat}
-              className="h-8 px-2.5 rounded-xl glass-btn inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50"
+              className="h-8 px-2 rounded-xl glass-btn inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50"
               title="Açık web sayfasını sohbete ekle"
             >
               {extracting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
-              <span className="hidden md:inline">Sohbete Aktar</span>
+              <span className="hidden 2xl:inline">Sohbete Aktar</span>
             </button>
           )}
 
@@ -596,7 +596,17 @@ export default function AgentBrowserDrawer({
         </form>
       )}
 
-      <div ref={hostRef} className="flex-1 min-h-0 w-full bg-[var(--bg-canvas)]" />
+      <div ref={hostRef} className="flex-1 min-h-0 w-full bg-[var(--bg-canvas)] relative flex items-center justify-center">
+        <div className="pointer-events-none select-none flex flex-col items-center gap-2 text-center px-6 opacity-60">
+          <div className="w-10 h-10 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)]">
+            <Globe className="w-4 h-4" />
+          </div>
+          <div className="text-xs font-medium text-[var(--text-secondary)]">Canlı Ajan Tarayıcısı</div>
+          <div className="text-[11px] text-[var(--text-muted)] max-w-[260px]">
+            Yukarıdaki adres çubuğundan bir sayfa açabilir veya ajanın web gezintisini burada izleyebilirsiniz.
+          </div>
+        </div>
+      </div>
     </aside>
   );
 }

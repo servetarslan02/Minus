@@ -42,16 +42,14 @@ fn normalize_terminator_args(tool: &str, args: &Value) -> Value {
     if tool == "press_key_global" && !map.contains_key("process") {
         map.insert("process".to_string(), Value::String("explorer".to_string()));
     }
-    if tool == "type_into_element" && !map.contains_key("text_to_type") {
-        if let Some(t) = map.get("text").or_else(|| map.get("value")).cloned() {
+    if tool == "type_into_element" && !map.contains_key("text_to_type")
+        && let Some(t) = map.get("text").or_else(|| map.get("value")).cloned() {
             map.insert("text_to_type".to_string(), t);
         }
-    }
-    if tool == "open_application" && !map.contains_key("app_name") {
-        if let Some(a) = map.get("name").or_else(|| map.get("app")).cloned() {
+    if tool == "open_application" && !map.contains_key("app_name")
+        && let Some(a) = map.get("name").or_else(|| map.get("app")).cloned() {
             map.insert("app_name".to_string(), a);
         }
-    }
 
     // verify_element_exists + verify_element_not_exists zorunlu olan tüm araçlar
     if matches!(
@@ -191,17 +189,15 @@ fn format_mcp_tool_result(
                 if let Some(s) = item.get("text").and_then(|t| t.as_str()) {
                     return Some(s.to_string());
                 }
-                if item.get("type").and_then(|t| t.as_str()) == Some("image") {
-                    if let Some(b64) = item.get("data").and_then(|d| d.as_str()) {
+                if item.get("type").and_then(|t| t.as_str()) == Some("image")
+                    && let Some(b64) = item.get("data").and_then(|d| d.as_str()) {
                         let mime = item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
-                        if let Ok(bytes) = crate::v4::extras::decode_base64_simple(b64) {
-                            if let Ok(saved) = save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix) {
+                        if let Ok(bytes) = crate::v4::extras::decode_base64_simple(b64)
+                            && let Ok(saved) = save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix) {
                                 let ps = saved.display().to_string();
                                 return Some(format!("{img_label} kaydedildi: {ps}\n\n![{img_label}]({ps})"));
                             }
-                        }
                     }
-                }
                 item.get("type")
                     .and_then(|t| t.as_str())
                     .map(|ty| format!("[{ty} içerik döndü]"))
@@ -245,7 +241,7 @@ pub(crate) fn capture_desktop_screenshot_region_native(
     #[cfg(windows)]
     {
         win_native::capture_screen_region_to_png(&out_path, region)?;
-        return Ok(out_path);
+        Ok(out_path)
     }
     #[cfg(not(windows))]
     {
@@ -301,8 +297,8 @@ fn extract_window_title_hint(args: &Value) -> Option<String> {
             return Some(s.to_string());
         }
     }
-    if let Some(sel) = args.get("selector").and_then(|v| v.as_str()).map(str::trim) {
-        if !sel.is_empty() {
+    if let Some(sel) = args.get("selector").and_then(|v| v.as_str()).map(str::trim)
+        && !sel.is_empty() {
             for prefix in ["Window|", "window|", "Pane|", "pane|"] {
                 if let Some(rest) = sel.strip_prefix(prefix) {
                     let t = rest.trim();
@@ -322,7 +318,6 @@ fn extract_window_title_hint(args: &Value) -> Option<String> {
                 return Some(sel.to_string());
             }
         }
-    }
     None
 }
 
@@ -661,7 +656,7 @@ mod win_native {
             } else if fmt == GUID_WICPixelFormat24bppBGR {
                 let px_count = (w as usize) * (h as usize);
                 let mut bgr = Vec::with_capacity(px_count * 3);
-                for chunk in bgra.chunks_exact(4).take(px_count) {
+                for chunk in bgra.as_chunks::<4>().0.iter().take(px_count) {
                     bgr.push(chunk[0]);
                     bgr.push(chunk[1]);
                     bgr.push(chunk[2]);
@@ -760,7 +755,7 @@ mod win_native {
                 return Err("GDI BitBlt/GetDIBits ekran verisi okunamadı.".to_string());
             }
             // GDI 32bpp alpha baytını 255 (tam opak) yap
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
             encode_bgra_to_png_wic(path, w as u32, h as u32, &bgra)
@@ -845,7 +840,7 @@ fn read_window_tree_windows(process_opt: Option<&str>, title_opt: Option<&str>) 
             return Err("Hedef pencere bulunamadı.".to_string());
         };
         let tree = win_native::read_uia3_tree(&win)?;
-        return Ok(truncate_utf8_chars(&tree, 14000));
+        Ok(truncate_utf8_chars(&tree, 14000))
     }
     #[cfg(not(windows))]
     {
@@ -942,7 +937,7 @@ fn send_global_key_windows(key_expr: &str) -> Result<String, String> {
     {
         win_native::send_vks(&vks)?;
         std::thread::sleep(std::time::Duration::from_millis(120));
-        return Ok(format!("Genel tuş/kısayol gönderildi: {key_expr}"));
+        Ok(format!("Genel tuş/kısayol gönderildi: {key_expr}"))
     }
     #[cfg(not(windows))]
     {
@@ -994,24 +989,21 @@ pub(super) fn call_terminator_mcp_persistent(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let is_explorer = proc_s.eq_ignore_ascii_case("explorer") || proc_s.eq_ignore_ascii_case("explorer.exe");
-        if is_explorer || title_opt.is_some() {
-            if let Ok(tree) = read_window_tree_windows(
+        if (is_explorer || title_opt.is_some())
+            && let Ok(tree) = read_window_tree_windows(
                 if proc_s.is_empty() { None } else { Some(proc_s) },
                 title_opt,
             ) {
                 return tree;
             }
-        }
     }
 
     // activate_element: başlık / Window| / Pane| seçicisiyle çağrıldığında pencereyi doğrudan öne getirip odakla.
-    if tool == "activate_element" {
-        if let Some(title_hint) = extract_window_title_hint(args) {
-            if let Ok(matched) = focus_window_by_title_windows(&title_hint) {
+    if tool == "activate_element"
+        && let Some(title_hint) = extract_window_title_hint(args)
+            && let Ok(matched) = focus_window_by_title_windows(&title_hint) {
                 return format!("Pencere öne getirildi ve odaklandı: {matched}");
             }
-        }
-    }
 
     // press_key_global, seçicisiz press_key veya explorer.exe press_key:
     // Terminator'ın odağı Görev Çubuğu'na (PID 3436) kaydırmasını önlemek için OS düzeyinde doğrudan odaklanan pencereye gönder.
@@ -1029,20 +1021,17 @@ pub(super) fn call_terminator_mcp_persistent(
             t.eq_ignore_ascii_case("explorer") || t.eq_ignore_ascii_case("explorer.exe")
         })
         .unwrap_or(false);
-    if tool == "press_key_global" || (tool == "press_key" && (no_selector || is_explorer_proc)) {
-        if let Some(key_expr) = args
+    if (tool == "press_key_global" || (tool == "press_key" && (no_selector || is_explorer_proc)))
+        && let Some(key_expr) = args
             .get("key")
             .or_else(|| args.get("keys"))
             .or_else(|| args.get("shortcut"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            if let Ok(msg) = send_global_key_windows(key_expr) {
+            && let Ok(msg) = send_global_key_windows(key_expr) {
                 return msg;
             }
-        }
-    }
 
     // Tam ekran görüntüsü: process verilmediyse veya entire_monitor=true ise doğrudan yerel hızlı çekim yap
     if tool == "capture_screenshot" {
@@ -1052,7 +1041,7 @@ pub(super) fn call_terminator_mcp_persistent(
             Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
             _ => false,
         };
-        let region = extract_screenshot_region(&args);
+        let region = extract_screenshot_region(args);
         if region.is_some() || proc_name.is_empty() || entire_mon || proc_name.eq_ignore_ascii_case("explorer") {
             return match capture_desktop_screenshot_region_native(root, explicit_save, region) {
                 Ok(p) => format_screenshot_msg(
@@ -1079,12 +1068,11 @@ pub(super) fn call_terminator_mcp_persistent(
             .join("terminator")
             .join("terminator-mcp-agent.exe");
         if !exe_path.is_file() {
-            if tool == "capture_screenshot" {
-                if let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
+            if tool == "capture_screenshot"
+                && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
                     let ps = p.display().to_string();
                     return format!("Ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})");
                 }
-            }
             return format!(
                 "Hata: Terminator MCP kurulu değil ({}).",
                 exe_path.display()
@@ -1113,21 +1101,20 @@ pub(super) fn call_terminator_mcp_persistent(
             let mut out = format_mcp_tool_result(root, &val, explicit_save, "ekran", "Ekran Görüntüsü");
             if want_submit {
                 std::thread::sleep(std::time::Duration::from_millis(80));
-                if let Ok(_) = send_global_key_windows("Enter") {
+                if send_global_key_windows("Enter").is_ok() {
                     out.push_str("\n[submit=true -> Enter gönderildi]");
                 }
             }
             out
         }
         Err(e) => {
-            if tool == "capture_screenshot" {
-                if let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
+            if tool == "capture_screenshot"
+                && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
                     let ps = p.display().to_string();
                     return format!(
                         "Hedef pencere bulunamadı; tam ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})"
                     );
                 }
-            }
             let es = e.to_string();
             if is_mcp_transport_error(&es) {
                 *guard = None;
@@ -1212,11 +1199,10 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
         }
         "screenshot" | "browser_screenshot" | "browser_take_screenshot" => {
             promote_target(&mut map);
-            if !map.contains_key("filename") {
-                if let Some(p) = map.remove("path") {
+            if !map.contains_key("filename")
+                && let Some(p) = map.remove("path") {
                     map.insert("filename".to_string(), p);
                 }
-            }
             if !map.contains_key("scale") {
                 map.insert("scale".to_string(), json!("css"));
             }
@@ -1272,13 +1258,12 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
         }
         "eval" | "browser_eval" | "browser_evaluate" => {
             promote_target(&mut map);
-            if !map.contains_key("function") {
-                if let Some(code_val) = map
+            if !map.contains_key("function")
+                && let Some(code_val) = map
                     .remove("code")
                     .or_else(|| map.remove("expression"))
                     .or_else(|| map.remove("script"))
-                {
-                    if let Some(code) = code_val.as_str() {
+                    && let Some(code) = code_val.as_str() {
                         let c = code.trim();
                         let wrapped = if c.starts_with('(')
                             || c.starts_with("async ")
@@ -1292,21 +1277,18 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
                         };
                         map.insert("function".to_string(), json!(wrapped));
                     }
-                }
-            }
             ("browser_evaluate".to_string(), Value::Object(map))
         }
         "browser_select" | "browser_select_option" => {
             promote_target(&mut map);
-            if !map.contains_key("values") {
-                if let Some(v) = map.remove("value").or_else(|| map.remove("label")) {
+            if !map.contains_key("values")
+                && let Some(v) = map.remove("value").or_else(|| map.remove("label")) {
                     if let Some(s) = v.as_str() {
                         map.insert("values".to_string(), json!([s]));
                     } else if v.is_array() {
                         map.insert("values".to_string(), v);
                     }
                 }
-            }
             ("browser_select_option".to_string(), Value::Object(map))
         }
         "browser_fill_form" => {
@@ -1320,16 +1302,14 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
             ("browser_fill_form".to_string(), Value::Object(map))
         }
         "browser_drag" => {
-            if !map.contains_key("startTarget") {
-                if let Some(v) = map.remove("startRef") {
+            if !map.contains_key("startTarget")
+                && let Some(v) = map.remove("startRef") {
                     map.insert("startTarget".to_string(), v);
                 }
-            }
-            if !map.contains_key("endTarget") {
-                if let Some(v) = map.remove("endRef") {
+            if !map.contains_key("endTarget")
+                && let Some(v) = map.remove("endRef") {
                     map.insert("endTarget".to_string(), v);
                 }
-            }
             ("browser_drag".to_string(), Value::Object(map))
         }
         "browser_new_tab" => {
@@ -1373,14 +1353,13 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
                 .get("x")
                 .and_then(|v| v.as_f64())
                 .zip(map.get("y").and_then(|v| v.as_f64()));
-            if !has_target {
-                if let Some((x, y)) = xy {
+            if !has_target
+                && let Some((x, y)) = xy {
                     return (
                         "browser_mouse_click_xy".to_string(),
                         json!({ "x": x, "y": y }),
                     );
                 }
-            }
             map.remove("x");
             map.remove("y");
             ("browser_click".to_string(), Value::Object(map))
@@ -1398,15 +1377,14 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
             ("browser_hover".to_string(), Value::Object(map))
         }
         "browser_wait_for" => {
-            if let Some(ms) = map.remove("timeout_ms").and_then(|v| v.as_f64()) {
-                if !map.contains_key("time")
+            if let Some(ms) = map.remove("timeout_ms").and_then(|v| v.as_f64())
+                && !map.contains_key("time")
                     && !map.contains_key("text")
                     && !map.contains_key("textGone")
                 {
                     let secs = (ms / 1000.0).clamp(0.1, 30.0);
                     map.insert("time".to_string(), json!(secs));
                 }
-            }
             map.remove("selector");
             ("browser_wait_for".to_string(), Value::Object(map))
         }
@@ -1426,8 +1404,7 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
         if let Some(rest) = trimmed
             .strip_prefix("- [Snapshot](")
             .or_else(|| trimmed.strip_prefix("[Snapshot]("))
-        {
-            if let Some(raw_path) = rest.strip_suffix(')') {
+            && let Some(raw_path) = rest.strip_suffix(')') {
                 let p = std::path::PathBuf::from(raw_path);
                 let resolved = if p.is_file() {
                     Some(p)
@@ -1441,15 +1418,13 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
                 } else {
                     None
                 };
-                if let Some(snap_path) = resolved {
-                    if let Ok(content) = fs::read_to_string(&snap_path) {
+                if let Some(snap_path) = resolved
+                    && let Ok(content) = fs::read_to_string(&snap_path) {
                         out.push_str(&truncate_utf8_chars(&content, 10000));
                         out.push('\n');
                         continue;
                     }
-                }
             }
-        }
         out.push_str(line);
         out.push('\n');
     }
@@ -1772,7 +1747,7 @@ mod desktop_bridge_tests {
         let _ = fs::create_dir_all(&tmp_dir);
         let yml = tmp_dir.join("page-test.yml");
         let _ = fs::write(&yml, "- button \"Gonder\" [ref=e7]\n");
-        let raw = format!("### Snapshot r1\n- [Snapshot](..\\page-test.yml)");
+        let raw = "### Snapshot r1\n- [Snapshot](..\\page-test.yml)".to_string();
         let exp = expand_playwright_snapshot_links(&raw, &tmp_dir);
         let _ = fs::remove_dir_all(&tmp_dir);
         assert!(exp.contains("[ref=e7]"), "expanded: {exp}");

@@ -60,7 +60,7 @@ export default function ChatTopBar({ ctx }) {
                 className="inline-flex items-center gap-2 h-8 pl-2.5 pr-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] hover:border-[var(--border)] transition cursor-pointer max-w-full min-w-0"
               >
                 <StatusDot state={modelUp ? "on" : "off"} className="w-1.5 h-1.5 shrink-0" />
-                <span className={`text-[12.5px] font-medium text-[var(--text-primary)] truncate ${rightSplitOpen ? "max-w-[96px]" : "max-w-[180px]"}`}>
+                <span className={`text-[12.5px] font-medium text-[var(--text-primary)] truncate ${rightSplitOpen ? "max-w-[110px]" : "max-w-[260px]"}`}>
                   {activeModel}
                 </span>
                 {!rightSplitOpen && (
@@ -197,7 +197,7 @@ export default function ChatTopBar({ ctx }) {
             )}
 
             {/* Birleşik Araç Grubu */}
-            <div className="inline-flex items-center gap-0.5 h-8 p-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75">
+            <div className="inline-flex items-center gap-0.5 h-8 p-0.5 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/85">
               <button
                 type="button"
                 onClick={toggleAutoSpeak}
@@ -215,6 +215,8 @@ export default function ChatTopBar({ ctx }) {
                 {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               </button>
 
+              <span className="hidden sm:block w-px h-3.5 bg-[var(--border)] mx-0.5" />
+
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
@@ -222,8 +224,10 @@ export default function ChatTopBar({ ctx }) {
                 title="Komut Paleti (Ctrl+P)"
               >
                 <Search className="w-3.5 h-3.5" />
-                <span className="font-mono text-[10px] opacity-75">Ctrl+P</span>
+                <span className="font-mono text-[10px] opacity-80">Ctrl+P</span>
               </button>
+
+              <span className="w-px h-3.5 bg-[var(--border)] mx-0.5" />
 
               <motion.button
                 type="button"

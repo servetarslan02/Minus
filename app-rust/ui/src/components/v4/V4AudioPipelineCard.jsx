@@ -14,7 +14,7 @@ export default function V4AudioPipelineCard({
             <Mic className="w-4 h-4 text-[var(--accent-text)]" />
           </span>
           <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-            Yerel Ses Hattı (Whisper STT & Audio.cpp TTS)
+            Yerel Ses Sistemi (Dinleme ve Konuşma)
           </h3>
         </div>
         <Button

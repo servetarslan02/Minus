@@ -28,19 +28,38 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
         return list.find((s) => s.name === prev.name) || null;
       });
       if (announce) toast(`${list.length} beceri tarandı.`);
+      return list;
     } catch (e) {
       toast(e.message, "err");
+      return [];
     } finally {
       setBusy("skills", false);
     }
   };
 
+  const normalizeSkillSlug = (raw) =>
+    String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/ı/g, "i")
+      .replace(/İ/g, "i")
+      .replace(/ğ/g, "g")
+      .replace(/ü/g, "u")
+      .replace(/ş/g, "s")
+      .replace(/ö/g, "o")
+      .replace(/ç/g, "c")
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^[-_.]+|[-_]+$/g, "")
+      .slice(0, 64);
+
   const createSkill = async () => {
-    const name = newSkillForm.name.trim();
-    if (!name) return toast("Beceri adı gerekli.", "err");
+    const name = normalizeSkillSlug(newSkillForm.name);
+    if (!name) return toast("Geçerli bir beceri adı gerekli (a-z, 0-9, '-', '_').", "err");
     setBusy("saveSkill", true);
     try {
-      const md = `---\nname: ${name}\ndescription: ${newSkillForm.description || name}\n---\n\n# ${name}\n\n${newSkillForm.body || ""}\n`;
+      const rawDesc = String(newSkillForm.description || name).replace(/[\r\n]+/g, " ").trim();
+      const quotedDesc = JSON.stringify(rawDesc || name);
+      const md = `---\nname: ${name}\ndescription: ${quotedDesc}\n---\n\n# ${name}\n\n${newSkillForm.body || ""}\n`;
       await api(`/api/skills/${encodeURIComponent(name)}`, {
         method: "POST",
         body: JSON.stringify({ content: md }),
@@ -48,7 +67,12 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
       toast(`'${name}' becerisi oluşturuldu.`);
       setCreatingSkill(false);
       setNewSkillForm({ name: "", description: "", body: "" });
-      await loadSkills();
+      const list = await loadSkills();
+      const created = list.find((s) => s.name === name);
+      if (created) {
+        setSelectedSkill(created);
+        setSkillContent(created.content || md);
+      }
     } catch (e) {
       toast(e.message, "err");
     } finally {

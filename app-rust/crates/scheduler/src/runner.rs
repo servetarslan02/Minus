@@ -2,7 +2,7 @@
 
 use crate::ScheduledTaskStore;
 use std::{
-    path::PathBuf,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,22 +13,35 @@ fn field_matches(field: &str, value: u32, min_val: u32) -> bool {
     }
     for part in f.split(',') {
         let p = part.trim();
-        if let Some(step_str) = p.strip_prefix("*/") {
-            if let Ok(step) = step_str.parse::<u32>() {
-                if step > 0 && value >= min_val && (value - min_val) % step == 0 {
-                    return true;
+        let (base, step_opt) = match p.split_once('/') {
+            Some((b, s)) => {
+                let Ok(step) = s.parse::<u32>() else { continue };
+                if step == 0 {
+                    continue;
                 }
+                (b.trim(), Some(step))
             }
-        } else if let Some((a, b)) = p.split_once('-') {
-            if let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>()) {
-                if value >= lo && value <= hi {
-                    return true;
-                }
-            }
-        } else if let Ok(exact) = p.parse::<u32>() {
-            if value == exact {
+            None => (p, None),
+        };
+        if base == "*" {
+            let step = step_opt.unwrap_or(1);
+            if value >= min_val && (value - min_val).is_multiple_of(step) {
                 return true;
             }
+        } else if let Some((a, b)) = base.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>())
+                && lo <= hi
+                && value >= lo
+                && value <= hi
+                && step_opt.map(|st| (value - lo).is_multiple_of(st)).unwrap_or(true)
+            {
+                return true;
+            }
+        } else if step_opt.is_none()
+            && let Ok(exact) = base.parse::<u32>()
+            && value == exact
+        {
+            return true;
         }
     }
     false
@@ -72,9 +85,103 @@ pub fn unix_to_utc_parts(secs: u64) -> (u32, u32, u32, u32, u32) {
     (minute, hour, day, month, dow)
 }
 
-/// Dakikada bir zamanı gelen görevleri kontrol edip `on_due` geri çağrısını tetikler.
-/// Aynı UTC dakikasında daha önce çalışmış görevleri tekrar tetiklemez.
-pub fn tick_due_tasks<F>(data_dir: &PathBuf, mut on_due: F) -> usize
+/// Verilen cron ifadesinin geçerli 5-alanlı (`dk sa gün ay haftanın_günü`) yapıda ve sınırlar içinde olup olmadığını kontrol eder.
+pub fn is_valid_cron(expr: &str) -> bool {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let bounds = [(0u32, 59u32), (0, 23), (1, 31), (1, 12), (0, 7)];
+    let field_ok = |f: &str, lo_lim: u32, hi_lim: u32| {
+        if f == "*" {
+            return true;
+        }
+        f.split(',').all(|part| {
+            let p = part.trim();
+            if p.is_empty() {
+                return false;
+            }
+            let (base, step_opt) = match p.split_once('/') {
+                Some((b, s)) => {
+                    let Ok(st) = s.parse::<u32>() else { return false };
+                    if st == 0 || st > hi_lim.max(1) {
+                        return false;
+                    }
+                    (b.trim(), Some(st))
+                }
+                None => (p, None),
+            };
+            if base == "*" {
+                return true;
+            }
+            if let Some((a, b)) = base.split_once('-') {
+                matches!(
+                    (a.parse::<u32>(), b.parse::<u32>()),
+                    (Ok(lo), Ok(hi)) if lo <= hi && lo >= lo_lim && hi <= hi_lim
+                )
+            } else {
+                step_opt.is_none()
+                    && base
+                        .parse::<u32>()
+                        .map(|v| v >= lo_lim && v <= hi_lim)
+                        .unwrap_or(false)
+            }
+        })
+    };
+    parts
+        .iter()
+        .zip(bounds.iter())
+        .all(|(p, &(lo, hi))| field_ok(p, lo, hi))
+}
+
+/// Sistem yerel saatini `(minute, hour, day, month, dow)` olarak döndürür (Windows'ta `GetLocalTime`, diğerlerinde UTC).
+#[cfg(windows)]
+pub fn local_time_parts(_secs: u64) -> (u32, u32, u32, u32, u32) {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin {
+        w_year: 0,
+        w_month: 0,
+        w_day_of_week: 0,
+        w_day: 0,
+        w_hour: 0,
+        w_minute: 0,
+        w_second: 0,
+        w_milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (
+        st.w_minute as u32,
+        st.w_hour as u32,
+        st.w_day as u32,
+        st.w_month as u32,
+        st.w_day_of_week as u32,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn local_time_parts(secs: u64) -> (u32, u32, u32, u32, u32) {
+    unix_to_utc_parts(secs)
+}
+
+/// Dakikada bir zamanı gelen görevleri **yerel saate göre** kontrol edip `on_due` geri çağrısını tetikler.
+/// Aynı dakikada daha önce çalışmış görevleri tekrar tetiklemez.
+pub fn tick_due_tasks<F>(data_dir: &Path, mut on_due: F) -> usize
 where
     F: FnMut(&crate::ScheduledTask) -> Result<String, String>,
 {
@@ -84,7 +191,7 @@ where
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let current_minute_bucket = (secs / 60) as i64;
-    let (min, hr, day, mon, dow) = unix_to_utc_parts(secs);
+    let (min, hr, day, mon, dow) = local_time_parts(secs);
     let mut ran = 0usize;
     for task in store.list() {
         if !task.enabled {
@@ -95,13 +202,12 @@ where
         }
         if cron_matches_utc(&task.schedule, min, hr, day, mon, dow) {
             let started_at_ms = minus_core::now_ms();
-            match on_due(&task) {
-                Ok(out) => {
-                    let _ = store.record_run_with_start(task.id, started_at_ms, true, &out);
-                }
-                Err(err) => {
-                    let _ = store.record_run_with_start(task.id, started_at_ms, false, &err);
-                }
+            let res = match on_due(&task) {
+                Ok(out) => store.record_run_with_start(task.id, started_at_ms, true, &out),
+                Err(err) => store.record_run_with_start(task.id, started_at_ms, false, &err),
+            };
+            if let Err(e) = res {
+                eprintln!("[minus-scheduler] record_run_with_start hatası (task_id={}): {e}", task.id);
             }
             ran += 1;
         }
@@ -120,6 +226,31 @@ mod tests {
         assert!(!cron_matches_utc("*/5 * * * *", 14, 10, 24, 12, 4));
         assert!(cron_matches_utc("0 9-17 * * 1-5", 0, 12, 24, 12, 3));
         assert!(cron_matches_utc("0 10 * * 7", 0, 10, 27, 12, 0));
+        // Aralık+adım (A-B/N) desteği
+        assert!(cron_matches_utc("0-30/5 8-18/2 * * *", 15, 10, 24, 12, 4));
+        assert!(!cron_matches_utc("0-30/5 8-18/2 * * *", 35, 10, 24, 12, 4));
+        assert!(!cron_matches_utc("0-30/5 8-18/2 * * *", 15, 11, 24, 12, 4));
+    }
+
+    #[test]
+    fn cron_validator_accepts_valid_and_rejects_invalid() {
+        assert!(is_valid_cron("0 9 * * *"));
+        assert!(is_valid_cron("*/15 8-18 1,15 * 1-5"));
+        assert!(is_valid_cron("0-30/5 8-18/2 * * 1-5"));
+        assert!(is_valid_cron("59 23 31 12 7"));
+        assert!(!is_valid_cron("0 9 * *"));
+        assert!(!is_valid_cron("0 9 * * * *"));
+        assert!(!is_valid_cron("abc 9 * * *"));
+        assert!(!is_valid_cron("*/0 * * * *"));
+        assert!(!is_valid_cron("0-30/0 * * * *"));
+        assert!(!is_valid_cron("5/2 * * * *"));
+        assert!(!is_valid_cron("0 10-5 * * *"));
+        assert!(!is_valid_cron("60 9 * * *"));
+        assert!(!is_valid_cron("0 24 * * *"));
+        assert!(!is_valid_cron("0 9 0 * *"));
+        assert!(!is_valid_cron("0 9 32 * *"));
+        assert!(!is_valid_cron("0 9 * 13 *"));
+        assert!(!is_valid_cron("0 9 * * 8"));
     }
 
     #[test]

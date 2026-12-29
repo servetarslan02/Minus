@@ -108,6 +108,36 @@ async fn try_cloudflare_embeddings(
     fetch_embeddings_with_auth(http, &url, Some(&tok), model, inputs).await
 }
 
+fn redact_for_cloud_embedding(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, tok) in text.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let core = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
+        let low = core.to_ascii_lowercase();
+        let is_secret = low.starts_with("sk-")
+            || low.starts_with("ghp_")
+            || low.starts_with("gho_")
+            || low.starts_with("github_pat_")
+            || low.starts_with("hf_")
+            || low.starts_with("aiza")
+            || low.starts_with("akia")
+            || low.starts_with("asia")
+            || low.starts_with("xoxb-")
+            || low.starts_with("xoxp-")
+            || low.starts_with("glpat-")
+            || low.starts_with("jvs_")
+            || (core.starts_with("eyJ") && core.len() >= 24 && core.split('.').count() == 3);
+        if is_secret {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
 /// Yapılandırmaya göre (`auto`, `gemini`, `cloudflare`, `cloud`, `local`, `disabled`) en uygun
 /// embedding kaynağını seçer; `auto` modunda Gemini (tüm anahtarlar) -> Cloudflare failover yapar.
 pub async fn fetch_embeddings_smart(
@@ -119,24 +149,25 @@ pub async fn fetch_embeddings_smart(
         return (Some(Vec::new()), "none");
     }
     let cfg = load_embed_config(data_dir);
+    let redacted_inputs: Vec<String> = inputs.iter().map(|s| redact_for_cloud_embedding(s)).collect();
     match cfg.provider.as_str() {
         "auto" => {
-            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, inputs).await {
+            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, &redacted_inputs).await {
                 return (Some(vecs), "gemini_cloud");
             }
-            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, inputs).await {
+            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, &redacted_inputs).await {
                 return (Some(vecs), "cloudflare_cloud");
             }
             (None, "fts5_hash")
         }
         "gemini" => {
-            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, inputs).await {
+            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, &redacted_inputs).await {
                 return (Some(vecs), "gemini_cloud");
             }
             (None, "fts5_hash")
         }
         "cloudflare" => {
-            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, inputs).await {
+            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, &redacted_inputs).await {
                 return (Some(vecs), "cloudflare_cloud");
             }
             (None, "fts5_hash")
@@ -148,7 +179,7 @@ pub async fn fetch_embeddings_smart(
                 Some(cfg.api_key.as_str())
             };
             if let Some(vecs) =
-                fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, inputs).await
+                fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, &redacted_inputs).await
             {
                 return (Some(vecs), "cloud_api");
             }
@@ -164,16 +195,121 @@ pub async fn fetch_embeddings_smart(
     }
 }
 
-/// Hem Gemini (keşfedilen anahtarlarla) hem de Cloudflare Workers AI embedding uçlarını canlı test eder.
+/// Yapılandırılmış embedding moduna göre (`auto`, `gemini`, `cloudflare`, `cloud`, `local`, `disabled`)
+/// doğru kaynağı canlı test eder.
 pub async fn test_cloud_embeddings(http: &Client, data_dir: &Path) -> Value {
     let cfg = load_embed_config(data_dir);
     let probe = vec!["Jarvis embedding bağlantısı testi".to_string()];
 
-    // 1. Gemini testi
+    // Disabled modu: dış ağa çıkmadan FTS5/Hash aktif olarak bildir.
+    if cfg.provider == "disabled" {
+        return json!({
+            "ok": true,
+            "configured_mode": "disabled",
+            "active_provider": "fts5_hash",
+            "message": "Embedding devre dışı; yalnızca yerel FTS5 + 128d hash aktif.",
+            "gemini": Value::Null,
+            "cloudflare": Value::Null
+        });
+    }
+
+    // Özel OpenAI-uyumlu bulut API modu: yalnızca yapılandırılan api_url/model/api_key ucunu test et.
+    if cfg.provider == "cloud" {
+        let t_c = std::time::Instant::now();
+        let key = if cfg.api_key.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.api_key.as_str())
+        };
+        let custom_res = if cfg.api_url.trim().is_empty() {
+            json!({
+                "ok": false,
+                "url": "",
+                "model": cfg.model,
+                "dim": 0,
+                "latency_ms": 0,
+                "error": "Özel API Endpoint URL boş"
+            })
+        } else {
+            match fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, &probe).await {
+                Some(vecs) => json!({
+                    "ok": true,
+                    "url": cfg.api_url,
+                    "model": cfg.model,
+                    "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
+                    "latency_ms": t_c.elapsed().as_millis() as u64,
+                    "error": Value::Null
+                }),
+                None => json!({
+                    "ok": false,
+                    "url": cfg.api_url,
+                    "model": cfg.model,
+                    "dim": 0,
+                    "latency_ms": t_c.elapsed().as_millis() as u64,
+                    "error": "Özel bulut embedding isteği başarısız oldu"
+                }),
+            }
+        };
+        let ok = custom_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        return json!({
+            "ok": ok,
+            "configured_mode": "cloud",
+            "active_provider": if ok { "cloud_api" } else { "fts5_hash" },
+            "custom": custom_res,
+            "gemini": Value::Null,
+            "cloudflare": Value::Null
+        });
+    }
+
+    // Yerel GGUF sunucu modu: buluta çıkmadan :18084 portunu test et.
+    if cfg.provider == "local" {
+        let t_l = std::time::Instant::now();
+        let running = minus_core::port_open(DEFAULT_EMBED_PORT);
+        let local_res = if !running {
+            json!({
+                "ok": false,
+                "port": DEFAULT_EMBED_PORT,
+                "dim": 0,
+                "latency_ms": 0,
+                "error": format!("Yerel embedding sunucusu (:{DEFAULT_EMBED_PORT}) çalışmıyor")
+            })
+        } else {
+            match fetch_embeddings(http, &embed_base_url(), "bge", &probe).await {
+                Some(vecs) => json!({
+                    "ok": true,
+                    "port": DEFAULT_EMBED_PORT,
+                    "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
+                    "latency_ms": t_l.elapsed().as_millis() as u64,
+                    "error": Value::Null
+                }),
+                None => json!({
+                    "ok": false,
+                    "port": DEFAULT_EMBED_PORT,
+                    "dim": 0,
+                    "latency_ms": t_l.elapsed().as_millis() as u64,
+                    "error": "Yerel embedding sunucusu yanıt vermedi"
+                }),
+            }
+        };
+        let ok = local_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        return json!({
+            "ok": ok,
+            "configured_mode": "local",
+            "active_provider": if ok { "local_gguf" } else { "fts5_hash" },
+            "local": local_res,
+            "gemini": Value::Null,
+            "cloudflare": Value::Null
+        });
+    }
+
+    // 1. Gemini testi (auto veya gemini modunda)
+    let test_gem = cfg.provider == "auto" || cfg.provider == "gemini";
     let gem_keys = discover_gemini_keys(&cfg);
     let gem_model = resolve_gemini_model(&cfg);
     let t_gem = std::time::Instant::now();
-    let gem_res = if gem_keys.is_empty() {
+    let gem_res = if !test_gem {
+        Value::Null
+    } else if gem_keys.is_empty() {
         json!({
             "ok": false,
             "keys_found": 0,
@@ -206,51 +342,63 @@ pub async fn test_cloud_embeddings(http: &Client, data_dir: &Path) -> Value {
         }
     };
 
-    // 2. Cloudflare Workers AI testi
+    // 2. Cloudflare Workers AI testi (auto veya cloudflare modunda)
+    let test_cf = cfg.provider == "auto" || cfg.provider == "cloudflare";
     let cf_creds = discover_cloudflare_creds(&cfg);
     let cf_model = resolve_cf_model(&cfg);
     let t_cf = std::time::Instant::now();
-    let cf_res = match cf_creds {
-        None => json!({
-            "ok": false,
-            "configured": false,
-            "model": cf_model,
-            "dim": 0,
-            "latency_ms": 0,
-            "error": "Cloudflare hesap kimliği veya token bulunamadı"
-        }),
-        Some(_) => match try_cloudflare_embeddings(http, &cfg, &probe).await {
-            Some(vecs) => json!({
-                "ok": true,
-                "configured": true,
-                "model": cf_model,
-                "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
-                "latency_ms": t_cf.elapsed().as_millis() as u64,
-                "error": Value::Null
-            }),
+    let cf_res = if !test_cf {
+        Value::Null
+    } else {
+        match cf_creds {
             None => json!({
                 "ok": false,
-                "configured": true,
+                "configured": false,
                 "model": cf_model,
                 "dim": 0,
-                "latency_ms": t_cf.elapsed().as_millis() as u64,
-                "error": "Cloudflare embedding isteği başarısız oldu"
+                "latency_ms": 0,
+                "error": "Cloudflare hesap kimliği veya token bulunamadı"
             }),
-        },
+            Some(_) => match try_cloudflare_embeddings(http, &cfg, &probe).await {
+                Some(vecs) => json!({
+                    "ok": true,
+                    "configured": true,
+                    "model": cf_model,
+                    "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
+                    "latency_ms": t_cf.elapsed().as_millis() as u64,
+                    "error": Value::Null
+                }),
+                None => json!({
+                    "ok": false,
+                    "configured": true,
+                    "model": cf_model,
+                    "dim": 0,
+                    "latency_ms": t_cf.elapsed().as_millis() as u64,
+                    "error": "Cloudflare embedding isteği başarısız oldu"
+                }),
+            },
+        }
     };
 
     let gem_ok = gem_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let cf_ok = cf_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    let active_provider = match cfg.provider.as_str() {
-        "cloudflare" if cf_ok => "cloudflare_cloud",
-        "gemini" if gem_ok => "gemini_cloud",
-        "auto" if gem_ok => "gemini_cloud",
-        "auto" if cf_ok => "cloudflare_cloud",
-        other => other,
+    let (overall_ok, active_provider) = match cfg.provider.as_str() {
+        "cloudflare" => (cf_ok, if cf_ok { "cloudflare_cloud" } else { "fts5_hash" }),
+        "gemini" => (gem_ok, if gem_ok { "gemini_cloud" } else { "fts5_hash" }),
+        _ => (
+            gem_ok || cf_ok,
+            if gem_ok {
+                "gemini_cloud"
+            } else if cf_ok {
+                "cloudflare_cloud"
+            } else {
+                "fts5_hash"
+            },
+        ),
     };
 
     json!({
-        "ok": gem_ok || cf_ok,
+        "ok": overall_ok,
         "configured_mode": cfg.provider,
         "active_provider": active_provider,
         "gemini": gem_res,
@@ -393,14 +541,16 @@ const FTS_STOPWORDS: &[&str] = &[
 ];
 
 pub(crate) fn sanitize_fts_query(q: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
     q.split(|c: char| !c.is_alphanumeric())
         .filter(|w| {
             if w.chars().count() < 3 {
                 return false;
             }
-            let lower = w.to_lowercase();
-            !FTS_STOPWORDS.contains(&lower.as_str())
+            let lower = w.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
+            !FTS_STOPWORDS.contains(&lower.as_str()) && seen.insert(lower)
         })
+        .take(16)
         .map(|w| format!("\"{w}\""))
         .collect::<Vec<_>>()
         .join(" OR ")
@@ -666,25 +816,22 @@ mod tests {
                         break;
                     }
                     buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             let he = pos + 4;
                             header_end = Some(he);
                             let headers = String::from_utf8_lossy(&buf[..he]);
                             for line in headers.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length") {
                                         content_len = v.trim().parse().unwrap_or(0);
                                     }
-                                }
                             }
                         }
-                    }
-                    if let Some(he) = header_end {
-                        if buf.len() >= he + content_len {
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len {
                             break;
                         }
-                    }
                 }
 
                 let raw = String::from_utf8_lossy(&buf);
@@ -837,6 +984,217 @@ mod tests {
         assert_eq!(store.search_fast_fts("YedekHashKorumasi", 5).len(), 1);
 
         server.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    #[ignore = "Canlı Minus rag.db + gerçek bulut embedding uçları denetimi"]
+    async fn live_rag_system_and_cloud_embed_audit() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data");
+        let cfg = load_embed_config(&data_dir);
+        println!(
+            "[LIVE CONFIG] provider={} model={} cf_model={} has_api_key={} gemini_keys={} cf_ready={}",
+            cfg.provider,
+            cfg.model,
+            cfg.cf_model,
+            !cfg.api_key.trim().is_empty(),
+            discover_gemini_keys(&cfg).len(),
+            discover_cloudflare_creds(&cfg).is_some()
+        );
+
+        let rag_db = data_dir.join("veri").join("rag.db");
+        if rag_db.exists() {
+            let conn = open_sqlite_ro(&rag_db).expect("rag.db ro");
+            let docs: i64 = conn.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0)).unwrap_or(0);
+            let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0)).unwrap_or(0);
+            let roots: i64 = conn.query_row("SELECT COUNT(*) FROM sync_roots", [], |r| r.get(0)).unwrap_or(0);
+            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap_or_default();
+            let mut dims: Vec<(i64, i64)> = Vec::new();
+            if let Ok(mut st) = conn.prepare("SELECT LENGTH(embedding)/4, COUNT(*) FROM chunks GROUP BY LENGTH(embedding)/4")
+                && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                    dims.extend(rows.flatten());
+                }
+            println!(
+                "[LIVE RAG DB] docs={docs} chunks={chunks} sync_roots={roots} integrity={integrity} dims={dims:?}"
+            );
+        } else {
+            println!("[LIVE RAG DB] missing");
+        }
+
+        let http = Client::new();
+        let test_res = test_cloud_embeddings(&http, &data_dir).await;
+        println!("[LIVE EMBED TEST] {}", serde_json::to_string(&test_res).unwrap());
+    }
+
+    #[test]
+    fn prune_missing_files_removes_external_content_fts5_entries() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let fpath = ws.join("silinecek.md");
+        fs::write(&fpath, "BenzersizSilinecekKelime test içeriği.").unwrap();
+
+        let store = RagStore::new(&tmp);
+        store.sync_folder(&ws).unwrap();
+        assert_eq!(store.search_fast_fts("BenzersizSilinecekKelime", 5).len(), 1);
+
+        // Dosyayı diskten sil ve prune_missing_files çağır
+        fs::remove_file(&fpath).unwrap();
+        let pruned = store.prune_missing_files();
+        assert_eq!(pruned, 1, "Silinen dosya prune edilmeli");
+
+        // External-content FTS5 satırı da temizlenmiş olmalı (search_hybrid dahil)
+        let fts_count: i64 = open_sqlite_ro(store.db_path())
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_count, 0);
+        let hits = store.search_hybrid("BenzersizSilinecekKelime", None, 5);
+        assert!(hits.is_empty(), "Silinen dosya FTS5/hibrit aramada görünmemeli: {hits:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discover_gemini_keys_does_not_leak_custom_cloud_api_key() {
+        let mut cfg = EmbedConfig::default();
+        cfg.provider = "cloud".to_string();
+        let fake_or_key = concat!("sk-", "openrouter-secret-only");
+        cfg.api_key = fake_or_key.to_string();
+        let keys = discover_gemini_keys(&cfg);
+        assert!(
+            !keys.iter().any(|k| k == fake_or_key),
+            "Özel cloud API anahtarı Gemini anahtar listesine sızmamalı!"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cloud_embeddings_respects_cloud_local_and_disabled_modes() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_modes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let http = Client::builder().no_proxy().build().unwrap();
+
+        // 1. disabled modu dış ağa çıkmadan ok=true / fts5_hash dönmeli
+        let mut cfg = EmbedConfig::default();
+        cfg.provider = "disabled".to_string();
+        save_embed_config(&tmp, &cfg).unwrap();
+        let res_dis = test_cloud_embeddings(&http, &tmp).await;
+        assert_eq!(res_dis["ok"], json!(true));
+        assert_eq!(res_dis["active_provider"], json!("fts5_hash"));
+        assert!(res_dis["gemini"].is_null());
+        assert!(res_dis["cloudflare"].is_null());
+
+        // 2. cloud modu yalnızca yapılandırılan özel URL'yi test etmeli
+        let (addr, hits, auth_ok, server) =
+            spawn_mock_embed_server("200 OK", Some("custom-token-77")).await;
+        cfg.provider = "cloud".to_string();
+        cfg.api_url = format!("http://{addr}/v1/embeddings");
+        cfg.api_key = "custom-token-77".to_string();
+        cfg.model = "custom-4d".to_string();
+        save_embed_config(&tmp, &cfg).unwrap();
+        let res_cloud = test_cloud_embeddings(&http, &tmp).await;
+        assert_eq!(res_cloud["ok"], json!(true));
+        assert_eq!(res_cloud["active_provider"], json!("cloud_api"));
+        assert_eq!(res_cloud["custom"]["dim"], json!(4));
+        assert!(res_cloud["gemini"].is_null());
+        assert!(res_cloud["cloudflare"].is_null());
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(auth_ok.load(std::sync::atomic::Ordering::SeqCst));
+        server.abort();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_folder_async_reembeds_when_provider_dimension_changes() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_reembed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("doc.md"), "BoyutDegisimTesti belgesi içeriği.").unwrap();
+
+        let store = RagStore::new(&tmp);
+        let http = Client::builder().no_proxy().build().unwrap();
+
+        // Önce disabled (128d hash = 512 bayt) ile indeksle
+        let mut cfg = EmbedConfig::default();
+        cfg.provider = "disabled".to_string();
+        save_embed_config(&tmp, &cfg).unwrap();
+        let r1 = store.sync_folder_async(&ws, &http).await.unwrap();
+        assert_eq!(r1["chunks_added"], json!(1));
+        let len1: i64 = open_sqlite_ro(store.db_path())
+            .unwrap()
+            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(len1, 512);
+
+        // Şimdi özel 4d bulut ucuna (16 bayt) geç ve tekrar sync et -> yeniden gömmeli!
+        let (addr, _hits, _auth_ok, server) = spawn_mock_embed_server("200 OK", None).await;
+        cfg.provider = "cloud".to_string();
+        cfg.api_url = format!("http://{addr}/v1/embeddings");
+        cfg.model = "mock-4d".to_string();
+        save_embed_config(&tmp, &cfg).unwrap();
+        let r2 = store.sync_folder_async(&ws, &http).await.unwrap();
+        assert_eq!(r2["embedding_mode"], json!("cloud_api"));
+        assert_eq!(r2["chunks_added"], json!(1), "Sağlayıcı değişince belge yeniden gömülmeli");
+        let len2: i64 = open_sqlite_ro(store.db_path())
+            .unwrap()
+            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(len2, 16);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rag_audit_regressions_sensitive_files_deleted_hits_zero_byte_and_fts_turkish() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_audit_{}", std::process::id()));
+        let ws = tmp.join("ws");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1) Hassas yapılandırma/sır dosyaları sync_folder tarafından asla indekslenmemeli
+        fs::write(ws.join("auth.json"), format!(r#"{{"api_keys":["{}"]}}"#, concat!("jvs_", "supersecret1234567890"))).unwrap();
+        fs::write(ws.join("cloud-providers.json"), format!(r#"[{{"api_key":"{}"}}]"#, concat!("sk-", "live-secret1234567890"))).unwrap();
+        fs::write(ws.join("embed-config.json"), format!(r#"{{"api_key":"{}"}}"#, concat!("AIza", "SySecret1234567890"))).unwrap();
+        fs::write(ws.join(".env"), format!("SECRET_TOKEN={}", concat!("ghp_", "1234567890abcdef"))).unwrap();
+        let good_file = ws.join("notlar.md");
+        fs::write(&good_file, "İstanbul projesi için hibrit RAG mimarisi ve BM25 puanlaması.").unwrap();
+
+        let store = RagStore::new(&tmp);
+        let synced = store.sync_folder(&ws).unwrap();
+        assert_eq!(synced["files_scanned"], json!(1), "Yalnızca notlar.md indekslenmeli");
+        assert!(store.search_hybrid("jvs_supersecret1234567890", None, 5).is_empty());
+
+        // 2) Silinen mutlak dosya search_hybrid sonuçlarından hemen elenmeli ve prune_missing_files temizlemeli
+        assert!(!store.search_hybrid("İstanbul hibrit BM25", None, 5).is_empty());
+        fs::remove_file(&good_file).unwrap();
+        assert!(
+            store.search_hybrid("İstanbul hibrit BM25", None, 5).is_empty(),
+            "Silinmiş dosya search_hybrid sonucunda dönmemeli"
+        );
+        let pruned = store.prune_missing_files();
+        assert_eq!(pruned, 1);
+
+        // 3) 0-bayt PDF/DOCX/OCR dosyaları panik veya hang olmadan temiz hata dönmeli
+        let empty_pdf = ws.join("empty.pdf");
+        let empty_docx = ws.join("empty.docx");
+        let empty_png = ws.join("empty.png");
+        fs::write(&empty_pdf, b"").unwrap();
+        fs::write(&empty_docx, b"").unwrap();
+        fs::write(&empty_png, b"").unwrap();
+        assert!(extract_pdf_text_basic(&empty_pdf).is_err());
+        assert!(extract_docx_text(&empty_docx).is_err());
+        assert!(extract_image_ocr_windows(&empty_png).is_err());
+
+        // 4) sanitize_fts_query Türkçe İ/ı normalizasyonu ve 16 terim tavanı
+        let long_q = (0..30).map(|i| format!("terim{i}")).collect::<Vec<_>>().join(" ");
+        let sanitized = sanitize_fts_query(&long_q);
+        assert_eq!(sanitized.split(" OR ").count(), 16);
+        assert!(!sanitize_fts_query("İÇİN İLE").contains("İÇİN"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

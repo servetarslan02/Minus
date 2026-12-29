@@ -5,17 +5,17 @@ import { Badge, Button, SegmentedControl } from "../ui.jsx";
 const FILE_META = {
   kurallar: {
     file: "kurallar.md",
-    desc: "Minus sistem talimatları ve davranış kuralları",
+    desc: "Asistanın nasıl konuşacağını, nelere dikkat edeceğini ve davranış kurallarını belirle",
     lang: "Markdown",
   },
   yaml: {
-    file: "qwen-kod.yaml",
-    desc: "Ajan profilleri, model varsayılanları ve araç grupları",
+    file: "qwen4.yaml",
+    desc: "Asistan profillerini, varsayılan model ayarlarını ve kullanabileceği araç gruplarını düzenle",
     lang: "YAML",
   },
   browser: {
     file: "tarayici-ayar.json",
-    desc: "Tarayıcı oturumu, zaman aşımı ve otomasyon ayarları",
+    desc: "Yerleşik tarayıcının oturum, bekleme süresi ve otomatik işlem ayarlarını düzenle",
     lang: "JSON",
   },
 };
@@ -54,7 +54,7 @@ export default function AgentTab({
   const handleSave = useCallback(() => {
     if (isBusy("saveConfig") || !jsonValid) return;
     if (agentSub === "kurallar") saveConfig({ kurallar }, "kurallar.md");
-    else if (agentSub === "yaml") saveConfig({ yaml_raw: yamlRaw }, "qwen-kod.yaml");
+    else if (agentSub === "yaml") saveConfig({ yaml_raw: yamlRaw }, "qwen4.yaml");
     else saveConfig({ tarayici_ayar: tarayiciAyar }, "tarayici-ayar.json");
   }, [agentSub, isBusy, jsonValid, kurallar, saveConfig, tarayiciAyar, yamlRaw]);
 
@@ -81,7 +81,7 @@ export default function AgentTab({
           onChange={setAgentSub}
           options={[
             { value: "kurallar", label: "kurallar.md" },
-            { value: "yaml", label: "qwen-kod.yaml" },
+            { value: "yaml", label: "qwen4.yaml" },
             { value: "browser", label: "tarayici-ayar.json" },
           ]}
         />
@@ -113,6 +113,13 @@ export default function AgentTab({
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {agentSub === "kurallar" && chars > 8000 && (
+              <Badge tone="warning">
+                <span className="inline-flex items-center gap-1">
+                  <AlertTriangle className="w-3 h-3" /> 8.000 karakter sınırı aşıldı
+                </span>
+              </Badge>
+            )}
             {agentSub === "browser" && (
               <Badge tone={jsonValid ? "success" : "danger"}>
                 {jsonValid ? (

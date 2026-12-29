@@ -1,10 +1,26 @@
 use super::*;
 
+const STREAM_CHUNK_IDLE_TIMEOUT_SECS: u64 = 90;
+
+async fn wait_job_cancelled(job: &StreamJob) {
+    loop {
+        let notified = job.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub(super) struct StreamRoundOutcome {
     pub(super) round_text: String,
     pub(super) calls_to_run: Vec<(String, String, Value, Option<String>)>,
     pub(super) should_break: bool,
     pub(super) context_overflow: bool,
+    pub(super) stream_failed: bool,
+    pub(super) error_text: Option<String>,
     pub(super) finish_reason: Option<String>,
     pub(super) text_loop_warning: Option<String>,
 }
@@ -19,6 +35,7 @@ pub(super) async fn run_stream_round(
     messages: &[Value],
     tools_schema: &Value,
     reasoning_effort_bg: &str,
+    max_tokens: Option<u64>,
     _round: usize,
     round_prompt_tok: u64,
     prev_cached_ctx: u64,
@@ -49,7 +66,12 @@ pub(super) async fn run_stream_round(
                         "reasoning_effort": reasoning_effort_bg
                     })
                 };
-                let llama_payload = json!({
+                let top_level_effort = if reasoning_effort_bg == "off" {
+                    "none"
+                } else {
+                    reasoning_effort_bg
+                };
+                let mut llama_payload = json!({
                     "model": request_model,
                     "messages": messages,
                     "stream": true,
@@ -57,8 +79,39 @@ pub(super) async fn run_stream_round(
                     "cache_prompt": true,
                     "tools": tools_schema,
                     "tool_choice": "auto",
+                    "reasoning_effort": top_level_effort,
                     "chat_template_kwargs": chat_template_kwargs
                 });
+                if let Some(mt) = max_tokens.filter(|&v| v > 0)
+                    && let Some(obj) = llama_payload.as_object_mut()
+                {
+                    obj.insert("max_tokens".to_string(), json!(mt));
+                }
+                if cloud_provider.is_none()
+                    && minus_agent::is_strata_url(backend_base)
+                    && let Some(cfg) = minus_agent::find_strata_config_for_model(request_model)
+                    && let Some(samp) = cfg.get("sampling").and_then(|v| v.as_object())
+                    && let Some(obj) = llama_payload.as_object_mut()
+                {
+                    for key in [
+                        "temperature",
+                        "top_p",
+                        "top_k",
+                        "min_p",
+                        "repetition_penalty",
+                        "presence_penalty",
+                        "frequency_penalty",
+                        "penalty_last_n",
+                        "seed",
+                    ] {
+                        if let Some(val) = samp.get(key) {
+                            if key == "penalty_last_n" && val.as_u64() == Some(0) {
+                                continue;
+                            }
+                            obj.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
                 let req_start = std::time::Instant::now();
                 let est_total_prompt_tok = round_prompt_tok.max(1);
                 let uncached_prompt_tok = if prev_cached_ctx > 0 {
@@ -84,19 +137,14 @@ pub(super) async fn run_stream_round(
                 let mut tc_acc: std::collections::BTreeMap<usize, (String, String, String)> =
                     std::collections::BTreeMap::new();
                 let mut round_error = false;
+                let mut round_error_text: Option<String> = None;
+                let mut saw_done_or_finish = false;
                 let mut text_loop_warning: Option<String> = None;
                 let mut last_finish_reason: Option<String> = None;
 
                 let stream_outcome: Result<minus_agent::cloud::ChatByteStream, (u16, String)> = tokio::select! {
                     biased;
-                    _ = async {
-                        loop {
-                            if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
-                                break;
-                            }
-                            job_bg.notify.notified().await;
-                        }
-                    } => {
+                    _ = wait_job_cancelled(job_bg) => {
                         push(Bytes::from_static(
                             b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
                         ));
@@ -106,6 +154,8 @@ pub(super) async fn run_stream_round(
                             calls_to_run: Vec::new(),
                             should_break: true,
                             context_overflow: false,
+                            stream_failed: false,
+                            error_text: None,
                             finish_reason: last_finish_reason,
                             text_loop_warning: None,
                         };
@@ -114,19 +164,45 @@ pub(super) async fn run_stream_round(
                         if let Some(cfg) = cloud_provider {
                             minus_agent::cloud::send_cloud_chat_stream(&state_bg.http, cfg, &llama_payload)
                                 .await
-                                .map_err(|e| (502, e))
+                                .map_err(|e| (e.status.unwrap_or(502), e.message))
                         } else {
-                            match send_llama_chat_stream(&state_bg.http, &backend_base, &llama_payload).await {
-                                Ok(resp) if resp.status().is_success() => {
-                                    let s: minus_agent::cloud::ChatByteStream = Box::pin(resp.bytes_stream());
-                                    Ok(s)
+                            let wait_start = std::time::Instant::now();
+                            let mut last_ka = std::time::Instant::now();
+                            loop {
+                                match send_llama_chat_stream(&state_bg.http, backend_base, &llama_payload).await {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        let s: minus_agent::cloud::ChatByteStream = Box::pin(resp.bytes_stream());
+                                        break Ok(s);
+                                    }
+                                    Ok(resp) => {
+                                        let code = resp.status().as_u16();
+                                        let txt = resp.text().await.unwrap_or_default();
+                                        if is_model_loading_error(code, &txt)
+                                            && wait_start.elapsed() < Duration::from_secs(120)
+                                        {
+                                            if last_ka.elapsed() >= Duration::from_secs(4) {
+                                                push(Bytes::from_static(b": keepalive\n\n"));
+                                                last_ka = std::time::Instant::now();
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(800)).await;
+                                            continue;
+                                        }
+                                        break Err((code, txt));
+                                    }
+                                    Err(e) => {
+                                        if is_local_model_booting(state_bg)
+                                            && wait_start.elapsed() < Duration::from_secs(120)
+                                        {
+                                            if last_ka.elapsed() >= Duration::from_secs(4) {
+                                                push(Bytes::from_static(b": keepalive\n\n"));
+                                                last_ka = std::time::Instant::now();
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(800)).await;
+                                            continue;
+                                        }
+                                        break Err((502, e));
+                                    }
                                 }
-                                Ok(resp) => {
-                                    let code = resp.status().as_u16();
-                                    let txt = resp.text().await.unwrap_or_default();
-                                    Err((code, txt))
-                                }
-                                Err(e) => Err((502, e)),
                             }
                         }
                     } => res
@@ -145,17 +221,13 @@ pub(super) async fn run_stream_round(
                             }
                             let next_item = tokio::select! {
                                 biased;
-                                _ = async {
-                                    loop {
-                                        if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
-                                            break;
-                                        }
-                                        job_bg.notify.notified().await;
-                                    }
-                                } => None,
-                                item = stream.next() => Some(item),
+                                _ = wait_job_cancelled(job_bg) => None,
+                                item = tokio::time::timeout(
+                                    Duration::from_secs(STREAM_CHUNK_IDLE_TIMEOUT_SECS),
+                                    stream.next(),
+                                ) => Some(item),
                             };
-                            let Some(Some(item)) = next_item else {
+                            let Some(timed) = next_item else {
                                 if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
                                     push(Bytes::from_static(
                                         b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
@@ -163,6 +235,38 @@ pub(super) async fn run_stream_round(
                                     *sent_stopped = true;
                                 }
                                 break;
+                            };
+                            let item = match timed {
+                                Ok(Some(it)) => it,
+                                Ok(None) => {
+                                    if !saw_done_or_finish
+                                        && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+                                        && text_loop_warning.is_none()
+                                    {
+                                        let err_s = "LLM akışı beklenmedik şekilde kesildi (EOF / motor bağlantısı koptu)".to_string();
+                                        let msg = json!({
+                                            "type": "error",
+                                            "error": err_s
+                                        });
+                                        push(Bytes::from(format!("data: {msg}\n\n")));
+                                        *sent_stopped = true;
+                                        round_error = true;
+                                        round_error_text = Some(err_s);
+                                    }
+                                    break;
+                                }
+                                Err(_) => {
+                                    let err_s = format!("LLM akışı {STREAM_CHUNK_IDLE_TIMEOUT_SECS} sn boyunca yanıt vermedi (idle timeout)");
+                                    let msg = json!({
+                                        "type": "error",
+                                        "error": err_s
+                                    });
+                                    push(Bytes::from(format!("data: {msg}\n\n")));
+                                    *sent_stopped = true;
+                                    round_error = true;
+                                    round_error_text = Some(err_s);
+                                    break;
+                                }
                             };
                             match item {
                                 Ok(chunk) => {
@@ -173,6 +277,7 @@ pub(super) async fn run_stream_round(
                                         if let Some(data_str) = line.strip_prefix("data:") {
                                             let trimmed = data_str.trim();
                                             if trimmed == "[DONE]" {
+                                                saw_done_or_finish = true;
                                                 continue;
                                             }
                                             if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -182,6 +287,7 @@ pub(super) async fn run_stream_round(
                                                     .and_then(|x| x.as_str())
                                                     .filter(|s| !s.is_empty())
                                                 {
+                                                    saw_done_or_finish = true;
                                                     last_finish_reason = Some(fr.to_string());
                                                 }
                                                 let rc_opt = v
@@ -207,7 +313,7 @@ pub(super) async fn run_stream_round(
                                                         });
                                                     gen_chars = gen_chars.saturating_add(added_chars);
                                                     gen_chunks = gen_chunks.saturating_add(1);
-                                                    let new_tok_est = gen_chunks.max(((gen_chars + 3) / 4) as u64).max(1);
+                                                    let new_tok_est = gen_chunks.max(gen_chars.div_ceil(4) as u64).max(1);
                                                     last_gen_tok_est = new_tok_est;
 
                                                     let now_i = std::time::Instant::now();
@@ -331,10 +437,12 @@ pub(super) async fn run_stream_round(
                                     }
                                 }
                                 Err(e) => {
-                                    let msg = json!({ "type": "error", "error": e.to_string() });
+                                    let err_s = e.to_string();
+                                    let msg = json!({ "type": "error", "error": err_s });
                                     push(Bytes::from(format!("data: {msg}\n\n")));
                                     *sent_stopped = true;
                                     round_error = true;
+                                    round_error_text = Some(err_s);
                                     break;
                                 }
                             }
@@ -350,19 +458,20 @@ pub(super) async fn run_stream_round(
                             push(Bytes::from(format!("data: {msg}\n\n")));
                             *sent_stopped = true;
                             round_error = true;
+                            round_error_text = Some(err_text);
                         }
                     }
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
                 if let Some(warn) = text_loop_warning {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, finish_reason: last_finish_reason, text_loop_warning: Some(warn) };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, stream_failed: false, error_text: None, finish_reason: last_finish_reason, text_loop_warning: Some(warn) };
                 }
                 if context_overflow {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true, finish_reason: last_finish_reason, text_loop_warning: None };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true, stream_failed: false, error_text: None, finish_reason: last_finish_reason, text_loop_warning: None };
                 }
                 if *sent_stopped || round_error {
                     should_break = true;
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false, finish_reason: last_finish_reason, text_loop_warning: None };
+                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false, stream_failed: round_error, error_text: round_error_text, finish_reason: last_finish_reason, text_loop_warning: None };
                 }
 
                 // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
@@ -470,8 +579,13 @@ pub(super) async fn run_stream_round(
                             if !inner_args.is_object() {
                                 inner_args = json!({});
                             }
-                            entry.1 = minus_tools::canonical_tool_name(&inner_name).to_string();
-                            entry.2 = inner_args;
+                            let resolved = minus_tools::canonical_tool_name(&inner_name);
+                            if resolved == "call_expert_tool" {
+                                entry.3 = Some("Error: call_expert_tool cannot recursively invoke itself.".to_string());
+                            } else {
+                                entry.1 = resolved.to_string();
+                                entry.2 = inner_args;
+                            }
                         }
                     }
                 }
@@ -480,7 +594,50 @@ pub(super) async fn run_stream_round(
         calls_to_run,
         should_break,
         context_overflow: false,
+        stream_failed: false,
+        error_text: None,
         finish_reason: last_finish_reason,
         text_loop_warning: None,
+    }
+}
+
+/// Yerel motor (llama-server / Strata) henüz ağırlıkları VRAM'e yüklerken dönen geçici 503/loading hatalarını tanır.
+fn is_model_loading_error(code: u16, txt: &str) -> bool {
+    if code == 503 {
+        return true;
+    }
+    let low = txt.to_ascii_lowercase();
+    low.contains("loading model")
+        || low.contains("model is loading")
+        || low.contains("model loading")
+        || low.contains("unavailable_error")
+}
+
+#[cfg(test)]
+mod stream_round_tests {
+    use super::is_model_loading_error;
+
+    #[test]
+    fn cloud_stream_error_preserves_typed_http_status_for_overflow_retry() {
+        let err = minus_agent::cloud::CloudStreamError::new(
+            Some(400),
+            "Anthropic HTTP 400: prompt is too long",
+        );
+        assert_eq!(err.status, Some(400));
+        assert!(minus_agent::context::is_context_overflow_error(
+            err.status.unwrap_or(502),
+            &err.message
+        ));
+        let net_err = minus_agent::cloud::CloudStreamError::new(None, "connection refused");
+        assert_eq!(net_err.status.unwrap_or(502), 502);
+    }
+
+    #[test]
+    fn model_loading_error_detects_503_and_loading_messages() {
+        assert!(is_model_loading_error(503, r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#));
+        assert!(is_model_loading_error(503, "Service Unavailable"));
+        assert!(is_model_loading_error(500, "Model is loading, please wait"));
+        assert!(!is_model_loading_error(400, "context_length_exceeded"));
+        assert!(!is_model_loading_error(401, "unauthorized"));
     }
 }

@@ -120,6 +120,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let guven = args.get("confidence").or_else(|| args.get("guven")).and_then(|v| v.as_f64()).unwrap_or(0.85);
             match upsert_memory_edge(&state.paths.memory_db, ozne, iliski, nesne, guven) {
                 Ok((id, superseded)) => {
+                    invalidate_memory_tool_caches(state);
                     if superseded > 0 {
                         format!("Knowledge graph updated (id={id}): '{ozne} --[{iliski}]--> {nesne}' ({superseded} conflicting records superseded).")
                     } else {
@@ -142,8 +143,8 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         }
         "read_skill" => {
             let ad = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if ad.is_empty() {
-                return Some("Error: skill 'name' is empty".to_string());
+            if !minus_memory::is_valid_skill_name(ad) {
+                return Some(format!("Error: invalid skill name ({ad})"));
             }
             let Some(skill_dir) = safe_resolve_under(&state.paths.skills_dir, ad) else {
                 return Some(format!("Error: invalid skill name ({ad})"));
@@ -153,12 +154,32 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 let Some(sub_path) = safe_resolve_under(&skill_dir, dosya) else {
                     return Some(format!("Error: invalid sub-file path ({dosya})"));
                 };
+                match fs::symlink_metadata(&sub_path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Some(format!("Error: symlink sub-file blocked ({dosya})"));
+                    }
+                    Ok(meta) if meta.len() as usize > minus_memory::MAX_SKILL_BYTES => {
+                        return Some(format!("Error: sub-file exceeds {} KB limit ({dosya})", minus_memory::MAX_SKILL_BYTES / 1024));
+                    }
+                    Err(e) => return Some(format!("Read error ({}): {e}", sub_path.display())),
+                    _ => {}
+                }
                 return match fs::read_to_string(&sub_path) {
                     Ok(txt) => Some(truncate_utf8_chars(&txt, 16000)),
                     Err(e) => Some(format!("Read error ({}): {e}", sub_path.display())),
                 };
             }
             let skill_md = skill_dir.join("SKILL.md");
+            match fs::symlink_metadata(&skill_md) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Some(format!("Error: symlink SKILL.md blocked ({ad})"));
+                }
+                Ok(meta) if meta.len() as usize > minus_memory::MAX_SKILL_BYTES => {
+                    return Some(format!("Error: skill exceeds {} KB limit ({ad})", minus_memory::MAX_SKILL_BYTES / 1024));
+                }
+                Err(e) => return Some(format!("Skill read error ({ad}): {e}")),
+                _ => {}
+            }
             let mut body = match fs::read_to_string(&skill_md) {
                 Ok(txt) => truncate_utf8_chars(&txt, 16000),
                 Err(e) => return Some(format!("Skill read error ({ad}): {e}")),
@@ -198,7 +219,11 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let ad = args.get("name").or_else(|| args.get("file")).or_else(|| args.get("ad")).or_else(|| args.get("dosya")).and_then(|v| v.as_str()).unwrap_or("");
             let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("");
             match save_note(&state.paths.notes_dir, ad, icerik) {
-                Ok(saved) => format!("Note saved: {saved}"),
+                Ok(saved) => {
+                    let cache_db = tool_cache_db_path(state);
+                    let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
+                    format!("Note saved: {saved}")
+                }
                 Err(e) => format!("Note write error: {e}"),
             }
         }
@@ -225,11 +250,11 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         "list_sessions" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 50) as i64;
             let mut rows = Vec::new();
-            if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
-                if let Ok(mut stmt) = conn.prepare(
+            if let Ok(conn) = open_sqlite_ro(&state.paths.session_db)
+                && let Ok(mut stmt) = conn.prepare(
                     "SELECT id, created_at, title FROM sessions ORDER BY created_at DESC LIMIT ?1",
-                ) {
-                    if let Ok(mapped) = stmt.query_map(params![limit], |r| {
+                )
+                    && let Ok(mapped) = stmt.query_map(params![limit], |r| {
                         Ok(json!({
                             "id": r.get::<_, String>(0)?,
                             "created_at": r.get::<_, String>(1).unwrap_or_default(),
@@ -240,23 +265,19 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                             rows.push(row);
                         }
                     }
-                }
-            }
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "read_session" => {
             let mut sid = args.get("session_id").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            if sid.is_empty() || sid == "-1" {
-                if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
-                    if let Ok(latest) = conn.query_row(
+            if (sid.is_empty() || sid == "-1")
+                && let Ok(conn) = open_sqlite_ro(&state.paths.session_db)
+                    && let Ok(latest) = conn.query_row(
                         "SELECT id FROM sessions ORDER BY created_at DESC LIMIT 1",
                         [],
                         |r| r.get::<_, String>(0),
                     ) {
                         sid = latest;
                     }
-                }
-            }
             if sid.is_empty() {
                 return Some("Kayıtlı oturum bulunamadı.".to_string());
             }
@@ -430,20 +451,18 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 for it in arr {
                     let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let st = it.get("status").or_else(|| it.get("durum")).and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if !id.is_empty() && !st.is_empty() {
-                        if todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
+                    if !id.is_empty() && !st.is_empty()
+                        && todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
                             updated += 1;
                         }
-                    }
                 }
             } else if let (Some(id), Some(st)) = (
                 args.get("id").and_then(|v| v.as_str()),
                 args.get("status").or_else(|| args.get("durum")).and_then(|v| v.as_str()),
-            ) {
-                if todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
+            )
+                && todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
                     updated += 1;
                 }
-            }
             let items = todos::load_todos(&todos_path);
             format!("{updated} görev güncellendi.\n{}", truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 6000))
         }

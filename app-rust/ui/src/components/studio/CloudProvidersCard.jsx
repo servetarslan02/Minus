@@ -47,12 +47,14 @@ export default function CloudProvidersCard({ onActivated, toast }) {
         id: p.id,
         provider: p.provider,
         name: p.name,
-        base_url: getField(p, "base_url", p.base_url || ""),
         model: getField(p, "model", p.model || ""),
         account_id: getField(p, "account_id", ""),
         api_key: getField(p, "api_key", ""),
         enabled: true,
       };
+      if (p.provider !== "cloudflare" || edits[p.id]?.base_url !== undefined) {
+        body.base_url = getField(p, "base_url", p.base_url || "");
+      }
       const r = await fetch("/api/cloud/providers", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
@@ -67,6 +69,8 @@ export default function CloudProvidersCard({ onActivated, toast }) {
       } else {
         toast?.(d?.error || "Kaydedilemedi", "error");
       }
+    } catch (e) {
+      toast?.(e?.message || "Kaydetme sırasında bağlantı hatası", "error");
     } finally {
       setBusyId("");
     }
@@ -84,6 +88,8 @@ export default function CloudProvidersCard({ onActivated, toast }) {
       setTestResult((prev) => ({ ...prev, [p.id]: d }));
       if (d?.ok) toast?.(`${p.name}: OK (${d.latency_ms} ms)`, "ok");
       else toast?.(d?.error || "Bağlantı testi başarısız", "error");
+    } catch (e) {
+      toast?.(e?.message || "Bağlantı testi sırasında hata oluştu", "error");
     } finally {
       setBusyId("");
     }
@@ -109,6 +115,8 @@ export default function CloudProvidersCard({ onActivated, toast }) {
       } else {
         toast?.(d?.error || "Aktifleştirilemedi", "error");
       }
+    } catch (e) {
+      toast?.(e?.message || "Aktifleştirme sırasında hata oluştu", "error");
     } finally {
       setBusyId("");
     }
@@ -126,7 +134,12 @@ export default function CloudProvidersCard({ onActivated, toast }) {
         setProviders(d.providers || []);
         setActiveId(d.active_id || "local");
         onActivated?.();
+        toast?.(`${id} temizlendi / silindi`, "ok");
+      } else {
+        toast?.(d?.error || "Silinemedi", "error");
       }
+    } catch (e) {
+      toast?.(e?.message || "Silme sırasında bağlantı hatası", "error");
     } finally {
       setBusyId("");
     }
@@ -135,7 +148,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
   const addCustom = async () => {
     const id = customForm.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
     if (!id || !customForm.base_url.trim()) {
-      toast?.("Sağlayıcı ID ve Base URL gerekli", "error");
+      toast?.("Sağlayıcı kısa adı ve bağlantı adresi gerekli", "error");
       return;
     }
     setBusyId("custom");
@@ -158,8 +171,12 @@ export default function CloudProvidersCard({ onActivated, toast }) {
         setProviders(d.providers || []);
         setCustomForm({ id: "", name: "", base_url: "", model: "", api_key: "" });
         setCustomOpen(false);
-        toast?.("Özel API sağlayıcısı eklendi", "ok");
+        toast?.("Özel bulut sağlayıcısı eklendi", "ok");
+      } else {
+        toast?.(d?.error || "Özel sağlayıcı eklenemedi", "error");
       }
+    } catch (e) {
+      toast?.(e?.message || "Özel sağlayıcı eklenirken bağlantı hatası", "error");
     } finally {
       setBusyId("");
     }
@@ -173,7 +190,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
             <Cloud className="w-4 h-4 text-[var(--accent-text)]" />
           </span>
           <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-            Bulut Model API Geçidi (Gemini · OpenAI · Anthropic · Cloudflare)
+            Bulut Model Sağlayıcıları (Gemini · OpenAI · Anthropic · Cloudflare)
           </span>
           <Badge tone={activeId !== "local" ? "accent" : "neutral"} className="shrink-0">
             {activeId !== "local" ? `Aktif: ${activeId}` : "Yerel Model Aktif"}

@@ -20,10 +20,28 @@ fn canonical_key(path: &Path) -> PathBuf {
     if let Ok(c) = fs::canonicalize(path) {
         return c;
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(cp) = fs::canonicalize(parent) {
-            return cp.join(name);
+    // En derin mevcut atayı kanonikleştirerek henüz oluşturulmamış DB yolları için de
+    // eşzamanlı çağrılarda tekil ve tutarlı mutex anahtarı üret.
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail_parts.push(name.to_os_string());
+        } else {
+            break;
         }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
+            _ => break,
+        }
+    }
+    if cur.exists()
+        && let Ok(mut base) = fs::canonicalize(cur)
+    {
+        for part in tail_parts.into_iter().rev() {
+            base.push(part);
+        }
+        return base;
     }
     path.to_path_buf()
 }

@@ -39,11 +39,10 @@ use serde_json::{Map, Value};
             if PROTECTED_FIELDS.contains(&k.as_str()) {
                 continue;
             }
-            if let Some(s) = v.as_str() {
-                if NULL_STRINGS.contains(&s.trim().to_lowercase().as_str()) {
+            if let Some(s) = v.as_str()
+                && NULL_STRINGS.contains(&s.trim().to_lowercase().as_str()) {
                     out.insert(k.clone(), Value::Null);
                 }
-            }
         }
         if matches!(short_name, "Snapshot" | "Screenshot") {
             let need_false = match out.get("use_annotation") {
@@ -89,12 +88,11 @@ use serde_json::{Map, Value};
                 continue;
             }
             in_noise = false;
-            if let Some(last) = out.last_mut() {
-                if last.0 == line {
+            if let Some(last) = out.last_mut()
+                && last.0 == line {
                     last.1 += 1;
                     continue;
                 }
-            }
             out.push((line, 1));
         }
         out.into_iter()
@@ -103,18 +101,90 @@ use serde_json::{Map, Value};
             .join("\n")
     }
 
-    /// `kod_denetim.py` karşılığı: Unity C# kodunda eskimiş sınıf adlarını yakalar.
+    fn contains_ident(hay: &str, ident: &str) -> bool {
+        if ident.is_empty() {
+            return false;
+        }
+        let bytes = hay.as_bytes();
+        let ilen = ident.len();
+        let mut start = 0;
+        while let Some(pos) = hay[start..].find(ident) {
+            let idx = start + pos;
+            let before_ok =
+                idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            let after_idx = idx + ilen;
+            let after_ok = after_idx >= bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            start = idx + ilen;
+        }
+        false
+    }
+
+    fn strip_csharp_comments(code: &str) -> String {
+        let chars: Vec<char> = code.chars().collect();
+        let mut out = String::with_capacity(code.len());
+        let mut i = 0;
+        let mut in_str = false;
+        let mut escaped = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_str {
+                out.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_str = true;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                i += 2;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                out.push(' ');
+                continue;
+            }
+            out.push(c);
+            i += 1;
+        }
+        out
+    }
+
+    /// `kod_denetim.py` karşılığı: Unity C# kodunda eskimiş sınıf adlarını tam tanımlayıcı sınırında yakalar
+    /// (`//` ve `/* */` yorumları ile alt-dize çakışmaları hariç).
     pub fn check_unity_csharp(code: &str) -> Option<String> {
         if code.trim().is_empty() {
             return None;
         }
+        let active_code = strip_csharp_comments(code);
         let mut issues = Vec::new();
         for (old_name, replacement) in DEPRECATED_UNITY {
-            if code.contains(old_name)
-                && !code.contains(&format!("class {old_name}"))
-                && !code.contains(&format!("struct {old_name}"))
-                && !code.contains(&format!("interface {old_name}"))
-                && !code.contains(&format!("enum {old_name}"))
+            if contains_ident(&active_code, old_name)
+                && !active_code.contains(&format!("class {old_name}"))
+                && !active_code.contains(&format!("struct {old_name}"))
+                && !active_code.contains(&format!("interface {old_name}"))
+                && !active_code.contains(&format!("enum {old_name}"))
             {
                 issues.push(format!(
                     "`{old_name}` kullanma (eskimis); yerine {replacement}."
@@ -129,8 +199,10 @@ use serde_json::{Map, Value};
     }
 
     /// `yazim_denetimi.py` karşılığı: yazılan `.json`/`.asmdef`/`.cs` içeriğini hızlıca doğrular.
+    /// Windows UTF-8 BOM (`\u{FEFF}`) önekini temizleyerek sahte JSON hatası üretmez.
     pub fn validate_file_syntax(rel_path: &str, content: &str) -> Option<String> {
         let low = rel_path.to_lowercase();
+        let clean_content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         if (low.ends_with(".json")
             || low.ends_with(".asmdef")
             || low.ends_with(".asmref")
@@ -138,23 +210,31 @@ use serde_json::{Map, Value};
             && !low.contains("tsconfig")
             && !low.contains("jsconfig")
             && !low.contains(".vscode")
+            && let Err(e) = serde_json::from_str::<Value>(clean_content)
         {
-            if let Err(e) = serde_json::from_str::<Value>(content) {
-                return Some(format!("JSON HATASI: {e}"));
-            }
+            return Some(format!("JSON HATASI: {e}"));
         }
         if low.ends_with(".cs") && low.replace('/', "\\").contains("oyunstudyo\\projeler\\") {
-            return check_unity_csharp(content);
+            return check_unity_csharp(clean_content);
         }
         None
     }
 
-    /// `web_arama.py` (`_ddg_link`) karşılığı: `uddg=<encoded>` parametresini çözer.
+    /// `web_arama.py` (`_ddg_link`) karşılığı: `uddg=<encoded>` parametresini çözer;
+    /// tehlikeli protokol (`javascript:`, `vbscript:`, `data:`, `file:`) yönlendirmelerini engeller.
     pub fn unwrap_redirect_param(raw: &str) -> String {
         if let Some(idx) = raw.find("uddg=") {
             let rest = &raw[idx + 5..];
             let encoded = rest.split('&').next().unwrap_or(rest);
             if let Ok(decoded) = percent_decode_simple(encoded) {
+                let low = decoded.trim().to_ascii_lowercase();
+                if low.starts_with("javascript:")
+                    || low.starts_with("vbscript:")
+                    || low.starts_with("data:")
+                    || low.starts_with("file:")
+                {
+                    return String::new();
+                }
                 return decoded;
             }
         }
@@ -166,13 +246,12 @@ use serde_json::{Map, Value};
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+            if bytes[i] == b'%' && i + 2 < bytes.len()
+                && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                     out.push((h << 4) | l);
                     i += 3;
                     continue;
                 }
-            }
             out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
             i += 1;
         }

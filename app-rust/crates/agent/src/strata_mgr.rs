@@ -36,10 +36,10 @@ pub fn get_active_strata_info(state: &AppState) -> Option<Value> {
     }
 
     // 1. Minus tarafından başlatılan aktif config yolu
-    if let Some(lock) = ACTIVE_STRATA_CONFIG.get() {
-        if let Ok(g) = lock.lock() {
-            if let Some(ref p) = *g {
-                if let Some(summary) = parse_strata_native_config_summary(p) {
+    if let Some(lock) = ACTIVE_STRATA_CONFIG.get()
+        && let Ok(g) = lock.lock()
+            && let Some(ref p) = *g
+                && let Some(summary) = parse_strata_native_config_summary(p) {
                     let model_name = summary
                         .get("model_name")
                         .and_then(|v| v.as_str())
@@ -58,15 +58,12 @@ pub fn get_active_strata_info(state: &AppState) -> Option<Value> {
                         "starting": strata_starting,
                     }));
                 }
-            }
-        }
-    }
 
     // 2. Fallback: logs/strata-ready.json içindeki model_id
     let ready_file = state.paths.logs_dir.join("strata-ready.json");
-    if let Ok(raw) = fs::read_to_string(&ready_file) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(model_id) = v
+    if let Ok(raw) = fs::read_to_string(&ready_file)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(model_id) = v
                 .get("model_id")
                 .and_then(|x| x.as_str())
                 .map(|s| s.trim())
@@ -96,8 +93,6 @@ pub fn get_active_strata_info(state: &AppState) -> Option<Value> {
                     "starting": strata_starting,
                 }));
             }
-        }
-    }
 
     None
 }
@@ -113,29 +108,23 @@ fn read_api_key_from_file(path: &Path) -> Option<String> {
 
 /// Aktif Strata (:18500) yapılandırmasının api_key değerini güvenli biçimde döner.
 pub fn get_active_strata_api_key() -> Option<String> {
-    if let Some(lock) = ACTIVE_STRATA_CONFIG.get() {
-        if let Ok(g) = lock.lock() {
-            if let Some(ref p) = *g {
-                if let Some(k) = read_api_key_from_file(p) {
+    if let Some(lock) = ACTIVE_STRATA_CONFIG.get()
+        && let Ok(g) = lock.lock()
+            && let Some(ref p) = *g
+                && let Some(k) = read_api_key_from_file(p) {
                     return Some(k);
                 }
-            }
-        }
-    }
     let configs = list_strata_native_configs();
-    if let Some(c18500) = configs.iter().find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500)) {
-        if let Some(p) = c18500.get("config_path").and_then(|v| v.as_str()) {
-            if let Some(k) = read_api_key_from_file(Path::new(p)) {
+    if let Some(c18500) = configs.iter().find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500))
+        && let Some(p) = c18500.get("config_path").and_then(|v| v.as_str())
+            && let Some(k) = read_api_key_from_file(Path::new(p)) {
                 return Some(k);
             }
-        }
-    }
     for c in configs {
-        if let Some(p) = c.get("config_path").and_then(|v| v.as_str()) {
-            if let Some(k) = read_api_key_from_file(Path::new(p)) {
+        if let Some(p) = c.get("config_path").and_then(|v| v.as_str())
+            && let Some(k) = read_api_key_from_file(Path::new(p)) {
                 return Some(k);
             }
-        }
     }
     None
 }
@@ -207,11 +196,10 @@ pub fn find_strata_runtime() -> Option<(PathBuf, PathBuf)> {
 
 fn get_arg_val(args: &[Value], flag: &str) -> Option<String> {
     for i in 0..args.len().saturating_sub(1) {
-        if args[i].as_str() == Some(flag) {
-            if let Some(v) = args[i + 1].as_str() {
+        if args[i].as_str() == Some(flag)
+            && let Some(v) = args[i + 1].as_str() {
                 return Some(v.to_string());
             }
-        }
     }
     None
 }
@@ -404,11 +392,16 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
         .or_else(|| get_arg_val(&args, "--loop"))
         .unwrap_or_default();
     let arch = v.get("arch").and_then(|x| x.as_str()).unwrap_or("strata").to_string();
-    let resource_profile = v
+    let resource_profile = match v
         .get("ui_resource_profile")
         .and_then(|x| x.as_str())
         .unwrap_or("work")
-        .to_string();
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "performance" => "performance".to_string(),
+        _ => "work".to_string(),
+    };
     let spec_min_p = get_arg_val(&args, "--spec-min-p").unwrap_or_else(|| "0.5".to_string());
     let kv_grow = has_arg_flag(&args, "--kv-grow");
     let kv_resident = get_arg_val(&args, "--kv-resident").unwrap_or_else(|| "0".to_string());
@@ -564,6 +557,16 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
     out.insert("ram_keep_gib".into(), json!(ram_keep_gib));
     out.insert("pack_path".into(), json!(pack_path));
     out.insert("native_path".into(), json!(native_path));
+    let user_args: Vec<String> = v
+        .get("user_args")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.insert("user_args".into(), json!(user_args));
     out.insert("files".into(), Value::Object(files_map));
     Some(Value::Object(out))
 }
@@ -597,7 +600,7 @@ pub fn list_strata_native_configs() -> Vec<Value> {
                 (mtime, p)
             })
             .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         files
             .into_iter()
             .filter_map(|(_, p)| parse_strata_native_config_summary(&p))
@@ -792,7 +795,12 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
 
     obj.insert("port".to_string(), json!(18500));
     if let Some(ref rp) = resource_profile {
-        obj.insert("ui_resource_profile".to_string(), json!(rp));
+        let norm_rp = if rp.eq_ignore_ascii_case("performance") {
+            "performance"
+        } else {
+            "work"
+        };
+        obj.insert("ui_resource_profile".to_string(), json!(norm_rp));
     }
 
     let is_glimmer_cfg = obj
@@ -808,20 +816,35 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
 
     for arr_key in ["args", "args_written"] {
         if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
-            if let Some(ref c) = ctx_size {
-                if c.parse::<u64>().is_ok() {
+            if let Some(ref c) = ctx_size
+                && c.parse::<u64>().is_ok() {
                     if is_glimmer_cfg || get_arg_val(arr, "--ctx").is_some() {
                         set_arg_val(arr, "--ctx", c);
                     } else {
                         set_arg_val(arr, "--max-context", c);
                     }
                 }
-            }
             if let Some(ref k) = kv {
                 set_arg_val(arr, "--kv", k);
             }
+            let kr_positive: Option<u64> = kv_resident.as_ref().and_then(|kr| {
+                let low = kr.to_ascii_lowercase();
+                if low == "0" || low == "off" || low == "none" {
+                    None
+                } else {
+                    kr.parse::<u64>().ok().filter(|&n| n > 0).map(|n| n.max(20480))
+                }
+            });
             if let Some(kg) = kv_grow {
-                set_arg_bool_flag(arr, "--kv-grow", kg);
+                if kr_positive.is_some() {
+                    // Strata motoru --kv-resident aktifken --kv-grow'u kapatır; çakışan bayrak bırakma
+                    set_arg_bool_flag(arr, "--kv-grow", false);
+                } else {
+                    set_arg_bool_flag(arr, "--kv-grow", kg);
+                    if kg {
+                        remove_arg_with_val(arr, "--kv-resident");
+                    }
+                }
             }
             if let Some(pcs) = prompt_cache_spread {
                 set_arg_bool_flag(arr, "--prompt-cache-spread", pcs);
@@ -835,48 +858,41 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             if let Some(ref kr) = kv_resident {
                 let kr_low = kr.to_ascii_lowercase();
                 if kr_low == "0" || kr_low == "off" || kr_low == "none" {
-                    if let Some(pos) = arr.iter().position(|v| v.as_str() == Some("--kv-resident")) {
-                        arr.remove(pos);
-                        if pos < arr.len() && !arr[pos].as_str().unwrap_or("").starts_with("--") {
-                            arr.remove(pos);
-                        }
-                    }
-                } else if kr.parse::<u64>().is_ok() {
-                    set_arg_val(arr, "--kv-resident", kr);
+                    remove_arg_with_val(arr, "--kv-resident");
+                } else if let Some(clamped_kr) = kr_positive {
+                    set_arg_val(arr, "--kv-resident", &clamped_kr.to_string());
+                    set_arg_bool_flag(arr, "--kv-grow", false);
                 }
             }
             if let Some(ref ec) = expert_cache {
                 set_arg_val(arr, "--expert-cache", ec);
             }
-            if let Some(ref vr) = vram_reserve {
-                if vr.parse::<u64>().is_ok() {
+            if let Some(ref vr) = vram_reserve
+                && vr.parse::<u64>().is_ok() {
                     set_arg_val(arr, "--vram-reserve-mib", vr);
                 }
-            }
             if let Some(ref pf) = prefill {
                 let pf_low = pf.to_ascii_lowercase();
                 if pf_low == "auto" || pf_low.starts_with("auto:") || pf.parse::<u64>().is_ok() {
                     set_arg_val(arr, "--prefill", pf);
                 }
             }
-            if let Some(ref sp) = spec {
-                if sp.parse::<u64>().is_ok() {
+            if let Some(ref sp) = spec
+                && sp.parse::<u64>().is_ok() {
                     set_arg_val(arr, "--spec", sp);
                 }
-            }
-            if let Some(ref smp) = spec_min_p {
-                if smp.parse::<f64>().is_ok() {
+            if let Some(ref smp) = spec_min_p
+                && smp.parse::<f64>().is_ok() {
                     set_arg_val(arr, "--spec-min-p", smp);
                 }
-            }
             if let Some(vis) = vision {
                 set_arg_bool_flag(arr, "--vision", vis);
             }
         }
     }
 
-    if let Some(ref vr) = vram_reserve {
-        if vr.parse::<u64>().is_ok() {
+    if let Some(ref vr) = vram_reserve
+        && vr.parse::<u64>().is_ok() {
             let ua = obj
                 .entry("user_args")
                 .or_insert_with(|| json!([]))
@@ -885,9 +901,8 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 set_arg_val(arr, "--vram-reserve-mib", vr);
             }
         }
-    }
-    if let Some(ref sp) = spec {
-        if sp.parse::<u64>().is_ok() {
+    if let Some(ref sp) = spec
+        && sp.parse::<u64>().is_ok() {
             let ua = obj
                 .entry("user_args")
                 .or_insert_with(|| json!([]))
@@ -896,7 +911,6 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 set_arg_val(arr, "--spec", sp);
             }
         }
-    }
     if let Some(pcs) = prompt_cache_spread {
         obj.insert("prompt_cache_spread".to_string(), json!(pcs));
     }
@@ -914,8 +928,8 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             obj.insert("drafting".to_string(), json!(d));
         }
     }
-    if let Some(ref par) = parallel {
-        if let Ok(n) = par.parse::<u64>() {
+    if let Some(ref par) = parallel
+        && let Ok(n) = par.parse::<u64>() {
             let clamped = n.clamp(1, 8);
             if clamped == 1 {
                 obj.remove("parallel");
@@ -923,16 +937,14 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 obj.insert("parallel".to_string(), json!(clamped));
             }
         }
-    }
-    if let Some(ref rb) = reasoning_budget {
-        if let Ok(n) = rb.parse::<u64>() {
+    if let Some(ref rb) = reasoning_budget
+        && let Ok(n) = rb.parse::<u64>() {
             if n == 0 {
                 obj.remove("reasoning_budget_tokens");
             } else {
                 obj.insert("reasoning_budget_tokens".to_string(), json!(n));
             }
         }
-    }
     if let Some(fmt) = fit_max_tokens {
         obj.insert("fit_max_tokens".to_string(), json!(fmt));
     }
@@ -948,42 +960,37 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             obj.insert("anthropic_thinking".to_string(), json!(a));
         }
     }
-    if let Some(ref iu) = idle_unload_s {
-        if let Ok(n) = iu.parse::<u64>() {
+    if let Some(ref iu) = idle_unload_s
+        && let Ok(n) = iu.parse::<u64>() {
             if n == 0 {
                 obj.remove("idle_unload_s");
             } else {
                 obj.insert("idle_unload_s".to_string(), json!(n));
             }
         }
-    }
     if let Some(ll) = lazy_load {
         obj.insert("lazy_load".to_string(), json!(ll));
     }
-    if let Some(ref es) = engine_silence_s {
-        if let Ok(n) = es.parse::<u64>() {
+    if let Some(ref es) = engine_silence_s
+        && let Ok(n) = es.parse::<u64>() {
             obj.insert("engine_silence_s".to_string(), json!(n));
         }
-    }
     if let Some(am) = api_monitor {
         obj.insert("api_monitor".to_string(), json!(am));
     }
-    if let Some(ref vt) = vision_tokens {
-        if let Ok(n) = vt.parse::<u64>() {
-            if n >= 1 && n <= 16384 {
+    if let Some(ref vt) = vision_tokens
+        && let Ok(n) = vt.parse::<u64>()
+            && (1..=16384).contains(&n) {
                 obj.insert("vision_tokens".to_string(), json!(n));
             }
-        }
-    }
-    if let Some(ref vmt) = vision_min_tokens {
-        if let Ok(n) = vmt.parse::<u64>() {
+    if let Some(ref vmt) = vision_min_tokens
+        && let Ok(n) = vmt.parse::<u64>() {
             if n == 0 {
                 obj.remove("vision_min_tokens");
             } else if n <= 16384 {
                 obj.insert("vision_min_tokens".to_string(), json!(n));
             }
         }
-    }
     if let Some(al) = aliases_raw {
         let list: Vec<String> = al
             .split(',')
@@ -1048,11 +1055,10 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             obj.insert("sampling".to_string(), Value::Object(samp));
         }
     }
-    if let Some(ref sp) = spec {
-        if let Ok(n) = sp.parse::<u64>() {
+    if let Some(ref sp) = spec
+        && let Ok(n) = sp.parse::<u64>() {
             obj.insert("qwen4_mtp_spec".to_string(), json!(n));
         }
-    }
     if let Some(ref mm) = mtp_mode {
         match mm.to_ascii_lowercase().as_str() {
             "off" => {
@@ -1090,8 +1096,8 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             }
         }
     }
-    if let Some(ref rk) = ram_keep {
-        if let Ok(rk_val) = rk.parse::<u64>() {
+    if let Some(ref rk) = ram_keep
+        && let Ok(rk_val) = rk.parse::<u64>() {
             let env_obj = obj
                 .entry("env")
                 .or_insert_with(|| json!({}))
@@ -1105,6 +1111,7 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 .or_else(detect_total_ram_gib)
                 .unwrap_or(0.0);
             let budget = compute_resident_budget_gib(total_ram, rk_val);
+            let min_free_mib = rk_val.saturating_mul(1024);
             for arr_key in ["args", "args_written", "user_args"] {
                 if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
                     if let Some(b) = budget {
@@ -1113,10 +1120,17 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                     } else if rk_val == 0 {
                         remove_arg_with_val(arr, "--resident-budget-gib");
                     }
+                    // --resident-budget-gib Strata'nın RAM_OWN_FLAGS listesinde olduğu için
+                    // ram_floor_args() otomatik --conversation-cache-min-free-mib eklemez;
+                    // park edilmiş sohbet önbelleği için aynı RAM tabanını doğrudan yaz.
+                    if rk_val > 0 && min_free_mib > 2560 {
+                        set_arg_val(arr, "--conversation-cache-min-free-mib", &min_free_mib.to_string());
+                    } else {
+                        remove_arg_with_val(arr, "--conversation-cache-min-free-mib");
+                    }
                 }
             }
         }
-    }
 
     // İsteğe bağlı dosya yolu düzenleme (`file_roles`: shard1/model, shard2/ple, mmproj, mtp, loop, pack)
     if let Some(roles) = patch.get("file_roles").and_then(|v| v.as_object()) {
@@ -1137,8 +1151,8 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
 
         for arr_key in ["args", "args_written"] {
             if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
-                if let Some(ref s1) = shard1 {
-                    if !s1.is_empty() {
+                if let Some(ref s1) = shard1
+                    && !s1.is_empty() {
                         if get_arg_val(arr, "--model").is_some()
                             || (is_glimmer_cfg && get_arg_val(arr, "--native").is_none())
                         {
@@ -1147,7 +1161,6 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                             set_arg_val(arr, "--native", s1);
                         }
                     }
-                }
                 if let Some(ref s2) = shard2 {
                     if s2.is_empty() {
                         remove_arg_val(arr, "--ple-gguf");
@@ -1215,11 +1228,76 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
 
     let formatted = serde_json::to_string_pretty(&cfg)
         .map_err(|e| format!("JSON serileştirme hatası: {e}"))?;
-    fs::write(config_path, formatted)
-        .map_err(|e| format!("Strata yapılandırması yazılamadı: {e}"))?;
+    static CFG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_path.with_file_name(format!(
+        ".{}.{}.{seq}.tmp",
+        config_path.file_name().and_then(|n| n.to_str()).unwrap_or("strata"),
+        std::process::id()
+    ));
+    fs::write(&tmp, &formatted)
+        .map_err(|e| format!("Strata yapılandırması geçici dosyaya yazılamadı: {e}"))?;
+    if fs::rename(&tmp, config_path).is_err() {
+        let res = fs::write(config_path, &formatted);
+        let _ = fs::remove_file(&tmp);
+        res.map_err(|e| format!("Strata yapılandırması yazılamadı: {e}"))?;
+    }
 
     parse_strata_native_config_summary(config_path)
         .ok_or_else(|| "Güncellenen yapılandırma tekrar okunamadı".to_string())
+}
+
+/// REST API üzerinden gelen Strata profil güncellemelerinde yalnızca izinli Strata profil dizinlerindeki
+/// `.json` dosyalarının düzenlenmesine izin verir (keyfi dosya yazma / traversal koruması).
+pub fn update_strata_native_config_sandboxed(
+    config_path: &Path,
+    patch: &Value,
+) -> Result<Value, String> {
+    let roots = allowed_strata_profile_roots();
+    validate_strata_profile_path_in_dirs(config_path, &roots)?;
+    update_strata_native_config(config_path, patch)
+}
+
+fn validate_strata_profile_path_in_dirs(
+    config_path: &Path,
+    allowed_roots: &[(PathBuf, Option<&str>)],
+) -> Result<PathBuf, String> {
+    let raw_str = config_path.to_string_lossy();
+    if raw_str.trim().is_empty() {
+        return Err("Profil yolu boş olamaz.".to_string());
+    }
+    if raw_str.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err("Profil yolu geçersiz kontrol karakteri içeriyor.".to_string());
+    }
+    if config_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+        != Some("json")
+    {
+        return Err("Yalnızca .json uzantılı Strata profil dosyaları değiştirilebilir.".to_string());
+    }
+    if !config_path.is_file() {
+        return Err(format!("Profil dosyası bulunamadı: {}", config_path.display()));
+    }
+    let canon_target = fs::canonicalize(config_path)
+        .map_err(|e| format!("Profil yolu doğrulanamadı: {e}"))?;
+    for (root, prefix_opt) in allowed_roots {
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            continue;
+        };
+        if canon_target.parent() == Some(canon_root.as_path()) {
+            let file_name = canon_target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if prefix_opt.map(|pref| file_name.starts_with(pref)).unwrap_or(true) {
+                return Ok(canon_target);
+            }
+        }
+    }
+    Err("Güvenlik engeli: yalnızca Strata profil dizinlerindeki JSON dosyaları değiştirilebilir.".to_string())
 }
 
 fn allowed_strata_profile_roots() -> Vec<(PathBuf, Option<&'static str>)> {
@@ -1325,15 +1403,26 @@ pub fn delete_strata_profile(state: &AppState, config_path: &Path) -> Result<Val
         }
     }
     let res = delete_strata_profile_in_dirs(config_path, &allowed_strata_profile_roots())?;
-    if let Some(lock) = ACTIVE_STRATA_CONFIG.get() {
-        if let Ok(mut g) = lock.lock() {
-            if g.as_deref() == Some(config_path) {
+    if let Some(lock) = ACTIVE_STRATA_CONFIG.get()
+        && let Ok(mut g) = lock.lock()
+            && g.as_deref() == Some(config_path) {
                 *g = None;
             }
-        }
-    }
     crate::invalidate_strata_api_key_cache();
     Ok(res)
+}
+
+/// Windows süreç önceliğini `ui_resource_profile` değerine göre belirler.
+/// `performance` -> NORMAL_PRIORITY_CLASS (0x20), `work` -> BELOW_NORMAL_PRIORITY_CLASS (0x4000).
+pub fn strata_creation_flags_for_profile(profile: &str) -> u32 {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    if profile.eq_ignore_ascii_case("performance") {
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
+    } else {
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
 }
 
 pub fn is_strata_managed_by_minus(state: &AppState) -> bool {
@@ -1420,9 +1509,14 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
     .stdout(out_log)
     .stderr(err_log);
 
-    // Config içinde özel env (ör. STRATA_RAM_KEEP_GIB) varsa aktar
-    if let Ok(raw) = fs::read_to_string(&cfg_path) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+    // Config içinde özel env (ör. STRATA_RAM_KEEP_GIB) ve ui_resource_profile varsa aktar
+    let mut resource_profile = String::from("work");
+    if let Ok(raw) = fs::read_to_string(&cfg_path)
+        && let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
+            if let Some(rp) = v.get("ui_resource_profile").and_then(|x| x.as_str())
+                && rp.eq_ignore_ascii_case("performance") {
+                    resource_profile = "performance".to_string();
+                }
             if let Some(env_map) = v.get("env").and_then(|e| e.as_object()) {
                 for (ek, ev) in env_map {
                     let val = ev
@@ -1435,10 +1529,9 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
                 }
             }
         }
-    }
 
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    cmd.creation_flags(strata_creation_flags_for_profile(&resource_profile));
 
     set_active_strata_config(Some(cfg_path.clone()));
     match cmd.spawn() {
@@ -1638,12 +1731,11 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
         args.push("--custom-label".to_string());
         args.push(lbl.to_string());
     }
-    if let Some(vis) = req.get("vision").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if matches!(vis, "yes" | "no" | "gpu" | "cpu") {
+    if let Some(vis) = req.get("vision").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty())
+        && matches!(vis, "yes" | "no" | "gpu" | "cpu") {
             args.push("--vision".to_string());
             args.push(vis.to_string());
         }
-    }
     // Manuel rol atamaları: shard1, shard2, mmproj, mtp
     if let Some(roles) = req.get("file_roles").and_then(|v| v.as_object()) {
         for role in ["shard1", "shard2", "mmproj", "mtp"] {
@@ -1677,11 +1769,10 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
                     continue;
                 }
                 if let Ok(ev) = serde_json::from_str::<Value>(t) {
-                    if ev.get("event").and_then(|x| x.as_str()) == Some("error") {
-                        if let Some(msg) = ev.get("message").or_else(|| ev.get("error")).and_then(|x| x.as_str()) {
+                    if ev.get("event").and_then(|x| x.as_str()) == Some("error")
+                        && let Some(msg) = ev.get("message").or_else(|| ev.get("error")).and_then(|x| x.as_str()) {
                             last_error = Some(msg.to_string());
                         }
-                    }
                     events.push(ev);
                 }
             }
@@ -1956,8 +2047,39 @@ pub fn get_strata_update_progress() -> Value {
 }
 
 /// Minus yönetimindeki Strata motorunu gerekirse durdurup imzalı güncellemeyi uygular.
+static STRATA_OP_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct StrataOpGuard;
+
+impl StrataOpGuard {
+    fn try_acquire() -> Option<Self> {
+        STRATA_OP_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for StrataOpGuard {
+    fn drop(&mut self) {
+        STRATA_OP_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// İlerleme olaylarını canlı olarak `get_strata_update_progress()` üzerinden yayınlar.
 pub fn apply_strata_update(state: &AppState) -> Value {
+    let Some(_op_guard) = StrataOpGuard::try_acquire() else {
+        return json!({
+            "ok": false,
+            "error": "Strata güncelleme veya geri alma işlemi zaten devam ediyor; lütfen bitmesini bekleyin."
+        });
+    };
     let Some((python_exe, control_dir)) = find_strata_runtime() else {
         let res = json!({
             "ok": false,
@@ -2055,13 +2177,7 @@ pub fn apply_strata_update(state: &AppState) -> Value {
                     let pct = ev
                         .get("percent")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or_else(|| {
-                            if total > 0 {
-                                (done.saturating_mul(100)) / total
-                            } else {
-                                0
-                            }
-                        })
+                        .unwrap_or_else(|| done.saturating_mul(100).checked_div(total).unwrap_or(0))
                         .min(100);
                     let bps = ev.get("bytes_per_second").and_then(|v| v.as_u64()).unwrap_or(0);
                     let label = ev.get("label").and_then(|v| v.as_str()).unwrap_or("Strata");
@@ -2129,15 +2245,14 @@ pub fn apply_strata_update(state: &AppState) -> Value {
                         "completed_components": completed_components,
                     }));
                 }
-                if ev.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                    if let Some(m) = ev
+                if ev.get("ok").and_then(|v| v.as_bool()) == Some(false)
+                    && let Some(m) = ev
                         .pointer("/error/message")
                         .or_else(|| ev.get("message"))
                         .and_then(|v| v.as_str())
                     {
                         last_error = Some(m.to_string());
                     }
-                }
                 if let Some(r) = ev.get("results") {
                     results = r.clone();
                 }
@@ -2181,6 +2296,12 @@ pub fn apply_strata_update(state: &AppState) -> Value {
 
 /// Önceki Strata motor sürümüne geri döner (`strata.py components rollback --output json`).
 pub fn rollback_strata_engine(state: &AppState) -> Value {
+    let Some(_op_guard) = StrataOpGuard::try_acquire() else {
+        return json!({
+            "ok": false,
+            "error": "Strata güncelleme veya geri alma işlemi zaten devam ediyor; lütfen bitmesini bekleyin."
+        });
+    };
     let Some((python_exe, control_dir)) = find_strata_runtime() else {
         return json!({ "ok": false, "error": "Strata çalışma zamanı bulunamadı." });
     };
@@ -2486,12 +2607,13 @@ mod tests {
         for k in ["args", "args_written", "user_args"] {
             let arr = raw_after[k].as_array().unwrap();
             assert_eq!(get_arg_val(arr, "--resident-budget-gib").as_deref(), Some("5"), "{k} must set --resident-budget-gib");
+            assert_eq!(get_arg_val(arr, "--conversation-cache-min-free-mib").as_deref(), Some("4096"), "{k} must set --conversation-cache-min-free-mib");
             assert_eq!(get_arg_val(arr, "--ple-io").as_deref(), Some("direct"), "{k} must set --ple-io direct");
             assert_eq!(get_arg_val(arr, "--spec").as_deref(), Some("8"), "{k} must pin --spec 8");
         }
         assert!(!has_arg_flag(raw_after["args"].as_array().unwrap(), "--vision"));
 
-        // RAM Koruma=0 yapılınca --resident-budget-gib temizlenmeli
+        // RAM Koruma=0 yapılınca hem --resident-budget-gib hem --conversation-cache-min-free-mib temizlenmeli
         update_strata_native_config(&tmp, &json!({
             "strata_ram_keep_gib": "0",
             "_test_total_ram_gib": 15.71
@@ -2499,7 +2621,139 @@ mod tests {
         let raw_cleared: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
         assert_eq!(get_arg_val(raw_cleared["args"].as_array().unwrap(), "--resident-budget-gib"), None);
         assert_eq!(get_arg_val(raw_cleared["user_args"].as_array().unwrap(), "--resident-budget-gib"), None);
+        assert_eq!(get_arg_val(raw_cleared["args"].as_array().unwrap(), "--conversation-cache-min-free-mib"), None);
+        assert_eq!(get_arg_val(raw_cleared["user_args"].as_array().unwrap(), "--conversation-cache-min-free-mib"), None);
 
+        // --kv-resident 16384 -> motor alt sınırı 20480'e çekilmeli ve --kv-grow kapatılmalı
+        update_strata_native_config(&tmp, &json!({
+            "strata_kv_grow": true,
+            "strata_kv_resident": "16384"
+        })).expect("kv_resident clamp ok");
+        let raw_kr: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(get_arg_val(raw_kr["args"].as_array().unwrap(), "--kv-resident").as_deref(), Some("20480"));
+        assert!(!has_arg_flag(raw_kr["args"].as_array().unwrap(), "--kv-grow"));
+
+        // --kv-grow açılınca (kv_resident=0) --kv-resident kaldırılmalı
+        update_strata_native_config(&tmp, &json!({
+            "strata_kv_grow": true,
+            "strata_kv_resident": "0"
+        })).expect("kv_grow clears kv_resident ok");
+        let raw_kg: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert!(has_arg_flag(raw_kg["args"].as_array().unwrap(), "--kv-grow"));
+        assert_eq!(get_arg_val(raw_kg["args"].as_array().unwrap(), "--kv-resident"), None);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn resource_profile_normalizes_eco_to_work() {
+        let tmp = std::env::temp_dir().join("minus_test_resource_profile_norm.json");
+        let sample = json!({
+            "model_name": "qwen4-35b-a3b",
+            "port": 18500,
+            "ui_resource_profile": "eco",
+            "args": ["--max-context", "131072"],
+            "args_written": ["--max-context", "131072"]
+        });
+        fs::write(&tmp, serde_json::to_string_pretty(&sample).unwrap()).unwrap();
+
+        let parsed = parse_strata_native_config_summary(&tmp).expect("parsed");
+        assert_eq!(parsed["resource_profile"], "work");
+
+        let updated_eco = update_strata_native_config(&tmp, &json!({
+            "strata_resource_profile": "eco"
+        })).expect("update eco");
+        assert_eq!(updated_eco["resource_profile"], "work");
+        let raw_eco: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(raw_eco["ui_resource_profile"], "work");
+
+        let updated_perf = update_strata_native_config(&tmp, &json!({
+            "strata_resource_profile": "performance"
+        })).expect("update performance");
+        assert_eq!(updated_perf["resource_profile"], "performance");
+        let raw_perf: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(raw_perf["ui_resource_profile"], "performance");
+
+        assert_eq!(strata_creation_flags_for_profile("work"), 0x0800_4000);
+        assert_eq!(strata_creation_flags_for_profile("eco"), 0x0800_4000);
+        assert_eq!(strata_creation_flags_for_profile("performance"), 0x0800_0020);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn all_eight_general_settings_roundtrip_accurately() {
+        let tmp = std::env::temp_dir().join("minus_test_all_eight_settings.json");
+        let sample = json!({
+            "model_name": "qwen4-35b-a3b-test",
+            "port": 18500,
+            "args": ["--max-context", "32768"],
+            "args_written": ["--max-context", "32768"],
+            "fit_max_tokens": true,
+            "ui_resource_profile": "work",
+            "thinking": "on",
+            "effort": "high",
+            "effort_position": "start",
+            "anthropic_thinking": "model"
+        });
+        fs::write(&tmp, serde_json::to_string_pretty(&sample).unwrap()).unwrap();
+
+        let updated = update_strata_native_config(&tmp, &json!({
+            "ctx-size": "65536",
+            "strata_fit_max_tokens": false,
+            "strata_resource_profile": "performance",
+            "reasoning-effort": "xhigh",
+            "strata_reasoning_budget_tokens": "8192",
+            "strata_effort_position": "end",
+            "strata_anthropic_thinking": "on_request"
+        })).expect("update all settings");
+
+        assert_eq!(updated["max_context"], "65536");
+        assert_eq!(updated["fit_max_tokens"], false);
+        assert_eq!(updated["resource_profile"], "performance");
+        assert_eq!(updated["effort"], "xhigh");
+        assert_eq!(updated["thinking"], "on");
+        assert_eq!(updated["reasoning_budget_tokens"], "8192");
+        assert_eq!(updated["effort_position"], "end");
+        assert_eq!(updated["anthropic_thinking"], "on_request");
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(get_arg_val(raw["args"].as_array().unwrap(), "--max-context").as_deref(), Some("65536"));
+        assert_eq!(get_arg_val(raw["args_written"].as_array().unwrap(), "--max-context").as_deref(), Some("65536"));
+        assert_eq!(raw["fit_max_tokens"], false);
+        assert_eq!(raw["ui_resource_profile"], "performance");
+        assert_eq!(raw["effort"], "xhigh");
+        assert_eq!(raw["reasoning_budget_tokens"], 8192);
+        assert_eq!(raw["effort_position"], "end");
+        assert_eq!(raw["anthropic_thinking"], "on_request");
+
+        let off_upd = update_strata_native_config(&tmp, &json!({
+            "reasoning-effort": "off",
+            "strata_reasoning_budget_tokens": "0"
+        })).expect("update off");
+        assert_eq!(off_upd["effort"], "off");
+        assert_eq!(off_upd["thinking"], "off");
+        assert_eq!(off_upd["reasoning_budget_tokens"], "0");
+        let raw_off: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert!(raw_off.get("reasoning_budget_tokens").is_none());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn strata_op_guard_prevents_concurrent_update_and_sandbox_rejects_outside_json() {
+        let g1 = StrataOpGuard::try_acquire().expect("ilk kilit alınmalı");
+        assert!(
+            StrataOpGuard::try_acquire().is_none(),
+            "eşzamanlı 2. update/rollback reddedilmeli"
+        );
+        drop(g1);
+        assert!(StrataOpGuard::try_acquire().is_some());
+
+        let tmp = std::env::temp_dir().join(format!("minus_strata_sb_{}.json", std::process::id()));
+        fs::write(&tmp, r#"{"model_name":"outside"}"#).unwrap();
+        let res = update_strata_native_config_sandboxed(&tmp, &json!({"context_size": 8192}));
+        assert!(res.is_err(), "izinli Strata profil dizini dışındaki JSON reddedilmeli");
         let _ = fs::remove_file(&tmp);
     }
 }

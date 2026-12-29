@@ -139,7 +139,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
   return (
     <nav
       aria-label="Sohbet Başlıkları"
-      className="hidden xl:flex flex-col gap-1 absolute left-3 top-1/2 -translate-y-1/2 z-20 w-40 max-h-[58vh] overflow-y-auto select-none"
+      className="hidden xl:flex flex-col gap-0.5 absolute left-3 top-1/2 -translate-y-1/2 z-20 w-44 max-h-[58vh] overflow-y-auto select-none"
       style={{ scrollbarWidth: "none" }}
     >
       {items.map((it) => {
@@ -151,8 +151,12 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
             type="button"
             onClick={() => jumpTo(it)}
             title={it.title}
-            className={`group text-left flex items-center gap-2 py-0.5 transition-colors cursor-pointer bg-transparent border-0 ${
-              isTurn ? "pl-0" : "pl-3"
+            className={`group text-left flex items-center gap-2 py-1 pr-2 rounded-lg transition-colors cursor-pointer border-0 ${
+              isTurn ? "pl-1.5" : "pl-4"
+            } ${
+              isActive
+                ? "bg-[var(--accent-soft)]/55"
+                : "bg-transparent hover:bg-[var(--bg-hover)]"
             }`}
           >
             <span
@@ -160,8 +164,8 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
                 isActive
                   ? "w-3 h-[2px] bg-[var(--accent)]"
                   : isTurn
-                    ? "w-1.5 h-[1.5px] bg-[var(--text-muted)]/50 group-hover:w-2.5 group-hover:bg-[var(--text-secondary)]"
-                    : "w-1 h-[1px] bg-[var(--text-muted)]/35 group-hover:w-2 group-hover:bg-[var(--text-secondary)]"
+                    ? "w-1.5 h-[1.5px] bg-[var(--text-muted)]/70 group-hover:w-2.5 group-hover:bg-[var(--text-primary)]"
+                    : "w-1 h-[1px] bg-[var(--text-muted)]/55 group-hover:w-2 group-hover:bg-[var(--text-primary)]"
               }`}
             />
             <span
@@ -170,7 +174,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
               } ${
                 isActive
                   ? "text-[var(--text-primary)] font-medium"
-                  : "text-[var(--text-muted)]/75 group-hover:text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)]/80 group-hover:text-[var(--text-primary)]"
               }`}
             >
               {it.title}

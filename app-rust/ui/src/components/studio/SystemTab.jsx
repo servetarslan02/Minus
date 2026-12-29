@@ -129,7 +129,7 @@ export default function SystemTab({
       const r = await api("/api/maintenance/auto-clean", { method: "POST", body: "{}" });
       setHistMsg(
         r.ok
-          ? `Bakım tamam: geçici dosya=${r.temp_files_removed}, cdp_cache=${r.cdp_cache_mb_freed} MB, log_arsiv=${r.logs_archived}, wal=${r.wal_checkpointed}`
+          ? `Bakım tamamlandı: geçici dosya=${r.temp_files_removed}, tarayıcı önbelleği=${r.cdp_cache_mb_freed} MB, günlük arşivi=${r.logs_archived}, veritabanı düzenlemesi=${r.wal_checkpointed}`
           : r.error || "Hata"
       );
     } catch (e) {
@@ -187,7 +187,7 @@ export default function SystemTab({
   const countLines = (text) => (text ? text.split("\n").length : 0);
 
   const triggerQuickAction = (kind) => {
-    if (kind === "health" || kind === "clean-images" || kind === "clean-screen") {
+    if (kind === "health" || kind === "rotate" || kind === "clean-images" || kind === "clean-screen") {
       setSysSub("console");
     }
     runQuickAction(kind);
@@ -240,7 +240,7 @@ export default function SystemTab({
           </Button>
           <Button
             size="xs"
-            variant="primary"
+            variant="accentSoft"
             onClick={() => {
               setSysSub("history");
               backupAll();
@@ -282,7 +282,7 @@ export default function SystemTab({
               <span className="text-xs font-semibold text-[var(--text-primary)]">
                 PowerShell Konsolu
               </span>
-              <Badge tone="neutral">Guard Korumalı</Badge>
+              <Badge tone="neutral">Güvenlik Korumalı</Badge>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {QUICK_CMDS.map((q) => (

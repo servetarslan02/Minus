@@ -326,7 +326,7 @@ export default function ModelTelemetryDeck({
                   type="button"
                   disabled={isBusy("svc_strata")}
                   onClick={() => svcAction("strata", "start")}
-                  title="Strata motorunu headless başlat"
+                  title="Strata motorunu arka planda başlat"
                   className="px-2.5 h-6 rounded-lg inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-text)] bg-[var(--accent-soft)] hover:brightness-110 disabled:opacity-40 transition cursor-pointer"
                 >
                   <Play className="w-3 h-3 fill-current" />

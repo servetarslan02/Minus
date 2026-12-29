@@ -5,16 +5,33 @@ use axum::{
 use minus_agent::AppState;
 use minus_browser::{
     cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_list_tabs, cdp_open_tab,
-    cdp_set_viewport, html_to_markdown, launch_cdp_browser, WebAccessPolicy,
+    cdp_set_viewport, html_to_markdown, is_safe_browser_navigation_url, launch_cdp_browser,
+    read_response_text_limited, redact_sensitive_text, WebAccessPolicy,
 };
 use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
+fn validate_cdp_port(port: u16) -> Result<u16, String> {
+    if (9222..=9299).contains(&port) {
+        Ok(port)
+    } else {
+        Err(format!("Geçersiz CDP portu ({port}): yalnızca 9222-9299 aralığına izin verilir."))
+    }
+}
+
 pub async fn api_cdp_tabs(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Json<Value> {
-    let port = q.get("port").and_then(|v| v.parse::<u16>().ok()).unwrap_or(9222);
+    let port = q
+        .get("port")
+        .or_else(|| q.get("cdp_port"))
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(9222);
+    if let Err(e) = validate_cdp_port(port) {
+        return Json(json!({ "ok": false, "port": port, "error": e }));
+    }
     match cdp_list_tabs(&state.http, port).await {
         Ok(v) => Json(json!({ "ok": true, "port": port, "tabs": v })),
         Err(e) => Json(json!({ "ok": false, "port": port, "error": e })),
@@ -28,11 +45,15 @@ pub async fn api_cdp_open(
     let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
     let port = body
         .get("cdp_port")
+        .or_else(|| body.get("port"))
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p > 0)
         .unwrap_or(9222);
-    let pol = WebAccessPolicy::default();
+    if let Err(e) = validate_cdp_port(port) {
+        return Json(json!({ "ok": false, "port": port, "error": e }));
+    }
+    let pol = WebAccessPolicy::for_public_web();
     match cdp_open_tab(&state.http, port, url, &pol).await {
         Ok(v) => Json(json!({ "ok": true, "port": port, "tab": v })),
         Err(e) => Json(json!({ "ok": false, "port": port, "error": e })),
@@ -218,6 +239,9 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
                     _ => format!("https://duckduckgo.com/?q={enc}"),
                 }
             };
+            if let Err(e) = is_safe_browser_navigation_url(&target) {
+                return Json(json!({ "ok": false, "error": e }));
+            }
             record_live_browser_action("native:navigate", &json!({ "url": target }));
             crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(target))
         }
@@ -272,9 +296,8 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(crate::window::DEFAULT_HOME_URL)
                 .to_string();
-            let lower_u = url.to_ascii_lowercase();
-            if !(lower_u.starts_with("http://") || lower_u.starts_with("https://")) {
-                return Json(json!({ "ok": false, "error": "Sadece http:// veya https:// URL'ler yeni sekmede açılabilir." }));
+            if let Err(e) = is_safe_browser_navigation_url(&url) {
+                return Json(json!({ "ok": false, "error": e }));
             }
             crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url))
         }
@@ -356,11 +379,10 @@ pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> J
 
 /// Görsel tarayıcı sekmesini bozmadan en fazla 5 URL'yi paralel çekip temiz Markdown özeti döner.
 pub async fn parallel_fetch_pages(http: &reqwest::Client, urls: &[String]) -> Vec<Value> {
-    let pol = WebAccessPolicy::default();
     let mut join = tokio::task::JoinSet::new();
     for raw in urls.iter().take(5) {
         let u = raw.trim().to_string();
-        if let Err(err) = pol.check_url(&u) {
+        if let Err(err) = is_safe_browser_navigation_url(&u) {
             join.spawn(async move { json!({ "url": u, "ok": false, "error": err }) });
             continue;
         }
@@ -368,9 +390,18 @@ pub async fn parallel_fetch_pages(http: &reqwest::Client, urls: &[String]) -> Ve
         join.spawn(async move {
             match client.get(&u).timeout(Duration::from_secs(12)).send().await {
                 Ok(resp) => {
+                    let final_url = resp.url().as_str().to_string();
+                    if let Err(err) = is_safe_browser_navigation_url(&final_url) {
+                        return json!({ "url": u, "ok": false, "error": err });
+                    }
                     let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
-                    let md: String = html_to_markdown(&body).chars().take(3500).collect();
+                    let body = read_response_text_limited(resp, 2 * 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let md: String = redact_sensitive_text(&html_to_markdown(&body))
+                        .chars()
+                        .take(3500)
+                        .collect();
                     json!({ "url": u, "ok": status < 400, "status": status, "markdown": md })
                 }
                 Err(e) => json!({ "url": u, "ok": false, "error": format!("{e}") }),
@@ -416,25 +447,24 @@ pub async fn api_browser_native_rag_save(
     let mut title = body.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let mut text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let skip_extract = body.get("no_extract").and_then(|v| v.as_bool()).unwrap_or(false);
-    if text.is_empty() && !skip_extract {
-        if let Ok(target) = cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
+    if text.is_empty() && !skip_extract
+        && let Ok(target) = cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await {
             let ws_url = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if !ws_url.is_empty() {
-                if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
+            if !ws_url.is_empty()
+                && let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
                     minus_browser::cdp_run_agent_tool(&ws_url, "browser_snapshot", &json!({}))
                 }).await {
                     if url.is_empty() { url = snap.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(); }
                     if title.is_empty() { title = snap.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(); }
                     text = snap.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 }
-            }
         }
-    }
     if text.trim().is_empty() {
         return Json(json!({ "ok": false, "error": "Kaydedilecek sayfa metni boş." }));
     }
     let doc_path = if url.is_empty() { format!("web/{title}") } else { url.clone() };
-    let full_text = if title.is_empty() { text } else { format!("# {title}\nKaynak: {url}\n\n{text}") };
+    let raw_full = if title.is_empty() { text } else { format!("# {title}\nKaynak: {url}\n\n{text}") };
+    let full_text = redact_sensitive_text(&raw_full);
     let chunks = minus_rag::chunk_text_smart(&full_text, 750, 100);
     let (vecs, mode) = minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
     let data_dir = state.paths.data_dir.clone();
@@ -543,8 +573,10 @@ pub async fn api_browser_live_frame(
         })
         .unwrap_or(false);
     let frame_res = tokio::task::spawn_blocking(move || {
-        if needs_resize {
-            let _ = cdp_set_viewport(&ws_url, req_w, req_h, 2.0);
+        if needs_resize && cdp_set_viewport(&ws_url, req_w, req_h, 2.0).is_err()
+            && let Ok(mut vp) = last_browser_viewport_store().lock()
+        {
+            *vp = (0, 0);
         }
         cdp_capture_jpeg(&ws_url, 92)
     })

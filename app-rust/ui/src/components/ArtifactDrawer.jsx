@@ -102,7 +102,7 @@ export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {
             onClick={(e) => e.stopPropagation()}
             className="glass-modal w-full max-w-[680px] h-full flex flex-col border-l border-[var(--border)] shadow-2xl"
           >
-            <div className="h-13 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
+            <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="px-2 py-0.5 rounded-md text-[10.5px] font-mono font-semibold uppercase bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]">
                   {artifact.lang}

@@ -20,6 +20,7 @@ pub async fn api_browser_cdp_start(
 ) -> Json<Value> {
     let port = body
         .get("cdp_port")
+        .or_else(|| body.get("port"))
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p > 0)
@@ -44,8 +45,19 @@ pub async fn api_project_git(
     let repo = body
         .get("path")
         .and_then(|v| v.as_str())
-        .map(PathBuf::from)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_absolute() { p } else { state.paths.root.join(p) }
+        })
         .unwrap_or_else(|| state.paths.root.clone());
+    if crate::server::is_protected_windows_path(&repo) {
+        return Json(json!({ "ok": false, "error": "Güvenlik engeli: korumalı sistem dizininde git çalıştırılamaz." }));
+    }
+    if !repo.is_dir() {
+        return Json(json!({ "ok": false, "error": "Geçerli bir proje klasörü bulunamadı." }));
+    }
     let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("status");
     let args: Vec<&'static str> = match op {
         "status" => vec!["status", "--short", "--branch"],
@@ -95,10 +107,10 @@ pub async fn api_mcp_server_endpoint(
     .unwrap_or_else(|e| json!({ "jsonrpc": "2.0", "error": { "code": -32603, "message": e.to_string() } }));
     if is_mem_write && res.pointer("/result/isError").and_then(|v| v.as_bool()) != Some(true) {
         crate::server::invalidate_memory_tool_caches(&state);
-        if let Some(content) = mcp_mem_add_content {
-            if let Some(txt) = res.pointer("/result/content/0/text").and_then(|v| v.as_str()) {
-                if let Ok(parsed) = serde_json::from_str::<Value>(txt) {
-                    if let Some(id) = parsed.get("id").and_then(|v| v.as_i64()) {
+        if let Some(content) = mcp_mem_add_content
+            && let Some(txt) = res.pointer("/result/content/0/text").and_then(|v| v.as_str())
+                && let Ok(parsed) = serde_json::from_str::<Value>(txt)
+                    && let Some(id) = parsed.get("id").and_then(|v| v.as_i64()) {
                         crate::v4::extras::spawn_memory_embedding_for_id(
                             state.http.clone(),
                             state.paths.data_dir.clone(),
@@ -107,9 +119,6 @@ pub async fn api_mcp_server_endpoint(
                             content,
                         );
                     }
-                }
-            }
-        }
     }
     Json(res)
 }
@@ -141,18 +150,14 @@ pub async fn api_capabilities() -> Response {
 
 pub async fn api_remote_tunnel_start(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
+    Json(_body): Json<Value>,
 ) -> Json<Value> {
-    let custom_exe = body
-        .get("cloudflared_exe")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    // Güvenlik: istek gövdesinden keyfi binary yolu (cloudflared_exe) çalıştırılmasına izin verilmez.
     let runtime_dir = state.paths.runtime_dir.clone();
     let sup = state.supervisor.clone();
-    let web_port = state.paths.web_port;
+    let web_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
     let res = tokio::task::spawn_blocking(move || {
-        let exe = custom_exe.unwrap_or_else(|| {
+        let exe = (|| {
             let runtime_exe = runtime_dir.join("cloudflared.exe");
             if runtime_exe.exists() {
                 return runtime_exe;
@@ -176,8 +181,16 @@ pub async fn api_remote_tunnel_start(
                     return winget_link;
                 }
             }
-            runtime_exe
-        });
+            if let Some(path_os) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_os) {
+                    let cand = dir.join("cloudflared.exe");
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+            }
+            PathBuf::from("cloudflared")
+        })();
         start_cloudflare_tunnel(&exe, &sup, web_port)
     })
     .await

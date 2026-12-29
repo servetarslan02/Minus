@@ -31,6 +31,7 @@ export default function ToolsTab({
   mcpForm,
   setMcpForm,
   saveMcp,
+  toggleMcpEnabled,
   deleteMcp,
   bulkDeleteMcps,
   isBusy,
@@ -77,13 +78,13 @@ export default function ToolsTab({
           value={toolSub}
           onChange={setToolSub}
           options={[
-            { value: "catalog", label: `Tool Catalog (${toolsList.length})` },
-            { value: "mcp", label: `MCP Servers (${mcps.length})` },
+            { value: "catalog", label: `Araç Kataloğu (${toolsList.length})` },
+            { value: "mcp", label: `MCP Sunucuları (${mcps.length})` },
           ]}
         />
         {toolSub === "catalog" && toolsNs && (
           <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-            <span>Active namespace:</span>
+            <span>Aktif alan:</span>
             <Badge tone="accent">{toolsNs}</Badge>
           </div>
         )}
@@ -103,7 +104,7 @@ export default function ToolsTab({
                     : "bg-[var(--bg-surface)] border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                All
+                Tümü
               </button>
               {namespaces.map((ns) => {
                 const active = toolsNs === ns.key;
@@ -136,7 +137,7 @@ export default function ToolsTab({
                 <SearchInput
                   value={toolsQ}
                   onChange={setToolsQ}
-                  placeholder="Search tool name or description…"
+                  placeholder="Araç adı veya açıklama ara…"
                   className="flex-1 min-w-0"
                 />
                 <span className="text-[11px] font-mono tabular px-2 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
@@ -147,7 +148,7 @@ export default function ToolsTab({
               <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-subtle)]">
                 {toolsList.length === 0 ? (
                   <div className="p-6">
-                    <EmptyState icon={Wrench} title="No matching tools" />
+                    <EmptyState icon={Wrench} title="Eşleşen araç bulunamadı" />
                   </div>
                 ) : (
                   toolsList.map((t, idx) => {
@@ -224,7 +225,7 @@ export default function ToolsTab({
                         onClick={fetchSelectedToolSchema}
                       >
                         <Code2 className="w-3.5 h-3.5" />
-                        Fill Schema
+                        Örnek Ayarları Doldur
                       </Button>
                       <Button
                         size="sm"
@@ -234,7 +235,7 @@ export default function ToolsTab({
                         onClick={runTool}
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
-                        {isBusy("runTool") ? "Running…" : "Run"}
+                        {isBusy("runTool") ? "Çalışıyor…" : "Çalıştır"}
                       </Button>
                     </div>
                   </div>
@@ -243,10 +244,10 @@ export default function ToolsTab({
                     <div className="space-y-1.5 shrink-0">
                       <div className="flex items-center justify-between text-[11.5px]">
                         <span className="font-medium text-[var(--text-secondary)]">
-                          Input Parameters (JSON)
+                          Giriş Ayarları (JSON)
                         </span>
                         <Badge tone={argsValid ? "success" : "danger"}>
-                          {argsValid ? "Valid JSON" : "Syntax Error"}
+                          {argsValid ? "Geçerli" : "Format Hatası"}
                         </Badge>
                       </div>
                       <textarea
@@ -261,7 +262,7 @@ export default function ToolsTab({
                     <div className="space-y-1.5 flex-1 min-h-0 flex flex-col">
                       <div className="flex items-center justify-between shrink-0">
                         <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                          Response Output
+                          Yanıt Çıktısı
                         </span>
                         {toolRunOut && (
                           <div className="flex items-center gap-1">
@@ -275,7 +276,7 @@ export default function ToolsTab({
                               ) : (
                                 <Copy className="w-3 h-3" />
                               )}
-                              Copy
+                              Kopyala
                             </button>
                             <button
                               type="button"
@@ -283,7 +284,7 @@ export default function ToolsTab({
                               className="h-6 px-2 rounded-lg text-[11px] inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
                             >
                               <Eraser className="w-3 h-3" />
-                              Clear
+                              Temizle
                             </button>
                           </div>
                         )}
@@ -293,7 +294,7 @@ export default function ToolsTab({
                           toolRunOut ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] italic"
                         }`}
                       >
-                        {toolRunOut || "Run a tool or click 'Fill Schema' to see output here."}
+                        {toolRunOut || "Çıktıyı görmek için bir araç çalıştırın veya 'Örnek Ayarları Doldur'a tıklayın."}
                       </pre>
                     </div>
                   </div>
@@ -302,8 +303,8 @@ export default function ToolsTab({
                 <div className="p-8 flex-1 flex items-center justify-center">
                   <EmptyState
                     icon={Play}
-                    title="Select a tool to test"
-                    desc="Pick a tool from the left list, click 'Fill Schema' to auto-fill parameters, and run it in one click."
+                    title="Test etmek için bir araç seçin"
+                    desc="Soldaki listeden bir araç seçin, 'Örnek Ayarları Doldur' ile alanları doldurup tek tıkla çalıştırın."
                   />
                 </div>
               )}
@@ -316,7 +317,7 @@ export default function ToolsTab({
           mcps={mcps} selectedMcps={selectedMcps} setSelectedMcps={setSelectedMcps}
           mcpForm={mcpForm} setMcpForm={setMcpForm}
           mcpTransport={mcpTransport} setMcpTransport={setMcpTransport}
-          saveMcp={saveMcp} deleteMcp={deleteMcp} bulkDeleteMcps={bulkDeleteMcps}
+          saveMcp={saveMcp} toggleMcpEnabled={toggleMcpEnabled} deleteMcp={deleteMcp} bulkDeleteMcps={bulkDeleteMcps}
           isBusy={isBusy}
         />
       )}

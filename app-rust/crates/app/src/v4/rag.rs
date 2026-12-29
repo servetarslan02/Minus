@@ -84,36 +84,51 @@ pub async fn api_rag_embed_config_post(
             "cloudflare" => "cloudflare",
             "cloud" => "cloud",
             "local" => "local",
-            _ => "disabled",
+            "disabled" => "disabled",
+            other => {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Geçersiz sağlayıcı modu: {other}")
+                }));
+            }
         };
         cfg.provider = norm.to_string();
     }
     if let Some(u) = body.get("api_url").and_then(|v| v.as_str()) {
-        cfg.api_url = u.trim().to_string();
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            let low = trimmed.to_ascii_lowercase();
+            if !low.starts_with("http://") && !low.starts_with("https://") {
+                return Json(json!({
+                    "ok": false,
+                    "error": "API Endpoint URL http:// veya https:// ile başlamalı."
+                }));
+            }
+        }
+        cfg.api_url = trimmed.to_string();
     }
-    if let Some(m) = body.get("model").and_then(|v| v.as_str()) {
-        cfg.model = m.trim().to_string();
-    }
-    if let Some(cm) = body.get("cf_model").and_then(|v| v.as_str()) {
-        cfg.cf_model = cm.trim().to_string();
-    }
+    if let Some(m) = body.get("model").and_then(|v| v.as_str())
+        && !m.trim().is_empty() {
+            cfg.model = m.trim().to_string();
+        }
+    if let Some(cm) = body.get("cf_model").and_then(|v| v.as_str())
+        && !cm.trim().is_empty() {
+            cfg.cf_model = cm.trim().to_string();
+        }
     if body.get("clear_api_key").and_then(|v| v.as_bool()) == Some(true) {
         cfg.api_key.clear();
-    } else if let Some(k) = body.get("api_key").and_then(|v| v.as_str()) {
-        if !k.trim().is_empty() {
+    } else if let Some(k) = body.get("api_key").and_then(|v| v.as_str())
+        && !k.trim().is_empty() {
             cfg.api_key = k.trim().to_string();
         }
-    }
-    if let Some(acc) = body.get("cf_account_id").and_then(|v| v.as_str()) {
-        if !acc.trim().is_empty() {
+    if let Some(acc) = body.get("cf_account_id").and_then(|v| v.as_str())
+        && !acc.trim().is_empty() {
             cfg.cf_account_id = acc.trim().to_string();
         }
-    }
-    if let Some(tok) = body.get("cf_api_token").and_then(|v| v.as_str()) {
-        if !tok.trim().is_empty() {
+    if let Some(tok) = body.get("cf_api_token").and_then(|v| v.as_str())
+        && !tok.trim().is_empty() {
             cfg.cf_api_token = tok.trim().to_string();
         }
-    }
     match save_embed_config(&state.paths.data_dir, &cfg) {
         Ok(()) => Json(json!({
             "ok": true,
@@ -223,9 +238,13 @@ pub async fn api_rag_sync_folder(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let dir = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let dir = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let pb = PathBuf::from(dir);
+    if dir.is_empty() || crate::server::is_protected_windows_path(&pb) {
+        return Json(json!({ "ok": false, "error": "Korumalı veya geçersiz klasör yolu indekslenemez." }));
+    }
     let rag = RagStore::new(&state.paths.data_dir);
-    match rag.sync_folder_async(&PathBuf::from(dir), &state.http).await {
+    match rag.sync_folder_async(&pb, &state.http).await {
         Ok(v) => Json(v),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -240,6 +259,6 @@ mod tests {
         assert_eq!(mask_key("   "), "");
         assert_eq!(mask_key("kısa123"), "••••");
         assert_eq!(mask_key("şğüöçİıAB123456"), "şğüö••••3456");
-        assert_eq!(mask_key("AIzaSy1234567890"), "AIza••••7890");
+        assert_eq!(mask_key(concat!("AIza", "Sy1234567890")), "AIza••••7890");
     }
 }

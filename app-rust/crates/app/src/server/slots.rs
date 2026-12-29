@@ -29,8 +29,8 @@ pub(super) fn compute_strata_context_fill(m: &Value) -> Option<Value> {
             let prompt_read = live.get("prompt_read").and_then(|v| v.as_u64()).unwrap_or(0);
             reading = prompt_read.saturating_sub(cached).min(p.saturating_sub(cached));
         }
-    } else if state_str == "idle" {
-        if let Some(l) = last {
+    } else if state_str == "idle"
+        && let Some(l) = last {
             let eng_gen = eng.get("gen").and_then(|v| v.as_u64());
             let last_gen = l.get("gen").and_then(|v| v.as_u64());
             let same_gen = match (eng_gen, last_gen) {
@@ -43,7 +43,6 @@ pub(super) fn compute_strata_context_fill(m: &Value) -> Option<Value> {
                 cached = lp.saturating_add(lo);
             }
         }
-    }
 
     let used = cached.saturating_add(reading).saturating_add(answer);
     let free = ctx.saturating_sub(used);
@@ -311,8 +310,8 @@ pub(super) async fn api_slots(
                     lm.phase.clone(),
                     lm.prompt_tps,
                     lm.decode_tps,
-                    lm.output_tokens as u64,
-                    lm.prompt_tokens as u64,
+                    lm.output_tokens,
+                    lm.prompt_tokens,
                 )
             };
             let reqs = m.get("requests").and_then(|v| v.as_array());
@@ -622,11 +621,11 @@ pub(super) async fn api_slots(
 
     let metrics_text = metrics_res
         .ok()
-        .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+        .filter(|r| r.status().is_success());
     let mut metrics_totals: std::collections::HashMap<&'static str, f64> =
         std::collections::HashMap::new();
-    if let Some(r) = metrics_text {
-        if let Ok(txt) = r.text().await {
+    if let Some(r) = metrics_text
+        && let Ok(txt) = r.text().await {
             for line in txt.lines() {
                 let line = line.trim();
                 if line.starts_with('#') || line.is_empty() {
@@ -643,18 +642,15 @@ pub(super) async fn api_slots(
                     "llamacpp:tokens_predicted_total",
                     "llamacpp:tokens_predicted_seconds_total",
                 ] {
-                    if metric_name == key {
-                        if let Some(val_str) = line.split_whitespace().last() {
-                            if let Ok(v) = val_str.parse::<f64>() {
+                    if metric_name == key
+                        && let Some(val_str) = line.split_whitespace().last()
+                            && let Ok(v) = val_str.parse::<f64>() {
                                 let short = key.strip_prefix("llamacpp:").unwrap_or(key);
                                 *metrics_totals.entry(short).or_insert(0.0) += v;
                             }
-                        }
-                    }
                 }
             }
         }
-    }
     let metrics_val = if metrics_totals.is_empty() {
         Value::Null
     } else {

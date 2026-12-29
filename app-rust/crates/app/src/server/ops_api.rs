@@ -62,7 +62,20 @@ pub(super) async fn api_logs_get(
         .clamp(1, 5000);
     let filter = q.get("q").cloned().unwrap_or_default().to_lowercase();
     let body_text = tokio::task::spawn_blocking(move || {
-        let content = fs::read_to_string(&p).unwrap_or_default();
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_LOG_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+        let content = match fs::File::open(&p) {
+            Ok(mut f) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len > MAX_LOG_TAIL_BYTES {
+                    let _ = f.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)));
+                }
+                let mut buf = Vec::with_capacity((len.min(MAX_LOG_TAIL_BYTES)) as usize);
+                let _ = f.read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+            Err(_) => String::new(),
+        };
         let lines: Vec<&str> = content
             .lines()
             .filter(|l| filter.is_empty() || l.to_lowercase().contains(&filter))
@@ -102,7 +115,7 @@ pub(super) async fn api_hooks_get(
 
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -146,6 +159,7 @@ impl WarmPsWorker {
             ps_cmd.creation_flags(0x0800_0000);
         }
         let mut child = ps_cmd.spawn().map_err(|e| format!("Warm PS başlatma hatası: {e}"))?;
+        let _ = minus_core::assign_child_to_global_job(&child);
         let mut stdin = child.stdin.take().ok_or_else(|| "Warm PS stdin yok".to_string())?;
         let stdout = std::io::BufReader::new(
             child.stdout.take().ok_or_else(|| "Warm PS stdout yok".to_string())?,
@@ -185,7 +199,7 @@ impl WarmPsWorker {
             if n == 0 {
                 return Err("Warm PS EOF".to_string());
             }
-            let trimmed = line.trim_end_matches(|c| c == '\r' || c == '\n');
+            let trimmed = line.trim_end_matches(['\r', '\n']);
             if let Some(json_str) = trimmed.strip_prefix(&marker) {
                 let v: Value = serde_json::from_str(json_str)
                     .map_err(|e| format!("Warm PS JSON hatası: {e}"))?;
@@ -214,13 +228,19 @@ fn global_warm_ps() -> &'static std::sync::Mutex<Option<WarmPsWorker>> {
     WARM_PS.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+pub(super) fn shutdown_warm_ps() {
+    if let Ok(mut guard) = global_warm_ps().lock()
+        && let Some(mut w) = guard.take() {
+            w.kill_quiet();
+        }
+}
+
 fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String, bool), String> {
     if let Ok(mut slot) = global_warm_ps().lock() {
-        if slot.is_none() {
-            if let Ok(w) = WarmPsWorker::spawn_new() {
+        if slot.is_none()
+            && let Ok(w) = WarmPsWorker::spawn_new() {
                 *slot = Some(w);
             }
-        }
         if let Some(worker) = slot.as_mut() {
             match worker.exec(cmd, cwd) {
                 Ok((ok, rc, out, err)) => return Ok((ok, rc, out, err, true)),

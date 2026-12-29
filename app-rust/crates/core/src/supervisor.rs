@@ -83,6 +83,7 @@ mod win_job {
             unsafe {
                 let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
                 if h.is_null() {
+                    eprintln!("[supervisor] CreateJobObjectW başarısız; Job Object koruması devre dışı.");
                     return None;
                 }
                 let mut info = JobObjectExtendedLimitInformation::default();
@@ -94,6 +95,7 @@ mod win_job {
                     std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
                 );
                 if ok == 0 {
+                    eprintln!("[supervisor] SetInformationJobObject başarısız; Job Object kapatılıyor.");
                     let _ = CloseHandle(h);
                     return None;
                 }
@@ -102,7 +104,14 @@ mod win_job {
         }
 
         pub fn assign_child(&self, child: &Child) -> bool {
-            unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) != 0 }
+            let ok = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) != 0 };
+            if !ok {
+                eprintln!(
+                    "[supervisor] AssignProcessToJobObject başarısız (PID: {})",
+                    child.id()
+                );
+            }
+            ok
         }
     }
 
@@ -115,6 +124,15 @@ mod win_job {
             }
         }
     }
+}
+
+/// Süreç geneli paylaşılan Windows Job Object (`KILL_ON_JOB_CLOSE`) üzerine herhangi bir alt süreci
+/// (`MCP_POOL`, `WARM_PS`, `BG_JOBS`, `powershell` aracı vb.) bağlar.
+/// Ana Minus süreci çökse veya Görev Yöneticisi'nden öldürülse bile işletim sistemi tüm bağlı çocukları kapatır.
+pub fn assign_child_to_global_job(child: &std::process::Child) -> bool {
+    static GLOBAL_JOB: std::sync::OnceLock<Option<win_job::JobGuard>> = std::sync::OnceLock::new();
+    let job = GLOBAL_JOB.get_or_init(win_job::JobGuard::new_kill_on_close);
+    job.as_ref().map(|j| j.assign_child(child)).unwrap_or(false)
 }
 
 #[cfg(not(windows))]
@@ -192,7 +210,8 @@ impl ProcessSupervisor {
             false
         };
 
-        if let Ok(mut g) = self.guard.lock() {
+        {
+            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
             g.protect_pid(pid);
         }
 
@@ -215,7 +234,8 @@ impl ProcessSupervisor {
         };
 
         if let Some(mut old) = old_child {
-            if let Ok(mut g) = self.guard.lock() {
+            {
+                let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
                 g.unprotect_pid(old.pid);
             }
             let _ = old.child.kill();
@@ -231,7 +251,8 @@ impl ProcessSupervisor {
             map.remove(name)
         };
         if let Some(mut tracked) = removed {
-            if let Ok(mut g) = self.guard.lock() {
+            {
+                let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
                 g.unprotect_pid(tracked.pid);
             }
             let _ = tracked.child.kill();
@@ -260,7 +281,8 @@ impl ProcessSupervisor {
             }
         }
         for mut tracked in to_stop {
-            if let Ok(mut g) = self.guard.lock() {
+            {
+                let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
                 g.unprotect_pid(tracked.pid);
             }
             let _ = tracked.child.kill();
@@ -275,11 +297,16 @@ impl ProcessSupervisor {
     }
 
     /// Tüm yönetilen süreçlerin canlılık ve durum özetini döner (`/api/health` için).
+    /// Kendiliğinden sonlanmış süreçlerin PID'lerini `SelfKillGuard`'dan serbest bırakır.
     pub fn snapshot(&self) -> Vec<ManagedProcessInfo> {
         let mut map = self.children.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(map.len());
+        let mut dead_pids = Vec::new();
         for (name, tracked) in map.iter_mut() {
             let alive = matches!(tracked.child.try_wait(), Ok(None));
+            if !alive {
+                dead_pids.push(tracked.pid);
+            }
             out.push(ManagedProcessInfo {
                 name: name.clone(),
                 pid: tracked.pid,
@@ -289,6 +316,13 @@ impl ProcessSupervisor {
                 restarts: tracked.restarts,
                 alive,
             });
+        }
+        drop(map);
+        if !dead_pids.is_empty() {
+            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            for pid in dead_pids {
+                g.unprotect_pid(pid);
+            }
         }
         out
     }
@@ -370,5 +404,38 @@ mod tests {
         assert!(sup.check_shell_command(&format!("taskkill /F /PID {pid2}")).is_err());
         assert!(sup.stop_child("worker-a"));
         assert!(!sup.stop_child("worker-a"));
+    }
+
+    #[test]
+    fn supervisor_snapshot_unprotects_exited_child_pid() {
+        let sup = ProcessSupervisor::new();
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("kısa ömürlü alt süreç başlatılamadı");
+        #[cfg(not(windows))]
+        let child = Command::new("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("kısa ömürlü alt süreç başlatılamadı");
+
+        let pid = sup.register_child("short-lived", child, true);
+        for _ in 0..30 {
+            let snap = sup.snapshot();
+            if snap.iter().any(|p| p.name == "short-lived" && !p.alive) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let snap = sup.snapshot();
+        assert!(snap.iter().any(|p| p.name == "short-lived" && !p.alive));
+        assert!(
+            sup.check_shell_command(&format!("taskkill /F /PID {pid}")).is_ok(),
+            "Ölmüş sürecin PID'i SelfKillGuard'dan serbest bırakılmalı"
+        );
     }
 }

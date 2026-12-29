@@ -7,7 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const DEBUG_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\debug\\Minus.exe";
-const PORT = 18797;
+const PORT = 18801;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "minus-live-en-destructive-"));
@@ -116,7 +116,10 @@ test("LIVE-EN-1: Canlı Minus sunucusu ayakta, gömülü İngilizce UI bundle se
   const jsMatch = html.match(/src="(\/assets\/index-[^"]+\.js)"/i);
   assert.ok(jsMatch, "index.html içinde gömülü JS bundle bulunmalı");
   const jsBody = await (await fetch(`${BASE_URL}${jsMatch[1]}`)).text();
-  assert.ok(jsBody.includes("Running in Background"), "Gömülü UI içinde İngilizce araç durumu olmalı");
+  assert.ok(
+    jsBody.includes("Arka Planda") && jsBody.includes("read_file"),
+    "Gömülü UI içinde Türkçe durum etiketi (Arka Planda) ve kanonik İngilizce araç adı (read_file) olmalı"
+  );
 });
 
 test("LIVE-EN-2: Canlı /api/tools/call üzerinde İngilizce + eski Türkçe takma ad paritesi", async () => {

@@ -1,4 +1,9 @@
-use axum::{extract::{Path as AxumPath, State}, Json};
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use minus_agent::{AppState, GenerationRunStore};
 use minus_core::now_ms;
 use minus_memory::{CharacterStore, LibraryStore};
@@ -57,44 +62,114 @@ pub async fn api_rag_ingest_file(
 }
 
 pub async fn api_library_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let lib = LibraryStore::new(&state.paths.data_dir);
-    Json(json!({ "ok": true, "templates": lib.list_templates() }))
+    let data_dir = state.paths.data_dir.clone();
+    let templates = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).list_templates())
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "templates": templates }))
 }
 
 pub async fn api_library_add(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Şablon");
-    let cat = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
-    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
-    let lib = LibraryStore::new(&state.paths.data_dir);
-    match lib.add_template(title, cat, content) {
-        Ok(id) => Json(json!({ "ok": true, "id": id })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+) -> Response {
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Şablon").to_string();
+    let cat = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel").to_string();
+    let content = body
+        .get("content")
+        .or_else(|| body.get("prompt"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Şablon içeriği boş olamaz." })),
+        )
+            .into_response();
+    }
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).add_template(&title, &cat, &content))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub async fn api_library_delete(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if id <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Geçersiz şablon kimliği (id > 0 olmalı)." })),
+        )
+            .into_response();
+    }
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).delete_template(id))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
 pub async fn api_characters_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let store = CharacterStore::new(&state.paths.data_dir);
-    Json(json!({ "ok": true, "characters": store.list() }))
+    let data_dir = state.paths.data_dir.clone();
+    let characters = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).list())
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "characters": characters }))
 }
 
 pub async fn api_characters_upsert(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let sys = body.get("system_prompt").and_then(|v| v.as_str()).unwrap_or("");
-    let first = body.get("first_message").and_then(|v| v.as_str()).unwrap_or("");
-    let tags = body.get("tags").and_then(|v| v.as_str()).unwrap_or("");
+) -> Response {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let sys = body.get("system_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let first = body.get("first_message").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let tags = body.get("tags").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if name.is_empty() {
-        return Json(json!({ "ok": false, "error": "Karakter adı gerekli." }));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Karakter adı gerekli." })),
+        )
+            .into_response();
     }
-    let store = CharacterStore::new(&state.paths.data_dir);
-    match store.upsert(name, sys, first, tags) {
-        Ok(id) => Json(json!({ "ok": true, "id": id })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).upsert(&name, &sys, &first, &tags))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub async fn api_characters_delete(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if id <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Geçersiz karakter kimliği (id > 0 olmalı)." })),
+        )
+            .into_response();
+    }
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).delete(id))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
@@ -102,8 +177,13 @@ pub async fn api_queue_list(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
 ) -> Json<Value> {
-    let store = GenerationRunStore::new(&state.paths.data_dir);
-    Json(json!({ "ok": true, "items": store.list_queued(&sid) }))
+    let data_dir = state.paths.data_dir.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        GenerationRunStore::new(&data_dir).list_queued(&sid)
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "ok": true, "items": items }))
 }
 
 pub async fn api_queue_enqueue(
@@ -111,12 +191,17 @@ pub async fn api_queue_enqueue(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if content.is_empty() {
         return Json(json!({ "ok": false, "error": "Kuyruk mesajı boş olamaz." }));
     }
-    let store = GenerationRunStore::new(&state.paths.data_dir);
-    match store.enqueue_prompt(&sid, content) {
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        GenerationRunStore::new(&data_dir).enqueue_prompt(&sid, &content)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(id) => Json(json!({ "ok": true, "id": id })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -126,23 +211,32 @@ pub async fn api_queue_pop(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
 ) -> Json<Value> {
-    let store = GenerationRunStore::new(&state.paths.data_dir);
-    let items = store.list_queued(&sid);
-    if let Some(first) = items.into_iter().next() {
-        let _ = store.mark_prompt_status(first.id, "done");
-        Json(json!({ "ok": true, "item": first }))
-    } else {
-        Json(json!({ "ok": true, "item": Value::Null }))
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        GenerationRunStore::new(&data_dir).pop_prompt(&sid)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(Some(item)) => Json(json!({ "ok": true, "item": item })),
+        Ok(None) => Json(json!({ "ok": true, "item": Value::Null })),
+        Err(e) => Json(json!({ "ok": false, "error": e, "item": Value::Null })),
     }
 }
 
 pub async fn api_queue_delete(
     State(state): State<Arc<AppState>>,
-    AxumPath((_sid, item_id)): AxumPath<(String, i64)>,
+    AxumPath((sid, item_id)): AxumPath<(String, i64)>,
 ) -> Json<Value> {
-    let store = GenerationRunStore::new(&state.paths.data_dir);
-    match store.mark_prompt_status(item_id, "cancelled") {
-        Ok(()) => Json(json!({ "ok": true, "id": item_id, "cancelled": true })),
+    let data_dir = state.paths.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        GenerationRunStore::new(&data_dir).mark_prompt_status_for_session(&sid, item_id, "cancelled")
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(true) => Json(json!({ "ok": true, "id": item_id, "cancelled": true })),
+        Ok(false) => Json(json!({ "ok": false, "id": item_id, "cancelled": false, "error": "Kuyruk öğesi bu oturumda bulunamadı." })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }

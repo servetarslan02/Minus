@@ -19,8 +19,11 @@ pub struct AnthropicSseState {
     pub active_tool_idx: Option<usize>,
     pub block_index: usize,
     pub has_tool_use: bool,
+    pub hit_max_tokens: bool,
     pub input_tokens: u64,
+    pub cached_tokens: u64,
     pub output_tokens: u64,
+    pub tool_meta: BTreeMap<usize, (String, String)>, // tc_idx -> (id, name)
 }
 
 impl AnthropicSseState {
@@ -95,6 +98,23 @@ impl AnthropicSseState {
             if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
                 self.output_tokens = c;
             }
+            if let Some(cached) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(|x| x.as_u64()) {
+                self.cached_tokens = cached;
+            }
+        }
+        if v.pointer("/choices/0/finish_reason").and_then(|x| x.as_str()) == Some("length") {
+            self.hit_max_tokens = true;
+        }
+        if let Some(u) = v.get("usage") {
+            if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                self.input_tokens = p;
+            }
+            if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                self.output_tokens = c;
+            }
+            if let Some(cached) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(|x| x.as_u64()) {
+                self.cached_tokens = cached;
+            }
         }
         if let Some(rc) = v
             .pointer("/choices/0/delta/reasoning_content")
@@ -130,13 +150,22 @@ impl AnthropicSseState {
         if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(|x| x.as_array()) {
             for tc in tcs {
                 let tc_idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                let id = tc
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("toolu_{}_{}", now_ms(), tc_idx));
-                let name = tc.pointer("/function/name").and_then(|x| x.as_str()).unwrap_or("");
+                let meta = self
+                    .tool_meta
+                    .entry(tc_idx)
+                    .or_insert_with(|| (format!("toolu_{}_{}", now_ms(), tc_idx), String::new()));
+                if let Some(id_in) = tc.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    meta.0 = id_in.to_string();
+                }
+                if let Some(nm_in) = tc.pointer("/function/name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    if meta.1.is_empty() {
+                        meta.1 = nm_in.to_string();
+                    } else if !meta.1.ends_with(nm_in) {
+                        meta.1.push_str(nm_in);
+                    }
+                }
+                let id = meta.0.clone();
+                let name = meta.1.clone();
                 let args_delta = tc.pointer("/function/arguments").and_then(|x| x.as_str()).unwrap_or("");
 
                 if self.current_block != Some("tool_use") || self.active_tool_idx != Some(tc_idx) {
@@ -175,17 +204,25 @@ impl AnthropicSseState {
         self.finished = true;
         let mut out = self.start_frame();
         self.close_current_block(&mut out);
+        let stop_reason = if self.has_tool_use {
+            "tool_use"
+        } else if self.hit_max_tokens {
+            "max_tokens"
+        } else {
+            "end_turn"
+        };
         out.push_str(&Self::emit_event(
             "message_delta",
             &json!({
                 "type": "message_delta",
                 "delta": {
-                    "stop_reason": if self.has_tool_use { "tool_use" } else { "end_turn" },
+                    "stop_reason": stop_reason,
                     "stop_sequence": Value::Null
                 },
                 "usage": {
                     "input_tokens": self.input_tokens,
-                    "output_tokens": self.output_tokens
+                    "output_tokens": self.output_tokens,
+                    "cache_read_input_tokens": self.cached_tokens
                 }
             }),
         ));
@@ -196,10 +233,14 @@ impl AnthropicSseState {
 
 pub struct ResponsesSseState {
     pub started: bool,
+    pub finished: bool,
     pub model: String,
     pub resp_id: String,
     pub item_id: String,
     pub full_text: String,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
     pub tool_calls: BTreeMap<usize, (String, String, String)>, // idx -> (call_id, name, args)
 }
 
@@ -209,10 +250,14 @@ impl ResponsesSseState {
         let seq = SSE_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             started: false,
+            finished: false,
             model,
             resp_id: format!("resp_{ts}_{seq}"),
             item_id: format!("msg_{ts}_{seq}"),
             full_text: String::new(),
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
             tool_calls: BTreeMap::new(),
         }
     }
@@ -232,6 +277,17 @@ impl ResponsesSseState {
                     "response": { "id": self.resp_id, "object": "response", "status": "in_progress", "model": self.model }
                 }),
             ));
+        }
+        if let Some(u) = v.get("usage") {
+            if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                self.input_tokens = p;
+            }
+            if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                self.output_tokens = c;
+            }
+            if let Some(cached) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(|x| x.as_u64()) {
+                self.cached_tokens = cached;
+            }
         }
         if let Some(rc) = v
             .pointer("/choices/0/delta/reasoning_content")
@@ -292,6 +348,10 @@ impl ResponsesSseState {
     }
 
     pub fn finish(&mut self) -> String {
+        if self.finished {
+            return String::new();
+        }
+        self.finished = true;
         let mut out = String::new();
         if !self.started {
             self.started = true;
@@ -336,7 +396,13 @@ impl ResponsesSseState {
                     "object": "response",
                     "status": "completed",
                     "model": self.model,
-                    "output": output_items
+                    "output": output_items,
+                    "usage": {
+                        "input_tokens": self.input_tokens,
+                        "output_tokens": self.output_tokens,
+                        "total_tokens": self.input_tokens + self.output_tokens,
+                        "input_tokens_details": { "cached_tokens": self.cached_tokens }
+                    }
                 }
             }),
         ));
@@ -368,5 +434,13 @@ mod tests {
         assert!(r2.contains("response.function_call_arguments.delta"));
         assert!(r3.contains("\"type\":\"function_call\"") && r3.contains("response.completed"));
         assert!(r3.contains("\\\"path\\\":\\\"a.rs\\\""));
+        assert!(r.finish().is_empty(), "ResponsesSseState::finish() idempotent olmalı");
+
+        // Interleaved tool_calls (idx 0 -> idx 1 -> idx 0) önceki id/name bilgisini korumalı
+        let mut inter = AnthropicSseState::new("qwen4".into());
+        let _ = inter.push_openai_chunk(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{"}}]}}]}));
+        let _ = inter.push_openai_chunk(&json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"search_files","arguments":"{"}}]}}]}));
+        let back0 = inter.push_openai_chunk(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"path\":\"a.rs\"}"}}]}}]}));
+        assert!(back0.contains("\"id\":\"c0\"") && back0.contains("\"name\":\"read_file\""));
     }
 }

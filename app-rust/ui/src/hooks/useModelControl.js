@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 
-export function useModelControl({ setModelPopOpen, setSvcPopOpen, loadModels, refreshStatus, toast }) {
+export function useModelControl({ setModelPopOpen, setSvcPopOpen, setModelSwitching, loadModels, refreshStatus, toast }) {
   const quickSvc = async (type, action) => {
     const map = {
       agent: "/api/agent/control",
@@ -25,6 +25,7 @@ export function useModelControl({ setModelPopOpen, setSvcPopOpen, loadModels, re
 
   const activateModel = async (m) => {
     setModelPopOpen(false);
+    setModelSwitching?.(true);
     try {
       const r = await api("/api/models/configure", {
         method: "POST",
@@ -44,10 +45,12 @@ export function useModelControl({ setModelPopOpen, setSvcPopOpen, loadModels, re
       } else {
         toast(`Aktif model: ${m.in_ini || m.id}`);
       }
-      refreshStatus();
+      await refreshStatus();
       loadModels();
     } catch (e) {
       toast(e.message, "err");
+    } finally {
+      setModelSwitching?.(false);
     }
   };
 

@@ -19,7 +19,7 @@ export default function V4RagEmbedConfigCard({
           <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
             <Cpu className="w-4 h-4 text-[var(--accent-text)]" />
           </span>
-          <h3 className="text-xs font-semibold text-[var(--text-primary)]">Embedding Kaynağı</h3>
+          <h3 className="text-xs font-semibold text-[var(--text-primary)]">Anlam Arama (Embedding) Kaynağı</h3>
           <Badge
             tone={
               ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
@@ -38,8 +38,8 @@ export default function V4RagEmbedConfigCard({
               : embedCfg.provider === "cloud"
               ? "Özel Bulut API"
               : embedCfg.provider === "local"
-              ? "Yerel GGUF (:18084)"
-              : "Devre Dışı (Hafif FTS5)"}
+              ? "Yerel Model (:18084)"
+              : "Kapalı (Yalnızca Kelime Arama)"}
           </Badge>
           <Badge tone={embedCfg.gemini_env_keys_count > 0 ? "success" : "neutral"} className="tabular">
             Gemini: {embedCfg.gemini_env_keys_count} anahtar
@@ -72,12 +72,29 @@ export default function V4RagEmbedConfigCard({
 
       {embedTest && (
         <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-          <Badge tone={embedTest.gemini?.ok ? "success" : "danger"}>
-            Gemini: {embedTest.gemini?.ok ? `${embedTest.gemini.dim}d · ${embedTest.gemini.latency_ms}ms · #${embedTest.gemini.key_index_used}/${embedTest.gemini.keys_found}` : (embedTest.gemini?.error || "Hata")}
-          </Badge>
-          <Badge tone={embedTest.cloudflare?.ok ? "success" : "danger"}>
-            Cloudflare: {embedTest.cloudflare?.ok ? `${embedTest.cloudflare.dim}d · ${embedTest.cloudflare.latency_ms}ms` : (embedTest.cloudflare?.error || "Hata")}
-          </Badge>
+          {embedTest.configured_mode === "disabled" && (
+            <Badge tone="neutral">{embedTest.message || "Anlam arama kapalı (yalnızca kelime arama aktif)"}</Badge>
+          )}
+          {embedTest.custom && (
+            <Badge tone={embedTest.custom.ok ? "success" : "danger"}>
+              Özel API: {embedTest.custom.ok ? `${embedTest.custom.dim}d · ${embedTest.custom.latency_ms}ms` : (embedTest.custom.error || "Hata")}
+            </Badge>
+          )}
+          {embedTest.local && (
+            <Badge tone={embedTest.local.ok ? "success" : "danger"}>
+              Yerel Model: {embedTest.local.ok ? `${embedTest.local.dim}d · ${embedTest.local.latency_ms}ms` : (embedTest.local.error || "Hata")}
+            </Badge>
+          )}
+          {embedTest.gemini && (
+            <Badge tone={embedTest.gemini.ok ? "success" : "danger"}>
+              Gemini: {embedTest.gemini.ok ? `${embedTest.gemini.dim}d · ${embedTest.gemini.latency_ms}ms · #${embedTest.gemini.key_index_used}/${embedTest.gemini.keys_found}` : (embedTest.gemini.error || "Hata")}
+            </Badge>
+          )}
+          {embedTest.cloudflare && (
+            <Badge tone={embedTest.cloudflare.ok ? "success" : "danger"}>
+              Cloudflare: {embedTest.cloudflare.ok ? `${embedTest.cloudflare.dim}d · ${embedTest.cloudflare.latency_ms}ms` : (embedTest.cloudflare.error || "Hata")}
+            </Badge>
+          )}
           <span className="text-[var(--text-muted)]">Aktif: {embedTest.active_provider}</span>
         </div>
       )}
@@ -88,14 +105,14 @@ export default function V4RagEmbedConfigCard({
           <select
             value={embedCfg.provider}
             onChange={(e) => setEmbedCfg((p) => ({ ...p, provider: e.target.value }))}
-            className="w-full ui-input !h-9 !rounded-xl text-xs"
+            className="w-full ui-input !h-9 !py-0 !rounded-xl text-xs truncate"
           >
             <option value="auto">Otomatik Bulut · Gemini + Cloudflare (Önerilen)</option>
             <option value="gemini">Yalnızca Gemini (gemini-embedding-001)</option>
             <option value="cloudflare">Yalnızca Cloudflare (@cf/baai/bge-m3)</option>
             <option value="cloud">Özel OpenAI-Uyumlu Bulut API</option>
-            <option value="local">Yerel BGE GGUF (CPU :18084)</option>
-            <option value="disabled">Devre Dışı (Sadece FTS5)</option>
+            <option value="local">Yerel Model (CPU :18084)</option>
+            <option value="disabled">Kapalı (Yalnızca Kelime Arama)</option>
           </select>
         </div>
 

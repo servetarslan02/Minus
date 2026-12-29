@@ -141,13 +141,23 @@ pub fn dispatch_builtin_tool(
                 .get("name")
                 .or_else(|| args.get("ad"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .unwrap_or("")
+                .trim();
+            if name_arg.is_empty()
+                || name_arg.contains('/')
+                || name_arg.contains('\\')
+                || name_arg.contains("..")
+                || name_arg.contains('\0')
+            {
+                return Err("read_skill için geçerli tek segmentli beceri 'name' gerekli.".to_string());
+            }
             let sub_file = args
                 .get("file")
                 .or_else(|| args.get("dosya"))
                 .or_else(|| args.get("ek"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .unwrap_or("")
+                .trim();
             let rel = if sub_file.is_empty() {
                 format!("{name_arg}/SKILL.md")
             } else {

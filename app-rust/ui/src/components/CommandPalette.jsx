@@ -6,7 +6,12 @@ import {
   Cpu,
   BookOpen,
   MessageSquare,
-  SlidersHorizontal,
+  Sliders,
+  Wrench,
+  Brain,
+  CheckSquare,
+  Terminal,
+  Sparkles,
   Sun,
   Moon,
   FolderArchive,
@@ -17,14 +22,14 @@ import { api } from "../api.js";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
 const STUDIO_ITEMS = [
-  { id: "models", label: "Modeller & Context" },
-  { id: "v4hub", label: "v4 Hub & Proxy (RAG / Bulut Embed)" },
-  { id: "agent", label: "Ajan & Kurallar" },
-  { id: "tools", label: "Araçlar & MCP" },
-  { id: "skills", label: "Beceriler" },
-  { id: "memory", label: "Hafıza & Kayıtlar" },
-  { id: "notes", label: "Notlar & Görevler" },
-  { id: "system", label: "Sistem, Konsol & Dosya Geçmişi" },
+  { id: "models", label: "Modeller & Context", icon: Cpu },
+  { id: "v4hub", label: "v4 Hub & Proxy (RAG / Bulut Embed)", icon: Sparkles },
+  { id: "agent", label: "Ajan & Kurallar", icon: Sliders },
+  { id: "tools", label: "Araçlar & MCP", icon: Wrench },
+  { id: "skills", label: "Beceriler", icon: BookOpen },
+  { id: "memory", label: "Hafıza & Kayıtlar", icon: Brain },
+  { id: "notes", label: "Notlar & Görevler", icon: CheckSquare },
+  { id: "system", label: "Sistem, Konsol & Dosya Geçmişi", icon: Terminal },
 ];
 
 export default function CommandPalette({
@@ -114,7 +119,7 @@ export default function CommandPalette({
         id: `studio-${st.id}`,
         label: st.label,
         meta: "Stüdyo",
-        icon: SlidersHorizontal,
+        icon: st.icon,
         run: () => onOpenStudio?.(st.id),
       });
     }
@@ -289,8 +294,8 @@ export default function CommandPalette({
                             </span>
                           )}
                           <ArrowRight
-                            className={`w-3.5 h-3.5 text-[var(--accent-text)] transition-all duration-150 shrink-0 ${
-                              active ? "opacity-100 translate-x-0" : "opacity-0 -translate-x-1"
+                            className={`w-3.5 h-3.5 text-[var(--accent-text)] transition-opacity duration-150 shrink-0 ${
+                              active ? "opacity-100" : "opacity-0"
                             }`}
                           />
                         </div>

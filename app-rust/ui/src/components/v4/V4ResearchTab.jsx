@@ -96,10 +96,14 @@ export default function V4ResearchTab({ toast, refreshTick }) {
         method: "POST",
         body: JSON.stringify({ cdp_port: Math.min(65535, Math.max(1, Math.floor(Number(cdpPort) || 9222))) }),
       });
-      setCdpStatus(r.ok ? "Başlatıldı" : r.error || "Başlatılamadı");
-      toast?.(r.ok ? "CDP tarayıcı başlatıldı." : r.error || "Başlatılamadı.", r.ok ? "ok" : "err");
+      setCdpStatus(r.ok ? (r.fallback_used ? "Başlatıldı (yedek tarayıcı)" : "Başlatıldı") : r.error || "Başlatılamadı");
+      toast?.(r.ok ? "CDP tarayıcı başlatıldı ve hazır." : r.error || "Başlatılamadı.", r.ok ? "ok" : "err");
       clearTimeout(cdpTimerRef.current);
-      cdpTimerRef.current = setTimeout(() => loadTabs(true), 1200);
+      if (r.ok) {
+        loadTabs(true);
+      } else {
+        cdpTimerRef.current = setTimeout(() => loadTabs(true), 1500);
+      }
     } catch (e) {
       toast?.(e.message, "err");
     } finally {
@@ -159,10 +163,10 @@ export default function V4ResearchTab({ toast, refreshTick }) {
                 <Search className="w-4 h-4 text-[var(--accent-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Derin Araştırma (Deep Research)
+                Derin Web Araştırması
               </h3>
             </div>
-            <Badge tone="accent" className="shrink-0">SSRF Korumalı</Badge>
+            <Badge tone="accent" className="shrink-0">Güvenlik Korumalı</Badge>
           </div>
           <div className="space-y-2.5">
             <FieldLabel>Araştırma Konusu / Sorgu</FieldLabel>
@@ -270,7 +274,7 @@ export default function V4ResearchTab({ toast, refreshTick }) {
                 <Globe className="w-4 h-4 text-[var(--info-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                CDP Tarayıcı Otomasyonu
+                Tarayıcı Otomasyonu (CDP)
               </h3>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -278,7 +282,7 @@ export default function V4ResearchTab({ toast, refreshTick }) {
                 value={cdpPort}
                 onChange={(e) => setCdpPort(e.target.value)}
                 className="w-16 ui-input !h-8 !py-0 !rounded-xl font-mono text-[11px] text-center tabular"
-                title="CDP Port"
+                title="Tarayıcı bağlantı portu"
               />
               <Button
                 size="xs"

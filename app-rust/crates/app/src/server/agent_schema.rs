@@ -41,7 +41,7 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
     input_tokens: i64,
     output_tokens: i64,
 ) {
-    let _ = with_db_write(session_db, |conn| {
+    if let Err(e) = with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
         let title_snippet: String = user_text
             .split_whitespace()
@@ -50,10 +50,10 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
             .chars()
             .take(64)
             .collect();
-        let _ = tx.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, '')",
             params![sid, title_snippet],
-        );
+        )?;
         let mut next_pos: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1",
@@ -63,10 +63,10 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
             .unwrap_or(0);
 
         if !title_snippet.is_empty() {
-            let _ = tx.execute(
+            tx.execute(
                 "UPDATE sessions SET title = ?1 WHERE id = ?2 AND (title IS NULL OR TRIM(title) = '')",
                 params![title_snippet, sid],
-            );
+            )?;
         }
 
         let user_msg = if !llm_user_text.is_empty() && llm_user_text != user_text {
@@ -74,17 +74,17 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
         } else {
             json!({ "role": "user", "content": user_text })
         };
-        let _ = tx.execute(
+        tx.execute(
             "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', '', ?3, '', '', '')",
             params![sid, next_pos, user_msg.to_string()],
-        );
+        )?;
         next_pos += 1;
 
         for th in tool_history {
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, '', ?5, '')",
                 params![sid, next_pos, agent_name, th.to_string(), model],
-            );
+            )?;
             next_pos += 1;
         }
 
@@ -103,7 +103,7 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
             "context_length": input_tokens + output_tokens,
             "updated_at_ms": now_ms()
         });
-        let _ = tx.execute(
+        tx.execute(
             "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, '', ?5, ?6)",
             params![
                 sid,
@@ -113,22 +113,23 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
                 model,
                 usage_json.to_string()
             ],
-        );
+        )?;
 
-        let _ = tx.execute(
+        tx.execute(
             "UPDATE sessions SET input_tokens = COALESCE(input_tokens, 0) + ?1, output_tokens = COALESCE(output_tokens, 0) + ?2 WHERE id = ?3",
             params![input_tokens, output_tokens, sid],
-        );
+        )?;
         tx.commit()
-    });
+    }) {
+        eprintln!("[minus] save_direct_turn_to_session_db hatası (sid={sid}): {e}");
+    }
 }
 
 pub(super) fn extract_message_content_text(v: &Value) -> String {
-    if let Some(s) = v.get("content").and_then(|x| x.as_str()) {
-        if !s.is_empty() {
+    if let Some(s) = v.get("content").and_then(|x| x.as_str())
+        && !s.is_empty() {
             return s.to_string();
         }
-    }
     let arr = v
         .get("content")
         .and_then(|x| x.as_array())
@@ -136,11 +137,10 @@ pub(super) fn extract_message_content_text(v: &Value) -> String {
     if let Some(parts) = arr {
         let mut texts = Vec::new();
         for p in parts {
-            if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
-                if !t.trim().is_empty() {
+            if let Some(t) = p.get("text").and_then(|x| x.as_str())
+                && !t.trim().is_empty() {
                     texts.push(t);
                 }
-            }
         }
         return texts.join("\n");
     }
@@ -167,29 +167,25 @@ pub(super) fn load_recent_session_messages(
         return Vec::new();
     };
     for (pos, raw_opt) in rows.flatten() {
-        if let Some(row) = raw_opt {
-            if let Ok(v) = serde_json::from_str::<Value>(&row) {
+        if let Some(row) = raw_opt
+            && let Ok(v) = serde_json::from_str::<Value>(&row) {
                 raw_msgs.push((pos, v));
             }
-        }
     }
     raw_msgs.reverse();
 
     // Oturum `max_items` sınırını aştıysa, pencere dışında kalan en güncel sıkıştırma özetini
     // (varsa) başa ekleyerek önceki sıkıştırma bağlamının kaybolmasını önle.
-    if let Some((oldest_loaded_pos, _)) = raw_msgs.first() {
-        if let Ok(older_sum_json) = conn.query_row(
+    if let Some((oldest_loaded_pos, _)) = raw_msgs.first()
+        && let Ok(older_sum_json) = conn.query_row(
             "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' AND position < ?2 AND summary_text IS NOT NULL AND summary_text != '' ORDER BY position DESC LIMIT 1",
             params![sid, oldest_loaded_pos],
             |r| r.get::<_, Option<String>>(0),
-        ) {
-            if let Some(raw_sum) = older_sum_json {
-                if let Ok(sum_val) = serde_json::from_str::<Value>(&raw_sum) {
+        )
+            && let Some(raw_sum) = older_sum_json
+                && let Ok(sum_val) = serde_json::from_str::<Value>(&raw_sum) {
                     raw_msgs.insert(0, (*oldest_loaded_pos - 1, sum_val));
                 }
-            }
-        }
-    }
     let raw_msgs: Vec<Value> = raw_msgs.into_iter().map(|(_, v)| v).collect();
 
     // Tam bağlam + KV prefix cache koruması: user, assistant, assistant(tool_calls) ve tool sonuçlarını
@@ -236,11 +232,10 @@ pub(super) fn load_recent_session_messages(
                 if let Some(tcs) = tool_calls {
                     active_tc_start_idx = Some(out.len());
                     for tc in tcs {
-                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
-                            if !id.is_empty() {
+                        if let Some(id) = tc.get("id").and_then(|x| x.as_str())
+                            && !id.is_empty() {
                                 expected_tool_ids.insert(id.to_string());
                             }
-                        }
                     }
                     out.push(json!({
                         "role": "assistant",
@@ -278,30 +273,58 @@ pub(super) fn load_recent_session_messages(
     flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
 
     // Katı rol-dönüşümlü Jinja şablonları (Qwen/Gemma/Anthropic/OpenAI) için:
-    // en baştaki sıkıştırma özeti `assistant` olarak saklandıysa LLM bağlamında `user` olarak hizala
-    // (UI gösterimi DB'den doğrudan okunduğu için etkilenmez; modelin özeti yok saymasını önler).
-    if let Some(first) = out.first() {
-        let is_leading_summary = first.get("role").and_then(|v| v.as_str()) == Some("assistant")
-            && first
+    // herhangi bir konumda `assistant` sıkıştırma özeti varsa (ilk mesaj veya PreserveUser sonrası)
+    // LLM bağlamında `user` olarak hizala ve ardışık `user/user` ile ardışık düz `assistant/assistant`
+    // mesajlarını birleştir.
+    let mut normalized: Vec<Value> = Vec::with_capacity(out.len());
+    for mut msg in out {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let is_summary_asst = role == "assistant"
+            && msg.get("tool_calls").is_none()
+            && msg
                 .get("content")
                 .and_then(|v| v.as_str())
                 .map(is_compaction_summary_text)
                 .unwrap_or(false);
-        if is_leading_summary {
-            let sum_text = out[0]["content"].as_str().unwrap_or("").to_string();
-            if out.get(1).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
-                if let Some(u_txt) = out[1].get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                    out[1]["content"] = json!(format!("{sum_text}\n\n{u_txt}"));
-                    out.remove(0);
-                } else {
-                    out[0]["role"] = json!("user");
-                }
-            } else {
-                out[0]["role"] = json!("user");
-            }
+        if is_summary_asst {
+            msg["role"] = json!("user");
         }
+        let cur_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if cur_role == "user"
+            && normalized
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+                == Some("user")
+            && let Some(new_txt) = msg.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                let last = normalized.last_mut().unwrap();
+                if let Some(prev_txt) = last.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    last["content"] = json!(format!("{prev_txt}\n\n{new_txt}"));
+                    continue;
+                } else if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                    arr.push(json!({ "type": "text", "text": format!("\n\n{new_txt}") }));
+                    continue;
+                }
+            }
+        if cur_role == "assistant"
+            && msg.get("tool_calls").is_none()
+            && normalized
+                .last()
+                .map(|m| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                        && m.get("tool_calls").is_none()
+                })
+                .unwrap_or(false)
+            && let Some(new_txt) = msg.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                let last = normalized.last_mut().unwrap();
+                if let Some(prev_txt) = last.get("content").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    last["content"] = json!(format!("{prev_txt}\n\n{new_txt}"));
+                    continue;
+                }
+            }
+        normalized.push(msg);
     }
-    out
+    normalized
 }
 
 pub(super) fn builtin_agent_tools_schema() -> Value {
@@ -621,12 +644,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
     ])
 }
 pub(super) fn suggest_matching_skill(skills_dir: &Path, user_text: &str) -> Option<String> {
-    let low = user_text.to_lowercase().replace('\u{0307}', "");
+    let low = minus_memory::normalize_tr_lower(user_text);
     if low.starts_with('/') || low.chars().count() < 15 {
         return None;
     }
     const STOP: &[&str] = &[
-        "bir", "ve", "bu", "için", "ile", "olan", "var", "nasıl", "nedir", "daha", "çok",
+        "bir", "ve", "bu", "icin", "ile", "olan", "var", "nasil", "nedir", "daha", "cok",
         "gibi", "ama", "the", "and", "for", "with", "that", "this", "use", "skill",
     ];
     let q_tokens: Vec<String> = low
@@ -637,14 +660,12 @@ pub(super) fn suggest_matching_skill(skills_dir: &Path, user_text: &str) -> Opti
     if q_tokens.len() < 2 {
         return None;
     }
-    let catalog = build_skill_catalog(skills_dir, 4000);
+    let catalog = build_skill_catalog(skills_dir, 6000);
     let mut best: Option<(usize, String)> = None;
     for line in catalog.lines().skip(1) {
         let Some(rest) = line.strip_prefix("- ") else { continue };
         let Some((name, desc)) = rest.split_once(':') else { continue };
-        let hay = format!("{} {}", name.trim(), desc.trim())
-            .to_lowercase()
-            .replace('\u{0307}', "");
+        let hay = minus_memory::normalize_tr_lower(&format!("{} {}", name.trim(), desc.trim()));
         let mut hits = 0usize;
         for t in &q_tokens {
             if hay.contains(t) {

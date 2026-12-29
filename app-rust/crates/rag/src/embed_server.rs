@@ -60,6 +60,7 @@ fn read_nonempty_env(name: &str) -> Option<String> {
 
 /// Yapılandırma + ortam değişkenlerinden (`JARVIS_GEMINI_KEY*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
 /// benzersiz Gemini anahtarlarını sırayla döndürür.
+/// `cloud` (özel OpenAI/OpenRouter vb.) modunda `cfg.api_key` Google Gemini ucuna sızdırılmaz.
 pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut push_unique = |k: String| {
@@ -68,7 +69,9 @@ pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
             keys.push(t.to_string());
         }
     };
-    push_unique(cfg.api_key.clone());
+    if matches!(cfg.provider.trim().to_ascii_lowercase().as_str(), "auto" | "gemini" | "") {
+        push_unique(cfg.api_key.clone());
+    }
     if let Some(k) = read_nonempty_env("JARVIS_GEMINI_KEY") {
         push_unique(k);
     }
@@ -135,13 +138,11 @@ pub fn find_local_embedding_gguf() -> Option<PathBuf> {
 
     static CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < Duration::from_secs(15) {
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+            && ts.elapsed() < Duration::from_secs(15) {
                 return cached.clone();
             }
-        }
-    }
 
     let hub = env::var("HF_HUB_CACHE")
         .map(PathBuf::from)

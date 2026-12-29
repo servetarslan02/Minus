@@ -1,25 +1,57 @@
 use super::*;
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    OnceLock,
+};
 
 const MAX_CACHED_SESSIONS: usize = 16;
+const MAX_SESSION_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+const SESSION_PREFIX_TTL_MS: i64 = 30 * 60 * 1000;
+const EMBED_CIRCUIT_COOLDOWN_MS: i64 = 60 * 1000;
 
-static SESSION_LIVE_PREFIX: OnceLock<Mutex<HashMap<String, Vec<Value>>>> = OnceLock::new();
+struct LivePrefixEntry {
+    messages: Vec<Value>,
+    last_used_ms: i64,
+}
 
-fn live_prefix_map() -> &'static Mutex<HashMap<String, Vec<Value>>> {
+static SESSION_LIVE_PREFIX: OnceLock<Mutex<HashMap<String, LivePrefixEntry>>> = OnceLock::new();
+static EMBED_COOLDOWN_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+
+fn live_prefix_map() -> &'static Mutex<HashMap<String, LivePrefixEntry>> {
     SESSION_LIVE_PREFIX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn approx_messages_bytes(messages: &[Value]) -> usize {
+    messages.iter().map(|m| m.to_string().len()).sum()
 }
 
 pub(super) fn snapshot_session_live_messages(sid: &str, messages: &[Value]) {
     if sid.is_empty() || messages.is_empty() {
         return;
     }
-    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= MAX_CACHED_SESSIONS && !map.contains_key(sid) {
-        if let Some(first_k) = map.keys().next().cloned() {
-            map.remove(&first_k);
-        }
+    let now = now_ms();
+    if approx_messages_bytes(messages) > MAX_SESSION_PREFIX_BYTES {
+        let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(sid);
+        return;
     }
-    map.insert(sid.to_string(), messages.to_vec());
+    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| now.saturating_sub(v.last_used_ms) <= SESSION_PREFIX_TTL_MS);
+    if map.len() >= MAX_CACHED_SESSIONS && !map.contains_key(sid)
+        && let Some(lru_k) = map
+            .iter()
+            .min_by_key(|(_, v)| v.last_used_ms)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&lru_k);
+        }
+    map.insert(
+        sid.to_string(),
+        LivePrefixEntry {
+            messages: messages.to_vec(),
+            last_used_ms: now,
+        },
+    );
 }
 
 pub(crate) fn invalidate_session_prefix_cache(sid: &str) {
@@ -30,12 +62,41 @@ pub(crate) fn invalidate_session_prefix_cache(sid: &str) {
     map.remove(sid);
 }
 
+pub(crate) fn clear_all_session_prefix_caches() {
+    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.clear();
+}
+
 fn get_session_live_messages(sid: &str) -> Option<Vec<Value>> {
     if sid.is_empty() {
         return None;
     }
-    let map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(sid).cloned().filter(|v| !v.is_empty())
+    let now = now_ms();
+    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_mut(sid)?;
+    if now.saturating_sub(entry.last_used_ms) > SESSION_PREFIX_TTL_MS {
+        map.remove(sid);
+        return None;
+    }
+    entry.last_used_ms = now;
+    if entry.messages.is_empty() {
+        None
+    } else {
+        Some(entry.messages.clone())
+    }
+}
+
+fn memory_db_has_embeddings(memory_db: &Path) -> bool {
+    let Ok(conn) = minus_memory::open_sqlite_ro(memory_db) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_items WHERE status = 'active' AND embedding IS NOT NULL LIMIT 1)",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        != 0
 }
 
 pub(super) struct PreparedChat {
@@ -58,52 +119,115 @@ pub(super) async fn prepare_chat_context(
             let live_cached = get_session_live_messages(sid_bg);
             let has_live_cache = live_cached.is_some();
             let mut messages: Vec<Value> = live_cached.unwrap_or_default();
+            let active_workspace = state_bg.paths.root.to_string_lossy().to_string();
             let (rules_txt, agents_md, stable_start_ctx, history) = if has_live_cache {
                 (String::new(), String::new(), String::new(), Vec::new())
             } else {
-                let rules_txt = fs::read_to_string(&state_bg.paths.kurallar_md)
-                    .map(|r| truncate_utf8_chars(r.trim(), 8000))
-                    .unwrap_or_default();
-                let agents_md = load_instruction_files(&state_bg.paths.data_dir, Some(&state_bg.paths.root));
-                let start_ctx = build_session_start_context(&state_bg.paths.memory_db);
-                let skill_catalog = build_skill_catalog(&state_bg.paths.skills_dir, 1200);
-                let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => start_ctx,
-                    (true, false) => skill_catalog,
-                    (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
-                };
-                let history = load_recent_session_messages(&state_bg.paths.session_db, &sid_bg, 400);
-                (rules_txt, agents_md, stable_start_ctx, history)
+                let kurallar_path = state_bg.paths.kurallar_md.clone();
+                let data_dir = state_bg.paths.data_dir.clone();
+                let root_dir = state_bg.paths.root.clone();
+                let mem_db = state_bg.paths.memory_db.clone();
+                let skills_dir = state_bg.paths.skills_dir.clone();
+                let sess_db = state_bg.paths.session_db.clone();
+                let sid_owned = sid_bg.to_string();
+                let ws_owned = active_workspace.clone();
+                tokio::task::spawn_blocking(move || {
+                    let rules_txt = fs::read_to_string(&kurallar_path)
+                        .map(|r| truncate_utf8_chars(r.trim(), 8000))
+                        .unwrap_or_default();
+                    let agents_md = load_instruction_files(&data_dir, Some(&root_dir));
+                    let start_ctx = build_session_start_context_scoped(&mem_db, &ws_owned);
+                    let skill_catalog = build_skill_catalog(&skills_dir, 3600);
+                    let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
+                        (true, true) => String::new(),
+                        (false, true) => start_ctx,
+                        (true, false) => skill_catalog,
+                        (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
+                    };
+                    let history = load_recent_session_messages(&sess_db, &sid_owned, 400);
+                    (rules_txt, agents_md, stable_start_ctx, history)
+                })
+                .await
+                .unwrap_or_default()
             };
-            let auto_ctx_allowed = should_inject_auto_context(&content_bg, has_live_cache || !history.is_empty());
-            // TTFT-güvenli (1200 ms zaman aşımı — Gemini/Cloudflare bulut embedding API için yeterli), PII-redaksiyonlu ve 2000 karakter tavanlı hibrit vektör hafıza + 2-hop graf bağlamı
-            let q_mem_emb: Option<Vec<f32>> = if auto_ctx_allowed {
+            let auto_ctx_allowed = should_inject_auto_context(content_bg, has_live_cache || !history.is_empty());
+            // TTFT-güvenli (1200 ms zaman aşımı + <1ms EXISTS hızlı yolu + 60 sn hata devre kesicisi)
+            let q_mem_emb: Option<Vec<f32>> = if auto_ctx_allowed
+                && now_ms() >= EMBED_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
+                && memory_db_has_embeddings(&state_bg.paths.memory_db)
+            {
                 let safe_query = truncate_utf8_chars(&minus_browser::redact_sensitive_text(content_bg), 2000);
                 if safe_query.trim().is_empty() {
                     None
                 } else {
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_millis(1200),
                         fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &[safe_query]),
                     )
                     .await
-                    .ok()
-                    .and_then(|(mut vecs, _)| vecs.as_mut().and_then(|v| v.pop()))
+                    {
+                        Ok((mut vecs, _)) => {
+                            let v = vecs.as_mut().and_then(|v| v.pop());
+                            if v.is_none() {
+                                EMBED_COOLDOWN_UNTIL_MS.store(
+                                    now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            v
+                        }
+                        Err(_) => {
+                            EMBED_COOLDOWN_UNTIL_MS.store(
+                                now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
+                                Ordering::Relaxed,
+                            );
+                            None
+                        }
+                    }
                 }
             } else {
                 None
             };
             let prompt_ctx = if auto_ctx_allowed {
-                build_prompt_context_hybrid(
-                    &state_bg.paths.memory_db,
-                    &content_bg,
-                    q_mem_emb.as_deref(),
-                )
+                let mem_db = state_bg.paths.memory_db.clone();
+                let prompt_owned = content_bg.to_string();
+                let ws_owned = active_workspace.clone();
+                let (ctx, hit_ids) = tokio::task::spawn_blocking(move || {
+                    build_prompt_context_hybrid_with_hits(
+                        &mem_db,
+                        &prompt_owned,
+                        &ws_owned,
+                        q_mem_emb.as_deref(),
+                        false,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                if !hit_ids.is_empty() {
+                    let mem_db_touch = state_bg.paths.memory_db.clone();
+                    tokio::task::spawn_blocking(move || {
+                        touch_memory_access(&mem_db_touch, &hit_ids);
+                    });
+                }
+                ctx
             } else {
                 String::new()
             };
-            let skill_mentions = resolve_skill_mentions(&content_bg, &state_bg.paths.skills_dir);
+            let (skill_mentions, skill_hint_opt) = {
+                let sdir = state_bg.paths.skills_dir.clone();
+                let c_owned = content_bg.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let mentions = resolve_skill_mentions(&c_owned, &sdir);
+                    let hint = if mentions.is_empty() {
+                        suggest_matching_skill(&sdir, &c_owned)
+                    } else {
+                        None
+                    };
+                    (mentions, hint)
+                })
+                .await
+                .unwrap_or_default()
+            };
             let skill_ctx = if skill_mentions.is_empty() {
                 String::new()
             } else {
@@ -113,17 +237,13 @@ pub(super) async fn prepare_chat_context(
                     .collect::<Vec<_>>()
                     .join("\n\n")
             };
-            let skill_hint = if skill_mentions.is_empty() {
-                suggest_matching_skill(&state_bg.paths.skills_dir, &content_bg)
-                    .map(|s| format!("[ÖNERİLEN BECERİ: {s} — beceri_oku ile aç]"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let skill_hint = skill_hint_opt
+                .map(|s| format!("[ÖNERİLEN BECERİ: {s} — read_skill ile aç]"))
+                .unwrap_or_default();
             let rag_ctx = if auto_ctx_allowed {
                 let rag = RagStore::new(&state_bg.paths.data_dir);
                 let hits: Vec<_> = rag
-                    .search_fast_fts(&content_bg, 2)
+                    .search_fast_fts(content_bg, 2)
                     .into_iter()
                     .filter(|h| h.score >= 1.5)
                     .collect();
@@ -207,7 +327,7 @@ pub(super) async fn prepare_chat_context(
                     messages.push(hm);
                 }
             }
-            let wrapped_user = prompt_bundle.wrap_user_message(&content_bg);
+            let wrapped_user = prompt_bundle.wrap_user_message(content_bg);
             if !image_data_url_bg.is_empty() {
                 let mut parts: Vec<Value> = Vec::new();
                 if !wrapped_user.is_empty() {
@@ -265,20 +385,23 @@ pub(super) async fn prepare_chat_context(
 /// kayıtlarının enjekte edilmesini engeller.
 pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> bool {
     let trimmed = prompt.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.chars().count() < 15 {
+    if trimmed.is_empty() || trimmed.starts_with('/') {
         return false;
     }
-    if !has_history {
-        return true;
-    }
     let lower = trimmed.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
-    // Kullanıcı açıkça geçmiş hafıza/not/belge arıyorsa izin ver (Türkçe İ/ı duyarsız)
+    // Kullanıcı açıkça geçmiş hafıza/not/belge arıyorsa kısa mesajlarda bile (≥6 krk) izin ver
     const EXPLICIT_RECALL: &[&str] = &[
         "hafiza", "notlar", "notum", "belge", "eski sohbet",
         "daha önce", "daha once", "hatirliyor", "kaydettiğim",
-        "kaydettigim", "rag",
+        "kaydettigim", "rag", "api key", "anahtar",
     ];
-    if EXPLICIT_RECALL.iter().any(|k| lower.contains(k)) {
+    if trimmed.chars().count() >= 6 && EXPLICIT_RECALL.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    if trimmed.chars().count() < 15 {
+        return false;
+    }
+    if !has_history {
         return true;
     }
 
@@ -296,21 +419,28 @@ pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> boo
         "duzelt", "değiştir", "degistir", "göster", "goster", "getir", "aç", "ac",
         "kapat", "sil", "kaldır", "kaldir", "devam", "burada", "buradaki", "önceki",
         "onceki", "yukarıdaki", "yukaridaki", "diye", "sana", "bana", "zaten", "sadece",
-        "lütfen", "lutfen", "işte", "iste", "hani", "falan", "filan", "the", "and",
+        "lütfen", "lutfen", "işte", "iste", "hani", "falan", "filan", "edebilir",
+        "misin", "musun", "ekle", "yazsana", "baksana", "the", "and",
         "for", "with", "that", "this", "from", "what", "how", "why", "who", "can",
         "not", "score", "rate",
+    ];
+    const GENERIC_FOLLOWUP_STEMS: &[&str] = &[
+        "bunlar", "sunlar", "şunlar", "onlar", "tekrar", "yeniden", "duzelt", "düzelt",
+        "degistir", "değiştir", "goster", "göster", "ozetle", "özetle", "acikla", "açıkla",
+        "kontrol", "burada", "orada",
     ];
 
     let specific_tokens: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 4 && !GENERIC_FOLLOWUP_WORDS.contains(w))
+        .filter(|w| {
+            w.chars().count() >= 4
+                && !GENERIC_FOLLOWUP_WORDS.contains(w)
+                && !GENERIC_FOLLOWUP_STEMS.iter().any(|stem| w.starts_with(stem))
+        })
         .collect();
 
     // Kısa/orta takip mesajında en az 2 özgül içerik kelimesi yoksa aktif sohbet akışını bozma
-    if trimmed.chars().count() <= 100 && specific_tokens.len() < 2 {
-        return false;
-    }
-    true
+    !(trimmed.chars().count() <= 100 && specific_tokens.len() < 2)
 }
 
 #[cfg(test)]
@@ -323,6 +453,9 @@ mod tests {
         assert!(!should_inject_auto_context("neyi aradın anlamadım", true));
         assert!(!should_inject_auto_context("onu puanla dedim senin kafan nereye gitti", true));
         assert!(!should_inject_auto_context("hayır yine kafan gitti f1 aracını diyorum puanla diye", true));
+        // Türkçe çekimli takip zamirleri/fiilleri bağlam kirliliği yaratmamalı
+        assert!(!should_inject_auto_context("bunları tekrardan kontrol edebilir misin", true));
+        assert!(!should_inject_auto_context("onları yeniden özetle baksana", true));
     }
 
     #[test]
@@ -332,6 +465,9 @@ mod tests {
         assert!(should_inject_auto_context("ESKİ SOHBET içinde ne demiştik?", true));
         assert!(should_inject_auto_context("KAYDETTİĞİM ayarları göster", true));
         assert!(should_inject_auto_context("Jarvis Web Arayüzü tasarım raporunu incele", true));
+        // Kısa açık hatırlatma sorguları (<15 krk) artık engellenmemeli
+        assert!(should_inject_auto_context("notlarımı aç", true));
+        assert!(should_inject_auto_context("API key nerede", true));
         assert!(!should_inject_auto_context("/yardim", false));
         assert!(!should_inject_auto_context("kısa mesaj", false));
     }

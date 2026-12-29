@@ -32,12 +32,19 @@ pub(super) async fn api_star_session(
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response();
     }
     let starred = body.get("starred").and_then(|v| v.as_bool()).unwrap_or(true);
-    match with_db_write(&state.paths.session_db, |conn| {
-        conn.execute(
-            "UPDATE sessions SET starred = ?1 WHERE id = ?2",
-            params![if starred { 1 } else { 0 }, sid],
-        )
-    }) {
+    let db_path = state.paths.session_db.clone();
+    let sid_db = sid.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_db_write(&db_path, |conn| {
+            conn.execute(
+                "UPDATE sessions SET starred = ?1 WHERE id = ?2",
+                params![if starred { 1 } else { 0 }, sid_db],
+            )
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response(),
         Ok(_) => Json(json!({ "ok": true, "starred": starred })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -61,12 +68,20 @@ pub(super) async fn api_rename_session(
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response();
     }
     let clipped: String = title.chars().take(160).collect();
-    match with_db_write(&state.paths.session_db, |conn| {
-        conn.execute(
-            "UPDATE sessions SET title = ?1 WHERE id = ?2",
-            params![clipped, sid],
-        )
-    }) {
+    let clipped_db = clipped.clone();
+    let db_path = state.paths.session_db.clone();
+    let sid_db = sid.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_db_write(&db_path, |conn| {
+            conn.execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2",
+                params![clipped_db, sid_db],
+            )
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(0) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Oturum bulunamadı" }))).into_response(),
         Ok(_) => Json(json!({ "ok": true, "title": clipped })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -78,16 +93,35 @@ pub(super) async fn api_truncate_session(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if is_session_compacting(&sid) {
+    let Some(_truncate_guard) = CompactSessionGuard::try_acquire(&sid) else {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
         )
             .into_response();
-    }
-    if let Some(job) = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned() {
+    };
+    let active_job = state
+        .active_streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&sid)
+        .cloned();
+    if let Some(job) = active_job {
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
+        // Aktif akış görevi kapanana kadar bekle ki truncate sonrası DB/metrics/prefix diriltilmesin.
+        let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+            loop {
+                let notified = job.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if job.inner.lock().unwrap_or_else(|e| e.into_inner()).done {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
     }
     chat::invalidate_session_prefix_cache(&sid);
     if !state.paths.session_db.exists() {
@@ -100,21 +134,25 @@ pub(super) async fn api_truncate_session(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Negatif position veya user_turn_index geçersiz" }))).into_response();
     }
 
-    let outcome = with_db_write(&state.paths.session_db, |conn| {
+    let db_path = state.paths.session_db.clone();
+    let sid_db = sid.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let sid = sid_db;
+        with_db_write(&db_path, |conn| {
         let mut target_pos = init_target_pos;
-        if target_pos.is_none() {
-            if let Some(uidx) = uidx_opt {
+        if target_pos.is_none()
+            && let Some(uidx) = uidx_opt {
                 let mut user_positions = Vec::new();
                 if let Ok(mut stmt) = conn.prepare(
                     "SELECT position, message_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
-                ) {
-                    if let Ok(rows) = stmt.query_map(params![sid], |r| {
+                )
+                    && let Ok(rows) = stmt.query_map(params![sid], |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
                     }) {
                         for row in rows.flatten() {
-                            if let Some(raw) = row.1 {
-                                if let Ok(m) = serde_json::from_str::<Value>(&raw) {
-                                    if m.get("role").and_then(|v| v.as_str()) == Some("user")
+                            if let Some(raw) = row.1
+                                && let Ok(m) = serde_json::from_str::<Value>(&raw)
+                                    && m.get("role").and_then(|v| v.as_str()) == Some("user")
                                         && (m
                                             .get("content")
                                             .map(|v| match v {
@@ -127,11 +165,8 @@ pub(super) async fn api_truncate_session(
                                     {
                                         user_positions.push(row.0);
                                     }
-                                }
-                            }
                         }
                     }
-                }
                 if uidx >= 0 && (uidx as usize) < user_positions.len() {
                     target_pos = Some(if include_user {
                         user_positions[uidx as usize]
@@ -144,7 +179,6 @@ pub(super) async fn api_truncate_session(
                     target_pos = Some(i64::MAX);
                 }
             }
-        }
 
         let Some(tpos) = target_pos else {
             return Ok(None);
@@ -165,14 +199,14 @@ pub(super) async fn api_truncate_session(
         let mut remaining = 0usize;
         if let Ok(mut stmt) = conn.prepare(
             "SELECT message_json, usage_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![sid], |r| {
+        )
+            && let Ok(rows) = stmt.query_map(params![sid], |r| {
                 Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
             }) {
                 for row in rows.flatten() {
                     remaining += 1;
-                    if let Some(u_raw) = row.1 {
-                        if let Ok(lu) = serde_json::from_str::<Value>(&u_raw) {
+                    if let Some(u_raw) = row.1
+                        && let Ok(lu) = serde_json::from_str::<Value>(&u_raw) {
                             let cv = lu
                                 .get("context_length")
                                 .or_else(|| lu.get("input_tokens"))
@@ -182,9 +216,8 @@ pub(super) async fn api_truncate_session(
                                 new_ctx = cv;
                             }
                         }
-                    }
-                    if let Some(m_raw) = row.0 {
-                        if let Ok(m) = serde_json::from_str::<Value>(&m_raw) {
+                    if let Some(m_raw) = row.0
+                        && let Ok(m) = serde_json::from_str::<Value>(&m_raw) {
                             match m.get("role").and_then(|v| v.as_str()) {
                                 Some("user") => {
                                     let visible = m
@@ -200,22 +233,22 @@ pub(super) async fn api_truncate_session(
                                         in_assistant_turn = false;
                                     }
                                 }
-                                Some("assistant") => {
-                                    if !in_assistant_turn {
+                                Some("assistant")
+                                    if !in_assistant_turn => {
                                         rem_assistant += 1;
                                         in_assistant_turn = true;
                                     }
-                                }
                                 _ => {}
                             }
                         }
-                    }
                 }
             }
-        }
 
         Ok(Some((deleted, remaining, new_ctx, rem_assistant)))
-    });
+    })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
 
     let (deleted, remaining, new_ctx, rem_assistant) = match outcome {
         Ok(Some(res)) => res,
@@ -227,17 +260,24 @@ pub(super) async fn api_truncate_session(
         }
     };
 
-    {
-        let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut metrics = load_web_metrics(&state.paths.web_metrics_json);
-        if let Some(entry) = metrics.get_mut(&sid).and_then(|v| v.as_object_mut()) {
-            if let Some(turns) = entry.get_mut("turns").and_then(|v| v.as_array_mut()) {
-                turns.truncate(rem_assistant);
+    let state_post = state.clone();
+    let sid_post = sid.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        {
+            let _g = state_post.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut metrics = load_web_metrics(&state_post.paths.web_metrics_json);
+            if let Some(entry) = metrics.get_mut(&sid_post).and_then(|v| v.as_object_mut()) {
+                if let Some(turns) = entry.get_mut("turns").and_then(|v| v.as_array_mut()) {
+                    turns.truncate(rem_assistant);
+                }
+                entry.insert("context_len".to_string(), json!(new_ctx));
+                save_web_metrics(&state_post.paths.web_metrics_json, &metrics);
             }
-            entry.insert("context_len".to_string(), json!(new_ctx));
-            save_web_metrics(&state.paths.web_metrics_json, &metrics);
         }
-    }
+        let _ = GenerationRunStore::new(&state_post.paths.data_dir)
+            .clear_checkpoints_for_session(&sid_post);
+    })
+    .await;
 
     Json(json!({
         "ok": true,
@@ -260,7 +300,7 @@ pub(super) async fn api_session_metrics(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    let ctx_len = {
+    let ctx_len = tokio::task::spawn_blocking(move || {
         let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = load_web_metrics(&state.paths.web_metrics_json);
         let entry = all
@@ -299,7 +339,9 @@ pub(super) async fn api_session_metrics(
         let cl = entry.get("context_len").and_then(|v| v.as_i64()).unwrap_or(0);
         save_web_metrics(&state.paths.web_metrics_json, &all);
         cl
-    };
+    })
+    .await
+    .unwrap_or(0);
     Json(json!({ "ok": true, "context_len": ctx_len }))
 }
 
@@ -310,6 +352,14 @@ pub(super) fn persist_session_context_len(state: &Arc<AppState>, sid: &str, ctx_
     }
     let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_web_metrics(&state.paths.web_metrics_json);
+    let unchanged = all
+        .get(sid)
+        .and_then(|v| v.get("context_len"))
+        .and_then(|v| v.as_i64())
+        == Some(ctx_len as i64);
+    if unchanged {
+        return;
+    }
     let entry = all
         .entry(sid.to_string())
         .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));

@@ -55,20 +55,33 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
 
   const createTask = async () => {
     if (!taskForm.name.trim()) return toast?.("Görev adı gerekli.", "err");
+    const sched = taskForm.schedule.trim() || "0 * * * *";
+    if (sched.split(/\s+/).filter(Boolean).length !== 5) {
+      return toast?.("Zamanlama ifadesi 5 bölümden oluşmalı (ör. 0 9 * * *).", "err");
+    }
+    const rawVal = taskForm.prompt.trim();
+    const payload =
+      taskForm.action_kind === "rag_sync"
+        ? rawVal
+          ? { root: rawVal }
+          : {}
+        : rawVal
+          ? { prompt: rawVal }
+          : {};
     setBusy((b) => ({ ...b, task: true }));
     try {
       const r = await api("/api/scheduled-tasks", {
         method: "POST",
         body: JSON.stringify({
           name: taskForm.name.trim(),
-          schedule: taskForm.schedule.trim() || "0 * * * *",
+          schedule: sched,
           action_kind: taskForm.action_kind,
-          payload: { prompt: taskForm.prompt.trim() },
+          payload,
         }),
       });
       if (r.ok) {
         setTaskForm({ name: "", schedule: "0 9 * * *", action_kind: "prompt", prompt: "" });
-        toast?.("Zamanlanmış görev oluşturuldu.");
+        toast?.("Zamanlanmış görev oluşturuldu (yerel saat).");
         loadAll();
         onStatusChange?.();
       } else {
@@ -135,6 +148,33 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
       toast?.(e.message, "err");
     } finally {
       setBusy((b) => ({ ...b, queue: false }));
+    }
+  };
+
+  const popQueueItem = async () => {
+    setBusy((b) => ({ ...b, queue: true }));
+    try {
+      const r = await api("/api/queue/default/pop", { method: "POST" });
+      if (r.item) {
+        toast?.(`Kuyruktan alındı (#${r.item.id}): ${r.item.content}`);
+      } else {
+        toast?.("Kuyruk zaten boş.");
+      }
+      loadAll();
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, queue: false }));
+    }
+  };
+
+  const deleteQueueItem = async (id) => {
+    try {
+      await api(`/api/queue/default/${encodeURIComponent(id)}`, { method: "DELETE" });
+      toast?.("Kuyruk öğesi silindi.");
+      loadAll();
+    } catch (e) {
+      toast?.(e.message, "err");
     }
   };
 
@@ -217,7 +257,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
             <input
               value={taskForm.schedule}
               onChange={(e) => setTaskForm({ ...taskForm, schedule: e.target.value })}
-              placeholder="Cron (0 9 * * *)"
+              placeholder="Zamanlama (0 9 * * *)"
               className="sm:col-span-4 ui-input !h-9 !rounded-xl font-mono text-xs"
             />
             <select
@@ -225,16 +265,22 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
               onChange={(e) => setTaskForm({ ...taskForm, action_kind: e.target.value })}
               className="sm:col-span-3 ui-input !h-9 !rounded-xl text-xs"
             >
-              <option value="prompt">Prompt</option>
-              <option value="rag_sync">RAG Sync</option>
-              <option value="health">Sağlık</option>
+              <option value="prompt">Komut Çalıştır</option>
+              <option value="rag_sync">Bilgi Deposu Eşitle</option>
+              <option value="health">Sağlık Kontrolü</option>
             </select>
           </div>
           <div className="flex gap-2">
             <input
               value={taskForm.prompt}
               onChange={(e) => setTaskForm({ ...taskForm, prompt: e.target.value })}
-              placeholder="Görev komutu / prompt içeriği…"
+              placeholder={
+                taskForm.action_kind === "rag_sync"
+                  ? "Senkronize edilecek klasör yolu (boş: data/notlar)"
+                  : taskForm.action_kind === "health"
+                    ? "Opsiyonel sağlık kontrolü notu…"
+                    : "Görev komutu / prompt içeriği (yerel saat)…"
+              }
               className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
             />
             <Button
@@ -255,42 +301,61 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
                 Henüz zamanlanmış görev yok.
               </div>
             ) : (
-              tasks.map((t) => (
-                <div
-                  key={t.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11.5px] font-semibold truncate">{t.name}</span>
-                      <Badge tone={t.enabled ? "success" : "neutral"}>
-                        {t.enabled ? "Aktif" : "Pasif"}
-                      </Badge>
-                      <Badge tone="neutral">{t.schedule}</Badge>
-                      <Badge tone="info">{t.action_kind}</Badge>
+              tasks.map((t) => {
+                let preview = "";
+                try {
+                  const pj = JSON.parse(t.payload_json || "{}");
+                  preview = pj.root || pj.prompt || "";
+                } catch {
+                  preview = "";
+                }
+                return (
+                  <div
+                    key={t.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11.5px] font-semibold truncate">{t.name}</span>
+                        <Badge tone={t.enabled ? "success" : "neutral"}>
+                          {t.enabled ? "Aktif" : "Pasif"}
+                        </Badge>
+                        <Badge tone="neutral">{t.schedule}</Badge>
+                        <Badge tone="info">{t.action_kind}</Badge>
+                        {t.last_status && t.last_status !== "idle" && (
+                          <Badge tone={t.last_status === "ok" ? "success" : "danger"}>
+                            son: {t.last_status}
+                          </Badge>
+                        )}
+                      </div>
+                      {preview && (
+                        <div className="text-[10.5px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+                          {t.action_kind === "rag_sync" ? `root: ${preview}` : preview}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        size="xs"
+                        variant={t.enabled ? "secondary" : "ghost"}
+                        onClick={() => toggleTask(t)}
+                        className="!h-8 !rounded-xl"
+                      >
+                        {t.enabled ? "Duraklat" : "Aktifleştir"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        onClick={() => deleteTask(t.id)}
+                        className="!h-8 !w-8 !p-0 !rounded-xl"
+                        title="Görevi sil"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <Button
-                      size="xs"
-                      variant={t.enabled ? "secondary" : "ghost"}
-                      onClick={() => toggleTask(t)}
-                      className="!h-8 !rounded-xl"
-                    >
-                      {t.enabled ? "Duraklat" : "Aktifleştir"}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="danger"
-                      onClick={() => deleteTask(t.id)}
-                      className="!h-8 !w-8 !p-0 !rounded-xl"
-                      title="Görevi sil"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </Button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </Panel>
@@ -324,6 +389,16 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
             >
               Ekle
             </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy.queue || queue.length === 0}
+              onClick={popQueueItem}
+              className="!h-9 !rounded-xl shrink-0"
+              title="Sıradaki mesajı kuyruktan al"
+            >
+              Al
+            </Button>
           </div>
           <div className="space-y-1.5 max-h-28 overflow-y-auto">
             {queue.length === 0 ? (
@@ -337,7 +412,17 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
                   className="px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[11px] flex items-center justify-between gap-2"
                 >
                   <span className="truncate">{it.content}</span>
-                  <span className="font-mono text-[10px] tabular text-[var(--text-muted)] shrink-0">#{it.id}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[10px] tabular text-[var(--text-muted)]">#{it.id}</span>
+                    <button
+                      type="button"
+                      onClick={() => deleteQueueItem(it.id)}
+                      className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
+                      title="Kuyruktan sil"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
               ))
             )}
@@ -381,7 +466,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
                 <GitBranch className="w-4 h-4 text-[var(--success-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Proje Git Paneli (Salt-Okunur)
+                Proje Git Durumu (Salt-Okunur)
               </h3>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -421,7 +506,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
                 <Download className="w-4 h-4 text-[var(--accent-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Çoklu-IDE MCP Hızlı İçe Aktarma
+                Hızlı MCP İçe Aktarma
               </h3>
             </div>
             <Button

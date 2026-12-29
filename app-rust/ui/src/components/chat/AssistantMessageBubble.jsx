@@ -130,19 +130,29 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       <Badge tone="success">Önbellek</Badge>
                                     )}
                                     {b.offloadedPath && (
-                                      <button
-                                        type="button"
+                                      <span
+                                        role="button"
+                                        tabIndex={0}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           navigator.clipboard?.writeText(b.offloadedPath)
                                             ?.then(() => toast?.("Tam çıktı dosya yolu kopyalandı."))
                                             ?.catch(() => {});
                                         }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter" || e.key === " ") {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            navigator.clipboard?.writeText(b.offloadedPath)
+                                              ?.then(() => toast?.("Tam çıktı dosya yolu kopyalandı."))
+                                              ?.catch(() => {});
+                                          }
+                                        }}
                                         title={`Tam çıktı dosyaya aktarıldı (yolu kopyalamak için tıkla): ${b.offloadedPath}`}
-                                        className="cursor-pointer"
+                                        className="cursor-pointer inline-flex"
                                       >
                                         <Badge tone="warn">Dosyada</Badge>
-                                      </button>
+                                      </span>
                                     )}
                                   </span>
                                   <span className="flex items-center gap-2 shrink-0">

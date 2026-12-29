@@ -7,7 +7,7 @@ use axum::{
     Json,
 };
 use minus_agent::AppState;
-use minus_audio::{start_audio_tts_server, start_whisper_server, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
+use minus_audio::{start_audio_tts_server_with_opts, start_whisper_server, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
 use minus_core::SelfKillGuard;
 use minus_scheduler::{ScheduledTaskStore, ToolTaskQueue};
 use minus_tools::sandbox::FileHistory;
@@ -38,30 +38,49 @@ pub fn global_file_history() -> &'static Arc<FileHistory> {
 }
 
 pub async fn api_file_history_list() -> Json<Value> {
-    let fh = global_file_history();
-    let items = fh.list_snapshots();
-    let total_snapshots: usize = items
-        .iter()
-        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
-        .map(|p| fh.snapshot_count(std::path::Path::new(p)))
-        .sum();
-    Json(json!({
-        "ok": true,
-        "snapshot_count": total_snapshots,
-        "items": items
-    }))
+    let res = tokio::task::spawn_blocking(|| {
+        let fh = global_file_history();
+        let items = fh.list_snapshots();
+        let total_snapshots: usize = items
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .map(|p| fh.snapshot_count(std::path::Path::new(p)))
+            .sum();
+        json!({
+            "ok": true,
+            "snapshot_count": total_snapshots,
+            "items": items
+        })
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
 }
 
 pub async fn api_file_history_undo(Json(body): Json<Value>) -> Json<Value> {
-    let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let path_str = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if path_str.is_empty() {
         return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
     }
-    match global_file_history().undo_last_edit(std::path::Path::new(path_str)) {
-        Ok(true) => Json(json!({ "ok": true, "restored": true, "path": path_str })),
-        Ok(false) => Json(json!({ "ok": false, "restored": false, "error": "Geri alınacak kayıt bulunamadı." })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+    let pb = PathBuf::from(&path_str);
+    if crate::server::is_protected_windows_path(&pb) {
+        return Json(json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: korumalı sistem veya sır yolu." }));
     }
+    let res = tokio::task::spawn_blocking(move || {
+        match global_file_history().undo_last_edit(&pb) {
+            Ok(true) => json!({ "ok": true, "restored": true, "path": path_str }),
+            Ok(false) => json!({ "ok": false, "restored": false, "error": "Geri alınacak kayıt bulunamadı." }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    Json(res)
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> usize {
@@ -70,10 +89,14 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> usize {
     let mut count = 0usize;
     for entry in entries.flatten() {
         let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let target = dst.join(entry.file_name());
-        if p.is_dir() {
+        if meta.is_dir() {
             count += copy_dir_recursive(&p, &target);
-        } else if p.is_file() && std::fs::copy(&p, &target).is_ok() {
+        } else if meta.is_file() && std::fs::copy(&p, &target).is_ok() {
             count += 1;
         }
     }
@@ -94,9 +117,13 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
     let mut total = 0u64;
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
             total = total.saturating_add(dir_size_bytes(&p));
-        } else if let Ok(m) = e.metadata() {
+        } else if m.is_file() {
             total = total.saturating_add(m.len());
         }
     }
@@ -109,12 +136,16 @@ fn remove_old_files(dir: &std::path::Path, max_age: std::time::Duration) -> usiz
     let now = std::time::SystemTime::now();
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
             removed += remove_old_files(&p, max_age);
             if std::fs::read_dir(&p).map(|mut it| it.next().is_none()).unwrap_or(false) {
                 let _ = std::fs::remove_dir(&p);
             }
-        } else if let Ok(m) = e.metadata() {
+        } else if m.is_file() {
             let old = m
                 .modified()
                 .ok()
@@ -214,6 +245,13 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
             if !(name.ends_with(".log") || name.ends_with(".jsonl")) {
                 continue;
             }
+            // Windows'ta açık alt-süreç log dosyalarını canlıyken kesme (sparse/kilit hatasını önler).
+            if matches!(
+                name.as_str(),
+                "llama-server.log" | "llama-server.out.log" | "strata-server.log" | "strata-headless.log"
+            ) {
+                continue;
+            }
             let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
             if sz > 10 * 1024 * 1024 {
                 let _ = std::fs::create_dir_all(&arsiv_dir);
@@ -246,10 +284,31 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
         }
     }
 
-    // 5. SQLite WAL dosyalarını küçült (TRUNCATE)
+    // 5. SQLite WAL dosyalarını küçült (TRUNCATE) + eski istatistik/çalışma kayıtlarını buda
     let mut wal_checkpointed = 0usize;
     let rag_db = paths.data_dir.join("veri").join("rag.db");
-    for db in [&paths.session_db, &paths.memory_db, &rag_db] {
+    let profile_stats_db = paths.data_dir.join("veri").join("profile_stats.db");
+    let gen_runs_db = paths.data_dir.join("veri").join("chat_generation_runs.db");
+    let cutoff_90d_ms = minus_core::now_ms().saturating_sub(90 * 86_400 * 1000);
+    let cutoff_30d_ms = minus_core::now_ms().saturating_sub(30 * 86_400 * 1000);
+    if profile_stats_db.exists()
+        && let Err(e) = minus_memory::with_db_write(&profile_stats_db, |conn| {
+            let _ = conn.execute("DELETE FROM turn_stats WHERE ts_ms < ?1", rusqlite::params![cutoff_90d_ms]);
+            Ok(())
+        })
+    {
+        eprintln!("[minus] bakım profile_stats temizleme hatası: {e}");
+    }
+    if gen_runs_db.exists()
+        && let Err(e) = minus_memory::with_db_write(&gen_runs_db, |conn| {
+            let _ = conn.execute("DELETE FROM generation_runs WHERE updated_at_ms < ?1", rusqlite::params![cutoff_30d_ms]);
+            Ok(())
+        })
+    {
+        eprintln!("[minus] bakım generation_runs temizleme hatası: {e}");
+    }
+    let _yedek_pruned = rotate_backup_dirs(&paths.root.join("yedekler"), 5);
+    for db in [&paths.session_db, &paths.memory_db, &rag_db, &profile_stats_db, &gen_runs_db] {
         if db.exists()
             && minus_memory::with_db_write(db, |conn| {
                 conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -339,10 +398,43 @@ pub async fn api_scheduled_tasks_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Görev");
-    let schedule = body.get("schedule").and_then(|v| v.as_str()).unwrap_or("0 * * * *");
-    let action_kind = body.get("action_kind").and_then(|v| v.as_str()).unwrap_or("prompt");
-    let payload = body.get("payload").cloned().unwrap_or(json!({}));
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Görev");
+    let schedule = body
+        .get("schedule")
+        .or_else(|| body.get("cron"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0 * * * *");
+    if !minus_scheduler::is_valid_cron(schedule) {
+        return Json(json!({
+            "ok": false,
+            "error": "Geçersiz cron ifadesi (5 alan gerekli: dk sa gün ay haftanın_günü)."
+        }));
+    }
+    let action_kind = body
+        .get("action_kind")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("prompt");
+    let payload = if let Some(p) = body.get("payload").filter(|v| v.is_object()) {
+        p.clone()
+    } else {
+        let mut obj = serde_json::Map::new();
+        if let Some(pr) = body.get("prompt").and_then(|v| v.as_str()) {
+            obj.insert("prompt".into(), json!(pr.trim()));
+        }
+        if let Some(rt) = body.get("root").and_then(|v| v.as_str()) {
+            obj.insert("root".into(), json!(rt.trim()));
+        }
+        Value::Object(obj)
+    };
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
     match store.create(name, schedule, action_kind, &payload) {
         Ok(id) => Json(json!({ "ok": true, "id": id })),
@@ -396,18 +488,38 @@ pub async fn api_audio_control(
             .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
             Json(res)
         }
-        ("whisper", "stop") => Json(json!({ "ok": true, "stopped": state.supervisor.stop_child("whisper-server") })),
+        ("whisper", "stop") => {
+            let stopped = state.supervisor.stop_child("whisper-server");
+            minus_core::invalidate_port_cache(DEFAULT_WHISPER_PORT);
+            Json(json!({ "ok": true, "stopped": stopped }))
+        }
         ("tts", "start") => {
             let paths = state.paths.clone();
             let sup = state.supervisor.clone();
+            let config_path = body.get("config_path").and_then(|v| v.as_str()).map(String::from);
+            let model_path = body.get("model_path").and_then(|v| v.as_str()).map(String::from);
+            let family = body.get("family").and_then(|v| v.as_str()).map(String::from);
+            let use_ui = body.get("ui").and_then(|v| v.as_bool()).unwrap_or(false);
             let res = tokio::task::spawn_blocking(move || {
-                start_audio_tts_server(&paths, &sup, DEFAULT_AUDIO_TTS_PORT)
+                start_audio_tts_server_with_opts(
+                    &paths,
+                    &sup,
+                    DEFAULT_AUDIO_TTS_PORT,
+                    config_path.as_deref(),
+                    model_path.as_deref(),
+                    family.as_deref(),
+                    use_ui,
+                )
             })
             .await
             .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
             Json(res)
         }
-        ("tts", "stop") => Json(json!({ "ok": true, "stopped": state.supervisor.stop_child("audiocpp-server") })),
+        ("tts", "stop") => {
+            let stopped = state.supervisor.stop_child("audiocpp-server");
+            minus_core::invalidate_port_cache(DEFAULT_AUDIO_TTS_PORT);
+            Json(json!({ "ok": true, "stopped": stopped }))
+        }
         _ => Json(json!({ "ok": false, "error": "Bilinmeyen ses servisi/aksiyonu" })),
     }
 }

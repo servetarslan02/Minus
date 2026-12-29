@@ -35,6 +35,7 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
                 Some(Value::String(s)) => messages.push(json!({ "role": role, "content": s })),
                 Some(Value::Array(blocks)) => {
                     let mut text_parts = Vec::new();
+                    let mut image_parts = Vec::new();
                     let mut tool_calls = Vec::new();
                     let mut tool_results = Vec::new();
                     for b in blocks {
@@ -42,6 +43,30 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
                             Some("text") => {
                                 if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
                                     text_parts.push(t.to_string());
+                                }
+                            }
+                            Some("image") => {
+                                if let Some(src) = b.get("source") {
+                                    let stype = src.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                    if stype == "base64" {
+                                        let media = src
+                                            .get("media_type")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("image/png");
+                                        if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
+                                            image_parts.push(json!({
+                                                "type": "image_url",
+                                                "image_url": { "url": format!("data:{media};base64,{data}") }
+                                            }));
+                                        }
+                                    } else if stype == "url"
+                                        && let Some(u) = src.get("url").and_then(|v| v.as_str())
+                                    {
+                                        image_parts.push(json!({
+                                            "type": "image_url",
+                                            "image_url": { "url": u }
+                                        }));
+                                    }
                                 }
                             }
                             Some("tool_use") => {
@@ -83,10 +108,22 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
                     }
                     // OpenAI protokolü gereği `tool` mesajları, takip eden `user` metninden önce gelmelidir.
                     messages.extend(tool_results);
-                    if !text_parts.is_empty() || !tool_calls.is_empty() {
+                    if !text_parts.is_empty() || !image_parts.is_empty() || !tool_calls.is_empty() {
+                        let content_val = if !image_parts.is_empty() {
+                            let mut parts: Vec<Value> = Vec::with_capacity(image_parts.len() + 1);
+                            if !text_parts.is_empty() {
+                                parts.push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                            }
+                            parts.extend(image_parts);
+                            Value::Array(parts)
+                        } else if text_parts.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(text_parts.join("\n"))
+                        };
                         let mut msg = json!({
                             "role": role,
-                            "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("\n")) }
+                            "content": content_val
                         });
                         if !tool_calls.is_empty() {
                             msg["tool_calls"] = Value::Array(tool_calls);
@@ -109,6 +146,14 @@ pub fn anthropic_to_openai_request(req: &Value, default_model: &str) -> Value {
     }
     if let Some(temp) = req.get("temperature").and_then(|v| v.as_f64()) {
         out["temperature"] = json!(temp);
+    }
+    if let Some(tp) = req.get("top_p").and_then(|v| v.as_f64()) {
+        out["top_p"] = json!(tp);
+    }
+    if let Some(stops) = req.get("stop_sequences").and_then(|v| v.as_array())
+        && !stops.is_empty()
+    {
+        out["stop"] = Value::Array(stops.clone());
     }
     if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
         let mapped: Vec<Value> = tools
@@ -179,13 +224,25 @@ pub fn openai_to_anthropic_response(resp: &Value, model: &str) -> (Value, u32) {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
+    let finish_reason = resp
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let stop_reason = if has_tools {
+        "tool_use"
+    } else if finish_reason == "length" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    };
+
     let out = json!({
         "id": format!("msg_{}", now_ms()),
         "type": "message",
         "role": "assistant",
         "model": model,
         "content": blocks,
-        "stop_reason": if has_tools { "tool_use" } else { "end_turn" },
+        "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": {
             "input_tokens": in_tok,

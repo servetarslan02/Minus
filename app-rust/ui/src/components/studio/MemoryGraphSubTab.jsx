@@ -78,7 +78,7 @@ export default function MemoryGraphSubTab({
           <EmptyState
             icon={GitBranch}
             title="Bilgi grafı henüz boş"
-            desc="Yukarıdan manuel (Özne → İlişki → Nesne) ekleyebilir veya sohbet ettikçe arka plan bulut çıkarımının otomatik doldurmasını bekleyebilirsin."
+            desc="Yukarıdan el ile bilgi bağlantısı ekleyebilir ya da sohbet ettikçe asistanın otomatik öğrenmesini bekleyebilirsin."
           />
         ) : (
           edges.map((ed) => {
@@ -100,9 +100,9 @@ export default function MemoryGraphSubTab({
                   <span className="text-[var(--text-muted)]">→</span>
                   <span className="font-medium text-[var(--text-primary)]">{ed.object}</span>
                   <Badge tone={isActive ? "success" : "neutral"}>
-                    {isActive ? "aktif" : "superseded"}
+                    {isActive ? "aktif" : "güncellendi"}
                   </Badge>
-                  {ed.hop === 2 && <Badge tone="info">2-hop</Badge>}
+                  {ed.hop === 2 && <Badge tone="info">dolaylı</Badge>}
                   <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)] ml-1">
                     {ed.valid_from}{ed.valid_until ? ` → ${ed.valid_until}` : ""}
                   </span>

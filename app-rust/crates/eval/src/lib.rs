@@ -2,7 +2,7 @@
 //! - 30+ bozuk/karışık tool-call onarım paketi (%100 geçiş zorunlu)
 //! - Kod bloğu içi sahte çağrı izolasyon testi (0 yanlış pozitif)
 //! - Prefix-Stable Prompt Cache determinizm kontrolü
-//! - Anthropic + OpenAI Responses API protokol çeviri doğrulaması
+//! - Anthropic + bulut OpenAI istek sanitizasyonu (`sanitize_openai_cloud_payload`) doğrulaması
 
 use minus_agent::{
     extract_healed_tool_calls, heal_tool_arguments, PrefixStablePrompt, ThinkingStreamSplitter,
@@ -17,6 +17,7 @@ pub struct EvalReport {
     pub false_positive_code_blocks: usize,
     pub prefix_cache_stable: bool,
     pub thinking_stream_clean: bool,
+    pub protocol_translation_clean: bool,
     pub failures: Vec<String>,
 }
 
@@ -86,43 +87,184 @@ pub fn run_core_eval_suite() -> EvalReport {
         "```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"echo\"}}</tool_call>\n```",
         "Örnek: `<tool_call>{\"name\":\"dosya_yaz\"}</tool_call>`",
         "```text\ncall:powershell{\"command\":\"dir\"}\n```",
+        "````markdown\n```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\n````",
+        "~~~xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n~~~",
+        "Satır içi çift backtick: ``<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>``",
+        "```rust\nlet fence = \"```\";\n// <tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```",
+        "Not: recall: powershell{\"command\":\"dir\"} ve API call: status\n{\"ok\":true}",
     ];
     let mut fp = 0usize;
     for s in code_block_samples {
         fp += extract_healed_tool_calls(s).len();
     }
+    let mixed_sample = concat!(
+        "Örnek:\n```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\n",
+        "Şimdi gerçek çağrı:\n<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>"
+    );
+    let mixed_calls = extract_healed_tool_calls(mixed_sample);
+    if mixed_calls.len() != 1 || mixed_calls[0].name != "dosya_oku" {
+        fp += 1;
+        failures.push(format!(
+            "Karışık kod bloğu + gerçek araç çağrısı izolasyonu başarısız: {mixed_calls:?}"
+        ));
+    }
     if fp > 0 {
         failures.push(format!("Kod bloğu içinde {fp} sahte araç çağrısı tetiklendi"));
     }
 
-    // 3) Prefix-Stable Prompt Cache determinizmi
+    // 3) Prefix-Stable Prompt Cache determinizmi + dinamik sızıntı kontrolü
     let p1 = PrefixStablePrompt::build("Kurallar", "AGENTS", "Hafıza", "Araçlar", "Tur-1", "RAG-1");
     let p2 = PrefixStablePrompt::build("Kurallar", "AGENTS", "Hafıza", "Araçlar", "Tur-2", "RAG-2");
+    let w1 = p1.wrap_user_message("A");
+    let w2 = p2.wrap_user_message("B");
     let prefix_stable = p1.system_prefix == p2.system_prefix
-        && p1.wrap_user_message("A") != p2.wrap_user_message("B");
+        && !p1.system_prefix.contains("Tur-1")
+        && !p1.system_prefix.contains("RAG-1")
+        && !p2.system_prefix.contains("Tur-2")
+        && !p2.system_prefix.contains("RAG-2")
+        && w1.contains("Tur-1")
+        && w1.contains("RAG-1")
+        && w2.contains("Tur-2")
+        && w2.contains("RAG-2")
+        && w1 != w2;
     if !prefix_stable {
-        failures.push("Prefix-stable prompt önek tutarsızlığı".into());
+        failures.push("Prefix-stable prompt önek tutarsızlığı veya dinamik sızıntı".into());
     }
 
-    // 4) Streaming <think> ayırıcı
+    // 4) Streaming <think> ayırıcı (parçalı etiket + sahte önek + kapanmamış etiket)
     let mut sp = ThinkingStreamSplitter::new(None);
     let (r1, c1) = sp.push("<thi");
     let (r2, c2) = sp.push("nk>gizli</th");
     let (r3, c3) = sp.push("ink>yanıt</think>");
     let (r4, c4) = sp.flush();
+    let mut sp_prefix = ThinkingStreamSplitter::new(None);
+    let (pr1, pc1) = sp_prefix.push("<thi");
+    let (pr2, pc2) = sp_prefix.push("s is normal");
+    let (pr3, pc3) = sp_prefix.flush();
+    let mut sp_open = ThinkingStreamSplitter::new(None);
+    let (or1, oc1) = sp_open.push("<think>yarım düşünce");
+    let (or2, oc2) = sp_open.flush();
     let thinking_clean = format!("{r1}{r2}{r3}{r4}") == "gizli"
-        && format!("{c1}{c2}{c3}{c4}") == "yanıt";
+        && format!("{c1}{c2}{c3}{c4}") == "yanıt"
+        && format!("{pr1}{pr2}{pr3}").is_empty()
+        && format!("{pc1}{pc2}{pc3}") == "<this is normal"
+        && format!("{or1}{or2}") == "yarım düşünce"
+        && format!("{oc1}{oc2}").is_empty();
     if !thinking_clean {
         failures.push("ThinkingStreamSplitter çıktı hatası".into());
     }
 
+    // 5) OpenAI -> Anthropic + bulut sanitizasyon protokol doğrulaması
+    let sample_openai_req = serde_json::json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 512,
+        "reasoning_effort": "high",
+        "messages": [
+            { "role": "system", "content": "Kısa yanıt ver." },
+            { "role": "user", "content": "a.rs ve b.rs oku" },
+            {
+                "role": "assistant",
+                "content": serde_json::Value::Null,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"b.rs\"}" }
+                    }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call_1", "content": "fn main() {}" },
+            { "role": "tool", "tool_call_id": "call_2", "content": "pub fn b() {}" }
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        }]
+    });
+    let anth = minus_agent::cloud::openai_to_anthropic_payload(&sample_openai_req);
+    let anth_msgs = anth.get("messages").and_then(|v| v.as_array());
+    let anth_budget = anth.pointer("/thinking/budget_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let anth_max = anth.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let merged_tool_results = anth_msgs
+        .and_then(|m| m.get(2))
+        .and_then(|v| v.get("content"))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+                .count()
+        })
+        .unwrap_or(0);
+    let gem_san = minus_agent::cloud::sanitize_openai_cloud_payload(
+        &serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "cache_prompt": true,
+            "stream_options": { "include_usage": true },
+            "chat_template_kwargs": { "reasoning_effort": "xhigh" },
+            "messages": [{
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "tc_g1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{}" }
+                }]
+            }]
+        }),
+        "gemini",
+    );
+    let gem_clean = gem_san.get("cache_prompt").is_none()
+        && gem_san.get("stream_options").is_none()
+        && gem_san.get("chat_template_kwargs").is_none()
+        && gem_san.get("reasoning_effort").and_then(|v| v.as_str()) == Some("high")
+        && gem_san
+            .pointer("/messages/0/tool_calls/0/extra_content/google/thought_signature")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+    let protocol_translation_clean = anth.get("system").and_then(|v| v.as_str()) == Some("Kısa yanıt ver.")
+        && anth.get("tools").and_then(|v| v.as_array()).map(|a| a.len() == 1).unwrap_or(false)
+        && anth_msgs.map(|m| m.len() == 3).unwrap_or(false)
+        && anth_budget > 0
+        && anth_max > anth_budget
+        && anth_msgs
+            .and_then(|m| m.get(1))
+            .and_then(|v| v.get("content"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                    .count()
+                    == 2
+            })
+            .unwrap_or(false)
+        && merged_tool_results == 2
+        && gem_clean;
+    if !protocol_translation_clean {
+        failures.push("Protokol çeviri / bulut sanitizasyon doğrulaması başarısız".into());
+    }
+
     EvalReport {
-        passed: failures.is_empty() && passed_cnt == total_cnt && fp == 0 && prefix_stable && thinking_clean,
+        passed: failures.is_empty()
+            && passed_cnt == total_cnt
+            && fp == 0
+            && prefix_stable
+            && thinking_clean
+            && protocol_translation_clean,
         tool_healing_passed: passed_cnt,
         tool_healing_total: total_cnt,
         false_positive_code_blocks: fp,
         prefix_cache_stable: prefix_stable,
         thinking_stream_clean: thinking_clean,
+        protocol_translation_clean,
         failures,
     }
 }

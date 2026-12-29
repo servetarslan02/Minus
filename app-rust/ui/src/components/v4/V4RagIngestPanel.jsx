@@ -116,7 +116,7 @@ export default function V4RagIngestPanel({
             rows={4}
             value={inlineText}
             onChange={(e) => setInlineText(e.target.value)}
-            placeholder="RAG deposuna doğrudan eklenecek metni yapıştır…"
+            placeholder="Bilgi deposuna doğrudan eklenecek metni yapıştır…"
             className="w-full ui-input !rounded-xl text-xs resize-y"
           />
           <Button

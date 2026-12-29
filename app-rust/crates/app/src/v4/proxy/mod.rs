@@ -2,7 +2,7 @@
 //! canlı `ApiMonitor`, `profile_stats.db` ve `jarvis start`.
 
 mod compat;
-pub use compat::{v1_embeddings, v1_messages, v1_responses};
+pub use compat::{v1_embeddings, v1_messages, v1_messages_lean, v1_responses, v1_responses_lean};
 
 use axum::{
     body::Body,
@@ -80,13 +80,73 @@ pub async fn v1_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+pub(super) fn header_requests_lean(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-minus-lean")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Lean Mod: çıktı üst sınırını 4096'da tutar ve eski uzun araç çıktılarını (son 4 mesaj hariç) kısaltır.
+pub(super) fn apply_lean_proxy_optimization(body: &mut Value) {
+    const LEAN_MAX_TOKENS: u64 = 4096;
+    const LEAN_TOOL_CHAR_LIMIT: usize = 1500;
+    if let Some(obj) = body.as_object_mut() {
+        let cur_max = obj.get("max_tokens").and_then(|v| v.as_u64());
+        if cur_max.map(|n| n == 0 || n > LEAN_MAX_TOKENS).unwrap_or(true) {
+            obj.insert("max_tokens".into(), json!(LEAN_MAX_TOKENS));
+        }
+        if let Some(cur_mc) = obj.get("max_completion_tokens").and_then(|v| v.as_u64())
+            && (cur_mc == 0 || cur_mc > LEAN_MAX_TOKENS) {
+                obj.insert("max_completion_tokens".into(), json!(LEAN_MAX_TOKENS));
+            }
+        if let Some(msgs) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) {
+            let len = msgs.len();
+            if len > 6 {
+                let cutoff = len.saturating_sub(4);
+                for msg in msgs.iter_mut().take(cutoff) {
+                    let is_tool = msg.get("role").and_then(|v| v.as_str()) == Some("tool");
+                    if is_tool
+                        && let Some(txt) = msg.get("content").and_then(|v| v.as_str())
+                            && txt.chars().count() > LEAN_TOOL_CHAR_LIMIT {
+                                let clipped: String = txt.chars().take(LEAN_TOOL_CHAR_LIMIT).collect();
+                                msg["content"] = json!(format!("{clipped}\n...[lean-mod: eski araç çıktısı kısaltıldı]"));
+                            }
+                }
+            }
+        }
+    }
+}
+
 pub async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
+) -> Response {
+    let lean = header_requests_lean(&headers);
+    v1_chat_completions_inner(state, headers, body, lean).await
+}
+
+pub async fn v1_chat_completions_lean(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    v1_chat_completions_inner(state, headers, body, true).await
+}
+
+async fn v1_chat_completions_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    mut body: Value,
+    lean: bool,
 ) -> Response {
     let t0 = Instant::now();
-    let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let qwen_yaml = state.paths.qwen_yaml.clone();
+    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
+        .await
+        .unwrap_or_else(|_| (String::new(), String::new(), 0));
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -103,7 +163,13 @@ pub async fn v1_chat_completions(
     if body.get("model").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) {
         body["model"] = json!(model);
     }
+    if lean {
+        apply_lean_proxy_optimization(&mut body);
+    }
     attach_stream_usage_option(&mut body);
+    let ep_label = if lean { "/lean/v1/chat/completions" } else { "/v1/chat/completions" };
+    let proto_sse = if lean { "openai_chat_sse_lean" } else { "openai_chat_sse" };
+    let proto_sync = if lean { "openai_chat_lean" } else { "openai_chat" };
     let (backend_name, base_url, api_key) = active_backend_base_async(&state).await;
     let base_trimmed = base_url.trim_end_matches('/');
     let mut req = state
@@ -123,18 +189,29 @@ pub async fn v1_chat_completions(
                 let mut stream = resp.bytes_stream();
                 let mut raw_buf: Vec<u8> = Vec::new();
                 let mut telem = UsageTelemetry::default();
-                while let Some(Ok(chunk)) = stream.next().await {
+                let mut stream_err: Option<String> = None;
+                const MAX_SSE_LINE_BUF: usize = 2 * 1024 * 1024;
+                while let Some(item) = stream.next().await {
+                    let chunk = match item {
+                        Ok(c) => c,
+                        Err(e) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                    };
+                    if raw_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF {
+                        stream_err = Some("SSE satır tampon sınırı aşıldı".to_string());
+                        break;
+                    }
                     raw_buf.extend_from_slice(&chunk);
                     while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                         let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
                         let line = String::from_utf8_lossy(&line_bytes);
-                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim) {
-                            if d != "[DONE]" {
-                                if let Ok(v) = serde_json::from_str::<Value>(d) {
+                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
+                            && d != "[DONE]"
+                                && let Ok(v) = serde_json::from_str::<Value>(d) {
                                     telem.ingest_chunk(&v);
                                 }
-                            }
-                        }
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;
@@ -142,13 +219,11 @@ pub async fn v1_chat_completions(
                 }
                 if !raw_buf.is_empty() {
                     let line = String::from_utf8_lossy(&raw_buf);
-                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim) {
-                        if d != "[DONE]" {
-                            if let Ok(v) = serde_json::from_str::<Value>(d) {
+                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
+                        && d != "[DONE]"
+                            && let Ok(v) = serde_json::from_str::<Value>(d) {
                                 telem.ingest_chunk(&v);
                             }
-                        }
-                    }
                 }
                 let rec = TurnStatRecord {
                     session_id: "proxy-sse".into(),
@@ -170,13 +245,13 @@ pub async fn v1_chat_completions(
                 })
                 .await;
                 global_api_monitor().record(ApiTraceEntry {
-                    id: format!("sse_{}", now_ms()),
+                    id: ApiMonitor::next_id("sse"),
                     ts_ms: now_ms(),
-                    protocol: "openai_chat_sse".into(),
-                    endpoint: "/v1/chat/completions".into(),
+                    protocol: proto_sse.into(),
+                    endpoint: ep_label.into(),
                     client: client_name,
                     model,
-                    status: 200,
+                    status: if stream_err.is_some() { 502 } else { 200 },
                     prompt_tokens: telem.prompt_tokens,
                     cached_tokens: telem.cached_tokens,
                     completion_tokens: telem.completion_tokens,
@@ -184,7 +259,7 @@ pub async fn v1_chat_completions(
                     ttft_ms: telem.ttft_ms,
                     duration_ms: t0.elapsed().as_millis() as u64,
                     healed_tools: 0,
-                    error: None,
+                    error: stream_err,
                     replay_payload: Some(body),
                 });
             });
@@ -218,10 +293,10 @@ pub async fn v1_chat_completions(
             })
             .await;
             global_api_monitor().record(ApiTraceEntry {
-                id: format!("req_{}", now_ms()),
+                id: ApiMonitor::next_id("req"),
                 ts_ms: now_ms(),
-                protocol: "openai_chat".into(),
-                endpoint: "/v1/chat/completions".into(),
+                protocol: proto_sync.into(),
+                endpoint: ep_label.into(),
                 client: client_name,
                 model,
                 status: status.as_u16(),
@@ -237,11 +312,32 @@ pub async fn v1_chat_completions(
             });
             (status, [(header::CONTENT_TYPE, "application/json")], raw).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": { "message": e.to_string(), "type": "proxy_error" } })),
-        )
-            .into_response(),
+        Err(e) => {
+            let err_str = e.to_string();
+            global_api_monitor().record(ApiTraceEntry {
+                id: ApiMonitor::next_id("err"),
+                ts_ms: now_ms(),
+                protocol: proto_sync.into(),
+                endpoint: ep_label.into(),
+                client: client_name,
+                model,
+                status: 502,
+                prompt_tokens: 0,
+                cached_tokens: 0,
+                completion_tokens: 0,
+                cache_hit_pct: 0.0,
+                ttft_ms: 0.0,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                healed_tools: 0,
+                error: Some(err_str.chars().take(200).collect()),
+                replay_payload: Some(body),
+            });
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": { "message": err_str, "type": "proxy_error" } })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -262,20 +358,60 @@ pub async fn api_profile_stats(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(40).clamp(1, 500);
-    let store = ProfileStatsStore::new(&state.paths.data_dir);
-    Json(json!({ "ok": true, "stats": store.summary(limit) }))
+    let data_dir = state.paths.data_dir.clone();
+    let stats = tokio::task::spawn_blocking(move || ProfileStatsStore::new(&data_dir).summary(limit))
+        .await
+        .unwrap_or_else(|_| json!({}));
+    Json(json!({ "ok": true, "stats": stats }))
 }
 
 pub async fn api_agent_launch_profile(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
+    let qwen_yaml = state.paths.qwen_yaml.clone();
+    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
+        .await
+        .unwrap_or_else(|_| (String::new(), String::new(), 0));
     let agent = body.get("agent").and_then(|v| v.as_str()).unwrap_or("claude");
     let model = body.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&active_model);
     let lean = body.get("lean").and_then(|v| v.as_bool()).unwrap_or(false);
-    match build_agent_launch_profile(agent, state.paths.web_port, model, lean) {
+    let active_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
+    match build_agent_launch_profile(agent, active_port, model, lean) {
         Ok(p) => Json(json!({ "ok": true, "profile": p })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_lean_proxy_optimization;
+    use serde_json::json;
+
+    #[test]
+    fn lean_proxy_caps_max_tokens_and_clips_old_tool_outputs() {
+        let long_tool = "x".repeat(3000);
+        let mut body = json!({
+            "model": "qwen4",
+            "max_tokens": 16384,
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "u1"},
+                {"role": "tool", "content": long_tool},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "u2"},
+                {"role": "tool", "content": long_tool},
+                {"role": "assistant", "content": "a2"}
+            ]
+        });
+        apply_lean_proxy_optimization(&mut body);
+        assert_eq!(body["max_tokens"], json!(4096));
+        // Eski tool çıktısı (index 2) kısaltılmalı
+        let old_tool = body["messages"][2]["content"].as_str().unwrap();
+        assert!(old_tool.contains("lean-mod"));
+        assert!(old_tool.chars().count() < 1600);
+        // Son 4 mesaj içindeki güncel tool çıktısı (index 5) korunmalı
+        let recent_tool = body["messages"][5]["content"].as_str().unwrap();
+        assert_eq!(recent_tool.len(), 3000);
     }
 }

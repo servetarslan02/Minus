@@ -78,7 +78,7 @@ export default function ChatWelcome({ ctx }) {
                           ease: EASE_OUT_EXPO,
                         }}
                         onClick={() => sendMessage(q.cmd)}
-                        className="group h-full p-4 rounded-2xl surface-card cursor-pointer flex items-start gap-3.5"
+                        className="group h-full p-4 rounded-2xl surface-card cursor-pointer flex items-start gap-3.5 text-left"
                       >
                         <div
                           style={{
@@ -90,18 +90,18 @@ export default function ChatWelcome({ ctx }) {
                         >
                           <Icon className="w-4 h-4" />
                         </div>
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0 flex-1 text-left">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
                               {q.title}
                             </span>
                             <ArrowRight className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-hover:text-[var(--accent-text)] transition shrink-0" />
                           </div>
-                          <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 truncate">
+                          <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 truncate">
                             {q.desc}
                           </div>
                           <div className="mt-2.5">
-                            <span className="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]">
+                            <span className="inline-block text-[10.5px] font-mono px-2 py-0.5 rounded-md bg-[var(--bg-canvas)]/70 border border-[var(--border)] text-[var(--text-secondary)] group-hover:border-[var(--accent-border)] group-hover:text-[var(--accent-text)] transition">
                               {q.cmd}
                             </span>
                           </div>

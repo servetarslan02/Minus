@@ -26,19 +26,48 @@ pub fn responses_to_chat_request(req: &Value, default_model: &str) -> Value {
                         let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("call_0");
                         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                         let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": Value::Null,
-                            "tool_calls": [{
-                                "id": call_id,
-                                "type": "function",
-                                "function": { "name": name, "arguments": args }
-                            }]
-                        }));
+                        let tc = json!({
+                            "id": call_id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": args }
+                        });
+                        // Ardışık function_call öğelerini tek bir assistant mesajında birleştir (HTTP 400 önler)
+                        let merged = if let Some(last) = messages.last_mut()
+                            && last.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                            && let Some(arr) = last.get_mut("tool_calls").and_then(|v| v.as_array_mut())
+                        {
+                            arr.push(tc.clone());
+                            true
+                        } else {
+                            false
+                        };
+                        if !merged {
+                            messages.push(json!({
+                                "role": "assistant",
+                                "content": Value::Null,
+                                "tool_calls": [tc]
+                            }));
+                        }
                     }
                     "function_call_output" => {
                         let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("call_0");
-                        let output = item.get("output").and_then(|v| v.as_str()).unwrap_or("");
+                        let output = match item.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(parts)) => {
+                                let joined = parts
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if joined.is_empty() {
+                                    Value::Array(parts.clone()).to_string()
+                                } else {
+                                    joined
+                                }
+                            }
+                            Some(v) if !v.is_null() => v.to_string(),
+                            _ => String::new(),
+                        };
                         messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": output }));
                     }
                     _ => {
@@ -69,6 +98,12 @@ pub fn responses_to_chat_request(req: &Value, default_model: &str) -> Value {
     });
     if let Some(mt) = req.get("max_output_tokens").and_then(|v| v.as_u64()) {
         out["max_tokens"] = json!(mt);
+    }
+    if let Some(temp) = req.get("temperature").and_then(|v| v.as_f64()) {
+        out["temperature"] = json!(temp);
+    }
+    if let Some(tp) = req.get("top_p").and_then(|v| v.as_f64()) {
+        out["top_p"] = json!(tp);
     }
     if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
         let mapped: Vec<Value> = tools

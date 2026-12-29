@@ -17,12 +17,16 @@ use std::sync::Arc;
 
 pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
-        // Çok protokollü dış ajan köprüsü (OpenAI Chat, Responses/Codex, Anthropic/Claude)
+        // Çok protokollü dış ajan köprüsü (OpenAI Chat, Responses/Codex, Anthropic/Claude + /lean düşük bağlam)
         .route("/v1/models", get(proxy::v1_models))
         .route("/v1/chat/completions", post(proxy::v1_chat_completions))
         .route("/v1/responses", post(proxy::v1_responses))
         .route("/v1/messages", post(proxy::v1_messages))
         .route("/v1/embeddings", post(proxy::v1_embeddings))
+        .route("/lean/v1/models", get(proxy::v1_models))
+        .route("/lean/v1/chat/completions", post(proxy::v1_chat_completions_lean))
+        .route("/lean/v1/responses", post(proxy::v1_responses_lean))
+        .route("/lean/v1/messages", post(proxy::v1_messages_lean))
         .route("/api/monitor", get(proxy::api_monitor))
         .route("/api/monitor/replay/{id}", get(proxy::api_monitor_replay))
         .route("/api/stats", get(proxy::api_profile_stats))
@@ -63,7 +67,9 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/rag/archive-sessions", post(extras::api_rag_archive_sessions))
         .route("/api/rag/ingest-file", post(extras::api_rag_ingest_file))
         .route("/api/library/templates", get(extras::api_library_list).post(extras::api_library_add))
+        .route("/api/library/templates/{id}", delete(extras::api_library_delete))
         .route("/api/characters", get(extras::api_characters_list).post(extras::api_characters_upsert))
+        .route("/api/characters/{id}", delete(extras::api_characters_delete))
         .route("/api/queue/{sid}", get(extras::api_queue_list).post(extras::api_queue_enqueue))
         .route("/api/queue/{sid}/pop", post(extras::api_queue_pop))
         .route("/api/queue/{sid}/{item_id}", delete(extras::api_queue_delete))

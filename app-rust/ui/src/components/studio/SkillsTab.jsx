@@ -19,6 +19,7 @@ export default function SkillsTab({
   saveSkill,
   deleteSkill,
   bulkDeleteSkills,
+  confirmAction,
   isBusy,
 }) {
   const [skillQ, setSkillQ] = useState("");
@@ -50,6 +51,23 @@ export default function SkillsTab({
 
   const lines = (skillContent || "").split("\n").length;
   const words = (skillContent || "").trim() ? skillContent.trim().split(/\s+/).length : 0;
+  const isDirty = Boolean(
+    selectedSkill && !creatingSkill && skillContent !== (selectedSkill.content || "")
+  );
+
+  const confirmDiscardIfDirty = async () => {
+    if (!isDirty) return true;
+    if (typeof confirmAction === "function") {
+      return await confirmAction({
+        title: "Kaydedilmemiş Değişiklikler",
+        description: `"${selectedSkill?.name}" becerisindeki kaydedilmemiş düzenlemeler silinecek. Devam edilsin mi?`,
+        confirmText: "Kaydetmeden Geç",
+        tone: "danger",
+        icon: "skill",
+      });
+    }
+    return true;
+  };
 
   const copyMention = (name) => {
     navigator.clipboard?.writeText(`@${name}`)?.catch?.(() => {});
@@ -84,7 +102,8 @@ export default function SkillsTab({
               size="sm"
               variant="primary"
               className="!h-8 !rounded-xl shrink-0"
-              onClick={() => {
+              onClick={async () => {
+                if (!(await confirmDiscardIfDirty())) return;
                 setCreatingSkill(true);
                 setSelectedSkill(null);
               }}
@@ -106,19 +125,27 @@ export default function SkillsTab({
                 return (
                   <div
                     key={s.name}
-                    onClick={() => {
+                    onClick={async () => {
+                      if (selectedSkill?.name === s.name && !creatingSkill) return;
+                      if (!(await confirmDiscardIfDirty())) return;
                       setCreatingSkill(false);
                       setSelectedSkill(s);
                       setSkillContent(s.content || "");
                     }}
-                    className={`relative flex items-start gap-2.5 px-3.5 py-3 transition cursor-pointer ${
+                    className={`group relative flex items-start gap-2.5 px-3.5 py-2.5 transition cursor-pointer ${
                       active ? "bg-[var(--accent-soft)]/70" : "hover:bg-[var(--bg-hover)]/70"
                     }`}
                   >
                     {active && (
                       <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
                     )}
-                    <div className="mt-0.5 shrink-0">
+                    <div
+                      className={`mt-0.5 shrink-0 transition-opacity ${
+                        checked || selectedSkills.length > 0
+                          ? "opacity-100"
+                          : "opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
                       <Checkbox
                         checked={checked}
                         onChange={(val) =>
@@ -132,9 +159,11 @@ export default function SkillsTab({
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[12.5px] font-semibold truncate">@{s.name}</span>
                       </div>
-                      <div className="text-[11px] text-[var(--text-muted)] line-clamp-2 mt-0.5 leading-snug">
-                        {s.description || "Açıklama belirtilmedi"}
-                      </div>
+                      {s.description ? (
+                        <div className="text-[11px] text-[var(--text-muted)] line-clamp-2 mt-0.5 leading-snug">
+                          {s.description}
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -212,8 +241,13 @@ export default function SkillsTab({
                     <FileText className="w-4 h-4" />
                   </span>
                   <div className="min-w-0">
-                    <div className="text-[13px] font-semibold font-mono leading-tight truncate">
-                      {selectedSkill.name}/SKILL.md
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[13px] font-semibold font-mono leading-tight truncate">
+                        {selectedSkill.name}/SKILL.md
+                      </span>
+                      {isDirty && (
+                        <Badge tone="warn">Kaydedilmedi</Badge>
+                      )}
                     </div>
                     {selectedSkill.description && (
                       <p className="text-[11px] text-[var(--text-muted)] leading-tight truncate mt-0.5">
@@ -283,7 +317,7 @@ export default function SkillsTab({
               <EmptyState
                 icon={BookOpen}
                 title="Bir beceri seç veya yeni oluştur"
-                desc="Beceriler sohbet sırasında @beceri-adi etiketiyle doğrudan modele enjekte edilir."
+                desc="Beceriler sohbet sırasında @beceri-adi yazılarak modele doğrudan eklenir."
                 action={
                   <Button size="sm" variant="primary" className="!h-8 !rounded-xl" onClick={() => setCreatingSkill(true)}>
                     <Plus className="w-3.5 h-3.5" />

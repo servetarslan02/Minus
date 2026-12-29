@@ -63,6 +63,16 @@ pub(super) async fn api_unity_call(
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "tool gerekli" }))).into_response();
     }
     let args = body.get("args").cloned().unwrap_or(json!({}));
+    if matches!(tool, "create_script" | "apply_text_edits" | "script_apply_edits") {
+        let code = args
+            .get("contents")
+            .or_else(|| args.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(warn) = hooks::check_unity_csharp(code) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": warn }))).into_response();
+        }
+    }
     match unity_bridge::call_unity_mcp(&state.http, tool, &args).await {
         Ok(res) => Json(json!({ "ok": true, "tool": tool, "result": res })).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -302,7 +312,7 @@ pub(super) async fn dispatch_universal_tool(
             );
         }
         if tool_name == "create_skill" {
-            let out = super::execute_agent_tool(&state, "create_skill", args);
+            let out = super::execute_agent_tool(state, "create_skill", args);
             if out.is_error {
                 return Err(out.combined);
             }

@@ -18,13 +18,18 @@ pub fn shutdown_all_processes() {
         return;
     }
     let keep_warm = env::var("JARVIS_KEEP_LLAMA_WARM").unwrap_or_default() == "1";
-    if let Ok(guard) = supervisor_slot().lock() {
+    {
+        let guard = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sup) = guard.as_ref() {
             sup.shutdown_all(keep_warm);
         }
     }
     stop_hiz_process();
-    if let Ok(mut pl) = pid_lock_slot().lock() {
+    crate::server::bg_jobs::kill_all_bg_jobs();
+    crate::server::ops_api::shutdown_warm_ps();
+    minus_tools::mcp_client::reset_all_pooled_clients();
+    {
+        let mut pl = pid_lock_slot().lock().unwrap_or_else(|e| e.into_inner());
         *pl = None;
     }
 }
@@ -36,23 +41,17 @@ pub(super) fn hiz_child_slot() -> &'static Mutex<Option<std::process::Child>> {
 }
 
 pub fn stop_hiz_process() {
-    let mut had_child = false;
-    if let Ok(mut guard) = hiz_child_slot().lock() {
-        if let Some(mut child) = guard.take() {
-            had_child = true;
-            let _ = child.kill();
-            let _ = child.wait();
+    // Önce ProcessSupervisor altında kayıtlıysa tam PID üzerinden temizce kapat
+    {
+        let guard = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sup) = guard.as_ref() {
+            let _ = sup.stop_child("qwen4-hiz-rust");
         }
     }
-    if had_child || env::var("JARVIS_AUTO_HIZ").unwrap_or_default() == "1" {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "qwen4-hiz-rust.exe"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
+    // Yedek slot (supervisor henüz hazır değilse başlatılmış olabilecek örnek)
+    let mut guard = hiz_child_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

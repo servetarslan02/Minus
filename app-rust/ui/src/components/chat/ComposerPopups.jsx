@@ -5,8 +5,8 @@ import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ComposerPopups({ ctx }) {
   const {
-    atFiles, atIdx, atOpen, cancelQueuedPrompt, filteredCommands,
-    inputRef, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand,
+    atFiles, atIdx, atOpen, cancelQueuedPrompt, compacting, filteredCommands,
+    inputRef, modelLoading, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand,
     setAtIdx, setInput, setSlashIdx, setSlashOpen, slashIdx,
     slashNavByKeyRef, slashOpen, slashPopRef, steerMessage,
   } = ctx;
@@ -174,7 +174,11 @@ export default function ComposerPopups({ ctx }) {
                       Mesaj Kuyruğu ({queuedItems.length})
                     </span>
                     <span className="text-[10px] text-[var(--text-muted)]/80">
-                      Mevcut yanıt bitince sırayla gönderilir
+                      {compacting
+                        ? "Sıkıştırma bitince sırayla gönderilir"
+                        : modelLoading
+                          ? "Model yüklenince sırayla gönderilir"
+                          : "Mevcut yanıt bitince sırayla gönderilir"}
                     </span>
                   </div>
                   <div className="flex flex-col gap-1.5 w-full">
@@ -190,15 +194,17 @@ export default function ComposerPopups({ ctx }) {
                           {it.content}
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => steerMessage?.(it.content, it.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0 transition"
-                            title="Mevcut işlemi durdurup bu mesajı hemen gönder"
-                          >
-                            <CornerDownRight className="w-3 h-3" />
-                            <span>Mesajı yönlendir</span>
-                          </button>
+                          {!compacting && !modelLoading && (
+                            <button
+                              type="button"
+                              onClick={() => steerMessage?.(it.content, it.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0 transition"
+                              title="Mevcut işlemi durdurup bu mesajı hemen gönder"
+                            >
+                              <CornerDownRight className="w-3 h-3" />
+                              <span>Mesajı yönlendir</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {

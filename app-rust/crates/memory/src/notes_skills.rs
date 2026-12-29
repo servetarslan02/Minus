@@ -3,6 +3,35 @@ use minus_core::safe_resolve_under;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
+/// YAML frontmatter içinden `description` alanını çıkarır (yoksa boş string döner).
+pub fn extract_skill_description(content: &str) -> String {
+    let trimmed = content.trim_start_matches('\u{feff}');
+    let Some(rest) = trimmed.strip_prefix("---") else {
+        return String::new();
+    };
+    let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')).unwrap_or(rest);
+    let end_idx = rest
+        .find("\n---")
+        .or_else(|| rest.find("\r\n---"));
+    let frontmatter = match end_idx {
+        Some(idx) => &rest[..idx],
+        None => return String::new(),
+    };
+    for line in frontmatter.lines() {
+        let l = line.trim();
+        if let Some(val) = l.strip_prefix("description:") {
+            let v = val.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(v);
+            return v.trim().to_string();
+        }
+    }
+    String::new()
+}
+
 pub fn list_skills(skills_dir: &Path) -> Vec<Value> {
     let mut skills = Vec::new();
     if let Ok(entries) = fs::read_dir(skills_dir) {
@@ -17,8 +46,10 @@ pub fn list_skills(skills_dir: &Path) -> Vec<Value> {
                         .unwrap_or("")
                         .to_string();
                     let content = fs::read_to_string(&skill_md).unwrap_or_default();
+                    let description = extract_skill_description(&content);
                     skills.push(json!({
                         "name": name,
+                        "description": description,
                         "path": skill_md.to_string_lossy(),
                         "editable": true,
                         "content": content
@@ -27,35 +58,143 @@ pub fn list_skills(skills_dir: &Path) -> Vec<Value> {
             }
         }
     }
+    skills.sort_by(|a, b| {
+        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        na.cmp(&nb)
+    });
     skills
+}
+
+/// Maksimum beceri dosya boyutu (512 KB).
+pub const MAX_SKILL_BYTES: usize = 512 * 1024;
+
+/// Yalnızca tek segmentli, güvenli beceri adlarını kabul eder (`[a-zA-Z0-9_-]`, 1..=64 krk, `/` veya `..` yasak).
+pub fn is_valid_skill_name(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && !t.starts_with('.')
+        && !t.starts_with('-')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn save_skill(skills_dir: &Path, name: &str, content: &str) -> Result<(), String> {
     let clean = name.trim();
-    if clean.is_empty() {
-        return Err("Geçersiz beceri adı".to_string());
+    if !is_valid_skill_name(clean) {
+        return Err("Geçersiz beceri adı (yalnızca tek segment a-z, 0-9, '-', '_' kullanılabilir)".to_string());
+    }
+    if content.trim().is_empty() {
+        return Err("Beceri içeriği boş olamaz".to_string());
+    }
+    if content.len() > MAX_SKILL_BYTES {
+        return Err(format!("Beceri içeriği en fazla {} KB olabilir", MAX_SKILL_BYTES / 1024));
     }
     let dir = safe_resolve_under(skills_dir, clean)
         .filter(|d| d != skills_dir)
         .ok_or_else(|| "Geçersiz beceri adı".to_string())?;
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err("Symlink beceri dizinine yazılamaz".to_string());
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("Beceri klasörü oluşturulamadı: {e}"))?;
-    fs::write(dir.join("SKILL.md"), content).map_err(|e| format!("Beceri kaydedilemedi: {e}"))?;
+    let skill_md = dir.join("SKILL.md");
+    if let Ok(meta) = fs::symlink_metadata(&skill_md)
+        && meta.file_type().is_symlink()
+    {
+        return Err("Symlink SKILL.md üzerine yazılamaz".to_string());
+    }
+    fs::write(&skill_md, content).map_err(|e| format!("Beceri kaydedilemedi: {e}"))?;
     Ok(())
 }
 
 pub fn delete_skill(skills_dir: &Path, name: &str) -> Result<bool, &'static str> {
     let clean = name.trim();
-    if clean.is_empty() {
+    if !is_valid_skill_name(clean) {
         return Err("Geçersiz beceri adı");
     }
     let dir = safe_resolve_under(skills_dir, clean)
         .filter(|d| d != skills_dir)
         .ok_or("Geçersiz beceri adı")?;
-    if dir.is_dir() {
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Beceri dizini okunamadı"),
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_dir(&dir)
+            .or_else(|_| fs::remove_file(&dir))
+            .map_err(|_| "Beceri bağlantısı silinemedi")?;
+        return Ok(true);
+    }
+    if meta.is_dir() {
         fs::remove_dir_all(&dir).map_err(|_| "Beceri silinemedi")?;
         return Ok(true);
     }
     Ok(false)
+}
+
+/// `arac-index.db` içindeki `beceriler` ve `beceri_fts` tablolarını tek işlemde (atomik transaction) günceller.
+pub fn upsert_skill_index(
+    arac_index_db: &Path,
+    name: &str,
+    skill_md_path: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let ozet = extract_skill_description(content);
+    let yol = skill_md_path.to_string_lossy().to_string();
+    let ad = name.trim().to_string();
+    let icerik = content.to_string();
+    with_db_write(arac_index_db, |conn| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS beceriler(ad TEXT PRIMARY KEY, yol TEXT, ozet TEXT, icerik TEXT, ekler TEXT DEFAULT '');\
+             CREATE VIRTUAL TABLE IF NOT EXISTS beceri_fts USING fts5(ad UNINDEXED, ozet, icerik);",
+        )?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO beceriler (ad, yol, ozet, icerik, ekler) VALUES (?1, ?2, ?3, ?4, '[]') \
+             ON CONFLICT(ad) DO UPDATE SET yol = excluded.yol, ozet = excluded.ozet, icerik = excluded.icerik",
+            params![ad, yol, ozet, icerik],
+        )?;
+        tx.execute("DELETE FROM beceri_fts WHERE ad = ?1", params![ad])?;
+        tx.execute(
+            "INSERT INTO beceri_fts (ad, ozet, icerik) VALUES (?1, ?2, ?3)",
+            params![ad, ozet, icerik],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// `arac-index.db` içindeki `beceriler` ve `beceri_fts` tablolarından beceri kaydını atomik olarak siler.
+pub fn delete_skill_index(arac_index_db: &Path, name: &str) -> Result<(), String> {
+    if !arac_index_db.exists() {
+        return Ok(());
+    }
+    let ad = name.trim().to_string();
+    with_db_write(arac_index_db, |conn| {
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM beceriler WHERE ad = ?1", params![ad])?;
+        tx.execute("DELETE FROM beceri_fts WHERE ad = ?1", params![ad])?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Maksimum not dosya boyutu (2 MB; `search_notes` bellek korumasıyla uyumlu).
+pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_valid_single_segment_note_name(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && !t.contains('/')
+        && !t.contains('\\')
+        && !t.contains('\0')
+        && t != "."
+        && t != ".."
+        && !t.starts_with('.')
 }
 
 pub fn list_notes(notes_dir: &Path) -> Vec<Value> {
@@ -63,32 +202,51 @@ pub fn list_notes(notes_dir: &Path) -> Vec<Value> {
     if let Ok(entries) = fs::read_dir(notes_dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_file() {
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                notes.push(json!({ "name": name, "size": size }));
+            if !p.is_file() {
+                continue;
             }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let low = name.to_ascii_lowercase();
+            if name.starts_with('.') || !(low.ends_with(".md") || low.ends_with(".txt")) {
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            notes.push(json!({ "name": name, "size": size }));
         }
     }
+    notes.sort_by(|a, b| {
+        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        na.cmp(&nb)
+    });
     notes
 }
 
 pub fn read_note(notes_dir: &Path, name: &str) -> Result<String, &'static str> {
-    let p = safe_resolve_under(notes_dir, name).ok_or("Geçersiz not")?;
+    if !is_valid_single_segment_note_name(name) {
+        return Err("Geçersiz not");
+    }
+    let p = safe_resolve_under(notes_dir, name.trim()).ok_or("Geçersiz not")?;
     if p.is_file() {
+        if fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > MAX_NOTE_BYTES as u64 {
+            return Err("Not boyutu 2 MB sınırını aşıyor");
+        }
         return Ok(fs::read_to_string(&p).unwrap_or_default());
     }
     let trimmed = name.trim();
     if !trimmed.ends_with(".md") && !trimmed.ends_with(".txt") {
         for ext in [".md", ".txt"] {
-            if let Some(alt) = safe_resolve_under(notes_dir, &format!("{trimmed}{ext}")) {
-                if alt.is_file() {
-                    return Ok(fs::read_to_string(&alt).unwrap_or_default());
+            if let Some(alt) = safe_resolve_under(notes_dir, &format!("{trimmed}{ext}"))
+                && alt.is_file()
+            {
+                if fs::metadata(&alt).map(|m| m.len()).unwrap_or(0) > MAX_NOTE_BYTES as u64 {
+                    return Err("Not boyutu 2 MB sınırını aşıyor");
                 }
+                return Ok(fs::read_to_string(&alt).unwrap_or_default());
             }
         }
     }
@@ -100,13 +258,53 @@ pub fn save_note(notes_dir: &Path, raw_name: &str, content: &str) -> Result<Stri
     if name.is_empty() {
         return Err("Dosya adı gerekli".to_string());
     }
+    if !is_valid_single_segment_note_name(&name) {
+        return Err("Geçersiz dosya adı (alt klasör veya özel karakter içeremez)".to_string());
+    }
+    if content.len() > MAX_NOTE_BYTES {
+        return Err(format!("Not içeriği {} MB sınırını aşıyor", MAX_NOTE_BYTES / (1024 * 1024)));
+    }
     if !name.ends_with(".md") && !name.ends_with(".txt") {
         name.push_str(".md");
     }
     let p = safe_resolve_under(notes_dir, &name).ok_or_else(|| "Geçersiz dosya adı".to_string())?;
     fs::create_dir_all(notes_dir).map_err(|e| format!("Not klasörü oluşturulamadı: {e}"))?;
-    fs::write(&p, content).map_err(|e| format!("Not kaydedilemedi: {e}"))?;
+    // Atomik yazma: önce geçici dosyaya yaz, sonra hedefe taşı (yarım yazım/bozulmayı önler).
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = notes_dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp_path, content).map_err(|e| format!("Not geçici dosyaya yazılamadı: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, &p) {
+        // Windows'ta hedef dosya mevcutken rename başarısız olursa güvenli fallback
+        let write_res = fs::write(&p, content);
+        let _ = fs::remove_file(&tmp_path);
+        write_res.map_err(|we| format!("Not kaydedilemedi ({e} / {we})"))?;
+    }
     Ok(name)
+}
+
+/// `notlar/` klasöründeki bir `.md`/`.txt` not dosyasını güvenli biçimde siler.
+pub fn delete_note(notes_dir: &Path, raw_name: &str) -> Result<bool, &'static str> {
+    if !is_valid_single_segment_note_name(raw_name) {
+        return Err("Geçersiz not");
+    }
+    let trimmed = raw_name.trim();
+    let p = safe_resolve_under(notes_dir, trimmed).ok_or("Geçersiz not")?;
+    if p.is_file() {
+        fs::remove_file(&p).map_err(|_| "Not silinemedi")?;
+        return Ok(true);
+    }
+    if !trimmed.ends_with(".md") && !trimmed.ends_with(".txt") {
+        for ext in [".md", ".txt"] {
+            if let Some(alt) = safe_resolve_under(notes_dir, &format!("{trimmed}{ext}"))
+                && alt.is_file()
+            {
+                fs::remove_file(&alt).map_err(|_| "Not silinemedi")?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `notlar/` klasöründeki `.md`/`.txt` dosyalarda Türkçe `İ/ı` duyarsız tam metin araması yapar.
@@ -114,11 +312,13 @@ pub fn search_notes(notes_dir: &Path, query: &str, limit: usize) -> Vec<Value> {
     if limit == 0 || !notes_dir.is_dir() {
         return Vec::new();
     }
-    let tokens: Vec<String> = crate::normalize_tr_lower(query.trim())
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
-        .map(ToString::to_string)
-        .collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut seen_tok = std::collections::HashSet::new();
+    for w in crate::normalize_tr_lower(query.trim()).split(|c: char| !c.is_alphanumeric()) {
+        if w.chars().count() >= 2 && seen_tok.insert(w.to_string()) {
+            tokens.push(w.to_string());
+        }
+    }
     if tokens.is_empty() {
         return Vec::new();
     }

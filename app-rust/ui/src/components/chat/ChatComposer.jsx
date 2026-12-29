@@ -8,7 +8,8 @@ import ContextRing from "./ContextRing.jsx";
 import { buildPromptHistory, loadInputHistory, pushInputHistory, stepInputHistory } from "../../utils/inputHistory.js";
 
 export default function ChatComposer({ ctx, padClassName = "" }) {
-  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, compacting, currentSessionCtx, diffDismissedBySession, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, onAcceptOrDismissDiff, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
+  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, compacting, currentSessionCtx, diffDismissedBySession, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, modelLoading, onAcceptOrDismissDiff, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
+  const queueMode = Boolean(streaming || compacting || modelLoading);
   const [storedHistory, setStoredHistory] = useState(() => loadInputHistory());
   const historyNavRef = useRef({ cursor: -1, draft: "" });
   const promptHistory = useMemo(() => buildPromptHistory(messages, storedHistory), [messages, storedHistory]);
@@ -37,7 +38,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   whileTap={{ scale: 0.94 }}
                   title="En alta in"
                   aria-label="En alta in"
-                  className="glass-panel absolute -top-11 left-1/2 -translate-x-1/2 w-8 h-8 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center z-30 cursor-pointer transition-colors"
+                  className="glass-panel absolute -top-11 right-3 w-8 h-8 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center z-30 cursor-pointer transition-colors"
                 >
                   <ArrowDown className="w-4 h-4" />
                 </motion.button>
@@ -269,7 +270,8 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     recordSentPrompt(input);
-                    if (streaming && input.trim()) {
+                    const trimmed = input.trim();
+                    if (queueMode && (trimmed || attachedDocs.length > 0) && !trimmed.startsWith("/")) {
                       enqueuePrompt(input);
                     } else {
                       sendMessage();
@@ -358,27 +360,41 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                       >
                         <Square className="w-3 h-3 fill-current" />
                       </motion.button>
-                    ) : streaming ? (
+                    ) : queueMode ? (
                       <motion.button
                         key="queue-send-btn"
                         type="button"
                         initial={{ opacity: 0, scale: 0.8 }}
                         animate={{ opacity: 1, scale: 1 }}
                         exit={{ opacity: 0, scale: 0.8 }}
-                        whileHover={{ scale: 1.05 }}
-                        whileTap={{ scale: 0.92 }}
+                        whileHover={!input.trim() && attachedDocs.length === 0 ? undefined : { scale: 1.05 }}
+                        whileTap={!input.trim() && attachedDocs.length === 0 ? undefined : { scale: 0.92 }}
                         transition={SPRING_SNAPPY}
+                        disabled={!input.trim() && attachedDocs.length === 0}
                         onClick={() => {
                           recordSentPrompt(input);
                           enqueuePrompt(input);
                         }}
-                        style={{
-                          background: "var(--accent)",
-                          color: "var(--accent-fg)",
-                          boxShadow: "0 2px 10px var(--accent-soft)",
-                        }}
-                        className="w-8 h-8 rounded-full flex items-center justify-center hover:brightness-110 cursor-pointer shrink-0 transition"
-                        title="Kuyruğa gönder / Yönlendir (Enter)"
+                        style={
+                          input.trim() || attachedDocs.length > 0
+                            ? {
+                                background: "var(--accent)",
+                                color: "var(--accent-fg)",
+                                boxShadow: "0 2px 10px var(--accent-soft)",
+                              }
+                            : {
+                                background: "var(--bg-hover)",
+                                color: "var(--text-muted)",
+                              }
+                        }
+                        className="w-8 h-8 rounded-full flex items-center justify-center hover:brightness-110 disabled:cursor-not-allowed cursor-pointer shrink-0 transition"
+                        title={
+                          compacting
+                            ? "Sıkıştırma bitince gönder (kuyruğa ekle)"
+                            : modelLoading
+                              ? "Model yüklenince gönder (kuyruğa ekle)"
+                              : "Kuyruğa gönder / Yönlendir (Enter)"
+                        }
                       >
                         <ArrowUp className="w-4 h-4 stroke-[2.5]" />
                       </motion.button>
@@ -397,15 +413,19 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                           sendMessage();
                         }}
                         disabled={!input.trim() && !attachUrl && attachedDocs.length === 0}
-                        style={{
-                          background: "var(--accent)",
-                          color: "var(--accent-fg)",
-                          boxShadow:
-                            input.trim() || attachUrl || attachedDocs.length > 0
-                              ? "0 2px 10px var(--accent-soft)"
-                              : undefined,
-                        }}
-                        className="w-8 h-8 rounded-full flex items-center justify-center hover:brightness-110 disabled:opacity-30 cursor-pointer shrink-0 transition"
+                        style={
+                          input.trim() || attachUrl || attachedDocs.length > 0
+                            ? {
+                                background: "var(--accent)",
+                                color: "var(--accent-fg)",
+                                boxShadow: "0 2px 10px var(--accent-soft)",
+                              }
+                            : {
+                                background: "var(--bg-hover)",
+                                color: "var(--text-muted)",
+                              }
+                        }
+                        className="w-8 h-8 rounded-full flex items-center justify-center hover:brightness-110 disabled:cursor-not-allowed cursor-pointer shrink-0 transition"
                         title="Gönder (Enter)"
                       >
                         <ArrowUp className="w-4 h-4 stroke-[2.5]" />

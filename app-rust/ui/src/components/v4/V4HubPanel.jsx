@@ -34,6 +34,7 @@ export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
   const combinedTick = refreshTick + refreshKey;
   const [summary, setSummary] = useState({
     embedRunning: false,
+    embedProvider: "auto",
     whisperRunning: false,
     ttsRunning: false,
     remoteEnabled: false,
@@ -55,6 +56,7 @@ export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
       ]);
       setSummary({
         embedRunning: !!ragR?.embed_server_running,
+        embedProvider: ragR?.embed_provider || "auto",
         whisperRunning: !!audioR?.whisper_running,
         ttsRunning: !!audioR?.tts_running,
         remoteEnabled: !!(remR?.enabled ?? remR?.config?.enabled),
@@ -70,11 +72,16 @@ export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
     loadSummary();
   }, [combinedTick]);
 
+  const cloudEmbedActive = ["auto", "gemini", "cloudflare", "cloud"].includes(summary.embedProvider);
   const statusItems = [
-    { label: "Proxy /v1", on: true, detail: typeof window !== "undefined" && window.location.port ? `:${window.location.port}` : ":8765" },
-    { label: "Embed", on: summary.embedRunning, detail: summary.embedRunning ? ":18084" : "Kapalı" },
-    { label: "Whisper", on: summary.whisperRunning, detail: ":18082" },
-    { label: "TTS", on: summary.ttsRunning, detail: ":18083" },
+    { label: "Dış Bağlantı", on: true, detail: typeof window !== "undefined" && window.location.port ? `:${window.location.port}` : ":8765" },
+    {
+      label: "Anlam Arama",
+      on: summary.embedRunning || cloudEmbedActive,
+      detail: summary.embedRunning ? ":18084" : cloudEmbedActive ? `Bulut (${summary.embedProvider})` : "Kapalı",
+    },
+    { label: "Ses→Yazı", on: summary.whisperRunning, detail: ":18082" },
+    { label: "Yazı→Ses", on: summary.ttsRunning, detail: ":18083" },
     { label: "Uzaktan", on: summary.remoteEnabled, detail: summary.remoteEnabled ? "Açık" : "Kapalı" },
   ];
 

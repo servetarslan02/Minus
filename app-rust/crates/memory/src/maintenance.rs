@@ -44,7 +44,7 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
                     dated_dirs.push(e);
                 }
             }
-            dated_dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            dated_dirs.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
             for old in dated_dirs.into_iter().skip(MAX_BACKUPS) {
                 let p = old.path();
                 if p.is_dir() {
@@ -53,7 +53,7 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
                     let _ = fs::remove_file(p);
                 }
             }
-            fallback_files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            fallback_files.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
             for old in fallback_files.into_iter().skip(MAX_BACKUPS) {
                 let _ = fs::remove_file(old.path());
             }
@@ -195,15 +195,14 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
         return Vec::new();
     }
     let mut session_meta: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
-    if let Ok(mut st) = conn.prepare("SELECT id, COALESCE(title, ''), COALESCE(created_at, '') FROM sessions") {
-        if let Ok(rows) = st.query_map([], |r| {
+    if let Ok(mut st) = conn.prepare("SELECT id, COALESCE(title, ''), COALESCE(created_at, '') FROM sessions")
+        && let Ok(rows) = st.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         }) {
             for (id, title, created_at) in rows.flatten() {
                 session_meta.insert(id, (title, created_at));
             }
         }
-    }
 
     let mut best_by_session: std::collections::HashMap<String, (f64, Value)> = std::collections::HashMap::new();
 
@@ -241,8 +240,8 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
     if let Ok(mut st) = conn.prepare(
         "SELECT session_id, item_type, COALESCE(summary_text, ''), COALESCE(message_json, '')
          FROM session_items ORDER BY id DESC LIMIT 4000",
-    ) {
-        if let Ok(rows) = st.query_map([], |r| {
+    )
+        && let Ok(rows) = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1).unwrap_or_default(),
@@ -339,7 +338,6 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
                 }
             }
         }
-    }
 
     let mut scored: Vec<(f64, Value)> = best_by_session.into_values().collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -367,15 +365,14 @@ pub fn retention_find_old_sessions(session_db: &Path, max_age_days: i64) -> Vec<
                AND i.summary_text IS NOT NULL AND i.summary_text != '') \
                ORDER BY s.created_at";
     let mut out = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(sql) {
-        if let Ok(rows) = stmt.query_map(params![modifier], |r| {
+    if let Ok(mut stmt) = conn.prepare(sql)
+        && let Ok(rows) = stmt.query_map(params![modifier], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
             for row in rows.flatten() {
                 out.push(row);
             }
         }
-    }
     out
 }
 
@@ -390,7 +387,26 @@ pub fn retention_clean_sessions(
     max_age_days: i64,
     dry_run: bool,
 ) -> Value {
-    let targets = retention_find_old_sessions(session_db, max_age_days);
+    retention_clean_sessions_excluding(
+        session_db,
+        backup_dir,
+        max_age_days,
+        dry_run,
+        &std::collections::HashSet::new(),
+    )
+}
+
+pub fn retention_clean_sessions_excluding(
+    session_db: &Path,
+    backup_dir: &Path,
+    max_age_days: i64,
+    dry_run: bool,
+    skip_ids: &std::collections::HashSet<String>,
+) -> Value {
+    let targets: Vec<(String, String)> = retention_find_old_sessions(session_db, max_age_days)
+        .into_iter()
+        .filter(|(id, _)| !skip_ids.contains(id))
+        .collect();
     if targets.is_empty() || dry_run {
         let preview: Vec<Value> = targets
             .iter()
@@ -448,22 +464,21 @@ pub fn retention_clean_sessions(
         for e in entries.flatten() {
             let p = e.path();
             let fname = e.file_name().to_string_lossy().to_string();
-            if p.is_file() && fname.starts_with("session.db-") {
-                if let Ok(meta) = e.metadata() {
-                    if let Ok(mod_time) = meta.modified() {
-                        if mod_time < cutoff && fs::remove_file(&p).is_ok() {
+            if p.is_file() && fname.starts_with("session.db-")
+                && let Ok(meta) = e.metadata()
+                    && let Ok(mod_time) = meta.modified()
+                        && mod_time < cutoff && fs::remove_file(&p).is_ok() {
                             stale_backups_removed += 1;
                         }
-                    }
-                }
-            }
         }
     }
 
+    let cleaned_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
     json!({
         "ok": true,
         "dry_run": false,
         "sessions": targets.len(),
+        "cleaned_ids": cleaned_ids,
         "deleted_items": deleted_items,
         "backup": backup_path.to_string_lossy(),
         "stale_backups_removed": stale_backups_removed
@@ -587,18 +602,22 @@ pub fn clean_old_images(
         let mut msgs = 0usize;
         let mut imgs = 0usize;
         let mut saved_total = 0i64;
-        for (id, new_json, removed_here, saved) in updates {
-            if wconn
-                .execute(
-                    "UPDATE session_items SET message_json = ?1 WHERE id = ?2",
-                    params![new_json, id],
-                )
-                .is_ok()
-            {
-                msgs += 1;
-                imgs += removed_here;
-                saved_total += saved;
+        {
+            let tx = wconn.transaction()?;
+            for (id, new_json, removed_here, saved) in updates {
+                if tx
+                    .execute(
+                        "UPDATE session_items SET message_json = ?1 WHERE id = ?2",
+                        params![new_json, id],
+                    )
+                    .is_ok()
+                {
+                    msgs += 1;
+                    imgs += removed_here;
+                    saved_total += saved;
+                }
             }
+            tx.commit()?;
         }
         if imgs > 0 {
             let _ = wconn.execute_batch("VACUUM;");

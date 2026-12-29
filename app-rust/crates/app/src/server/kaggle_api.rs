@@ -34,7 +34,111 @@ fn build_kaggle_cmd(root_dir: &Path, args: &[&str]) -> StdCommand {
     cmd
 }
 
-fn find_python_exe() -> String {
+pub(super) fn is_valid_kaggle_kimlik(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 128 || t.starts_with('-') || t.contains("..") {
+        return false;
+    }
+    let Some((owner, slug)) = t.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !slug.is_empty()
+        && !slug.contains('/')
+        && !owner.starts_with('-')
+        && !slug.starts_with('-')
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn run_cmd_with_timeout(
+    cmd: &mut StdCommand,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_t = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_t = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("komut {} sn zaman aşımına uğradı", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout = stdout_t.join().unwrap_or_default();
+    let stderr = stderr_t.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(super) fn atomic_write_json(path: &Path, serialized: &str) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static JSON_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("job.json");
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, serialized).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp, path).is_ok() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if path.exists() && fs::remove_file(path).is_ok() && fs::rename(&tmp, path).is_ok() {
+            return true;
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    false
+}
+
+fn find_python_exe(root_dir: &Path) -> String {
+    let venv_py = root_dir
+        .join("tools")
+        .join("kaggle-venv")
+        .join("Scripts")
+        .join("python.exe");
+    if venv_py.is_file() {
+        return venv_py.to_string_lossy().to_string();
+    }
     let local_py = r"C:\Users\serve\AppData\Local\Python\bin\python.exe";
     if Path::new(local_py).exists() {
         return local_py.to_string();
@@ -95,7 +199,7 @@ fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str
         }
         obj.insert("last_checked_at".to_string(), json!(now_unix_secs()));
         if let Ok(serialized) = serde_json::to_string(v) {
-            let _ = fs::write(path, serialized);
+            let _ = atomic_write_json(path, &serialized);
         }
     }
 }
@@ -156,9 +260,9 @@ pub(super) async fn api_kaggle_pending(
                     .get("last_checked_at")
                     .and_then(|x| x.as_f64())
                     .unwrap_or(0.0);
-                if live && !kimlik.is_empty() {
+                if live && is_valid_kaggle_kimlik(&kimlik) {
                     let mut cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
-                    if let Ok(out) = cmd.output() {
+                    if let Ok(out) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(25)) {
                         let txt = format!(
                             "{}{}",
                             String::from_utf8_lossy(&out.stdout),
@@ -226,16 +330,21 @@ pub(super) async fn api_kaggle_dismiss(
         )
             .into_response();
     }
-    let mut removed: Vec<String> = Vec::new();
-    for kind in targets {
-        if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
-            continue;
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed: Vec<String> = Vec::new();
+        for kind in targets {
+            if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
+                continue;
+            }
+            let path = pending_dir.join(format!("{kind}.json"));
+            if path.exists() && fs::remove_file(&path).is_ok() {
+                removed.push(kind);
+            }
         }
-        let path = pending_dir.join(format!("{kind}.json"));
-        if path.exists() && fs::remove_file(&path).is_ok() {
-            removed.push(kind);
-        }
-    }
+        removed
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "ok": true, "removed": removed })).into_response()
 }
 
@@ -293,9 +402,9 @@ pub(super) async fn api_kaggle_resume(
     let root_dir = state.paths.root.clone();
     let kind_owned = kind.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if !kimlik.is_empty() {
+        if is_valid_kaggle_kimlik(&kimlik) {
             let mut st_cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
-            if let Ok(out) = st_cmd.output() {
+            if let Ok(out) = run_cmd_with_timeout(&mut st_cmd, Duration::from_secs(25)) {
                 let txt = format!(
                     "{}{}",
                     String::from_utf8_lossy(&out.stdout),
@@ -311,14 +420,14 @@ pub(super) async fn api_kaggle_resume(
                 }
             }
         }
-        let mut cmd = StdCommand::new(find_python_exe());
+        let mut cmd = StdCommand::new(find_python_exe(&root_dir));
         cmd.arg("-I").arg(&uret_py).arg("devam").arg(&kind_owned);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        match cmd.output() {
+        match run_cmd_with_timeout(&mut cmd, Duration::from_secs(180)) {
             Ok(out) => {
                 if out.status.success() && pending_file.exists() {
                     let _ = fs::remove_file(&pending_file);
@@ -386,7 +495,7 @@ fn mark_job_notified(path: &Path, v: &mut Value) -> bool {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("notified_at".to_string(), json!(now_unix_secs()));
         if let Ok(serialized) = serde_json::to_string(v) {
-            return fs::write(path, serialized).is_ok();
+            return atomic_write_json(path, &serialized);
         }
     }
     false
@@ -475,8 +584,8 @@ where
             } else {
                 mark_job_notified(&path, &mut v)
             };
-            if persisted_once {
-                if let Some(sid) = sid_opt {
+            if persisted_once
+                && let Some(sid) = sid_opt {
                     let msg = if dl_ok {
                         format!(
                             "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nÇıktı açılışta otomatik olarak hedef klasöre indirildi:\n{dl_tail}"
@@ -488,18 +597,16 @@ where
                     };
                     by_session.entry(sid).or_default().push(msg);
                 }
-            }
         } else {
             // ERROR veya CANCELLED: kaydı sil (veya damgala), sohbete tek seferlik bilgi ver
             let persisted_once = fs::remove_file(&path).is_ok() || mark_job_notified(&path, &mut v);
-            if persisted_once {
-                if let Some(sid) = sid_opt {
+            if persisted_once
+                && let Some(sid) = sid_opt {
                     let msg = format!(
                         "[Kaggle GPU İşi Sonlandı] tür={kind}, kimlik={kimlik}, durum={status}"
                     );
                     by_session.entry(sid).or_default().push(msg);
                 }
-            }
         }
     }
 
@@ -575,6 +682,16 @@ where
     .await
     .unwrap_or_default();
 
+    let auth_token = {
+        let cfg = crate::v4::auth_mw::global_auth_config()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if cfg.enabled {
+            cfg.api_keys.iter().find(|k| !k.trim().is_empty()).cloned()
+        } else {
+            None
+        }
+    };
     let mut sent = 0usize;
     for (sid, msg) in notifications {
         let is_streaming_now = state
@@ -596,9 +713,19 @@ where
             "web_enabled": false,
             "reasoning_effort": "low"
         });
-        if let Ok(resp) = state.http.post(&url).json(&payload).send().await {
-            if resp.status().is_success() {
+        let mut req = state.http.post(&url).json(&payload);
+        if let Some(ref tok) = auth_token {
+            req = req.bearer_auth(tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
                 sent += 1;
+            }
+            Ok(resp) => {
+                eprintln!("[minus] kaggle bildirim HTTP {} ({sid})", resp.status());
+            }
+            Err(e) => {
+                eprintln!("[minus] kaggle bildirim hatası ({sid}): {e}");
             }
         }
     }
@@ -628,12 +755,16 @@ pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
                 .join("beceriler")
                 .join("uretim")
                 .join("uret.py");
+            let root_for_dl = root_dir.clone();
             let _ = dispatch_kaggle_startup_notifications_with(
                 st_tick,
                 Duration::from_secs(45),
                 move |kimlik| {
+                    if !is_valid_kaggle_kimlik(kimlik) {
+                        return "UNKNOWN".to_string();
+                    }
                     let mut cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", kimlik]);
-                    if let Ok(out) = cmd.output() {
+                    if let Ok(out) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(25)) {
                         let txt = format!(
                             "{}{}",
                             String::from_utf8_lossy(&out.stdout),
@@ -648,14 +779,14 @@ pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
                     if !uret_py.exists() {
                         return (false, "uret.py bulunamadı".to_string());
                     }
-                    let mut dl_cmd = StdCommand::new(find_python_exe());
+                    let mut dl_cmd = StdCommand::new(find_python_exe(&root_for_dl));
                     dl_cmd.arg("-I").arg(&uret_py).arg("devam").arg(kind);
                     #[cfg(windows)]
                     {
                         use std::os::windows::process::CommandExt;
                         dl_cmd.creation_flags(0x0800_0000);
                     }
-                    match dl_cmd.output() {
+                    match run_cmd_with_timeout(&mut dl_cmd, Duration::from_secs(180)) {
                         Ok(out) => {
                             let text = format!(
                                 "{}{}",

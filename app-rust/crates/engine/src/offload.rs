@@ -67,7 +67,13 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
     }
     .to_string();
 
-    let usable_vram = hw.vram_free_mib.saturating_sub(MIN_DRIVER_HEADROOM_MIB);
+    let mut notes = Vec::new();
+    let cpu_only = hw.vram_total_mib == 0;
+    let usable_vram = if cpu_only {
+        0
+    } else {
+        hw.vram_free_mib.saturating_sub(MIN_DRIVER_HEADROOM_MIB)
+    };
     let mtp = MtpConfig::detect_for_model(model_name, usable_vram.saturating_sub(model_size_mib));
     let vram_after_mtp = if mtp.enabled {
         usable_vram.saturating_sub(mtp.vram_overhead_mib)
@@ -75,17 +81,30 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
         usable_vram
     };
 
-    let mut notes = Vec::new();
-    let (cache_k, cache_v, ctx_size) = if vram_after_mtp >= model_size_mib + 6144 {
-        ("q8_0".into(), "q8_0".into(), 131_072)
+    let total_mem_mib = usable_vram.saturating_add(hw.ram_free_mib);
+    if total_mem_mib < model_size_mib {
+        notes.push(format!(
+            "Bellek uyarısı: toplam kullanılabilir VRAM+RAM ({total_mem_mib} MiB) model boyutundan ({model_size_mib} MiB) düşük; daha küçük quant (Q4_K_M/IQ4_XS) önerilir."
+        ));
+    }
+
+    let (cache_k, cache_v, ctx_size, n_gpu_layers, flash_attn) = if cpu_only {
+        notes.push("CPU-only mod: GPU VRAM yok, tüm katmanlar RAM/CPU üzerinde çalıştırılacak.".into());
+        ("q4_0".into(), "q4_0".into(), 16_384, "0".into(), false)
+    } else if vram_after_mtp >= model_size_mib + 6144 {
+        ("q8_0".into(), "q8_0".into(), 131_072, "999".into(), true)
     } else if vram_after_mtp >= model_size_mib + 2048 {
-        ("q4_0".into(), "q4_0".into(), 65_536)
+        ("q4_0".into(), "q4_0".into(), 65_536, "999".into(), true)
     } else {
         notes.push("VRAM sıkı: KV cache q4_0 + hibrit CPU/MoE offload önerilir.".into());
-        ("q4_0".into(), "q4_0".into(), 32_768)
+        let ngl = if vram_after_mtp >= model_size_mib + 1024 {
+            "999".into()
+        } else {
+            "auto".into()
+        };
+        ("q4_0".into(), "q4_0".into(), 32_768, ngl, true)
     };
 
-    let n_gpu_layers = if vram_after_mtp >= model_size_mib + 1024 { "999".into() } else { "auto".into() };
     let (temperature, top_p, top_k) = match family.as_str() {
         "qwen4" => (0.8, 0.95, 64),
         "gemma4" => (0.7, 0.95, 64),
@@ -100,14 +119,14 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
         ctx_size,
         cache_type_k: cache_k,
         cache_type_v: cache_v,
-        flash_attn: true,
+        flash_attn,
         batch_size: 512,
         ubatch_size: 512,
         threads,
         temperature,
         top_p,
         top_k,
-        driver_headroom_mib: MIN_DRIVER_HEADROOM_MIB,
+        driver_headroom_mib: if cpu_only { 0 } else { MIN_DRIVER_HEADROOM_MIB },
         mtp,
         notes,
     }

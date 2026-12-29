@@ -58,7 +58,6 @@ const MAX_TOK_PRESETS = ["2048", "4096", "8192", "12288", "16384", "32768"];
 const RESOURCE_PROFILES = [
   { value: "work", label: "Dengeli (work)" },
   { value: "performance", label: "Performans" },
-  { value: "eco", label: "Tasarruf" },
 ];
 
 const QWEN4_EFFORT_OPTIONS = [
@@ -100,21 +99,21 @@ const QWEN4_KV_TYPES = ["int8", "fp8", "k8v4", "q4_0", "fp16"];
 const GLIMMER_KV_TYPES = ["auto", "fp16", "q8_0", "q5_0", "q4_1", "nvfp4", "q4_0"];
 
 const KV_HINTS = {
-  int8: "Varsayılan · fp16 ile aynı kalite, hızlı prefill (~10.5 KB/tok)",
-  fp8: "NVIDIA CUDA öncelikli · int8 ile benzer bellek (~10.5 KB/tok)",
-  k8v4: "Hibrit INT8 K + 4-bit V · uzun bağlamda düşük VRAM (~8.2 KB/tok)",
-  q4_0: "En düşük VRAM · 256K–1M uzun bağlam için ideal (~5.8 KB/tok)",
-  fp16: "Tam 16-bit referans hassasiyet · en yüksek VRAM (~20.5 KB/tok)",
-  auto: "Motor donanıma göre en uygun KV formatını otomatik seçer",
-  q8_0: "8-bit yüksek hassasiyetli KV önbellek",
-  q5_0: "5-bit dengeli KV önbellek",
-  q4_1: "4-bit yüksek doğruluklu KV önbellek",
-  nvfp4: "NVIDIA Blackwell/Hopper FP4 donanım hızlandırmalı KV",
+  int8: "Varsayılan · en yüksek kaliteyle aynı, hızlı okuma (~10.5 KB/parça)",
+  fp8: "NVIDIA ekran kartları için · dengeli bellek (~10.5 KB/parça)",
+  k8v4: "Hibrit · uzun sohbetlerde daha az ekran kartı belleği (~8.2 KB/parça)",
+  q4_0: "En düşük bellek · çok uzun sohbetler için ideal (~5.8 KB/parça)",
+  fp16: "Tam 16-bit hassasiyet · en yüksek bellek kullanımı (~20.5 KB/parça)",
+  auto: "Motor donanıma göre en uygun formatı otomatik seçer",
+  q8_0: "8-bit yüksek hassasiyetli konuşma hafızası",
+  q5_0: "5-bit dengeli konuşma hafızası",
+  q4_1: "4-bit yüksek doğruluklu konuşma hafızası",
+  nvfp4: "Yeni nesil NVIDIA ekran kartları için hızlandırılmış hafıza",
 };
 
 const KV_RESIDENT_PRESETS = [
   { val: "0", label: "Kapalı" },
-  { val: "16384", label: "16K" },
+  { val: "20480", label: "20K" },
   { val: "32768", label: "32K" },
   { val: "49152", label: "48K" },
   { val: "65536", label: "64K" },
@@ -163,12 +162,12 @@ const SILENCE_PRESETS = [
   { val: "300", label: "300s" },
   { val: "600", label: "600s" },
 ];
-const PENALTY_LAST_N_PRESETS = ["0", "64", "128", "256", "512"];
+const PENALTY_LAST_N_PRESETS = ["64", "128", "256", "512"];
 
 const SAMPLING_PRESETS = [
-  { label: "Hassas · Kod", temp: "0.2", topP: "0.85", topK: "40", minP: "0.05", repPen: "1.0" },
-  { label: "Dengeli", temp: "0.7", topP: "0.95", topK: "64", minP: "0.0", repPen: "1.0" },
-  { label: "Yaratıcı", temp: "1.0", topP: "0.98", topK: "64", minP: "0.0", repPen: "1.05" },
+  { label: "Hassas · Kod", temp: "0.2", topP: "0.85", topK: "40", minP: "0.05", repPen: "1.0", presPen: "0.0", freqPen: "0.0", penaltyLastN: "64" },
+  { label: "Dengeli", temp: "0.7", topP: "0.95", topK: "64", minP: "0.0", repPen: "1.0", presPen: "0.0", freqPen: "0.0", penaltyLastN: "64" },
+  { label: "Yaratıcı", temp: "1.0", topP: "0.98", topK: "64", minP: "0.0", repPen: "1.05", presPen: "0.0", freqPen: "0.0", penaltyLastN: "64" },
 ];
 
 function fmtCtxShort(n) {
@@ -716,10 +715,22 @@ export default function ModelsTab({
   const isSelectedStarting = isModelStarting(activeStrataModel);
 
   const sc = activeStrataModel?.strata_config || null;
+  const yc = activeStrataModel?.yaml_config || null;
   const hasProfile = Boolean(activeStrataModel?.has_strata_config && sc);
   const isGlimmer = /glimmer/i.test(`${activeStrataModel?.id || ""} ${activeStrataModel?.name || ""} ${sc?.arch || ""}`);
+  const isQwen4 = !isGlimmer && /qwen4/i.test(`${activeStrataModel?.id || ""} ${activeStrataModel?.name || ""} ${sc?.arch || ""}`);
   const kvOptions = isGlimmer ? GLIMMER_KV_TYPES : QWEN4_KV_TYPES;
   const effortOptions = isGlimmer ? GLIMMER_EFFORT_OPTIONS : QWEN4_EFFORT_OPTIONS;
+
+  const compactionPct = useMemo(() => {
+    const raw = Number(modelForm.compaction_threshold ?? yc?.compaction_threshold ?? 0.95);
+    if (!Number.isFinite(raw) || raw <= 0) return 95;
+    const pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw);
+    return Math.min(98, Math.max(50, pct));
+  }, [modelForm.compaction_threshold, yc?.compaction_threshold]);
+  const tier1Pct = Math.max(50, compactionPct - 7);
+  const untouchedPct = Math.max(0, tier1Pct - 1);
+  const tier3Pct = Math.min(98, compactionPct + 3);
 
   useEffect(() => {
     setEditFilesOpen(false);
@@ -730,9 +741,14 @@ export default function ModelsTab({
   const isDirty = useMemo(() => {
     if (!sc) return false;
     const normEffort = (v) => (v === "none" ? "off" : v || "high");
+    const normProfile = (v) => (v === "performance" ? "performance" : "work");
     const samp = sc.sampling || {};
+    const savedMaxTokens = String(
+      yc?.max_tokens || activeStrataModel?.ini_config?.max_tokens || "12288"
+    );
     return (
       String(modelForm["ctx-size"] || "") !== String(sc.max_context || "") ||
+      String(modelForm.max_tokens || "12288") !== savedMaxTokens ||
       String(modelForm.strata_kv || "") !== String(sc.kv || "") ||
       Boolean(modelForm.strata_kv_grow) !== Boolean(sc.kv_grow) ||
       String(modelForm.strata_kv_resident || "0") !== String(sc.kv_resident || "0") ||
@@ -759,7 +775,7 @@ export default function ModelsTab({
       String(modelForm.strata_expert_cache || "") !== String(sc.expert_cache || "auto") ||
       String(modelForm.strata_vram_reserve || "") !== String(sc.vram_reserve_mib || "512") ||
       String(modelForm.strata_ram_keep_gib || "") !== String(sc.ram_keep_gib || "5") ||
-      String(modelForm.strata_resource_profile || "work") !== String(sc.resource_profile || "work") ||
+      normProfile(modelForm.strata_resource_profile) !== normProfile(sc.resource_profile) ||
       Boolean(modelForm.strata_vision) !== Boolean(sc.vision) ||
       normEffort(modelForm["reasoning-effort"]) !== normEffort(sc.effort) ||
       String(modelForm.strata_min_p ?? "0") !== String(samp.min_p ?? "0") ||
@@ -769,7 +785,7 @@ export default function ModelsTab({
       String(modelForm.strata_penalty_last_n ?? "64") !== String(samp.penalty_last_n ?? "64") ||
       String(modelForm.strata_seed ?? "") !== String(samp.seed ?? "")
     );
-  }, [modelForm, sc]);
+  }, [modelForm, sc, yc]);
 
   const tempVal = Math.min(2, Math.max(0, Number(modelForm.temp ?? 0.8) || 0));
   const topPVal = Math.min(1, Math.max(0.05, Number(modelForm["top-p"] ?? 0.95) || 0.95));
@@ -814,8 +830,20 @@ export default function ModelsTab({
       `--spec-min-p ${modelForm.strata_spec_min_p || "0.5"}`
     );
     if (modelForm.strata_vision) parts.push("--vision");
+    const existing = new Set(parts.map((x) => x.split(" ")[0]));
+    const ua = Array.isArray(sc?.user_args) ? sc.user_args : [];
+    for (let i = 0; i < ua.length; i += 1) {
+      const tok = String(ua[i] ?? "").trim();
+      if (!tok.startsWith("--")) continue;
+      const next = ua[i + 1] !== undefined && !String(ua[i + 1]).startsWith("--") ? String(ua[i + 1]) : null;
+      if (!existing.has(tok)) {
+        parts.push(next !== null ? `${tok} ${next}` : tok);
+        existing.add(tok);
+      }
+      if (next !== null) i += 1;
+    }
     return parts.join(" ");
-  }, [modelForm, strataPort]);
+  }, [modelForm, strataPort, sc]);
 
   const filteredStrataModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -1053,20 +1081,22 @@ export default function ModelsTab({
           {/* 3. CPU */}
           {(() => {
             const barColor = cpuPct >= 90 ? "bg-[var(--danger)]" : cpuPct >= 75 ? "bg-[var(--warning)]" : "bg-[var(--info)]";
+            const cpuTempC = cpu?.temp_c !== undefined && cpu?.temp_c !== null ? Math.round(cpu.temp_c) : null;
+            const cpuPowerW = cpu?.power_w !== undefined && cpu?.power_w !== null ? Math.round(cpu.power_w) : null;
             return (
               <div className="rounded-xl bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] px-3 py-2 flex flex-col gap-1.5 min-w-0">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
                     <Cpu className="w-3.5 h-3.5 text-[var(--info-text)] shrink-0" />
                     <span>CPU</span>
-                    {cpu?.temp_c !== undefined && cpu?.temp_c !== null && (
+                    {cpuTempC !== null && (
                       <span className="font-mono text-[10.5px] text-[var(--info-text)] whitespace-nowrap">
-                        {Math.round(cpu.temp_c)}°C
+                        {cpuTempC}°C
                       </span>
                     )}
-                    {cpu?.cores > 0 && (
-                      <span className="font-mono text-[10.5px] text-[var(--text-muted)] whitespace-nowrap">
-                        {cpu.cores}T
+                    {cpuPowerW !== null && (
+                      <span className="font-mono text-[10.5px] text-[var(--warning-text)] whitespace-nowrap">
+                        {cpuPowerW}W
                       </span>
                     )}
                   </span>
@@ -1615,8 +1645,8 @@ export default function ModelsTab({
                 {settingsTab === "general" && (
                   <>
                     <SettingRow
-                      title="Bağlam Penceresi (--max-context)"
-                      desc="Modelin tek oturumda bellekte tutabileceği maksimum token sayısı (8K–1M)."
+                      title="Hafıza Penceresi (Bağlam Uzunluğu)"
+                      desc="Modelin tek sohbette aynı anda aklında tutabileceği en fazla metin miktarı (8K–1M)."
                     >
                       <PillGroup
                         value={modelForm["ctx-size"] || "262144"}
@@ -1632,8 +1662,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Maksimum Yanıt (max_tokens)"
-                      desc="Tek bir asistan yanıtında üretilebilecek üst token sınırı."
+                      title="Maksimum Yanıt Uzunluğu"
+                      desc="Modelin tek bir cevapta yazabileceği en fazla kelime parçası (token) sayısı."
                     >
                       <PillGroup
                         value={modelForm.max_tokens || "12288"}
@@ -1649,8 +1679,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Çıktıyı Kalan Bağlama Sığdır (fit_max_tokens)"
-                      desc="Açıkken istenen max_tokens kalan bağlamı aşarsa otomatik kırpar; kapalıysa HTTP 400 döner."
+                      title="Yanıtı Kalan Alana Sığdır"
+                      desc="Açıkken istenen yanıt uzunluğu kalan hafızayı aşarsa otomatik kısaltılır; kapalıysa hata döner."
                     >
                       <ToggleSwitch
                         checked={Boolean(modelForm.strata_fit_max_tokens ?? true)}
@@ -1659,19 +1689,21 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Kaynak Profili (ui_resource_profile)"
-                      desc="Strata'nın VRAM, RAM ve sistem önceliği dengesi."
+                      title="Kaynak Kullanım Profili"
+                      desc={isQwen4
+                        ? "Çalışma önceliği (İş / Performans). Qwen4'te canlı bellek sınırlarını aşağıdaki Ekran Kartı ve RAM Güvenlik Payı belirler."
+                        : "Ekran kartı, RAM ve sistem önceliği arasındaki denge (İş / Performans)."}
                     >
                       <PillGroup
-                        value={modelForm.strata_resource_profile || "work"}
+                        value={modelForm.strata_resource_profile === "performance" ? "performance" : "work"}
                         onChange={(v) => setModelForm({ ...modelForm, strata_resource_profile: v })}
                         options={RESOURCE_PROFILES}
                       />
                     </SettingRow>
 
                     <SettingRow
-                      title="Düşünme & Muhakeme Eforu (effort)"
-                      desc="Kapalı doğrudan yanıt verir; Düşük / Yüksek / X-High adım adım derin akıl yürütme açar."
+                      title="Düşünme Düzeyi"
+                      desc="Kapalıyken doğrudan yanıt verir; Düşük / Yüksek / Çok Yüksek seçildiğinde adım adım düşünür."
                     >
                       <PillGroup
                         value={modelForm["reasoning-effort"] || "high"}
@@ -1681,8 +1713,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Düşünme Token Bütçesi (reasoning_budget_tokens)"
-                      desc="Her istekte düşünme bloğu için üst token sınırı (0 = sınırsız)."
+                      title="Düşünme Sınırı"
+                      desc="Her yanıtta modelin içinden düşünme bölümü için harcayabileceği üst sınır (0 = sınırsız)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_reasoning_budget_tokens || "0")}
@@ -1698,19 +1730,27 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Efor Konumu (effort_position)"
-                      desc="Sonda (end) seçildiğinde efor değişse bile sistem promptunun KV önbelleği bozulmaz."
+                      title="Düşünme Ayarının Konumu"
+                      desc={isQwen4
+                        ? "Qwen4 ailesinde bu ayar her zaman sistem yönergesinin başında tutulur."
+                        : "Sonda seçildiğinde düşünme düzeyi değişse bile sohbet başı önbelleği bozulmaz."}
                     >
-                      <PillGroup
-                        value={modelForm.strata_effort_position || "start"}
-                        onChange={(v) => setModelForm({ ...modelForm, strata_effort_position: v })}
-                        options={EFFORT_POS_OPTIONS}
-                      />
+                      {isQwen4 ? (
+                        <span className="px-2.5 py-1 rounded-lg text-[11.5px] font-mono bg-[var(--surface-2)] text-[var(--text-muted)] border border-[var(--border)]">
+                          Başta (Qwen4 sabit)
+                        </span>
+                      ) : (
+                        <PillGroup
+                          value={modelForm.strata_effort_position || "start"}
+                          onChange={(v) => setModelForm({ ...modelForm, strata_effort_position: v })}
+                          options={EFFORT_POS_OPTIONS}
+                        />
+                      )}
                     </SettingRow>
 
                     <SettingRow
-                      title="Anthropic Düşünme Davranışı (anthropic_thinking)"
-                      desc="/v1/messages isteklerinde düşünme belirtilmediğinde uygulanacak kural."
+                      title="Claude Uyumlu Düşünme Kuralı"
+                      desc="Dış uygulamalardan gelen Claude (/v1/messages) isteklerinde düşünme belirtilmediğinde uygulanacak ayar."
                     >
                       <PillGroup
                         value={modelForm.strata_anthropic_thinking || "model"}
@@ -1723,24 +1763,24 @@ export default function ModelsTab({
                       <div className="flex items-center justify-between text-[12.5px]">
                         <span className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
                           <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                          KV-Cache Dostu Bağlam Koruma Merdiveni
+                          Sohbet Hafızası Koruma Aşamaları
                         </span>
                         <span className="text-[11.5px] font-mono text-[var(--text-muted)]">
-                          0–87% Dokunulmaz
+                          0–{untouchedPct}% Dokunulmaz
                         </span>
                       </div>
                       <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono">
                         <div className="px-2.5 py-1.5 rounded-lg bg-[var(--success-soft)] text-[var(--success-text)]">
-                          0–87% Tam Önbellek
+                          0–{untouchedPct}% Tam Önbellek
                         </div>
                         <div className="px-2.5 py-1.5 rounded-lg bg-[var(--info-soft)] text-[var(--info-text)]">
-                          %88 Eski Araç Temizliği
+                          %{tier1Pct} Eski Araç Temizliği
                         </div>
                         <div className="px-2.5 py-1.5 rounded-lg bg-[var(--warning-soft)] text-[var(--warning-text)]">
-                          %95 Kalıcı Özet
+                          %{compactionPct} Kalıcı Özet
                         </div>
                         <div className="px-2.5 py-1.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger-text)]">
-                          %98 Acil Bariyer
+                          %{tier3Pct} Acil Bariyer
                         </div>
                       </div>
                     </div>
@@ -1750,8 +1790,8 @@ export default function ModelsTab({
                 {settingsTab === "memory" && (
                   <>
                     <SettingRow
-                      title="KV Cache Formatı (--kv)"
-                      desc={KV_HINTS[modelForm.strata_kv] || "Bağlam belleğinin nicemleme hassasiyeti."}
+                      title="Konuşma Hafızası Formatı"
+                      desc={KV_HINTS[modelForm.strata_kv] || "Sohbet geçmişinin bellekte tutulma hassasiyeti."}
                     >
                       <PillGroup
                         value={modelForm.strata_kv || "int8"}
@@ -1762,30 +1802,42 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Elastik KV Bellek (--kv-grow)"
-                      desc="Tüm bağlamı başlangıçta ayırmak yerine sohbet uzadıkça KV belleğini dinamik büyütür."
+                      title="Esnek Konuşma Hafızası"
+                      desc="Tüm hafızayı baştan ayırmak yerine sohbet uzadıkça bellek alanını kademeli büyütür (açılınca sabit pencere kapanır)."
                     >
                       <ToggleSwitch
                         checked={Boolean(modelForm.strata_kv_grow)}
-                        onChange={(v) => setModelForm({ ...modelForm, strata_kv_grow: v })}
+                        onChange={(v) =>
+                          setModelForm({
+                            ...modelForm,
+                            strata_kv_grow: v,
+                            ...(v ? { strata_kv_resident: "0" } : {}),
+                          })
+                        }
                       />
                     </SettingRow>
 
                     <SettingRow
-                      title="KV Resident Penceresi (--kv-resident)"
-                      desc="64K+ bağlamda VRAM'de sabit tutulacak dikkat penceresi; geri kalanı RAM'den akar."
+                      title="Sabit Ekran Kartı Penceresi"
+                      desc="Uzun sohbetlerde (64K+) ekran kartında sabit tutulacak bölüm (en az 20K); açılınca esnek hafıza kapanır."
                     >
                       <PillGroup
                         value={String(modelForm.strata_kv_resident || "0")}
-                        onChange={(v) => setModelForm({ ...modelForm, strata_kv_resident: v })}
+                        onChange={(v) =>
+                          setModelForm({
+                            ...modelForm,
+                            strata_kv_resident: v,
+                            ...(String(v) !== "0" ? { strata_kv_grow: false } : {}),
+                          })
+                        }
                         options={KV_RESIDENT_PRESETS}
                         mono
                       />
                     </SettingRow>
 
                     <SettingRow
-                      title="Prompt Cache Yayılımı (--prompt-cache-spread)"
-                      desc="Önbellek kontrol noktalarını sohbet boyunca yayar; ajan compaction sonrası yeniden okumayı hızlandırır."
+                      title="Hızlı Yeniden Okuma Noktaları"
+                      desc="Önbellek noktalarını sohbet boyunca yayar; özetleme sonrasında metnin tekrar okunmasını hızlandırır."
                     >
                       <ToggleSwitch
                         checked={Boolean(modelForm.strata_prompt_cache_spread)}
@@ -1794,8 +1846,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Elastik GPU Expert Cache (--vram-elastic)"
-                      desc="VRAM doluluk durumuna göre MoE uzman önbelleğini çalışma anında esnetir."
+                      title="Esnek Ekran Kartı Uzman Önbelleği"
+                      desc="Ekran kartı doluluk oranına göre modelin uzman belleğini çalışma sırasında otomatik ayarlar."
                     >
                       <ToggleSwitch
                         checked={Boolean(modelForm.strata_vram_elastic)}
@@ -1804,8 +1856,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Prefill Parça Boyutu (--prefill)"
-                      desc="Uzun bağlam okunurken tek adımda işlenen token bloğu (auto boş VRAM'e göre ayarlar)."
+                      title="İlk Okuma Parça Boyutu"
+                      desc="Uzun metinler okunurken tek adımda işlenen parça boyutu (auto boş belleğe göre belirler)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_prefill || "4096")}
@@ -1822,8 +1874,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Expert Cache (--expert-cache)"
-                      desc="MoE uzman katmanları için VRAM önbellek boyutu (önerilen: auto)."
+                      title="Uzman Önbelleği"
+                      desc="Ekran kartında tutulacak model uzman katmanı sayısı (önerilen: auto)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_expert_cache || "auto")}
@@ -1840,8 +1892,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="VRAM Rezerv (--vram-reserve-mib)"
-                      desc="Windows masaüstü ve tarayıcı için GPU belleğinde boş bırakılan güvenlik payı (MiB)."
+                      title="Ekran Kartı Güvenlik Payı"
+                      desc="Windows masaüstü ve tarayıcının akıcı çalışması için ekran kartında boş bırakılan bellek (MiB)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_vram_reserve || "512")}
@@ -1859,8 +1911,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="RAM Koruma (STRATA_RAM_KEEP_GIB)"
-                      desc="Windows'a ayrılan boş RAM (en düşük pozitif değer 1 GiB; 0 kapalı)."
+                      title="RAM Güvenlik Payı"
+                      desc="Windows için ayrılan boş sistem belleği (en az 1 GiB; 0 = kapalı)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_ram_keep_gib ?? "5")}
@@ -1992,8 +2044,8 @@ export default function ModelsTab({
                 {settingsTab === "serving" && (
                   <>
                     <SettingRow
-                      title="MTP Draft Katmanı & Drafter"
-                      desc="Çoklu token tahmini ile yazma hızını artırır; Kapalı mod ~1 GB VRAM boşaltır."
+                      title="Hızlı Yazım Katmanı (MTP)"
+                      desc="Birden fazla kelime parçasını aynı anda tahmin ederek yazmayı hızlandırır; Kapalı mod ~1 GB ekran kartı belleği açar."
                     >
                       <PillGroup
                         value={String(modelForm.strata_mtp_mode || "auto")}
@@ -2009,8 +2061,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Speculative Pencere (--spec) & Güven Eşiği (--spec-min-p)"
-                      desc="Adım başına tahmin token sayısı ve kabul olasılık eşiği (0.3–0.7)."
+                      title="Tahmin Adımı ve Güven Eşiği"
+                      desc="Her adımda kaç parça tahmin edileceği ve kabul edilecek en düşük güven oranı (0.3–0.7)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_spec ?? "3")}
@@ -2032,8 +2084,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="İstek Başına MTP (--batch-mtp)"
-                      desc="Eşzamanlı birden fazla istek geldiğinde her slot için draft katmanını etkinleştirir."
+                      title="Çoklu İstek İçin Hızlı Yazım"
+                      desc="Aynı anda birden fazla istek geldiğinde her biri için hızlı tahmin katmanını açar."
                     >
                       <ToggleSwitch
                         checked={Boolean(modelForm.strata_batch_mtp)}
@@ -2042,11 +2094,11 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Görsel İşleme (--vision)"
+                      title="Görsel Okuma Desteği"
                       desc={
                         sc?.has_vision_mmproj
-                          ? "mmproj hazır — ekran görüntüsü ve görselleri doğrudan modele iletir."
-                          : "Bu profilde mmproj tanımlı değil."
+                          ? "Görsel modülü hazır — ekran görüntülerini ve fotoğrafları doğrudan modele okutur."
+                          : "Bu profilde görsel modülü tanımlı değil."
                       }
                     >
                       <ToggleSwitch
@@ -2056,8 +2108,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Görsel Token Sınırları (vision_tokens / min)"
-                      desc="Bir görselin en fazla/en az kaç tokena dönüştürüleceği (yüksek = küçük yazıları daha iyi okur)."
+                      title="Görsel Detay Sınırı"
+                      desc="Bir görselin kaç bilgi parçasına dönüştürüleceği (yüksek değer = küçük yazıları daha net okur)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_vision_tokens || "1024")}
@@ -2065,7 +2117,7 @@ export default function ModelsTab({
                         options={VISION_TOK_PRESETS}
                         mono
                       />
-                      <span className="text-[11px] font-mono text-[var(--text-muted)]">min</span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">en az</span>
                       <PillGroup
                         value={String(modelForm.strata_vision_min_tokens || "0")}
                         onChange={(v) => setModelForm({ ...modelForm, strata_vision_min_tokens: v })}
@@ -2075,8 +2127,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Eşzamanlı İstek Slotu (parallel)"
-                      desc="Aynı anda çözümlenecek istek sayısı (1–8; fazla slot VRAM tüketir)."
+                      title="Aynı Anda İşlenen İstek Sayısı"
+                      desc="Eşzamanlı yanıtlanacak sohbet sayısı (1–8; yüksek sayı daha fazla bellek kullanır)."
                     >
                       <PillGroup
                         value={String(modelForm.strata_parallel || "1")}
@@ -2087,8 +2139,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="Boşta Kapatma (idle_unload_s) & İlk İstekte Yükle (lazy_load)"
-                      desc="Belirli süre istek gelmezse VRAM'i boşaltır; lazy_load ilk istekte modeli yükler."
+                      title="Boşta Kapatma ve İhtiyaçta Yükleme"
+                      desc="Belirli süre kullanılmazsa ekran kartı belleğini boşaltır; 'İhtiyaçta Yükle' açıkken model ilk soruda açılır."
                     >
                       <PillGroup
                         value={String(modelForm.strata_idle_unload_s || "0")}
@@ -2098,14 +2150,14 @@ export default function ModelsTab({
                       <ToggleSwitch
                         checked={Boolean(modelForm.strata_lazy_load)}
                         onChange={(v) => setModelForm({ ...modelForm, strata_lazy_load: v })}
-                        labelOn="Lazy Açık"
+                        labelOn="İhtiyaçta Yükle"
                         labelOff="Hemen Yükle"
                       />
                     </SettingRow>
 
                     <SettingRow
-                      title="Motor Zaman Aşımı (engine_silence_s) & API İzleme"
-                      desc="Motor sessiz kalırsa isteği sonlandırma süresi ve son 100 isteğin /api-monitor kaydı."
+                      title="Yanıt Zaman Aşımı ve İstek Kaydı"
+                      desc="Motor uzun süre sessiz kalırsa isteği durdurma süresi ve son 100 isteğin izleme günlüğüne kaydedilmesi."
                     >
                       <PillGroup
                         value={String(modelForm.strata_engine_silence_s || "300")}
@@ -2122,8 +2174,8 @@ export default function ModelsTab({
                     </SettingRow>
 
                     <SettingRow
-                      title="API Model Takma Adları (aliases)"
-                      desc="İstemcilerin kullanabileceği ek model adları (virgülle ayırın)."
+                      title="Alternatif Model Adları"
+                      desc="Dış programların bu modele bağlanırken kullanabileceği ek isimler (virgülle ayırın)."
                     >
                       <input
                         value={modelForm.strata_aliases || ""}
@@ -2154,6 +2206,9 @@ export default function ModelsTab({
                                 "top-k": pr.topK,
                                 strata_min_p: pr.minP,
                                 strata_repetition_penalty: pr.repPen,
+                                strata_presence_penalty: pr.presPen,
+                                strata_frequency_penalty: pr.freqPen,
+                                strata_penalty_last_n: pr.penaltyLastN,
                               })
                             }
                             className="h-8 px-3 rounded-xl text-[12px] font-medium border bg-[var(--bg-canvas)] border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-border)] transition cursor-pointer"
@@ -2164,7 +2219,7 @@ export default function ModelsTab({
                       </div>
                     </SettingRow>
 
-                    <SettingRow title="Temperature" desc="0 = deterministik (greedy); yüksek değerler daha yaratıcı yanıt verir.">
+                    <SettingRow title="Yaratıcılık (Sıcaklık)" desc="0 = en net ve tutarlı yanıt; yüksek değerler daha yaratıcı ve çeşitli yanıtlar üretir.">
                       <input
                         type="range"
                         min="0"
@@ -2179,7 +2234,7 @@ export default function ModelsTab({
                       </span>
                     </SettingRow>
 
-                    <SettingRow title="Top-P (Nucleus) & Min-P" desc="Olasılık eşiği filtreleri (min_p: en yüksek olasılığa göre dinamik alt sınır).">
+                    <SettingRow title="Kelime Seçim Eşiği (Top-P / Min-P)" desc="Düşük olasılıklı kelimeleri eleyerek yanıtların daha anlamlı kalmasını sağlar.">
                       <span className="text-[11px] font-mono text-[var(--text-muted)]">top_p</span>
                       <input
                         type="range"
@@ -2208,7 +2263,7 @@ export default function ModelsTab({
                       </span>
                     </SettingRow>
 
-                    <SettingRow title="Top-K (Strata sınırı: 1–64)" desc="Her adımda değerlendirilecek en olası token sayısı.">
+                    <SettingRow title="Aday Kelime Sayısı (Top-K · 1–64)" desc="Her adımda göz önünde bulundurulacak en olası kelime sayısı.">
                       <input
                         type="range"
                         min="1"
@@ -2223,8 +2278,8 @@ export default function ModelsTab({
                       </span>
                     </SettingRow>
 
-                    <SettingRow title="Tekrar Cezaları (repetition / presence / frequency)" desc="Döngü ve kelime tekrarını azaltan Strata örnekleme cezaları.">
-                      <span className="text-[11px] font-mono text-[var(--text-muted)]">rep</span>
+                    <SettingRow title="Tekrar Önleme Ayarları" desc="Modelin aynı cümle veya kelimeleri tekrar etmesini azaltır.">
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">tekrar</span>
                       <input
                         type="range"
                         min="0.8"
@@ -2235,7 +2290,7 @@ export default function ModelsTab({
                         className="w-20 accent-[var(--accent)] cursor-pointer"
                       />
                       <span className="w-9 text-right font-mono text-[12px]">{repPenVal.toFixed(2)}</span>
-                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">pres</span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">konu</span>
                       <input
                         type="range"
                         min="0"
@@ -2246,7 +2301,7 @@ export default function ModelsTab({
                         className="w-20 accent-[var(--accent)] cursor-pointer"
                       />
                       <span className="w-9 text-right font-mono text-[12px]">{presPenVal.toFixed(2)}</span>
-                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">freq</span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)] pl-2 border-l border-[var(--border-subtle)]">sıklık</span>
                       <input
                         type="range"
                         min="0"
@@ -2259,15 +2314,15 @@ export default function ModelsTab({
                       <span className="w-9 text-right font-mono text-[12px]">{freqPenVal.toFixed(2)}</span>
                     </SettingRow>
 
-                    <SettingRow title="Ceza Penceresi (penalty_last_n) & Tohum (seed)" desc="Tekrar cezasının bakacağı son token sayısı ve deterministik üretim için seed (boş = rastgele).">
+                    <SettingRow title="Tekrar Kontrol Penceresi ve Rastgelelik Tohumu" desc="Tekrar önlemenin bakacağı son parça sayısı (en az 64) ve aynı sonucu üretmek için sabit sayı (boş = rastgele).">
                       <PillGroup
-                        value={String(modelForm.strata_penalty_last_n || "64")}
+                        value={String(modelForm.strata_penalty_last_n === "0" ? "64" : modelForm.strata_penalty_last_n || "64")}
                         onChange={(v) => setModelForm({ ...modelForm, strata_penalty_last_n: v })}
                         options={PENALTY_LAST_N_PRESETS}
                         mono
                       />
                       <div className="inline-flex items-center gap-1.5 pl-2 border-l border-[var(--border-subtle)]">
-                        <span className="text-[11.5px] font-mono text-[var(--text-muted)]">seed</span>
+                        <span className="text-[11.5px] font-mono text-[var(--text-muted)]">tohum</span>
                         <input
                           value={modelForm.strata_seed || ""}
                           onChange={(e) => setModelForm({ ...modelForm, strata_seed: e.target.value })}
@@ -2419,8 +2474,8 @@ export default function ModelsTab({
                 )}
               </div>
 
-              {/* Yapışkan Alt Aksiyon Çubuğu (Değişiklik Takibi) */}
-              <div className="sticky bottom-0 z-10 px-5 h-14 rounded-b-2xl border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md flex items-center justify-between gap-3">
+              {/* Alt Aksiyon Çubuğu (Değişiklik Takibi) */}
+              <div className="px-5 h-14 rounded-b-2xl border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 flex items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   {isDirty ? (
                     <>

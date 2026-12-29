@@ -118,11 +118,10 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     let http_fut = async {
         if let Some(url) = models_url {
             let mut req = state.http.get(url).timeout(Duration::from_secs(2));
-            if strata_up {
-                if let Some(key) = minus_agent::get_strata_api_key() {
+            if strata_up
+                && let Some(key) = minus_agent::get_strata_api_key() {
                     req = req.bearer_auth(key);
                 }
-            }
             match req
                 .send()
                 .await
@@ -152,10 +151,18 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
         }
     };
     let (models_json, stats_res, strata_metrics) = tokio::join!(http_fut, stats_fut, strata_metrics_fut);
-    let (gpu, ram, cpu, disk) = stats_res.unwrap_or_else(|_| (None, None, None, None));
+    let (gpu, ram, cpu, disk) = stats_res.unwrap_or((None, None, None, None));
 
     let strata_managed = is_strata_managed_by_minus(&state);
     let strata_starting = strata_managed && !strata_up;
+    let llama_managed = state
+        .supervisor
+        .snapshot()
+        .iter()
+        .any(|m| m.name == "llama-server" && m.alive);
+    let llama_starting = llama_managed && !llama_up;
+    let llama_loading = llama_starting || (llama_up && models_json.is_null());
+    let strata_loading = strata_starting || (strata_up && strata_metrics.is_none());
     let strata_live_val = strata_metrics.as_ref().map(|m| {
         let live = m.get("live").unwrap_or(&Value::Null);
         let cf = compute_strata_context_fill(m);
@@ -165,7 +172,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             .and_then(|c| c.get("limit").or_else(|| c.get("max")).or_else(|| c.get("max_context")))
             .and_then(|v| v.as_u64())
             .filter(|&n| n > 0)
-            .or_else(|| if ctx > 0 { Some(ctx as u64) } else { None })
+            .or(if ctx > 0 { Some(ctx) } else { None })
             .unwrap_or(0);
         let pct = cf
             .as_ref()
@@ -226,6 +233,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             }
         });
     let active_ctx_disp = active_cloud.as_ref().map(|c| c.context_size).unwrap_or(ctx);
+    let model_loading = active_cloud.is_none() && (strata_loading || llama_loading);
 
     Json(json!({
         "ok": true,
@@ -238,10 +246,12 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             "disk": disk
         },
         "services": {
+            "model_loading": model_loading,
             "agent_api": { "running": agent_up || model_up || active_cloud.is_some(), "direct_rust": true, "external_running": agent_up, "port": state.paths.agent_api_port },
             "strata": {
                 "running": strata_up,
                 "starting": strata_starting,
+                "loading": strata_loading,
                 "ready": strata_up && strata_metrics.is_some(),
                 "port": state.paths.strata_port,
                 "managed_by_minus": strata_managed,
@@ -252,8 +262,8 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
                 "live": strata_live_val,
                 "log_tail": strata_log_tail
             },
-            "llama_server": { "running": model_up, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
-            "llama": { "running": llama_up, "port": state.paths.llama_port },
+            "llama_server": { "running": model_up, "loading": model_loading, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
+            "llama": { "running": llama_up, "starting": llama_starting, "loading": llama_loading, "port": state.paths.llama_port },
             "gemini_pool": { "running": gem_up, "port": state.paths.gemini_port },
             "gemini": { "running": gem_up, "port": state.paths.gemini_port }
         },
@@ -312,22 +322,20 @@ pub(super) fn parse_tail_llama_out_log(logs_dir: &Path) -> Value {
                 }
             }
         }
-        if write_tps == 0.0 && line.contains("eval time =") && !line.contains("prompt eval time =") {
-            if let Some(p) = line.rfind(',') {
+        if write_tps == 0.0 && line.contains("eval time =") && !line.contains("prompt eval time =")
+            && let Some(p) = line.rfind(',') {
                 let s = line[p + 1..].trim();
                 if let Some(tok) = s.split_whitespace().next() {
                     write_tps = tok.parse::<f64>().unwrap_or(0.0);
                 }
             }
-        }
-        if read_tps == 0.0 && line.contains("prompt eval time =") {
-            if let Some(p) = line.rfind(',') {
+        if read_tps == 0.0 && line.contains("prompt eval time =")
+            && let Some(p) = line.rfind(',') {
                 let s = line[p + 1..].trim();
                 if let Some(tok) = s.split_whitespace().next() {
                     read_tps = tok.parse::<f64>().unwrap_or(0.0);
                 }
             }
-        }
         if read_tps > 0.0 && write_tps > 0.0 {
             break;
         }
@@ -353,19 +361,17 @@ pub(super) fn find_llama_worker_port(logs_dir: &Path) -> Option<u16> {
     f.read_to_end(&mut buf).ok()?;
     let raw = String::from_utf8_lossy(&buf);
     for line in raw.lines().rev() {
-        if line.contains("spawning server instance") {
-            if let Some(pos) = line.rfind(" on port ") {
+        if line.contains("spawning server instance")
+            && let Some(pos) = line.rfind(" on port ") {
                 let port_str = line[pos + " on port ".len()..]
                     .split_whitespace()
                     .next()
                     .unwrap_or("");
-                if let Ok(port) = port_str.parse::<u16>() {
-                    if port > 0 {
+                if let Ok(port) = port_str.parse::<u16>()
+                    && port > 0 {
                         return Some(port);
                     }
-                }
             }
-        }
     }
     None
 }
@@ -375,13 +381,11 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
     use std::time::{Instant, SystemTime};
     static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(u16, String)>)>>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cell.lock() {
-        if let Some((ts, ref val)) = *guard {
-            if ts.elapsed() < Duration::from_secs(5) {
+    if let Ok(guard) = cell.lock()
+        && let Some((ts, ref val)) = *guard
+            && ts.elapsed() < Duration::from_secs(5) {
                 return val.clone();
             }
-        }
-    }
     let mut dated: Vec<(SystemTime, u16, String)> = Vec::new();
     // 1) Önce çalışan Strata sunucusunun aktif süreç dosyasından (procs/*.json, role=server) portu ve config yolunu oku.
     if let Ok(local_app) = env::var("LOCALAPPDATA") {
@@ -396,8 +400,8 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                if let Ok(raw) = fs::read_to_string(&path) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Ok(raw) = fs::read_to_string(&path)
+                    && let Ok(v) = serde_json::from_str::<Value>(&raw) {
                         if v.get("role").and_then(|x| x.as_str()) != Some("server") {
                             continue;
                         }
@@ -423,9 +427,9 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                             }
                             if proc_port > 0 {
                                 let mut key = String::new();
-                                if let Some(cp) = cfg_path {
-                                    if let Ok(cfg_raw) = fs::read_to_string(&cp) {
-                                        if let Ok(cfg_v) = serde_json::from_str::<Value>(&cfg_raw) {
+                                if let Some(cp) = cfg_path
+                                    && let Ok(cfg_raw) = fs::read_to_string(&cp)
+                                        && let Ok(cfg_v) = serde_json::from_str::<Value>(&cfg_raw) {
                                             key = cfg_v
                                                 .get("api_key")
                                                 .and_then(|x| x.as_str())
@@ -433,20 +437,16 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                                                 .trim()
                                                 .to_string();
                                         }
-                                    }
-                                }
-                                if key.is_empty() {
-                                    if let Some(gk) = minus_agent::get_strata_api_key() {
+                                if key.is_empty()
+                                    && let Some(gk) = minus_agent::get_strata_api_key() {
                                         key = gk;
                                     }
-                                }
                                 // Aktif süreç kaydını en öne almak için mtime + 60sn öncelik ver.
                                 let boosted = mtime + Duration::from_secs(60);
                                 dated.push((boosted, proc_port, key));
                             }
                         }
                     }
-                }
             }
         }
     }
@@ -463,8 +463,8 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                if let Ok(raw) = fs::read_to_string(&path) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Ok(raw) = fs::read_to_string(&path)
+                    && let Ok(v) = serde_json::from_str::<Value>(&raw) {
                         let p = v
                             .get("port")
                             .and_then(|x| x.as_u64())
@@ -480,7 +480,6 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                             dated.push((mtime, p, key));
                         }
                     }
-                }
             }
         }
     }
@@ -521,15 +520,12 @@ async fn fetch_strata_control_token(http: &Client, strata_port: u16, force_refre
     use std::sync::OnceLock;
     static TOKEN_CACHE: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
     let cell = TOKEN_CACHE.get_or_init(|| Mutex::new(None));
-    if !force_refresh {
-        if let Ok(guard) = cell.lock() {
-            if let Some((p, ref tok)) = *guard {
-                if p == strata_port && !tok.is_empty() {
+    if !force_refresh
+        && let Ok(guard) = cell.lock()
+            && let Some((p, ref tok)) = *guard
+                && p == strata_port && !tok.is_empty() {
                     return Some(tok.clone());
                 }
-            }
-        }
-    }
     let resp = http
         .get(format!("http://127.0.0.1:{strata_port}/"))
         .timeout(Duration::from_millis(400))
@@ -552,13 +548,11 @@ pub(super) async fn fetch_strata_loaded_ctx(http: &Client, strata_port: u16) -> 
     use std::time::Instant;
     static CTX_CACHE: OnceLock<Mutex<Option<(Instant, Option<u64>)>>> = OnceLock::new();
     let cell = CTX_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cell.lock() {
-        if let Some((ts, val)) = *guard {
-            if ts.elapsed() < Duration::from_secs(2) {
+    if let Ok(guard) = cell.lock()
+        && let Some((ts, val)) = *guard
+            && ts.elapsed() < Duration::from_secs(2) {
                 return val;
             }
-        }
-    }
     let mut req = http
         .get(format!("http://127.0.0.1:{strata_port}/v1/models"))
         .timeout(Duration::from_millis(600));
@@ -596,9 +590,9 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
     static MON_CACHE: OnceLock<Mutex<Option<(Instant, Option<Value>)>>> = OnceLock::new();
     let cell = MON_CACHE.get_or_init(|| Mutex::new(None));
 
-    if !bypass_cache {
-        if let Ok(guard) = cell.lock() {
-            if let Some((ts, ref cached_val)) = *guard {
+    if !bypass_cache
+        && let Ok(guard) = cell.lock()
+            && let Some((ts, ref cached_val)) = *guard {
                 let ttl = if cached_val.is_some() {
                     Duration::from_millis(200)
                 } else {
@@ -608,8 +602,6 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
                     return cached_val.clone();
                 }
             }
-        }
-    }
 
     for attempt in 0..2 {
         let Some(tok) = fetch_strata_control_token(http, strata_port, attempt == 1).await else {
@@ -624,14 +616,13 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
             .await;
         match resp {
             Ok(r) if r.status().is_success() => {
-                if let Ok(v) = r.json::<Value>().await {
-                    if v.get("phase").is_some() || v.get("requests").is_some() {
+                if let Ok(v) = r.json::<Value>().await
+                    && (v.get("phase").is_some() || v.get("requests").is_some()) {
                         if let Ok(mut guard) = cell.lock() {
                             *guard = Some((Instant::now(), Some(v.clone())));
                         }
                         return Some(v);
                     }
-                }
                 break;
             }
             Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
@@ -659,9 +650,9 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
     let cache = LAST_OK.get_or_init(|| Mutex::new(None));
     let resp_cache = RESP_CACHE.get_or_init(|| Mutex::new(None));
 
-    if !bypass_cache {
-        if let Ok(guard) = resp_cache.lock() {
-            if let Some((ts, ref cached_val)) = *guard {
+    if !bypass_cache
+        && let Ok(guard) = resp_cache.lock()
+            && let Some((ts, ref cached_val)) = *guard {
                 let ttl = if cached_val.is_some() {
                     Duration::from_millis(200)
                 } else {
@@ -671,15 +662,12 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
                     return cached_val.clone();
                 }
             }
-        }
-    }
 
     let mut candidates: Vec<(u16, String)> = Vec::with_capacity(8);
-    if let Ok(guard) = cache.lock() {
-        if let Some(ref prev) = *guard {
+    if let Ok(guard) = cache.lock()
+        && let Some(ref prev) = *guard {
             candidates.push(prev.clone());
         }
-    }
     for (inst_port, key) in load_strata_instances() {
         if candidates.iter().all(|(cp, ck)| *cp != inst_port || *ck != key) {
             candidates.push((inst_port, key));
@@ -708,10 +696,10 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
         if !key.is_empty() {
             req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
         }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if v.get("live").is_some() || v.get("totals").is_some() {
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+                && let Ok(v) = resp.json::<Value>().await
+                    && (v.get("live").is_some() || v.get("totals").is_some()) {
                         if let Ok(mut guard) = cache.lock() {
                             *guard = Some((p, key));
                         }
@@ -720,9 +708,6 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
                         }
                         return Some(v);
                     }
-                }
-            }
-        }
     }
     if let Ok(mut guard) = resp_cache.lock() {
         *guard = Some((Instant::now(), None));

@@ -68,12 +68,11 @@
         let norm = normalize_status(durum);
         let mut found = false;
         for item in &mut items {
-            if item.get("id").and_then(|v| v.as_str()) == Some(id) {
-                if let Some(obj) = item.as_object_mut() {
+            if item.get("id").and_then(|v| v.as_str()) == Some(id)
+                && let Some(obj) = item.as_object_mut() {
                     obj.insert("durum".to_string(), json!(norm));
                     found = true;
                 }
-            }
         }
         if found {
             save_todos(path, &items)?;

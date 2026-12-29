@@ -80,13 +80,17 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
       if (r.ok) {
         setEmbedCfg((prev) => ({
           ...prev,
+          provider: r.provider || prev.provider,
+          api_url: r.api_url ?? prev.api_url,
+          model: r.model || prev.model,
+          cf_model: r.cf_model || prev.cf_model,
           api_key: "",
           has_api_key: !!r.has_api_key,
           api_key_masked: r.api_key_masked || "",
           gemini_env_keys_count: r.gemini_env_keys_count ?? prev.gemini_env_keys_count,
           cloudflare_env_ready: r.cloudflare_env_ready ?? prev.cloudflare_env_ready,
         }));
-        toast?.(`Embedding modu kaydedildi: ${r.provider}`);
+        toast?.(`Anlam arama ayarı kaydedildi: ${r.provider}`);
         loadStats();
       } else {
         toast?.(r.error || "Kaydedilemedi", "err");
@@ -103,9 +107,32 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
     try {
       const r = await api("/api/rag/embed/test", { method: "POST" });
       setEmbedTest(r);
-      const gTxt = r.gemini?.ok ? `Gemini ${r.gemini.dim}d (${r.gemini.latency_ms}ms)` : "Gemini HATA";
-      const cTxt = r.cloudflare?.ok ? `Cloudflare ${r.cloudflare.dim}d (${r.cloudflare.latency_ms}ms)` : "Cloudflare HATA";
-      toast?.(`${gTxt} · ${cTxt}`, r.ok ? "ok" : "err");
+      if (r.configured_mode === "disabled") {
+        toast?.("Anlam arama kapalı (yalnızca kelime arama aktif)", "ok");
+      } else if (r.configured_mode === "cloud") {
+        const txt = r.custom?.ok
+          ? `Özel API: ${r.custom.dim}d (${r.custom.latency_ms}ms)`
+          : r.custom?.error || "Özel API HATA";
+        toast?.(txt, r.ok ? "ok" : "err");
+      } else if (r.configured_mode === "local") {
+        const txt = r.local?.ok
+          ? `Yerel Model: ${r.local.dim}d (${r.local.latency_ms}ms)`
+          : r.local?.error || "Yerel Model HATA";
+        toast?.(txt, r.ok ? "ok" : "err");
+      } else {
+        const parts = [];
+        if (r.gemini) {
+          parts.push(r.gemini.ok ? `Gemini ${r.gemini.dim}d (${r.gemini.latency_ms}ms)` : "Gemini HATA");
+        }
+        if (r.cloudflare) {
+          parts.push(
+            r.cloudflare.ok
+              ? `Cloudflare ${r.cloudflare.dim}d (${r.cloudflare.latency_ms}ms)`
+              : "Cloudflare HATA"
+          );
+        }
+        toast?.(parts.join(" · ") || (r.ok ? "Test başarılı" : "Test başarısız"), r.ok ? "ok" : "err");
+      }
     } catch (e) {
       toast?.(e.message, "err");
     } finally {
@@ -203,7 +230,11 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         body: JSON.stringify({ limit: 50 }),
       });
       setLastLog(JSON.stringify(r));
-      toast?.("Sohbet geçmişi RAG deposuna arşivlendi.");
+      if (r.ok === false) {
+        toast?.(r.error || "Sohbet arşivi başarısız", "err");
+      } else {
+        toast?.(`${r.sessions_indexed ?? 0} sohbet bilgi deposuna arşivlendi.`, "ok");
+      }
       loadStats();
     } catch (e) {
       toast?.(e.message, "err");
@@ -224,8 +255,8 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         r.ok === false
           ? r.error || "İşlem başarısız"
           : action === "start"
-          ? "Embedding sunucusu başlatıldı."
-          : "Embedding sunucusu durduruldu.",
+          ? "Anlam arama sunucusu başlatıldı."
+          : "Anlam arama sunucusu durduruldu.",
         r.ok === false ? "err" : "ok"
       );
       await loadStats();
@@ -257,7 +288,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         </Panel>
         <Panel className="p-4 flex items-center justify-between gap-3">
           <div>
-            <div className="text-[10.5px] text-[var(--text-muted)]">Toplam Parça (Chunk)</div>
+            <div className="text-[10.5px] text-[var(--text-muted)]">Toplam Metin Parçası</div>
             <div className="text-lg font-mono font-semibold tabular mt-0.5">
               {stats?.stats?.chunks ?? 0}
             </div>
@@ -279,17 +310,17 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
                 className="w-1.5 h-1.5"
               />
               {stats?.embed_server_running
-                ? `Yerel Embedding (:${stats?.embed_port || 18084})`
+                ? `Yerel Arama Motoru (:${stats?.embed_port || 18084})`
                 : ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
-                ? "Embedding Motoru"
-                : `Embedding Sunucusu (:${stats?.embed_port || 18084})`}
+                ? "Anlam Arama Motoru"
+                : `Arama Sunucusu (:${stats?.embed_port || 18084})`}
             </div>
             <div className="text-[11.5px] font-mono font-medium truncate mt-1" title={stats?.embed_model || ""}>
               {stats?.embed_server_running
                 ? embedName
                 : ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
                 ? "Bulut Aktif (Gemini/CF · 0 MB RAM)"
-                : "Kapalı (Hızlı FTS5/Hash)"}
+                : "Kapalı (Hızlı Kelime Arama)"}
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -298,7 +329,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
               variant={stats?.embed_server_running ? "danger" : "secondary"}
               disabled={busy.embed}
               onClick={toggleEmbedServer}
-              title={stats?.embed_server_running ? "Embedding sunucusunu durdur" : "Embedding sunucusunu başlat"}
+              title={stats?.embed_server_running ? "Arama sunucusunu durdur" : "Arama sunucusunu başlat"}
               className="!h-8 !rounded-xl"
             >
               {stats?.embed_server_running ? (
@@ -341,7 +372,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
                 <Search className="w-4 h-4 text-[var(--accent-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Hibrit Arama (Vektör + FTS5/BM25)
+                Karma Arama (Anlam + Kelime)
               </h3>
             </div>
             {searchMeta && (

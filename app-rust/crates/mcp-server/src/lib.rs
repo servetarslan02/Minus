@@ -28,14 +28,21 @@ const DESTRUCTIVE_PREFIXES: &[&str] = &[
     "send_", "create_", "delete_", "remove_", "write_", "update_", "exec_", "run_", "post_",
 ];
 
-/// Yıkıcı ön ekli araçlar `readOnly: true` olarak beyan edilse bile onay gerektirir.
+const DESTRUCTIVE_TOKENS: &[&str] = &[
+    "delete", "remove", "write", "exec", "run", "eval", "push", "drop", "click", "type", "kill", "shell", "send", "post",
+];
+
+/// Yıkıcı ön ekli veya yıkıcı fiil içeren araçlar `readOnly: true` olarak beyan edilse bile onay gerektirir.
 pub fn requires_user_approval(
     mode: McpPermissionMode,
     tool_name: &str,
     declared_read_only: bool,
 ) -> bool {
     let low = tool_name.to_ascii_lowercase();
-    let is_destructive = DESTRUCTIVE_PREFIXES.iter().any(|p| low.starts_with(p));
+    let is_destructive = DESTRUCTIVE_PREFIXES.iter().any(|p| low.starts_with(p))
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| DESTRUCTIVE_TOKENS.contains(&tok));
     match mode {
         McpPermissionMode::AlwaysAllow => false,
         McpPermissionMode::AlwaysAsk => true,
@@ -77,8 +84,23 @@ pub fn handle_mcp_jsonrpc(
     rag: &RagStore,
 ) -> Value {
     let data_dir = memory_db.parent().and_then(|p| p.parent()).unwrap_or(notes_dir);
-    let skills_dir = data_dir.join("skills");
+    let beceriler = data_dir.join("beceriler");
+    let skills_dir = if beceriler.is_dir() {
+        beceriler
+    } else {
+        data_dir.join("skills")
+    };
     handle_mcp_jsonrpc_full(req, data_dir, memory_db, notes_dir, &skills_dir, rag)
+}
+
+fn read_skill_md_bounded(dir: &Path) -> Result<String, String> {
+    const MAX_SKILL_MD_BYTES: u64 = 2 * 1024 * 1024;
+    let p = dir.join("SKILL.md");
+    let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_SKILL_MD_BYTES {
+        return Err("SKILL.md 2 MB sınırını aşıyor".to_string());
+    }
+    std::fs::read_to_string(&p).map_err(|e| e.to_string())
 }
 
 /// MCP 2026-07-28 tam özellikli JSON-RPC 2.0 işleyici (`tools`, `resources`, `prompts`, bi-temporal graph).
@@ -107,7 +129,7 @@ pub fn handle_mcp_jsonrpc_full(
                 }
             }
         }),
-        "ping" => json!({
+        "ping" | "notifications/initialized" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {}
@@ -150,7 +172,7 @@ pub fn handle_mcp_jsonrpc_full(
                 read_note(notes_dir, name).map_err(|e| e.to_string())
             } else if let Some(name) = uri.strip_prefix("jarvis://skills/") {
                 match minus_core::safe_resolve_under(skills_dir, name) {
-                    Some(dir) => std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string()),
+                    Some(dir) => read_skill_md_bounded(&dir),
                     None => Err("Geçersiz beceri URI".to_string()),
                 }
             } else {
@@ -207,7 +229,7 @@ pub fn handle_mcp_jsonrpc_full(
                     .map(|c| (format!("Şablon: {title}"), c))
             } else if let Some(sname) = name.strip_prefix("skill:") {
                 minus_core::safe_resolve_under(skills_dir, sname)
-                    .and_then(|dir| std::fs::read_to_string(dir.join("SKILL.md")).ok())
+                    .and_then(|dir| read_skill_md_bounded(&dir).ok())
                     .map(|c| (format!("Beceri: {sname}"), c))
             } else {
                 None

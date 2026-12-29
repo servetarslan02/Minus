@@ -42,6 +42,10 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
         .unwrap_or(0);
     #[cfg(windows)]
     let mut cached_cpu_temp: Option<f64> = query_cpu_temp_celsius();
+    #[cfg(windows)]
+    let mut emi_meter: Option<EmiCpuPowerMeter> = EmiCpuPowerMeter::open();
+    #[cfg(windows)]
+    let mut cached_cpu_power: Option<f64> = None;
     let mut tick: u64 = 0;
 
     loop {
@@ -50,11 +54,18 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
 
         #[cfg(windows)]
         let cpu_val = {
-            if tick % 2 == 0 {
-                if let Some(t) = query_cpu_temp_celsius() {
+            if tick.is_multiple_of(2)
+                && let Some(t) = query_cpu_temp_celsius() {
                     cached_cpu_temp = Some(t);
                 }
-            }
+            if let Some(meter) = emi_meter.as_mut() {
+                if let Some(w) = meter.sample_watts() {
+                    cached_cpu_power = Some(w);
+                }
+            } else if tick.is_multiple_of(2)
+                && let Some(w) = query_cpu_power_wmi() {
+                    cached_cpu_power = Some(w);
+                }
             let cur = read_system_times();
             let mut util_pct = 0.0f64;
             if let (Some(prev), Some(now)) = (prev_cpu_times, cur) {
@@ -78,6 +89,9 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
             if let Some(tc) = cached_cpu_temp {
                 obj["temp_c"] = json!((tc * 10.0).round() / 10.0);
             }
+            if let Some(pw) = cached_cpu_power {
+                obj["power_w"] = json!((pw * 10.0).round() / 10.0);
+            }
             Some(obj)
         };
         #[cfg(not(windows))]
@@ -85,7 +99,7 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
 
         let gpu_val = query_gpu_stats_live();
         let ram_val = query_system_ram_live();
-        let disk_val = if tick % 5 == 0 {
+        let disk_val = if tick.is_multiple_of(5) {
             query_disk_stats_live()
         } else {
             None
@@ -352,6 +366,325 @@ fn query_wmi_gpu_engine_util() -> Option<f64> {
 }
 
 #[cfg(windows)]
+struct EmiCpuPowerMeter {
+    handle: windows::Win32::Foundation::HANDLE,
+    channel_count: usize,
+    target_channel: usize,
+    channel_name: String,
+    prev: Option<(u64, u64)>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for EmiCpuPowerMeter {}
+
+#[cfg(windows)]
+impl Drop for EmiCpuPowerMeter {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl EmiCpuPowerMeter {
+    fn open() -> Option<Self> {
+        use std::ffi::c_void;
+        use windows::core::PCWSTR;
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{
+            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+            SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+            SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+        };
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Power::{
+            EMI_CHANNEL_V2, EMI_METADATA_SIZE, EMI_METADATA_V2, EMI_VERSION, EMI_VERSION_V1,
+            EMI_VERSION_V2, GUID_DEVICE_ENERGY_METER, IOCTL_EMI_GET_METADATA,
+            IOCTL_EMI_GET_METADATA_SIZE, IOCTL_EMI_GET_VERSION,
+        };
+
+        unsafe {
+            let hdev = SetupDiGetClassDevsW(
+                Some(&GUID_DEVICE_ENERGY_METER),
+                None,
+                None,
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+            .ok()?;
+            let mut best: Option<(i32, Self)> = None;
+            let mut idx = 0u32;
+            loop {
+                let mut iface_data = SP_DEVICE_INTERFACE_DATA {
+                    cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                    ..Default::default()
+                };
+                if SetupDiEnumDeviceInterfaces(
+                    hdev,
+                    None,
+                    &GUID_DEVICE_ENERGY_METER,
+                    idx,
+                    &mut iface_data,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                idx += 1;
+
+                let mut req_size = 0u32;
+                let _ = SetupDiGetDeviceInterfaceDetailW(
+                    hdev,
+                    &iface_data,
+                    None,
+                    0,
+                    Some(&mut req_size),
+                    None,
+                );
+                if req_size < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
+                    continue;
+                }
+                let mut detail_buf = vec![0u8; req_size as usize];
+                let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+                (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                if SetupDiGetDeviceInterfaceDetailW(
+                    hdev,
+                    &iface_data,
+                    Some(detail_ptr),
+                    req_size,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let path_ptr = std::ptr::addr_of!((*detail_ptr).DevicePath) as *const u16;
+                let handle_res = CreateFileW(
+                    PCWSTR(path_ptr),
+                    FILE_GENERIC_READ.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+                .or_else(|_| {
+                    CreateFileW(
+                        PCWSTR(path_ptr),
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                });
+                let Ok(handle) = handle_res else {
+                    #[cfg(test)]
+                    println!("EMI CreateFileW failed idx={}: {:?}", idx, handle_res.err());
+                    continue;
+                };
+
+                let mut ver = EMI_VERSION::default();
+                let mut bytes_ret = 0u32;
+                if DeviceIoControl(
+                    handle,
+                    IOCTL_EMI_GET_VERSION,
+                    None,
+                    0,
+                    Some(&mut ver as *mut _ as *mut c_void),
+                    std::mem::size_of::<EMI_VERSION>() as u32,
+                    Some(&mut bytes_ret),
+                    None,
+                )
+                .is_err()
+                {
+                    let _ = CloseHandle(handle);
+                    continue;
+                }
+
+                let mut meta_size = EMI_METADATA_SIZE::default();
+                if DeviceIoControl(
+                    handle,
+                    IOCTL_EMI_GET_METADATA_SIZE,
+                    None,
+                    0,
+                    Some(&mut meta_size as *mut _ as *mut c_void),
+                    std::mem::size_of::<EMI_METADATA_SIZE>() as u32,
+                    Some(&mut bytes_ret),
+                    None,
+                )
+                .is_err()
+                    || meta_size.MetadataSize == 0
+                {
+                    let _ = CloseHandle(handle);
+                    continue;
+                }
+
+                let mut meta_buf = vec![0u8; meta_size.MetadataSize as usize];
+                if DeviceIoControl(
+                    handle,
+                    IOCTL_EMI_GET_METADATA,
+                    None,
+                    0,
+                    Some(meta_buf.as_mut_ptr() as *mut c_void),
+                    meta_size.MetadataSize,
+                    Some(&mut bytes_ret),
+                    None,
+                )
+                .is_err()
+                {
+                    let _ = CloseHandle(handle);
+                    continue;
+                }
+
+                if ver.EmiVersion as u32 == EMI_VERSION_V2
+                    && meta_buf.len() >= std::mem::size_of::<EMI_METADATA_V2>()
+                {
+                    let meta = &*(meta_buf.as_ptr() as *const EMI_METADATA_V2);
+                    let ch_count = meta.ChannelCount as usize;
+                    let mut offset = std::mem::offset_of!(EMI_METADATA_V2, Channels);
+                    let mut picked: Option<(i32, usize, String)> = None;
+                    for ch_idx in 0..ch_count {
+                        if offset + std::mem::offset_of!(EMI_CHANNEL_V2, ChannelName) > meta_buf.len() {
+                            break;
+                        }
+                        let ch_ptr = meta_buf.as_ptr().add(offset) as *const EMI_CHANNEL_V2;
+                        let name_bytes = std::ptr::read_unaligned(std::ptr::addr_of!((*ch_ptr).ChannelNameSize)) as usize;
+                        let name_start = offset + std::mem::offset_of!(EMI_CHANNEL_V2, ChannelName);
+                        let name_end = (name_start + name_bytes).min(meta_buf.len());
+                        let mut u16s = Vec::with_capacity(name_bytes / 2);
+                        let mut p = name_start;
+                        while p + 1 < name_end {
+                            let w = u16::from_le_bytes([meta_buf[p], meta_buf[p + 1]]);
+                            if w == 0 {
+                                break;
+                            }
+                            u16s.push(w);
+                            p += 2;
+                        }
+                        let name = String::from_utf16_lossy(&u16s);
+                        let upper = name.to_uppercase();
+                        let score = if upper.contains("RAPL") && (upper.contains("PKG") || upper.contains("PACKAGE")) {
+                            100
+                        } else if upper.contains("PKG") || upper.contains("PACKAGE") {
+                            90
+                        } else if upper.contains("RAPL") && upper.contains("PP0") {
+                            70
+                        } else if upper.contains("CPU") || upper.contains("CORE") {
+                            60
+                        } else {
+                            10
+                        };
+                        if picked.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                            picked = Some((score, ch_idx, name));
+                        }
+                        offset = name_start + name_bytes;
+                    }
+                    if let Some((score, target_ch, ch_name)) = picked {
+                        let mut meter = Self {
+                            handle,
+                            channel_count: ch_count,
+                            target_channel: target_ch,
+                            channel_name: ch_name,
+                            prev: None,
+                        };
+                        let _ = meter.sample_watts();
+                        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                            best = Some((score, meter));
+                        }
+                        continue;
+                    }
+                } else if ver.EmiVersion as u32 == EMI_VERSION_V1 {
+                    let mut meter = Self {
+                        handle,
+                        channel_count: 1,
+                        target_channel: 0,
+                        channel_name: "EMI_V1".to_string(),
+                        prev: None,
+                    };
+                    let _ = meter.sample_watts();
+                    if best.as_ref().is_none_or(|(bs, _)| 5 > *bs) {
+                        best = Some((5, meter));
+                    }
+                    continue;
+                }
+                let _ = CloseHandle(handle);
+            }
+            let _ = SetupDiDestroyDeviceInfoList(hdev);
+            best.map(|(_, m)| m)
+        }
+    }
+
+    fn sample_watts(&mut self) -> Option<f64> {
+        use std::ffi::c_void;
+        use windows::Win32::System::IO::DeviceIoControl;
+        use windows::Win32::System::Power::{
+            EMI_CHANNEL_MEASUREMENT_DATA, IOCTL_EMI_GET_MEASUREMENT,
+        };
+
+        if self.channel_count == 0 || self.target_channel >= self.channel_count {
+            return None;
+        }
+        let mut data = vec![EMI_CHANNEL_MEASUREMENT_DATA::default(); self.channel_count];
+        let mut bytes_ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle,
+                IOCTL_EMI_GET_MEASUREMENT,
+                None,
+                0,
+                Some(data.as_mut_ptr() as *mut c_void),
+                (data.len() * std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>()) as u32,
+                Some(&mut bytes_ret),
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return None;
+        }
+        let cur = data[self.target_channel];
+        let prev = self.prev.replace((cur.AbsoluteEnergy, cur.AbsoluteTime))?;
+        if cur.AbsoluteTime <= prev.1 || cur.AbsoluteEnergy < prev.0 {
+            return None;
+        }
+        // AbsoluteEnergy: picowatt-hours (1 pWh = 3.6e-9 W*s), AbsoluteTime: 100ns ticks (1e-7 s)
+        // Watts = (dE * 3.6e-9) / (dT * 1e-7) = (dE * 0.036) / dT
+        let de = (cur.AbsoluteEnergy - prev.0) as f64;
+        let dt = (cur.AbsoluteTime - prev.1) as f64;
+        let watts = (de * 0.036) / dt;
+        if watts.is_finite() && (0.0..=500.0).contains(&watts) {
+            Some(watts)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_cpu_power_wmi() -> Option<f64> {
+    for ns in ["ROOT\\LibreHardwareMonitor", "ROOT\\OpenHardwareMonitor"] {
+        for q in [
+            "SELECT Value FROM Sensor WHERE SensorType='Power' AND Name LIKE '%Package%'",
+            "SELECT Value FROM Sensor WHERE SensorType='Power' AND Name LIKE '%CPU%'",
+        ] {
+            for raw in wmi_query_f64_values(ns, q, "Value") {
+                if raw.is_finite() && (0.1..=500.0).contains(&raw) {
+                    return Some(raw);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 fn query_cpu_temp_celsius() -> Option<f64> {
     // 1. Öncelik: Yönetici yetkisi gerektirmeyen Windows ThermalZoneInformation (Kelvin)
     if let Some(c) = query_cpu_temp_wmi(
@@ -359,6 +692,14 @@ fn query_cpu_temp_celsius() -> Option<f64> {
         "SELECT Temperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
         "Temperature",
         false,
+    ) {
+        return Some(c);
+    }
+    if let Some(c) = query_cpu_temp_wmi(
+        "ROOT\\CIMV2",
+        "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
+        "HighPrecisionTemperature",
+        true,
     ) {
         return Some(c);
     }
@@ -571,16 +912,14 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     let mut enc_util: u32 = 0;
     let mut dec_util: u32 = 0;
     let mut sampling_us: u32 = 0;
-    if let Some(f) = api.get_enc_util {
-        if unsafe { f(dev, &mut enc_util, &mut sampling_us) } != 0 {
+    if let Some(f) = api.get_enc_util
+        && unsafe { f(dev, &mut enc_util, &mut sampling_us) } != 0 {
             enc_util = 0;
         }
-    }
-    if let Some(f) = api.get_dec_util {
-        if unsafe { f(dev, &mut dec_util, &mut sampling_us) } != 0 {
+    if let Some(f) = api.get_dec_util
+        && unsafe { f(dev, &mut dec_util, &mut sampling_us) } != 0 {
             dec_util = 0;
         }
-    }
     // Görev Yöneticisi ile uyumlu: NVML (3D/CUDA/NVENC/NVDEC) + Windows WDDM GPU Engine sayacı
     let nvml_util = util.gpu.max(enc_util).max(dec_util).min(100) as f64;
     let overall_gpu_util = if nvml_util > 0.0 {
@@ -666,6 +1005,22 @@ mod tests {
         let cpu = query_cpu_stats_live_once();
         let ram = query_system_ram_live();
         let disk = query_disk_stats_live();
+        #[cfg(windows)]
+        {
+            if let Some(mut emi) = EmiCpuPowerMeter::open() {
+                println!(
+                    "EMI opened: channel='{}' ({}/{})",
+                    emi.channel_name, emi.target_channel, emi.channel_count
+                );
+                std::thread::sleep(Duration::from_millis(500));
+                let w1 = emi.sample_watts();
+                std::thread::sleep(Duration::from_millis(500));
+                let w2 = emi.sample_watts();
+                println!("EMI watts: sample1={:?}, sample2={:?}", w1, w2);
+            } else {
+                println!("EMI open() returned None");
+            }
+        }
         println!("GPU: {:?}", gpu);
         println!("CPU: {:?}", cpu);
         println!("RAM: {:?}", ram);

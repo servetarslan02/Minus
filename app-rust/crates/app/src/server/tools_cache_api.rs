@@ -49,32 +49,55 @@ pub(super) async fn api_tools_call(
         _ => 300.0,
     };
     let ym = format!("{}", now_ms() / 1000 / 86400 / 30);
-    if cacheable {
-        if let Some(hit_str) = tool_cache::get_cached(&cache_db, &cache_key, &tool_name, cache_ttl)
-            .or_else(|| {
-                if !query_str.is_empty() && matches!(canon_name, "web_search" | "find_tool" | "memory_graph_query") {
-                    tool_cache::get_semantic_cached(&cache_db, &tool_name, query_str, cache_ttl)
-                } else {
-                    None
-                }
-            })
-        {
-            if let Ok(hit_val) = serde_json::from_str::<Value>(&hit_str) {
-                let _ = audit_and_maintenance::append_audit_log(
-                    &state.paths.logs_dir,
-                    &ym,
-                    &json!({ "arac": tool_name, "ns": resolved_ns, "onbellek": true, "hata": false }),
-                );
-                return Json(json!({ "ok": true, "ns": resolved_ns, "name": tool_name, "cached": true, "result": hit_val })).into_response();
+    // `memory_graph_query` için `include_history` veya özel `limit` varsa semantik L2'yi devre dışı bırak
+    // (farklı parametrelerle yanlış önbellek isabetini önler).
+    let allow_semantic_l2 = !query_str.is_empty()
+        && match canon_name {
+            "web_search" | "find_tool" => true,
+            "memory_graph_query" => {
+                args.get("include_history").is_none()
+                    && args.get("gecmis_dahil").is_none()
+                    && args.get("limit").is_none()
             }
+            _ => false,
+        };
+    if cacheable {
+        let db_r = cache_db.clone();
+        let key_r = cache_key.clone();
+        let tn_r = tool_name.clone();
+        let ns_r = cache_ns.map(ToString::to_string);
+        let q_r = if allow_semantic_l2 { Some(query_str.to_string()) } else { None };
+        let hit_opt = tokio::task::spawn_blocking(move || {
+            tool_cache::lookup_cached(&db_r, &key_r, &tn_r, ns_r.as_deref(), q_r.as_deref(), cache_ttl)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(hit_str) = hit_opt
+            && let Ok(hit_val) = serde_json::from_str::<Value>(&hit_str)
+        {
+            let _ = audit_and_maintenance::append_audit_log(
+                &state.paths.logs_dir,
+                &ym,
+                &json!({ "arac": tool_name, "ns": resolved_ns, "onbellek": true, "hata": false }),
+            );
+            return Json(json!({ "ok": true, "ns": resolved_ns, "name": tool_name, "cached": true, "result": hit_val })).into_response();
         }
     }
     match dispatch_universal_tool(&state, &resolved_ns, &tool_name, &args).await {
         Ok(res) => {
-            if let Some(cns) = cache_ns {
-                if let Ok(res_str) = serde_json::to_string(&res) {
-                    let _ = tool_cache::put_cached(&cache_db, &cache_key, &tool_name, cns, query_str, &res_str);
-                }
+            if let Some(cns) = cache_ns
+                && let Ok(res_str) = serde_json::to_string(&res)
+            {
+                let db_w = cache_db.clone();
+                let key_w = cache_key.clone();
+                let tn_w = tool_name.clone();
+                let cns_w = cns.to_string();
+                let q_w = query_str.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = tool_cache::put_cached(&db_w, &key_w, &tn_w, &cns_w, &q_w, &res_str);
+                })
+                .await;
             }
             invalidate_agent_tool_cache_on_write(&state, &tool_name, &args);
             let _ = audit_and_maintenance::append_audit_log(
@@ -97,12 +120,18 @@ pub(super) async fn api_tools_call(
 
 pub(super) async fn api_tools_cache_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
     let db = tool_cache_db_path(&state);
-    Json(tool_cache::stats(&db))
+    let out = tokio::task::spawn_blocking(move || tool_cache::stats(&db))
+        .await
+        .unwrap_or_else(|_| json!({ "entries": 0, "hits": 0, "misses": 0, "hit_rate_pct": 0.0, "by_tool": [] }));
+    Json(out)
 }
 
 pub(super) async fn api_tools_cache_clear(State(state): State<Arc<AppState>>) -> Json<Value> {
     let db = tool_cache_db_path(&state);
-    match tool_cache::clear_all(&db) {
+    let res = tokio::task::spawn_blocking(move || tool_cache::clear_all(&db))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
         Ok(removed) => Json(json!({ "ok": true, "removed": removed })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
