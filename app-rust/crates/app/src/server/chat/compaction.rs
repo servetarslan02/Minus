@@ -344,8 +344,13 @@ impl CompactionInput<'_> {
     }
 
     async fn request_summary(&self, prefix: &[Value]) -> Result<String, String> {
-        let mut messages = self.summary_input(prefix).ok_or("mesajlar özet isteğine sığmıyor")?;
-        append_user_message_merged(&mut messages, SUMMARY_INSTRUCTION);
+        let messages = self.summary_input(prefix).ok_or("mesajlar özet isteğine sığmıyor")?;
+        self.ask(messages, SUMMARY_INSTRUCTION).await
+    }
+
+    /// Modele sohbetin istemiyle, araç çağırtmadan kısa bir metin yazdırır.
+    async fn ask(&self, mut messages: Vec<Value>, instruction: &str) -> Result<String, String> {
+        append_user_message_merged(&mut messages, instruction);
         let Backend { cloud_provider, base, request_model, .. } = self.backend;
         if cloud_provider.is_some() {
             messages = redact_messages_for_cloud(&messages);
@@ -371,8 +376,8 @@ impl CompactionInput<'_> {
                 Box::pin(response.bytes_stream())
             }
         };
-        let summary = split_thinking(&collect_text(stream).await?).1.trim().to_string();
-        if summary.is_empty() { Err("model boş özet döndürdü".into()) } else { Ok(summary) }
+        let answer = split_thinking(&collect_text(stream).await?).1.trim().to_string();
+        if answer.is_empty() { Err("model boş yanıt döndürdü".into()) } else { Ok(answer) }
     }
 
     /// `messages[..split]` bölümünü özetler. Kullanıcı durdurduysa `None` döner ve hiçbir şey değişmez.
@@ -584,3 +589,7 @@ pub(in crate::server) async fn compact_now(state: &Arc<AppState>, sid: &str) -> 
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "compaction_exam.rs"]
+mod exam;
