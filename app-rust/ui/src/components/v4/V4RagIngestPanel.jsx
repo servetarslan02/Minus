@@ -10,7 +10,7 @@ export default function V4RagIngestPanel({
   archiveSessions, lastLog, busy,
 }) {
   return (
-    <Panel className="lg:col-span-5 p-4 space-y-3.5">
+    <Panel className="@3xl:col-span-5 p-4 space-y-3.5">
       <div className="flex items-center justify-between gap-2 min-h-[32px]">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">

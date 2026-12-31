@@ -107,7 +107,7 @@ export default function AgentTab({
               <div className="font-mono text-[13px] font-semibold leading-tight truncate">
                 {meta.file}
               </div>
-              <div className="hidden sm:block text-[11px] text-[var(--text-muted)] leading-tight truncate mt-0.5">
+              <div className="hidden @md:block text-[11px] text-[var(--text-muted)] leading-tight truncate mt-0.5">
                 {meta.desc}
               </div>
             </div>

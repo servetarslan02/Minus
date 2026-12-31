@@ -36,8 +36,8 @@ export default function ChatTopBar({ ctx }) {
           )}
         </AnimatePresence>
 
-        <header className={`h-[46px] ${sbOpen ? "px-4" : "pl-3 pr-4"} flex items-center justify-between gap-3 shrink-0 z-20 glass-header`}>
-          <div className="flex items-center gap-1.5 min-w-0">
+        <header className={`@container h-[46px] ${sbOpen ? "px-4" : "pl-3 pr-4"} flex items-center justify-between gap-3 shrink-0 z-20 glass-header`}>
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {!sbOpen && (
               <>
                 <button
@@ -62,8 +62,8 @@ export default function ChatTopBar({ ctx }) {
 
             {/* Temiz Antigravity Başlık */}
             <div className="flex items-center gap-1.5 min-w-0 text-[13.5px] select-none">
-              <span className="text-[var(--text-muted)] font-medium shrink-0">Minus</span>
-              <span className="text-[var(--text-muted)]/50 shrink-0">/</span>
+              <span className="hidden @xl:inline text-[var(--text-muted)] font-medium shrink-0">Minus</span>
+              <span className="hidden @xl:inline text-[var(--text-muted)]/50 shrink-0">/</span>
               <span className="text-[var(--text-primary)] font-medium truncate max-w-[280px]">
                 {activeSession?.title || "Yeni Görüşme"}
               </span>
@@ -112,7 +112,7 @@ export default function ChatTopBar({ ctx }) {
                   }
                 }}
                 title="Aktif sohbetin çalışma (sandbox) klasörünü — yoksa tüm Çalışmalar klasörünü aç"
-                className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                className="hidden @3xl:inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
                 <FolderOpen className="w-3.5 h-3.5 opacity-80 shrink-0" />
                 <span>Çalışmalar</span>
@@ -138,16 +138,16 @@ export default function ChatTopBar({ ctx }) {
                 {autoSpeak ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               </button>
 
-              <span className="hidden sm:block w-px h-3.5 bg-[var(--border)] mx-0.5" />
+              <span className="hidden @md:block w-px h-3.5 bg-[var(--border)] mx-0.5" />
 
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
-                className="hidden sm:inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
                 title="Komut Paleti (Ctrl+P)"
               >
                 <Search className="w-3.5 h-3.5" />
-                <span className="font-mono text-[10px] opacity-80">Ctrl+P</span>
+                <span className="hidden @2xl:inline font-mono text-[10px] opacity-80">Ctrl+P</span>
               </button>
 
               <span className="w-px h-3.5 bg-[var(--border)] mx-0.5" />
@@ -178,7 +178,7 @@ export default function ChatTopBar({ ctx }) {
                 <button
                   type="button"
                   onClick={exportChatMarkdown}
-                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                  className="w-7 h-7 rounded-lg hidden @lg:flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
                   title="Sohbeti Markdown (.md) olarak dışa aktar"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -209,6 +209,7 @@ export default function ChatTopBar({ ctx }) {
                   setSvcPopOpen((v) => !v);
                   setModelPopOpen(false);
                 }}
+                title={!status ? "Kapalı" : !modelReady ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}
                 className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
                 <StatusDot
@@ -216,7 +217,7 @@ export default function ChatTopBar({ ctx }) {
                   pulse={Boolean(modelReady && streaming)}
                   className="w-1.5 h-1.5"
                 />
-                <span>{!status ? "Kapalı" : !modelReady ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}</span>
+                <span className="hidden @xl:inline">{!status ? "Kapalı" : !modelReady ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}</span>
               </button>
 
               <AnimatePresence>
@@ -291,7 +292,7 @@ export default function ChatTopBar({ ctx }) {
               title="Canlı Ajan Tarayıcısı (sağ bölünmüş ekran)"
             >
               <Monitor className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Tarayıcı</span>
+              <span className="hidden @xl:inline">Tarayıcı</span>
             </button>
           </div>
         </header>

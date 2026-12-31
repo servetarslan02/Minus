@@ -317,7 +317,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                 </div>
               </header>
 
-              <div className="flex-1 min-h-0 flex flex-col overflow-y-auto p-4">
+              <div className="@container flex-1 min-h-0 flex flex-col overflow-y-auto p-4">
                   {tab === "models" && (
                     <ModelsTab
                       status={status}

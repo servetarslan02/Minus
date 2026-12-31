@@ -331,7 +331,7 @@ export default function MemoryTab({
   return (
     <div className="h-full min-h-0 flex flex-col gap-3">
       {/* Metric Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
+      <div className="grid grid-cols-2 @3xl:grid-cols-4 gap-3 shrink-0">
         {kpis.map((k) => {
           const Icon = k.icon;
           return (
@@ -586,15 +586,15 @@ export default function MemoryTab({
           </div>
 
           {/* Content + Keywords + Submit */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+          <div className="grid grid-cols-1 @md:grid-cols-12 gap-2.5 items-center">
             <input
               value={newMem.content}
               onChange={(e) => setNewMem({ ...newMem, content: e.target.value })}
               onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }}
               placeholder="Minus'un kalıcı olarak hatırlamasını istediğin bilgiyi yaz…"
-              className="sm:col-span-7 ui-input !h-9 !rounded-xl text-xs"
+              className="@md:col-span-7 ui-input !h-9 !rounded-xl text-xs"
             />
-            <div className="sm:col-span-3 relative">
+            <div className="@md:col-span-3 relative">
               <Hash className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 value={newMem.keywords}
@@ -607,7 +607,7 @@ export default function MemoryTab({
             <Button
               size="sm"
               variant="primary"
-              className="sm:col-span-2 !h-9 !rounded-xl"
+              className="@md:col-span-2 !h-9 !rounded-xl"
               disabled={isBusy("addMem") || !newMem.content?.trim()}
               onClick={addMemory}
             >

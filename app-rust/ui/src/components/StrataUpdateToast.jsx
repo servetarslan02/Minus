@@ -49,6 +49,7 @@ export default function StrataUpdateToast({
   progress,
   onUpdate,
   onDismiss,
+  rightOffset = 0,
 }) {
   const show = Boolean(visible && updateInfo?.has_update);
   const updates = Array.isArray(updateInfo?.updates) ? updateInfo.updates : [];
@@ -78,7 +79,8 @@ export default function StrataUpdateToast({
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: -8, scale: 0.96 }}
           transition={SPRING_SNAPPY}
-          className="fixed top-14 right-5 z-[85] w-[364px] max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl shadow-[0_18px_48px_-14px_rgba(0,0,0,0.48),inset_0_1px_0_rgba(255,255,255,0.06)] overflow-hidden"
+          style={{ right: rightOffset + 20 }}
+          className="fixed top-14 z-[85] w-[364px] max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl shadow-[0_18px_48px_-14px_rgba(0,0,0,0.48),inset_0_1px_0_rgba(255,255,255,0.06)] overflow-hidden"
         >
           {/* Header */}
           <div className="px-4 py-3 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]">
@@ -192,7 +194,7 @@ export default function StrataUpdateToast({
               <div className="rounded-xl border border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/45 px-3 py-2 space-y-1.5">
                 <ul className="space-y-0.5 text-[11px] text-[var(--text-secondary)] leading-snug list-disc pl-3.5">
                   {notes.slice(0, 3).map((line, i) => (
-                    <li key={i}>{line}</li>
+                    <li key={i} className="[@media(max-height:640px)]:truncate">{line}</li>
                   ))}
                 </ul>
                 {isSafeHttpsUrl(updateInfo.release_url) && (

@@ -467,6 +467,7 @@ export default function AgentBrowserDrawer({
           animate={{ opacity: 1, x: 0 }}
           exit={{ opacity: 0, x: 24 }}
           transition={SPRING_SNAPPY}
+          onAnimationComplete={() => syncLayout(false)}
           style={{ width: `${width}px` }}
           className="relative h-screen shrink-0 flex flex-col bg-[var(--bg-sidebar)] pr-2 pb-2 z-20 select-none"
         >

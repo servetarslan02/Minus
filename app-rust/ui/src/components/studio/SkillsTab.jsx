@@ -88,9 +88,9 @@ export default function SkillsTab({
       />
 
       {/* Unified Framed Master-Detail Skill Studio */}
-      <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+      <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 @3xl:grid-cols-12">
         {/* Left Sidebar: Skill Catalog */}
-        <div className="lg:col-span-4 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
+        <div className="@3xl:col-span-4 min-h-0 border-b @3xl:border-b-0 @3xl:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
           <div className="h-[52px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 shrink-0">
             <SearchInput
               value={skillQ}
@@ -173,7 +173,7 @@ export default function SkillsTab({
         </div>
 
         {/* Right Pane: Skill Editor / Creator */}
-        <div className="lg:col-span-8 min-h-0 flex flex-col">
+        <div className="@3xl:col-span-8 min-h-0 flex flex-col">
           {creatingSkill ? (
             <>
               <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 shrink-0">
@@ -194,7 +194,7 @@ export default function SkillsTab({
                 </div>
               </div>
               <div className="p-4 space-y-3.5 flex-1 min-h-0 flex flex-col">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
+                <div className="grid grid-cols-1 @md:grid-cols-2 gap-3 shrink-0">
                   <div className="space-y-1">
                     <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
                       Beceri Kimliği

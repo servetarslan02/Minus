@@ -62,6 +62,18 @@ import { useChatStream } from "./hooks/useChatStream.js";
 import { useChatCommands } from "./hooks/useChatCommands.js";
 import { useAttachments } from "./hooks/useAttachments.js";
 import { useVoiceMic } from "./hooks/useVoiceMic.js";
+import { fitLayout } from "./utils/floatingDockLayout.js";
+
+function useViewportWidth() {
+  const [width, setWidth] = useState(() => window.innerWidth);
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return width;
+}
+
 export default function App() {
   const [theme, setTheme] = useState(() => {
     try {
@@ -70,7 +82,10 @@ export default function App() {
       return "dark";
     }
   });
-  const [sbOpen, setSbOpen] = useState(true);
+  const [sbWanted, setSbWanted] = useState(true);
+  // Kenar çubuğuna yer yokken açılırsa sohbetin üzerinde geçici durur.
+  const [sbPeek, setSbPeek] = useState(false);
+  const viewportW = useViewportWidth();
   const [status, setStatus] = useState(null);
   const [modelsData, setModelsData] = useState(null);
   const [sessions, setSessions] = useState([]);
@@ -443,6 +458,22 @@ export default function App() {
     setReviewInitialPath(null);
   }, [sessionId]);
   const [rightPaneWidth, setRightPaneWidth] = useState(520);
+  const [reviewWidth, setReviewWidth] = useState(0);
+  const layout = fitLayout({
+    viewportW,
+    sidebarOpen: sbWanted,
+    paneWidth: browserOpen ? rightPaneWidth : reviewOpen ? reviewWidth || 540 : 0,
+  });
+  const sbOpen = sbWanted && layout.sidebarFits;
+  const sidebarFits = layout.sidebarFits;
+  const setSbOpen = useCallback(
+    (open) => {
+      if (sidebarFits) setSbWanted(open);
+      else setSbPeek(open);
+    },
+    [sidebarFits]
+  );
+  useEffect(() => setSbPeek(false), [sidebarFits, sessionId]);
   const [atOpen, setAtOpen] = useState(false);
   const [atQuery, setAtQuery] = useState("");
   const [atFiles, setAtFiles] = useState([]);
@@ -1000,7 +1031,7 @@ export default function App() {
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort, fileRef,
     filteredCommands, greeting, input, inputRef, listening, liveMetrics, llamaUp, messages, modelLoading,
     modelPopOpen, modelPopRef, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
-    renameDraft, renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbSearch, sessionId,
+    renameDraft, renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId,
     sessions, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setBrowserOpen, setCmdOpen,
     setEditDraft, setInput, setModelPopOpen, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
     setSbSearch, setSlashIdx, setSlashOpen, setSvcPopOpen, setTheme, showScrollDown, slashIdx,
@@ -1013,7 +1044,7 @@ export default function App() {
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort,
     filteredCommands, greeting, input, listening, liveMetrics, llamaUp, messages, modelLoading,
     modelPopOpen, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
-    renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbSearch, sessionId, sessions,
+    renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions, setSbOpen,
     showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, streaming, svcPopOpen,
     theme, tokenMeta, visibleSessions,
   ]);
@@ -1058,7 +1089,7 @@ export default function App() {
           const files = Array.from(e.dataTransfer?.files || []);
           for (const f of files) attachAnyFile(f);
         }}
-        className="flex-1 flex flex-col min-w-0 h-screen relative"
+        className={`flex-1 flex-col min-w-0 h-screen relative ${layout.chatVisible ? "flex" : "hidden"}`}
       >
         <ChatTopBar ctx={ctx} />
         <LiveErrorBanner
@@ -1072,14 +1103,14 @@ export default function App() {
           const overviewVisible = overviewOpen && !rightDrawerOpen;
           return (
             <>
-              <div className={`flex-1 min-h-0 flex relative bg-[var(--bg-canvas)] rounded-[14px] border border-[var(--border-subtle)] mb-2 mr-2 ${sbOpen ? "" : "ml-2"} overflow-hidden`}>
+              <div className={`@container flex-1 min-h-0 flex relative bg-[var(--bg-canvas)] rounded-[14px] border border-[var(--border-subtle)] mb-2 mr-2 ${sbOpen ? "" : "ml-2"} overflow-hidden`}>
                 {/* Sol/Orta Sohbet Akışı + Mesaj Kutusu */}
-                <div className="flex-1 min-w-0 flex flex-col relative">
+                <div className="@container flex-1 min-w-0 flex flex-col relative">
                   <ChatOutline messages={messages} scrollRef={scrollRef} hidden={rightDrawerOpen} />
                   {/* ================= CHAT STREAM ================= */}
                   <div
                     ref={scrollRef}
-                    className="flex-1 overflow-y-auto pl-9 sm:pl-11 pr-4 sm:pr-6 pt-5 pb-10"
+                    className="flex-1 overflow-y-auto px-4 @2xl:pl-11 @2xl:pr-6 pt-5 pb-10"
                   >
                     <div
                       ref={chatContentRef}
@@ -1097,13 +1128,13 @@ export default function App() {
                   {/* ================= COMPOSER (Antigravity Command Surface) ================= */}
                   <ChatComposer
                     ctx={ctx}
-                    padClassName="pl-9 sm:pl-11 pr-4 sm:pr-6"
+                    padClassName="px-4 @2xl:pl-11 @2xl:pr-6"
                   />
                 </div>
 
                 {/* Sağ Genel Bakış Paneli (asla sohbetin üstüne binmez, başka sağ panel açılınca gizlenir) */}
                 {overviewVisible && (
-                  <div className="hidden lg:flex shrink-0 pt-3 pr-3 pb-3 items-start">
+                  <div className="hidden @min-[760px]:flex shrink-0 pt-3 pr-3 pb-3 items-start">
                     <OverviewPanel
                       hidden={rightDrawerOpen}
                       theme={theme}
@@ -1187,7 +1218,7 @@ export default function App() {
           <AgentBrowserDrawer
             open={browserOpen}
             obstructed={Boolean(studioOpen || cmdOpen || previewArtifact || confirmDialog || compareOpen)}
-            width={rightPaneWidth}
+            width={layout.paneWidth}
             onResize={setRightPaneWidth}
             refreshTick={browserRefreshTick}
             hasArtifact={Boolean(previewArtifact)}
@@ -1235,6 +1266,8 @@ export default function App() {
           onAcceptAll={onAcceptOrDismissDiff}
           totalMutations={fileSummary.totalMutations}
           signature={fileSummary.signature}
+          width={layout.paneWidth}
+          onWidthWanted={setReviewWidth}
           streaming={streaming}
           theme={theme}
           onClose={() => setReviewOpen(false)}
@@ -1257,7 +1290,8 @@ export default function App() {
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
       <StrataUpdateToast
         updateInfo={strataUpdate}
-        visible={strataUpdateVisible}
+        visible={strataUpdateVisible && (strataUpdateBusy || !studioOpen)}
+        rightOffset={layout.chatVisible ? layout.paneWidth : 0}
         busy={strataUpdateBusy}
         progress={strataUpdateProgress}
         onUpdate={() => runStrataUpdateAction("update")}

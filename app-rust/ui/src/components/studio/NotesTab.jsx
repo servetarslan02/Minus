@@ -128,9 +128,9 @@ export default function NotesTab({
   };
 
   return (
-    <div className="h-full min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+    <div className="h-full min-h-0 grid grid-cols-1 @3xl:grid-cols-12 gap-4 items-stretch">
       {/* Left Pane: Framed Markdown Notebook (Master-Detail) */}
-      <div className="lg:col-span-7 h-full min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden flex flex-col">
+      <div className="@3xl:col-span-7 h-full min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden flex flex-col">
         <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <NotebookPen className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
@@ -179,9 +179,9 @@ export default function NotesTab({
           </div>
         </div>
 
-        <div className="flex-1 grid grid-cols-1 md:grid-cols-12 min-h-0">
+        <div className="flex-1 grid grid-cols-1 @xl:grid-cols-12 min-h-0">
           {/* Note List Sidebar */}
-          <div className="md:col-span-5 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col min-h-0">
+          <div className="@xl:col-span-5 border-b @xl:border-b-0 @xl:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col min-h-0">
             <div className="h-[48px] px-3 border-b border-[var(--border-subtle)] flex items-center shrink-0">
               <SearchInput value={noteQ} onChange={setNoteQ} placeholder="Not ara…" className="w-full" />
             </div>
@@ -248,7 +248,7 @@ export default function NotesTab({
           </div>
 
           {/* Markdown Editor */}
-          <div className="md:col-span-7 flex flex-col min-h-0">
+          <div className="@xl:col-span-7 flex flex-col min-h-0">
             <div className="h-[48px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 bg-[var(--bg-surface)] shrink-0">
               <input
                 value={noteName}
@@ -291,7 +291,7 @@ export default function NotesTab({
       </div>
 
       {/* Right Pane: Framed Task Board */}
-      <div className="lg:col-span-5 h-full min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden flex flex-col">
+      <div className="@3xl:col-span-5 h-full min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden flex flex-col">
         <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <CheckSquare className="w-4 h-4 text-[var(--success-text)] shrink-0" />

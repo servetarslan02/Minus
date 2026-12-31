@@ -549,6 +549,8 @@ export default function ReviewPanel({
   onAcceptAll,
   totalMutations = 0,
   signature = "",
+  width,
+  onWidthWanted,
   streaming = false,
   theme = "dark",
   onClose,
@@ -557,6 +559,9 @@ export default function ReviewPanel({
   const isLight = theme === "light";
   const [drawerWidth, setDrawerWidth] = useState(() => loadSavedReviewWidth());
   const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    onWidthWanted(maximized ? Math.round(window.innerWidth * 0.72) : drawerWidth);
+  }, [drawerWidth, maximized, onWidthWanted]);
   const [resizing, setResizing] = useState(false);
   const resizeRef = useRef(null);
   const resizeCleanupRef = useRef(null);
@@ -731,7 +736,7 @@ export default function ReviewPanel({
     if (e.button !== 0 || maximized) return;
     e.preventDefault();
     resizeCleanupRef.current?.();
-    resizeRef.current = { startX: e.clientX, startWidth: drawerWidth };
+    resizeRef.current = { startX: e.clientX, startWidth: width };
     setResizing(true);
     const onMove = (ev) => {
       const r = resizeRef.current;
@@ -796,7 +801,7 @@ export default function ReviewPanel({
       data-testid="review-panel"
       aria-label="İnceleme Paneli"
       style={{
-        width: maximized ? "72vw" : `${drawerWidth}px`,
+        width: `${width}px`,
       }}
       className={`h-screen shrink-0 flex flex-col relative z-30 select-none ${panelBg}`}
     >

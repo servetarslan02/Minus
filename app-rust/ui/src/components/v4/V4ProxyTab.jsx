@@ -217,8 +217,8 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
       />
 
       {/* Row 2: Live API Monitor & Remote Access */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Panel className="lg:col-span-7 p-4 space-y-3.5">
+      <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
+        <Panel className="@3xl:col-span-7 p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
@@ -240,7 +240,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
             </Button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-2 @md:grid-cols-4 gap-2.5">
             <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
               <div className="text-[10.5px] text-[var(--text-muted)]">Kayıtlı Tur</div>
               <div className="text-sm font-mono font-semibold mt-0.5 tabular">{stats.total_turns ?? 0}</div>
@@ -314,7 +314,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
           )}
         </Panel>
 
-        <Panel className="lg:col-span-5 p-4 space-y-3.5">
+        <Panel className="@3xl:col-span-5 p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-[var(--warning-soft)] border border-[var(--warning-border)] flex items-center justify-center shrink-0">

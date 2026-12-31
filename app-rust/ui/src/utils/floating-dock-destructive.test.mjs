@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clampReviewPanelWidth, extractSessionFileChanges, resolveAcceptedMutationCount } from "./floatingDockLayout.js";
+import { clampReviewPanelWidth, fitLayout, extractSessionFileChanges, resolveAcceptedMutationCount } from "./floatingDockLayout.js";
 
 test("clampReviewPanelWidth enforces min/max bounds and survives corrupt values", () => {
   assert.equal(clampReviewPanelWidth(NaN, 1440), 440);
@@ -9,6 +9,22 @@ test("clampReviewPanelWidth enforces min/max bounds and survives corrupt values"
   assert.equal(clampReviewPanelWidth(9999, 1440), Math.round(1440 * 0.78));
   assert.equal(clampReviewPanelWidth(520, 1440), 520);
   assert.equal(clampReviewPanelWidth(600, 380), 320);
+});
+
+test("fitLayout never lets sidebar, chat and pane overlap at any window size", () => {
+  for (let viewportW = 320; viewportW <= 3000; viewportW += 7) {
+    for (const paneWidth of [0, 320, 520, 1100, 2500]) {
+      for (const sidebarOpen of [true, false]) {
+        const l = fitLayout({ viewportW, sidebarOpen, paneWidth });
+        const sidebar = sidebarOpen && l.sidebarFits ? 268 : 0;
+        const chat = viewportW - sidebar - l.paneWidth;
+        assert.ok(chat >= 0, `taşma: ${viewportW}/${paneWidth}`);
+        if (paneWidth && l.chatVisible) assert.ok(chat >= 400 && l.paneWidth >= 360, `dar: ${viewportW}/${paneWidth}`);
+      }
+    }
+  }
+  assert.deepEqual(fitLayout({ viewportW: 820, sidebarOpen: true, paneWidth: 520 }), { sidebarFits: false, chatVisible: true, paneWidth: 420 });
+  assert.deepEqual(fitLayout({ viewportW: 1920, sidebarOpen: true, paneWidth: 520 }), { sidebarFits: true, chatVisible: true, paneWidth: 520 });
 });
 
 test("extractSessionFileChanges updates live during streaming, survives corrupt args, and increments signature", () => {

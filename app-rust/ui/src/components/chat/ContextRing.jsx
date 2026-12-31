@@ -97,7 +97,7 @@ export default function ContextRing({
       ref={wrapRef}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      className="relative shrink-0 select-none"
+      className="@2xl:relative shrink-0 select-none"
     >
       {/* Yatay mini çok-renkli bağlam çubuğu tetikleyicisi */}
       <button
@@ -116,7 +116,7 @@ export default function ContextRing({
         className="h-8 px-2.5 rounded-lg border border-[var(--border)] hover:border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-hover)] flex items-center gap-2 transition cursor-pointer"
         aria-label={`Context %${pct}`}
       >
-        <div className="w-12 h-1.5 rounded-full bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] overflow-hidden flex">
+        <div className="hidden @lg:flex w-12 h-1.5 rounded-full bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] overflow-hidden">
           {activeCats.map((c) => {
             const w = Math.max(2, (c.tokens / activeLimit) * 100);
             return (
@@ -145,7 +145,7 @@ export default function ContextRing({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 4, scale: 0.96 }}
             transition={SPRING_SNAPPY}
-            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[312px] p-3.5 rounded-2xl z-50 space-y-3"
+            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[312px] max-w-full p-3.5 rounded-2xl z-50 space-y-3"
           >
             <div className="flex items-center justify-between gap-2">
               <div>

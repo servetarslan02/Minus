@@ -99,8 +99,8 @@ export default function V4RagEmbedConfigCard({
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-        <div className={isCloud ? "md:col-span-3" : "md:col-span-4"}>
+      <div className="grid grid-cols-1 @xl:grid-cols-12 gap-3">
+        <div className={isCloud ? "@xl:col-span-3" : "@xl:col-span-4"}>
           <FieldLabel>Sağlayıcı Modu</FieldLabel>
           <select
             value={embedCfg.provider}
@@ -117,7 +117,7 @@ export default function V4RagEmbedConfigCard({
         </div>
 
         {["auto", "gemini"].includes(embedCfg.provider) && (
-          <div className="md:col-span-4">
+          <div className="@xl:col-span-4">
             <FieldLabel>Gemini Modeli</FieldLabel>
             <input
               value={embedCfg.model}
@@ -129,7 +129,7 @@ export default function V4RagEmbedConfigCard({
         )}
 
         {["auto", "cloudflare"].includes(embedCfg.provider) && (
-          <div className="md:col-span-4">
+          <div className="@xl:col-span-4">
             <FieldLabel>Cloudflare Modeli</FieldLabel>
             <input
               value={embedCfg.cf_model}
@@ -142,7 +142,7 @@ export default function V4RagEmbedConfigCard({
 
         {isCloud && (
           <>
-            <div className="md:col-span-4">
+            <div className="@xl:col-span-4">
               <FieldLabel>API Endpoint URL</FieldLabel>
               <input
                 value={embedCfg.api_url}
@@ -151,7 +151,7 @@ export default function V4RagEmbedConfigCard({
                 className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
-            <div className="md:col-span-2">
+            <div className="@xl:col-span-2">
               <FieldLabel>Model</FieldLabel>
               <input
                 value={embedCfg.model}
@@ -160,7 +160,7 @@ export default function V4RagEmbedConfigCard({
                 className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
-            <div className="md:col-span-3">
+            <div className="@xl:col-span-3">
               <FieldLabel>
                 API Anahtarı {embedCfg.has_api_key ? `(${embedCfg.api_key_masked})` : ""}
               </FieldLabel>
@@ -172,7 +172,7 @@ export default function V4RagEmbedConfigCard({
                 className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
-            <div className="md:col-span-12 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div className="@xl:col-span-12 flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="text-[var(--text-muted)]">Hazır profiller:</span>
               {[
                 {

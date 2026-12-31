@@ -23,14 +23,14 @@ export default function ChatWelcome({ ctx }) {
               ) : null}
             </span>
           </div>
-          <h1 className="text-[24px] sm:text-[26px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] leading-snug mt-0.5">
+          <h1 className="text-[22px] @lg:text-[26px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] leading-snug mt-0.5">
             Bugün ne üzerinde çalışalım?
           </h1>
         </div>
       </div>
 
       {/* Minimal, şeffaf Antigravity tarzı hızlı eylem ızgarası */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full">
+      <div className="grid grid-cols-1 @lg:grid-cols-2 gap-2.5 w-full">
         {QUICK_PROMPTS.map((q) => {
           const Icon = q.icon;
           return (

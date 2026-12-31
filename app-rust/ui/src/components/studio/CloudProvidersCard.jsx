@@ -246,26 +246,26 @@ export default function CloudProvidersCard({ onActivated, toast }) {
       </div>
 
       {customOpen && (
-        <div className="p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
+        <div className="p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 grid grid-cols-1 @md:grid-cols-12 gap-2.5 items-center">
           <input
             value={customForm.id}
             onChange={(e) => setCustomForm({ ...customForm, id: e.target.value })}
             placeholder="ID (ör. openrouter)"
-            className="sm:col-span-2 ui-input !h-9 !rounded-xl text-xs font-mono"
+            className="@md:col-span-2 ui-input !h-9 !rounded-xl text-xs font-mono"
           />
           <input
             value={customForm.base_url}
             onChange={(e) => setCustomForm({ ...customForm, base_url: e.target.value })}
             placeholder="https://openrouter.ai/api/v1"
-            className="sm:col-span-4 ui-input !h-9 !rounded-xl text-xs font-mono"
+            className="@md:col-span-4 ui-input !h-9 !rounded-xl text-xs font-mono"
           />
           <input
             value={customForm.model}
             onChange={(e) => setCustomForm({ ...customForm, model: e.target.value })}
             placeholder="Model adı"
-            className="sm:col-span-3 ui-input !h-9 !rounded-xl text-xs font-mono"
+            className="@md:col-span-3 ui-input !h-9 !rounded-xl text-xs font-mono"
           />
-          <div className="sm:col-span-3 flex items-center gap-2">
+          <div className="@md:col-span-3 flex items-center gap-2">
             <input
               type="password"
               value={customForm.api_key}
@@ -286,7 +286,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
         </div>
       )}
 
-      <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="p-4 grid grid-cols-1 @xl:grid-cols-2 gap-4">
         {providers.map((p) => {
           const isAct = activeId === p.id;
           const tr = testResult[p.id];

@@ -38,7 +38,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
   };
   return (
     <>
-        <div className={`px-4 sm:px-6 pb-3.5 pt-2 shrink-0 composer-fade relative z-20 transition-[padding] duration-200 ${padClassName}`}>
+        <div className={`@container pb-3.5 pt-2 shrink-0 composer-fade relative z-20 transition-[padding] duration-200 ${padClassName}`}>
           <div className="max-w-[760px] mx-auto relative">
             <AnimatePresence>
               {showScrollDown && (
@@ -297,11 +297,11 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   }
                 }}
                 placeholder="İstediğinizi sorun, bahsetmek için @, işlemler için /"
-                className="w-full min-w-0 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none resize-none leading-relaxed min-h-[44px] max-h-[220px] px-4 pt-3.5 pb-2"
+                className="w-full min-w-0 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] placeholder:truncate outline-none resize-none leading-relaxed min-h-[44px] max-h-[220px] px-4 pt-3.5 pb-2"
               />
 
               <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-                <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
                   <div ref={plusMenuRef} className="relative">
                     <button
                       type="button"
@@ -409,7 +409,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                     }}
                   />
                   {/* Model Seçici (Mesaj Kutusunun İçinde — Antigravity Stili + Marka İkonları) */}
-                  <div ref={modelPopRef} className="relative min-w-0">
+                  <div ref={modelPopRef} className="@2xl:relative min-w-0">
                     <button
                       type="button"
                       data-testid="composer-model-btn"
@@ -419,18 +419,18 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         setPlusMenuOpen(false);
                         loadModels?.();
                       }}
-                      className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer min-w-0"
+                      className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer min-w-0 max-w-full"
                       title="Model seç veya değiştir"
                     >
                       <ModelBrandIcon name={activeModel} size={15} />
-                      <span className="truncate max-w-[170px] sm:max-w-[210px]">{activeModel}</span>
+                      <span className="truncate max-w-[210px]">{activeModel}</span>
                       <ChevronDown className="w-3.5 h-3.5 opacity-65 shrink-0" />
                     </button>
 
                     {modelPopOpen && (
                       <div
                         data-testid="composer-model-popover"
-                        className="glass-panel absolute bottom-10 left-0 w-[348px] max-w-[calc(100vw-32px)] max-h-[420px] overflow-y-auto rounded-[14px] p-1.5 z-50"
+                        className="glass-panel absolute bottom-full mb-2 left-0 w-[348px] max-w-full @2xl:max-w-none max-h-[420px] overflow-y-auto rounded-[14px] p-1.5 z-50"
                       >
                         <div className="px-2.5 py-1.5 text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
                           HuggingFace Hub LLM Modelleri
@@ -497,7 +497,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <EffortToggle
                     value={effort}
                     onChange={setEffort}

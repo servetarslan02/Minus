@@ -281,6 +281,40 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
   return next;
 }
 
+/** Kartın başlattığı işin güncel durumu. İş numaraları Minus açılınca baştan başlar; bu yüzden süreç numarası da tutmalı. */
+export function liveJobOf(block, jobsById) {
+  const job = block.bgJobId && !/^(stop|view|list)_/.test(block.name || "") ? jobsById.get(block.bgJobId) : null;
+  const pid = String(block.result || "").match(/"pid"\s*:\s*(\d+)|PID: (\d+)/);
+  return job && pid && Number(pid[1] || pid[2]) === job.pid ? job : null;
+}
+
+const JOB_STATES = { running: "Çalışıyor", done: "Bitti", failed: "Hata verdi", killed: "Durduruldu" };
+
+/** Arka plan araçlarının JSON sonucunu okunur metne çevirir; başka bir metni olduğu gibi bırakır. */
+export function backgroundJobText(name, result) {
+  if (!/_background_jobs?$/.test(name || "")) return result;
+  let data;
+  try {
+    data = JSON.parse(result);
+  } catch {
+    return result;
+  }
+  if (data?.error) return String(data.error);
+  const line = (job, withCommand) =>
+    [
+      JOB_STATES[job.status] || job.status,
+      job.job_id,
+      `PID ${job.pid}`,
+      job.exit_code != null && `çıkış kodu ${job.exit_code}`,
+      withCommand && job.command,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  if (Array.isArray(data?.jobs)) return data.jobs.map((job) => line(job, true)).join("\n") || "Arka plan işi yok";
+  if (!data?.job_id) return result;
+  return [line(data, false), name === "run_background_job" && data.cwd && `Klasör: ${data.cwd}`, data.output].filter(Boolean).join("\n");
+}
+
 export function localDateStr(date = new Date()) {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");

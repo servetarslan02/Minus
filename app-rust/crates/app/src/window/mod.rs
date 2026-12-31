@@ -202,6 +202,15 @@ fn bring_window_to_front(window: &tao::window::Window, webview: &wry::WebView) {
     let _ = webview.focus();
 }
 
+/// Dışarıdan gelen kapatma isteği (`taskkill`, kurulum programı) tao'nun gizli ileti penceresini de kapatır; döngü o
+/// zaman hiç çıkmaz ve süreç arkada asılı kalır. Kapanış bittiği hâlde döngü sürüyorsa süreci bitirir.
+fn exit_if_loop_stalls() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::exit(0);
+    });
+}
+
 pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = tao::event_loop::EventLoopBuilder::<WindowCmd>::with_user_event().build();
     if let Ok(mut g) = window_proxy_store().lock() {
@@ -300,6 +309,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                 // Süreçler kapanırken donmuş bir pencere görünmesin.
                 window.set_visible(false);
                 crate::server::shutdown_all_processes();
+                exit_if_loop_stalls();
                 *control_flow = tao::event_loop::ControlFlow::Exit;
             }
             tao::event::Event::LoopDestroyed => {

@@ -261,8 +261,8 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   return (
     <div className="space-y-4">
       {/* Row 1: Scheduled Tasks + Prompt Queue */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Panel className="lg:col-span-7 p-4 space-y-3.5">
+      <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
+        <Panel className="@3xl:col-span-7 p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
@@ -283,23 +283,23 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
             </Button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <div className="grid grid-cols-1 @md:grid-cols-12 gap-2.5">
             <input
               value={taskForm.name}
               onChange={(e) => setTaskForm({ ...taskForm, name: e.target.value })}
               placeholder="Görev adı (ör. Sabah özeti)"
-              className="sm:col-span-5 ui-input !h-9 !rounded-xl text-xs"
+              className="@md:col-span-5 ui-input !h-9 !rounded-xl text-xs"
             />
             <input
               value={taskForm.schedule}
               onChange={(e) => setTaskForm({ ...taskForm, schedule: e.target.value })}
               placeholder="Zamanlama (0 9 * * *)"
-              className="sm:col-span-4 ui-input !h-9 !rounded-xl font-mono text-xs"
+              className="@md:col-span-4 ui-input !h-9 !rounded-xl font-mono text-xs"
             />
             <select
               value={taskForm.action_kind}
               onChange={(e) => setTaskForm({ ...taskForm, action_kind: e.target.value })}
-              className="sm:col-span-3 ui-input !h-9 !rounded-xl text-xs"
+              className="@md:col-span-3 ui-input !h-9 !rounded-xl text-xs"
             >
               <option value="prompt">Komut Çalıştır</option>
               <option value="rag_sync">Bilgi Deposu Eşitle</option>
@@ -396,7 +396,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
           </div>
         </Panel>
 
-        <Panel className="lg:col-span-5 p-4 space-y-3.5">
+        <Panel className="@3xl:col-span-5 p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
@@ -494,7 +494,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
       </div>
 
       {/* Row 2: Read-Only Git + MCP Quick Import */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-4">
         <Panel className="p-4 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">

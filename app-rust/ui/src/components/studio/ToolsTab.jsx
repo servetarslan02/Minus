@@ -151,9 +151,9 @@ export default function ToolsTab({
           )}
 
           {/* Unified Framed Master-Detail Tool Workbench */}
-          <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+          <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 @3xl:grid-cols-12">
             {/* Left List Pane with Aligned 52px Search Header */}
-            <div className="lg:col-span-5 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
+            <div className="@3xl:col-span-5 min-h-0 border-b @3xl:border-b-0 @3xl:border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40 flex flex-col">
               <div className="h-[52px] px-3.5 border-b border-[var(--border-subtle)] flex items-center gap-2 shrink-0">
                 <SearchInput
                   value={toolsQ}
@@ -242,7 +242,7 @@ export default function ToolsTab({
             </div>
 
             {/* Right Playground */}
-            <div className="lg:col-span-7 min-h-0 flex flex-col">
+            <div className="@3xl:col-span-7 min-h-0 flex flex-col">
               {selectedTool ? (
                 <>
                   <div className="min-h-[52px] px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex items-center justify-between gap-3 shrink-0">

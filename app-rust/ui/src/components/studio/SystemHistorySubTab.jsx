@@ -70,7 +70,7 @@ export default function SystemHistorySubTab({
               </Button>
             </div>
           </div>
-          <div className="p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div className="p-4 grid grid-cols-2 @md:grid-cols-4 gap-3 text-xs">
             <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3.5 py-2.5">
               <div className="text-[10.5px] text-[var(--text-muted)]">Aktif Kayıt</div>
               <div className="text-base font-bold tabular text-[var(--text-primary)] mt-0.5">

@@ -28,7 +28,7 @@ export default function V4AudioPipelineCard({
         </Button>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+      <div className="grid grid-cols-1 @xl:grid-cols-2 gap-3.5">
         {[
           { id: "whisper", label: "Whisper STT", port: audioStatus.whisper_port || 18082, up: audioStatus.whisper_running },
           { id: "tts", label: "Audio.cpp TTS", port: audioStatus.tts_port || 18083, up: audioStatus.tts_running },

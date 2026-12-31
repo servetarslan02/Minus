@@ -112,8 +112,8 @@ export default function ToolsMcpSubTab({
           </div>
         </div>
 
-        <div className="p-4 grid grid-cols-1 sm:grid-cols-12 gap-3">
-          <div className="sm:col-span-3 space-y-1.5">
+        <div className="p-4 grid grid-cols-1 @md:grid-cols-12 gap-3">
+          <div className="@md:col-span-3 space-y-1.5">
             <span className="text-[10.5px] font-medium text-[var(--text-muted)]">Sunucu Adı</span>
             <input
               value={mcpForm.name}
@@ -124,7 +124,7 @@ export default function ToolsMcpSubTab({
           </div>
           {mcpTransport === "stdio" ? (
             <>
-              <div className="sm:col-span-3 space-y-1.5">
+              <div className="@md:col-span-3 space-y-1.5">
                 <span className="text-[10.5px] font-medium text-[var(--text-muted)]">Komut</span>
                 <input
                   value={mcpForm.command}
@@ -133,7 +133,7 @@ export default function ToolsMcpSubTab({
                   className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
                 />
               </div>
-              <div className="sm:col-span-6 space-y-1.5">
+              <div className="@md:col-span-6 space-y-1.5">
                 <span className="text-[10.5px] font-medium text-[var(--text-muted)]">Argümanlar</span>
                 <input
                   value={mcpForm.args}
@@ -144,7 +144,7 @@ export default function ToolsMcpSubTab({
               </div>
             </>
           ) : (
-            <div className="sm:col-span-9 space-y-1.5">
+            <div className="@md:col-span-9 space-y-1.5">
               <span className="text-[10.5px] font-medium text-[var(--text-muted)]">Uç Nokta URL</span>
               <input
                 value={mcpForm.url}
@@ -173,7 +173,7 @@ export default function ToolsMcpSubTab({
           desc="Yukarıdan bilgisayarındaki bir komutu veya internet adresini ekleyerek dış araç bağlayabilirsin."
         />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 @xl:grid-cols-2 gap-4">
           {mcps.map((m) => {
             const checked = selectedMcps.includes(m.name);
             const isHttp = Boolean(m.url);

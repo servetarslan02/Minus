@@ -17,8 +17,8 @@ export default function V4ProxyGatewayRow({
   copyText,
 }) {
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-      <Panel className="lg:col-span-5 p-4 space-y-3.5">
+    <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
+      <Panel className="@3xl:col-span-5 p-4 space-y-3.5">
         <div className="flex items-center justify-between gap-2 min-h-[32px]">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
@@ -79,7 +79,7 @@ export default function V4ProxyGatewayRow({
         )}
       </Panel>
 
-      <Panel className="lg:col-span-7 p-4 space-y-3.5 flex flex-col justify-between">
+      <Panel className="@3xl:col-span-7 p-4 space-y-3.5 flex flex-col justify-between">
         <div className="space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -101,7 +101,7 @@ export default function V4ProxyGatewayRow({
             </label>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-2 @md:grid-cols-4 gap-2.5">
             {agents.map((a) => {
               const active = agent === a.id;
               return (

@@ -343,9 +343,9 @@ export default function SystemTab({
 
       {/* View 2: Unified Framed Split-Pane Log Viewer */}
       {sysSub === "logs" && (
-        <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+        <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 @3xl:grid-cols-12">
           {/* Log File Sidebar */}
-          <div className="lg:col-span-4 min-h-0 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 flex flex-col">
+          <div className="@3xl:col-span-4 min-h-0 border-b @3xl:border-b-0 @3xl:border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 flex flex-col">
             <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
@@ -394,7 +394,7 @@ export default function SystemTab({
           </div>
 
           {/* Log Content Viewer */}
-          <div className="lg:col-span-8 flex flex-col min-h-0">
+          <div className="@3xl:col-span-8 flex flex-col min-h-0">
             <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex items-center gap-2 shrink-0">
               <input
                 value={logQ}

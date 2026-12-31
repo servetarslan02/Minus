@@ -19,6 +19,7 @@ import {
 import { api } from "../../api.js";
 import { MinusLogo, StatusDot } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
+import { SIDEBAR_PX } from "../../utils/floatingDockLayout.js";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
 function fmtShortRelTime(s) {
@@ -103,6 +104,7 @@ export default function ChatSidebar({ ctx }) {
     runningSessionIds = [],
     sbFilter,
     sbOpen,
+    sbPeek,
     sbSearch,
     sessionId,
     sessions = [],
@@ -383,19 +385,23 @@ export default function ChatSidebar({ ctx }) {
     );
   };
 
+  const shown = sbOpen || sbPeek;
   return (
     <>
+      {sbPeek && <div className="fixed inset-0 z-30 bg-black/45" onClick={() => setSbOpen(false)} />}
       <motion.aside
         initial={false}
         animate={{
-          width: sbOpen ? 268 : 0,
-          opacity: sbOpen ? 1 : 0,
+          width: shown ? SIDEBAR_PX : 0,
+          opacity: shown ? 1 : 0,
         }}
         transition={SPRING_SNAPPY}
         style={{
-          pointerEvents: sbOpen ? "auto" : "none",
+          pointerEvents: shown ? "auto" : "none",
         }}
-        className="shrink-0 glass-sidebar flex flex-col overflow-hidden z-20 select-none"
+        className={`shrink-0 glass-sidebar flex flex-col overflow-hidden select-none ${
+          sbPeek ? "fixed inset-y-0 left-0 z-40 !bg-[var(--bg-sidebar)] shadow-2xl" : "z-20"
+        }`}
       >
         {/* 1. Üst İkon Şeridi (Logo v | PanelLeft) */}
         <div className="h-[46px] px-3 flex items-center gap-1.5 shrink-0">

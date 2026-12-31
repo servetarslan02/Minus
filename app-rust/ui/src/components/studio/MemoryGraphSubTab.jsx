@@ -39,29 +39,29 @@ export default function MemoryGraphSubTab({
       </div>
 
       <div className="p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/25 space-y-3 shrink-0">
-        <form onSubmit={addEdge} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+        <form onSubmit={addEdge} className="grid grid-cols-1 @xl:grid-cols-12 gap-2.5">
           <input
             type="text"
             value={newEdge.subject}
             onChange={(e) => setNewEdge((p) => ({ ...p, subject: e.target.value }))}
             placeholder="Özne (ör. Kullanıcı, Proje)"
-            className="md:col-span-3 h-9 px-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-border)]"
+            className="@xl:col-span-3 h-9 px-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-border)]"
           />
           <input
             type="text"
             value={newEdge.predicate}
             onChange={(e) => setNewEdge((p) => ({ ...p, predicate: e.target.value }))}
             placeholder="İlişki (ör. motor, şehir)"
-            className="md:col-span-3 h-9 px-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-border)]"
+            className="@xl:col-span-3 h-9 px-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-border)]"
           />
           <input
             type="text"
             value={newEdge.object}
             onChange={(e) => setNewEdge((p) => ({ ...p, object: e.target.value }))}
             placeholder="Nesne (ör. llama.cpp, Ankara)"
-            className="md:col-span-3 h-9 px-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-border)]"
+            className="@xl:col-span-3 h-9 px-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-border)]"
           />
-          <Button type="submit" size="sm" variant="primary" className="md:col-span-3 !h-9 !rounded-xl">
+          <Button type="submit" size="sm" variant="primary" className="@xl:col-span-3 !h-9 !rounded-xl">
             <Plus className="w-3.5 h-3.5" /> İlişki Ekle
           </Button>
         </form>

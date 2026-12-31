@@ -254,7 +254,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
       />
 
       {/* Row 2: Characters & Prompt Templates */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-4">
         <Panel className="p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">

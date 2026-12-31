@@ -11,6 +11,27 @@ function isAbsolutePath(p) {
   return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/") || p.startsWith("\\\\");
 }
 
+export const SIDEBAR_PX = 268;
+const CHAT_MIN_PX = 400;
+const PANE_MIN_PX = 360;
+
+/**
+ * Kenar çubuğu, sohbet ve sağ paneli pencereye üst üste binmeden sığdırır. `paneWidth` panelin istenen genişliğidir
+ * (panel kapalıysa 0). Yer yetmezse önce kenar çubuğu gizlenir, sonra panel daralır; en dar pencerede panel tek kalır.
+ */
+export function fitLayout({ viewportW, sidebarOpen, paneWidth = 0 }) {
+  const free = viewportW - CHAT_MIN_PX;
+  const wanted = paneWidth > 0 ? Math.max(PANE_MIN_PX, Math.min(paneWidth, viewportW * 0.5)) : 0;
+  const sidebarFits = free - SIDEBAR_PX >= wanted;
+  const room = free - (sidebarOpen && sidebarFits ? SIDEBAR_PX : 0);
+  const alone = paneWidth > 0 && room < PANE_MIN_PX;
+  return {
+    sidebarFits,
+    chatVisible: !alone,
+    paneWidth: paneWidth > 0 ? Math.round(alone ? viewportW : Math.min(Math.max(paneWidth, PANE_MIN_PX), room)) : 0,
+  };
+}
+
 /**
  * Sağ değişiklik inceleme panelinin (ReviewPanel) genişliğini güvenli sınırda tutar.
  * Varsayılan 440px, alt sınır 320px, üst sınır görünümün %78'i.

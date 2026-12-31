@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FileDiff, GitBr
 import { Highlight } from "prism-react-renderer";
 import MarkdownBlock from "../MarkdownBlock.jsx";
 import { Badge, StatusDot } from "../ui.jsx";
-import { summarizeToolArgs, formatDuration, extractPlainText, parsePartialJsonFields, groupAssistantBlocks, summarizeToolGroup } from "../../utils/chatHelpers.js";
+import { backgroundJobText, liveJobOf, summarizeToolArgs, formatDuration, extractPlainText, parsePartialJsonFields, groupAssistantBlocks, summarizeToolGroup } from "../../utils/chatHelpers.js";
 import { extractSessionFileChanges } from "../../utils/floatingDockLayout.js";
 import { detectPrismLang, getVsCodeChrome, classifyTerminalLine, detectGenericOutputKind, parseSearchLine, parseDirListLine } from "../../utils/codeTheme.js";
 import { LiveElapsed, CopyBtn, AutoScrollPane } from "./ChatWidgets.jsx";
@@ -141,7 +141,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                       {/* Kronolojik bloklar — ardışık 2+ araç çağrısı tek katlanabilir özet satırında gruplanır */}
                       {(() => {
                         const renderToolCard = (b, bi, keyPrefix = "t") => {
-                          const liveBgJob = b.bgJobId ? bgJobsById.get(b.bgJobId) || null : null;
+                          const liveBgJob = liveJobOf(b, bgJobsById);
                           const isBgRunning = Boolean(liveBgJob && liveBgJob.status === "running");
                           const isBgKilled = Boolean(liveBgJob && liveBgJob.status === "killed");
                           const isBgFailed = Boolean(liveBgJob && liveBgJob.status === "failed");
@@ -159,7 +159,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                               ? `${Math.round(durMsVal)}ms`
                               : formatDuration(durMsVal);
                           const { label: toolLabel, preview: cmdPreview } = formatToolSummaryClean(b.name, b.args);
-                          const hasErr = !!b.isError || isBgFailed || isBgKilled;
+                          const hasErr = !!b.isError || isBgFailed;
                           const hasSplitStreams = Boolean(b.stdout || b.stderr);
                           const badgeTone = !b.done
                             ? "warn"
@@ -167,6 +167,8 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                             ? "info"
                             : hasErr
                             ? "danger"
+                            : isBgKilled
+                            ? "neutral"
                             : "success";
                           const badgeText = !b.done
                             ? "Çalışıyor"
@@ -198,7 +200,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                   <span className="flex items-center gap-2 min-w-0 flex-1">
                                     {chevron}
                                     <StatusDot
-                                      state={isRunning ? (b.isBackground || isBgRunning ? "info" : "warn") : hasErr ? "err" : "on"}
+                                      state={isRunning ? (b.isBackground || isBgRunning ? "info" : "warn") : hasErr ? "err" : isBgKilled ? "off" : "on"}
                                       pulse={isRunning}
                                       className="w-1.5 h-1.5 shrink-0"
                                     />
@@ -249,7 +251,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                   <span className="flex items-center gap-2 shrink-0">
                                     {isRunning ? (
                                       <span className="text-[11px] font-mono tabular text-[var(--warning-text)]">
-                                        <LiveElapsed startTs={liveBgJob?.started_ms || b.startedAt} />
+                                        <LiveElapsed startTs={liveBgJob?.started_at_ms || b.startedAt} />
                                       </span>
                                     ) : dur ? (
                                       <span className="text-[11px] font-mono tabular text-[var(--text-muted)]">
@@ -271,7 +273,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                     const isWrite = tName === "write_file";
                                     const isEdit = tName === "edit_file";
                                     const isRead = tName === "read_file";
-                                    const isShell = ["powershell", "shell", "run_background_job", "view_background_job", "stop_background_job"].includes(tName);
+                                    const isShell = ["powershell", "shell", "run_background_job", "view_background_job", "list_background_jobs", "stop_background_job"].includes(tName);
                                     let parsedArgs = null;
                                     if (b.args) {
                                       try {
@@ -642,7 +644,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                         (b.partial ? "" : b.args) ||
                                         ""
                                       ).trim();
-                                      const outText = hasSplitStreams ? (b.stdout || "") : (b.result || "");
+                                      const outText = hasSplitStreams ? (b.stdout || "") : backgroundJobText(tName, b.result || "");
                                       const errText = hasSplitStreams ? (b.stderr || "") : "";
                                       const isLiveShell = Boolean(b.partial || !b.done);
                                       const outLines = outText ? outText.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n") : [];

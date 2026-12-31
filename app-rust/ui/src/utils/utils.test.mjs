@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readSseStream } from "./sseReader.js";
 import { createApplyEventBatch } from "./sseEventBatch.js";
-import { appendBlock, summarizeToolArgs, upsertToolBlock, parsePartialJsonFields } from "./chatHelpers.js";
+import { appendBlock, backgroundJobText, liveJobOf, summarizeToolArgs, upsertToolBlock, parsePartialJsonFields } from "./chatHelpers.js";
 
 function makeChunkReader(chunks, throwOnEnd = null) {
   const enc = new TextEncoder();
@@ -781,4 +781,21 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
 
   apply([{ type: "context_compacting" }, { type: "stream_stopped", reason: "user_cancelled" }]);
   assert.equal(messages[1].blocks.some((b) => b.pending), false, "iptal edilen özet ekranda kalmamalı");
+});
+
+test("arka plan işi kartı kendi işinin durumunu gösterir, sonucu okunur yazar", () => {
+  const run = JSON.stringify({ ok: true, job_id: "job_2", pid: 7484, status: "running", cwd: "C:\\is", command: "python -m http.server" });
+  const stop = JSON.stringify({ ok: true, job_id: "job_2", pid: 7484, status: "killed" });
+  const jobs = new Map([["job_2", { job_id: "job_2", pid: 7484, status: "killed" }]]);
+  const block = (name, result) => ({ name, result, bgJobId: "job_2" });
+  assert.equal(liveJobOf(block("run_background_job", run), jobs).status, "killed");
+  assert.equal(liveJobOf(block("powershell", "arka plan işine (job_2) dönüştürüldü (PID: 7484)."), jobs).status, "killed");
+  assert.equal(liveJobOf(block("stop_background_job", stop), jobs), null, "durdurma işlemi kendi başına başarılıdır");
+  assert.equal(liveJobOf(block("run_background_job", run.replace("7484", "11")), jobs), null, "önceki açılıştaki aynı numaralı iş değildir");
+  assert.equal(backgroundJobText("run_background_job", run), "Çalışıyor · job_2 · PID 7484\nKlasör: C:\\is");
+  assert.equal(backgroundJobText("stop_background_job", stop), "Durduruldu · job_2 · PID 7484");
+  assert.equal(backgroundJobText("view_background_job", JSON.stringify({ job_id: "job_1", pid: 5, status: "failed", exit_code: 1, output: "patladı" })), "Hata verdi · job_1 · PID 5 · çıkış kodu 1\npatladı");
+  assert.equal(backgroundJobText("list_background_jobs", JSON.stringify({ ok: true, count: 0, jobs: [] })), "Arka plan işi yok");
+  assert.equal(backgroundJobText("stop_background_job", JSON.stringify({ ok: false, error: "bulunamadı" })), "bulunamadı");
+  assert.equal(backgroundJobText("powershell", run), run);
 });

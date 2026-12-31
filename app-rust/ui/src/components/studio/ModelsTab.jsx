@@ -180,7 +180,7 @@ function fmtCtxShort(n) {
 
 function SettingRow({ title, desc, children }) {
   return (
-    <div className="py-3.5 px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div className="py-3.5 px-5 flex flex-col @2xl:flex-row @2xl:items-center justify-between gap-3">
       <div className="min-w-0 max-w-md">
         <div className="text-[13.5px] font-medium text-[var(--text-primary)]">{title}</div>
         {desc && <div className="text-[12px] text-[var(--text-muted)] mt-0.5 leading-snug">{desc}</div>}
@@ -884,7 +884,7 @@ export default function ModelsTab({
       {/* 1. Birleşik Motor & Sistem Durum Paneli */}
       <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden shrink-0 divide-y divide-[var(--border-subtle)]">
         {/* Satır 1: Motor Seçici + Canlı Durum + Servis & Sürüm Kontrolleri */}
-        <div className="px-4 py-2.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
+        <div className="px-4 py-2.5 flex flex-wrap @3xl:flex-nowrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <div className="shrink-0">
               <SegmentedControl
@@ -898,7 +898,7 @@ export default function ModelsTab({
             </div>
 
             {engineTab === "strata" && (
-              <div className="flex items-center gap-2 px-2.5 py-1 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] min-w-0 max-w-full lg:max-w-[340px] xl:max-w-[420px]">
+              <div className="flex items-center gap-2 px-2.5 py-1 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] min-w-0 max-w-full @3xl:max-w-[340px] @4xl:max-w-[420px]">
                 <StatusDot
                   state={strataUp ? "on" : strataStarting ? "warn" : "off"}
                   pulse={strataUp || strataStarting}
@@ -914,7 +914,7 @@ export default function ModelsTab({
                   </span>
                 )}
                 {strataUp && strataLive && strataLive.ctx_limit > 0 && (
-                  <span className="hidden xl:inline text-[11.5px] font-mono text-[var(--text-muted)] pl-1.5 border-l border-[var(--border-subtle)] shrink-0">
+                  <span className="hidden @4xl:inline text-[11.5px] font-mono text-[var(--text-muted)] pl-1.5 border-l border-[var(--border-subtle)] shrink-0">
                     {Number(strataLive.ctx_used || 0).toLocaleString("tr-TR")} / {fmtCtxShort(strataLive.ctx_limit)}
                   </span>
                 )}
@@ -1038,7 +1038,7 @@ export default function ModelsTab({
         </div>
 
         {/* Satır 2: 3x2 Ferah Donanım & SSD I/O Telemetri Izgarası (GPU/Watt, VRAM, CPU, RAM, Disk, SSD I/O) */}
-        <div className="p-2.5 bg-[var(--bg-canvas)]/25 grid grid-cols-2 lg:grid-cols-3 gap-2">
+        <div className="p-2.5 bg-[var(--bg-canvas)]/25 grid grid-cols-2 @3xl:grid-cols-3 gap-2">
           {/* 1. GPU Yük + Sıcaklık + Watt */}
           {(() => {
             const barColor = gpuUtilPct >= 90 ? "bg-[var(--warning)]" : "bg-[var(--accent)]";
@@ -1207,8 +1207,8 @@ export default function ModelsTab({
                 className="rounded-xl bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] px-3 py-2 flex flex-col gap-1.5 min-w-0"
                 title={`SSD I/O · Okuma: ${readText} · Yazma: ${writeText} · Limit: ${limitMb} MB/sn · Toplam: ${Number(ioGuard?.telemetry?.total_read_gb || 0).toFixed(2)} GB oku / ${Number(ioGuard?.telemetry?.total_write_gb || 0).toFixed(2)} GB yaz`}
               >
-                <div className="flex items-center justify-between gap-2 text-[11px] min-w-0">
-                  <div className="inline-flex items-center gap-1.5 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] min-w-0">
+                  <div className="inline-flex items-center gap-1.5 shrink-0">
                     <span className="font-medium text-[var(--text-secondary)] whitespace-nowrap">SSD I/O</span>
                     <button
                       type="button"
@@ -1325,7 +1325,7 @@ export default function ModelsTab({
                   </button>
                 </div>
 
-                <div className="flex flex-col sm:flex-row gap-2">
+                <div className="flex flex-col @md:flex-row gap-2">
                   <input
                     value={importPath}
                     onChange={(e) => setImportPath(e.target.value)}
@@ -1447,7 +1447,7 @@ export default function ModelsTab({
                 </div>
 
                 {showManualRoles && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
+                  <div className="grid grid-cols-1 @xl:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
                     <div className="space-y-1">
                       <label className="text-[11px] text-[var(--text-muted)]">Model Ailesi (--family)</label>
                       <select
@@ -1532,7 +1532,7 @@ export default function ModelsTab({
                   “{modelSearch}” ile eşleşen model bulunamadı.
                 </div>
               ) : (
-                <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                <div className="p-2.5 grid grid-cols-1 @md:grid-cols-2 @3xl:grid-cols-3 gap-2">
                   {filteredStrataModels.map((m) => {
                     const isSel = activeStrataModel?.id === m.id && activeStrataModel?.path === m.path;
                     const cfg = m.strata_config || null;
@@ -1611,7 +1611,7 @@ export default function ModelsTab({
             <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] flex flex-col">
               {/* Ayar Alt Sekmeleri */}
               <div className="sticky -top-4 z-20 px-4 min-h-[48px] py-1.5 rounded-t-2xl border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex flex-wrap items-center gap-1 min-w-0 @3xl:shrink-0">
                   {[
                     { id: "general", label: "Genel & Yanıtlar", icon: Gauge },
                     { id: "memory", label: "Motor & Bellek", icon: Zap },
@@ -1638,7 +1638,7 @@ export default function ModelsTab({
                   })}
                 </div>
                 <div
-                  className="hidden lg:flex items-center gap-1.5 min-w-0 text-[11px] font-mono text-[var(--text-muted)]"
+                  className="hidden @3xl:flex items-center gap-1.5 min-w-0 text-[11px] font-mono text-[var(--text-muted)]"
                   title={`${sc?.model_name || sc?.arch || "strata"} · 127.0.0.1:${strataPort}`}
                 >
                   <span className="truncate">
@@ -1653,7 +1653,7 @@ export default function ModelsTab({
               {/* Ayar Satırları (Sayfa bütün halinde kayar) */}
               <div className="divide-y divide-[var(--border-subtle)]">
                 {!hasProfile && (
-                  <div className="px-5 py-3 bg-[var(--warning)]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-[12.5px] text-[var(--text-secondary)]">
+                  <div className="px-5 py-3 bg-[var(--warning)]/10 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5 text-[12.5px] text-[var(--text-secondary)]">
                     <span>
                       Bu model için henüz hazır Strata profili yok. Klasördeki shard, mmproj ve MTP dosyalarını otomatik tarayıp tek tıkla profil oluşturabilirsiniz.
                     </span>
@@ -2395,7 +2395,7 @@ export default function ModelsTab({
 
                         {editFilesOpen ? (
                           <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--bg-canvas)] p-3 space-y-2.5">
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            <div className="grid grid-cols-1 @xl:grid-cols-2 gap-2.5">
                               {[
                                 { key: "shard1", label: "Shard 1 / Ana Model", ph: "Ana .gguf / .strata yolu", span: false },
                                 { key: "shard2", label: "Shard 2 / PLE (Opsiyonel · tek dosyalıysa boş)", ph: "Yoksa boş bırakın", span: false },
@@ -2403,7 +2403,7 @@ export default function ModelsTab({
                                 { key: "mtp", label: "MTP Taslak (Opsiyonel)", ph: "Yoksa boş bırakın", span: false },
                                 { key: "loop", label: "Loop Adaptör (Opsiyonel)", ph: "Yoksa boş bırakın", span: true },
                               ].map((row) => (
-                                <div key={row.key} className={`space-y-1 ${row.span ? "md:col-span-2" : ""}`}>
+                                <div key={row.key} className={`space-y-1 ${row.span ? "@xl:col-span-2" : ""}`}>
                                   <label className="text-[11px] text-[var(--text-muted)]">{row.label}</label>
                                   <div className="flex gap-1.5">
                                     <input
