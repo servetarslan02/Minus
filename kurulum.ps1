@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 
-Write-Host "==> 1/4 Klasör ve varsayılan ayar dosyaları hazırlanıyor..." -ForegroundColor Cyan
+Write-Host "==> 1/4 Klasörler, varsayılan ayarlar ve hazır programlar hazırlanıyor..." -ForegroundColor Cyan
 foreach ($dir in @("data\memory", "data\sohbet", "data\notlar", "data\veri", "logs")) {
     $full = Join-Path $Root $dir
     if (-not (Test-Path $full)) { New-Item -ItemType Directory -Path $full -Force | Out-Null }
@@ -22,6 +22,8 @@ foreach ($t in $templates) {
         Write-Host "    Oluşturuldu: $($t.dst)" -ForegroundColor DarkGray
     }
 }
+
+& "$Root\araclar-indir.ps1"
 
 Write-Host "==> 2/4 Arayüz bağımlılıkları yükleniyor ve derleniyor (React + Vite)..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "app-rust\ui")

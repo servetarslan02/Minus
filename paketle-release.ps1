@@ -27,6 +27,9 @@ if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 New-Item -ItemType Directory -Path "$Stage\data\memory","$Stage\data\sohbet","$Stage\data\notlar","$Stage\data\veri","$Stage\logs" -Force | Out-Null
 
 Copy-Item $ExePath "$Stage\Minus.exe"
+& "$Root\araclar-indir.ps1"
+New-Item -ItemType Directory -Path "$Stage\tools\ast-grep" -Force | Out-Null
+Copy-Item "$Root\tools\ast-grep\ast-grep.exe" "$Stage\tools\ast-grep\"
 foreach ($optRoot in @("README.md", "LICENSE")) {
     $srcOpt = Join-Path $Root $optRoot
     if (Test-Path $srcOpt) { Copy-Item $srcOpt "$Stage\" }

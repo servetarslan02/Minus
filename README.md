@@ -37,7 +37,7 @@ cd Minus
 ```
 
 `kurulum.ps1` betiği:
-1. `data/*.example.*` şablonlarından varsayılan ayar dosyalarını (`mcps.json`, `modeller.ini`, `qwen4.yaml`, `kurallar.md`) oluşturur.
+1. `data/*.example.*` şablonlarından varsayılan ayar dosyalarını (`mcps.json`, `modeller.ini`, `qwen4.yaml`, `kurallar.md`) oluşturur; kod araması için `ast-grep` programını indirip doğrular.
 2. React + Tailwind arayüzünü (`app-rust/ui`) kurup derler.
 3. Rust projesini derleyip kök dizine `Minus.exe` olarak yerleştirir.
 

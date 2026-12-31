@@ -47,6 +47,10 @@ jobs:
           npm ci
           npm run build
 
+      - name: Fetch bundled tools
+        shell: pwsh
+        run: ./araclar-indir.ps1
+
       - name: Clippy
         working-directory: app-rust
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
