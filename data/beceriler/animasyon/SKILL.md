@@ -10,7 +10,7 @@ metadata:
 ## 0. Karakterin iskeleti yoksa
 `uretim` ile üretilen (model3d) ya da iskeletsiz indirilen karakter hareket edemez. Önce iskelet ekle:
 ```
-python C:/Users/serve/Jarvis/beceriler/studyo/uretim/uret.py iskelet C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller/goblin.glb --ad goblin --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller
+python data/beceriler/uretim/uret.py iskelet <proje_dizini>/varliklar/modeller/goblin.glb --ad goblin --hedef <proje_dizini>/varliklar/modeller
 ```
 - Çıktı `goblin-iskeletli.fbx` (Unity için), `.glb` ve `goblin-iskeletli-doku.png`. İnsansı karakterde kemikler VRoid adlı (`J_Bip_C_Hips`...), Humanoid otomatik eşlenir. Hayvan/canavar/nesne için `--genel` (Generic kalır, insan hareketleri uymaz).
 - İyi sonuç için kaynak görsel T-pozunda, kollar yana açık, tek karakter, düz arka plan olsun (`gorsel` tarifine "T-pose, arms spread, full body, front view" ekle).
@@ -137,8 +137,8 @@ for (int i = 0; i < 4; i++) {
   UnityEditor.AnimationMode.StopAnimationMode();
 }
 UnityEngine.RenderTexture.active = null; tex.Apply();
-System.IO.Directory.CreateDirectory("C:/Users/serve/Jarvis/OyunStudyo/ekran");
-System.IO.File.WriteAllBytes("C:/Users/serve/Jarvis/OyunStudyo/ekran/kareler.png", tex.EncodeToPNG());
+System.IO.Directory.CreateDirectory("<proje_dizini>/ekran");
+System.IO.File.WriteAllBytes("<proje_dizini>/ekran/kareler.png", tex.EncodeToPNG());
 UnityEngine.Object.DestroyImmediate(kam.gameObject); UnityEngine.Object.DestroyImmediate(isik.gameObject); UnityEngine.Object.DestroyImmediate(go); rt.Release();
 return "tamam";
 ```

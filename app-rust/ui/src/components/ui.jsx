@@ -1,60 +1,52 @@
-import React, { useId } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { motion } from "framer-motion";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
-export function MinusLogo({ size = 28, active = false, className = "" }) {
-  return (
-    <motion.div
-      whileHover={{ scale: 1.05 }}
-      whileTap={{ scale: 0.96 }}
-      transition={SPRING_SNAPPY}
-      style={{
-        width: size,
-        height: size,
-        background: "linear-gradient(145deg, #0d2b22 0%, #091d17 100%)",
-        boxShadow: active
-          ? "inset 0 1px 0 rgba(255,255,255,0.24), 0 0 0 2px rgba(212,175,55,0.65), 0 8px 22px -6px rgba(16,185,129,0.55)"
-          : "inset 0 1px 0 rgba(255,255,255,0.20), 0 6px 18px -6px rgba(16,185,129,0.40)",
-      }}
-      className={`shrink-0 rounded-[11px] border border-[rgba(212,175,55,0.48)] flex items-center justify-center relative overflow-hidden ${className}`}
-      title="Minus"
-      aria-label="Minus"
-    >
-      <img
-        src="/assets/minus-logo.png?v=5"
-        alt="Minus"
-        draggable={false}
-        className="w-full h-full object-contain p-[2px] select-none block"
-      />
-    </motion.div>
+function useDocumentTheme() {
+  const [theme, setTheme] = useState(() =>
+    typeof document !== "undefined" &&
+    document.documentElement.getAttribute("data-theme") === "light"
+      ? "light"
+      : "dark"
   );
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const sync = () => {
+      setTheme(
+        document.documentElement.getAttribute("data-theme") === "light"
+          ? "light"
+          : "dark"
+      );
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => obs.disconnect();
+  }, []);
+  return theme;
 }
 
-export function UserAvatar({ size = 30, className = "" }) {
+export function MinusLogo({ size = 28, active = false, className = "" }) {
+  const theme = useDocumentTheme();
+  const src =
+    theme === "light"
+      ? "/assets/minus-logo-light.png?v=6"
+      : "/assets/minus-logo.png?v=6";
   return (
-    <motion.div
-      whileHover={{ scale: 1.05 }}
-      whileTap={{ scale: 0.96 }}
-      transition={SPRING_SNAPPY}
-      style={{
-        width: size,
-        height: size,
-        background:
-          "linear-gradient(145deg, #102d24 0%, #0b1b17 58%, #15332b 100%)",
-        boxShadow:
-          "inset 0 1px 0 rgba(255,255,255,0.22), 0 6px 16px -6px rgba(16,185,129,0.42)",
-      }}
-      className={`shrink-0 rounded-[10px] border border-[rgba(52,211,153,0.45)] flex items-center justify-center overflow-hidden ${className}`}
-      title="Sen"
-      aria-label="Sen"
-    >
-      <img
-        src="/assets/minus-user-avatar.png?v=5"
-        alt="Sen"
-        draggable={false}
-        className="w-full h-full object-contain p-[1px] select-none block"
-      />
-    </motion.div>
+    <img
+      src={src}
+      alt="Minus"
+      draggable={false}
+      title="Minus"
+      aria-label="Minus"
+      style={{ width: size, height: size }}
+      className={`shrink-0 object-contain select-none block bg-transparent border-0 shadow-none ${
+        active ? "animate-pulse" : ""
+      } ${className}`}
+    />
   );
 }
 
@@ -176,7 +168,7 @@ export function Button({
       transition={SPRING_SNAPPY}
       disabled={disabled}
       {...props}
-      style={{ ...(variantStyles[variant] || {}), ...style }}
+      style={{ ...variantStyles[variant], ...style }}
       className={`inline-flex items-center justify-center font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap ${
         variantClasses[variant] || variantClasses.secondary
       } ${sizes[size] || sizes.sm} ${className}`}

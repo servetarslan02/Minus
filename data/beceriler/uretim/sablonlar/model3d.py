@@ -16,7 +16,7 @@ calis("git", "clone", "-q", "https://github.com/Tencent-Hunyuan/Hunyuan3D-2", "/
 calis("git", "-C", "/tmp/h3", "checkout", "-q", KOMIT)
 calis("uv", "venv", "-q", "-p", "3.11", "/tmp/v")
 py = "/tmp/v/bin/python"
-calis("uv", "pip", "install", "-q", "-p", py, "torch", "torchvision", "--index-url", f"https://download.pytorch.org/whl/{indeks}")
+calis("uv", "pip", "install", "-q", "-p", py, "torch==2.6.0", "torchvision==0.21.0", "--index-url", f"https://download.pytorch.org/whl/{indeks}")
 calis("uv", "pip", "install", "-q", "-p", py, "-r", "requirements.txt", "setuptools", "wheel", cwd="/tmp/h3")
 calis("uv", "pip", "install", "-q", "-p", py, "-e", ".", cwd="/tmp/h3")
 doku_var = True

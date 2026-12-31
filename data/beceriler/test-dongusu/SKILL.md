@@ -1,6 +1,6 @@
 ---
 name: test-dongusu
-description: Yaptığın işin çalıştığını Unity'de doğrulama: konsol, play denemesi, test, görsel kontrol.
+description: "Yaptığın işin çalıştığını Unity'de doğrulama: konsol, play denemesi, test, görsel kontrol."
 metadata:
   version: "1.1"
 ---

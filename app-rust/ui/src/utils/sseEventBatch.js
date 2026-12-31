@@ -2,14 +2,25 @@ import { appendBlock, upsertToolBlock } from "./chatHelpers.js";
 
 export function createApplyEventBatch({
   sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
-  setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos, setTodoOpen,
+  setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos,
+  activeSessionRef, streamGenRef, expectedGen,
 }) {
   let ttsBuf = "";
   let serverTtsSeen = false;
+  let disposed = false;
+  const bargeInCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+  const isStale = () => {
+    if (disposed) return true;
+    if (activeSessionRef && activeSessionRef.current !== sid) return true;
+    if (streamGenRef && expectedGen !== undefined && streamGenRef.current !== expectedGen) return true;
+    return false;
+  };
+
   const speakSentence = (raw) => {
     const clean = String(raw || "")
       .replace(/```[\s\S]*?```/g, " ")
-      .replace(/[`*_#>\[\]()]/g, " ")
+      .replace(/[`*_#>[\]()]/g, " ")
       .replace(/\s+/g, " ")
       .trim();
     if (!clean || clean.length < 2) return;
@@ -25,21 +36,32 @@ export function createApplyEventBatch({
       ttsBuf = "";
       try { window.speechSynthesis?.cancel(); } catch {}
     };
-    window.addEventListener("minus:tts-barge-in", onBargeIn, { once: true });
+    window.addEventListener(
+      "minus:tts-barge-in",
+      onBargeIn,
+      bargeInCtrl ? { signal: bargeInCtrl.signal } : undefined
+    );
   }
 
+  const dispose = () => {
+    disposed = true;
+    ttsBuf = "";
+    bargeInCtrl?.abort();
+  };
+
   const applyEventBatch = (eventsToApply) => {
-    if (!eventsToApply.length) return;
+    if (!eventsToApply.length || isStale()) return;
     let nextTokenMeta = null;
     let nextCtxLen = 0;
 
-    // Yan etkileri setMessages updater'ı dışında çalıştır (React StrictMode'da çift çalışmayı önler)
+    // Yan etkileri ve turnMeta/nextTokenMeta/nextCtxLen güncellemelerini setMessages updater'ı dışında çalıştır
     let sawBrowserEvent = false;
     let latestTodos = null;
     for (const ev of eventsToApply) {
       const t = ev.type || "";
       if (t === "agent_choice" || t === "message_chunk") {
         turnRef.current.decoded += 1;
+        if (!turnMeta.firstTokenTs) turnMeta.firstTokenTs = Date.now();
         if (autoSpeakRef?.current && !serverTtsSeen && ev.content) {
           ttsBuf += ev.content;
           const m = ttsBuf.match(/^([\s\S]*?[.!?…\n])(?:\s|$)([\s\S]*)$/);
@@ -50,6 +72,7 @@ export function createApplyEventBatch({
         }
       } else if (t === "agent_choice_reasoning" || t === "reasoning") {
         turnRef.current.reasonTokens += 1;
+        if (!turnMeta.firstTokenTs) turnMeta.firstTokenTs = Date.now();
       } else if (t === "browser_event") {
         sawBrowserEvent = true;
       } else if (t === "todos_updated" && Array.isArray(ev.todos)) {
@@ -62,11 +85,66 @@ export function createApplyEventBatch({
         if (autoSpeakRef?.current && ev.sentence) {
           speakSentence(ev.sentence);
         }
-      } else if (t === "done" || t === "stream_stopped") {
+      } else if (t === "done") {
         if (autoSpeakRef?.current && !serverTtsSeen && ttsBuf.trim()) {
           speakSentence(ttsBuf);
         }
         ttsBuf = "";
+      } else if (t === "stream_started") {
+        const st = isReattach ? startTs : Date.now();
+        turnMeta.startTs = st;
+        nextTokenMeta = "";
+      } else if (t === "mcp_init_started") {
+        nextTokenMeta = "Araçlar yükleniyor…";
+      } else if (t === "stream_stopped") {
+        if (autoSpeakRef?.current && !serverTtsSeen && ttsBuf.trim()) {
+          speakSentence(ttsBuf);
+        }
+        ttsBuf = "";
+        const now = Date.now();
+        const st = turnMeta.startTs || now;
+        const ft = turnMeta.firstTokenTs || 0;
+        const durMs = now - st;
+        const writeMs = ft ? now - ft : 0;
+        const readMs = ft ? ft - st : 0;
+        const saat = new Date().toLocaleTimeString("tr-TR", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+        const tNow = turnRef.current;
+        const finalReadSpeed = tNow.readSpeed || 0;
+        const finalWriteSpeed = tNow.writeSpeed || 0;
+        Object.assign(turnMeta, {
+          durMs,
+          writeMs,
+          readMs,
+          saat,
+          measuredReadSpeed: turnMeta.measuredReadSpeed > 0 ? turnMeta.measuredReadSpeed : finalReadSpeed,
+          measuredWriteSpeed: turnMeta.measuredWriteSpeed > 0 ? turnMeta.measuredWriteSpeed : finalWriteSpeed,
+          status: ev.reason === "user_cancelled" ? "İptal" : "Tamamlandı",
+        });
+        nextTokenMeta = ev.reason === "user_cancelled" ? "İptal edildi" : "Tamamlandı";
+      } else if (t === "token_usage") {
+        const u = ev.usage || {};
+        const lm = u.last_message || {};
+        const ctxLen = u.context_length || u.input_tokens || 0;
+        const uReadTps = Number(u.prompt_tps || 0);
+        const uWriteTps = Number(u.decode_tps || 0);
+        Object.assign(turnMeta, {
+          inputTokens: u.input_tokens || 0,
+          outputTokens: u.output_tokens || 0,
+          contextLen: ctxLen,
+          contextLimit: u.context_limit || 0,
+          cachedInput: lm.cached_input_tokens || 0,
+          ...(uReadTps > 0 ? { measuredReadSpeed: uReadTps, readFromStrata: true } : {}),
+          ...(uWriteTps > 0 ? { measuredWriteSpeed: uWriteTps, writeFromStrata: true } : {}),
+        });
+        if (ctxLen > 0) nextCtxLen = ctxLen;
+        nextTokenMeta = `${(u.input_tokens || 0).toLocaleString()} giriş · ${(u.output_tokens || 0).toLocaleString()} çıkış token`;
+      } else if (t === "context_compacted") {
+        const after = Number(ev.after_tokens || 0);
+        if (after > 0) nextCtxLen = after;
       }
     }
     if (sawBrowserEvent) {
@@ -75,15 +153,16 @@ export function createApplyEventBatch({
     }
     if (latestTodos !== null && setTodos) {
       setTodos(latestTodos);
-      if (latestTodos.length > 0 && setTodoOpen) setTodoOpen(true);
     }
 
+    const turnMetaSnapshot = { ...turnMeta };
+
     setMessages((prev) => {
-      if (!prev.length) return prev;
+      if (!prev.length || isStale()) return prev;
       const copy = [...prev];
       const last = { ...copy[copy.length - 1] };
       let blocks = last.blocks || [];
-      let meta = { ...(last.meta || {}) };
+      let meta = { ...last.meta };
 
       for (const ev of eventsToApply) {
         const t = ev.type || "";
@@ -91,16 +170,12 @@ export function createApplyEventBatch({
           const chunk = ev.content || "";
           blocks = appendBlock(blocks, "text", chunk);
           meta.liveContent = (meta.liveContent || 0) + 1;
-          const ft = meta.firstTokenTs || Date.now();
-          meta.firstTokenTs = ft;
-          turnMeta.firstTokenTs = turnMeta.firstTokenTs || ft;
+          meta.firstTokenTs = meta.firstTokenTs || turnMetaSnapshot.firstTokenTs || Date.now();
         } else if (t === "agent_choice_reasoning" || t === "reasoning") {
           const chunk = ev.content || "";
           blocks = appendBlock(blocks, "reasoning", chunk);
           meta.liveReason = (meta.liveReason || 0) + 1;
-          const ft = meta.firstTokenTs || Date.now();
-          meta.firstTokenTs = ft;
-          turnMeta.firstTokenTs = turnMeta.firstTokenTs || ft;
+          meta.firstTokenTs = meta.firstTokenTs || turnMetaSnapshot.firstTokenTs || Date.now();
         } else if (t === "partial_tool_call") {
           const tc = ev.tool_call || ev;
           const fn = tc.function || {};
@@ -152,39 +227,9 @@ export function createApplyEventBatch({
             partial: false,
           });
         } else if (t === "stream_started") {
-          const st = isReattach ? startTs : Date.now();
-          meta.startTs = st;
-          turnMeta.startTs = st;
-          nextTokenMeta = "";
-        } else if (t === "mcp_init_started") {
-          nextTokenMeta = "Araçlar yükleniyor…";
+          meta.startTs = turnMetaSnapshot.startTs;
         } else if (t === "stream_stopped") {
-          const now = Date.now();
-          const st = meta.startTs || turnMeta.startTs || now;
-          const ft = meta.firstTokenTs || turnMeta.firstTokenTs || 0;
-          const durMs = now - st;
-          const writeMs = ft ? now - ft : 0;
-          const readMs = ft ? ft - st : 0;
-          const saat = new Date().toLocaleTimeString("tr-TR", {
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-          });
-          const tNow = turnRef.current;
-          const finalReadSpeed = tNow.readSpeed || 0;
-          const finalWriteSpeed = tNow.writeSpeed || 0;
-          meta = {
-            ...meta,
-            durMs,
-            writeMs,
-            readMs,
-            saat,
-            measuredReadSpeed: meta.measuredReadSpeed > 0 ? meta.measuredReadSpeed : finalReadSpeed,
-            measuredWriteSpeed: meta.measuredWriteSpeed > 0 ? meta.measuredWriteSpeed : finalWriteSpeed,
-            status: ev.reason === "user_cancelled" ? "İptal" : "Tamamlandı",
-          };
-          Object.assign(turnMeta, meta);
-          nextTokenMeta = ev.reason === "user_cancelled" ? "İptal edildi" : "Tamamlandı";
+          meta = { ...meta, ...turnMetaSnapshot };
         } else if (t === "error") {
           blocks = appendBlock(
             blocks,
@@ -192,24 +237,18 @@ export function createApplyEventBatch({
             `\n\n**Hata:** ${ev.error || ev.message || ""}`
           );
         } else if (t === "token_usage") {
-          const u = ev.usage || {};
-          const lm = u.last_message || {};
-          const ctxLen = u.context_length || u.input_tokens || 0;
-          const uReadTps = Number(u.prompt_tps || 0);
-          const uWriteTps = Number(u.decode_tps || 0);
+          meta = { ...meta, ...turnMetaSnapshot };
+        } else if (t === "verification_result") {
           meta = {
             ...meta,
-            inputTokens: u.input_tokens || 0,
-            outputTokens: u.output_tokens || 0,
-            contextLen: ctxLen,
-            contextLimit: u.context_limit || 0,
-            cachedInput: lm.cached_input_tokens || 0,
-            ...(uReadTps > 0 ? { measuredReadSpeed: uReadTps, readFromStrata: true } : {}),
-            ...(uWriteTps > 0 ? { measuredWriteSpeed: uWriteTps, writeFromStrata: true } : {}),
+            verification: {
+              passed: Boolean(ev.passed),
+              checked: Number(ev.checked || 0),
+              failed: Number(ev.failed || 0),
+              attempt: Number(ev.attempt || 1),
+              details: Array.isArray(ev.details) ? ev.details : [],
+            },
           };
-          Object.assign(turnMeta, meta);
-          if (ctxLen > 0) nextCtxLen = ctxLen;
-          nextTokenMeta = `${(u.input_tokens || 0).toLocaleString()} giriş · ${(u.output_tokens || 0).toLocaleString()} çıkış token`;
         } else if (t === "context_compacted") {
           const before = Number(ev.before_tokens || 0);
           const after = Number(ev.after_tokens || 0);
@@ -220,7 +259,6 @@ export function createApplyEventBatch({
                 ? `\n\n> **Çıktı uzunluk sınırına ulaşıldı:** ${before.toLocaleString()} → ${after.toLocaleString()} token (otomatik sıkıştırılıp yeniden deneniyor)\n\n`
                 : `\n\n> **Bağlam otomatik sıkıştırıldı (Kademe ${ev.tier || 2}):** ${before.toLocaleString()} → ${after.toLocaleString()} token${ev.persisted ? " · kalıcı kaydedildi" : ""}\n\n`;
           blocks = appendBlock(blocks, "text", note);
-          if (after > 0) nextCtxLen = after;
         }
       }
 
@@ -236,5 +274,7 @@ export function createApplyEventBatch({
     }
   };
 
+  applyEventBatch.dispose = dispose;
+  applyEventBatch.cleanup = dispose;
   return applyEventBatch;
 }

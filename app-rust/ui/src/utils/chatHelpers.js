@@ -11,6 +11,8 @@ export function appendBlock(blocks, type, chunk) {
   return next;
 }
 
+const DANGEROUS_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 // Yardımcı: Yarım (streaming) JSON içinden üst seviye string alanlarını güvenle çıkarır
 export function parsePartialJsonFields(raw) {
   if (!raw) return null;
@@ -19,7 +21,11 @@ export function parsePartialJsonFields(raw) {
   try {
     const parsed = JSON.parse(s);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
+      const safe = Object.create(null);
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!DANGEROUS_JSON_KEYS.has(k)) safe[k] = v;
+      }
+      return safe;
     }
   } catch {}
 
@@ -85,7 +91,7 @@ export function parsePartialJsonFields(raw) {
   skipWs();
   if (i >= len || s[i] !== "{") return null;
   i++;
-  const result = {};
+  const result = Object.create(null);
   let foundAny = false;
 
   while (i < len) {
@@ -95,6 +101,7 @@ export function parsePartialJsonFields(raw) {
     const keyRes = readJsonString();
     if (!keyRes || !keyRes.closed) break;
     const key = keyRes.value;
+    const isDangerousKey = DANGEROUS_JSON_KEYS.has(key);
     skipWs();
     if (i >= len || s[i] !== ":") break;
     i++;
@@ -105,8 +112,10 @@ export function parsePartialJsonFields(raw) {
     if (ch === '"') {
       const valRes = readJsonString();
       if (valRes) {
-        result[key] = valRes.value;
-        foundAny = true;
+        if (!isDangerousKey) {
+          result[key] = valRes.value;
+          foundAny = true;
+        }
         if (!valRes.closed) break;
       }
     } else if (ch === "{" || ch === "[") {
@@ -134,10 +143,12 @@ export function parsePartialJsonFields(raw) {
       const start = i;
       while (i < len && s[i] !== "," && s[i] !== "}" && !/\s/.test(s[i])) i++;
       const token = s.slice(start, i);
-      if (token === "true") { result[key] = true; foundAny = true; }
-      else if (token === "false") { result[key] = false; foundAny = true; }
-      else if (token === "null") { result[key] = null; foundAny = true; }
-      else if (token !== "" && !Number.isNaN(Number(token))) { result[key] = Number(token); foundAny = true; }
+      if (!isDangerousKey) {
+        if (token === "true") { result[key] = true; foundAny = true; }
+        else if (token === "false") { result[key] = false; foundAny = true; }
+        else if (token === "null") { result[key] = null; foundAny = true; }
+        else if (token !== "" && !Number.isNaN(Number(token))) { result[key] = Number(token); foundAny = true; }
+      }
     }
   }
   return foundAny ? result : null;
@@ -151,11 +162,11 @@ export function summarizeToolArgs(args) {
     if (parsed.command || parsed.cmd) {
       return String(parsed.command || parsed.cmd).replace(/\s+/g, " ").trim().slice(0, 72);
     }
-    if (parsed.path || parsed.dosya || parsed.file_path) {
-      const raw = String(parsed.path || parsed.dosya || parsed.file_path).trim();
+    if (parsed.path || parsed.file_path) {
+      const raw = String(parsed.path || parsed.file_path).trim();
       return raw.split(/[\\/]/).pop() || raw.slice(0, 72);
     }
-    const candidate = parsed.url || parsed.query || parsed.sorgu || parsed.tool || parsed.name || parsed.ad || parsed.title || parsed.baslik || "";
+    const candidate = parsed.url || parsed.query || parsed.pattern || parsed.tool || parsed.name || parsed.title || "";
     if (candidate) {
       return String(candidate).replace(/\s+/g, " ").trim().slice(0, 72);
     }
@@ -169,7 +180,6 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
   const next = [...(blocks || [])];
   const lowerName = String(name || "").toLowerCase();
   const isBg =
-    lowerName.includes("arka_plan") ||
     lowerName.includes("background") ||
     lowerName.includes("async") ||
     lowerName.includes("subagent");
@@ -297,3 +307,73 @@ export function extractPlainText(msg) {
   return msg.content || "";
 }
 
+/** Ardışık 2+ araç bloğunu tek katlanabilir işlem grubunda toplar (Progressive Disclosure). */
+export function groupAssistantBlocks(blocks) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  const out = [];
+  let i = 0;
+  while (i < list.length) {
+    const b = list[i];
+    if (b && b.type === "tool") {
+      const items = [{ block: b, index: i }];
+      let j = i + 1;
+      while (j < list.length && list[j] && list[j].type === "tool") {
+        items.push({ block: list[j], index: j });
+        j += 1;
+      }
+      if (items.length >= 2) {
+        out.push({ kind: "tool_group", items, firstIndex: i });
+      } else {
+        out.push({ kind: "block", block: b, index: i });
+      }
+      i = j;
+    } else {
+      out.push({ kind: "block", block: b, index: i });
+      i += 1;
+    }
+  }
+  return out;
+}
+
+const READ_TOOL_NAMES = new Set(["read_file", "list_directory"]);
+const SEARCH_TOOL_NAMES = new Set(["search_files", "find_files", "rag_search", "memory_search", "web_search", "find_tool"]);
+const EDIT_TOOL_NAMES = new Set(["edit_file", "write_file"]);
+const SHELL_TOOL_NAMES = new Set(["powershell", "shell", "run_background_job", "view_background_job", "list_background_jobs", "stop_background_job"]);
+
+export function summarizeToolGroup(items) {
+  let readCnt = 0;
+  let searchCnt = 0;
+  let editCnt = 0;
+  let shellCnt = 0;
+  let otherCnt = 0;
+  let totalDurMs = 0;
+  let errCount = 0;
+  let runningBlock = null;
+  for (const it of items || []) {
+    const b = it?.block || it;
+    if (!b) continue;
+    const name = String(b.name || "");
+    if (READ_TOOL_NAMES.has(name)) readCnt += 1;
+    else if (SEARCH_TOOL_NAMES.has(name)) searchCnt += 1;
+    else if (EDIT_TOOL_NAMES.has(name)) editCnt += 1;
+    else if (SHELL_TOOL_NAMES.has(name)) shellCnt += 1;
+    else otherCnt += 1;
+    if (b.isError) errCount += 1;
+    if (!b.done) runningBlock = b;
+    const d = b.durationMs > 0 ? b.durationMs : b.endedAt && b.startedAt ? Math.max(0, b.endedAt - b.startedAt) : 0;
+    totalDurMs += d;
+  }
+  const parts = [];
+  if (readCnt > 0) parts.push(`${readCnt} okuma`);
+  if (searchCnt > 0) parts.push(`${searchCnt} arama`);
+  if (editCnt > 0) parts.push(`${editCnt} düzenleme`);
+  if (shellCnt > 0) parts.push(`${shellCnt} komut`);
+  if (otherCnt > 0) parts.push(`${otherCnt} diğer`);
+  return {
+    total: (items || []).length,
+    breakdown: parts.join(", "),
+    totalDurMs,
+    errCount,
+    runningBlock,
+  };
+}

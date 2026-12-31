@@ -171,10 +171,14 @@ pub async fn api_rag_embed_control(
             Json(res)
         }
         "stop" => {
-            let stopped = state.supervisor.stop_child("embed-server");
-            let running = tokio::task::spawn_blocking(|| port_open(DEFAULT_EMBED_PORT))
-                .await
-                .unwrap_or(false);
+            let sup = state.supervisor.clone();
+            let (stopped, running) = tokio::task::spawn_blocking(move || {
+                let stopped = sup.stop_child("embed-server");
+                let running = port_open(DEFAULT_EMBED_PORT);
+                (stopped, running)
+            })
+            .await
+            .unwrap_or((false, false));
             Json(json!({
                 "ok": true,
                 "stopped": stopped,
@@ -190,9 +194,17 @@ pub async fn api_rag_ingest(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    const MAX_INGEST_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_CHUNKS: usize = 500;
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("inline.md");
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let chunks = chunk_text_smart(text, 900, 120);
+    if text.len() > MAX_INGEST_BYTES {
+        return Json(json!({ "ok": false, "error": "Metin 2 MB RAG ingest sınırını aşıyor." }));
+    }
+    let mut chunks = chunk_text_smart(text, 900, 120);
+    if chunks.len() > MAX_CHUNKS {
+        chunks.truncate(MAX_CHUNKS);
+    }
     let (neural_vecs, mode) = fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
     let dim = neural_vecs.as_ref().and_then(|v| v.first()).map(|x| x.len()).unwrap_or(128);
     let data_dir = state.paths.data_dir.clone();
@@ -244,12 +256,30 @@ pub async fn api_rag_sync_folder(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let dir = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let pb = PathBuf::from(dir);
-    if dir.is_empty() || crate::server::is_protected_windows_path(&pb) {
+    if dir.is_empty() {
+        return Json(json!({ "ok": false, "error": "Klasör yolu boş." }));
+    }
+    let raw_pb = PathBuf::from(dir);
+    let cand = if raw_pb.is_absolute() { raw_pb } else { state.paths.root.join(raw_pb) };
+    if crate::server::is_protected_windows_path(&cand) {
         return Json(json!({ "ok": false, "error": "Korumalı veya geçersiz klasör yolu indekslenemez." }));
     }
+    if let Ok(meta) = std::fs::symlink_metadata(&cand)
+        && meta.file_type().is_symlink()
+    {
+        return Json(json!({ "ok": false, "error": "Sembolik bağ (symlink) klasör indekslenemez." }));
+    }
+    let Ok(canon_root) = std::fs::canonicalize(&state.paths.root) else {
+        return Json(json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." }));
+    };
+    let Ok(canon_dir) = std::fs::canonicalize(&cand) else {
+        return Json(json!({ "ok": false, "error": "Klasör bulunamadı." }));
+    };
+    if !canon_dir.starts_with(&canon_root) || crate::server::is_protected_windows_path(&canon_dir) {
+        return Json(json!({ "ok": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki klasörler indekslenebilir." }));
+    }
     let rag = RagStore::new(&state.paths.data_dir);
-    match rag.sync_folder_async(&pb, &state.http).await {
+    match rag.sync_folder_async(&canon_dir, &state.http).await {
         Ok(v) => Json(v),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }

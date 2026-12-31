@@ -1,4 +1,85 @@
 use super::*;
+use bytes::Bytes;
+
+fn is_sensitive_filename(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.trim_end_matches(['.', ' ']).to_ascii_lowercase())
+        .unwrap_or_default();
+    fname == ".env"
+        || fname.starts_with(".env.")
+        || fname.ends_with(".pem")
+        || fname.ends_with(".key")
+        || fname.ends_with(".pfx")
+        || fname.ends_with(".p12")
+        || fname.ends_with(".kdbx")
+        || matches!(
+            fname.as_str(),
+            ".npmrc"
+                | ".netrc"
+                | ".git-credentials"
+                | "id_rsa"
+                | "id_ed25519"
+                | "auth.json"
+                | "cloud-providers.json"
+                | "embed-config.json"
+                | "minus-memory.db"
+                | "web-session.db"
+                | "session.db"
+        )
+}
+
+fn is_under_allowed_workspace_roots(canon: &Path, root: &Path) -> bool {
+    if let Ok(canon_root) = std::fs::canonicalize(root)
+        && canon.starts_with(&canon_root)
+    {
+        return true;
+    }
+    let drops = minus_core::jarvis_temp_dir().join("drops");
+    if let Ok(canon_drops) = std::fs::canonicalize(&drops)
+        && canon.starts_with(&canon_drops)
+    {
+        return true;
+    }
+    false
+}
+
+/// Yolu izinli bir köke ve onun altındaki göreli parçaya ayırır; göreli yollar çalışma alanına aittir.
+/// İzinli kökler dışında kalan ya da var olmayan mutlak yollar için `None` döner.
+fn split_allowed_path(raw: &str, root: &Path) -> Option<(PathBuf, String)> {
+    let cleaned = raw.strip_prefix("file:").map_or(raw, |s| s.trim_start_matches('/'));
+    if !Path::new(cleaned).is_absolute() {
+        return Some((root.to_path_buf(), cleaned.to_string()));
+    }
+    let canon = std::fs::canonicalize(cleaned).ok()?;
+    [root.to_path_buf(), minus_core::jarvis_temp_dir().join("drops")]
+        .iter()
+        .filter_map(|base| std::fs::canonicalize(base).ok())
+        .find_map(|base| {
+            let inner = canon.strip_prefix(&base).ok()?.to_str()?.to_string();
+            Some((base, inner))
+        })
+}
+
+fn has_symlink_component(path: &Path, stop_at: Option<&Path>) -> bool {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+        if stop_at.is_some_and(|s| cur == s) {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    false
+}
 pub(super) async fn api_memory_global_summary(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -21,7 +102,21 @@ pub(super) async fn api_file_read(
     if rel.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
     }
-    match read_text_file_safe(&state.paths.root, rel) {
+    let Some((base, inner)) = split_allowed_path(rel, &state.paths.root) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "çalışma alanı dışından dosya okunamaz" })),
+        )
+            .into_response();
+    };
+    if is_sensitive_filename(Path::new(&inner)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "gizli bilgi içeren dosya okunamaz" })),
+        )
+            .into_response();
+    }
+    match read_text_file_safe(&base, &inner) {
         Ok(content) => Json(json!({ "ok": true, "path": rel, "content": content })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
@@ -46,13 +141,30 @@ pub(super) async fn api_local_image(
     } else {
         state.paths.root.join(candidate)
     };
-    let Ok(canon) = std::fs::canonicalize(&resolved) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "görsel bulunamadı" }))).into_response();
-    };
-    if is_protected_windows_path(&canon) {
+    if is_protected_windows_path(&resolved) || is_sensitive_filename(&resolved) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "korumalı sistem dizininden görsel okunamaz" })),
+        )
+            .into_response();
+    }
+    if has_symlink_component(&resolved, Some(&state.paths.root)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "sembolik bağ (symlink) üzerinden görsel okunamaz" })),
+        )
+            .into_response();
+    }
+    let Ok(canon) = std::fs::canonicalize(&resolved) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "görsel bulunamadı" }))).into_response();
+    };
+    if !is_under_allowed_workspace_roots(&canon, &state.paths.root)
+        || is_protected_windows_path(&canon)
+        || is_sensitive_filename(&canon)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "çalışma alanı dışından veya korumalı dizinden görsel okunamaz" })),
         )
             .into_response();
     }
@@ -129,13 +241,30 @@ pub(super) async fn api_local_media(
     } else {
         state.paths.root.join(candidate)
     };
-    let Ok(canon) = std::fs::canonicalize(&resolved) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "medya dosyası bulunamadı" }))).into_response();
-    };
-    if is_protected_windows_path(&canon) {
+    if is_protected_windows_path(&resolved) || is_sensitive_filename(&resolved) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "korumalı sistem dizininden dosya okunamaz" })),
+        )
+            .into_response();
+    }
+    if has_symlink_component(&resolved, Some(&state.paths.root)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "sembolik bağ (symlink) üzerinden medya okunamaz" })),
+        )
+            .into_response();
+    }
+    let Ok(canon) = std::fs::canonicalize(&resolved) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "medya dosyası bulunamadı" }))).into_response();
+    };
+    if !is_under_allowed_workspace_roots(&canon, &state.paths.root)
+        || is_protected_windows_path(&canon)
+        || is_sensitive_filename(&canon)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "çalışma alanı dışından veya korumalı dizinden medya okunamaz" })),
         )
             .into_response();
     }
@@ -158,8 +287,6 @@ pub(super) async fn api_local_media(
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "pdf" => "application/pdf",
-        "csv" => "text/csv; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
@@ -302,11 +429,14 @@ pub(super) async fn api_reveal_file(
     } else {
         state.paths.root.join(candidate)
     };
+    if is_protected_windows_path(&resolved) || has_symlink_component(&resolved, Some(&state.paths.root)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "korumalı veya symlink yolu" }))).into_response();
+    }
     let Ok(canon) = std::fs::canonicalize(&resolved) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "dosya bulunamadı" }))).into_response();
     };
-    if is_protected_windows_path(&canon) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "korumalı sistem dizini" }))).into_response();
+    if !is_under_allowed_workspace_roots(&canon, &state.paths.root) || is_protected_windows_path(&canon) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "çalışma alanı dışı veya korumalı sistem dizini" }))).into_response();
     }
     let display = canon.display().to_string();
     let clean_win = display.strip_prefix(r"\\?\").unwrap_or(&display).to_string();
@@ -414,8 +544,18 @@ pub(super) async fn api_upload_drop(
         {
             return Err((StatusCode::FORBIDDEN, "symlink üzerine yazılamaz".to_string()));
         }
-        std::fs::write(&out_path, &bytes)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            f.write_all(&bytes)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            f.sync_all()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
         let ext = out_path
             .extension()
             .and_then(|e| e.to_str())
@@ -897,6 +1037,7 @@ pub(super) async fn api_workspace_symbols(
 }
 
 pub(super) async fn api_workspace_symbol_body(
+    State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let raw_path = q.get("path").map(|s| s.trim()).unwrap_or("");
@@ -905,8 +1046,12 @@ pub(super) async fn api_workspace_symbol_body(
     if raw_path.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "path gerekli" }))).into_response();
     }
-    let pb = PathBuf::from(raw_path);
-    if is_protected_windows_path(&pb) {
+    let raw_pb = PathBuf::from(raw_path);
+    let pb = if raw_pb.is_absolute() { raw_pb } else { state.paths.root.join(raw_pb) };
+    if is_protected_windows_path(&pb)
+        || is_sensitive_filename(&pb)
+        || has_symlink_component(&pb, Some(&state.paths.root))
+    {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
     }
     const MAX_SYMBOL_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -931,8 +1076,11 @@ pub(super) async fn api_workspace_symbol_body(
             return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
         }
     };
-    if is_protected_windows_path(&canon) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Dosya okunamadı veya engellendi" }))).into_response();
+    let Ok(canon_root) = tokio::fs::canonicalize(&state.paths.root).await else {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi" }))).into_response();
+    };
+    if !canon.starts_with(&canon_root) || is_protected_windows_path(&canon) || is_sensitive_filename(&canon) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Çalışma alanı dışındaki dosya okunamaz" }))).into_response();
     }
     match tokio::fs::read_to_string(&canon).await {
         Ok(content) => {
@@ -1008,10 +1156,8 @@ pub(super) async fn api_notes_save(
     let raw_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let dir = state.paths.notes_dir.clone();
-    let cache_db = tool_cache_db_path(&state);
     let res = tokio::task::spawn_blocking(move || {
         let saved = save_note(&dir, &raw_name, &content)?;
-        let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
         Ok::<String, String>(saved)
     })
     .await
@@ -1027,12 +1173,8 @@ pub(super) async fn api_notes_delete(
     AxumPath(name): AxumPath<String>,
 ) -> Response {
     let dir = state.paths.notes_dir.clone();
-    let cache_db = tool_cache_db_path(&state);
     let res = tokio::task::spawn_blocking(move || {
         let removed = delete_note(&dir, &name)?;
-        if removed {
-            let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
-        }
         Ok::<bool, &'static str>(removed)
     })
     .await
@@ -1085,13 +1227,16 @@ pub(super) async fn api_todos_add(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let aciklama = body.get("aciklama").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let aciklama = body.get("aciklama").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if aciklama.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "aciklama gerekli" }))).into_response();
     }
     let sid = body.get("session_id").and_then(|v| v.as_str());
     let path = session_todos_path(&state, sid);
-    match todos::add_todo(&path, aciklama) {
+    let res = tokio::task::spawn_blocking(move || todos::add_todo(&path, &aciklama))
+        .await
+        .unwrap_or_else(|e| Err(format!("Görev ekleme görevi başarısız: {e}")));
+    match res {
         Ok(item) => Json(json!({ "ok": true, "item": item })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
@@ -1101,19 +1246,31 @@ pub(super) async fn api_todos_update(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let durum = body.get("durum").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let durum = body.get("durum").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if id.is_empty() || durum.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id ve durum gerekli" }))).into_response();
     }
-    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let sid_is_none = body.get("session_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).is_none();
+    let sid = body.get("session_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     let path = session_todos_path(&state, sid);
-    match todos::update_todo_status(&path, id, durum) {
-        Ok(true) => Json(json!({ "ok": true, "id": id, "durum": todos::normalize_status(durum), "source": "todos" })).into_response(),
-        Ok(false) => match todos::update_todo_status(&state.paths.web_todos_json, id, durum) {
-            Ok(found) => Json(json!({ "ok": found, "id": id, "durum": todos::normalize_status(durum), "source": "web_todos" })).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
-        },
+    let web_path = state.paths.web_todos_json.clone();
+    let id_bg = id.clone();
+    let durum_bg = durum.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(bool, &'static str), String> {
+        if todos::update_todo_status(&path, &id_bg, &durum_bg)? {
+            return Ok((true, "todos"));
+        }
+        if sid_is_none {
+            let found = todos::update_todo_status(&web_path, &id_bg, &durum_bg)?;
+            return Ok((found, "web_todos"));
+        }
+        Ok((false, "todos"))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Görev güncelleme görevi başarısız: {e}")));
+    match res {
+        Ok((ok, source)) => Json(json!({ "ok": ok, "id": id, "durum": todos::normalize_status(&durum), "source": source })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
@@ -1122,18 +1279,28 @@ pub(super) async fn api_todos_delete(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if id.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id gerekli" }))).into_response();
     }
-    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let sid = body.get("session_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let sid_is_none = sid.is_none();
     let path = session_todos_path(&state, sid);
-    match todos::delete_todo(&path, id) {
-        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Ok(false) => match todos::delete_todo(&state.paths.web_todos_json, id) {
-            Ok(found) => Json(json!({ "ok": found, "id": id })).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
-        },
+    let web_path = state.paths.web_todos_json.clone();
+    let id_bg = id.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        if todos::delete_todo(&path, &id_bg)? {
+            return Ok(true);
+        }
+        if sid_is_none {
+            return todos::delete_todo(&web_path, &id_bg);
+        }
+        Ok(false)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Görev silme görevi başarısız: {e}")));
+    match res {
+        Ok(found) => Json(json!({ "ok": found, "id": id })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
@@ -1143,15 +1310,25 @@ pub(super) async fn api_todos_clear(
     Json(body): Json<Value>,
 ) -> Response {
     let only_completed = body.get("only_completed").and_then(|v| v.as_bool()).unwrap_or(true);
-    let sid = body.get("session_id").and_then(|v| v.as_str());
+    let sid = body.get("session_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let sid_is_none = sid.is_none();
     let path = session_todos_path(&state, sid);
-    let r1 = todos::clear_todos(&path, only_completed).unwrap_or(0);
-    let r2 = if sid.is_none() {
-        todos::clear_todos(&state.paths.web_todos_json, only_completed).unwrap_or(0)
-    } else {
-        0
-    };
-    Json(json!({ "ok": true, "removed": r1 + r2 })).into_response()
+    let web_path = state.paths.web_todos_json.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let r1 = todos::clear_todos(&path, only_completed)?;
+        let r2 = if sid_is_none {
+            todos::clear_todos(&web_path, only_completed)?
+        } else {
+            0
+        };
+        Ok(r1 + r2)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Görev temizleme görevi başarısız: {e}")));
+    match res {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 pub(crate) fn extract_symbol_from_line(tr: &str) -> Option<(&'static str, &str)> {

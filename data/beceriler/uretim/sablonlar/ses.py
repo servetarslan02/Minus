@@ -10,7 +10,7 @@ calis("git", "clone", "-q", "https://github.com/hkchengrex/MMAudio", "/tmp/mm")
 calis("git", "-C", "/tmp/mm", "checkout", "-q", KOMIT)
 calis("uv", "venv", "-q", "-p", "3.11", "/tmp/v")
 py = "/tmp/v/bin/python"
-calis("uv", "pip", "install", "-q", "-p", py, "torch", "torchvision", "torchaudio", "--index-url", "https://download.pytorch.org/whl/cu126")
+calis("uv", "pip", "install", "-q", "-p", py, "torch==2.6.0", "torchvision==0.21.0", "torchaudio==2.6.0", "--index-url", "https://download.pytorch.org/whl/cu126")
 calis("uv", "pip", "install", "-q", "-p", py, "-e", ".", "soundfile", cwd="/tmp/mm")
 print("kurulum", int(time.time() - t0), "sn", flush=True)
 s = json.loads(SIPARIS)
@@ -21,15 +21,19 @@ for i in s["istekler"]:
     try:
         for n in range(1, i.get("adet", 3) + 1):
             out = f"/tmp/out/{i['ad']}-{n}"
-            calis(py, "demo.py", "--prompt", i["tarif"], "--duration", str(i.get("sure", 3)), "--seed", str(int(time.time()) % 100000 + n),
+            calis(py, "demo.py", f"--prompt={i['tarif']}", "--duration", str(i.get("sure", 3)), "--seed", str(int(time.time()) % 100000 + n),
                   "--output", out, "--full_precision", cwd="/tmp/mm")
-            flac = glob.glob(out + "/*.flac")[0]
+            flacs = glob.glob(out + "/*.flac")
+            if not flacs:
+                raise RuntimeError(f"Ses ciktisi uretilemedi: {out}")
+            flac = flacs[0]
             ad = f"{i['ad']}-{n}.wav"
-            calis(py, "-c", f"import soundfile as sf; d, r = sf.read({flac!r}); sf.write({'/kaggle/working/cikti/' + ad!r}, d, r)")
+            calis(py, "-c", "import soundfile as sf, sys; d, r = sf.read(sys.argv[1]); sf.write(sys.argv[2], d, r)", flac, f"/kaggle/working/cikti/{ad}")
             dosyalar.append(ad)
         rapor.append({"ad": i["ad"], "tarif": i["tarif"], "dosyalar": dosyalar})
     except Exception as e:
         rapor.append({"ad": i["ad"], "hata": repr(e)[:500]})
     print(i["ad"], int(time.time() - t), "sn", flush=True)
-json.dump(rapor, open("/kaggle/working/cikti/rapor.json", "w"), ensure_ascii=False, indent=1)
+with open("/kaggle/working/cikti/rapor.json", "w", encoding="utf-8") as _f:
+    json.dump(rapor, _f, ensure_ascii=False, indent=1)
 print("toplam", int(time.time() - t0), "sn")

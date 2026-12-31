@@ -1,11 +1,11 @@
 import { api } from "../api.js";
 
 export function useChatCommands({
-  sessionId, activeSessionRef, compacting, setCompacting, setInput, setSlashOpen,
-  setBrowserOpen, setTheme, setSessionCtxById,
+  sessionId, activeSessionRef, compacting, setCompacting,
+  setTheme, setSessionCtxById,
   newChat, openSession, openStudio, loadSessions, exportChatMarkdown,
-  refreshStatus, toast,
-  activeModel, effort, input, messages, sessions, setEffort, streaming,
+  toast,
+  activeModel, effort, messages, setEffort, streaming,
 }) {
   const runCompactSession = async () => {
     if (compacting) return;
@@ -78,9 +78,13 @@ export function useChatCommands({
       return true;
     }
     if (k === "effort") {
-      const order = ["off", "low", "medium", "high", "xhigh"];
+      const order = ["off", "low", "medium", "high", "xhigh", "max"];
       const arg = rest.trim().toLowerCase();
-      const next = order.includes(arg) ? arg : order[(order.indexOf(effort) + 1) % order.length];
+      if (arg && !order.includes(arg)) {
+        toast(`Geçersiz efor seviyesi: "${arg}". Geçerli değerler: ${order.join(", ")}`, "err");
+        return true;
+      }
+      const next = arg ? arg : order[(order.indexOf(effort) + 1) % order.length];
       setEffort(next);
       toast(`Düşünme eforu: ${next}`, "ok");
       return true;

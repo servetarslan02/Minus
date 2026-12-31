@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   Database,
   Search,
@@ -37,6 +37,13 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
     cloudflare_env_ready: false,
   });
   const [embedTest, setEmbedTest] = useState(null);
+  const ingestAbortRef = useRef(null);
+  const archiveAbortRef = useRef(null);
+
+  useEffect(() => () => {
+    ingestAbortRef.current?.abort();
+    archiveAbortRef.current?.abort();
+  }, []);
 
   const loadStats = async () => {
     try {
@@ -140,8 +147,9 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
     }
   };
 
+  const refreshStats = useEffectEvent(loadStats);
   useEffect(() => {
-    loadStats();
+    refreshStats();
   }, [refreshTick]);
 
   const runSearch = async () => {
@@ -163,30 +171,40 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
 
   const syncFolder = async () => {
     if (!folderPath.trim()) return toast?.("Klasör yolu gir.", "err");
+    ingestAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    ingestAbortRef.current = ctrl;
     setBusy((b) => ({ ...b, ingest: true }));
     try {
       const r = await api("/api/rag/sync-folder", {
         method: "POST",
         body: JSON.stringify({ path: folderPath.trim() }),
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted) return;
       setLastLog(JSON.stringify(r));
       toast?.(r.ok === false ? r.error : "Klasör senkronize edildi.", r.ok === false ? "err" : "ok");
       loadStats();
     } catch (e) {
-      toast?.(e.message, "err");
+      if (e?.name !== "AbortError" && !ctrl.signal.aborted) toast?.(e.message, "err");
     } finally {
-      setBusy((b) => ({ ...b, ingest: false }));
+      if (ingestAbortRef.current === ctrl) setBusy((b) => ({ ...b, ingest: false }));
     }
   };
 
   const ingestFile = async () => {
     if (!filePath.trim()) return toast?.("Dosya yolu gir.", "err");
+    ingestAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    ingestAbortRef.current = ctrl;
     setBusy((b) => ({ ...b, ingest: true }));
     try {
       const r = await api("/api/rag/ingest-file", {
         method: "POST",
         body: JSON.stringify({ path: filePath.trim() }),
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted) return;
       setLastLog(JSON.stringify(r));
       toast?.(
         r.ok ? `${r.chunks_added || 0} parça eklendi (${r.embedding_mode}).` : r.error || "Hata",
@@ -194,9 +212,9 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
       );
       loadStats();
     } catch (e) {
-      toast?.(e.message, "err");
+      if (e?.name !== "AbortError" && !ctrl.signal.aborted) toast?.(e.message, "err");
     } finally {
-      setBusy((b) => ({ ...b, ingest: false }));
+      if (ingestAbortRef.current === ctrl) setBusy((b) => ({ ...b, ingest: false }));
     }
   };
 
@@ -223,12 +241,17 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
   };
 
   const archiveSessions = async () => {
+    archiveAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    archiveAbortRef.current = ctrl;
     setBusy((b) => ({ ...b, archive: true }));
     try {
       const r = await api("/api/rag/archive-sessions", {
         method: "POST",
         body: JSON.stringify({ limit: 50 }),
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted) return;
       setLastLog(JSON.stringify(r));
       if (r.ok === false) {
         toast?.(r.error || "Sohbet arşivi başarısız", "err");
@@ -237,9 +260,9 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
       }
       loadStats();
     } catch (e) {
-      toast?.(e.message, "err");
+      if (e?.name !== "AbortError" && !ctrl.signal.aborted) toast?.(e.message, "err");
     } finally {
-      setBusy((b) => ({ ...b, archive: false }));
+      if (archiveAbortRef.current === ctrl) setBusy((b) => ({ ...b, archive: false }));
     }
   };
 
@@ -413,7 +436,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
             ) : (
               hits.map((h, i) => (
                 <div
-                  key={i}
+                  key={h.id ?? `${h.doc_path || h.path || "doc"}:${h.chunk_index ?? i}`}
                   className="p-3.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2">

@@ -6,7 +6,12 @@ KOMIT = "6793c6640ff01c8fb389f3993434124bb43d2933"
 t0 = time.time()
 def calis(*k, **kw):
     print("$", " ".join(k), flush=True); subprocess.run(k, check=True, **kw)
-subprocess.run("apt-get install -y -qq libxrender1 libxi6 libxkbcommon0 libsm6 libgl1 >/dev/null 2>&1", shell=True)
+subprocess.run(
+    ["apt-get", "install", "-y", "-qq", "libxrender1", "libxi6", "libxkbcommon0", "libsm6", "libgl1"],
+    check=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
 calis(sys.executable, "-m", "pip", "install", "-q", "uv")
 calis("git", "clone", "-q", "https://github.com/VAST-AI-Research/UniRig", "/tmp/ur")
 calis("git", "-C", "/tmp/ur", "checkout", "-q", KOMIT)
@@ -263,13 +268,24 @@ for i in SIPARIS["istekler"]:
               "--target", girdi, "--output", f"/kaggle/working/cikti/{ad}")
             dosyalar.append(ad)
         # Unity FBX'e gomulu dokuyu almiyor; GLB'deki ilk gorsel ayri dosya olarak verilir.
-        g = open(f"/kaggle/working/cikti/{i['ad']}-iskeletli.glb", "rb").read()
-        n = int.from_bytes(g[12:16], "little"); j = json.loads(g[20:20 + n]); ikili = g[20 + n + 8:]
-        if j.get("images"):
-            im = j["images"][0]; bv = j["bufferViews"][im["bufferView"]]; o = bv.get("byteOffset", 0)
-            ad = f"{i['ad']}-iskeletli-doku." + ("jpg" if "jpeg" in im.get("mimeType", "") else "png")
-            open(f"/kaggle/working/cikti/{ad}", "wb").write(ikili[o:o + bv["byteLength"]])
-            dosyalar.append(ad)
+        with open(f"/kaggle/working/cikti/{i['ad']}-iskeletli.glb", "rb") as _gf:
+            g = _gf.read()
+        if len(g) >= 28 and g[:4] == b"glTF":
+            n = int.from_bytes(g[12:16], "little")
+            bin_off = 20 + n + 8
+            if n > 0 and 20 + n <= len(g) and bin_off <= len(g):
+                j = json.loads(g[20:20 + n])
+                ikili = g[bin_off:]
+                if j.get("images"):
+                    im = j["images"][0]
+                    bv = j["bufferViews"][im["bufferView"]]
+                    o = int(bv.get("byteOffset", 0))
+                    bl = int(bv.get("byteLength", 0))
+                    if o >= 0 and bl > 0 and o + bl <= len(ikili):
+                        ad = f"{i['ad']}-iskeletli-doku." + ("jpg" if "jpeg" in im.get("mimeType", "") else "png")
+                        with open(f"/kaggle/working/cikti/{ad}", "wb") as _df:
+                            _df.write(ikili[o:o + bl])
+                        dosyalar.append(ad)
         esik = 0.5 if en_iyi.get("insan", True) else 2.0
         if en_iyi["uzun3x"] > esik:
             uyari = (f"bukme testi gecmedi: kenarlarin %{en_iyi['uzun3x']}'i 3 kattan fazla uzuyor (esik %{esik}); "

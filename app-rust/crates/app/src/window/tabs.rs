@@ -5,6 +5,11 @@ use std::sync::{
 };
 
 pub const DEFAULT_HOME_URL: &str = "http://127.0.0.1:8765/browser-home";
+
+pub fn default_home_url() -> String {
+    let port = crate::server::actual_web_port().unwrap_or(8765);
+    format!("http://127.0.0.1:{port}/browser-home")
+}
 /// Yerleşik otomatik çerez/GDPR/KVKK engelleyici + kozmetik reklam gizleyici + pasif konsol/ağ izleyici.
 pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
 (() => {
@@ -39,14 +44,17 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
     arr.push(item);
     if (arr.length > 40) arr.shift();
   };
+  const safeStr = (x) => {
+    try { return String(x); } catch { return '[Unstringifiable]'; }
+  };
   const origErr = console.error.bind(console);
   const origWarn = console.warn.bind(console);
   console.error = (...a) => {
-    pushLog(window.__jarvisConsoleLog, { level: 'error', ts: Date.now(), text: a.map(String).join(' ').slice(0, 300) });
+    pushLog(window.__jarvisConsoleLog, { level: 'error', ts: Date.now(), text: a.map(safeStr).join(' ').slice(0, 300) });
     return origErr(...a);
   };
   console.warn = (...a) => {
-    pushLog(window.__jarvisConsoleLog, { level: 'warn', ts: Date.now(), text: a.map(String).join(' ').slice(0, 300) });
+    pushLog(window.__jarvisConsoleLog, { level: 'warn', ts: Date.now(), text: a.map(safeStr).join(' ').slice(0, 300) });
     return origWarn(...a);
   };
   window.addEventListener('error', (e) => {
@@ -120,12 +128,9 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
 
   const EXACT_SELECTORS = [
     '#onetrust-reject-all-handler',
-    '#onetrust-accept-btn-handler',
     '#CybotCookiebotDialogBodyButtonDecline',
-    '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
     '#didomi-notice-disagree-button',
-    '.didomi-continue-without-agreeing',
-    'form[action*="consent.google"] button'
+    '.didomi-continue-without-agreeing'
   ];
   const CONSENT_SCOPES = '#onetrust-consent-sdk, #CybotCookiebotDialog, #didomi-host, .qc-cmp2-container, [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [aria-label*="cookie" i]';
   const SCOPED_REJECT_SELECTORS = [
@@ -203,7 +208,11 @@ pub enum WindowCmd {
     BrowserBack,
     BrowserForward,
     BrowserReload,
-    BrowserEval(String),
+    BrowserEval {
+        tab_id: Option<u32>,
+        expected_origin: Option<String>,
+        script: String,
+    },
     BrowserNewTab(String),
     BrowserSwitchTab(u32),
     BrowserCloseTab(u32),
@@ -282,12 +291,9 @@ fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
         eprintln!("[minus-window] browser_tabs.json geçici yazım hatası: {e}");
         return;
     }
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            eprintln!("[minus-window] browser_tabs.json atomik rename hatası: {e}");
-            let _ = std::fs::remove_file(&tmp);
-        }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        eprintln!("[minus-window] browser_tabs.json atomik rename hatası: {e}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -299,7 +305,7 @@ pub(super) fn window_proxy_store() -> &'static Mutex<Option<tao::event_loop::Eve
 
 fn native_browser_url_store() -> &'static Mutex<String> {
     static URL: OnceLock<Mutex<String>> = OnceLock::new();
-    URL.get_or_init(|| Mutex::new(DEFAULT_HOME_URL.to_string()))
+    URL.get_or_init(|| Mutex::new(default_home_url()))
 }
 
 fn native_tabs_snapshot_store() -> &'static Mutex<(u32, Vec<TabSummary>)> {
@@ -310,15 +316,26 @@ fn native_tabs_snapshot_store() -> &'static Mutex<(u32, Vec<TabSummary>)> {
 static NATIVE_BROWSER_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn short_title_from_url(url: &str) -> String {
-    if url.contains("/browser-home") {
+    let low_u = url.trim().to_ascii_lowercase();
+    let port = crate::server::actual_web_port().unwrap_or(8765);
+    let is_local_home = |prefix: &str| -> bool {
+        low_u
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/') || r.starts_with('?') || r.starts_with('#'))
+    };
+    if is_local_home(&format!("http://127.0.0.1:{port}/browser-home"))
+        || is_local_home(&format!("http://localhost:{port}/browser-home"))
+    {
         return "Yeni Sekme".to_string();
     }
-    let trimmed = url
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.");
-    if let Some(q_idx) = trimmed.find("?q=").or_else(|| trimmed.find("&q=")) {
+    let trimmed = url.trim();
+    let trimmed = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let trimmed = trimmed.strip_prefix("www.").unwrap_or(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(q_idx) = lower.find("?q=").or_else(|| lower.find("&q=")) {
         let after = &trimmed[q_idx + 3..];
         let raw_q = after.split('&').next().unwrap_or("");
         let plus_fixed = raw_q.replace('+', " ");
@@ -329,9 +346,10 @@ pub(super) fn short_title_from_url(url: &str) -> String {
             return format!("Ara: {}", decoded.trim().chars().take(18).collect::<String>());
         }
     }
-    let mut parts = trimmed.splitn(2, '/');
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let mut parts = without_query.splitn(2, '/');
     let host = parts.next().unwrap_or("Sekme");
-    let rest = parts.next().unwrap_or("").split('?').next().unwrap_or("").trim_end_matches('/');
+    let rest = parts.next().unwrap_or("").trim_end_matches('/');
     if host.is_empty() {
         "Yeni Sekme".to_string()
     } else if !rest.is_empty() {
@@ -342,10 +360,21 @@ pub(super) fn short_title_from_url(url: &str) -> String {
 }
 
 pub(super) fn is_main_jarvis_ui_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let is_home = trimmed.starts_with("http://127.0.0.1:8765/browser-home")
-        || trimmed.starts_with("http://localhost:8765/browser-home");
-    !is_home && (trimmed.starts_with("http://127.0.0.1:8765") || trimmed.starts_with("http://localhost:8765"))
+    let trimmed = url.trim().to_ascii_lowercase();
+    let port = crate::server::actual_web_port().unwrap_or(8765);
+    let matches_origin = |prefix: &str| -> bool {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+        } else {
+            false
+        }
+    };
+    let prefix_ip = format!("http://127.0.0.1:{port}");
+    let prefix_lh = format!("http://localhost:{port}");
+    let home_ip = format!("{prefix_ip}/browser-home");
+    let home_lh = format!("{prefix_lh}/browser-home");
+    let is_home = matches_origin(&home_ip) || matches_origin(&home_lh);
+    !is_home && (matches_origin(&prefix_ip) || matches_origin(&prefix_lh))
 }
 
 pub(super) fn set_native_browser_url(url: &str) {
@@ -441,10 +470,13 @@ pub fn native_browser_tabs_json() -> (u32, Vec<Value>) {
 
 pub fn send_window_cmd(cmd: WindowCmd) -> bool {
     if let WindowCmd::BrowserNavigate(ref u) = cmd {
+        if minus_browser::is_safe_browser_navigation_url(u).is_err() {
+            return false;
+        }
         set_native_browser_url(u);
     }
     if let WindowCmd::BrowserHome = cmd {
-        set_native_browser_url(DEFAULT_HOME_URL);
+        set_native_browser_url(&default_home_url());
     }
     if let WindowCmd::SetBrowserLayout { visible, .. } = cmd {
         NATIVE_BROWSER_VISIBLE.store(visible, Ordering::Relaxed);
@@ -468,5 +500,23 @@ mod tests {
         let host_url = format!("{}{}", "https://www.", "ornek.local/rehber");
         assert_eq!(short_title_from_url(&host_url), "ornek.local/rehber");
         assert_eq!(short_title_from_url(""), "Yeni Sekme");
+    }
+
+    #[test]
+    fn browser_navigate_rejects_unsafe_url_before_updating_state() {
+        set_native_browser_url("https://example.com/safe");
+        let before = native_browser_url();
+        assert!(!send_window_cmd(WindowCmd::BrowserNavigate("javascript:alert(1)".to_string())));
+        assert!(!send_window_cmd(WindowCmd::BrowserNavigate("file:///C:/Windows/win.ini".to_string())));
+        assert!(!send_window_cmd(WindowCmd::BrowserNavigate("http://169.254.169.254/latest/meta-data".to_string())));
+        assert_eq!(native_browser_url(), before);
+    }
+
+    #[test]
+    fn cookie_consent_js_has_no_accept_all_selectors() {
+        assert!(!COOKIE_CONSENT_AUTO_DISMISS_JS.contains("onetrust-accept-btn-handler"));
+        assert!(!COOKIE_CONSENT_AUTO_DISMISS_JS.contains("AllowAll"));
+        assert!(!COOKIE_CONSENT_AUTO_DISMISS_JS.contains("consent.google"));
+        assert!(COOKIE_CONSENT_AUTO_DISMISS_JS.contains("onetrust-reject-all-handler"));
     }
 }

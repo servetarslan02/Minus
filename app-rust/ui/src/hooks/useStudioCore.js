@@ -32,10 +32,13 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
   });
 
   // SKILLS
+  const modelsReqSeqRef = useRef(0);
   const loadModels = async (announce = false) => {
+    const reqId = ++modelsReqSeqRef.current;
     setBusy("models", true);
     try {
       const d = await api("/api/models");
+      if (reqId !== modelsReqSeqRef.current) return;
       setModelsData(d);
       setIniRaw(d.ini_raw || "");
       const star = d.ini_sections?.["*"] || {};
@@ -47,19 +50,37 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
           d.models?.find((m) => m.id === cur.id)
         : null;
       const isStrataItem = (m) => m?.provider === "strata" || m?.kind === "strata";
+      const activeCfgPath = String(d.active_strata_config_path || "").trim().replace(/\\/g, "/").toLowerCase();
+      const activeStrataId = String(d.active_strata_model_id || "").trim().toLowerCase();
+      const activeYamlId = String(d.active?.model || "").trim().toLowerCase();
+      const matchesId = (m, target) => {
+        if (!m || !target) return false;
+        const mid = String(m.id || "").trim().toLowerCase();
+        const mn = String(m.strata_config?.model_name || "").trim().toLowerCase();
+        return mid === target || mn === target || mid === `strata-${target}` || (mn && `strata-${mn}` === target);
+      };
+      const matchActiveConfig =
+        (activeCfgPath &&
+          d.models?.find(
+            (m) => String(m?.strata_config?.config_path || "").trim().replace(/\\/g, "/").toLowerCase() === activeCfgPath
+          )) ||
+        (activeStrataId && d.models?.find((m) => matchesId(m, activeStrataId))) ||
+        (activeYamlId && d.models?.find((m) => matchesId(m, activeYamlId))) ||
+        null;
       const first =
         matchCurrent ||
         d.models?.find((m) => m.active_strata) ||
         d.models?.find((m) => m.starting_strata) ||
+        matchActiveConfig ||
         d.models?.find((m) => isStrataItem(m) && m.has_strata_config) ||
         d.models?.find((m) => isStrataItem(m)) ||
         d.models?.[0];
       if (first) selectModelForEdit(first, star, d);
       if (announce) toast(`${(d.models || []).length} model tarandı.`);
     } catch (e) {
-      toast(e.message, "err");
+      if (reqId === modelsReqSeqRef.current) toast(e.message, "err");
     } finally {
-      setBusy("models", false);
+      if (reqId === modelsReqSeqRef.current) setBusy("models", false);
     }
   };
 
@@ -82,15 +103,15 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       id: m.in_ini || m.id,
       path: m.path || "",
       mmproj: ic.mmproj || m.suggested_mmproj || "",
-      "ctx-size": String(sc.max_context || ic["ctx-size"] || opts.context_size || star["ctx-size"] || 131072),
-      max_tokens: String(yc.max_tokens || ic.max_tokens || 12288),
-      "n-gpu-layers": String(ic["n-gpu-layers"] || star["n-gpu-layers"] || "auto"),
-      "flash-attn": String(ic["flash-attn"] || star["flash-attn"] || "on"),
-      "cache-type-k": String(ic["cache-type-k"] || star["cache-type-k"] || "q4_0"),
-      "cache-type-v": String(ic["cache-type-v"] || star["cache-type-v"] || "q4_0"),
-      "batch-size": String(ic["batch-size"] || star["batch-size"] || 512),
-      "ubatch-size": String(ic["ubatch-size"] || star["ubatch-size"] || 512),
-      parallel: String(ic.parallel || star.parallel || 1),
+      "ctx-size": String(sc.max_context ?? ic["ctx-size"] ?? opts.context_size ?? star["ctx-size"] ?? 131072),
+      max_tokens: String(yc.max_tokens ?? ic.max_tokens ?? 12288),
+      "n-gpu-layers": String(ic["n-gpu-layers"] ?? star["n-gpu-layers"] ?? "auto"),
+      "flash-attn": String(ic["flash-attn"] ?? star["flash-attn"] ?? "on"),
+      "cache-type-k": String(ic["cache-type-k"] ?? star["cache-type-k"] ?? "q4_0"),
+      "cache-type-v": String(ic["cache-type-v"] ?? star["cache-type-v"] ?? "q4_0"),
+      "batch-size": String(ic["batch-size"] ?? star["batch-size"] ?? 512),
+      "ubatch-size": String(ic["ubatch-size"] ?? star["ubatch-size"] ?? 512),
+      parallel: String(ic.parallel ?? star.parallel ?? 1),
       temp: String(samp.temperature ?? ic.temp ?? yc.temperature ?? star.temp ?? 0.8),
       "top-p": String(samp.top_p ?? ic["top-p"] ?? yc.top_p ?? star["top-p"] ?? 0.95),
       "top-k": String(samp.top_k ?? ic["top-k"] ?? opts.top_k ?? star["top-k"] ?? 64),
@@ -99,24 +120,24 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       strata_config_path: sc.config_path || "",
       strata_kv: String(sc.kv || "int8"),
       strata_kv_grow: sc.kv_grow !== undefined ? Boolean(sc.kv_grow) : false,
-      strata_kv_resident: String(sc.kv_resident || "0"),
+      strata_kv_resident: String(sc.kv_resident ?? "0"),
       strata_prompt_cache_spread: sc.prompt_cache_spread !== undefined ? Boolean(sc.prompt_cache_spread) : false,
       strata_vram_elastic: sc.vram_elastic !== undefined ? Boolean(sc.vram_elastic) : false,
       strata_mtp_mode: String(sc.mtp_mode || "auto"),
       strata_drafting: String(sc.drafting || "auto"),
       strata_batch_mtp: sc.batch_mtp !== undefined ? Boolean(sc.batch_mtp) : false,
-      strata_parallel: String(sc.parallel || "1"),
-      strata_reasoning_budget_tokens: String(sc.reasoning_budget_tokens || "0"),
+      strata_parallel: String(sc.parallel ?? "1"),
+      strata_reasoning_budget_tokens: String(sc.reasoning_budget_tokens ?? "0"),
       strata_fit_max_tokens: sc.fit_max_tokens !== undefined ? Boolean(sc.fit_max_tokens) : true,
       strata_effort_position: String(sc.effort_position || "start"),
       strata_anthropic_thinking: String(sc.anthropic_thinking || "model"),
-      strata_idle_unload_s: String(sc.idle_unload_s || "0"),
+      strata_idle_unload_s: String(sc.idle_unload_s ?? "0"),
       strata_lazy_load: sc.lazy_load !== undefined ? Boolean(sc.lazy_load) : false,
-      strata_engine_silence_s: String(sc.engine_silence_s || "300"),
+      strata_engine_silence_s: String(sc.engine_silence_s ?? "300"),
       strata_api_monitor: sc.api_monitor !== undefined ? Boolean(sc.api_monitor) : false,
       strata_aliases: String(sc.aliases || ""),
-      strata_vision_tokens: String(sc.vision_tokens || "1024"),
-      strata_vision_min_tokens: String(sc.vision_min_tokens || "0"),
+      strata_vision_tokens: String(sc.vision_tokens ?? "1024"),
+      strata_vision_min_tokens: String(sc.vision_min_tokens ?? "0"),
       strata_min_p: String(samp.min_p ?? "0"),
       strata_repetition_penalty: String(samp.repetition_penalty ?? "1.0"),
       strata_presence_penalty: String(samp.presence_penalty ?? "0"),
@@ -124,13 +145,13 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       strata_penalty_last_n: String(samp.penalty_last_n ?? "64"),
       strata_seed: samp.seed !== undefined && samp.seed !== null ? String(samp.seed) : "",
       strata_expert_cache: String(sc.expert_cache || "auto"),
-      strata_vram_reserve: String(sc.vram_reserve_mib || "512"),
-      strata_prefill: String(sc.prefill || "4096"),
+      strata_vram_reserve: String(sc.vram_reserve_mib ?? "512"),
+      strata_prefill: String(sc.prefill ?? "4096"),
       strata_spec: String(sc.spec ?? "3"),
-      strata_spec_min_p: String(sc.spec_min_p || "0.5"),
+      strata_spec_min_p: String(sc.spec_min_p ?? "0.5"),
       strata_resource_profile: sc.resource_profile === "performance" ? "performance" : "work",
       strata_vision: sc.vision !== undefined ? Boolean(sc.vision) : true,
-      strata_ram_keep_gib: String(sc.ram_keep_gib || "5"),
+      strata_ram_keep_gib: String(sc.ram_keep_gib ?? "5"),
     });
   };
 
@@ -254,22 +275,25 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     }
   };
 
+  const toolsReqSeqRef = useRef(0);
   const loadTools = async (announce = false) => {
+    const reqId = ++toolsReqSeqRef.current;
     setBusy("tools", true);
     try {
       const [d, m] = await Promise.all([
         api(`/api/tools?ns=${encodeURIComponent(toolsNs)}&q=${encodeURIComponent(toolsQ)}`),
         api("/api/mcps").catch(() => ({ mcps: [] })),
       ]);
+      if (reqId !== toolsReqSeqRef.current) return;
       setToolsData(d);
       const list = m.mcps || [];
       setMcps(list);
       setSelectedMcps((prev) => prev.filter((name) => list.some((x) => x.name === name)));
       if (announce) toast(`${(d.tools || []).length} araç · ${list.length} MCP tarandı.`);
     } catch (e) {
-      toast(e.message, "err");
+      if (reqId === toolsReqSeqRef.current) toast(e.message, "err");
     } finally {
-      setBusy("tools", false);
+      if (reqId === toolsReqSeqRef.current) setBusy("tools", false);
     }
   };
 
@@ -363,7 +387,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
 
   const confirmAction = async (opts) => {
     if (typeof askConfirm === "function") return askConfirm(opts);
-    return true;
+    return false;
   };
 
   const deleteMcp = async (name) => {
@@ -423,7 +447,9 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     if (!name) return;
     const currentlyEnabled = mcp?.enabled !== false && mcp?.enable !== false;
     const nextEnabled = !currentlyEnabled;
-    const argsStr = Array.isArray(mcp?.args) ? mcp.args.join(" ") : String(mcp?.args || "");
+    const argsPayload = Array.isArray(mcp?.args)
+      ? mcp.args.map((a) => String(a ?? ""))
+      : String(mcp?.args || "");
     setBusy(`toggleMcp:${name}`, true);
     try {
       await api("/api/mcps", {
@@ -431,7 +457,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
         body: JSON.stringify({
           name,
           command: String(mcp?.command || ""),
-          args: argsStr,
+          args: argsPayload,
           url: String(mcp?.url || ""),
           enable: nextEnabled,
           restart_agent: true,

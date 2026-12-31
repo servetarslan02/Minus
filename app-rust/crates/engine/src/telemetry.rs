@@ -42,6 +42,7 @@ impl UsageTelemetry {
                 .get("prompt_tokens")
                 .or_else(|| u.get("input_tokens"))
                 .and_then(|x| x.as_u64())
+                && (pt > 0 || self.prompt_tokens == 0)
             {
                 self.prompt_tokens = pt;
                 self.source = "usage".to_string();
@@ -139,7 +140,8 @@ impl ProfileStatsStore {
         static INIT_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         let set = INIT_DBS.get_or_init(|| Mutex::new(HashSet::new()));
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if path.exists() && set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        let non_empty = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+        if non_empty && set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
             return Ok(());
         }
         Self::ensure_schema(path)?;
@@ -208,7 +210,15 @@ impl ProfileStatsStore {
                 ],
             )?;
             Ok(())
-        })
+        })?;
+        static RECORD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if RECORD_COUNT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(100)
+        {
+            let _ = self.prune_old_records(90, 50_000);
+        }
+        Ok(())
     }
 
     /// Eski veya tavan satır sayısını aşan telemetri kayıtlarını budar.
@@ -216,17 +226,21 @@ impl ProfileStatsStore {
         if !self.db_path.exists() {
             return Ok(0);
         }
+        Self::ensure_schema_once(&self.db_path)?;
         let cutoff_ms = now_ms().saturating_sub(max_age_days.max(1).saturating_mul(86_400 * 1000));
         let cap = i64::try_from(max_rows.max(1)).unwrap_or(50_000);
         with_db_write(&self.db_path, |conn| {
-            let mut removed = conn.execute(
+            let tx = conn.transaction()?;
+            let mut removed = tx.execute(
                 "DELETE FROM turn_stats WHERE ts_ms < ?1",
                 params![cutoff_ms],
             )?;
-            removed += conn.execute(
+            removed += tx.execute(
                 "DELETE FROM turn_stats WHERE id NOT IN (SELECT id FROM turn_stats ORDER BY id DESC LIMIT ?1)",
                 params![cap],
             )?;
+            tx.commit()?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             Ok(removed)
         })
     }
@@ -236,19 +250,23 @@ impl ProfileStatsStore {
         if !self.db_path.exists() {
             return json!({ "by_model": [], "recent": [] });
         }
-        let Ok(conn) = open_sqlite_ro(&self.db_path) else {
-            return json!({ "by_model": [], "recent": [] });
+        let conn = match open_sqlite_ro(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[minus-engine] profile_stats.db açılamadı: {e}");
+                return json!({ "by_model": [], "recent": [] });
+            }
         };
 
         let mut by_model = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
+        match conn.prepare(
             "SELECT model, backend, COUNT(*) AS runs,
                     AVG(decode_tps), AVG(ttft_ms), AVG(cache_hit_pct),
                     SUM(prompt_tokens), SUM(completion_tokens),
                     SUM(tool_calls), SUM(tool_healed), SUM(tool_errors)
              FROM turn_stats GROUP BY model, backend ORDER BY runs DESC",
-        )
-            && let Ok(rows) = stmt.query_map([], |r| {
+        ) {
+            Ok(mut stmt) => match stmt.query_map([], |r| {
                 Ok(json!({
                     "model": r.get::<_, String>(0)?,
                     "backend": r.get::<_, String>(1)?,
@@ -263,19 +281,27 @@ impl ProfileStatsStore {
                     "total_tool_errors": r.get::<_, i64>(10).unwrap_or(0),
                 }))
             }) {
-                for row in rows.flatten() {
-                    by_model.push(row);
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(v) => by_model.push(v),
+                            Err(e) => eprintln!("[minus-engine] by_model satır hatası: {e}"),
+                        }
+                    }
                 }
-            }
+                Err(e) => eprintln!("[minus-engine] by_model sorgu hatası: {e}"),
+            },
+            Err(e) => eprintln!("[minus-engine] by_model prepare hatası: {e}"),
+        }
 
         let mut recent = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
+        match conn.prepare(
             "SELECT ts_ms, session_id, model, backend, prompt_tokens, cached_tokens,
                     completion_tokens, ttft_ms, decode_tps, cache_hit_pct,
                     tool_calls, tool_healed, tool_errors, client
              FROM turn_stats ORDER BY id DESC LIMIT ?1",
-        )
-            && let Ok(rows) = stmt.query_map(params![safe_limit], |r| {
+        ) {
+            Ok(mut stmt) => match stmt.query_map(params![safe_limit], |r| {
                 Ok(json!({
                     "ts_ms": r.get::<_, i64>(0)?,
                     "session_id": r.get::<_, String>(1)?,
@@ -293,10 +319,18 @@ impl ProfileStatsStore {
                     "client": r.get::<_, String>(13)?,
                 }))
             }) {
-                for row in rows.flatten() {
-                    recent.push(row);
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(v) => recent.push(v),
+                            Err(e) => eprintln!("[minus-engine] recent satır hatası: {e}"),
+                        }
+                    }
                 }
-            }
+                Err(e) => eprintln!("[minus-engine] recent sorgu hatası: {e}"),
+            },
+            Err(e) => eprintln!("[minus-engine] recent prepare hatası: {e}"),
+        }
         json!({ "by_model": by_model, "recent": recent })
     }
 }
@@ -332,6 +366,12 @@ mod tests {
             "usage": { "prompt_tokens": 100, "cached_tokens": 500 }
         }));
         assert_eq!(t.cached_tokens, 100, "cached_tokens prompt_tokens değerini aşmamalı");
+        // Geçerli prompt_tokens sonrasında gelen prompt_tokens == 0 chunk'ı üzerine yazmamalı
+        t.ingest_chunk(&json!({
+            "usage": { "prompt_tokens": 0, "completion_tokens": 60 }
+        }));
+        assert_eq!(t.prompt_tokens, 100);
+        assert_eq!(t.completion_tokens, 60);
     }
 
     #[test]

@@ -1,6 +1,40 @@
 use super::*;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static MCPS_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_bytes(target: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
+    }
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp = target.with_file_name(format!("{name}.tmp.{pid}.{seq}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
 
 pub(super) fn mcps_json_path(state: &AppState) -> PathBuf {
     state.paths.data_dir.join("mcps.json")
@@ -84,13 +118,7 @@ pub(super) fn save_mcps_unlocked(state: &AppState, items: &[Value]) -> Result<()
         })
         .collect();
     let s = serde_json::to_string_pretty(&Value::Array(clean)).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, s).map_err(|e| e.to_string())?;
-    if let Err(e) = fs::rename(&tmp, &p) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    atomic_write_bytes(&p, s.as_bytes())
 }
 
 pub(super) async fn api_mcps_list(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -157,11 +185,11 @@ pub(super) async fn api_mcps_add(
             .into_response();
     }
     if !url.is_empty()
-        && ((!url.starts_with("http://") && !url.starts_with("https://")) || url.contains('@'))
+        && let Err(msg) = validate_mcp_url(&url)
     {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "url http:// veya https:// ile başlamalı ve kimlik bilgisi (@) içermemelidir" })),
+            Json(json!({ "ok": false, "error": msg })),
         )
             .into_response();
     }
@@ -242,13 +270,27 @@ pub(super) async fn api_mcps_delete(
         let before = json_items.len();
         json_items.retain(|it| !it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)));
         let removed = json_items.len() != before;
-        if removed {
-            let _ = save_mcps_unlocked(&state, &json_items);
-        }
+        if removed
+            && let Err(e) = save_mcps_unlocked(&state, &json_items) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("mcps.json kaydedilemedi: {e}") })),
+                )
+                    .into_response();
+            }
         removed
     };
     let reg = McpRegistryStore::new(&state.paths.data_dir);
-    let mut removed_db = reg.delete(&name).unwrap_or(false);
+    let mut removed_db = match reg.delete(&name) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("MCP kayıt defterinden silinemedi: {e}") })),
+            )
+                .into_response();
+        }
+    };
     if !removed_db
         && let Some(exact) = reg
             .list()
@@ -258,7 +300,16 @@ pub(super) async fn api_mcps_delete(
                 if n.eq_ignore_ascii_case(&name) { Some(n.to_string()) } else { None }
             })
     {
-        removed_db = reg.delete(&exact).unwrap_or(false);
+        removed_db = match reg.delete(&exact) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("MCP kayıt defterinden silinemedi: {e}") })),
+                )
+                    .into_response();
+            }
+        };
     }
     if !removed_json && !removed_db {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "MCP bulunamadı" }))).into_response();
@@ -459,12 +510,20 @@ fn validate_qwen_yaml(raw: &str) -> Result<(), String> {
         return Err("YAML içeriği boş olamaz.".to_string());
     }
     let mut has_mapping = false;
+    let mut block_scalar_indent: Option<usize> = None;
     for (idx, line) in raw.lines().enumerate() {
         let leading: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let indent = leading.len();
+        let t = line.trim();
+        if let Some(b_indent) = block_scalar_indent {
+            if t.is_empty() || indent > b_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
         if leading.contains('\t') {
             return Err(format!("Satır {}: YAML girintilemesinde sekme (tab) kullanılamaz.", idx + 1));
         }
-        let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with("---") || t == "..." {
             continue;
         }
@@ -473,6 +532,12 @@ fn validate_qwen_yaml(raw: &str) -> Result<(), String> {
         }
         if !t.contains(':') {
             return Err(format!("Satır {}: geçerli YAML anahtar:değer sözdizimi bulunamadı.", idx + 1));
+        }
+        if let Some((_, val)) = t.split_once(':') {
+            let v = val.trim();
+            if matches!(v, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                block_scalar_indent = Some(indent);
+            }
         }
         has_mapping = true;
     }
@@ -491,8 +556,13 @@ pub(super) async fn api_post_config(
         if let Err(e) = serde_json::from_str::<Value>(t_raw) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Geçersiz JSON: {e}") }))).into_response();
         }
-        if let Err(e) = fs::write(&state.paths.tarayici_json, t_raw) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        let target = state.paths.tarayici_json.clone();
+        let data = t_raw.as_bytes().to_vec();
+        let write_res = tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &data))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = write_res {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
         }
         let _ = tokio::task::spawn_blocking(|| mcp_client::pool_reset(Some("playwright"))).await;
         playwright_reset = true;
@@ -501,13 +571,23 @@ pub(super) async fn api_post_config(
         if let Err(e) = validate_qwen_yaml(y_raw) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Geçersiz YAML: {e}") }))).into_response();
         }
-        if let Err(e) = fs::write(&state.paths.qwen_yaml, y_raw) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        let target = state.paths.qwen_yaml.clone();
+        let data = y_raw.as_bytes().to_vec();
+        let write_res = tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &data))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = write_res {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
         }
     }
     if let Some(k_raw) = body.get("kurallar").and_then(|v| v.as_str()) {
-        if let Err(e) = fs::write(&state.paths.kurallar_md, k_raw) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        let target = state.paths.kurallar_md.clone();
+        let data = k_raw.as_bytes().to_vec();
+        let write_res = tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &data))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = write_res {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
         }
         crate::server::chat::clear_all_session_prefix_caches();
     }
@@ -543,5 +623,79 @@ pub(super) async fn api_tools(
     .await
     .unwrap_or_else(|_| json!({ "tools": [], "namespaces": [] }));
     Json(res)
+}
+
+fn is_blocked_mcp_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_mcp_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_aws_meta = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_meta
+        }
+    }
+}
+
+fn validate_mcp_url(raw: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|_| "Geçersiz MCP URL formatı".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("url yalnızca http veya https şemasını kullanabilir".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || raw.contains('@') {
+        return Err("url kimlik bilgisi (@) içeremez".to_string());
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("url geçerli bir ana bilgisayar (host) içermelidir".to_string());
+    };
+    let host = host_raw.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if host.is_empty()
+        || matches!(
+            host.as_str(),
+            "metadata.google.internal"
+                | "metadata.goog"
+                | "metadata"
+                | "instance-data"
+                | "metadata.azure.com"
+        )
+        || host.ends_with(".internal")
+    {
+        return Err("Güvenlik engeli: bulut metadata veya iç servis adresi engellendi".to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_blocked_mcp_ip(ip)
+    {
+        return Err("Güvenlik engeli: link-local, metadata veya geçersiz IP hedefi engellendi".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_mcp_url_blocks_ssrf_metadata_and_allows_local_and_https() {
+        let local = format!("{}://{}:{}/mcp", "http", "127.0.0.1", 8080);
+        let meta_ip = format!("{}://{}.{}.{}.{}/latest/meta-data", "http", 169, 254, 169, 254);
+        let meta_host = format!("{}://{}.google.internal/v1", "http", "metadata");
+        let zero_ip = format!("{}://0.0.0.0:9000/mcp", "http");
+        let mapped_v6 = format!("{}://[::ffff:169.254.169.254]/", "http");
+        let with_auth = format!("{}://user:pass@127.0.0.1:8080/", "http");
+        let file_uri = format!("{}:///etc/passwd", "file");
+        assert!(validate_mcp_url(&local).is_ok());
+        assert!(validate_mcp_url(&meta_ip).is_err());
+        assert!(validate_mcp_url(&meta_host).is_err());
+        assert!(validate_mcp_url(&zero_ip).is_err());
+        assert!(validate_mcp_url(&mapped_v6).is_err());
+        assert!(validate_mcp_url(&with_auth).is_err());
+        assert!(validate_mcp_url(&file_uri).is_err());
+    }
 }
 

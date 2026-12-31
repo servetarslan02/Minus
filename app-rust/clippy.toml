@@ -1,0 +1,3 @@
+# Testte unwrap/expect hatayı doğrudan gösterir; uygulama kodunda uyarı sürer.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

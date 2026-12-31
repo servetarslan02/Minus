@@ -31,7 +31,7 @@ Pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM). Evaluates
 - **Patterns:** `array()` / `radial()` max `256` copies (`64` overlapping CSG unions) — use `inst(proto, at=[...])` for large repeated counts
 - **Macros & nesting:** `16` call depth, `2,048` calls/eval, `128` parser levels (~63 nested parens/brackets), `16 MiB` string joins
 
-Run `sculta spec --topic limits` or `inspect({ topic: "limits" })` for full segment/import caps, and see `docs/reference/language-and-formats.md` for complete reference details.
+Run `sculta spec --topic limits` or `inspect({ topic: "limits" })` for full segment/import caps.
 
 ## 4. Verified Recipes
 

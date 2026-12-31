@@ -20,16 +20,17 @@ pub use strata_mgr::{
 pub mod cloud;
 pub mod context;
 pub mod healing;
+pub mod tool_output;
 
 pub use context::{
-    clear_old_tool_results, dynamic_offload_limits, estimate_messages_tokens, hard_clamp_context,
+    clear_old_tool_results, estimate_messages_tokens, hard_clamp_context,
     is_context_overflow_error, is_read_only_tool, load_instruction_files,
     micro_compact_tool_results, offload_large_tool_output, prepend_notice_to_or_insert_user,
     GenerationRunStore, PrefixStablePrompt, QueuedPrompt,
 };
 pub use healing::{
-    extract_healed_tool_calls, find_code_spans, heal_tool_arguments, repair_relaxed_json,
-    HealedToolCall, RepetitionGuard, ThinkingStreamSplitter,
+    extract_healed_tool_calls, split_text_tool_calls, ToolTagHold, find_code_spans, heal_tool_arguments, repair_relaxed_json,
+    HealedToolCall, ProgressGuard, ProgressVerdict, RepetitionGuard, ThinkingStreamSplitter, ToolObservation,
 };
 
 use axum::http::header;
@@ -177,29 +178,6 @@ pub fn split_thinking(text: &str) -> (String, String) {
         text.to_string()
     };
     (thoughts.join("\n\n"), final_answer)
-}
-
-/// Yerel modelin ürettiği hafif bozuk JSON (markdown çiti, sonda virgül) parçalarını onarır (Aşama 6.2).
-pub fn repair_json_snippet(raw: &str) -> Option<Value> {
-    repair_relaxed_json(raw)
-}
-
-/// `<tool_call>...</tool_call>` bloklarını ayrıştırıp JSON çağrı listesi olarak döner (Aşama 6.2).
-pub fn parse_tool_calls(text: &str) -> Vec<Value> {
-    let mut calls = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("<tool_call>") {
-        let after_start = &rest[start + "<tool_call>".len()..];
-        let Some(end_rel) = after_start.find("</tool_call>") else {
-            break;
-        };
-        let snippet = after_start[..end_rel].trim();
-        if let Some(val) = repair_json_snippet(snippet) {
-            calls.push(val);
-        }
-        rest = &after_start[end_rel + "</tool_call>".len()..];
-    }
-    calls
 }
 
 fn format_tool_calls_brief(m: &Value) -> String {
@@ -599,25 +577,31 @@ pub fn invalidate_strata_api_key_cache() {
     }
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn load_strata_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("STRATA_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")) {
-        let k = key.trim();
-        if !k.is_empty() {
-            return Some(k.to_string());
-        }
-    }
-    strata_mgr::get_active_strata_api_key()
+    non_empty_env("STRATA_API_KEY")
+        .or_else(|| non_empty_env("OPENAI_API_KEY"))
+        .or_else(strata_mgr::get_active_strata_api_key)
 }
 
 pub fn get_strata_api_key() -> Option<String> {
     let lock = STRATA_KEY_CACHE.get_or_init(|| Mutex::new(None));
-    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((ts, ref cached)) = *g
-        && ts.elapsed() < Duration::from_secs(5)
     {
-        return cached.clone();
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, ref cached)) = *g
+            && ts.elapsed() < Duration::from_secs(5)
+        {
+            return cached.clone();
+        }
     }
     let fresh = load_strata_api_key();
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some((std::time::Instant::now(), fresh.clone()));
     fresh
 }
@@ -629,6 +613,17 @@ pub fn redact_compaction_secrets(input: &str) -> String {
     let bytes = input.as_bytes();
     while i < bytes.len() {
         let rest = &input[i..];
+        if rest.starts_with("-----BEGIN ")
+            && let Some(hdr_end) = rest.find("KEY-----")
+            && let Some(ftr_pos) = rest[hdr_end..].find("-----END ")
+        {
+            let after_end = hdr_end + ftr_pos + 9;
+            if let Some(ftr_end) = rest[after_end..].find("-----") {
+                out.push_str("[REDACTED_PRIVATE_KEY]");
+                i += after_end + ftr_end + 5;
+                continue;
+            }
+        }
         let matched_prefix = [
             "sk-ant-",
             "sk-proj-",
@@ -637,9 +632,13 @@ pub fn redact_compaction_secrets(input: &str) -> String {
             "ghp_",
             "gho_",
             "github_pat_",
+            "glpat-",
+            "hf_",
             "xoxb-",
             "xoxp-",
             "AKIA",
+            "ASIA",
+            "ya29.",
         ]
         .iter()
         .find(|p| rest.starts_with(**p));
@@ -666,6 +665,18 @@ pub fn redact_compaction_secrets(input: &str) -> String {
                 continue;
             }
         }
+        if rest.len() > 12 && rest.as_bytes()[..6].eq_ignore_ascii_case(b"basic ") {
+            let after = &rest[6..];
+            let token_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                .count();
+            if token_len >= 12 {
+                out.push_str("Basic [REDACTED_TOKEN]");
+                i += 6 + token_len;
+                continue;
+            }
+        }
         let ch = rest.chars().next().unwrap_or('\0');
         out.push(ch);
         i += ch.len_utf8();
@@ -674,9 +685,33 @@ pub fn redact_compaction_secrets(input: &str) -> String {
 }
 
 pub fn is_strata_url(base_url: &str) -> bool {
-    base_url.contains(":18500")
-        || base_url.contains(":47831")
-        || base_url.to_ascii_lowercase().contains("strata")
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let is_loopback = host_clean == "localhost"
+        || host_clean.ends_with(".localhost")
+        || host_clean
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if !is_loopback {
+        return false;
+    }
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let active_port = strata_mgr::get_active_strata_port();
+    port == 18500 || port == 47831 || active_port == Some(port)
 }
 
 /// LLM'e (`/v1/chat/completions`, stream: false) bağlanarak Türkçe yapılandırılmış özet üretir;
@@ -715,12 +750,7 @@ pub async fn generate_summary_via_llm_with_budget(
     max_transcript_chars: usize,
 ) -> (String, &'static str) {
     let (raw_transcript, is_merge) = build_compaction_prompt_body(messages, max_transcript_chars.max(4000));
-    let has_cloud_key = api_key.map(str::trim).is_some_and(|s| !s.is_empty());
-    let transcript = if has_cloud_key {
-        redact_compaction_secrets(&raw_transcript)
-    } else {
-        raw_transcript
-    };
+    let transcript = redact_compaction_secrets(&raw_transcript);
     let user_instruction = if is_merge {
         COMPACTION_MERGE_USER_PROMPT
     } else {
@@ -755,22 +785,39 @@ pub async fn generate_summary_via_llm_with_budget(
     }
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            if let Ok(val) = resp.json::<Value>().await
-                && let Some(raw_text) = val
-                    .pointer("/choices/0/message/content")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                let (_thoughts, cleaned) = split_thinking(raw_text);
-                let final_text = cleaned.trim();
-                if !final_text.is_empty() {
-                    let out: String = final_text.chars().take(max_chars).collect();
-                    context::record_compaction_metric("llm_summary", 0);
-                    return (out, "llm");
+            match resp.bytes().await {
+                Ok(bytes) if bytes.len() <= 2 * 1024 * 1024 => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(val) => {
+                        if let Some(raw_text) = val
+                            .pointer("/choices/0/message/content")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let (_thoughts, cleaned) = split_thinking(raw_text);
+                            let final_text = cleaned.trim();
+                            if !final_text.is_empty() {
+                                let out: String = final_text.chars().take(max_chars).collect();
+                                context::record_compaction_metric("llm_summary", 0);
+                                return (out, "llm");
+                            }
+                        }
+                        eprintln!("[minus-compaction] LLM özetleyici boş içerik döndürdü; local_fallback kullanılıyor.");
+                    }
+                    Err(e) => {
+                        eprintln!("[minus-compaction] LLM özetleyici geçersiz JSON döndürdü ({e}); local_fallback kullanılıyor.");
+                    }
+                },
+                Ok(bytes) => {
+                    eprintln!(
+                        "[minus-compaction] LLM özetleyici yanıtı boyut sınırını aştı ({} bayt); local_fallback kullanılıyor.",
+                        bytes.len()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[minus-compaction] LLM özetleyici yanıtı okunamadı ({e}); local_fallback kullanılıyor.");
                 }
             }
-            eprintln!("[minus-compaction] LLM özetleyici boş içerik döndürdü; local_fallback kullanılıyor.");
         }
         Ok(resp) => {
             eprintln!(
@@ -804,5 +851,33 @@ pub async fn send_llama_chat_stream(
         req = req.bearer_auth(key);
     }
     req.send().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_strata_url_only_accepts_loopback_with_strata_port() {
+        assert!(is_strata_url("http://127.0.0.1:18500/v1"));
+        assert!(is_strata_url("http://localhost:47831"));
+        assert!(is_strata_url("http://[::1]:18500"));
+        assert!(!is_strata_url("https://evil.com/strata/:18500"));
+        assert!(!is_strata_url("https://strata.attacker.com:18500/v1"));
+        assert!(!is_strata_url("http://127.0.0.1:8080/strata"));
+        assert!(!is_strata_url("not a url strata:18500"));
+    }
+
+    #[test]
+    fn non_empty_env_and_poisoned_strata_cache_recover_cleanly() {
+        let lock = STRATA_KEY_CACHE.get_or_init(|| Mutex::new(None));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = lock.lock().unwrap();
+            panic!("poison test");
+        }));
+        let _ = get_strata_api_key();
+        assert!(non_empty_env("PATH").is_some());
+        assert!(non_empty_env("MINUS_NONEXISTENT_ENV_VAR_XYZ").is_none());
+    }
 }
 

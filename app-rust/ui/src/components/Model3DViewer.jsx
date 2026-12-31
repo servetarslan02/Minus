@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   Box, Camera, ExternalLink, FolderOpen, Grid3X3, Maximize2, Minimize2,
   Pause, Play, RefreshCw, RotateCcw,
@@ -9,15 +9,22 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { FBXLoader } from "three/examples/jsm/loaders/FBXLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
-import { getAuthHeaders } from "../api.js";
+import { api } from "../api.js";
 
 function disposeObjectTree(root) {
   if (!root) return;
+  const texKeys = [
+    "map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap",
+    "aoMap", "alphaMap", "envMap", "lightMap", "bumpMap", "displacementMap",
+    "clearcoatMap", "clearcoatNormalMap", "clearcoatRoughnessMap",
+    "transmissionMap", "thicknessMap", "sheenColorMap", "sheenRoughnessMap",
+    "specularIntensityMap", "specularColorMap", "iridescenceMap", "iridescenceThicknessMap",
+  ];
   root.traverse((obj) => {
     if (obj.geometry) obj.geometry.dispose();
     const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
     for (const mat of mats) {
-      for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap", "envMap"]) {
+      for (const key of texKeys) {
         if (mat[key] && typeof mat[key].dispose === "function") mat[key].dispose();
       }
       if (typeof mat.dispose === "function") mat.dispose();
@@ -68,6 +75,7 @@ export default function Model3DViewer({
   const animClipsRef = useRef([]);
   const activeActionRef = useRef(null);
   const animPlayingRef = useRef(true);
+  const wireframeRef = useRef(false);
 
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -91,6 +99,7 @@ export default function Model3DViewer({
   }, [autoRotate]);
 
   useEffect(() => {
+    wireframeRef.current = wireframe;
     if (!rootObjRef.current) return;
     rootObjRef.current.traverse((child) => {
       if (child.isMesh && child.material) {
@@ -114,9 +123,11 @@ export default function Model3DViewer({
     activeActionRef.current = action;
   }, [selectedAnim, animNames]);
 
+  const readViewOptions = useEffectEvent(() => ({ autoRotate, fullHeight }));
   useEffect(() => {
     const container = mountRef.current;
     if (!container || !mediaUrl) return;
+    const viewOptions = readViewOptions();
     let disposed = false;
     let rafId = 0;
 
@@ -126,7 +137,7 @@ export default function Model3DViewer({
     setSelectedAnim(0);
 
     const width = Math.max(container.clientWidth || 480, 260);
-    const height = Math.max(container.clientHeight || (fullHeight ? 600 : 320), 220);
+    const height = Math.max(container.clientHeight || (viewOptions.fullHeight ? 600 : 320), 220);
 
     let renderer;
     try {
@@ -152,7 +163,7 @@ export default function Model3DViewer({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
-    controls.autoRotate = autoRotate;
+    controls.autoRotate = viewOptions.autoRotate;
     controls.autoRotateSpeed = 1.6;
     controlsRef.current = controls;
 
@@ -185,6 +196,12 @@ export default function Model3DViewer({
               metalness: 0.25,
               roughness: 0.45,
             });
+          }
+          if (wireframeRef.current) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            for (const m of mats) {
+              if (m && "wireframe" in m) m.wireframe = true;
+            }
           }
           const g = child.geometry;
           if (g) {
@@ -222,24 +239,82 @@ export default function Model3DViewer({
 
     const isLocalApi = String(mediaUrl || "").startsWith("/api/") ||
       (typeof window !== "undefined" && String(mediaUrl || "").startsWith(`${window.location.origin}/api/`));
-    const authHeaders = isLocalApi ? getAuthHeaders() : null;
+    const MAX_3D_BYTES = 100 * 1024 * 1024;
+    const isSameOriginOrBlob = (u) => {
+      const s = String(u || "").trim();
+      if (!s || s.startsWith("data:") || s.startsWith("blob:")) return true;
+      try {
+        return new URL(s, window.location.origin).origin === window.location.origin;
+      } catch {
+        return false;
+      }
+    };
+    const manager = new THREE.LoadingManager();
+    if (isLocalApi) {
+      // Harici (cross-origin) alt kaynaklara auth header sızmasını önle
+      manager.setURLModifier((url) => (isSameOriginOrBlob(url) ? url : ""));
+    }
+    const authHeaders = isLocalApi ? getAuthHeadersCompat() : null;
+    function getAuthHeadersCompat() {
+      try {
+        const k = localStorage.getItem("minus_api_key") || sessionStorage.getItem("minus_api_key");
+        return k ? { "x-api-key": k } : null;
+      } catch {
+        return null;
+      }
+    }
     const applyLoaderAuth = (loader) => {
       if (authHeaders && Object.keys(authHeaders).length > 0 && typeof loader.setRequestHeader === "function") {
         loader.setRequestHeader(authHeaders);
       }
       return loader;
     };
+    const loadAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
     const lowExt = String(ext || "").toLowerCase();
-    if (lowExt === "glb" || lowExt === "gltf") {
-      applyLoaderAuth(new GLTFLoader()).load(mediaUrl, (gltf) => onLoaded(gltf.scene, gltf.animations || []), undefined, onError);
-    } else if (lowExt === "fbx") {
-      applyLoaderAuth(new FBXLoader()).load(mediaUrl, (fbx) => onLoaded(fbx, fbx.animations || []), undefined, onError);
-    } else if (lowExt === "obj") {
-      applyLoaderAuth(new OBJLoader()).load(mediaUrl, (obj) => onLoaded(obj, []), undefined, onError);
-    } else if (lowExt === "stl") {
-      applyLoaderAuth(new STLLoader()).load(
-        mediaUrl,
-        (geom) => {
+    const basePath = (() => {
+      try {
+        const u = new URL(mediaUrl, window.location.origin);
+        return u.href.slice(0, u.href.lastIndexOf("/") + 1);
+      } catch {
+        return "";
+      }
+    })();
+    (async () => {
+      if (!["glb", "gltf", "fbx", "obj", "stl"].includes(lowExt)) {
+        onError(new Error(`Desteklenmeyen 3B formatı: .${lowExt}`));
+        return;
+      }
+      try {
+        const fetchOpts = { signal: loadAbort?.signal };
+        if (authHeaders && Object.keys(authHeaders).length > 0) {
+          fetchOpts.headers = authHeaders;
+        }
+        const resp = await fetch(mediaUrl, fetchOpts);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const cl = Number(resp.headers?.get?.("content-length") || 0);
+        if (cl > MAX_3D_BYTES) {
+          throw new Error("3B model dosyası 100 MB sınırını aşıyor");
+        }
+        const buf = await resp.arrayBuffer();
+        if (disposed || loadAbort?.signal?.aborted) return;
+        if (buf.byteLength > MAX_3D_BYTES) {
+          throw new Error("3B model dosyası 100 MB sınırını aşıyor");
+        }
+        if (lowExt === "glb" || lowExt === "gltf") {
+          const loader = applyLoaderAuth(new GLTFLoader(manager));
+          const payload = lowExt === "gltf" ? new TextDecoder().decode(buf) : buf;
+          loader.parse(payload, basePath, (gltf) => onLoaded(gltf.scene, gltf.animations || []), onError);
+        } else if (lowExt === "fbx") {
+          const loader = applyLoaderAuth(new FBXLoader(manager));
+          const fbx = loader.parse(buf, basePath);
+          onLoaded(fbx, fbx.animations || []);
+        } else if (lowExt === "obj") {
+          const loader = applyLoaderAuth(new OBJLoader(manager));
+          const obj = loader.parse(new TextDecoder().decode(buf));
+          onLoaded(obj, []);
+        } else if (lowExt === "stl") {
+          const loader = applyLoaderAuth(new STLLoader(manager));
+          const geom = loader.parse(buf);
           const mat = new THREE.MeshStandardMaterial({
             color: 0x60a5fa,
             metalness: 0.22,
@@ -249,13 +324,26 @@ export default function Model3DViewer({
           const group = new THREE.Group();
           group.add(mesh);
           onLoaded(group, []);
-        },
-        undefined,
-        onError
-      );
-    } else {
-      onError(new Error(`Desteklenmeyen 3B formatı: .${lowExt}`));
-    }
+        }
+      } catch (e) {
+        if (disposed || e?.name === "AbortError" || loadAbort?.signal?.aborted) return;
+        onError(e);
+      }
+    })();
+
+    const canvasEl = renderer.domElement;
+    const onContextLost = (e) => {
+      e.preventDefault();
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (!disposed) setErr("WebGL bağlamı kaybedildi. Yeniden bağlanılıyor…");
+    };
+    const onContextRestored = () => {
+      if (disposed) return;
+      setErr("");
+      if (!rafId && !document.hidden) animate();
+    };
+    canvasEl.addEventListener("webglcontextlost", onContextLost);
+    canvasEl.addEventListener("webglcontextrestored", onContextRestored);
 
     const ro = new ResizeObserver(() => {
       if (disposed || !container) return;
@@ -295,6 +383,9 @@ export default function Model3DViewer({
 
     return () => {
       disposed = true;
+      loadAbort?.abort();
+      canvasEl.removeEventListener("webglcontextlost", onContextLost);
+      canvasEl.removeEventListener("webglcontextrestored", onContextRestored);
       document.removeEventListener("visibilitychange", onVisibility);
       if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
@@ -313,7 +404,11 @@ export default function Model3DViewer({
   }, [mediaUrl, ext]);
 
   const snapTimerRef = useRef(null);
-  useEffect(() => () => clearTimeout(snapTimerRef.current), []);
+  const revealAbortRef = useRef(null);
+  useEffect(() => () => {
+    clearTimeout(snapTimerRef.current);
+    revealAbortRef.current?.abort();
+  }, []);
 
   const handleReset = () => {
     if (cameraRef.current && controlsRef.current && rootObjRef.current) {
@@ -337,13 +432,25 @@ export default function Model3DViewer({
     } catch {}
   };
 
-  const handleRevealInFolder = () => {
+  const handleRevealInFolder = async () => {
     if (!rawPath) return;
-    fetch("/api/reveal-file", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-      body: JSON.stringify({ path: rawPath }),
-    }).catch(() => {});
+    revealAbortRef.current?.abort();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    revealAbortRef.current = ctrl;
+    try {
+      const res = await api("/api/reveal-file", {
+        method: "POST",
+        signal: ctrl?.signal,
+        body: JSON.stringify({ path: rawPath }),
+      });
+      if (res?.ok === false) {
+        setErr(res?.error || "Dosya klasörde açılamadı.");
+      }
+    } catch (e) {
+      if (e?.name !== "AbortError" && !ctrl?.signal?.aborted) {
+        setErr(`Dosya klasörde açılamadı: ${e?.message || "bağlantı hatası"}`);
+      }
+    }
   };
 
   const wrapperClass = expanded

@@ -99,7 +99,7 @@ export function EffortToggle({ value, onChange, streaming = false }) {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 5, scale: 0.96 }}
             transition={SPRING_SNAPPY}
-            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[368px] p-3 rounded-2xl z-50 space-y-2.5"
+            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[408px] p-3 rounded-2xl z-50 space-y-2.5"
           >
             <div className="flex items-center justify-between px-0.5">
               <div className="flex items-center gap-1.5">
@@ -119,8 +119,8 @@ export function EffortToggle({ value, onChange, streaming = false }) {
               </span>
             </div>
 
-            {/* Yatay 5-kademeli kayan seçici */}
-            <div className="relative grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)]">
+            {/* Yatay 6-kademeli kayan seçici (Off / Auto / Low / Medium / High / X-High) */}
+            <div className="relative grid grid-cols-6 gap-1 p-1 rounded-xl bg-[var(--bg-canvas)]/45 border border-[var(--border-subtle)]">
               {EFFORT_OPTIONS.map((opt) => {
                 const active = opt.id === current.id;
                 return (
@@ -180,12 +180,13 @@ export function EffortToggle({ value, onChange, streaming = false }) {
 }
 
 export function LiveElapsed({ startTs }) {
-  const [, tick] = useState(0);
+  const [mountedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(mountedAt);
   useEffect(() => {
-    const iv = setInterval(() => tick((n) => n + 1), 1000);
+    const iv = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(iv);
   }, []);
-  const elapsedMs = Math.max(0, Date.now() - (startTs || Date.now()));
+  const elapsedMs = Math.max(0, now - (startTs || mountedAt));
   return <span>{formatDuration(elapsedMs, { showZero: true })}</span>;
 }
 

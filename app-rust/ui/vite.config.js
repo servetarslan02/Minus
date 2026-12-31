@@ -9,6 +9,8 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     minify: true,
+    // 3B görüntüleyici (three.js) yalnızca açılınca, yerel diskten yüklenir.
+    chunkSizeWarningLimit: 800,
     rolldownOptions: {
       output: {
         codeSplitting: {

@@ -3,10 +3,10 @@
 Canlı kaynak: `app-rust/crates/app/src/server/agent_schema.rs`, `data/mcps.json` ve `data/beceriler/`.
 Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` kayıtları kaldırılmıştır.
 
-## A. Çekirdek Araçlar (`agent_schema.rs` — 21 araç)
+## A. Çekirdek Araçlar (`agent_schema.rs` — 22 araç)
 | # | Araç | Kategori | Açıklama |
 |---|------|----------|----------|
-| 1 | `powershell` | Sistem | Windows PowerShell 5.1 komut çalıştırma (60s üstü otomatik arka plan) |
+| 1 | `powershell` | Sistem | PowerShell 7 (yoksa 5.1) komut çalıştırma (60s üstü otomatik arka plan) |
 | 2 | `run_background_job` | Sistem | Uzun süreli PowerShell işini arka planda başlatma (`job_id`) |
 | 3 | `view_background_job` | Sistem | Arka plan işinin durum ve canlı çıktısını okuma |
 | 4 | `list_background_jobs` | Sistem | Çalışan/biten arka plan işlerini listeleme |
@@ -18,7 +18,7 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 | 10 | `list_directory` | Dosya | Klasör içeriğini listeleme |
 | 11 | `web_search` | Web | Web araması |
 | 12 | `web_fetch_content` | Web | Web sayfası içeriğini getirme |
-| 13 | `browser_control` | Tarayıcı | `agent-browser` CLI + tarayıcı otomasyonu |
+| 13 | `browser_control` | Tarayıcı | Playwright MCP ile kalıcı tarayıcı otomasyonu |
 | 14 | `desktop_control` | Masaüstü | Terminator MCP + yerel Rust Win32 / COM UIA3 / GDI+WIC köprüleri |
 | 15 | `rag_search` | Bilgi | Yerel belge/bilgi tabanı hibrit araması (FTS5 + vektör) |
 | 16 | `memory_search` | Hafıza | Kalıcı hafızada arama |
@@ -26,7 +26,8 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 | 18 | `find_tool` | Meta | Uzman araç ve şema arama |
 | 19 | `read_skill` | Meta | `data/beceriler/<ad>/SKILL.md` okuma |
 | 20 | `manage_todos` | Planlama | Görev listesi yönetimi |
-| 21 | `call_expert_tool` | Meta | Alt uzman araçları tek şema üzerinden çağırma |
+| 21 | `call_expert_tool` | Meta | Uzman araçları ve MCP sunucularını (`server`, `tool`, `args`) tek şema üzerinden çağırma |
+| 22 | `find_files` | Dosya | Ad kalıbıyla dosya bulma |
 
 ### `desktop_control` Yerel Rust Köprüleri (PowerShell'siz)
 - `capture_screenshot`: Win32 GDI `BitBlt` + WIC PNG (`{}` tam ekran, `{ x, y, width, height }` veya `{ region: { x, y, width, height } }` bölgesel kırpma)
@@ -39,12 +40,12 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 
 ## B. Uzman Araçlar (`call_expert_tool` — 23 araç)
 - **Kod & Analiz:** `analyze_project`, `ast_search`, `directory_tree`
-- **Beceri & Alt Ajan:** `create_skill`, `search_skills`, `load_tool`, `spawn_subagent`
-- **MCP Köprüsü:** `list_mcp`, `call_mcp`
+- **Beceri & Alt Ajan:** `create_skill`, `search_skills`, `spawn_subagent`
+- **MCP Köprüsü:** `list_mcp`; çağrı `call_expert_tool(server, tool, args)`
 - **Hafıza & Graf:** `memory_update`, `memory_graph_add`, `memory_graph_query`, `memory_status`
 - **Notlar & Oturumlar:** `notes_list`, `note_read`, `note_write`, `list_sessions`, `read_session`
 - **RAG & Tarayıcı:** `rag_ingest`, `open_browser`
-- **Harici Özel:** `call_sculta`, `unity_tools` *(genel test kapsamı dışı)*, `call_unity` *(genel test kapsamı dışı)*
+- **Harici Özel:** `call_sculta`, `unity_tools` *(genel test kapsamı dışı)*
 
 ## C. Yapılandırılmış MCP Sunucuları (`data/mcps.json` — 13 sunucu)
 | Sunucu | Tür | Durum |

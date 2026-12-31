@@ -1,12 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useEffectEvent, useRef } from "react";
 import { api } from "../api.js";
 
 export function useVoiceMic({
-  listening, setListening, setInput,
-  mediaRecRef, vadAudioCtxRef, vadTimerRef,
-  streamingRef, inputTextRef, inputRef, sendMessageRef,
+  listening, setListening,
+  streamingRef, inputTextRef, sendMessageRef,
   sendMessage, enqueuePrompt, toast,
 }) {
+  const mediaRecRef = useRef(null);
+  const vadTimerRef = useRef(null);
+  const vadAudioCtxRef = useRef(null);
   const mountedRef = useRef(true);
   const startGenRef = useRef(0);
   const discardOnStopRef = useRef(false);
@@ -78,8 +80,8 @@ export function useVoiceMic({
       }
       const bytes = new Uint8Array(buf);
       let bin = "";
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      for (let i = 0; i < bytes.length; i += 0x4000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x4000));
       }
       return { base64: btoa(bin), mime: "audio/wav" };
     } catch {
@@ -288,24 +290,25 @@ export function useVoiceMic({
     }
   };
 
+  const releaseMic = useEffectEvent(() => {
+    startGenRef.current += 1;
+    discardOnStopRef.current = true;
+    sttAbortRef.current?.abort();
+    sttAbortRef.current = null;
+    cleanupVad();
+    const recorder = mediaRecRef.current;
+    if (!recorder) return;
+    if (recorder.state !== "inactive") recorder.stop();
+    recorder.stream?.getTracks().forEach((track) => track.stop());
+  });
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      startGenRef.current += 1;
-      discardOnStopRef.current = true;
-      if (sttAbortRef.current) {
-        try { sttAbortRef.current.abort(); } catch {}
-        sttAbortRef.current = null;
-      }
-      cleanupVad();
-      try {
-        if (mediaRecRef.current && mediaRecRef.current.state === "recording") {
-          mediaRecRef.current.stop();
-        }
-      } catch {}
+      releaseMic();
     };
   }, []);
 
-  return { blobToWavBase64, cleanupVad, toggleMic };
+  return { toggleMic };
 }

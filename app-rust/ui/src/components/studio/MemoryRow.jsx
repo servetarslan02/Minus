@@ -40,7 +40,18 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
                 {String(m.workspace).split(/[\\/]/).filter(Boolean).pop() || m.workspace}
               </Badge>
             </span>
-          ) : null}
+          ) : (
+            <Badge tone="neutral">Global</Badge>
+          )}
+          {typeof m.quality_score === "number" && (
+            <span
+              data-testid="memory-quality-badge"
+              title="Çok sinyalli hafıza kalite puanı (önem + güncellik + erişim)"
+              className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono tabular bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]"
+            >
+              %{Math.round(Math.max(0, Math.min(1, m.quality_score)) * 100)}
+            </span>
+          )}
           {tags.map((t, i) => (
             <span
               key={`${m.id}-tag-${i}`}

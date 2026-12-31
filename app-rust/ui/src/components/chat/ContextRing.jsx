@@ -57,12 +57,11 @@ export default function ContextRing({
 
   const {
     isStrataExact = false,
-    strataState = "idle",
     strataCached = 0,
     strataReading = 0,
     strataAnswer = 0,
     activeLimit,
-    currentCtx,
+
     tokSystem,
     tokUser,
     tokAssistant,
@@ -303,6 +302,17 @@ export const EFFORT_OPTIONS = [
     color: "var(--text-muted)",
     glow: "none",
     barBg: "var(--border-strong)",
+    isMax: false,
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    short: "Auto",
+    level: 2,
+    fillPct: 50,
+    color: "#3b82f6",
+    glow: "0 0 12px -2px rgba(59, 130, 246, 0.38)",
+    barBg: "linear-gradient(90deg, #3b82f6, #60a5fa)",
     isMax: false,
   },
   {

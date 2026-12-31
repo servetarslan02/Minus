@@ -9,11 +9,11 @@ calis(sys.executable, "-m", "pip", "install", "-q", "uv")
 calis("uv", "venv", "-q", "-p", "3.11", "/tmp/v")
 calis("uv", "pip", "install", "-q", "-p", "/tmp/v/bin/python", "soundfile", "scipy",
       "voxcpm @ git+https://github.com/OpenBMB/VoxCPM@f0c787f0937dc1c9a8f4f64d9a332d9c5da2e629",
-      "trnorm @ git+https://github.com/ozguradmin/ahenk-turkish-tts@main")
+      "trnorm @ git+https://github.com/ozguradmin/ahenk-turkish-tts@a27c48e")
 print("kurulum", int(time.time() - t0), "sn", flush=True)
 open("/tmp/siparis.json", "w").write(SIPARIS)
 open("/tmp/ic.py", "w").write(r'''
-import base64, json, os, re, shutil, sys, time
+import base64, json, os, re, shutil, sys, tempfile, time
 import soundfile as sf
 from huggingface_hub import snapshot_download
 from trnorm import normalize
@@ -27,7 +27,7 @@ def model(motor):
         modeller.clear()
         if motor == "ahenk":
             from voxcpm.model.voxcpm import LoRAConfig
-            d = snapshot_download("ozgurguler/ahenk-tts-tr", allow_patterns=["lora_*", "*.py", "instructions_tr.json"])
+            d = snapshot_download("ozgurguler/ahenk-tts-tr", revision="47ca55a", allow_patterns=["lora_*", "*.py", "instructions_tr.json"])
             sys.path.insert(0, d)
             cfg = json.load(open(os.path.join(d, "lora_config.json"), encoding="utf-8"))["lora_config"]
             modeller[motor] = VoxCPM.from_pretrained("openbmb/VoxCPM2", load_denoiser=False, optimize=False,
@@ -43,12 +43,15 @@ def ayir(satir):
     return talimat, normalize(metin)
 
 for i in s["istekler"]:
-    t = time.time(); dosyalar = []
+    t = time.time(); dosyalar = []; geciciler = []
     try:
         motor = i.get("motor", "voxcpm"); m = model(motor); sr = m.tts_model.sample_rate
         ref = None; ref_metin = None
         if i.get("ornek"):
-            ref = "/tmp/ornek.wav"; open(ref, "wb").write(base64.b64decode(i["ornek"]))
+            fd, ref = tempfile.mkstemp(prefix="minus_ornek_", suffix=".wav")
+            geciciler.append(ref)
+            with os.fdopen(fd, "wb") as rf:
+                rf.write(base64.b64decode(i["ornek"]))
         for n, satir in enumerate(i["satirlar"], 1):
             talimat, metin = ayir(satir)
             if motor == "ahenk":
@@ -68,13 +71,22 @@ for i in s["istekler"]:
             ad = f"{i['ad']}-{n:02d}.wav"; sf.write(f"/kaggle/working/cikti/{ad}", wav, sr); dosyalar.append(ad)
             if motor != "ahenk" and ref is None:
                 # Tariften tasarlanan ses ilk satirda sabitlenir; sonraki satirlar ondan klonlanir.
-                ref = "/tmp/ref.wav"; shutil.copy(f"/kaggle/working/cikti/{ad}", ref); ref_metin = metin
+                fd_r, ref = tempfile.mkstemp(prefix="minus_ref_", suffix=".wav")
+                os.close(fd_r)
+                geciciler.append(ref)
+                shutil.copy(f"/kaggle/working/cikti/{ad}", ref); ref_metin = metin
                 shutil.copy(ref, f"/kaggle/working/cikti/{i['ad']}-ses.wav"); dosyalar.append(f"{i['ad']}-ses.wav")
         tarif = f"[{motor}{', ses: ' + i['ses'] if i.get('ses') else ''}] " + " | ".join(i["satirlar"])
         rapor.append({"ad": i["ad"], "tarif": tarif[:300], "dosyalar": dosyalar})
     except Exception as e:
         import traceback; traceback.print_exc()
         rapor.append({"ad": i["ad"], "hata": repr(e)[:500]})
+    finally:
+        for gp in geciciler:
+            try:
+                os.remove(gp)
+            except OSError:
+                pass
     print(i["ad"], int(time.time() - t), "sn", flush=True)
 json.dump(rapor, open("/kaggle/working/cikti/rapor.json", "w"), ensure_ascii=False, indent=1)
 ''')

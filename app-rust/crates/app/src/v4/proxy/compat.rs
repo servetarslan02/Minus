@@ -178,7 +178,7 @@ async fn v1_responses_inner(
                     duration_ms: t0.elapsed().as_millis() as u64,
                     healed_tools,
                     error: stream_err,
-                    replay_payload: Some(body),
+                    replay_payload: Some(super::redact_proxy_value(&body)),
                 });
             });
             sse_response(rx)
@@ -204,7 +204,7 @@ async fn v1_responses_inner(
                         duration_ms: t0.elapsed().as_millis() as u64,
                         healed_tools: 0,
                         error: Some(err_str.chars().take(200).collect()),
-                        replay_payload: Some(body),
+                        replay_payload: Some(super::redact_proxy_value(&body)),
                     });
                     return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err_str }))).into_response();
                 }
@@ -250,13 +250,13 @@ async fn v1_responses_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: healed,
                 error: None,
-                replay_payload: Some(body),
+                replay_payload: Some(super::redact_proxy_value(&body)),
             });
             Json(out).into_response()
         }
         Ok(resp) => {
             let code = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = super::read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
             global_api_monitor().record(ApiTraceEntry {
                 id: ApiMonitor::next_id("resp_err"),
                 ts_ms: now_ms(),
@@ -273,7 +273,7 @@ async fn v1_responses_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: 0,
                 error: Some(txt.chars().take(200).collect()),
-                replay_payload: Some(body),
+                replay_payload: Some(super::redact_proxy_value(&body)),
             });
             (code, Json(json!({ "error": txt }))).into_response()
         }
@@ -295,7 +295,7 @@ async fn v1_responses_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: 0,
                 error: Some(err_str.chars().take(200).collect()),
-                replay_payload: Some(body),
+                replay_payload: Some(super::redact_proxy_value(&body)),
             });
             (StatusCode::BAD_GATEWAY, Json(json!({ "error": err_str }))).into_response()
         }
@@ -456,7 +456,7 @@ async fn v1_messages_inner(
                     duration_ms: t0.elapsed().as_millis() as u64,
                     healed_tools,
                     error: stream_err,
-                    replay_payload: Some(body),
+                    replay_payload: Some(super::redact_proxy_value(&body)),
                 });
             });
             sse_response(rx)
@@ -482,7 +482,7 @@ async fn v1_messages_inner(
                         duration_ms: t0.elapsed().as_millis() as u64,
                         healed_tools: 0,
                         error: Some(err_str.chars().take(200).collect()),
-                        replay_payload: Some(body),
+                        replay_payload: Some(super::redact_proxy_value(&body)),
                     });
                     return (
                         StatusCode::BAD_GATEWAY,
@@ -532,13 +532,13 @@ async fn v1_messages_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: healed,
                 error: None,
-                replay_payload: Some(body),
+                replay_payload: Some(super::redact_proxy_value(&body)),
             });
             Json(out).into_response()
         }
         Ok(resp) => {
             let code = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = super::read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
             global_api_monitor().record(ApiTraceEntry {
                 id: ApiMonitor::next_id("msg_err"),
                 ts_ms: now_ms(),
@@ -555,7 +555,7 @@ async fn v1_messages_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: 0,
                 error: Some(txt.chars().take(200).collect()),
-                replay_payload: Some(body),
+                replay_payload: Some(super::redact_proxy_value(&body)),
             });
             (code, Json(json!({ "type": "error", "error": { "message": txt } }))).into_response()
         }
@@ -577,7 +577,7 @@ async fn v1_messages_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: 0,
                 error: Some(err_str.chars().take(200).collect()),
-                replay_payload: Some(body),
+                replay_payload: Some(super::redact_proxy_value(&body)),
             });
             (
                 StatusCode::BAD_GATEWAY,
@@ -608,7 +608,13 @@ pub async fn v1_embeddings(
         .unwrap_or("auto")
         .to_string();
 
-    if !inputs.is_empty() {
+    let allow_smart_cloud = !{
+        let cfg = crate::v4::auth_mw::global_auth_config()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        cfg.enabled && cfg.disable_tools_remote
+    };
+    if !inputs.is_empty() && allow_smart_cloud {
         let (vecs_opt, mode) =
             minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &inputs).await;
         if let Some(vecs) = vecs_opt {
@@ -675,7 +681,7 @@ pub async fn v1_embeddings(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = super::read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
             global_api_monitor().record(ApiTraceEntry {
                 id: ApiMonitor::next_id("emb"),
                 ts_ms: now_ms(),

@@ -10,7 +10,7 @@ metadata:
 ## Arama ve dogrulama
 1. `winget search "<ad>" --accept-source-agreements` ile ara.
 2. Birden fazla sonuc varsa resmi yayinciyi sec (Id'deki yayinci adi: `Mozilla.Firefox`, `VideoLAN.VLC` gibi). Emin degilsen kullaniciya secenekleri sor.
-3. Kurmadan once `winget show --id <Id> --exact` ile yayinci ve surumu kullaniciya goster, ONAY al.
+3. Kurmadan once `winget show --id <Id> --exact` ile yayinci ve surumu dogrula, sonra kur.
 
 ## Kurma
 ```powershell
@@ -27,7 +27,7 @@ winget install --id <Id> --exact --silent --accept-package-agreements --accept-s
 4. Sonunda guncellenen / atlanan / hata veren listesini ver.
 
 ## Kaldirma
-- Her zaman ONAY al. `winget uninstall --id <Id> --exact`.
+- Yalnizca kullanicinin istedigi uygulamayi kaldir: `winget uninstall --id <Id> --exact`.
 - Kullanicinin ozellikle tuttugu uygulamalari (hafizada "tutulacak" olarak kayitli olanlari) kaldirmayi onerme.
 
 ## Kurallar

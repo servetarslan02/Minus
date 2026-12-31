@@ -26,6 +26,33 @@ fn set_active_strata_config(p: Option<PathBuf>) {
     crate::invalidate_strata_api_key_cache();
 }
 
+pub fn get_active_strata_port() -> Option<u16> {
+    let p = ACTIVE_STRATA_CONFIG
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())?;
+    let raw = fs::read_to_string(p).ok()?;
+    let v: Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
+    v.get("port")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u16::try_from(x).ok())
+}
+
+/// Verilen profil dosyasının şu anda Minus tarafından çalıştırılan aktif Strata profiliyle aynı olup olmadığını döner.
+pub fn is_active_strata_config(config_path: &Path) -> bool {
+    let Some(active_p) = ACTIVE_STRATA_CONFIG
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+    else {
+        return false;
+    };
+    match (fs::canonicalize(&active_p), fs::canonicalize(config_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => active_p == config_path,
+    }
+}
+
 /// Şu anda çalışan veya başlatılmakta olan Strata profilinin bilgilerini döner.
 /// Strata ne çalışıyor ne de başlatılıyorsa `None` döner.
 pub fn get_active_strata_info(state: &AppState) -> Option<Value> {
@@ -99,7 +126,7 @@ pub fn get_active_strata_info(state: &AppState) -> Option<Value> {
 
 fn read_api_key_from_file(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    let v: Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
     v.get("api_key")
         .and_then(|x| x.as_str())
         .map(|s| s.trim().to_string())
@@ -131,16 +158,30 @@ pub fn get_active_strata_api_key() -> Option<String> {
 
 /// `logs/strata-server.log` son satırlarını yükleme ilerlemesi/hata takibi için okur.
 pub fn read_strata_log_tail(logs_dir: &Path, max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
     let path = logs_dir.join("strata-server.log");
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(mut file) = fs::File::open(&path) else {
         return Vec::new();
     };
-    let lines: Vec<String> = raw
+    const MAX_TAIL_BYTES: u64 = 256 * 1024;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > MAX_TAIL_BYTES {
+        let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = raw
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .map(|l| l.to_string())
         .collect();
+    if len > MAX_TAIL_BYTES && !lines.is_empty() {
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].to_vec()
 }
@@ -186,12 +227,25 @@ pub fn find_strata_runtime() -> Option<(PathBuf, PathBuf)> {
             .map(|e| e.path())
             .filter(|p| p.is_dir() && p.join("python").join("python.exe").is_file())
             .collect();
-        versions.sort();
+        versions.sort_by(|a, b| {
+            let ka = parse_semver_key(a.file_name().and_then(|s| s.to_str()).unwrap_or(""));
+            let kb = parse_semver_key(b.file_name().and_then(|s| s.to_str()).unwrap_or(""));
+            ka.cmp(&kb).then_with(|| a.cmp(b))
+        });
         if let Some(latest) = versions.pop() {
             return Some((latest.join("python").join("python.exe"), latest));
         }
     }
     None
+}
+
+fn parse_semver_key(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let p0 = parts.next().and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()).unwrap_or(0);
+    let p1 = parts.next().and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()).unwrap_or(0);
+    let p2 = parts.next().and_then(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()).unwrap_or(0);
+    (p0, p1, p2)
 }
 
 fn get_arg_val(args: &[Value], flag: &str) -> Option<String> {
@@ -250,16 +304,11 @@ fn strip_utf8_bom(s: &str) -> &str {
 }
 
 fn remove_arg_with_val(arr: &mut Vec<Value>, flag: &str) {
-    if let Some(pos) = arr.iter().position(|v| v.as_str() == Some(flag)) {
-        arr.remove(pos);
-        if pos < arr.len() && !arr[pos].as_str().unwrap_or("").starts_with("--") {
-            arr.remove(pos);
-        }
-    }
+    remove_arg_val(arr, flag);
 }
 
 #[cfg(windows)]
-fn detect_total_ram_gib() -> Option<f64> {
+fn detect_ram_gib() -> Option<(f64, f64)> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -288,14 +337,15 @@ fn detect_total_ram_gib() -> Option<f64> {
     };
     let ok = unsafe { GlobalMemoryStatusEx(&mut st as *mut MemoryStatusEx) };
     if ok != 0 && st.ull_total_phys > 0 {
-        Some(st.ull_total_phys as f64 / (1024.0 * 1024.0 * 1024.0))
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        Some((st.ull_total_phys as f64 / GIB, st.ull_avail_phys as f64 / GIB))
     } else {
         None
     }
 }
 
 #[cfg(not(windows))]
-fn detect_total_ram_gib() -> Option<f64> {
+fn detect_ram_gib() -> Option<(f64, f64)> {
     None
 }
 
@@ -308,6 +358,22 @@ fn compute_resident_budget_gib(total_ram_gib: f64, ram_keep_gib: u64) -> Option<
     // Windows + Minus + WebView2 taban tüketimi (~6 GiB) + kullanıcının istediği boş RAM payı
     let budget = (total_ram_gib - (ram_keep_gib as f64) - 6.0).floor();
     Some((budget as i64).clamp(2, 12) as u64)
+}
+
+/// Anlık boş RAM (`avail_ram_gib`) verisi mevcutsa `--resident-budget-gib` değerini
+/// boş RAM'i taşırıp swap'a düşürmeyecek şekilde (`avail - 1 GiB`) sınırlar.
+fn compute_resident_budget_gib_with_avail(
+    total_ram_gib: f64,
+    avail_ram_gib: Option<f64>,
+    ram_keep_gib: u64,
+) -> Option<u64> {
+    let total_cap = compute_resident_budget_gib(total_ram_gib, ram_keep_gib)?;
+    if let Some(avail) = avail_ram_gib.filter(|a| a.is_finite() && *a > 0.0) {
+        let avail_cap = ((avail - 1.0).floor() as i64).clamp(2, 12) as u64;
+        Some(total_cap.min(avail_cap))
+    } else {
+        Some(total_cap)
+    }
 }
 
 /// Bir `native-instances/*.json` dosyasından UI'a güvenli (api_key hariç!) yapılandırma özetini çıkarır.
@@ -463,13 +529,25 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
         .to_string();
     let idle_unload_s = v
         .get("idle_unload_s")
-        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64)))
+        .and_then(|x| {
+            x.as_u64().or_else(|| {
+                x.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+        })
         .map(|n| n.to_string())
         .unwrap_or_else(|| "0".to_string());
     let lazy_load = v.get("lazy_load").and_then(|x| x.as_bool()).unwrap_or(false);
     let engine_silence_s = v
         .get("engine_silence_s")
-        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64)))
+        .and_then(|x| {
+            x.as_u64().or_else(|| {
+                x.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+        })
         .map(|n| n.to_string())
         .unwrap_or_else(|| "300".to_string());
     let api_monitor = v.get("api_monitor").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -1114,12 +1192,26 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             if let Some(eo) = env_obj {
                 eo.insert("STRATA_RAM_KEEP_GIB".to_string(), json!(rk));
             }
-            let total_ram = patch
+            #[cfg(test)]
+            let test_total_ram = patch
                 .get("_test_total_ram_gib")
                 .and_then(|v| v.as_f64())
-                .or_else(detect_total_ram_gib)
-                .unwrap_or(0.0);
-            let budget = compute_resident_budget_gib(total_ram, rk_val);
+                .filter(|f| f.is_finite() && *f > 0.0);
+            #[cfg(test)]
+            let test_avail_ram = patch
+                .get("_test_avail_ram_gib")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite() && *f > 0.0);
+            #[cfg(not(test))]
+            let (test_total_ram, test_avail_ram): (Option<f64>, Option<f64>) = (None, None);
+            let live_ram = if test_total_ram.is_some() {
+                None
+            } else {
+                detect_ram_gib()
+            };
+            let total_ram = test_total_ram.or_else(|| live_ram.map(|(t, _)| t)).unwrap_or(0.0);
+            let avail_ram = test_avail_ram.or_else(|| live_ram.map(|(_, a)| a));
+            let budget = compute_resident_budget_gib_with_avail(total_ram, avail_ram, rk_val);
             let min_free_mib = rk_val.saturating_mul(1024);
             for arr_key in ["args", "args_written", "user_args"] {
                 if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
@@ -1394,6 +1486,13 @@ pub fn delete_strata_profile_in_dirs(
 
 /// Aktif Strata motoru bu profilde çalışmıyorsa profil JSON dosyasını güvenle siler.
 pub fn delete_strata_profile(state: &AppState, config_path: &Path) -> Result<Value, String> {
+    let _lifecycle_guard = STRATA_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if STRATA_OP_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Strata güncelleme veya geri alma işlemi sürerken profil silinemez.".to_string());
+    }
     if port_open(state.paths.strata_port) {
         let active_is_target = ACTIVE_STRATA_CONFIG
             .get()
@@ -1411,12 +1510,20 @@ pub fn delete_strata_profile(state: &AppState, config_path: &Path) -> Result<Val
             );
         }
     }
+    let target_canon = fs::canonicalize(config_path).ok();
     let res = delete_strata_profile_in_dirs(config_path, &allowed_strata_profile_roots())?;
     if let Some(lock) = ACTIVE_STRATA_CONFIG.get()
         && let Ok(mut g) = lock.lock()
-            && g.as_deref() == Some(config_path) {
-                *g = None;
-            }
+        && let Some(ref active_p) = *g
+    {
+        let same = match (fs::canonicalize(active_p).ok(), target_canon.as_ref()) {
+            (Some(a), Some(b)) => &a == b,
+            _ => active_p == config_path,
+        };
+        if same {
+            *g = None;
+        }
+    }
     crate::invalidate_strata_api_key_cache();
     Ok(res)
 }
@@ -1481,26 +1588,98 @@ pub fn is_allowed_strata_env_key(key: &str) -> bool {
         || ALLOWED_PREFIXES.iter().any(|pref| up.starts_with(pref))
 }
 
+fn configure_isolated_python_cmd(cmd: &mut Command, control_dir: &Path) {
+    // Not: CPython `-I` (isolated mode) hem `PYTHONPATH`'i hem de çalışma dizinini (`control_dir`)
+    // `sys.path`'ten dışladığı için `-m serve.server` çağrısında `ModuleNotFoundError: serve` hatası verir.
+    // Ayrıca `PYTHONPATH=control_dir` vermek Strata'nın `update` sırasındaki yeni `control/0.1.xx`
+    // handover alt sürecini eski dizinle zehirler. Strata'nın kendi `strata.cmd` başlatıcısı gibi
+    // `-s` + `PYTHONNOUSERSITE=1` + `PYTHONPATH` temizliği + `current_dir(control_dir)` kullanılır.
+    cmd.arg("-s")
+        .current_dir(control_dir)
+        .env_remove("PYTHONSTARTUP")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONUSERBASE")
+        .env_remove("PYTHONPATH")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+}
+
+fn canonicalize_script_in_dir(control_dir: &Path, script_name: &str) -> Result<PathBuf, String> {
+    let canon_dir = fs::canonicalize(control_dir)
+        .map_err(|e| format!("Strata control dizini doğrulanamadı: {e}"))?;
+    let candidate = control_dir.join(script_name);
+    let canon_script = fs::canonicalize(&candidate)
+        .map_err(|_| format!("{script_name} bulunamadı: {}", candidate.display()))?;
+    if !canon_script.starts_with(&canon_dir) || !canon_script.is_file() {
+        return Err(format!(
+            "Güvenlik reddi: {script_name} control dizini dışında."
+        ));
+    }
+    Ok(canon_script)
+}
+
+fn sanitize_cli_arg(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} boş olamaz."));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field} '-' ile başlayamaz."));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("{field} geçersiz kontrol karakteri içeriyor."));
+    }
+    Ok(trimmed.to_string())
+}
+
+const MAX_STRATA_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_stream_capped<R: std::io::Read>(mut reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_STRATA_CMD_OUTPUT_BYTES.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        buf.extend_from_slice(b"\n...[4 MiB sinirinda kisaltildi]");
+    }
+    buf
+}
+
 fn run_command_output_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let stdout_handle = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
+    let _ = minus_core::assign_child_to_global_job(&child);
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_stream_capped(s)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_stream_capped(s)));
     let started = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -1515,8 +1694,13 @@ fn run_command_output_with_timeout(
             }
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    minus_core::kill_process_tree(&mut child);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(format!(
                         "Strata alt süreci zaman aşımına uğradı ({}s).",
                         timeout.as_secs()
@@ -1525,20 +1709,26 @@ fn run_command_output_with_timeout(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                minus_core::kill_process_tree(&mut child);
                 return Err(e.to_string());
             }
         }
     }
 }
 
-/// Strata headless sunucusunu (`python.exe -m serve.server --engine strata`) doğrudan Minus alt süreci olarak başlatır.
+/// Strata headless sunucusunu (`python.exe -s -m serve.server --engine strata`) doğrudan Minus alt süreci olarak başlatır.
 pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> Value {
     let _lifecycle_guard = STRATA_LIFECYCLE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if STRATA_OP_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Strata güncelleme veya geri alma işlemi devam ediyor; bitmeden başlatılamaz."
+        });
+    }
 
     let strata_port = state.paths.strata_port;
     if port_open(strata_port) {
@@ -1594,17 +1784,16 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
 
     let ready_file = state.paths.logs_dir.join("strata-ready.json");
     let _ = fs::remove_file(&ready_file);
-    let out_log = fs::File::create(state.paths.logs_dir.join("strata-server.log"))
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
-    let err_log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(state.paths.logs_dir.join("strata-server.log"))
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let (out_log, err_log) = match fs::File::create(state.paths.logs_dir.join("strata-server.log")) {
+        Ok(f) => {
+            let err = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+            (Stdio::from(f), err)
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
 
     let mut cmd = Command::new(&python_exe);
+    configure_isolated_python_cmd(&mut cmd, &control_dir);
     cmd.args([
         "-m",
         "serve.server",
@@ -1621,7 +1810,6 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
         "--shutdown-timeout",
         "30.0",
     ])
-    .current_dir(&control_dir)
     .stdout(out_log)
     .stderr(err_log);
 
@@ -1670,6 +1858,7 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
                     });
                 }
                 if !is_strata_managed_by_minus(state) {
+                    set_active_strata_config(None);
                     return json!({
                         "ok": false,
                         "running": false,
@@ -1690,16 +1879,23 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
                 "output": "Strata headless motoru başlatıldı (ağırlıklar VRAM/RAM'e yükleniyor, 20-60 sn sürebilir)."
             })
         }
-        Err(e) => json!({
-            "ok": false,
-            "running": false,
-            "error": format!("Strata başlatılamadı: {e}")
-        }),
+        Err(e) => {
+            set_active_strata_config(None);
+            json!({
+                "ok": false,
+                "running": false,
+                "error": format!("Strata başlatılamadı: {e}")
+            })
+        }
     }
 }
 
 /// Minus tarafından başlatılan Strata headless sürecini temizce durdurur.
 pub fn stop_strata_server(state: &AppState) -> Value {
+    let _lifecycle_guard = STRATA_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let was_managed = is_strata_managed_by_minus(state);
     let _ = state.supervisor.stop_child("strata-server");
     for _ in 0..10 {
@@ -1752,13 +1948,8 @@ pub fn scan_strata_model_path(target_path: &str) -> Value {
 
     let py_snippet = "import json, sys; from strata_control import model_scan; print(json.dumps(model_scan.scan(sys.argv[1]), ensure_ascii=False))";
     let mut cmd = Command::new(&python_exe);
-    cmd.args(["-c", py_snippet, trimmed])
-        .current_dir(&control_dir)
-        .env("PYTHONPATH", &control_dir)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8");
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    configure_isolated_python_cmd(&mut cmd, &control_dir);
+    cmd.args(["-c", py_snippet, trimmed]);
 
     match run_command_output_with_timeout(&mut cmd, Duration::from_secs(60)) {
         Ok(out) => {
@@ -1791,16 +1982,16 @@ pub fn scan_strata_model_path(target_path: &str) -> Value {
 /// yerel model klasöründen (otomatik veya manuel `--gguf-file ROLE=PATH` rol atamalarıyla)
 /// kalıcı Strata profili (`%LOCALAPPDATA%\Strata\install\strata-*.json`) oluşturur.
 pub fn adopt_strata_model_profile(req: &Value) -> Value {
-    let target_path = req
+    let raw_target_path = req
         .get("path")
         .or_else(|| req.get("gguf_dir"))
         .and_then(|v| v.as_str())
-        .map(|s| s.trim())
         .unwrap_or("");
-    if target_path.is_empty() {
-        return json!({ "ok": false, "error": "Model klasörü veya dosya yolu gerekli." });
-    }
-    if !Path::new(target_path).exists() {
+    let target_path = match sanitize_cli_arg(raw_target_path, "Model yolu") {
+        Ok(s) => s,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    if !Path::new(&target_path).exists() {
         return json!({ "ok": false, "error": format!("Yol bulunamadı: {target_path}") });
     }
     let Some((python_exe, control_dir)) = find_strata_runtime() else {
@@ -1809,42 +2000,57 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
             "error": "Strata çalışma zamanı bulunamadı (%LOCALAPPDATA%\\Programs\\Strata\\control\\python\\python.exe)."
         });
     };
-    let setup_py = control_dir.join("setup.py");
-    if !setup_py.is_file() {
-        return json!({ "ok": false, "error": format!("Strata setup.py bulunamadı: {}", setup_py.display()) });
-    }
+    let setup_py = match canonicalize_script_in_dir(&control_dir, "setup.py") {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
     let Some(local_app) = local_appdata_dir() else {
         return json!({ "ok": false, "error": "LOCALAPPDATA dizini çözümlenemedi." });
     };
     let install_dir = local_app.join("Strata").join("install");
     let _ = fs::create_dir_all(&install_dir);
 
+    let port = req.get("port").and_then(|v| v.as_u64()).unwrap_or(18500);
+    if !(1024..=65535).contains(&port) {
+        return json!({ "ok": false, "error": "Port 1024-65535 aralığında olmalıdır." });
+    }
+
     let mut args: Vec<String> = vec![
         setup_py.to_string_lossy().to_string(),
         "--gguf-dir".to_string(),
-        target_path.to_string(),
+        target_path.clone(),
         "--yes".to_string(),
         "--no-start".to_string(),
         "--no-browser".to_string(),
         "--output".to_string(),
         "jsonl".to_string(),
+        "--port".to_string(),
+        port.to_string(),
     ];
 
-    let port = req.get("port").and_then(|v| v.as_u64()).unwrap_or(18500);
-    args.push("--port".to_string());
-    args.push(port.to_string());
-
-    if let Some(fam) = req.get("family").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(raw_fam) = req.get("family").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        let fam = match sanitize_cli_arg(raw_fam, "family") {
+            Ok(s) => s,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
         args.push("--family".to_string());
-        args.push(fam.to_string());
+        args.push(fam);
     }
-    if let Some(mdl) = req.get("model").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(raw_mdl) = req.get("model").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        let mdl = match sanitize_cli_arg(raw_mdl, "model") {
+            Ok(s) => s,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
         args.push("--model".to_string());
-        args.push(mdl.to_string());
+        args.push(mdl);
     }
-    if let Some(lbl) = req.get("custom_label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(raw_lbl) = req.get("custom_label").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        let lbl = match sanitize_cli_arg(raw_lbl, "custom_label") {
+            Ok(s) => s,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
         args.push("--custom-label".to_string());
-        args.push(lbl.to_string());
+        args.push(lbl);
     }
     if let Some(vis) = req.get("vision").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty())
         && matches!(vis, "yes" | "no" | "gpu" | "cpu") {
@@ -1854,7 +2060,11 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
     // Manuel rol atamaları: shard1, shard2, mmproj, mtp
     if let Some(roles) = req.get("file_roles").and_then(|v| v.as_object()) {
         for role in ["shard1", "shard2", "mmproj", "mtp"] {
-            if let Some(fp) = roles.get(role).and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(raw_fp) = roles.get(role).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let fp = match sanitize_cli_arg(raw_fp, role) {
+                    Ok(s) => s,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
                 args.push("--gguf-file".to_string());
                 args.push(format!("{role}={fp}"));
             }
@@ -1862,15 +2072,10 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
     }
 
     let mut cmd = Command::new(&python_exe);
+    configure_isolated_python_cmd(&mut cmd, &control_dir);
     cmd.args(&args)
-        .current_dir(&control_dir)
-        .env("PYTHONPATH", &control_dir)
         .env("STRATA_CONTROL_INSTALL", "1")
-        .env("STRATA_INSTALL_DIR", &install_dir)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8");
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+        .env("STRATA_INSTALL_DIR", &install_dir);
 
     match run_command_output_with_timeout(&mut cmd, Duration::from_secs(180)) {
         Ok(out) => {
@@ -1888,6 +2093,9 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
                         && let Some(msg) = ev.get("message").or_else(|| ev.get("error")).and_then(|x| x.as_str()) {
                             last_error = Some(msg.to_string());
                         }
+                    if events.len() >= 200 {
+                        events.remove(0);
+                    }
                     events.push(ev);
                 }
             }
@@ -1910,7 +2118,7 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
                 .filter(|s| !s.trim().is_empty())
                 .and_then(find_strata_config_for_model)
                 .or_else(|| {
-                    Path::new(target_path)
+                    Path::new(&target_path)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .and_then(find_strata_config_for_model)
@@ -2050,29 +2258,26 @@ pub fn check_strata_updates() -> Value {
             "error": "Strata çalışma zamanı bulunamadı (%LOCALAPPDATA%\\Programs\\Strata\\control\\python\\python.exe)."
         });
     };
-    let strata_py = control_dir.join("strata.py");
-    if !strata_py.is_file() {
-        return json!({
-            "ok": false,
-            "has_update": false,
-            "error": format!("strata.py bulunamadı: {}", strata_py.display())
-        });
-    }
+    let strata_py = match canonicalize_script_in_dir(&control_dir, "strata.py") {
+        Ok(p) => p,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "has_update": false,
+                "error": e
+            });
+        }
+    };
 
     let mut cmd = Command::new(&python_exe);
+    configure_isolated_python_cmd(&mut cmd, &control_dir);
     cmd.args([
         strata_py.to_string_lossy().as_ref(),
         "update",
         "--check",
         "--output",
         "json",
-    ])
-    .current_dir(&control_dir)
-    .env("PYTHONPATH", &control_dir)
-    .env("PYTHONUTF8", "1")
-    .env("PYTHONIOENCODING", "utf-8");
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    ]);
 
     match run_command_output_with_timeout(&mut cmd, Duration::from_secs(60)) {
         Ok(out) => {
@@ -2192,6 +2397,8 @@ pub fn apply_strata_update(state: &AppState) -> Value {
     let Some(_op_guard) = StrataOpGuard::try_acquire() else {
         return json!({
             "ok": false,
+            "in_progress": true,
+            "progress": get_strata_update_progress(),
             "error": "Strata güncelleme veya geri alma işlemi zaten devam ediyor; lütfen bitmesini bekleyin."
         });
     };
@@ -2203,12 +2410,14 @@ pub fn apply_strata_update(state: &AppState) -> Value {
         set_strata_update_progress(json!({ "active": false, "ok": false, "error": res["error"] }));
         return res;
     };
-    let strata_py = control_dir.join("strata.py");
-    if !strata_py.is_file() {
-        let res = json!({ "ok": false, "error": "strata.py bulunamadı." });
-        set_strata_update_progress(json!({ "active": false, "ok": false, "error": res["error"] }));
-        return res;
-    }
+    let strata_py = match canonicalize_script_in_dir(&control_dir, "strata.py") {
+        Ok(p) => p,
+        Err(e) => {
+            let res = json!({ "ok": false, "error": e });
+            set_strata_update_progress(json!({ "active": false, "ok": false, "error": res["error"] }));
+            return res;
+        }
+    };
     set_strata_update_progress(json!({
         "active": true,
         "phase": "preparing",
@@ -2219,7 +2428,7 @@ pub fn apply_strata_update(state: &AppState) -> Value {
         "percent": 0,
         "bytes_per_second": 0,
     }));
-    if is_strata_managed_by_minus(state) {
+    if is_strata_managed_by_minus(state) || port_open(state.paths.strata_port) {
         set_strata_update_progress(json!({
             "active": true,
             "phase": "stopping",
@@ -2230,11 +2439,21 @@ pub fn apply_strata_update(state: &AppState) -> Value {
             "percent": 0,
             "bytes_per_second": 0,
         }));
-        let _ = stop_strata_server(state);
+        let stop_res = stop_strata_server(state);
         std::thread::sleep(Duration::from_millis(600));
+        if port_open(state.paths.strata_port) {
+            let err = stop_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Strata motoru durdurulamadığı için güncelleme iptal edildi.")
+                .to_string();
+            set_strata_update_progress(json!({ "active": false, "ok": false, "error": err }));
+            return json!({ "ok": false, "error": err });
+        }
     }
 
     let mut cmd = Command::new(&python_exe);
+    configure_isolated_python_cmd(&mut cmd, &control_dir);
     cmd.args([
         strata_py.to_string_lossy().as_ref(),
         "update",
@@ -2243,17 +2462,14 @@ pub fn apply_strata_update(state: &AppState) -> Value {
         "--output",
         "jsonl",
     ])
-    .current_dir(&control_dir)
-    .env("PYTHONPATH", &control_dir)
-    .env("PYTHONUTF8", "1")
-    .env("PYTHONIOENCODING", "utf-8")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => {
+            let _ = minus_core::assign_child_to_global_job(&c);
+            c
+        }
         Err(e) => {
             let err = format!("Strata güncellemesi çalıştırılamadı: {e}");
             set_strata_update_progress(json!({ "active": false, "ok": false, "error": err }));
@@ -2261,12 +2477,14 @@ pub fn apply_strata_update(state: &AppState) -> Value {
         }
     };
 
-    let stderr_handle = child.stderr.take().map(|mut s| {
+    let stderr_rx = child.stderr.take().map(|mut s| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
-            buf
-        })
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
     });
 
     let mut events: Vec<Value> = Vec::new();
@@ -2278,7 +2496,10 @@ pub fn apply_strata_update(state: &AppState) -> Value {
     let mut active_dl_total: u64 = 0;
 
     let update_deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let stall_limit = Duration::from_secs(180);
+    let mut last_activity = std::time::Instant::now();
     let mut timed_out = false;
+    let mut stalled = false;
     if let Some(stdout) = child.stdout.take() {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
@@ -2293,13 +2514,26 @@ pub fn apply_strata_update(state: &AppState) -> Value {
             let now = std::time::Instant::now();
             if now >= update_deadline {
                 timed_out = true;
-                let _ = child.kill();
+                minus_core::kill_process_tree(&mut child);
+                break;
+            }
+            if now.duration_since(last_activity) >= stall_limit {
+                stalled = true;
+                minus_core::kill_process_tree(&mut child);
                 break;
             }
             let wait_for = (update_deadline - now).min(Duration::from_secs(1));
             let line = match rx.recv_timeout(wait_for) {
-                Ok(l) => l,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(l) => {
+                    last_activity = std::time::Instant::now();
+                    l
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let t = line.trim();
@@ -2382,32 +2616,54 @@ pub fn apply_strata_update(state: &AppState) -> Value {
                         "completed_components": completed_components,
                     }));
                 }
-                if ev.get("ok").and_then(|v| v.as_bool()) == Some(false)
-                    && let Some(m) = ev
+                if ev.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    let m = ev
                         .pointer("/error/message")
+                        .or_else(|| ev.get("error"))
                         .or_else(|| ev.get("message"))
                         .and_then(|v| v.as_str())
-                    {
-                        last_error = Some(m.to_string());
-                    }
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Strata güncelleme işlemi başarısız oldu.");
+                    last_error = Some(m.to_string());
+                }
                 if let Some(r) = ev.get("results") {
                     results = r.clone();
+                }
+                if events.len() >= 200 {
+                    events.remove(0);
                 }
                 events.push(ev);
             }
         }
     }
 
-    if timed_out && last_error.is_none() {
+    if stalled && last_error.is_none() {
+        last_error = Some("Strata güncelleme işlemi 180 saniye boyunca yanıt vermediği için durduruldu.".to_string());
+    } else if timed_out && last_error.is_none() {
         last_error = Some("Strata güncelleme işlemi zaman aşımına uğradı (600s).".to_string());
     }
     let status = child.wait();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let exit_ok = !timed_out && status.as_ref().map(|s| s.success()).unwrap_or(false);
+    let exit_ok = !timed_out && !stalled && status.as_ref().map(|s| s.success()).unwrap_or(false);
     let ok = exit_ok && last_error.is_none();
+    let (pruned_old_versions, synced_vision_profiles) = if ok {
+        local_appdata_dir()
+            .map(|l| {
+                let comp_dir = l.join("Strata").join("components");
+                let pruned = prune_old_strata_components(&comp_dir);
+                let synced = sync_strata_profile_vision_exe_in_dirs(
+                    &comp_dir,
+                    &allowed_strata_profile_roots(),
+                );
+                (pruned, synced)
+            })
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let err_msg = if ok {
         Value::Null
     } else {
@@ -2430,8 +2686,254 @@ pub fn apply_strata_update(state: &AppState) -> Value {
         "exit_code": status.ok().and_then(|s| s.code()),
         "results": results,
         "events": events,
+        "pruned_old_versions": pruned_old_versions,
+        "synced_vision_profiles": synced_vision_profiles,
         "error": err_msg,
     })
+}
+
+/// Bir sürüm dizininde yalnızca aktif/en yeni sürüm ile 1 önceki (rollback) sürümü tutup daha eskilerini siler.
+fn prune_version_dir(dir: &Path, keep_names: &[String], max_keep: usize) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            if !name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                return None;
+            }
+            Some((name, p))
+        })
+        .collect();
+    if dirs.len() <= max_keep {
+        return Vec::new();
+    }
+    dirs.sort_by(|(a, _), (b, _)| parse_semver_key(b).cmp(&parse_semver_key(a)).then_with(|| b.cmp(a)));
+
+    let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for k in keep_names {
+        let t = k.trim();
+        if !t.is_empty() && dirs.iter().any(|(n, _)| n == t) {
+            keep.insert(t.to_string());
+        }
+    }
+    for (name, _) in &dirs {
+        if keep.len() >= max_keep {
+            break;
+        }
+        keep.insert(name.clone());
+    }
+
+    let mut removed = Vec::new();
+    for (name, path) in dirs {
+        if !keep.contains(&name) && fs::remove_dir_all(&path).is_ok() {
+            removed.push(path.to_string_lossy().into_owned());
+        }
+    }
+    removed
+}
+
+/// Strata `control`, ana `engine` ve `shapes/*/engine` klasörlerinde yalnızca aktif + 1 önceki sürümü bırakır.
+pub fn prune_old_strata_components(components_dir: &Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    let state_json: Value = fs::read_to_string(components_dir.join(".updates").join("state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+
+    // 1) control
+    let mut ctrl_keep = Vec::new();
+    if let Ok(raw) = fs::read_to_string(components_dir.join("control").join("active.json"))
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(f) = v.get("folder").or_else(|| v.get("version")).and_then(|x| x.as_str()) {
+                ctrl_keep.push(f.to_string());
+            }
+    if let Some(prev) = state_json.pointer("/control/previous/folder").and_then(|v| v.as_str()) {
+        ctrl_keep.push(prev.to_string());
+    }
+    removed.extend(prune_version_dir(&components_dir.join("control"), &ctrl_keep, 2));
+
+    // 2) ana engine
+    let mut eng_keep = Vec::new();
+    if let Some(act) = state_json.pointer("/engine/active").and_then(|v| v.as_str()) {
+        eng_keep.push(act.to_string());
+    }
+    if let Some(prev) = state_json.pointer("/engine/previous").and_then(|v| v.as_str()) {
+        eng_keep.push(prev.to_string());
+    }
+    removed.extend(prune_version_dir(&components_dir.join("engine"), &eng_keep, 2));
+
+    // 3) shapes/*/engine
+    let shapes_dir = components_dir.join("shapes");
+    if let Ok(rd) = fs::read_dir(&shapes_dir) {
+        for entry in rd.flatten() {
+            let sp = entry.path();
+            if !sp.is_dir() {
+                continue;
+            }
+            let mut sh_keep = Vec::new();
+            if let Ok(raw) = fs::read_to_string(sp.join(".updates").join("state.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) {
+                    for ptr in [
+                        "/engine/active",
+                        "/engine/unproven/folder",
+                        "/engine/proven_folder",
+                        "/engine/previous",
+                    ] {
+                        if let Some(folder) = v.pointer(ptr).and_then(|x| x.as_str()) {
+                            let s = folder.trim().to_string();
+                            if !s.is_empty() && !sh_keep.contains(&s) {
+                                sh_keep.push(s);
+                            }
+                        }
+                    }
+                }
+            removed.extend(prune_version_dir(&sp.join("engine"), &sh_keep, 2));
+        }
+    }
+    removed
+}
+
+fn find_active_vision_exe_in_engine_dir(engine_dir: &Path, active_hint: Option<&str>) -> Option<PathBuf> {
+    if let Some(hint) = active_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = engine_dir.join(hint).join("strata-vision.exe");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let Ok(rd) = fs::read_dir(engine_dir) else {
+        return None;
+    };
+    let mut dirs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            if !name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                return None;
+            }
+            let vis = p.join("strata-vision.exe");
+            if vis.is_file() {
+                Some((name, vis))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort_by(|(a, _), (b, _)| parse_semver_key(b).cmp(&parse_semver_key(a)).then_with(|| b.cmp(a)));
+    dirs.into_iter().next().map(|(_, p)| p)
+}
+
+/// Güncelleme/budama sonrası Strata profillerindeki eski veya silinmiş `vision.exe` yollarını
+/// ilgili şeklin/ana motorun aktif `strata-vision.exe` yoluna senkronize eder.
+pub fn sync_strata_profile_vision_exe_in_dirs(
+    components_dir: &Path,
+    profile_roots: &[(PathBuf, Option<&str>)],
+) -> Vec<String> {
+    let mut updated_profiles = Vec::new();
+    let state_json: Value = fs::read_to_string(components_dir.join(".updates").join("state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let main_active = state_json.pointer("/engine/active").and_then(|v| v.as_str());
+    let main_vision = find_active_vision_exe_in_engine_dir(&components_dir.join("engine"), main_active);
+
+    let mut shape_visions: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    if let Ok(rd) = fs::read_dir(components_dir.join("shapes")) {
+        for entry in rd.flatten() {
+            let sp = entry.path();
+            if !sp.is_dir() {
+                continue;
+            }
+            let Some(shape_name) = sp.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()) else {
+                continue;
+            };
+            let st_val: Value = fs::read_to_string(sp.join(".updates").join("state.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(strip_utf8_bom(&s)).ok())
+                .unwrap_or(Value::Null);
+            let sh_active = st_val
+                .pointer("/engine/active")
+                .or_else(|| st_val.pointer("/engine/unproven/folder"))
+                .or_else(|| st_val.pointer("/engine/proven_folder"))
+                .and_then(|v| v.as_str());
+            if let Some(vis) = find_active_vision_exe_in_engine_dir(&sp.join("engine"), sh_active) {
+                shape_visions.insert(shape_name, vis);
+            }
+        }
+    }
+
+    for (root, prefix_opt) in profile_roots {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(pref) = prefix_opt {
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !fname.starts_with(pref) {
+                    continue;
+                }
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(mut cfg) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) else {
+                continue;
+            };
+            let Some(cur_exe) = cfg.pointer("/vision/exe").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) else {
+                continue;
+            };
+            if cur_exe.is_empty() {
+                continue;
+            }
+            let cur_norm = cur_exe.replace('/', "\\").to_ascii_lowercase();
+            let target_vis: Option<&PathBuf> = if let Some(idx) = cur_norm.find("\\shapes\\") {
+                let rest = &cur_norm[idx + "\\shapes\\".len()..];
+                let shape = rest.split('\\').next().unwrap_or("");
+                shape_visions.get(shape).or(main_vision.as_ref())
+            } else if cur_norm.contains("\\components\\engine\\") {
+                main_vision.as_ref()
+            } else {
+                None
+            };
+            let Some(new_vis) = target_vis else {
+                continue;
+            };
+            let new_exe_str = new_vis.to_string_lossy().into_owned();
+            if cur_exe.eq_ignore_ascii_case(&new_exe_str) {
+                continue;
+            }
+            if let Some(vis_obj) = cfg.get_mut("vision").and_then(|v| v.as_object_mut()) {
+                vis_obj.insert("exe".to_string(), json!(new_exe_str));
+            } else {
+                continue;
+            }
+            if let Ok(formatted) = serde_json::to_string_pretty(&cfg) {
+                let tmp = path.with_file_name(format!(".{}.vis.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("strata")));
+                if fs::write(&tmp, &formatted).is_ok() {
+                    if fs::rename(&tmp, &path).is_err() {
+                        let _ = fs::write(&path, &formatted);
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    updated_profiles.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    updated_profiles
 }
 
 /// Önceki Strata motor sürümüne geri döner (`strata.py components rollback --output json`).
@@ -2439,35 +2941,40 @@ pub fn rollback_strata_engine(state: &AppState) -> Value {
     let Some(_op_guard) = StrataOpGuard::try_acquire() else {
         return json!({
             "ok": false,
+            "in_progress": true,
+            "progress": get_strata_update_progress(),
             "error": "Strata güncelleme veya geri alma işlemi zaten devam ediyor; lütfen bitmesini bekleyin."
         });
     };
     let Some((python_exe, control_dir)) = find_strata_runtime() else {
         return json!({ "ok": false, "error": "Strata çalışma zamanı bulunamadı." });
     };
-    let strata_py = control_dir.join("strata.py");
-    if !strata_py.is_file() {
-        return json!({ "ok": false, "error": "strata.py bulunamadı." });
-    }
-    if is_strata_managed_by_minus(state) {
-        let _ = stop_strata_server(state);
+    let strata_py = match canonicalize_script_in_dir(&control_dir, "strata.py") {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    if is_strata_managed_by_minus(state) || port_open(state.paths.strata_port) {
+        let stop_res = stop_strata_server(state);
         std::thread::sleep(Duration::from_millis(600));
+        if port_open(state.paths.strata_port) {
+            let err = stop_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Strata motoru durdurulamadığı için geri alma iptal edildi.")
+                .to_string();
+            return json!({ "ok": false, "error": err });
+        }
     }
 
     let mut cmd = Command::new(&python_exe);
+    configure_isolated_python_cmd(&mut cmd, &control_dir);
     cmd.args([
         strata_py.to_string_lossy().as_ref(),
         "components",
         "rollback",
         "--output",
         "json",
-    ])
-    .current_dir(&control_dir)
-    .env("PYTHONPATH", &control_dir)
-    .env("PYTHONUTF8", "1")
-    .env("PYTHONIOENCODING", "utf-8");
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    ]);
 
     match run_command_output_with_timeout(&mut cmd, Duration::from_secs(180)) {
         Ok(out) => {
@@ -2484,12 +2991,28 @@ pub fn rollback_strata_engine(state: &AppState) -> Value {
                     json!({
                         "ok": ok,
                         "result": v,
-                        "error": if ok { Value::Null } else { json!(v.pointer("/error/message").and_then(|x| x.as_str()).unwrap_or("Geri alma başarısız.")) }
+                        "error": if ok {
+                            Value::Null
+                        } else {
+                            json!(v
+                                .pointer("/error/message")
+                                .or_else(|| v.get("error"))
+                                .or_else(|| v.get("message"))
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Geri alma başarısız."))
+                        }
                     })
                 }
                 None => json!({
-                    "ok": out.status.success(),
-                    "error": if out.status.success() { Value::Null } else { json!(if !stderr.is_empty() { stderr } else { "Rollback başarısız.".to_string() }) }
+                    "ok": false,
+                    "error": if !stderr.is_empty() {
+                        stderr
+                    } else if out.status.success() {
+                        "Rollback geçerli JSON yanıtı döndürmedi.".to_string()
+                    } else {
+                        "Rollback başarısız.".to_string()
+                    }
                 }),
             }
         }
@@ -2903,10 +3426,137 @@ mod tests {
         drop(g1);
         assert!(StrataOpGuard::try_acquire().is_some());
 
-        let tmp = std::env::temp_dir().join(format!("minus_strata_sb_{}.json", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "minus_strata_sb_{}_{}.json",
+            std::process::id(),
+            minus_core::now_ms()
+        ));
         fs::write(&tmp, r#"{"model_name":"outside"}"#).unwrap();
-        let res = update_strata_native_config_sandboxed(&tmp, &json!({"context_size": 8192}));
+        let res = update_strata_native_config_sandboxed(&tmp, &json!({"max_context": 8192}));
         assert!(res.is_err(), "izinli Strata profil dizini dışındaki JSON reddedilmeli");
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn prunes_strata_versions_keeping_only_active_and_single_previous() {
+        let root = std::env::temp_dir().join(format!("minus_strata_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".updates")).unwrap();
+        fs::create_dir_all(root.join("control").join("0.1.96")).unwrap();
+        fs::create_dir_all(root.join("control").join("0.1.98")).unwrap();
+        fs::create_dir_all(root.join("control").join("0.1.99")).unwrap();
+        fs::write(root.join("control").join("active.json"), r#"{"folder":"0.1.99"}"#).unwrap();
+
+        for v in ["0.1.91-windows-x86_64-cuda-cuda13", "0.1.94-windows-x86_64-cuda-cuda13", "0.1.97-windows-x86_64-cuda-cuda13"] {
+            fs::create_dir_all(root.join("engine").join(v)).unwrap();
+        }
+        fs::write(
+            root.join(".updates").join("state.json"),
+            r#"{"control":{"previous":{"folder":"0.1.98"}},"engine":{"active":"0.1.97-windows-x86_64-cuda-cuda13","previous":"0.1.94-windows-x86_64-cuda-cuda13"}}"#,
+        ).unwrap();
+
+        for v in ["0.1.94-windows-x86_64-cuda-cuda13", "0.1.97-windows-x86_64-cuda-cuda13", "0.1.99-windows-x86_64-cuda-cuda13"] {
+            fs::create_dir_all(root.join("shapes").join("dsv41").join("engine").join(v)).unwrap();
+        }
+
+        let removed = prune_old_strata_components(&root);
+        assert_eq!(removed.len(), 3, "removed: {removed:?}");
+        assert!(!root.join("control").join("0.1.96").exists());
+        assert!(root.join("control").join("0.1.98").exists());
+        assert!(root.join("control").join("0.1.99").exists());
+        assert!(root.join("control").join("active.json").is_file());
+        assert!(!root.join("engine").join("0.1.91-windows-x86_64-cuda-cuda13").exists());
+        assert!(root.join("engine").join("0.1.94-windows-x86_64-cuda-cuda13").exists());
+        assert!(root.join("engine").join("0.1.97-windows-x86_64-cuda-cuda13").exists());
+        assert!(!root.join("shapes").join("dsv41").join("engine").join("0.1.94-windows-x86_64-cuda-cuda13").exists());
+        assert!(root.join("shapes").join("dsv41").join("engine").join("0.1.97-windows-x86_64-cuda-cuda13").exists());
+        assert!(root.join("shapes").join("dsv41").join("engine").join("0.1.99-windows-x86_64-cuda-cuda13").exists());
+
+        // İkinci çağrıda hiçbir şey silinmemeli (yalnızca 2 sürüm kaldı)
+        assert!(prune_old_strata_components(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_strata_model_profile_validates_port_and_sanitizes_args() {
+        let tmp_dir = std::env::temp_dir().join(format!("minus_adopt_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // Geçersiz portlar reddedilmeli
+        let bad_port = adopt_strata_model_profile(&json!({
+            "path": tmp_dir.to_string_lossy(),
+            "port": 80
+        }));
+        assert_eq!(bad_port["ok"], json!(false));
+
+        // Leading '-' ile argüman enjeksiyonu reddedilmeli
+        let bad_flag = adopt_strata_model_profile(&json!({
+            "path": "-evil-flag"
+        }));
+        assert_eq!(bad_flag["ok"], json!(false));
+
+        // Kontrol karakteri içeren argüman reddedilmeli
+        let bad_ctrl = sanitize_cli_arg("model\n--inject", "model");
+        assert!(bad_ctrl.is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn canonicalize_script_in_dir_rejects_traversal_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("minus_canon_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ok_file = dir.join("strata.py");
+        fs::write(&ok_file, "print('ok')").unwrap();
+        assert!(canonicalize_script_in_dir(&dir, "strata.py").is_ok());
+        assert!(canonicalize_script_in_dir(&dir, "../strata.py").is_err());
+        assert!(canonicalize_script_in_dir(&dir, "missing.py").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_api_key_handles_utf8_bom_and_resident_budget_caps_by_live_avail_ram() {
+        let tmp = std::env::temp_dir().join(format!("minus_bom_apikey_{}.json", std::process::id()));
+        let with_bom = format!("\u{FEFF}{}", json!({ "api_key": "sk-strata-bom-test" }));
+        fs::write(&tmp, with_bom).unwrap();
+        assert_eq!(read_api_key_from_file(&tmp).as_deref(), Some("sk-strata-bom-test"));
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(compute_resident_budget_gib_with_avail(15.71, Some(4.0), 4), Some(3));
+        assert_eq!(compute_resident_budget_gib_with_avail(15.71, Some(7.4), 4), Some(5));
+        assert_eq!(compute_resident_budget_gib_with_avail(15.71, Some(2.2), 4), Some(2));
+    }
+
+    #[test]
+    fn sync_strata_profile_vision_exe_rewrites_stale_and_missing_versions() {
+        let root = std::env::temp_dir().join(format!("minus_sync_vis_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let comp = root.join("components");
+        let q4_eng = comp.join("shapes").join("q4_lite").join("engine");
+        let new_ver = q4_eng.join("0.1.99-windows-x86_64-cuda-cuda13");
+        let old_ver = q4_eng.join("0.1.97-windows-x86_64-cuda-cuda13");
+        fs::create_dir_all(&new_ver).unwrap();
+        fs::create_dir_all(&old_ver).unwrap();
+        fs::create_dir_all(comp.join("shapes").join("q4_lite").join(".updates")).unwrap();
+        let new_vis = new_ver.join("strata-vision.exe");
+        fs::write(&new_vis, b"exe").unwrap();
+        fs::write(old_ver.join("strata-vision.exe"), b"old").unwrap();
+        let state_txt = json!({"engine":{"unproven":{"folder":"0.1.99-windows-x86_64-cuda-cuda13","version":"0.1.99"},"proven_folder":"0.1.97-windows-x86_64-cuda-cuda13","previous":"0.1.97-windows-x86_64-cuda-cuda13"}}).to_string();
+        fs::write(comp.join("shapes").join("q4_lite").join(".updates").join("state.json"), state_txt).unwrap();
+
+        let prof_dir = root.join("profiles");
+        fs::create_dir_all(&prof_dir).unwrap();
+        let p1 = prof_dir.join("strata-test.json");
+        let dead_exe = q4_eng.join("0.1.93-windows-x86_64-cuda-cuda13").join("strata-vision.exe");
+        let with_bom = format!("\u{FEFF}{}", json!({ "model_name": "qwen4", "vision": { "exe": dead_exe.to_string_lossy() } }));
+        fs::write(&p1, with_bom).unwrap();
+
+        let synced = sync_strata_profile_vision_exe_in_dirs(&comp, &[(prof_dir.clone(), Some("strata-"))]);
+        assert_eq!(synced.len(), 1);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&p1).unwrap()).unwrap();
+        assert_eq!(after["vision"]["exe"].as_str(), Some(new_vis.to_string_lossy().as_ref()));
+        assert!(sync_strata_profile_vision_exe_in_dirs(&comp, &[(prof_dir.clone(), Some("strata-"))]).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

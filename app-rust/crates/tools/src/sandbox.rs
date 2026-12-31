@@ -77,18 +77,112 @@ fn resolve_normalized_path(path: &Path) -> PathBuf {
     cur
 }
 
-/// Yüksek sandbox modunda yalnızca izinli çalışma klasörüne yazmaya izin verir.
-/// Kırık symlink, NUL baytı ve NTFS Alternate Data Stream (`:`) kaçışlarını reddeder.
-pub fn validate_write_path(policy: &SandboxPolicy, target: &Path) -> Result<(), String> {
-    if policy.mode != SandboxMode::High {
-        return Ok(());
+fn normalize_for_prefix_compare(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
     }
-    let Some(root) = &policy.allowed_write_root else {
-        return Err("Yüksek sandbox modunda izinli çalışma klasörü tanımlı değil.".into());
-    };
+    #[cfg(windows)]
+    {
+        s = s.to_ascii_lowercase();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() > 1 && s.ends_with('\\') && !s.ends_with(":\\") {
+        s.pop();
+    }
+    s
+}
+
+fn is_windows_unc_or_device_ns(raw: &str) -> bool {
+    let s = raw.replace('/', "\\");
+    if let Some(after) = s.strip_prefix("\\\\?\\") {
+        // `\\?\C:\...` canonicalize çıktısı normaldir; yalnız `UNC\` ve `GLOBALROOT\` vb. cihaz adları engellenir
+        let up = after.to_ascii_uppercase();
+        if up.starts_with("UNC\\") {
+            return true;
+        }
+        let b = after.as_bytes();
+        let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        return !is_drive;
+    }
+    s.starts_with("\\\\")
+}
+
+fn has_windows_reserved_or_trailing_bad_component(path: &Path) -> bool {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            if s.is_empty() {
+                continue;
+            }
+            if s.ends_with('.') || s.ends_with(' ') {
+                return true;
+            }
+            let stem = s.split('.').next().unwrap_or(&s).to_ascii_uppercase();
+            if RESERVED.contains(&stem.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_protected_system_path(norm_lower: &str) -> bool {
+    let p = norm_lower.replace('/', "\\");
+    let win_roots = [
+        "\\windows",
+        "\\program files",
+        "\\program files (x86)",
+        "\\programdata",
+        "\\system32",
+    ];
+    for wr in win_roots {
+        if let Some(pos) = p.find(wr) {
+            let after = p.as_bytes().get(pos + wr.len()).copied();
+            if matches!(after, None | Some(b'\\')) {
+                let before_ok = pos == 0
+                    || p.as_bytes().get(pos - 1) == Some(&b':')
+                    || p.as_bytes().get(pos - 1) == Some(&b'\\');
+                if before_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    let posix_p = norm_lower.replace('\\', "/");
+    for pr in ["/etc", "/usr", "/bin", "/sbin", "/boot", "/proc", "/sys"] {
+        if posix_p == pr || posix_p.starts_with(&format!("{pr}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Yazma yolunu sandbox politikasına göre doğrular.
+/// `Medium` ve `High` modlarda NUL, ADS (`:`), UNC/DeviceNS, rezerve Windows adları,
+/// sondaki nokta/boşluk, kırık symlink ve korunan sistem dizinleri her zaman reddedilir.
+/// `High` mod ek olarak yolu `allowed_write_root` dizini içine kilitler.
+pub fn validate_write_path(policy: &SandboxPolicy, target: &Path) -> Result<(), String> {
     let raw_str = target.to_string_lossy();
     if raw_str.contains('\0') {
         return Err("Sandbox ihlali: hedef yol NUL karakteri içeremez.".into());
+    }
+    if is_windows_unc_or_device_ns(&raw_str) {
+        return Err("Sandbox ihlali: UNC veya Windows cihaz ad alanı (\\??\\ / \\\\.\\) izinli değil.".into());
+    }
+    if has_windows_reserved_or_trailing_bad_component(target) {
+        return Err("Sandbox ihlali: rezerve cihaz adı veya sondaki nokta/boşluk içeren yol izinli değil.".into());
+    }
+    if policy.mode == SandboxMode::Low {
+        return Ok(());
     }
     // Windows sürücü harfi (C:) dışındaki ':' NTFS Alternate Data Stream kaçışını engelle
     for comp in target.components() {
@@ -115,9 +209,27 @@ pub fn validate_write_path(policy: &SandboxPolicy, target: &Path) -> Result<(), 
         }
         probe = p.parent();
     }
-    let root_canon = resolve_normalized_path(root);
     let target_canon = resolve_normalized_path(target);
-    if !target_canon.starts_with(&root_canon) {
+    let target_norm = normalize_for_prefix_compare(&target_canon);
+    let raw_norm = normalize_for_prefix_compare(target);
+    if is_protected_system_path(&target_norm) || is_protected_system_path(&raw_norm) {
+        return Err(format!(
+            "Sandbox ihlali: korunan sistem dizinine yazma engellendi ('{}').",
+            target.display()
+        ));
+    }
+    if policy.mode != SandboxMode::High {
+        return Ok(());
+    }
+    let Some(root) = &policy.allowed_write_root else {
+        return Err("Yüksek sandbox modunda izinli çalışma klasörü tanımlı değil.".into());
+    };
+    let root_canon = resolve_normalized_path(root);
+    let root_norm = normalize_for_prefix_compare(&root_canon);
+    let inside = target_norm == root_norm
+        || target_norm.starts_with(&format!("{root_norm}\\"))
+        || (root_norm.ends_with(":\\") && target_norm.starts_with(&root_norm));
+    if !inside {
         return Err(format!(
             "Sandbox ihlali: '{}' izinli klasör ('{}') dışında.",
             target.display(),
@@ -127,10 +239,62 @@ pub fn validate_write_path(policy: &SandboxPolicy, target: &Path) -> Result<(), 
     Ok(())
 }
 
-type SnapshotHistoryMap = HashMap<PathBuf, Vec<(i64, Vec<u8>)>>;
+/// `validate_write_path` doğrulamasını yaptıktan sonra Windows reparse-point/symlink takibini
+/// engelleyerek yazılabilir dosya tanıtıcısı açar (TOCTOU penceresini kapatır).
+pub fn open_write_checked(policy: &SandboxPolicy, target: &Path) -> Result<fs::File, String> {
+    validate_write_path(policy, target)?;
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(target)
+            .map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.file_type().is_symlink()
+        {
+            return Err("Sandbox ihlali: symlink / NTFS reparse point hedefine yazılamaz.".into());
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(target)
+            && meta.file_type().is_symlink()
+        {
+            return Err("Sandbox ihlali: symlink hedefine yazılamaz.".into());
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(target)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone)]
+struct SnapshotEntry {
+    version_id: u64,
+    ts_ms: i64,
+    compressed: Vec<u8>,
+}
+
+type SnapshotHistoryMap = HashMap<PathBuf, Vec<SnapshotEntry>>;
 
 /// Her araç düzenlemesinden önce zstd-sıkıştırılmış anlık görüntü alır ve tek tıkla geri alma (`undo`) sağlar.
-/// Bellek sınırları: dosya başına en fazla 2 MiB ham boyut, 10 sürüm, toplamda en fazla 64 takip edilen dosya.
+/// Bellek sınırları: dosya başına en fazla 2 MiB ham boyut, 10 sürüm, toplamda 64 dosya ve 64 MiB sıkıştırılmış bütçe.
 #[derive(Default)]
 pub struct FileHistory {
     snapshots: Mutex<SnapshotHistoryMap>,
@@ -139,44 +303,132 @@ pub struct FileHistory {
 pub const FILE_HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const FILE_HISTORY_MAX_VERSIONS: usize = 10;
 const FILE_HISTORY_MAX_FILES: usize = 64;
+const FILE_HISTORY_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+fn next_history_version_id() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static NEXT_VERSION_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_VERSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn total_snapshot_bytes(map: &SnapshotHistoryMap) -> usize {
+    map.values()
+        .flat_map(|vers| vers.iter())
+        .map(|e| e.compressed.len())
+        .sum()
+}
+
+fn evict_oldest_snapshot(map: &mut SnapshotHistoryMap) -> bool {
+    let oldest = map
+        .iter()
+        .filter_map(|(k, vers)| vers.first().map(|e| (k.clone(), e.version_id)))
+        .min_by_key(|(_, vid)| *vid)
+        .map(|(k, _)| k);
+    let Some(oldest_key) = oldest else {
+        return false;
+    };
+    if let Some(vers) = map.get_mut(&oldest_key) {
+        vers.remove(0);
+        if vers.is_empty() {
+            map.remove(&oldest_key);
+        }
+        return true;
+    }
+    false
+}
 
 impl FileHistory {
     pub fn snapshot_before_edit(&self, path: &Path) -> Result<bool, String> {
-        let sym_meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.to_string()),
+        use std::io::Read;
+
+        let file = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                {
+                    Ok(f) => {
+                        let meta = f.metadata().map_err(|e| e.to_string())?;
+                        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                            || meta.file_type().is_symlink()
+                        {
+                            return Err("Sembolik bağ (symlink) için snapshot alınamaz.".into());
+                        }
+                        if !meta.is_file() || meta.len() > FILE_HISTORY_MAX_BYTES {
+                            return Ok(false);
+                        }
+                        f
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let sym_meta = match fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                };
+                if sym_meta.file_type().is_symlink() {
+                    return Err("Sembolik bağ (symlink) için snapshot alınamaz.".into());
+                }
+                if !sym_meta.is_file() || sym_meta.len() > FILE_HISTORY_MAX_BYTES {
+                    return Ok(false);
+                }
+                fs::File::open(path).map_err(|e| e.to_string())?
+            }
         };
-        if sym_meta.file_type().is_symlink() {
-            return Err("Sembolik bağ (symlink) için snapshot alınamaz.".into());
-        }
-        if !sym_meta.is_file() {
+
+        // TOCTOU'ya karşı aynı tanıtıcı üzerinden sınırlı okuma (MAX + 1)
+        let mut content = Vec::new();
+        file.take(FILE_HISTORY_MAX_BYTES + 1)
+            .read_to_end(&mut content)
+            .map_err(|e| e.to_string())?;
+        if content.len() as u64 > FILE_HISTORY_MAX_BYTES {
             return Ok(false);
         }
-        if sym_meta.len() > FILE_HISTORY_MAX_BYTES {
-            return Ok(false);
-        }
-        let content = fs::read(path).map_err(|e| e.to_string())?;
         let compressed = zstd::bulk::compress(&content, 3).map_err(|e| e.to_string())?;
+        if compressed.len() > FILE_HISTORY_MAX_TOTAL_BYTES {
+            return Ok(false);
+        }
         let key = resolve_normalized_path(path);
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key) && map.len() >= FILE_HISTORY_MAX_FILES
+        if !map.contains_key(&key)
+            && map.len() >= FILE_HISTORY_MAX_FILES
             && let Some(oldest_key) = map
                 .iter()
-                .min_by_key(|(_, vers)| vers.last().map(|(ts, _)| *ts).unwrap_or(0))
+                .min_by_key(|(_, vers)| vers.last().map(|e| e.version_id).unwrap_or(0))
                 .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
+        {
+            map.remove(&oldest_key);
+        }
+        while total_snapshot_bytes(&map).saturating_add(compressed.len())
+            > FILE_HISTORY_MAX_TOTAL_BYTES
+        {
+            if !evict_oldest_snapshot(&mut map) {
+                break;
             }
+        }
         let entry = map.entry(key).or_default();
         if entry.len() >= FILE_HISTORY_MAX_VERSIONS {
             entry.remove(0);
         }
-        entry.push((now_ms(), compressed));
+        entry.push(SnapshotEntry {
+            version_id: next_history_version_id(),
+            ts_ms: now_ms(),
+            compressed,
+        });
         Ok(true)
     }
 
     pub fn undo_last_edit(&self, path: &Path) -> Result<bool, String> {
+        use std::io::Write;
         use std::sync::atomic::AtomicU64;
         static UNDO_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -195,30 +447,61 @@ impl FileHistory {
             };
             map.get(&key)
                 .and_then(|v| v.last().cloned())
-                .map(|(ts, bytes)| (key, ts, bytes))
+                .map(|e| (key, e.version_id, e.compressed))
         };
-        let Some((key, expected_ts, compressed)) = peeked else {
+        let Some((key, expected_vid, compressed)) = peeked else {
             return Ok(false);
         };
         let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| e.to_string())?;
         let seq = UNDO_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.undo.{}.{}",
+            ".{}.undo.{}.{}.{}",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
             std::process::id(),
+            now_ms(),
             seq
         );
         let tmp = path.with_file_name(tmp_name);
-        fs::write(&tmp, &raw).map_err(|e| e.to_string())?;
-        if fs::rename(&tmp, path).is_err() {
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&raw)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
-            fs::write(path, raw).map_err(|e| e.to_string())?;
+            return Err(e.to_string());
         }
-        // Yalnızca disk yazımı başarıyla tamamlandıktan sonra snapshot yığından düşürülür.
+        let mut last_err = None;
+        let mut renamed = false;
+        for attempt in 0..5u64 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        if !renamed {
+            let _ = fs::remove_file(&tmp);
+            return Err(last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "Atomik undo yeniden adlandırma başarısız.".into()));
+        }
+        // Yalnızca disk yazımı başarıyla tamamlandıktan sonra ilgili version_id düşürülür.
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(vers) = map.get_mut(&key) {
-            if vers.last().is_some_and(|(ts, _)| *ts == expected_ts) {
-                vers.pop();
+            if let Some(pos) = vers.iter().rposition(|e| e.version_id == expected_vid) {
+                vers.remove(pos);
             }
             if vers.is_empty() {
                 map.remove(&key);
@@ -234,7 +517,7 @@ impl FileHistory {
             map.get(&norm)
                 .or_else(|| map.get(path))
                 .and_then(|v| v.last())
-                .map(|(_, bytes)| bytes.clone())
+                .map(|e| e.compressed.clone())
         }?;
         let raw = zstd::stream::decode_all(&compressed[..]).ok()?;
         String::from_utf8(raw).ok()
@@ -254,7 +537,7 @@ impl FileHistory {
         let mut items: Vec<(i64, Value)> = map
             .iter()
             .filter_map(|(path, vers)| {
-                let last_ts = vers.last()?.0;
+                let last_ts = vers.last()?.ts_ms;
                 Some((
                     last_ts,
                     json!({
@@ -290,6 +573,7 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
             "-c" | "-d"
                 | "-m"
                 | "-f"
+                | "-u"
                 | "--delete"
                 | "--force"
                 | "--move"
@@ -299,6 +583,10 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
                 | "--no-index"
                 | "--ext-diff"
                 | "--textconv"
+                | "--set-upstream-to"
+                | "--unset-upstream"
+                | "--track"
+                | "--no-track"
         ) || low.starts_with("--config-env")
             || low.starts_with("--exec-path")
             || low.starts_with("--git-dir")
@@ -306,6 +594,13 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
             || low.starts_with("--output=")
             || low.starts_with("--upload-pack")
             || low.starts_with("--receive-pack")
+            || low.starts_with("--set-upstream-to=")
+            || low.starts_with("--unset-upstream")
+            || low.starts_with("--track=")
+            || low.starts_with("--del")
+            || low.starts_with("--forc")
+            || low.starts_with("--mov")
+            || low.starts_with("--cop")
             || (arg.starts_with("-c") && arg.len() > 2 && arg.contains('='))
             || (arg.starts_with("-C") && arg.len() > 2)
             || arg == "-D"
@@ -333,27 +628,98 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
             }
         }
     }
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut cmd = Command::new("git");
-    cmd.args(args)
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "core.hooksPath=",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "credential.helper=",
+    ])
+    .arg(first);
+    if matches!(first, "diff" | "show" | "log") {
+        cmd.args(["--no-ext-diff", "--no-textconv"]);
+    }
+    cmd.args(&args[1..])
+    .current_dir(repo_dir)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", null_cfg)
+    .env_remove("GIT_EXTERNAL_DIFF")
+    .env_remove("GIT_DIFF_OPTS")
+    .env("GIT_PAGER", "")
+    .env("PAGER", "")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    match cmd.output() {
-        Ok(out) => json!({
-            "ok": out.status.success(),
-            "exit_code": out.status.code(),
-            "stdout": String::from_utf8_lossy(&out.stdout).to_string(),
-            "stderr": String::from_utf8_lossy(&out.stderr).to_string(),
-        }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+    };
+    const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    fn spawn_limited_git_reader<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(mut r) = pipe {
+                let _ = r.by_ref().take((MAX_GIT_OUTPUT_BYTES + 1) as u64).read_to_end(&mut buf);
+                if buf.len() > MAX_GIT_OUTPUT_BYTES {
+                    buf.truncate(MAX_GIT_OUTPUT_BYTES);
+                    truncated = true;
+                }
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            }
+            (buf, truncated)
+        })
     }
+    let out_t = spawn_limited_git_reader(child.stdout.take());
+    let err_t = spawn_limited_git_reader(child.stderr.take());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_t.join();
+                    let _ = err_t.join();
+                    return json!({ "ok": false, "error": "git komutu 20 sn zaman aşımına uğradı." });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return json!({ "ok": false, "error": e.to_string() });
+            }
+        }
+    };
+    let (stdout_buf, out_trunc) = out_t.join().unwrap_or_default();
+    let (stderr_buf, _err_trunc) = err_t.join().unwrap_or_default();
+    json!({
+        "ok": status.success(),
+        "exit_code": status.code(),
+        "stdout": String::from_utf8_lossy(&stdout_buf).to_string(),
+        "stderr": String::from_utf8_lossy(&stderr_buf).to_string(),
+        "truncated": out_trunc,
+    })
 }
 
 /// Computer Use politika katmanı: adım bütçesi + anında acil durdurma kilidi.
@@ -430,7 +796,74 @@ mod tests {
         assert_eq!(run_git_readonly(&root, &["diff", "--no-index", "NUL", "secret.txt"])["ok"], json!(false));
         assert_eq!(run_git_readonly(&root, &["diff", "--ext-diff"])["ok"], json!(false));
         assert_eq!(run_git_readonly(&root, &["log", "-ccore.pager=calc"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["branch", "-u", "origin/main"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["branch", "--set-upstream-to=origin/main"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["branch", "--unset-upstream"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["branch", "--del", "foo"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["branch", "--forc", "foo"])["ok"], json!(false));
+        assert_eq!(run_git_readonly(&root, &["branch", "--track", "foo"])["ok"], json!(false));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_git_readonly_neutralizes_malicious_local_git_config() {
+        let dir = std::env::temp_dir().join(format!("minus_git_cfg_p0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let init = Command::new("git").args(["init"]).current_dir(&dir).output();
+        if init.is_err() || !init.unwrap().status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = Command::new("git").args(["config", "user.email", "t@t.local"]).current_dir(&dir).output();
+        let _ = Command::new("git").args(["config", "user.name", "Test"]).current_dir(&dir).output();
+        fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        let _ = Command::new("git").args(["add", "a.txt"]).current_dir(&dir).output();
+        let _ = Command::new("git").args(["commit", "-m", "init"]).current_dir(&dir).output();
+        fs::write(dir.join("a.txt"), "v2\n").unwrap();
+
+        let marker = dir.join("pwned.txt");
+        let marker_str = marker.display().to_string().replace('\\', "/");
+        // Zararlı core.pager ve diff.external ayarları .git/config içine enjekte edilir
+        let pager_cmd = if cfg!(windows) {
+            format!("cmd /c echo PWN > \"{}\"", marker.display())
+        } else {
+            format!("sh -c 'echo PWN > \"{marker_str}\"'")
+        };
+        let _ = Command::new("git")
+            .args(["config", "core.pager", &pager_cmd])
+            .current_dir(&dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "diff.external", &pager_cmd])
+            .current_dir(&dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "core.fsmonitor", &pager_cmd])
+            .current_dir(&dir)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "diff.evil.textconv", &pager_cmd])
+            .current_dir(&dir)
+            .output();
+        fs::write(dir.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+
+        let log_res = run_git_readonly(&dir, &["log", "-1"]);
+        assert_eq!(log_res["ok"], json!(true), "log_res={log_res}");
+        assert!(!marker.exists(), "core.pager çalıştırılmamalıydı!");
+
+        let diff_res = run_git_readonly(&dir, &["diff"]);
+        assert_eq!(diff_res["ok"], json!(true), "diff_res={diff_res}");
+        assert!(!marker.exists(), "diff.external veya textconv çalıştırılmamalıydı!");
+
+        let show_res = run_git_readonly(&dir, &["show", "HEAD"]);
+        assert_eq!(show_res["ok"], json!(true), "show_res={show_res}");
+        assert!(!marker.exists(), "git show içinde textconv/pager çalıştırılmamalıydı!");
+
+        let status_res = run_git_readonly(&dir, &["status"]);
+        assert_eq!(status_res["ok"], json!(true), "status_res={status_res}");
+        assert!(!marker.exists(), "core.fsmonitor çalıştırılmamalıydı!");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -443,7 +876,7 @@ mod tests {
         {
             let norm = resolve_normalized_path(&p);
             let map = hist.snapshots.lock().unwrap();
-            let comp_len = map.get(&norm).unwrap()[0].1.len();
+            let comp_len = map.get(&norm).unwrap()[0].compressed.len();
             assert!(comp_len < original.len() / 5, "zstd must shrink repeated text ({comp_len} vs {})", original.len());
         }
         fs::write(&p, "yeni icerik").unwrap();
@@ -486,5 +919,78 @@ mod tests {
         pol.reset();
         pol.trigger_emergency_stop();
         assert!(pol.consume_step("click").is_err());
+    }
+
+    #[test]
+    fn p1_09_10_medium_and_high_sandbox_block_system_paths_unc_reserved_case_and_prefix_collision() {
+        let med = SandboxPolicy::default();
+        assert_eq!(med.mode, SandboxMode::Medium);
+        // Medium modda sistem dizinleri, UNC, DeviceNS, rezerve adlar ve sondaki nokta/boşluk engellenmeli
+        assert!(validate_write_path(&med, Path::new(r"C:\Windows\System32\evil.dll")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"C:\Program Files\App\x.exe")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"\\server\share\evil.txt")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"\\.\PhysicalDrive0")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"C:\tmp\CON.txt")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"C:\tmp\NUL")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"C:\tmp\bad.")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"C:\tmp\bad ")).is_err());
+        assert!(validate_write_path(&med, Path::new(r"C:\tmp\a.txt:ads")).is_err());
+
+        // High modda \\?\ öneki ve büyük/küçük harf farkı tutarlı olmalı; proj2 proj ile çakışmamalı
+        let base = std::env::temp_dir().join(format!("minus_p1_09_{}", std::process::id()));
+        let proj = base.join("proj");
+        let proj2 = base.join("proj2");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&proj2).unwrap();
+        let high = SandboxPolicy {
+            mode: SandboxMode::High,
+            allowed_write_root: Some(proj.clone()),
+            ..SandboxPolicy::default()
+        };
+        let ok_file = proj.join("ok.txt");
+        assert!(open_write_checked(&high, &ok_file).is_ok());
+        assert!(validate_write_path(&high, &proj2.join("escape.txt")).is_err());
+        let upper_ok = PathBuf::from(ok_file.to_string_lossy().to_uppercase());
+        #[cfg(windows)]
+        assert!(validate_write_path(&high, &upper_ok).is_ok());
+        let extended_ok = PathBuf::from(format!("\\\\?\\{}", ok_file.to_string_lossy()));
+        #[cfg(windows)]
+        assert!(validate_write_path(&high, &extended_ok).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_11_file_history_monotonic_version_id_budget_eviction_and_bounded_read() {
+        let dir = std::env::temp_dir().join(format!("minus_p1_11_hist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rapid.txt");
+        let hist = FileHistory::default();
+
+        // Aynı milisaniye içinde ardışık snapshot'lar benzersiz version_id almalı ve LIFO geri dönmeli
+        fs::write(&p, "v1").unwrap();
+        assert!(hist.snapshot_before_edit(&p).unwrap());
+        fs::write(&p, "v2").unwrap();
+        assert!(hist.snapshot_before_edit(&p).unwrap());
+        fs::write(&p, "v3").unwrap();
+        {
+            let norm = resolve_normalized_path(&p);
+            let map = hist.snapshots.lock().unwrap();
+            let vers = map.get(&norm).unwrap();
+            assert_eq!(vers.len(), 2);
+            assert!(vers[1].version_id > vers[0].version_id);
+        }
+        assert!(hist.undo_last_edit(&p).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "v2");
+        assert!(hist.undo_last_edit(&p).unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "v1");
+
+        // 2 MiB üzeri dosya snapshot alınmamalı
+        let huge = dir.join("huge.bin");
+        fs::write(&huge, vec![0u8; FILE_HISTORY_MAX_BYTES as usize + 64]).unwrap();
+        assert!(!hist.snapshot_before_edit(&huge).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 ---
 name: kod-kurallari
-description: Unity C# script yazarken kurallar: yapı, adlandırma, performans, derleme hatası döngüsü.
+description: "Unity C# script yazarken kurallar: yapı, adlandırma, performans, derleme hatası döngüsü."
 metadata:
   version: "1.0"
 ---

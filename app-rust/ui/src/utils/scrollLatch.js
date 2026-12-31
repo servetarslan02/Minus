@@ -4,8 +4,8 @@
  * anında kilitten çıkabilmeli; yalnızca gerçekten en alta (<=16px) aşağı inerek
  * döndüğünde veya "Aşağı in" düğmesine bastığında tekrar yapışmalıdır.
  */
-export const REATTACH_THRESHOLD_PX = 16;
-export const SHOW_BUTTON_THRESHOLD_PX = 120;
+const REATTACH_THRESHOLD_PX = 16;
+const SHOW_BUTTON_THRESHOLD_PX = 120;
 export const UPWARD_LOCK_MS = 280;
 
 export function createScrollLatch() {

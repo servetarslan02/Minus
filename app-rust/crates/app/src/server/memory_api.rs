@@ -2,7 +2,7 @@ use super::*;
 pub(super) async fn api_memory_list(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
     let search = q.get("q").cloned().unwrap_or_default();
     let cat = q.get("category").cloned().unwrap_or_default();
     let workspace = q.get("workspace").cloned().unwrap_or_default();
@@ -14,6 +14,11 @@ pub(super) async fn api_memory_list(
     let res = tokio::task::spawn_blocking(move || {
     let items = if limit == 0 {
         Vec::new()
+    } else if workspace == "__global__" {
+        let mut raw = list_memories_scoped(&state.paths.memory_db, &search, &cat, "", limit.saturating_mul(2).min(500));
+        raw.retain(|it| it.get("workspace").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty());
+        raw.truncate(limit);
+        raw
     } else {
         list_memories_scoped(&state.paths.memory_db, &search, &cat, &workspace, limit)
     };
@@ -160,10 +165,21 @@ pub(super) async fn api_memory_list(
     }
 
     let (active_edges, superseded_edges) = minus_memory::memory_edge_stats(&state.paths.memory_db);
+    let mut workspaces: Vec<String> = Vec::new();
+    if state.paths.memory_db.exists()
+        && let Ok(conn) = open_sqlite_ro(&state.paths.memory_db)
+        && let Ok(mut st) = conn.prepare(
+            "SELECT DISTINCT TRIM(workspace) FROM memory_items WHERE status = 'active' AND workspace IS NOT NULL AND TRIM(workspace) != '' ORDER BY 1 LIMIT 50",
+        )
+        && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0))
+    {
+        workspaces = rows.flatten().collect();
+    }
 
     json!({
         "items": items,
         "count": items.len(),
+        "workspaces": workspaces,
         "stats": {
             "memory_items": memory_items_count,
             "episodes": episodes_count,
@@ -177,25 +193,40 @@ pub(super) async fn api_memory_list(
         "backups": backups
     })
     })
-    .await
-    .unwrap_or_else(|_| json!({ "items": [], "count": 0, "stats": {}, "categories": [], "episodes": [], "backups": [] }));
-    Json(res)
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Bellek listeleme görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn api_memory_add(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if content.is_empty() {
+    const MAX_MEMORY_CONTENT_CHARS: usize = 16_000;
+    let raw_content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw_content.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "İçerik boş" }))).into_response();
     }
+    if raw_content.chars().count() > MAX_MEMORY_CONTENT_CHARS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("İçerik en fazla {MAX_MEMORY_CONTENT_CHARS} karakter olabilir.") })),
+        )
+            .into_response();
+    }
+    let content = minus_browser::redact_sensitive_text(raw_content);
     let raw_cat = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel").trim();
-    let category = if raw_cat.is_empty() { "genel" } else { raw_cat }.to_string();
-    let keywords = body.get("keywords").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let category = truncate_utf8_chars(if raw_cat.is_empty() { "genel" } else { raw_cat }, 64);
+    let keywords = truncate_utf8_chars(body.get("keywords").and_then(|v| v.as_str()).unwrap_or("").trim(), 512);
     let raw_imp = body.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.8);
     let importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.8 };
-    let workspace = body.get("workspace").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let workspace = truncate_utf8_chars(body.get("workspace").and_then(|v| v.as_str()).unwrap_or("").trim(), 256);
     let db = state.paths.memory_db.clone();
     let content_for_db = content.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -205,7 +236,6 @@ pub(super) async fn api_memory_add(
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(id) => {
-            tools_cache_api::invalidate_memory_tool_caches(&state);
             crate::v4::extras::spawn_memory_embedding_for_id(
                 state.http.clone(),
                 state.paths.data_dir.clone(),
@@ -222,18 +252,40 @@ pub(super) async fn api_memory_add(
 pub(super) async fn api_memory_del(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<i64>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let workspace = q.get("workspace").map(|s| s.trim().to_string()).unwrap_or_default();
     let db = state.paths.memory_db.clone();
-    let res = tokio::task::spawn_blocking(move || delete_memory(&db, id))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
+    let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        if !workspace.is_empty() && db.exists() {
+            let conn = open_sqlite_ro(&db).map_err(|e| e.to_string())?;
+            let row_ws: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(workspace, '') FROM memory_items WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(ws) = row_ws
+                && !ws.is_empty()
+                && !ws.eq_ignore_ascii_case(&workspace)
+            {
+                return Err("WORKSPACE_MISMATCH".to_string());
+            }
+        }
+        delete_memory(&db, id)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(deleted) => {
-            if deleted > 0 {
-                tools_cache_api::invalidate_memory_tool_caches(&state);
-            }
             Json(json!({ "ok": true, "deleted": deleted })).into_response()
         }
+        Err(e) if e == "WORKSPACE_MISMATCH" => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Bu bellek kaydı farklı bir çalışma alanına ait." })),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
@@ -241,18 +293,27 @@ pub(super) async fn api_memory_del(
 pub(super) async fn api_memory_context(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let workspace = body.get("workspace").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let raw_limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(5);
     if raw_limit == 0 {
-        return Json(json!({ "ok": true, "items": [], "count": 0 }));
+        return Json(json!({ "ok": true, "items": [], "count": 0 })).into_response();
     }
     let limit = raw_limit.clamp(1, 50) as usize;
     let db = state.paths.memory_db.clone();
-    let items = tokio::task::spawn_blocking(move || build_auto_context(&db, &query, limit))
-        .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "items": items, "count": items.len() }))
+    match tokio::task::spawn_blocking(move || {
+        minus_memory::build_auto_context_scoped(&db, &query, &workspace, limit)
+    })
+    .await
+    {
+        Ok(items) => Json(json!({ "ok": true, "items": items, "count": items.len() })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Bellek bağlam görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn api_memory_backup(State(state): State<Arc<AppState>>) -> Response {
@@ -270,35 +331,145 @@ pub(super) async fn api_memory_backup(State(state): State<Arc<AppState>>) -> Res
     }
 }
 
+pub(super) async fn api_memory_consolidate(State(state): State<Arc<AppState>>) -> Response {
+    let db_path = state.paths.memory_db.clone();
+    let res = tokio::task::spawn_blocking(move || minus_memory::consolidate_memories(&db_path))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn api_memory_episodic_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let workspace = q.get("workspace").cloned().unwrap_or_default();
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let db_path = state.paths.memory_db.clone();
+    let runs = tokio::task::spawn_blocking(move || {
+        minus_memory::list_episodic_runs(&db_path, &workspace, limit)
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "ok": true, "runs": runs, "count": runs.len() })).into_response()
+}
+
+pub(super) async fn api_memory_episodic_to_skill(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let db_path = state.paths.memory_db.clone();
+    let skills_dir = state.paths.skills_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        minus_memory::episodic_run_to_skill(&db_path, &skills_dir, id)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) async fn api_memory_prune(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let max_age_days = body.get("max_age_days").and_then(|v| v.as_i64()).unwrap_or(30).max(0);
+    let dry_run = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    if max_age_days == 0 && !dry_run {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "max_age_days == 0 ile toplu silme için dry_run: true kullanılmalı veya max_age_days >= 1 verilmelidir."
+            })),
+        )
+            .into_response();
+    }
     let raw_imp = body.get("max_importance").and_then(|v| v.as_f64()).unwrap_or(0.4);
     let max_importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.4 };
     let db = state.paths.memory_db.clone();
-    let deleted = tokio::task::spawn_blocking(move || prune_old_memories(&db, max_age_days, max_importance))
-        .await
-        .unwrap_or(0);
-    if deleted > 0 {
-        tools_cache_api::invalidate_memory_tool_caches(&state);
+    if dry_run {
+        let would_delete = tokio::task::spawn_blocking(move || -> i64 {
+            if !db.exists() {
+                return 0;
+            }
+            let Ok(conn) = open_sqlite_ro(&db) else {
+                return 0;
+            };
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory_items WHERE status = 'active' AND importance <= ?1 AND datetime(COALESCE(updated_at, created_at)) <= datetime('now', ?2)",
+                params![max_importance, format!("-{max_age_days} days")],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+        })
+        .await;
+        let would_delete = match would_delete {
+            Ok(n) => n,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Bellek budama önizleme hatası: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        return Json(json!({
+            "ok": true,
+            "dry_run": true,
+            "would_delete": would_delete,
+            "deleted": 0,
+            "max_age_days": max_age_days,
+            "max_importance": max_importance
+        }))
+        .into_response();
     }
-    Json(json!({ "ok": true, "deleted": deleted, "max_age_days": max_age_days, "max_importance": max_importance }))
+    let deleted = match tokio::task::spawn_blocking(move || prune_old_memories(&db, max_age_days, max_importance)).await {
+        Ok(n) => n,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Bellek budama görevi başarısız: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    Json(json!({ "ok": true, "dry_run": false, "deleted": deleted, "max_age_days": max_age_days, "max_importance": max_importance })).into_response()
 }
 
-pub(super) async fn api_memory_session_start(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub(super) async fn api_memory_session_start(State(state): State<Arc<AppState>>) -> Response {
     let db = state.paths.memory_db.clone();
-    let context = tokio::task::spawn_blocking(move || build_session_start_context(&db))
-        .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "context": context }))
+    match tokio::task::spawn_blocking(move || build_session_start_context(&db)).await {
+        Ok(context) => Json(json!({ "ok": true, "context": context })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Oturum başlangıç bağlamı oluşturulamadı: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn api_memory_prompt_hook(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let use_hybrid = body.get("hybrid").and_then(|v| v.as_bool()).unwrap_or(false);
     let (context, used_embedding) = if use_hybrid && prompt.trim().chars().count() >= 12 {
@@ -316,27 +487,55 @@ pub(super) async fn api_memory_prompt_hook(
         };
         let has_emb = q_emb.is_some();
         let db = state.paths.memory_db.clone();
-        let ctx = tokio::task::spawn_blocking(move || {
+        let ctx = match tokio::task::spawn_blocking(move || {
             build_prompt_context_hybrid(&db, &prompt, q_emb.as_deref())
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Hibrit prompt bağlam görevi başarısız: {e}") })),
+                )
+                    .into_response();
+            }
+        };
         (ctx, has_emb)
     } else {
         let db = state.paths.memory_db.clone();
-        let ctx = tokio::task::spawn_blocking(move || build_prompt_context(&db, &prompt))
-            .await
-            .unwrap_or_default();
+        let ctx = match tokio::task::spawn_blocking(move || build_prompt_context(&db, &prompt)).await {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Prompt bağlam görevi başarısız: {e}") })),
+                )
+                    .into_response();
+            }
+        };
         (ctx, false)
     };
-    Json(json!({ "ok": true, "context": context, "used_embedding": used_embedding }))
+    Json(json!({ "ok": true, "context": context, "used_embedding": used_embedding })).into_response()
 }
 
 pub(super) async fn api_sessions_retention(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    let max_age_days = body.get("max_age_days").and_then(|v| v.as_i64()).unwrap_or(15);
+) -> Response {
+    let max_age_days = match body.get("max_age_days") {
+        None | Some(Value::Null) => 15,
+        Some(v) => match v.as_i64() {
+            Some(d) if (1..=3650).contains(&d) => d,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "max_age_days 1 ile 3650 arasında pozitif bir tam sayı olmalıdır." })),
+                )
+                    .into_response();
+            }
+        },
+    };
     let dry_run = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut skip_ids: std::collections::HashSet<String> = {
         let map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -389,16 +588,34 @@ pub(super) async fn api_sessions_retention(
         }
         out
     })
-    .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-    Json(res)
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Oturum saklama görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn api_sessions_clean_images(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    let max_age_hours = body.get("max_age_hours").and_then(|v| v.as_f64()).unwrap_or(24.0);
+) -> Response {
+    let max_age_hours = match body.get("max_age_hours") {
+        None | Some(Value::Null) => 24.0,
+        Some(v) => match v.as_f64() {
+            Some(h) if h.is_finite() && (0.0..=87_600.0).contains(&h) => h,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "max_age_hours 0 ile 87600 arasında geçerli bir sayı olmalıdır." })),
+                )
+                    .into_response();
+            }
+        },
+    };
     let session_id = body.get("session_id").and_then(|v| v.as_str()).map(ToString::to_string);
     let sid_for_inv = session_id.clone();
     let session_db = state.paths.session_db.clone();
@@ -411,9 +628,15 @@ pub(super) async fn api_sessions_clean_images(
         }
         out
     })
-    .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-    Json(res)
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Görsel temizleme görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 static COMPACT_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
@@ -532,7 +755,12 @@ pub(super) async fn api_compact_session(
     let rows: Vec<(i64, String)> = match rows_res {
         Ok(r) => r,
         Err(msg) => {
-            return Json(json!({ "ok": false, "compacted": false, "error": msg })).into_response();
+            let status = if msg == "Oturum bulunamadı." {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return (status, Json(json!({ "ok": false, "compacted": false, "error": msg }))).into_response();
         }
     };
 
@@ -606,15 +834,17 @@ pub(super) async fn api_compact_session(
     // Oturumun aktif ajan planı (`session-todos`) varsa özetleyiciye ekle ki tamamlanan/kalan adımlar kaybolmasın.
     let todos_path = session_todos_path(&state, Some(&sid));
     let data_dir = state.paths.data_dir.clone();
+    let qwen_yaml = state.paths.qwen_yaml.clone();
     let strata_port = state.paths.strata_port;
-    let (todo_items, cloud_provider, strata_up) = tokio::task::spawn_blocking(move || {
+    let (todo_items, cloud_provider, strata_up, (active_model, agent_name, yaml_ctx)) = tokio::task::spawn_blocking(move || {
         let t = todos::load_todos(&todos_path);
         let cp = minus_agent::cloud::get_active_cloud_provider(&data_dir);
         let su = cp.is_none() && port_open(strata_port);
-        (t, cp, su)
+        let ym = read_active_model_from_yaml(&qwen_yaml);
+        (t, cp, su, ym)
     })
     .await
-    .unwrap_or((Vec::new(), None, false));
+    .unwrap_or((Vec::new(), None, false, (String::new(), String::new(), 0)));
     if !todo_items.is_empty() {
         let lines: Vec<String> = todo_items
             .iter()
@@ -641,7 +871,6 @@ pub(super) async fn api_compact_session(
     } else {
         format!("http://127.0.0.1:{}", state.paths.llama_port)
     };
-    let (active_model, agent_name, yaml_ctx) = read_active_model_from_yaml(&state.paths.qwen_yaml);
     let ctx_size = if let Some(ref cp) = cloud_provider {
         cp.context_size.max(8192)
     } else if strata_up {
@@ -664,13 +893,18 @@ pub(super) async fn api_compact_session(
     };
     let cloud_key = cloud_provider.as_ref().map(|c| c.api_key.as_str());
     let transcript_budget = recommended_compaction_transcript_chars(ctx_size);
+    let summary_input_msgs: Vec<Value> = if cloud_provider.is_some() {
+        redact_messages_for_cloud(&older_msgs)
+    } else {
+        older_msgs.clone()
+    };
 
     let (summary, source) = generate_summary_via_llm_with_budget(
         &state.http,
         &llm_base,
         cloud_key,
         model_opt.as_deref(),
-        &older_msgs,
+        &summary_input_msgs,
         max_chars,
         transcript_budget,
     )
@@ -709,34 +943,46 @@ pub(super) async fn api_compact_session(
         }
     };
 
-    let write_res = apply_compacted_summary_tx(
-        &state.paths.session_db,
-        &sid,
-        &agent_name,
-        &active_model,
-        &summary_msg.to_string(),
-        &summary,
-        first_kept_pos,
-        preserved_user_pos,
-    );
-
-    let mut episode_id: Option<i64> = None;
-    if write_res.is_ok() && session_exists_in_db(&state.paths.session_db, &sid) {
-        let removed_est_tok = estimate_messages_tokens(&older_msgs);
-        minus_agent::context::record_compaction_metric(
-            "manual",
-            removed_est_tok.saturating_sub(est_tok as u64),
+    let st_write = state.clone();
+    let sid_write = sid.clone();
+    let summary_msg_str = summary_msg.to_string();
+    let summary_clone = summary.clone();
+    let older_msgs_clone = older_msgs.clone();
+    let kept_rows_owned: Vec<(i64, String)> = rows[kept_start_idx..].to_vec();
+    let (write_res, episode_id) = tokio::task::spawn_blocking(move || {
+        let wr = apply_compacted_summary_tx(
+            &st_write.paths.session_db,
+            &sid_write,
+            &agent_name,
+            &active_model,
+            &summary_msg_str,
+            &summary_clone,
+            first_kept_pos,
+            preserved_user_pos,
         );
-        // Yazım sonrası canlı KV-cache önekini tekrar temizle ki sonraki tur yeni özetle başlasın.
-        chat::invalidate_session_prefix_cache(&sid);
-        align_web_metrics_after_compact(&state, &sid, &rows[kept_start_idx..], Some(new_context_len));
-        episode_id = record_memory_episode(
-            &state.paths.memory_db,
-            &sid,
-            &format!("Oturum Sıkıştırma: {sid}"),
-            &summary,
-        )
-        .ok();
+        let mut ep_id: Option<i64> = None;
+        if wr.is_ok() && session_exists_in_db(&st_write.paths.session_db, &sid_write) {
+            let removed_est_tok = estimate_messages_tokens(&older_msgs_clone);
+            minus_agent::context::record_compaction_metric(
+                "manual",
+                removed_est_tok.saturating_sub(est_tok as u64),
+            );
+            chat::invalidate_session_prefix_cache(&sid_write);
+            align_web_metrics_after_compact(&st_write, &sid_write, &kept_rows_owned, Some(new_context_len));
+            ep_id = record_memory_episode(
+                &st_write.paths.memory_db,
+                &sid_write,
+                &format!("Oturum Sıkıştırma: {sid_write}"),
+                &summary_clone,
+            )
+            .ok();
+        }
+        (wr, ep_id)
+    })
+    .await
+    .unwrap_or_else(|e| (Err(e.to_string()), None));
+
+    if write_res.is_ok() {
         let compact_user_transcript: String = older_msgs
             .iter()
             .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
@@ -943,7 +1189,19 @@ fn persist_compacted_summary_inner(
         CompactPlan::PreserveUser { user_idx, target } => (target, Some(rows[user_idx].0), target - 1),
     };
     let first_kept_pos = rows[kept_start_idx].0;
-    let summary_text = format!("[Otomatik Bağlam Sıkıştırma Özeti]\n\n{summary}");
+    let final_summary = {
+        let goal_blk = open_sqlite_ro(session_db)
+            .ok()
+            .and_then(|conn| load_session_goal(&conn, sid))
+            .map(|g| minus_agent::context::format_goal_lock_block(&g))
+            .unwrap_or_default();
+        if !goal_blk.is_empty() && !summary.contains(minus_agent::context::GOAL_LOCK_HEADER) {
+            format!("{goal_blk}\n\n{summary}")
+        } else {
+            summary.to_string()
+        }
+    };
+    let summary_text = format!("[Otomatik Bağlam Sıkıştırma Özeti]\n\n{final_summary}");
     let summary_msg = json!({ "role": "assistant", "content": summary_text });
 
     apply_compacted_summary_tx(
@@ -952,7 +1210,7 @@ fn persist_compacted_summary_inner(
         agent_name,
         active_model,
         &summary_msg.to_string(),
-        summary,
+        &final_summary,
         first_kept_pos,
         preserved_user_pos,
     )?;
@@ -1001,15 +1259,24 @@ pub(super) async fn api_sessions_compact_preview(
         .and_then(|v| v.as_u64())
         .unwrap_or(1800)
         .clamp(200, 12000) as usize;
-    let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir);
+    let data_dir = state.paths.data_dir.clone();
+    let qwen_yaml = state.paths.qwen_yaml.clone();
+    let strata_port = state.paths.strata_port;
+    let (cloud_provider, strata_up, (active_model, _, yaml_ctx)) = tokio::task::spawn_blocking(move || {
+        let cp = minus_agent::cloud::get_active_cloud_provider(&data_dir);
+        let su = cp.is_none() && port_open(strata_port);
+        let ym = read_active_model_from_yaml(&qwen_yaml);
+        (cp, su, ym)
+    })
+    .await
+    .unwrap_or((None, false, (String::new(), String::new(), 0)));
     let llm_base = if let Some(ref cp) = cloud_provider {
         cp.resolved_base_url()
-    } else if port_open(state.paths.strata_port) {
+    } else if strata_up {
         state.paths.strata_base()
     } else {
         format!("http://127.0.0.1:{}", state.paths.llama_port)
     };
-    let (active_model, _, yaml_ctx) = read_active_model_from_yaml(&state.paths.qwen_yaml);
     let ctx_size = if let Some(ref cp) = cloud_provider {
         cp.context_size.max(8192)
     } else {
@@ -1026,12 +1293,17 @@ pub(super) async fn api_sessions_compact_preview(
     };
     let cloud_key = cloud_provider.as_ref().map(|c| c.api_key.as_str());
     let transcript_budget = recommended_compaction_transcript_chars(ctx_size);
+    let preview_input_msgs: Vec<Value> = if cloud_provider.is_some() {
+        redact_messages_for_cloud(&messages)
+    } else {
+        messages.clone()
+    };
     let (summary, source) = generate_summary_via_llm_with_budget(
         &state.http,
         &llm_base,
         cloud_key,
         model_opt.as_deref(),
-        &messages,
+        &preview_input_msgs,
         max_chars,
         transcript_budget,
     )
@@ -1344,12 +1616,59 @@ fn apply_compacted_summary_tx(
     })
 }
 
+fn redact_messages_for_cloud(msgs: &[Value]) -> Vec<Value> {
+    msgs.iter()
+        .map(|m| {
+            let mut cloned = m.clone();
+            if let Some(c) = cloned.get("content").and_then(|v| v.as_str()) {
+                cloned["content"] = Value::String(minus_browser::redact_sensitive_text(c));
+            }
+            if let Some(tcs) = cloned.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                for tc in tcs {
+                    if let Some(func) = tc.get_mut("function").and_then(|v| v.as_object_mut())
+                        && let Some(args_str) = func.get("arguments").and_then(|v| v.as_str())
+                    {
+                        func.insert(
+                            "arguments".to_string(),
+                            Value::String(minus_browser::redact_sensitive_text(args_str)),
+                        );
+                    }
+                }
+            }
+            cloned
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{plan_compact_split, CompactPlan};
+    use super::{plan_compact_split, redact_messages_for_cloud, CompactPlan};
+    use serde_json::json;
 
     fn row(pos: i64, role: &str) -> (i64, String) {
         (pos, format!(r#"{{"role":"{role}","content":"x"}}"#))
+    }
+
+    #[test]
+    fn redact_messages_for_cloud_masks_content_and_tool_call_arguments() {
+        let fake_key = format!("sk-{}{}", "proj1234567890", "abcdefghij1234567890");
+        let msgs = vec![json!({
+            "role": "assistant",
+            "content": format!("anahtar: {fake_key}"),
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "http_get",
+                    "arguments": format!(r#"{{"token":"{fake_key}"}}"#)
+                }
+            }]
+        })];
+        let redacted = redact_messages_for_cloud(&msgs);
+        let c = redacted[0]["content"].as_str().unwrap();
+        let a = redacted[0]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+        assert!(!c.contains(&fake_key), "content maskelenmeli: {c}");
+        assert!(!a.contains(&fake_key), "tool_calls arguments maskelenmeli: {a}");
     }
 
     #[test]

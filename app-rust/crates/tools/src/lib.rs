@@ -2,75 +2,111 @@ pub mod audit_and_maintenance;
 pub mod builtin_dispatch;
 pub mod cache_store;
 pub mod guard;
+pub mod health;
 pub mod hooks;
+pub mod legacy;
 pub mod mcp_client;
 pub mod project_intel;
 pub mod sandbox;
 pub mod screen_capture;
+pub mod search;
 pub mod todos;
 pub mod unity_bridge;
+pub mod verifier;
 pub mod web_search;
 
 pub use builtin_dispatch::{
-    canonical_namespace, canonical_tool_name, dispatch_builtin_tool, load_unity_tools,
+    dispatch_builtin_tool, load_unity_tools,
 };
 pub use cache_store::tool_cache;
-use minus_core::safe_resolve_under;
+use minus_core::{safe_open_under, safe_resolve_under};
 use minus_memory::{normalize_tr_lower, open_sqlite_ro};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::SystemTime,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+    time::{Duration, SystemTime},
 };
 
-type CachedSynonymFile = (Option<SystemTime>, Vec<(String, Vec<String>)>);
+const MAX_SYNONYM_CACHE_ENTRIES: usize = 32;
+
+type SynonymFileStamp = (Option<SystemTime>, Option<u64>);
+type CachedSynonymFile = (u64, SynonymFileStamp, Vec<(String, Vec<String>)>);
 
 static SYNONYM_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSynonymFile>>> = OnceLock::new();
+static SYNONYM_CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn synonym_cache_len() -> usize {
+    SYNONYM_FILE_CACHE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.len())
+        .unwrap_or(0)
+}
 
 fn load_synonym_entries_cached(path: &Path) -> Vec<(String, Vec<String>)> {
-    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let stamp: SynonymFileStamp = fs::metadata(path)
+        .map(|m| (m.modified().ok(), Some(m.len())))
+        .unwrap_or((None, None));
     let cache = SYNONYM_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock()
-        && let Some((cached_mt, entries)) = g.get(path)
-        && *cached_mt == mtime
+    if let Ok(mut g) = cache.lock()
+        && let Some((last_used, cached_stamp, entries)) = g.get_mut(path)
+        && *cached_stamp == stamp
     {
+        *last_used = SYNONYM_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
         return entries.clone();
     }
+    // Yalnızca okuma ve JSON ayrıştırma başarılıysa önbelleğe al (geçici hata önbelleği zehirlemesin).
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
     let mut parsed_entries: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(raw) = fs::read_to_string(path)
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
-    {
-        for (k, v) in map {
-            let k_norm = normalize_tr_lower(&k);
-            if k_norm.is_empty() {
-                continue;
-            }
-            let mut vals = Vec::new();
-            if let Some(arr) = v.as_array() {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        let sn = normalize_tr_lower(s);
-                        if !sn.is_empty() {
-                            vals.push(sn);
-                        }
+    for (k, v) in map {
+        let k_norm = normalize_tr_lower(&k);
+        if k_norm.is_empty() {
+            continue;
+        }
+        let mut vals = Vec::new();
+        if let Some(arr) = v.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let sn = normalize_tr_lower(s);
+                    if !sn.is_empty() {
+                        vals.push(sn);
                     }
                 }
-            } else if let Some(s) = v.as_str() {
-                let sn = normalize_tr_lower(s);
-                if !sn.is_empty() {
-                    vals.push(sn);
-                }
             }
-            if !vals.is_empty() {
-                parsed_entries.push((k_norm, vals));
+        } else if let Some(s) = v.as_str() {
+            let sn = normalize_tr_lower(s);
+            if !sn.is_empty() {
+                vals.push(sn);
             }
+        }
+        if !vals.is_empty() {
+            parsed_entries.push((k_norm, vals));
         }
     }
     if let Ok(mut g) = cache.lock() {
-        g.insert(path.to_path_buf(), (mtime, parsed_entries.clone()));
+        if !g.contains_key(path) && g.len() >= MAX_SYNONYM_CACHE_ENTRIES
+            && let Some(oldest_key) = g
+                .iter()
+                .min_by_key(|(_, (used, _, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            g.remove(&oldest_key);
+        }
+        let tick = SYNONYM_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
+        g.insert(path.to_path_buf(), (tick, stamp, parsed_entries.clone()));
     }
     parsed_entries
 }
@@ -174,39 +210,74 @@ pub fn search_tools_with_root(
 }
 
 pub fn read_text_file_safe(root: &Path, rel: &str) -> Result<String, String> {
-    let p = safe_resolve_under(root, rel).ok_or_else(|| "Geçersiz yol".to_string())?;
     const MAX_SAFE_READ_BYTES: u64 = 16 * 1024 * 1024;
-    if let Ok(meta) = fs::metadata(&p)
-        && meta.len() > MAX_SAFE_READ_BYTES {
-            return Err("Dosya boyutu 16 MB sınırını aşıyor".to_string());
-        }
-    fs::read_to_string(&p).map_err(|e| e.to_string())
+    let file = safe_open_under(root, rel).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.take(MAX_SAFE_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_SAFE_READ_BYTES {
+        return Err("Dosya boyutu 16 MB sınırını aşıyor".to_string());
+    }
+    String::from_utf8(buf).map_err(|e| format!("UTF-8 okuma hatası: {e}"))
 }
 
-pub fn write_text_file_safe(root: &Path, rel: &str, content: &str) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+/// Atomik dosya yazıcı: üst dizin hatalarını iletir, geçici dosyayı `sync_all()` ile diske
+/// indirir, Windows AV/indeksleyici kilitlerine karşı sınırlı yeniden deneme ile `rename` yapar;
+/// başarısız olursa atomik olmayan üzerine yazmaya düşmeden geçici dosyayı temizleyip `Err` döner.
+pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
     static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let p = safe_resolve_under(root, rel).ok_or_else(|| "Geçersiz yol".to_string())?;
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("Üst dizin oluşturulamadı: {e}"))?;
     }
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
-        p.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id(),
         seq
     );
-    let tmp = p.with_file_name(tmp_name);
-    fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    match fs::rename(&tmp, &p) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&p, content).map_err(|e| e.to_string())
+    let tmp = path.with_file_name(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Geçici dosya yazılamadı: {e}"));
+    }
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+            }
         }
     }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Atomik yeniden adlandırma başarısız: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "bilinmeyen hata".to_string())
+    ))
+}
+
+pub fn write_text_file_safe(root: &Path, rel: &str, content: &str) -> Result<(), String> {
+    let p = safe_resolve_under(root, rel).ok_or_else(|| "Geçersiz yol".to_string())?;
+    atomic_write_bytes(&p, content.as_bytes())
 }
 
 /// `ekran_mcp.py` sabit politikası: tam boyut görüntü (2560x1600), kullanıcı kilidi kapalı.
@@ -255,12 +326,12 @@ pub mod bridge {
 
     /// `kopru.py` (`takma_esler`): yalnızca tek kelimeli takma adlarda tam eşitlik veya ön-ek.
     pub fn alias_matches(word: &str, aliases: &[&str]) -> bool {
-        let w = word.trim().to_lowercase();
+        let w = minus_memory::normalize_tr_lower(word.trim());
         if w.is_empty() || w.contains(' ') {
             return false;
         }
         for a in aliases {
-            let al = a.trim().to_lowercase();
+            let al = minus_memory::normalize_tr_lower(a.trim());
             if al.is_empty() || al.contains(' ') {
                 continue;
             }
@@ -394,8 +465,9 @@ mod tests {
 
     #[test]
     fn hooks_unwrap_redirect_param() {
-        let u = hooks::unwrap_redirect_param("/l/?uddg=foo%2Fbar%3Fa%3D1&rut=1");
-        assert_eq!(u, "foo/bar?a=1");
+        let u = hooks::unwrap_redirect_param("/l/?uddg=https%3A%2F%2Fexample.com%2Ffoo%2Fbar%3Fa%3D1&rut=1");
+        assert_eq!(u, "https://example.com/foo/bar?a=1");
+        assert_eq!(hooks::unwrap_redirect_param("/l/?uddg=foo%2Fbar%3Fa%3D1&rut=1"), "");
         assert_eq!(hooks::unwrap_redirect_param("/l/?uddg=javascript%3Aalert(1)"), "");
     }
 
@@ -418,11 +490,11 @@ mod tests {
 
     #[test]
     fn web_search_strip_tags_and_ddg_parse() {
-        let html = r#"<a rel="nofollow" class="result__a" href="/l/?uddg=foo%2Fbar"><b>Rust</b> Guide</a><a class="result__snippet">Fast &amp; safe.</a>"#;
+        let html = r#"<a rel="nofollow" class="result__a" href="/l/?uddg=https%3A%2F%2Fexample.com%2Ffoo%2Fbar"><b>Rust</b> Guide</a><a class="result__snippet">Fast &amp; safe.</a>"#;
         let res = web_search::parse_ddg_html(html, 5);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0]["title"], json!("Rust Guide"));
-        assert_eq!(res[0]["href"], json!("foo/bar"));
+        assert_eq!(res[0]["href"], json!("https://example.com/foo/bar"));
         assert_eq!(res[0]["snippet"], json!("Fast & safe."));
     }
 
@@ -463,10 +535,6 @@ mod tests {
         assert!(guard::check_command("vssadmin delete shadows /all /quiet").is_err());
         assert!(guard::check_command("Stop-Computer -Force").is_err());
         assert!(guard::check_command("Get-ChildItem -Path .").is_ok());
-        // P1-4 regresyon: read_skill boş ve ayraçlı beceri adını reddetmeli
-        assert!(dispatch_builtin_tool(Path::new("."), Path::new("."), Path::new("."), "read_skill", &json!({"name": ""})).is_err());
-        assert!(dispatch_builtin_tool(Path::new("."), Path::new("."), Path::new("."), "read_skill", &json!({"name": "../secret"})).is_err());
-
         assert!(!tool_cache::is_readonly_shell_command("git status\nRemove-Item foo.txt"));
         assert!(!tool_cache::is_readonly_shell_command("dir\r\ndel secret.txt"));
 
@@ -565,11 +633,10 @@ mod tests {
         fs::create_dir_all(sdir.join("beta")).unwrap();
         let big_body = format!("---\nname: alpha\ndescription: \"Alpha rehberi\"\n---\n{}", "detay ".repeat(200));
         fs::write(sdir.join("alpha").join("SKILL.md"), &big_body).unwrap();
-        fs::write(sdir.join("alpha").join("ek.txt"), "ek icerik").unwrap();
         fs::write(sdir.join("beta").join("SKILL.md"), "---\nname: beta\ndescription: \"Beta gizli\"\n---\n# Beta").unwrap();
 
         // P1 #2: search_skills tam content gövdesini dökmemeli (Progressive Disclosure)
-        let res = dispatch_builtin_tool(&tmp, &tmp.join("idx.db"), &sdir, "search_skills", &json!({"query": "", "limit": 1})).unwrap();
+        let res = dispatch_builtin_tool(&sdir, "search_skills", &json!({"query": "", "limit": 1})).unwrap();
         assert_eq!(res["total_matches"], json!(2));
         let arr = res["skills"].as_array().unwrap();
         assert_eq!(arr.len(), 1, "limit=1 uygulanmalı");
@@ -577,32 +644,438 @@ mod tests {
         assert!(arr[0].get("description").is_some());
         assert!(arr[0].get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) > 100);
 
-        // P1 #5: read_skill alt dosya ile kardeş beceri dizinine kaçamamalı
-        assert!(dispatch_builtin_tool(
-            &tmp,
-            &tmp.join("idx.db"),
-            &sdir,
-            "read_skill",
-            &json!({"name": "alpha", "file": "../beta/SKILL.md"})
-        ).is_err());
-        assert!(dispatch_builtin_tool(
-            &tmp,
-            &tmp.join("idx.db"),
-            &sdir,
-            "read_skill",
-            &json!({"name": "alpha", "file": "C:secret.txt"})
-        ).is_err());
-        // Geçerli alt dosya okunabilmeli
-        let ok_sub = dispatch_builtin_tool(
-            &tmp,
-            &tmp.join("idx.db"),
-            &sdir,
-            "read_skill",
-            &json!({"name": "alpha", "file": "ek.txt"})
-        ).unwrap();
-        assert_eq!(ok_sub["content"], json!("ek icerik"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_07_tool_index_never_leaks_across_namespaces() {
+        let tmp = std::env::temp_dir().join(format!("minus_p2_07_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let idx = tmp.join("arac-index.db");
+        let conn = rusqlite::Connection::open(&idx).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE araclar (
+                ns TEXT NOT NULL,
+                ad TEXT NOT NULL,
+                baslik TEXT,
+                aciklama TEXT,
+                kategori TEXT,
+                semajson TEXT
+            );
+            INSERT INTO araclar VALUES ('memory', 'memory_search', 'Hafiza Ara', 'Hafizada ara', 'memory', '{\"type\":\"object\"}');
+            INSERT INTO araclar VALUES ('core', 'read_file', 'Dosya Oku', 'Dosya oku', 'core', '{\"type\":\"object\"}');
+            INSERT INTO araclar VALUES ('notes', 'note_read', 'Not Oku', 'Not oku', 'notes', '{\"type\":\"object\"}');
+            INSERT INTO araclar VALUES ('docs', 'doc_read', 'Dokuman Oku', 'Dokuman oku', 'docs', '{\"type\":\"object\"}');",
+        )
+        .unwrap();
+        drop(conn);
+        let listed = search_tools(&idx, "memory", "");
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["tools"][0]["ad"], json!("memory_search"));
+        assert_eq!(search_tools(&idx, "docs", "")["tools"][0]["ad"], json!("doc_read"));
+        let schema = |name: &str| bridge::get_tool_schema(&idx, name);
+        assert_eq!(schema("memory.memory_search").unwrap()["ns"], json!("memory"));
+        assert_eq!(schema("core.read_file").unwrap()["ad"], json!("read_file"));
+        // Yıkıcı: yanlış ad alanı altında başka ad alanındaki aracı sızdırmamalı
+        assert!(schema("notes.memory_search").is_none());
+        assert!(schema("   ").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_08_web_search_zero_limit_html_tags_double_decode_empty_href_and_snippet_bleed() {
+        // 1. max_results == 0 -> 0 sonuç dönmeli (eskiden 1 dönüyordu)
+        let basic_html = r#"<a class="result__a" href="https://example.com">Baslik</a><a class="result__snippet">Ozet</a>"#;
+        assert!(web_search::parse_ddg_html(basic_html, 0).is_empty());
+
+        // 2. <scripting>, <scripture>, <stylesheet> metinleri <script>/<style> sanılıp yutulmamalı
+        assert_eq!(
+            web_search::strip_html_tags("<scripting>gorunur</scripting>"),
+            "gorunur"
+        );
+        assert_eq!(
+            web_search::strip_html_tags("<scripture>metin</scripture>"),
+            "metin"
+        );
+        assert_eq!(
+            web_search::strip_html_tags("<stylesheet>stil_icerigi</stylesheet>"),
+            "stil_icerigi"
+        );
+        // Gerçek <script>/<style> blokları (büyük harf, kapanış boşluğu, self-closing ve öznitelik içi dahil)
+        assert_eq!(
+            web_search::strip_html_tags(
+                r#"<script type="text/javascript">alert(1)</script>Kalan <SCRIPT>evil()</SCRIPT >Guvenli <style>.a{color:red}</style>Son"#
+            ),
+            "Kalan Guvenli Son"
+        );
+        assert_eq!(
+            web_search::strip_html_tags(r#"<script src="x.js"/>Sonraki <style/>Bitti"#),
+            "Sonraki Bitti"
+        );
+        assert_eq!(
+            web_search::strip_html_tags(r#"<a title="<script>">Gorunur</a>"#),
+            "Gorunur"
+        );
+
+        // 3. Çift decode engeli: &amp;lt; -> &lt; olarak kalmalı, < olmamalı
+        assert_eq!(
+            web_search::strip_html_tags("&amp;lt;script&amp;gt; &amp;quot;hi&amp;quot; Fast &amp; safe"),
+            "&lt;script&gt; &quot;hi&quot; Fast & safe"
+        );
+
+        // 4. Engellenen javascript: redirect -> boş href üretir ve sonuç listesine EKLENMEMELİ
+        let evil_html = concat!(
+            r#"<a class="result__a" href="/l/?uddg=javascript%3Aalert(1)">Zararli</a>"#,
+            r#"<a class="result__snippet">XSS</a>"#,
+            r#"<a class="result__a" href="https://safe.example/ok">Guvenli</a>"#,
+            r#"<a class="result__snippet">Temiz</a>"#
+        );
+        let safe_only = web_search::parse_ddg_html(evil_html, 5);
+        assert_eq!(safe_only.len(), 1);
+        assert_eq!(safe_only[0]["title"], json!("Guvenli"));
+        assert_eq!(safe_only[0]["href"], json!("https://safe.example/ok"));
+
+        // 5. Komşu snippet sızması engeli: 1. sonucun özeti yoksa 2. sonucun özetini çalmamalı
+        let bleed_html = concat!(
+            r#"<div class="result"><a class="result__a" href="https://one.example">Birinci</a></div>"#,
+            r#"<div class="result"><a class="result__a" href="https://two.example">Ikinci</a>"#,
+            r#"<a class="result__snippet">Sadece ikinciye ait ozet</a></div>"#
+        );
+        let parsed = web_search::parse_ddg_html(bleed_html, 5);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["title"], json!("Birinci"));
+        assert_eq!(
+            parsed[0]["snippet"],
+            json!(""),
+            "Özetsiz ilk sonuç ikinci sonucun özetini çalmamalı"
+        );
+        assert_eq!(parsed[1]["title"], json!("Ikinci"));
+        assert_eq!(parsed[1]["snippet"], json!("Sadece ikinciye ait ozet"));
+    }
+
+    #[test]
+    fn p2_09_turkish_i_normalization_across_alias_skills_and_todos() {
+        // 1. bridge::alias_matches Türkçe İ/I/ı uyumu
+        assert!(bridge::alias_matches("İSTANBUL", &["istanbul"]));
+        assert!(bridge::alias_matches("İSTANBUL", &["ıstanbul"]));
+        assert!(bridge::alias_matches("IŞIK", &["ışık"]));
+        assert!(bridge::alias_matches("IŞIK", &["işik"]));
+        assert!(bridge::alias_matches("BİR", &["birim"]));
+
+        // 2. search_skills Türkçe İ/I/ı uyumu
+        let tmp = std::env::temp_dir().join(format!("minus_p2_09_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sdir = tmp.join("beceriler");
+        fs::create_dir_all(sdir.join("istanbul-rehberi")).unwrap();
+        fs::write(
+            sdir.join("istanbul-rehberi").join("SKILL.md"),
+            "---\nname: istanbul-rehberi\ndescription: \"IŞIK HIZINDA İNDEKSLEME\"\n---\n# Gövde",
+        )
+        .unwrap();
+        for q in ["İSTANBUL", "ıstanbul", "ışık", "indeksleme", "İNDEKS"] {
+            let res = dispatch_builtin_tool(&sdir,
+                "search_skills",
+                &json!({ "query": q }),
+            )
+            .unwrap();
+            assert_eq!(
+                res["total_matches"],
+                json!(1),
+                "Türkçe sorgu eşleşmeli: {q}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 3. todos::normalize_status Türkçe büyük harf durumları
+        assert_eq!(todos::normalize_status("AÇIK"), "bekliyor");
+        assert_eq!(todos::normalize_status("açık"), "bekliyor");
+        assert_eq!(todos::normalize_status("ACIK"), "bekliyor");
+        assert_eq!(todos::normalize_status("TAMAMLANDI"), "bitti");
+        assert_eq!(todos::normalize_status("tamamlandı"), "bitti");
+        assert_eq!(todos::normalize_status("BİTTİ"), "bitti");
+        assert_eq!(todos::normalize_status("AKTİF"), "devam");
+        assert_eq!(todos::normalize_status("aktif"), "devam");
+        assert_eq!(todos::normalize_status("IN_PROGRESS"), "devam");
+    }
+
+    #[test]
+    fn p2_10_atomic_writes_propagate_parent_err_no_fallback_and_concurrent_todos() {
+        let tmp = std::env::temp_dir().join(format!("minus_p2_10_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Üst dizin normal dosya iken create_dir_all hatası yutulmamalı, Err dönmeli
+        fs::write(tmp.join("blocker"), "dosya").unwrap();
+        assert!(write_text_file_safe(&tmp, "blocker/sub/a.txt", "veri").is_err());
+        assert!(todos::save_todos(&tmp.join("blocker").join("todos.json"), &[]).is_err());
+
+        // 2. Hedef bir dizin iken rename başarısız olur -> atomik olmayan fallback'e düşmeden Err dönmeli ve .tmp artığı bırakmamalı
+        fs::create_dir_all(tmp.join("dir_target")).unwrap();
+        assert!(write_text_file_safe(&tmp, "dir_target", "veri").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "Başarısız atomik yazma sonrası .tmp artığı kalmamalı: {leftovers:?}"
+        );
+
+        // 3. Eşzamanlı çok-thread stress testi: 8 thread x 15 todo -> 120 benzersiz kayıt, 0 bozulma, 0 .tmp artığı
+        let todo_dir = tmp.join("concurrent");
+        fs::create_dir_all(&todo_dir).unwrap();
+        let tf = todo_dir.join("todos.json");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let p = tf.clone();
+                std::thread::spawn(move || {
+                    for j in 0..15 {
+                        todos::add_todo(&p, &format!("gorev_{t}_{j}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let all = todos::load_todos_checked(&tf).unwrap();
+        assert_eq!(all.len(), 120);
+        let todo_leftovers: Vec<_> = fs::read_dir(&todo_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(todo_leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_11_synonym_file_cache_bounded_32_and_never_caches_transient_errors() {
+        let tmp = std::env::temp_dir().join(format!("minus_p2_11_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Geçici JSON hatası önbelleğe alınmamalı; aynı dosya düzeltilince hemen okunmalı
+        let err_root = tmp.join("transient_err");
+        let syn_dir = err_root.join("data").join("veri");
+        fs::create_dir_all(&syn_dir).unwrap();
+        let syn_file = syn_dir.join("esanlam_sozcu.json");
+        fs::write(&syn_file, "{bozuk json").unwrap();
+        let bad_terms = expand_query_terms(&err_root, "kedi");
+        assert_eq!(bad_terms, vec!["kedi".to_string()]);
+        // Hemen geçerli JSON yaz (aynı mtime diliminde bile önbellek zehirlenmemiş olmalı!)
+        fs::write(&syn_file, r#"{"kedi": ["pisi", "miyav"]}"#).unwrap();
+        let ok_terms = expand_query_terms(&err_root, "kedi");
+        assert!(
+            ok_terms.contains(&"pisi".to_string()),
+            "Geçici parse hatası önbelleği zehirlememeli: {ok_terms:?}"
+        );
+
+        // 2. 45 farklı dosya -> önbellek tavanı (32) aşılmamalı
+        for i in 0..45 {
+            let r = tmp.join(format!("r_{i}"));
+            let d = r.join("data").join("veri");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("esanlam_sozcu.json"),
+                format!(r#"{{"terim{i}": ["es{i}"]}}"#),
+            )
+            .unwrap();
+            let got = expand_query_terms(&r, &format!("terim{i}"));
+            assert!(got.contains(&format!("es{i}")));
+        }
+        assert!(
+            synonym_cache_len() <= MAX_SYNONYM_CACHE_ENTRIES,
+            "SYNONYM_FILE_CACHE 32 sınırını aşmamalı: {}",
+            synonym_cache_len()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_12_read_text_file_safe_streams_16mb_cap_and_rejects_traversal_and_bad_utf8() {
+        let tmp = std::env::temp_dir().join(format!("minus_p2_12_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Geçerli okuma
+        fs::write(tmp.join("ok.txt"), "merhaba dünya").unwrap();
+        assert_eq!(read_text_file_safe(&tmp, "ok.txt").unwrap(), "merhaba dünya");
+
+        // 16 MB + 1 bayt sınır aşımı -> Err
+        let oversize = vec![b'a'; 16 * 1024 * 1024 + 1];
+        fs::write(tmp.join("too_big.txt"), &oversize).unwrap();
+        let err = read_text_file_safe(&tmp, "too_big.txt").unwrap_err();
+        assert!(err.contains("16 MB"), "Beklenen 16 MB hatası: {err}");
+
+        // Geçersiz UTF-8 -> Err
+        fs::write(tmp.join("bad_utf8.bin"), [0xFFu8, 0xFE, 0x00, 0xC3]).unwrap();
+        assert!(read_text_file_safe(&tmp, "bad_utf8.bin").is_err());
+
+        // Kök dışı yol kaçışı -> Err
+        assert!(read_text_file_safe(&tmp, "../outside.txt").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_13_screen_capture_case_insensitive_non_object_and_min_dim_cap() {
+        // 1. Nesne olmayan argümanlar (Null, Array, String) politikayı aşamamalı
+        for bad_arg in [Value::Null, json!([1, 2]), json!("null")] {
+            let out = screen_capture::enforce_screen_args("ekran.Snapshot", &bad_arg);
+            assert_eq!(out["max_width"], json!(2560));
+            assert_eq!(out["max_height"], json!(1600));
+            assert_eq!(out["user_control_lock"], json!(false));
+        }
+
+        // 2. Büyük/küçük harf duyarsız (ekran.snapshot / SCREENSHOT) hem clean_screen_params hem enforce_screen_args çalışmalı
+        let lower = screen_capture::enforce_screen_args(
+            "ekran.snapshot",
+            &json!({ "use_annotation": true, "use_dom": true, "use_ui_tree": false }),
+        );
+        assert_eq!(lower["use_annotation"], json!(false));
+        assert_eq!(lower["use_ui_tree"], json!(true));
+        assert_eq!(lower["max_width"], json!(2560));
+        assert_eq!(lower["user_control_lock"], json!(false));
+
+        let upper = screen_capture::enforce_screen_args("SCREENSHOT", &Value::Null);
+        assert_eq!(upper["max_width"], json!(2560));
+        assert_eq!(upper["max_height"], json!(1600));
+
+        // 3. Küçük istenen boyut zorla büyütülmemeli; tavan üstü boyut kırpılmalı; 0/negatif/string tavana düşmeli
+        let small = screen_capture::enforce_screen_args(
+            "ekran.Snapshot",
+            &json!({ "max_width": 800, "max_height": 600 }),
+        );
+        assert_eq!(small["max_width"], json!(800));
+        assert_eq!(small["max_height"], json!(600));
+
+        let float_small = screen_capture::enforce_screen_args(
+            "ekran.Snapshot",
+            &json!({ "max_width": 800.0, "max_height": 600.0 }),
+        );
+        assert_eq!(float_small["max_width"], json!(800));
+        assert_eq!(float_small["max_height"], json!(600));
+
+        let huge = screen_capture::enforce_screen_args(
+            "ekran.Screenshot",
+            &json!({ "max_width": 7680, "max_height": 4320 }),
+        );
+        assert_eq!(huge["max_width"], json!(2560));
+        assert_eq!(huge["max_height"], json!(1600));
+
+        let invalid = screen_capture::enforce_screen_args(
+            "ekran.Snapshot",
+            &json!({ "max_width": 0, "max_height": -5 }),
+        );
+        assert_eq!(invalid["max_width"], json!(2560));
+        assert_eq!(invalid["max_height"], json!(1600));
+
+        // 4. Ekran yakalama dışındaki araçlar nesne olmayan girdiyi bozmamalı
+        assert_eq!(
+            screen_capture::enforce_screen_args("ekran.Click", &Value::Null),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn p2_14_cache_store_buffered_stats_flush_and_index_friendly_pruning() {
+        let tmp = std::env::temp_dir().join(format!("minus_p2_14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let db = tmp.join("tool-onbellek.db");
+
+        tool_cache::put_cached(&db, "k1", "web_search", "web", "rust", "sonuc1").unwrap();
+        assert_eq!(tool_cache::pending_stat_count(&db), 0);
+
+        // 10 okuma -> bellek içi tamponda birikmeli (her okumada RW bağlantı açmamalı!)
+        for _ in 0..10 {
+            assert_eq!(
+                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 60.0)
+                    .as_deref(),
+                Some("sonuc1")
+            );
+        }
+        assert_eq!(
+            tool_cache::pending_stat_count(&db),
+            10,
+            "Okuma istatistikleri her çağrıda SQLite RW açmadan tamponlanmalı"
+        );
+
+        // stats() tamponu otomatik flush edip kesin sayıları dönmeli
+        let st1 = tool_cache::stats(&db);
+        assert_eq!(tool_cache::pending_stat_count(&db), 0);
+        assert_eq!(st1["hits"], json!(10));
+        assert_eq!(st1["writes"], json!(1));
+
+        // STAT_FLUSH_BATCH_SIZE (32) okuma -> eşiğe ulaşınca otomatik tek batch flush
+        for _ in 0..tool_cache::STAT_FLUSH_BATCH_SIZE {
+            assert!(
+                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 60.0)
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            tool_cache::pending_stat_count(&db),
+            0,
+            "Batch eşiğinde otomatik flush gerçekleşmeli"
+        );
+        let st2 = tool_cache::stats(&db);
+        assert_eq!(
+            st2["hits"],
+            json!(10 + tool_cache::STAT_FLUSH_BATCH_SIZE as i64)
+        );
+
+        // clear_all tamponda bekleyen istatistikleri de düşürmeli
+        let _ = tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 60.0);
+        assert_eq!(tool_cache::pending_stat_count(&db), 1);
+        tool_cache::clear_all(&db).unwrap();
+        assert_eq!(tool_cache::pending_stat_count(&db), 0);
+        let st_cleared = tool_cache::stats(&db);
+        assert_eq!(st_cleared["entries"], json!(0));
+        assert_eq!(st_cleared["stat_rows"], json!(0));
+
+        // İndeks dostu tavan budaması: 1035 kayıt (aynı zaman damgalıları dahil) -> tam MAX_CACHE_ENTRIES (1000) kalmalı
+        for i in 0..(tool_cache::MAX_CACHE_ENTRIES + 35) {
+            tool_cache::put_cached(&db, &format!("bulk_{i}"), "read_file", "fs", "", "ok")
+                .unwrap();
+        }
+        let st_pruned = tool_cache::stats(&db);
+        assert_eq!(
+            st_pruned["entries"],
+            json!(tool_cache::MAX_CACHE_ENTRIES),
+            "Önbellek budaması tam MAX_CACHE_ENTRIES sınırını korumalı"
+        );
+
+        // İstatistik tavan budaması kanıtı: MAX_STAT_ROWS + 50 satır -> tam MAX_STAT_ROWS (10_000) kalmalı
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO onbellek_istatistik(zaman, tool, olay) VALUES (1000.0, 'bulk', 'hit')")
+                    .unwrap();
+                for _ in 0..(tool_cache::MAX_STAT_ROWS + 50) {
+                    stmt.execute([]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        // 32 okuma ile batch flush + prune_stat_rows_locked tetikle
+        for _ in 0..tool_cache::STAT_FLUSH_BATCH_SIZE {
+            let _ = tool_cache::lookup_cached(&db, "bulk_1034", "read_file", Some("fs"), None, 60.0);
+        }
+        let st_stat_pruned = tool_cache::stats(&db);
+        assert_eq!(
+            st_stat_pruned["stat_rows"],
+            json!(tool_cache::MAX_STAT_ROWS),
+            "onbellek_istatistik budaması tam MAX_STAT_ROWS sınırını korumalı"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
 }
-

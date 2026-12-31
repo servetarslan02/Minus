@@ -1,11 +1,29 @@
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 
     const MCP_DEFAULT_INIT_TIMEOUT_SECS: u64 = 45;
     const MCP_DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
+    const MCP_READER_CHANNEL_CAP: usize = 32;
+    const MCP_ENV_ALLOWLIST: &[&str] = &[
+        "PATH",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "NODE_ENV",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ComSpec",
+    ];
+
+    type WriteRequest = (String, SyncSender<Result<(), String>>);
 
     fn configured_mcp_timeout(default_secs: u64) -> Duration {
         let secs = std::env::var("MINUS_MCP_TIMEOUT_SECS")
@@ -16,30 +34,18 @@
         Duration::from_secs(secs)
     }
 
+    fn is_timeout_error_msg(err: &str) -> bool {
+        err.contains("zaman aşımına uğradı")
+    }
+
     pub struct McpClient {
         pub ns: String,
         child: Child,
-        stdin: ChildStdin,
+        stdin_tx: Option<SyncSender<WriteRequest>>,
         rx: Receiver<Result<String, String>>,
         stderr_tail: Arc<Mutex<Vec<u8>>>,
         next_id: AtomicU64,
-    }
-
-    fn kill_process_tree(child: &mut Child) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let pid = child.id();
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .status();
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        last_timed_out: bool,
     }
 
     impl McpClient {
@@ -70,20 +76,31 @@
             .any(|needle| up.contains(needle))
         }
 
-        pub fn spawn_with_timeout(
-            ns: &str,
+        fn is_allowlisted_env_key(key: &str) -> bool {
+            !Self::is_sensitive_env_key(key)
+                && MCP_ENV_ALLOWLIST
+                    .iter()
+                    .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        }
+
+        fn build_mcp_command(
             program: &str,
             args: &[&str],
-            init_timeout: Duration,
-        ) -> Result<Self, String> {
+            extra_env: &[(&str, &str)],
+        ) -> Command {
             let mut cmd = Command::new(program);
-            // Üst süreçteki bulut/LLM API anahtarları ve gizli belirteçler harici MCP süreçlerine sızmamalı.
-            for (k, _) in std::env::vars_os() {
+            // Üst süreçteki gizli anahtarların (AWS_ACCESS_KEY_ID, GH_PAT, DATABASE_URL, JWT vb.)
+            // harici MCP süreçlerine sızmaması için ortamı tamamen temizle ve yalnızca sıkı allowlist uygula.
+            cmd.env_clear();
+            for (k, v) in std::env::vars_os() {
                 if let Some(ks) = k.to_str()
-                    && Self::is_sensitive_env_key(ks)
+                    && Self::is_allowlisted_env_key(ks)
                 {
-                    cmd.env_remove(&k);
+                    cmd.env(&k, &v);
                 }
+            }
+            for (k, v) in extra_env {
+                cmd.env(k, v);
             }
             cmd.args(args)
                 .stdin(Stdio::piped())
@@ -94,18 +111,43 @@
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000);
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            cmd
+        }
+
+        pub fn spawn_with_timeout(
+            ns: &str,
+            program: &str,
+            args: &[&str],
+            init_timeout: Duration,
+        ) -> Result<Self, String> {
+            Self::spawn_with_env(ns, program, args, &[], init_timeout)
+        }
+
+        pub fn spawn_with_env(
+            ns: &str,
+            program: &str,
+            args: &[&str],
+            extra_env: &[(&str, &str)],
+            init_timeout: Duration,
+        ) -> Result<Self, String> {
+            let mut cmd = Self::build_mcp_command(program, args, extra_env);
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("{ns} başlatılamadı: {e}"))?;
             let _ = minus_core::assign_child_to_global_job(&child);
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| format!("{ns} stdin kanalı açılamadı"))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| format!("{ns} stdout kanalı açılamadı"))?;
+            let Some(mut stdin) = child.stdin.take() else {
+                minus_core::kill_process_tree(&mut child);
+                return Err(format!("{ns} stdin kanalı açılamadı"));
+            };
+            let Some(stdout) = child.stdout.take() else {
+                minus_core::kill_process_tree(&mut child);
+                return Err(format!("{ns} stdout kanalı açılamadı"));
+            };
             let stderr_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
             if let Some(mut stderr) = child.stderr.take() {
                 let tail_ref = Arc::clone(&stderr_tail);
@@ -128,7 +170,20 @@
                     }
                 });
             }
-            let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(256);
+            let (stdin_tx, stdin_rx) = mpsc::sync_channel::<WriteRequest>(1);
+            std::thread::spawn(move || {
+                while let Ok((line, ack_tx)) = stdin_rx.recv() {
+                    let res = writeln!(stdin, "{line}")
+                        .and_then(|_| stdin.flush())
+                        .map_err(|e| e.to_string());
+                    let is_err = res.is_err();
+                    let _ = ack_tx.send(res);
+                    if is_err {
+                        break;
+                    }
+                }
+            });
+            let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(MCP_READER_CHANNEL_CAP);
             let ns_reader = ns.to_string();
             std::thread::spawn(move || {
                 use std::io::Read;
@@ -166,12 +221,17 @@
             let mut client = Self {
                 ns: ns.to_string(),
                 child,
-                stdin,
+                stdin_tx: Some(stdin_tx),
                 rx,
                 stderr_tail,
                 next_id: AtomicU64::new(1),
+                last_timed_out: false,
             };
-            client.initialize_with_timeout(init_timeout)?;
+            if let Err(e) = client.initialize_with_timeout(init_timeout) {
+                client.stdin_tx = None;
+                minus_core::kill_process_tree(&mut client.child);
+                return Err(e);
+            }
             Ok(client)
         }
 
@@ -185,6 +245,53 @@
                 params,
                 configured_mcp_timeout(MCP_DEFAULT_CALL_TIMEOUT_SECS),
             )
+        }
+
+        fn write_line_with_timeout(
+            &mut self,
+            line: String,
+            timeout: Duration,
+            err_prefix: &str,
+        ) -> Result<(), String> {
+            let Some(tx) = self.stdin_tx.as_ref() else {
+                return Err(format!("{} {err_prefix}: stdin kanalı kapalı", self.ns));
+            };
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.try_send((line, ack_tx)).is_err() {
+                self.stdin_tx = None;
+                minus_core::kill_process_tree(&mut self.child);
+                self.last_timed_out = true;
+                return Err(self.with_stderr_context(format!(
+                    "{} {err_prefix}: stdin yazıcı meşgul veya kapandı",
+                    self.ns
+                )));
+            }
+            match ack_rx.recv_timeout(timeout) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    self.stdin_tx = None;
+                    minus_core::kill_process_tree(&mut self.child);
+                    Err(self.with_stderr_context(format!("{} {err_prefix}: {e}", self.ns)))
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.stdin_tx = None;
+                    minus_core::kill_process_tree(&mut self.child);
+                    self.last_timed_out = true;
+                    Err(self.with_stderr_context(format!(
+                        "{} zaman aşımına uğradı ({} sn, yazma/flush)",
+                        self.ns,
+                        timeout.as_secs().max(1)
+                    )))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.stdin_tx = None;
+                    minus_core::kill_process_tree(&mut self.child);
+                    Err(self.with_stderr_context(format!(
+                        "{} {err_prefix}: yazıcı iş parçacığı kapandı",
+                        self.ns
+                    )))
+                }
+            }
         }
 
         pub fn send_request_with_timeout(
@@ -201,17 +308,16 @@
                 "params": params
             });
             let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-            writeln!(self.stdin, "{line}")
-                .and_then(|_| self.stdin.flush())
-                .map_err(|e| format!("{} yazma hatası: {e}", self.ns))?;
+            let deadline = Instant::now() + timeout;
+            self.write_line_with_timeout(line, timeout, "yazma hatası")?;
 
             const MAX_SKIPPED_LINES: usize = 4096;
             let mut skipped = 0usize;
-            let deadline = Instant::now() + timeout;
             loop {
                 let now = Instant::now();
                 if now >= deadline {
-                    kill_process_tree(&mut self.child);
+                    minus_core::kill_process_tree(&mut self.child);
+                    self.last_timed_out = true;
                     return Err(self.with_stderr_context(format!(
                         "{} zaman aşımına uğradı ({} sn, yöntem: {method})",
                         self.ns,
@@ -221,9 +327,13 @@
                 let rem = deadline.saturating_duration_since(now);
                 let buf = match self.rx.recv_timeout(rem) {
                     Ok(Ok(s)) => s,
-                    Ok(Err(e)) => return Err(self.with_stderr_context(e)),
+                    Ok(Err(e)) => {
+                        minus_core::kill_process_tree(&mut self.child);
+                        return Err(self.with_stderr_context(e));
+                    }
                     Err(RecvTimeoutError::Timeout) => {
-                        kill_process_tree(&mut self.child);
+                        minus_core::kill_process_tree(&mut self.child);
+                        self.last_timed_out = true;
                         return Err(self.with_stderr_context(format!(
                             "{} zaman aşımına uğradı ({} sn, yöntem: {method})",
                             self.ns,
@@ -231,6 +341,7 @@
                         )));
                     }
                     Err(RecvTimeoutError::Disconnected) => {
+                        minus_core::kill_process_tree(&mut self.child);
                         return Err(self.with_stderr_context(format!(
                             "{} sunucusu beklenmedik şekilde kapandı",
                             self.ns
@@ -241,13 +352,22 @@
                 if trimmed.is_empty() {
                     skipped += 1;
                     if skipped >= MAX_SKIPPED_LINES {
+                        minus_core::kill_process_tree(&mut self.child);
                         return Err(format!("{} yanıt vermeden aşırı boş satır üretti", self.ns));
                     }
                     continue;
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                     skipped += 1;
+                    if skipped <= 3 || skipped.is_multiple_of(10) {
+                        let preview: String = trimmed.chars().take(120).collect();
+                        eprintln!(
+                            "[minus-mcp:{}] geçersiz JSON stdout satırı atlandı ({skipped}/{MAX_SKIPPED_LINES}): {preview}",
+                            self.ns
+                        );
+                    }
                     if skipped >= MAX_SKIPPED_LINES {
+                        minus_core::kill_process_tree(&mut self.child);
                         return Err(format!("{} yanıt vermeden aşırı geçersiz çıktı üretti", self.ns));
                     }
                     continue;
@@ -265,39 +385,39 @@
                 }
                 skipped += 1;
                 if skipped >= MAX_SKIPPED_LINES {
+                    minus_core::kill_process_tree(&mut self.child);
                     return Err(format!("{} beklenen istek kimliği ({id}) için yanıt dönmedi", self.ns));
                 }
             }
         }
 
-        fn send_notification(&mut self, method: &str) -> Result<(), String> {
+        fn send_notification_with_timeout(
+            &mut self,
+            method: &str,
+            timeout: Duration,
+        ) -> Result<(), String> {
             let req = json!({ "jsonrpc": "2.0", "method": method });
             let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-            writeln!(self.stdin, "{line}")
-                .and_then(|_| self.stdin.flush())
-                .map_err(|e| format!("{} bildirim hatası: {e}", self.ns))
+            self.write_line_with_timeout(line, timeout, "bildirim hatası")
         }
 
         fn initialize_with_timeout(&mut self, timeout: Duration) -> Result<(), String> {
-            let _ = self.send_request_with_timeout(
+            let res = self.send_request_with_timeout(
                 "initialize",
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": { "name": "jarvis-rust-kopru", "version": "1.0" }
+                    "clientInfo": { "name": "minus-rust-mcp", "version": env!("CARGO_PKG_VERSION") }
                 }),
                 timeout,
             )?;
-            self.send_notification("notifications/initialized")
+            validate_initialize_result(&self.ns, &res)?;
+            self.send_notification_with_timeout("notifications/initialized", timeout)
         }
 
         pub fn list_tools(&mut self) -> Result<Vec<Value>, String> {
             let res = self.send_request("tools/list", json!({}))?;
-            let raw = res
-                .get("tools")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let raw = parse_list_tools_result(&self.ns, &res)?;
             Ok(compact_mcp_tools(raw))
         }
 
@@ -326,7 +446,8 @@
 
     impl Drop for McpClient {
         fn drop(&mut self) {
-            kill_process_tree(&mut self.child);
+            self.stdin_tx = None;
+            minus_core::kill_process_tree(&mut self.child);
         }
     }
 
@@ -355,6 +476,26 @@
         format!("{cut}…")
     }
 
+    pub(crate) fn validate_initialize_result(ns: &str, res: &Value) -> Result<(), String> {
+        let Some(obj) = res.as_object() else {
+            return Err(format!("{ns} 'initialize' yanıtı geçerli bir JSON nesnesi değil"));
+        };
+        if let Some(pv) = obj.get("protocolVersion") {
+            let valid = pv.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !valid {
+                return Err(format!("{ns} 'initialize' yanıtında geçersiz 'protocolVersion'"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_list_tools_result(ns: &str, res: &Value) -> Result<Vec<Value>, String> {
+        res.get("tools")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .ok_or_else(|| format!("{ns} 'tools/list' yanıtında geçerli 'tools' dizisi yok"))
+    }
+
     fn compact_schema_node(node: Value) -> Value {
         match node {
             Value::Array(arr) => Value::Array(arr.into_iter().map(compact_schema_node).collect()),
@@ -364,11 +505,19 @@
                     if k == "default" && v.is_null() {
                         continue;
                     }
-                    if matches!(k.as_str(), "title" | "additionalProperties" | "examples")
-                        && !v.is_object()
-                    {
+                    if matches!(k.as_str(), "title" | "examples") && !v.is_object() {
                         continue;
                     }
+                    // `additionalProperties: false` katı şema kısıtlamasıdır, korunmalıdır;
+                    // yalnızca varsayılan olan `additionalProperties: true` atılır.
+                    if k == "additionalProperties" && v == Value::Bool(true) {
+                        continue;
+                    }
+                    if k == "description"
+                        && let Some(s) = v.as_str() {
+                            out.insert(k, Value::String(trim_schema_text(s, PARAM_DESC_MAX_CHARS)));
+                            continue;
+                        }
                     out.insert(k, compact_schema_node(v));
                 }
                 if let Some(Value::Array(any_of)) = out.get("anyOf").cloned() {
@@ -394,7 +543,7 @@
     }
 
     /// MCP `tools/list` çıktısındaki gereksiz şema meta verilerini atar ve uzun açıklamaları kısaltır.
-    /// Araç adı, parametre adları, tipler, `enum` ve `required` alanları değişmez.
+    /// Araç adı, parametre adları, tipler, `enum`, `required` ve `additionalProperties: false` alanları korunur.
     pub fn compact_mcp_tools(tools: Vec<Value>) -> Vec<Value> {
         tools
             .into_iter()
@@ -413,17 +562,6 @@
                         let mut compacted = compact_schema_node(schema);
                         if let Some(s_obj) = compacted.as_object_mut() {
                             s_obj.remove("$schema");
-                            if let Some(props) = s_obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
-                                for (_, prop_val) in props.iter_mut() {
-                                    if let Some(p_obj) = prop_val.as_object_mut()
-                                        && let Some(pdesc) = p_obj.get("description").and_then(|v| v.as_str()) {
-                                            p_obj.insert(
-                                                "description".to_string(),
-                                                Value::String(trim_schema_text(pdesc, PARAM_DESC_MAX_CHARS)),
-                                            );
-                                        }
-                                }
-                            }
                         }
                         obj.insert("inputSchema".to_string(), compacted);
                     }
@@ -473,36 +611,92 @@
         MCP_POOL.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn slot_for(ns: &str) -> Result<McpSlot, String> {
+    fn slot_for_in(
+        pool_mutex: &Mutex<HashMap<String, McpSlot>>,
+        ns: &str,
+    ) -> Result<McpSlot, String> {
         let key = ns.to_ascii_lowercase();
-        let mut map = pool().lock().map_err(|_| "MCP havuz kilidi bozuldu".to_string())?;
-        if !map.contains_key(&key) && map.len() >= MAX_MCP_POOL_SLOTS {
-            // Havuz 16 yuvayı aşarsa en eski boşta duran sıcak bağlantıyı tahliye et.
-            let mut oldest: Option<(String, Instant)> = None;
-            for (k, slot) in map.iter() {
-                if let Ok(guard) = slot.try_lock() {
-                    let ts = guard.as_ref().map(|e| e.last_used).unwrap_or_else(Instant::now);
-                    if oldest.as_ref().is_none_or(|(_, old_ts)| ts < *old_ts) {
-                        oldest = Some((k.clone(), ts));
+        let mut evicted_slots: Vec<McpSlot> = Vec::new();
+        let target_slot = {
+            let mut map = pool_mutex
+                .lock()
+                .map_err(|_| "MCP havuz kilidi bozuldu".to_string())?;
+            // Önce TTL'si dolmuş veya ölmüş boşta yuvaları proaktif olarak temizle
+            // (kilidi bıraktıktan sonra sonlandırılır).
+            let stale_keys: Vec<String> = map
+                .iter()
+                .filter_map(|(k, slot)| {
+                    if k == &key {
+                        return None;
                     }
+                    if let Ok(mut guard) = slot.try_lock() {
+                        match guard.as_mut() {
+                            Some(e) => {
+                                if e.last_used.elapsed() >= MCP_POOL_IDLE_TTL || !e.is_alive() {
+                                    Some(k.clone())
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for sk in stale_keys {
+                if let Some(slot) = map.remove(&sk) {
+                    evicted_slots.push(slot);
                 }
             }
-            if let Some((evict_k, _)) = oldest
-                && let Some(evict_slot) = map.remove(&evict_k)
-                && let Ok(mut g) = evict_slot.try_lock()
-            {
+            if !map.contains_key(&key) && map.len() >= MAX_MCP_POOL_SLOTS {
+                // Havuz 16 yuvayı aşarsa en eski boşta duran sıcak bağlantıyı haritadan çıkar;
+                // kilidi bıraktıktan sonra sonlandır (taskkill/wait asla MCP_POOL kilidi altında çalışmamalı).
+                let mut oldest: Option<(String, Instant)> = None;
+                for (k, slot) in map.iter() {
+                    if let Ok(guard) = slot.try_lock() {
+                        let ts = guard.as_ref().map(|e| e.last_used).unwrap_or_else(Instant::now);
+                        if oldest.as_ref().is_none_or(|(_, old_ts)| ts < *old_ts) {
+                            oldest = Some((k.clone(), ts));
+                        }
+                    }
+                }
+                let Some((evict_k, _)) = oldest else {
+                    return Err(format!(
+                        "MCP havuzu dolu ({MAX_MCP_POOL_SLOTS}/{MAX_MCP_POOL_SLOTS} yuva meşgul); '{ns}' açılamadı"
+                    ));
+                };
+                if let Some(slot) = map.remove(&evict_k) {
+                    evicted_slots.push(slot);
+                }
+            }
+            map.entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(None)))
+                .clone()
+        };
+        for slot in evicted_slots {
+            if let Ok(mut g) = slot.lock() {
                 *g = None;
             }
         }
-        Ok(map
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone())
+        Ok(target_slot)
     }
 
-    /// Ortak havuz işlemi: sunucu bazlı (`McpSlot`) kilit altında sıcak MCP istemcisini alır
-    /// (yoksa/ölüyse/TTL dolduysa/komut değiştiyse başlatır); iletişim kopmasında tek seferlik yeniden dener.
-    fn with_pooled_client<T, F>(ns: &str, program: &str, args: &[&str], mut op: F) -> Result<T, String>
+    fn slot_for(ns: &str) -> Result<McpSlot, String> {
+        slot_for_in(pool(), ns)
+    }
+
+    /// Ortak havuz işlemi: sunucu bazlı (`McpSlot`) kilit altında sıcak MCP istemcisini alır.
+    /// `allow_retry_on_disconnect`: yalnızca idempotent salt-okunur çağrılarda (`tools/list`) `true` olmalıdır;
+    /// yan etkili `tools/call` çağrılarında hem timeout hem mid-call crash durumunda otomatik tekrar yapılmaz.
+    fn with_pooled_client<T, F>(
+        ns: &str,
+        program: &str,
+        args: &[&str],
+        allow_retry_on_disconnect: bool,
+        mut op: F,
+    ) -> Result<T, String>
     where
         F: FnMut(&mut McpClient) -> Result<T, String>,
     {
@@ -537,9 +731,16 @@
             let Some(e) = guard.as_mut() else {
                 return Err(format!("'{ns}' MCP istemcisi başlatılamadı"));
             };
+            e.client.last_timed_out = false;
             match op(&mut e.client) {
                 Ok(val) => Ok(val),
-                Err(err) if !err.starts_with("HATA:") && !e.is_alive() => {
+                // Zaman aşımında (timeout) yan etkili araç çağrısı sunucuda tamamlanmış olabilir:
+                // ASLA otomatik yeniden başlatıp 2. kez çalıştırma!
+                Err(err) if e.client.last_timed_out || is_timeout_error_msg(&err) => {
+                    *guard = None;
+                    Err(err)
+                }
+                Err(err) if allow_retry_on_disconnect && !err.starts_with("HATA:") && !e.is_alive() => {
                     *guard = None;
                     let client = McpClient::spawn(ns, program, args)?;
                     let now = Instant::now();
@@ -557,7 +758,12 @@
                         Err(format!("'{ns}' MCP istemcisi yeniden başlatılamadı"))
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    if !err.starts_with("HATA:") && !e.is_alive() {
+                        *guard = None;
+                    }
+                    Err(err)
+                }
             }
         };
 
@@ -574,7 +780,7 @@
         res
     }
 
-    /// Havuzdaki sıcak MCP istemcisi üzerinden araç çağırır (soğuk başlatmayı ortadan kaldırır).
+    /// Havuzdaki sıcak MCP istemcisi üzerinden araç çağırır (yan etkili araçlarda otomatik tekrar yapılmaz).
     pub fn call_tool_pooled(
         ns: &str,
         program: &str,
@@ -582,12 +788,12 @@
         tool_name: &str,
         tool_args: Value,
     ) -> Result<Value, String> {
-        with_pooled_client(ns, program, args, |c| c.call_tool(tool_name, tool_args.clone()))
+        with_pooled_client(ns, program, args, false, |c| c.call_tool(tool_name, tool_args.clone()))
     }
 
-    /// Havuzdaki sıcak MCP istemcisi üzerinden araç listesini alır.
+    /// Havuzdaki sıcak MCP istemcisi üzerinden araç listesini alır (idempotent olduğu için kopmada 1 kez yenilenir).
     pub fn list_tools_pooled(ns: &str, program: &str, args: &[&str]) -> Result<Vec<Value>, String> {
-        with_pooled_client(ns, program, args, |c| c.list_tools())
+        with_pooled_client(ns, program, args, true, |c| c.list_tools())
     }
 
     /// Havuzdaki tüm sıcak MCP bağlantılarının durumunu döndürür.
@@ -829,13 +1035,56 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             assert!(t["description"].as_str().unwrap().chars().count() <= TOOL_DESC_MAX_CHARS + 1);
             let schema = &t["inputSchema"];
             assert!(schema.get("$schema").is_none());
-            assert!(schema.get("additionalProperties").is_none());
+            assert_eq!(schema["additionalProperties"], json!(false), "additionalProperties: false korunmalı");
             assert_eq!(schema["required"], json!(["url"]));
             assert_eq!(schema["properties"]["url"]["type"], json!("string"));
             assert!(schema["properties"]["url"].get("anyOf").is_none());
             assert!(schema["properties"]["url"].get("default").is_none());
             assert!(schema["properties"]["url"]["description"].as_str().unwrap().chars().count() <= PARAM_DESC_MAX_CHARS + 1);
             assert_eq!(schema["properties"]["mode"]["enum"], json!(["fast", "full"]));
+        }
+
+        #[test]
+        fn p04_mcp_client_initialize_validation_list_tools_and_nested_schema_regression() {
+            // P04-12: initialize yanıtı nesne ve geçerli protocolVersion doğrulaması
+            assert!(validate_initialize_result("t", &Value::Null).is_err());
+            assert!(validate_initialize_result("t", &json!([1, 2])).is_err());
+            assert!(validate_initialize_result("t", &json!({"protocolVersion": ""})).is_err());
+            assert!(validate_initialize_result("t", &json!({"protocolVersion": 123})).is_err());
+            assert!(validate_initialize_result("t", &json!({"protocolVersion": "2024-11-05"})).is_ok());
+            assert!(validate_initialize_result("t", &json!({"capabilities": {}})).is_ok());
+
+            // P04-14: tools/list yanıtında 'tools' dizisi eksikse sessizce boş dönmemeli, Err dönmeli
+            assert!(parse_list_tools_result("t", &json!({})).is_err());
+            assert!(parse_list_tools_result("t", &json!({"tools": "bad"})).is_err());
+            assert_eq!(parse_list_tools_result("t", &json!({"tools": []})).unwrap().len(), 0);
+
+            // P04-13: additionalProperties: false korunmalı, true atılmalı, iç içe properties.description kısaltılmalı
+            let nested_long = "A very long nested parameter description that exceeds the ninety character limit by a wide margin so it must be truncated cleanly.";
+            let compacted = compact_mcp_tools(vec![json!({
+                "name": "search",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                        "filter": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": nested_long
+                                }
+                            }
+                        }
+                    }
+                }
+            })]);
+            let s = &compacted[0]["inputSchema"];
+            assert!(s.get("additionalProperties").is_none(), "additionalProperties: true atılmalı");
+            assert_eq!(s["properties"]["filter"]["additionalProperties"], json!(false), "iç içe additionalProperties: false korunmalı");
+            let qdesc = s["properties"]["filter"]["properties"]["query"]["description"].as_str().unwrap();
+            assert!(qdesc.chars().count() <= PARAM_DESC_MAX_CHARS + 1, "iç içe description kısaltılmalı: {qdesc}");
         }
 
         #[test]
@@ -879,5 +1128,253 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             assert_eq!(busy_entry["busy"], json!(true));
             drop(_guard);
             let _ = pool_reset(Some("test_busy_nonblock"));
+        }
+
+        #[test]
+        fn timed_out_pooled_tool_call_is_never_retried() {
+            let counter_file = std::env::temp_dir().join(format!(
+                "minus_mcp_timeout_cnt_{}.txt",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&counter_file);
+            let counter_str = counter_file.display().to_string().replace('\'', "''");
+            // Initialize'a yanıt verip tools/call'da sayaç artırıp uyuyan sahte MCP sunucusu
+            let script = format!(
+                concat!(
+                    "while ($null -ne ($line = [Console]::In.ReadLine())) {{ ",
+                    "if ($line -match '\"method\":\"initialize\"') {{ ",
+                    "if ($line -match '\"id\":(\\d+)') {{ $id = $Matches[1]; [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{{\"protocolVersion\":\"2024-11-05\"}}}}'); [Console]::Out.Flush() }} ",
+                    "}} elseif ($line -match '\"method\":\"tools/call\"') {{ ",
+                    "Add-Content -LiteralPath '{counter_str}' -Value '1'; ",
+                    "Start-Sleep -Seconds 10 ",
+                    "}} }}"
+                ),
+                counter_str = counter_str
+            );
+            let ns = "test_no_retry_on_timeout";
+            let res = with_pooled_client(
+                ns,
+                "powershell.exe",
+                &["-NoProfile", "-Command", &script],
+                false,
+                |c| {
+                    c.send_request_with_timeout(
+                        "tools/call",
+                        json!({ "name": "side_effect", "arguments": {} }),
+                        Duration::from_millis(450),
+                    )
+                },
+            );
+            let _ = pool_reset(Some(ns));
+            let err = res.expect_err("Timeout hatası dönmeli");
+            assert!(is_timeout_error_msg(&err), "Beklenen timeout mesajı: {err}");
+            let count = std::fs::read_to_string(&counter_file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let _ = std::fs::remove_file(&counter_file);
+            assert_eq!(count, 1, "Timeout sonrası yan etkili araç 2. kez çalıştırılmamalı! Sayaç={count}");
+        }
+
+        #[test]
+        fn mid_call_crash_tool_call_is_never_retried_and_next_call_recovers() {
+            let counter_file = std::env::temp_dir().join(format!(
+                "minus_mcp_crash_cnt_{}.txt",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&counter_file);
+            let counter_str = counter_file.display().to_string().replace('\'', "''");
+            let script = format!(
+                concat!(
+                    "while ($null -ne ($line = [Console]::In.ReadLine())) {{ ",
+                    "if ($line -match '\"method\":\"initialize\"') {{ ",
+                    "if ($line -match '\"id\":(\\d+)') {{ $id = $Matches[1]; [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{{\"protocolVersion\":\"2024-11-05\"}}}}'); [Console]::Out.Flush() }} ",
+                    "}} elseif ($line -match '\"name\":\"crash_once\"') {{ ",
+                    "Add-Content -LiteralPath '{counter_str}' -Value '1'; ",
+                    "exit 1 ",
+                    "}} elseif ($line -match '\"name\":\"echo_pid\"') {{ ",
+                    "if ($line -match '\"id\":(\\d+)') {{ $id = $Matches[1]; [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{{\"pid\":' + $PID + '}}}}'); [Console]::Out.Flush() }} ",
+                    "}} }}"
+                ),
+                counter_str = counter_str
+            );
+            let ns = "test_no_retry_on_crash";
+            let args = ["-NoProfile", "-Command", script.as_str()];
+            let p1 = call_tool_pooled(ns, "powershell.exe", &args, "echo_pid", json!({}))
+                .unwrap()["pid"]
+                .as_u64()
+                .unwrap();
+            let err = call_tool_pooled(ns, "powershell.exe", &args, "crash_once", json!({}));
+            assert!(err.is_err(), "Mid-call crash hata dönmeli");
+            let count = std::fs::read_to_string(&counter_file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            assert_eq!(count, 1, "Mid-call crash sonrası yan etkili araç 2. kez çalıştırılmamalı! Sayaç={count}");
+            let p2 = call_tool_pooled(ns, "powershell.exe", &args, "echo_pid", json!({}))
+                .unwrap()["pid"]
+                .as_u64()
+                .unwrap();
+            assert_ne!(p1, p2, "Sonraki çağrı yeni sıcak PID ile toparlanmalı");
+            let _ = pool_reset(Some(ns));
+            let _ = std::fs::remove_file(&counter_file);
+        }
+
+        #[test]
+        fn env_allowlist_clears_secrets_and_preserves_runtime_and_explicit_vars() {
+            assert_eq!(MCP_READER_CHANNEL_CAP, 32);
+            let secrets = [
+                "AWS_ACCESS_KEY_ID",
+                "FREESOUND_KEY",
+                "KAGGLE_KEY",
+                "GH_PAT",
+                "DATABASE_URL",
+                "COOKIE",
+                "JWT",
+            ];
+            for s in &secrets {
+                assert!(
+                    !McpClient::is_allowlisted_env_key(s),
+                    "Secret key {s} must NOT be allowlisted"
+                );
+            }
+            for allowed in MCP_ENV_ALLOWLIST {
+                assert!(
+                    McpClient::is_allowlisted_env_key(allowed),
+                    "Allowlisted key {allowed} must be accepted"
+                );
+            }
+
+            // SAFETY: test-only env setup restored immediately after Command inspection
+            let prev: Vec<(&str, Option<std::ffi::OsString>)> = secrets
+                .iter()
+                .map(|k| {
+                    let old = std::env::var_os(k);
+                    unsafe { std::env::set_var(k, "SUPER_SECRET_VALUE_123"); }
+                    (*k, old)
+                })
+                .collect();
+
+            let cmd = McpClient::build_mcp_command(
+                "powershell.exe",
+                &["-NoProfile"],
+                &[("MCP_EXPLICIT_VAR", "explicit_ok")],
+            );
+            let envs: Vec<(String, Option<String>)> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+
+            for (k, old) in prev {
+                match old {
+                    Some(v) => unsafe { std::env::set_var(k, v); },
+                    None => unsafe { std::env::remove_var(k); },
+                }
+            }
+
+            for s in &secrets {
+                assert!(
+                    !envs.iter().any(|(k, v)| k.eq_ignore_ascii_case(s) && v.is_some()),
+                    "Leaked secret env var {s} in child Command!"
+                );
+            }
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == "MCP_EXPLICIT_VAR" && v.as_deref() == Some("explicit_ok")),
+                "Explicitly configured MCP env var must be passed"
+            );
+        }
+
+        #[test]
+        fn stdin_write_timeout_kills_child_when_pipe_buffer_is_full() {
+            // Child never reads stdin; 256 KB payload fills OS pipe buffer and would block writeln!/flush forever.
+            let t0 = Instant::now();
+            let big_payload = "A".repeat(256 * 1024);
+            // First test spawn_with_timeout with a tiny init_timeout and huge clientInfo? No, spawn_with_timeout
+            // sends small initialize. Instead construct a client via a mock init or test write_line_with_timeout directly.
+            let script = concat!(
+                "while ($null -ne ($line = [Console]::In.ReadLine())) { ",
+                "if ($line -match '\"method\":\"initialize\"') { ",
+                "if ($line -match '\"id\":(\\d+)') { $id = $Matches[1]; [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{\"protocolVersion\":\"2024-11-05\"}}'); [Console]::Out.Flush() } ",
+                "break } }; Start-Sleep -Seconds 30"
+            );
+            let mut client = McpClient::spawn_with_timeout(
+                "test_stdin_pipe_full",
+                "powershell.exe",
+                &["-NoProfile", "-Command", script],
+                Duration::from_secs(10),
+            )
+            .expect("Mock init should succeed");
+            // Wait briefly so child exits ReadLine loop and sleeps without draining stdin
+            std::thread::sleep(Duration::from_millis(150));
+            let err = client
+                .send_request_with_timeout(
+                    "tools/call",
+                    json!({ "blob": big_payload }),
+                    Duration::from_millis(400),
+                )
+                .expect_err("Full pipe write must time out");
+            let elapsed = t0.elapsed();
+            assert!(
+                is_timeout_error_msg(&err),
+                "Expected timeout error on full stdin pipe, got: {err}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(8),
+                "Write timeout took too long: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn max_skipped_lines_kills_flooding_child_without_hang() {
+            let t0 = Instant::now();
+            let err = McpClient::spawn_with_timeout(
+                "test_flood_skip",
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-Command",
+                    "1..4500 | ForEach-Object { [Console]::Out.WriteLine('not-json') }; [Console]::Out.Flush(); Start-Sleep -Seconds 30",
+                ],
+                Duration::from_secs(10),
+            )
+            .err()
+            .expect("Flooding child must fail on MAX_SKIPPED_LINES");
+            assert!(
+                err.contains("aşırı geçersiz çıktı"),
+                "Expected MAX_SKIPPED_LINES error, got: {err}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(8),
+                "MAX_SKIPPED_LINES should terminate promptly"
+            );
+        }
+
+        #[test]
+        fn pool_slot_for_enforces_16_cap_and_drops_lock_before_eviction() {
+            let test_pool: Mutex<HashMap<String, McpSlot>> = Mutex::new(HashMap::new());
+            let slots: Vec<McpSlot> = (0..MAX_MCP_POOL_SLOTS)
+                .map(|i| slot_for_in(&test_pool, &format!("srv_{i}")).unwrap())
+                .collect();
+            let mut guards: Vec<_> = slots.iter().map(|s| s.lock().unwrap()).collect();
+            // All 16 slots are locked: 17th must return explicit pool-full error without growing map.
+            let err = match slot_for_in(&test_pool, "srv_overflow") {
+                Ok(_) => panic!("17th slot must fail when all 16 slots are locked"),
+                Err(e) => e,
+            };
+            assert!(err.contains("havuzu dolu"), "Unexpected error: {err}");
+            assert_eq!(test_pool.lock().unwrap().len(), MAX_MCP_POOL_SLOTS);
+
+            // Unlock 1 slot: eviction must succeed and pool_map lock must NOT be held during eviction.
+            guards.pop();
+            let slot17 = slot_for_in(&test_pool, "srv_evict_ok").unwrap();
+            assert_eq!(test_pool.lock().unwrap().len(), MAX_MCP_POOL_SLOTS);
+            drop(slot17);
+            drop(guards);
         }
     }

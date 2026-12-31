@@ -7,15 +7,18 @@ pub const MAX_EDGE_SUBJECT_CHARS: usize = 200;
 pub const MAX_EDGE_PREDICATE_CHARS: usize = 120;
 pub const MAX_EDGE_OBJECT_CHARS: usize = 400;
 
-fn memory_edges_columns(conn: &Connection) -> HashSet<String> {
-    conn.prepare("PRAGMA table_info(memory_edges)")
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| r.get::<_, String>(1))
-                .ok()
-                .map(|rows| rows.flatten().collect())
-        })
-        .unwrap_or_default()
+fn memory_edges_columns(conn: &Connection) -> Result<HashSet<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(memory_edges)")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
+    for r in rows {
+        cols.insert(r?);
+    }
+    Ok(cols)
+}
+
+fn is_duplicate_column_err(err: &rusqlite::Error) -> bool {
+    err.to_string().to_ascii_lowercase().contains("duplicate column name")
 }
 
 pub(crate) fn ensure_memory_edges_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -34,22 +37,31 @@ pub(crate) fn ensure_memory_edges_schema(conn: &Connection) -> Result<(), rusqli
             valid_until TEXT,
             workspace TEXT NOT NULL DEFAULT '',
             recorded_at TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS idx_memory_edges_sp ON memory_edges(norm_subject, norm_predicate, status);
-        CREATE INDEX IF NOT EXISTS idx_memory_edges_so ON memory_edges(norm_object, status);
-        CREATE INDEX IF NOT EXISTS idx_memory_edges_status_id ON memory_edges(status, id DESC);",
+        );",
     )?;
-    let cols = memory_edges_columns(conn);
-    if !cols.contains("workspace") {
-        let _ = conn.execute_batch(
+    let cols = memory_edges_columns(conn)?;
+    if !cols.contains("workspace")
+        && let Err(e) = conn.execute_batch(
             "ALTER TABLE memory_edges ADD COLUMN workspace TEXT NOT NULL DEFAULT '';",
-        );
-    }
-    if !cols.contains("recorded_at") {
-        let _ = conn.execute_batch(
+        ) && !is_duplicate_column_err(&e)
+        {
+            return Err(e);
+        }
+    if !cols.contains("recorded_at")
+        && let Err(e) = conn.execute_batch(
             "ALTER TABLE memory_edges ADD COLUMN recorded_at TEXT NOT NULL DEFAULT '';",
-        );
-    }
+        ) && !is_duplicate_column_err(&e)
+        {
+            return Err(e);
+        }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memory_edges_sp ON memory_edges(norm_subject, norm_predicate, status);
+         CREATE INDEX IF NOT EXISTS idx_memory_edges_so ON memory_edges(norm_object, status);
+         CREATE INDEX IF NOT EXISTS idx_memory_edges_pred ON memory_edges(norm_predicate, status);
+         CREATE INDEX IF NOT EXISTS idx_memory_edges_ws_status ON memory_edges(workspace, status);
+         CREATE INDEX IF NOT EXISTS idx_memory_edges_status_id ON memory_edges(status, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_memory_edges_status_conf_id ON memory_edges(status, confidence DESC, id DESC);",
+    )?;
     Ok(())
 }
 
@@ -131,7 +143,7 @@ pub fn upsert_memory_edge_scoped(
             |r| r.get::<_, i64>(0),
         ) {
             tx.execute(
-                "UPDATE memory_edges SET confidence = MAX(confidence, ?1) WHERE id = ?2",
+                "UPDATE memory_edges SET confidence = MAX(confidence, ?1), recorded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2",
                 params![conf, existing_id],
             )?;
             tx.commit()?;
@@ -168,32 +180,34 @@ pub fn delete_memory_edge(db_path: &Path, id: i64) -> Result<usize, String> {
     })
 }
 
-/// Bilgi grafındaki `(aktif_kenar, superseded_kenar)` toplam sayılarını döndürür.
+/// Bilgi grafındaki `(aktif_kenar, superseded_kenar)` toplam sayılarını tek sorguda döndürür.
 pub fn memory_edge_stats(db_path: &Path) -> (i64, i64) {
     if !db_path.exists() {
         return (0, 0);
     }
-    let Ok(conn) = open_sqlite_ro(db_path) else {
-        return (0, 0);
+    let conn = match open_sqlite_ro(db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[minus-memory-graph] memory_edge_stats veritabanı açma hatası: {e}");
+            return (0, 0);
+        }
     };
     if !table_exists(&conn, "memory_edges") {
         return (0, 0);
     }
-    let active = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memory_edges WHERE status = 'active'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0);
-    let superseded = conn
-        .query_row(
-            "SELECT COUNT(*) FROM memory_edges WHERE status != 'active'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0);
-    (active, superseded)
+    match conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END), 0)
+         FROM memory_edges",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("[minus-memory-graph] memory_edge_stats sorgu hatası: {e}");
+            (0, 0)
+        }
+    }
 }
 
 pub(crate) fn ensure_memory_embedding_column(conn: &Connection) {
@@ -257,7 +271,7 @@ pub(crate) fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
 
 /// `memory_items` kaydının bulut/yerel embedding vektörünü geriye dönük uyumlu olarak saklar.
 pub fn set_memory_embedding(db_path: &Path, id: i64, vec: &[f32]) -> Result<(), String> {
-    if vec.is_empty() || !vec.iter().all(|v| v.is_finite()) {
+    if !db_path.exists() || vec.is_empty() || !vec.iter().all(|v| v.is_finite()) {
         return Ok(());
     }
     let blob = encode_f32_le_bytes(vec);
@@ -373,7 +387,9 @@ pub fn query_memory_edges_scoped(
         return Vec::new();
     }
 
-    let cols = memory_edges_columns(&conn);
+    let Ok(cols) = memory_edges_columns(&conn) else {
+        return Vec::new();
+    };
     let has_ws = cols.contains("workspace");
     let has_rec = cols.contains("recorded_at");
     let ws_sel = if has_ws { "COALESCE(workspace, '')" } else { "''" };
@@ -424,7 +440,7 @@ pub fn query_memory_edges_scoped(
     bind_vals.push(SqlValue::Integer(fetch_cap));
     let sql = format!(
         "SELECT id, subject, predicate, object, norm_subject, norm_predicate, norm_object, confidence, status, valid_from, valid_until, {ws_sel}, {rec_sel}
-         FROM memory_edges {where_sql} ORDER BY id DESC LIMIT ?"
+         FROM memory_edges {where_sql} ORDER BY confidence DESC, id DESC LIMIT ?"
     );
 
     let mut stmt = match conn.prepare(&sql) {
@@ -584,4 +600,82 @@ pub fn query_memory_edges_scoped(
         results.push(row_to_edge_json(&r, 2));
     }
     results
+}
+
+#[cfg(test)]
+mod p13_graph_tests {
+    use super::*;
+
+    #[test]
+    fn p13_graph_indexes_high_confidence_survival_recorded_at_and_single_query_stats() {
+        let dir = std::env::temp_dir().join(format!("minus_p13_graph_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("graph.db");
+
+        // 1. İlk yüksek güvenilirlikli kenarı ekle
+        let (old_hi_id, sup) = upsert_memory_edge_scoped(&db, "Rust", "hedef", "Performans", 0.99, "projA").unwrap();
+        assert_eq!(sup, 0);
+
+        // 2. İndekslerin varlığını doğrula
+        let conn = open_sqlite_ro(&db).unwrap();
+        let idx_names: HashSet<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='memory_edges'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(idx_names.contains("idx_memory_edges_ws_status"), "workspace index eksik: {idx_names:?}");
+        assert!(idx_names.contains("idx_memory_edges_pred"), "predicate index eksik: {idx_names:?}");
+        assert!(idx_names.contains("idx_memory_edges_status_conf_id"), "conf_id index eksik: {idx_names:?}");
+        let rec_before: String = conn
+            .query_row("SELECT recorded_at FROM memory_edges WHERE id = ?1", params![old_hi_id], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        // 3. Aktif kenar tekilleştirmede recorded_at güncellenmeli
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let (dedup_id, sup2) = upsert_memory_edge_scoped(&db, "Rust", "hedef", "Performans", 0.99, "projA").unwrap();
+        assert_eq!(dedup_id, old_hi_id);
+        assert_eq!(sup2, 0);
+        let rec_after: String = open_sqlite_ro(&db)
+            .unwrap()
+            .query_row("SELECT recorded_at FROM memory_edges WHERE id = ?1", params![old_hi_id], |r| r.get(0))
+            .unwrap();
+        assert_ne!(rec_before, rec_after, "Aktif dedup UPDATE recorded_at değerini yenilemeli");
+
+        // 4. 620 adet düşük güvenilirlikli yeni kenar ekle (eski LIMIT 600 ORDER BY id DESC ile eski 0.99 kenar düşüyordu)
+        with_db_write(&db, |c| {
+            let tx = c.transaction()?;
+            for i in 0..620 {
+                let obj = format!("dusuk_hedef_{i}");
+                tx.execute(
+                    "INSERT INTO memory_edges (subject, predicate, object, norm_subject, norm_predicate, norm_object, confidence, status, valid_from, valid_until, workspace, recorded_at)
+                     VALUES ('Rust', 'hedef', ?1, 'rust', 'hedef', ?1, 0.2, 'active', '2026-01-01T00:00:00.000Z', NULL, 'proja', '2026-01-01T00:00:00.000Z')",
+                    params![obj],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+
+        let hits = query_memory_edges_scoped(&db, "Rust hedef", false, 5, "projA");
+        assert!(
+            hits.iter().any(|h| h["id"] == json!(old_hi_id)),
+            "Yüksek güvenilirlikli eski kenar 600 satır sınırı yüzünden düşmemeli: {hits:?}"
+        );
+
+        // 5. Superseded kenar + tek sorgulu memory_edge_stats doğrulaması
+        let (_, sup3) = upsert_memory_edge_scoped(&db, "Motor", "durum", "aktif", 0.9, "projA").unwrap();
+        assert_eq!(sup3, 0);
+        let (_, sup4) = upsert_memory_edge_scoped(&db, "Motor", "durum", "bakim", 0.95, "projA").unwrap();
+        assert_eq!(sup4, 1);
+        let (active_cnt, sup_cnt) = memory_edge_stats(&db);
+        assert_eq!(active_cnt, 622);
+        assert_eq!(sup_cnt, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

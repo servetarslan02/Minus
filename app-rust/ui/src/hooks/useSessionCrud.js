@@ -1,15 +1,22 @@
+import { useRef } from "react";
 import { api } from "../api.js";
 import { appendBlock, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
 
 export function useSessionCrud({
-  sessionId, setSessionId, sessions, setSessions,
-  messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
+  sessionId, setSessionId, sessions,
+  messages, setMessages, setAttachUrl, setAttachedDocs,
   setTokenMeta, setStreaming, setEditingIdx, setEditDraft,
   setRenamingId, setRenameDraft, setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
-  abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
+  abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef, renameEscRef,
   resetTurnMetrics, loadSessions, sendMessageRef, toast, askConfirm, renameDraft,
 }) {
+  const sessionAbortRef = useRef(null);
+  const openSeqRef = useRef(0);
+
   const newChat = () => {
+    openSeqRef.current += 1;
+    sessionAbortRef.current?.abort();
+    sessionAbortRef.current = null;
     if (streamingRef.current) {
       abortRef.current?.abort();
       if (activeSessionRef.current) {
@@ -17,6 +24,8 @@ export function useSessionCrud({
           method: "POST",
         }).catch(() => {});
       }
+      abortRef.current = null;
+      streamingRef.current = false;
       setStreaming(false);
     }
     resetTurnMetrics();
@@ -38,13 +47,20 @@ export function useSessionCrud({
   };
 
   const openSession = async (id) => {
+    const seq = ++openSeqRef.current;
+    sessionAbortRef.current?.abort();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    sessionAbortRef.current = ctrl;
     if (streamingRef.current && activeSessionRef.current !== id) {
       abortRef.current?.abort();
+      abortRef.current = null;
+      streamingRef.current = false;
       setStreaming(false);
     }
     resetTurnMetrics();
     activeSessionRef.current = id;
     setSessionId(id);
+    setMessages([]);
     try {
       localStorage.setItem("minus-last-session", id);
     } catch {}
@@ -54,22 +70,35 @@ export function useSessionCrud({
     setAttachedDocs([]);
     setAtOpen(false);
     setTokenMeta("");
-    api(`/api/queue/${encodeURIComponent(id)}`)
+    api(`/api/queue/${encodeURIComponent(id)}`, ctrl ? { signal: ctrl.signal } : {})
       .then((q) => {
-        if (activeSessionRef.current === id) {
+        if (openSeqRef.current === seq && activeSessionRef.current === id) {
           setQueuedItems(Array.isArray(q?.items) ? q.items : []);
         }
       })
       .catch(() => {
-        if (activeSessionRef.current === id) setQueuedItems([]);
+        if (openSeqRef.current === seq && activeSessionRef.current === id) setQueuedItems([]);
       });
     try {
-      const d = await api(`/api/sessions/${encodeURIComponent(id)}?limit=250`);
-      if (activeSessionRef.current !== id) return;
+      const d = await api(
+        `/api/sessions/${encodeURIComponent(id)}?limit=2000`,
+        ctrl ? { signal: ctrl.signal } : {}
+      );
+      if (openSeqRef.current !== seq || activeSessionRef.current !== id) return;
       const savedTurns = Array.isArray(d.turn_metrics) ? d.turn_metrics : [];
       const usedSavedIdx = new Set();
       const parsed = [];
       let lastCtx = Number(d.context_len || 0);
+      if (lastCtx <= 0) {
+        for (let ti = savedTurns.length - 1; ti >= 0; ti--) {
+          const turnObj = savedTurns[ti];
+          const turnCtx = Number(turnObj?.contextLen || turnObj?.inputTokens || 0);
+          if (turnCtx > 0) {
+            lastCtx = turnCtx;
+            break;
+          }
+        }
+      }
       let assistantIdx = 0;
 
       for (const item of d.messages || []) {
@@ -205,7 +234,10 @@ export function useSessionCrud({
 
       setMessages(parsed);
       setLatestCheckpoint(d.latest_checkpoint || null);
-      setSessionCtxById((prev) => ({ ...prev, [id]: lastCtx }));
+      setSessionCtxById((prev) => ({
+        ...prev,
+        [id]: lastCtx > 0 || parsed.length === 0 ? lastCtx : (prev[id] || 0),
+      }));
       atBottomRef.current = true;
 
       if (d.active_stream) {
@@ -234,7 +266,12 @@ export function useSessionCrud({
         });
       }
     } catch (e) {
+      if (e?.name === "AbortError") return;
       toast(e.message, "err");
+    } finally {
+      if (sessionAbortRef.current === ctrl) {
+        sessionAbortRef.current = null;
+      }
     }
   };
 
@@ -307,11 +344,17 @@ export function useSessionCrud({
       });
       loadSessions();
     } catch (e) {
+      if (e?.name === "AbortError") return;
       toast(e.message, "err");
+    } finally {
+      if (sessionAbortRef.current === ctrl) {
+        sessionAbortRef.current = null;
+      }
     }
   };
 
   const startRenameSession = (s) => {
+    if (renameEscRef) renameEscRef.current = false;
     setRenamingId(s.id);
     setRenameDraft(s.title || "");
   };
@@ -333,7 +376,12 @@ export function useSessionCrud({
       loadSessions();
       toast("Sohbet yeniden adlandırıldı.");
     } catch (e) {
+      if (e?.name === "AbortError") return;
       toast(e.message, "err");
+    } finally {
+      if (sessionAbortRef.current === ctrl) {
+        sessionAbortRef.current = null;
+      }
     }
   };
 

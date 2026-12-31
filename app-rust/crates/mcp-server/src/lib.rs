@@ -28,7 +28,8 @@ const DESTRUCTIVE_PREFIXES: &[&str] = &[
     "send_", "create_", "delete_", "remove_", "write_", "update_", "exec_", "run_", "post_",
     "modify_", "patch_", "put_", "set_", "upload_", "install_", "uninstall_", "reset_",
     "truncate_", "execute_", "evaluate_", "deploy_", "merge_", "navigate_", "submit_",
-    "fill_", "press_", "close_",
+    "fill_", "press_", "close_", "add_", "edit_", "save_", "move_", "copy_", "rename_",
+    "share_", "publish_", "grant_", "spawn_", "stop_",
 ];
 
 const DESTRUCTIVE_TOKENS: &[&str] = &[
@@ -36,7 +37,42 @@ const DESTRUCTIVE_TOKENS: &[&str] = &[
     "drop", "click", "type", "kill", "shell", "send", "post", "modify", "patch", "put",
     "set", "upload", "install", "uninstall", "format", "reset", "truncate", "rm", "mv",
     "navigate", "submit", "fill", "press", "deploy", "merge", "close",
+    "add", "edit", "save", "move", "copy", "rename", "share", "publish", "grant",
+    "spawn", "stop", "create", "update",
+    // Türkçe karşılıklar
+    "ekle", "sil", "guncelle", "güncelle", "degistir", "değiştir", "kaydet", "yaz",
+    "gonder", "gönder", "calistir", "çalıştır", "kopyala", "tasi", "taşı",
+    "yayinla", "yayınla", "paylas", "paylaş", "durdur", "baslat", "başlat",
+    "olustur", "oluştur", "kaldir", "kaldır",
 ];
+
+fn split_identifier_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(cur.to_lowercase());
+                cur.clear();
+            }
+            continue;
+        }
+        if !cur.is_empty() && c.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if prev.is_lowercase() || (prev.is_uppercase() && next_is_lower) {
+                tokens.push(cur.to_lowercase());
+                cur.clear();
+            }
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur.to_lowercase());
+    }
+    tokens
+}
 
 /// Yıkıcı ön ekli veya yıkıcı fiil içeren araçlar `readOnly: true` olarak beyan edilse bile onay gerektirir.
 pub fn requires_user_approval(
@@ -44,11 +80,12 @@ pub fn requires_user_approval(
     tool_name: &str,
     declared_read_only: bool,
 ) -> bool {
-    let low = tool_name.to_ascii_lowercase();
+    let low = tool_name.to_lowercase();
+    let tokens = split_identifier_tokens(tool_name);
     let is_destructive = DESTRUCTIVE_PREFIXES.iter().any(|p| low.starts_with(p))
-        || low
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| DESTRUCTIVE_TOKENS.contains(&tok));
+        || tokens
+            .iter()
+            .any(|tok| DESTRUCTIVE_TOKENS.contains(&tok.as_str()));
     match mode {
         McpPermissionMode::AlwaysAllow => false,
         McpPermissionMode::AlwaysAsk => true,
@@ -75,8 +112,35 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
     .any(|needle| up.contains(needle))
 }
 
+fn is_allowed_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "PATH"
+            | "HOME"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "TEMP"
+            | "TMP"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "SYSTEMROOT"
+            | "COMSPEC"
+            | "NODE_ENV"
+            | "PYTHON_HOME"
+            | "PYTHONPATH"
+            | "VIRTUAL_ENV"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CONFIG_HOME"
+            | "XDG_CACHE_HOME"
+    )
+}
+
 /// `${NAME}`, `${NAME:-default}` ve `${env:NAME}` kalıplarını çözümler.
-/// Güvenlik: hassas ortam değişkenleri (API anahtarı, token, sır vb.) düz metin olarak açılmaz.
+/// Güvenlik: varsayılan-ret (default-deny) izin listesi uygulanır; hassas veya izin dışı ortam değişkenleri açılmaz.
 pub fn expand_env_placeholders(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -90,7 +154,7 @@ pub fn expand_env_placeholders(input: &str) -> String {
         let expr = &after[..end];
         let raw_placeholder = &rest[start..start + 2 + end + 1];
         let val = if let Some(name) = expr.strip_prefix("env:") {
-            if is_sensitive_env_key(name) {
+            if is_sensitive_env_key(name) || !is_allowed_env_key(name) {
                 raw_placeholder.to_string()
             } else {
                 env::var(name).unwrap_or_default()
@@ -98,10 +162,12 @@ pub fn expand_env_placeholders(input: &str) -> String {
         } else if let Some((name, def)) = expr.split_once(":-") {
             if is_sensitive_env_key(name) {
                 raw_placeholder.to_string()
-            } else {
+            } else if is_allowed_env_key(name) {
                 env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| def.to_string())
+            } else {
+                def.to_string()
             }
-        } else if is_sensitive_env_key(expr) {
+        } else if is_sensitive_env_key(expr) || !is_allowed_env_key(expr) {
             raw_placeholder.to_string()
         } else {
             env::var(expr).unwrap_or_default()
@@ -130,14 +196,22 @@ pub fn handle_mcp_jsonrpc(
     handle_mcp_jsonrpc_full(req, data_dir, memory_db, notes_dir, &skills_dir, rag)
 }
 
-fn read_skill_md_bounded(dir: &Path) -> Result<String, String> {
+pub(crate) fn read_skill_md_bounded(dir: &Path) -> Result<String, String> {
     const MAX_SKILL_MD_BYTES: u64 = 2 * 1024 * 1024;
     let p = dir.join("SKILL.md");
-    let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_SKILL_MD_BYTES {
+    let smeta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+    if smeta.file_type().is_symlink() {
+        return Err("Güvenlik: SKILL.md symlink takip edilemez.".to_string());
+    }
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let canon_file = std::fs::canonicalize(&p).map_err(|e| e.to_string())?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err("Güvenlik: SKILL.md beceri dizini dışına çıkıyor.".to_string());
+    }
+    if smeta.len() > MAX_SKILL_MD_BYTES {
         return Err("SKILL.md 2 MB sınırını aşıyor".to_string());
     }
-    std::fs::read_to_string(&p).map_err(|e| e.to_string())
+    std::fs::read_to_string(&canon_file).map_err(|e| e.to_string())
 }
 
 /// MCP 2026-07-28 tam özellikli JSON-RPC 2.0 işleyici (`tools`, `resources`, `prompts`, bi-temporal graph).
@@ -156,14 +230,24 @@ pub fn handle_mcp_jsonrpc_full(
             "error": { "code": -32600, "message": "Geçersiz JSON-RPC isteği (nesne bekleniyor)." }
         });
     }
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    if let Some(ver) = req.get("jsonrpc").and_then(|v| v.as_str())
-        && ver != "2.0"
-    {
+    let raw_id = req.get("id");
+    let valid_id = match raw_id {
+        None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Number(_)) => true,
+        Some(_) => false,
+    };
+    if !valid_id {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Geçersiz JSON-RPC 'id' tipi (String, Number veya Null bekleniyor)." }
+        });
+    }
+    let id = raw_id.cloned().unwrap_or(Value::Null);
+    if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
         return json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": -32600, "message": format!("Desteklenmeyen jsonrpc sürümü: {ver}") }
+            "error": { "code": -32600, "message": "Geçersiz veya eksik 'jsonrpc' alanı ('2.0' zorunludur)." }
         });
     }
     let Some(method) = req.get("method").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
@@ -180,7 +264,7 @@ pub fn handle_mcp_jsonrpc_full(
             "id": id,
             "result": {
                 "protocolVersion": "2026-07-28",
-                "serverInfo": { "name": "minus-mcp", "version": "0.2.0" },
+                "serverInfo": { "name": "minus-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": {
                     "tools": {},
                     "resources": {},

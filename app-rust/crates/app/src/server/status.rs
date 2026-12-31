@@ -3,7 +3,6 @@ pub(super) async fn api_ping(State(state): State<Arc<AppState>>) -> Json<Value> 
     Json(json!({
         "ok": true,
         "engine": "rust-axum-workspace",
-        "root": state.paths.root.to_string_lossy(),
         "port": state.paths.web_port
     }))
 }
@@ -179,7 +178,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             .and_then(|c| c.get("pct"))
             .and_then(|v| v.as_u64())
             .filter(|&n| n > 0 || used == 0)
-            .unwrap_or_else(|| (used * 100).checked_div(limit).unwrap_or(0));
+            .unwrap_or_else(|| used.saturating_mul(100).checked_div(limit).unwrap_or(0).min(100));
         json!({
             "state": live.get("state").and_then(|v| v.as_str()).unwrap_or("idle"),
             "phase": live.get("phase").and_then(|v| v.as_str()).unwrap_or(""),
@@ -190,11 +189,22 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             "ctx_pct": pct,
         })
     });
-    let strata_log_tail: Vec<String> = if strata_starting || (!strata_up && strata_managed) {
-        minus_agent::read_strata_log_tail(&state.paths.logs_dir, 6)
-    } else {
-        Vec::new()
-    };
+    let need_strata_log = strata_starting || (!strata_up && strata_managed);
+    let st_io = state.clone();
+    let (strata_log_tail, active_strata_info, active_cloud, strata_installed) =
+        tokio::task::spawn_blocking(move || {
+            let log_tail = if need_strata_log {
+                minus_agent::read_strata_log_tail(&st_io.paths.logs_dir, 6)
+            } else {
+                Vec::new()
+            };
+            let strata_info = get_active_strata_info(&st_io);
+            let cloud = minus_agent::cloud::get_active_cloud_provider(&st_io.paths.data_dir);
+            let installed = find_strata_runtime().is_some();
+            (log_tail, strata_info, cloud, installed)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None, None, false));
 
     let model_up = strata_up || llama_up;
     let model_port = if strata_up {
@@ -204,7 +214,6 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     };
     let model_backend = if strata_up { "strata" } else { "llama" };
 
-    let active_strata_info = get_active_strata_info(&state);
     let strata_active_cfg = active_strata_info
         .as_ref()
         .and_then(|v| v.get("config_path").and_then(|x| x.as_str()))
@@ -220,8 +229,6 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
         .and_then(|v| v.get("shape_title").and_then(|x| x.as_str()))
         .unwrap_or("")
         .to_string();
-
-    let active_cloud = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir);
     let active_model_disp = active_cloud
         .as_ref()
         .map(|c| c.resolved_model())
@@ -255,7 +262,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
                 "ready": strata_up && strata_metrics.is_some(),
                 "port": state.paths.strata_port,
                 "managed_by_minus": strata_managed,
-                "installed": find_strata_runtime().is_some(),
+                "installed": strata_installed,
                 "active_config_path": strata_active_cfg,
                 "active_model_id": strata_active_id,
                 "active_model_name": strata_active_name,
@@ -295,7 +302,16 @@ pub(super) fn parse_tail_llama_out_log(logs_dir: &Path) -> Value {
     if f.read_to_end(&mut buf).is_err() {
         return json!({});
     }
-    let txt = String::from_utf8_lossy(&buf);
+    let slice = if read_from > 0 {
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            &buf[nl + 1..]
+        } else {
+            &buf[..]
+        }
+    } else {
+        &buf[..]
+    };
+    let txt = String::from_utf8_lossy(slice);
     let mut read_tps: f64 = 0.0;
     let mut write_tps: f64 = 0.0;
     let mut write_tps_3s: f64 = 0.0;
@@ -429,15 +445,17 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                             if proc_port > 0 {
                                 let mut key = String::new();
                                 if let Some(cp) = cfg_path
-                                    && let Ok(cfg_raw) = fs::read_to_string(&cp)
-                                        && let Ok(cfg_v) = serde_json::from_str::<Value>(&cfg_raw) {
-                                            key = cfg_v
-                                                .get("api_key")
-                                                .and_then(|x| x.as_str())
-                                                .unwrap_or("")
-                                                .trim()
-                                                .to_string();
-                                        }
+                                    && let Some(safe_cp) = validate_strata_proc_config_path(&cp)
+                                    && let Ok(cfg_raw) = fs::read_to_string(&safe_cp)
+                                    && let Ok(cfg_v) = serde_json::from_str::<Value>(&cfg_raw)
+                                {
+                                    key = cfg_v
+                                        .get("api_key")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                }
                                 if key.is_empty()
                                     && let Some(gk) = minus_agent::get_strata_api_key() {
                                         key = gk;
@@ -465,22 +483,23 @@ pub(super) fn load_strata_instances() -> Vec<(u16, String)> {
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 if let Ok(raw) = fs::read_to_string(&path)
-                    && let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        let p = v
-                            .get("port")
-                            .and_then(|x| x.as_u64())
-                            .and_then(|n| u16::try_from(n).ok())
-                            .unwrap_or(0);
-                        let key = v
-                            .get("api_key")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if p > 0 {
-                            dated.push((mtime, p, key));
-                        }
+                    && let Ok(v) = serde_json::from_str::<Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+                {
+                    let p = v
+                        .get("port")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(0);
+                    let key = v
+                        .get("api_key")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if p > 0 {
+                        dated.push((mtime, p, key));
                     }
+                }
             }
         }
     }
@@ -547,12 +566,12 @@ async fn fetch_strata_control_token(http: &Client, strata_port: u16, force_refre
 pub(super) async fn fetch_strata_loaded_ctx(http: &Client, strata_port: u16) -> Option<u64> {
     use std::sync::OnceLock;
     use std::time::Instant;
-    type StrataCtxCache = OnceLock<Mutex<Option<(Instant, Option<u64>)>>>;
+    type StrataCtxCache = OnceLock<Mutex<Option<(u16, Instant, Option<u64>)>>>;
     static CTX_CACHE: StrataCtxCache = OnceLock::new();
     let cell = CTX_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock()
-        && let Some((ts, val)) = *guard
-            && ts.elapsed() < Duration::from_secs(2) {
+        && let Some((cached_port, ts, val)) = *guard
+            && cached_port == strata_port && ts.elapsed() < Duration::from_secs(2) {
                 return val;
             }
     let mut req = http
@@ -577,7 +596,7 @@ pub(super) async fn fetch_strata_loaded_ctx(http: &Client, strata_port: u16) -> 
         _ => None,
     };
     if let Ok(mut guard) = cell.lock() {
-        *guard = Some((Instant::now(), out));
+        *guard = Some((strata_port, Instant::now(), out));
     }
     out
 }
@@ -678,7 +697,24 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
         }
     }
     let global_key = minus_agent::get_strata_api_key().unwrap_or_default();
-    for p in [18500u16, 18501u16] {
+    let configured_port = env::var("MINUS_STRATA_PORT")
+        .or_else(|_| env::var("JARVIS_STRATA_PORT"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p >= 1024)
+        .unwrap_or(47831);
+    let mut probe_ports: Vec<u16> = vec![configured_port];
+    if let Some(ap) = minus_agent::strata_mgr::get_active_strata_port()
+        && !probe_ports.contains(&ap)
+    {
+        probe_ports.push(ap);
+    }
+    for p in [47831u16, 18500u16, 18501u16] {
+        if !probe_ports.contains(&p) {
+            probe_ports.push(p);
+        }
+    }
+    for p in probe_ports {
         if !global_key.is_empty() && candidates.iter().all(|(cp, ck)| *cp != p || *ck != global_key) {
             candidates.push((p, global_key.clone()));
         }
@@ -745,3 +781,62 @@ pub(super) fn strata_prefill_of(obj: &Value) -> Option<f64> {
     }
 }
 
+fn validate_strata_proc_config_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canon = fs::canonicalize(Path::new(trimmed)).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    let ext_ok = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !ext_ok || crate::server::tools_fs::is_protected_windows_path(&canon) {
+        return None;
+    }
+    if fs::metadata(&canon).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(true) {
+        return None;
+    }
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(local_app) = env::var("LOCALAPPDATA") {
+        allowed_roots.push(PathBuf::from(local_app).join("Strata"));
+    }
+    if let Ok(app_data) = env::var("APPDATA") {
+        allowed_roots.push(PathBuf::from(app_data).join("Strata"));
+    }
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let h = PathBuf::from(home);
+        allowed_roots.push(h.join(".strata"));
+        allowed_roots.push(h.join("AppData").join("Local").join("Strata"));
+        allowed_roots.push(h.join("AppData").join("Roaming").join("Strata"));
+    }
+    let in_allowed = allowed_roots
+        .into_iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|cr| canon.starts_with(&cr));
+    if in_allowed { Some(canon) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_strata_proc_config_path_rejects_outside_and_non_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "minus_p23_3_outside_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::write(&tmp, r#"{"api_key":"secret"}"#);
+        assert!(
+            validate_strata_proc_config_path(&tmp.to_string_lossy()).is_none(),
+            "Temp dizindeki rastgele JSON dosyası Strata kökü dışında olduğu için reddedilmeli"
+        );
+        let _ = fs::remove_file(&tmp);
+        assert!(validate_strata_proc_config_path("").is_none());
+        assert!(validate_strata_proc_config_path("C:\\Windows\\System32\\drivers\\etc\\hosts").is_none());
+    }
+}

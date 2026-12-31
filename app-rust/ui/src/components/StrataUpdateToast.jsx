@@ -33,6 +33,15 @@ function cleanNoteLine(line) {
     .trim();
 }
 
+function isSafeHttpsUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    return u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export default function StrataUpdateToast({
   updateInfo,
   visible,
@@ -65,11 +74,11 @@ export default function StrataUpdateToast({
         <motion.div
           role="status"
           aria-live="polite"
-          initial={{ opacity: 0, y: 14, scale: 0.96 }}
+          initial={{ opacity: 0, y: -12, scale: 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 8, scale: 0.96 }}
+          exit={{ opacity: 0, y: -8, scale: 0.96 }}
           transition={SPRING_SNAPPY}
-          className="fixed bottom-16 right-5 z-[85] w-[364px] max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl shadow-[0_18px_48px_-14px_rgba(0,0,0,0.48),inset_0_1px_0_rgba(255,255,255,0.06)] overflow-hidden"
+          className="fixed top-14 right-5 z-[85] w-[364px] max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl shadow-[0_18px_48px_-14px_rgba(0,0,0,0.48),inset_0_1px_0_rgba(255,255,255,0.06)] overflow-hidden"
         >
           {/* Header */}
           <div className="px-4 py-3 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]">
@@ -186,11 +195,11 @@ export default function StrataUpdateToast({
                     <li key={i}>{line}</li>
                   ))}
                 </ul>
-                {updateInfo.release_url && (
+                {isSafeHttpsUrl(updateInfo.release_url) && (
                   <a
                     href={updateInfo.release_url}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--accent-text)] hover:underline"
                   >
                     Tüm notlar <ExternalLink className="w-2.5 h-2.5" />

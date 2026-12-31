@@ -5,23 +5,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import {
   detectGenericOutputKind,
-  parseSearchLine,
-  parseDirListLine,
+
+
   classifyTerminalLine,
-  detectPrismLang,
+
 } from "./codeTheme.js";
 
-const RELEASE_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\release\\Minus.exe";
-const ROOT_EXE = "C:\\Users\\serve\\Minus\\Minus.exe";
+const REPO_ROOT = process.env.MINUS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const RELEASE_EXE = process.env.MINUS_EXE || path.join(REPO_ROOT, "app-rust", "target", "release", "Minus.exe");
+const ROOT_EXE = path.join(REPO_ROOT, "Minus.exe");
 const MINUS_EXE = fs.existsSync(RELEASE_EXE) ? RELEASE_EXE : ROOT_EXE;
 const PORT = 18799;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "minus-live-destructive-"));
 const TMP_SESSION_DB = path.join(TMP_DIR, "test-session.db");
+// Medya ucu yalnız çalışma alanındaki medya uzantılarını sunar; test dosyaları bu yüzden depo içinde açılır.
+fs.mkdirSync(path.join(REPO_ROOT, "calismalar"), { recursive: true });
+const MEDIA_DIR = fs.mkdtempSync(path.join(REPO_ROOT, "calismalar", "_canli-test-"));
+
 
 function initIsolatedSessionDb(dbPath) {
   const db = new DatabaseSync(dbPath);
@@ -71,14 +77,14 @@ test.before(async () => {
   assert.ok(fs.existsSync(MINUS_EXE), `Minus.exe bulunamadı: ${MINUS_EXE}`);
   initIsolatedSessionDb(TMP_SESSION_DB);
   child = spawn(MINUS_EXE, ["serve"], {
-    cwd: "C:\\Users\\serve\\Minus",
+    cwd: REPO_ROOT,
     env: {
       ...process.env,
       JARVIS_WEB_PORT: String(PORT),
       JARVIS_AUTO_HIZ: "0",
       JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: "ignore",
   });
   await waitForServer(15000);
 });
@@ -89,6 +95,7 @@ test.after(async () => {
     await new Promise((r) => setTimeout(r, 300));
   }
   try {
+    fs.rmSync(MEDIA_DIR, { recursive: true, force: true });
     fs.rmSync(TMP_DIR, { recursive: true, force: true });
   } catch {}
 });
@@ -122,23 +129,23 @@ test("LIVE 1: health, status, metrics ve gömülü UI bundle + JS/CSS assetleri 
   assert.ok(jsBody.length > 50_000, "Gömülü UI JS bundle boş olmamalı");
 });
 
-test("LIVE 2: /api/tools/call (proje_analiz, arac_bul), /api/hooks/check-code & check-shell canlı doğrulama", async () => {
-  // 2a. proje_analiz canlı çağrı -> JSON UI algılama
+test("LIVE 2: /api/tools/call (analyze_project, find_tool), /api/hooks/check-code & check-shell canlı doğrulama", async () => {
+  // 2a. analyze_project canlı çağrı -> JSON UI algılama
   const paRes = await fetch(`${BASE_URL}/api/tools/call`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "proje_analiz", args: { path: "C:\\Users\\serve\\Minus\\app-rust\\ui" } }),
+    body: JSON.stringify({ name: "analyze_project", args: { path: path.join(REPO_ROOT, "app-rust", "ui") } }),
   });
   assert.equal(paRes.status, 200);
   const paJson = await paRes.json();
   assert.equal(paJson.ok, true);
-  assert.equal(detectGenericOutputKind("proje_analiz", JSON.stringify(paJson.result)), "json");
+  assert.equal(detectGenericOutputKind("analyze_project", JSON.stringify(paJson.result)), "json");
 
-  // 2b. arac_bul canlı çağrı
+  // 2b. find_tool canlı çağrı
   const abRes = await fetch(`${BASE_URL}/api/tools/call`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "arac_bul", args: { sorgu: "dosya" } }),
+    body: JSON.stringify({ name: "find_tool", args: { query: "analyze project" } }),
   });
   assert.equal(abRes.status, 200);
   const abJson = await abRes.json();
@@ -172,7 +179,7 @@ test("LIVE 2: /api/tools/call (proje_analiz, arac_bul), /api/hooks/check-code & 
 
 test("LIVE 3: /api/file (oku/yaz) + /api/file-history/diff + /api/shell canlı UTF-8 & UI renklendirme uyumu", async () => {
   const relTestFile = "_minus_live_destructive_tmp.txt";
-  const absTestFile = path.join("C:\\Users\\serve\\Minus", relTestFile);
+  const absTestFile = path.join(REPO_ROOT, relTestFile);
   try {
     // 3a. /api/file POST ile Türkçe + 120 satırlık dosya yazma
     const lines = Array.from({ length: 120 }, (_, i) => `satir_${i + 1}: İstanbul şğüöçİı — ${i * 7}`).join("\n");
@@ -234,20 +241,32 @@ test("LIVE 4: /api/local-media & /api/local-image güvenlik, 206 Range, 0-bayt v
   const imgNonImg = await fetch(`${BASE_URL}/api/local-image?path=${encodeURIComponent(MINUS_EXE)}`);
   assert.equal(imgNonImg.status, 403);
 
-  // 0-bayt boş .json dosyası
-  const emptyJson = path.join(TMP_DIR, "empty.json");
-  fs.writeFileSync(emptyJson, "");
-  const emptyNormal = await fetch(`${BASE_URL}/api/local-media?path=${encodeURIComponent(emptyJson)}`);
+  // Çalışma alanı dışı ve medya olmayan uzantı -> 403
+  const outside = path.join(TMP_DIR, "disari.wav");
+  fs.writeFileSync(outside, "x");
+  assert.equal((await fetch(`${BASE_URL}/api/local-media?path=${encodeURIComponent(outside)}`)).status, 403);
+  const table = path.join(MEDIA_DIR, "tablo.csv");
+  fs.writeFileSync(table, "şehir;nüfus\nİstanbul;15\n");
+  assert.equal((await fetch(`${BASE_URL}/api/local-media?path=${encodeURIComponent(table)}`)).status, 403);
+  // Sohbetteki tablo kartı aynı dosyayı mutlak yolla /api/file üzerinden okur
+  const tableRes = await fetch(`${BASE_URL}/api/file?path=${encodeURIComponent(table)}`);
+  assert.equal(tableRes.status, 200);
+  assert.equal((await tableRes.json()).content, "şehir;nüfus\nİstanbul;15\n");
+
+  // 0-bayt boş medya dosyası
+  const emptyMedia = path.join(MEDIA_DIR, "empty.wav");
+  fs.writeFileSync(emptyMedia, "");
+  const emptyNormal = await fetch(`${BASE_URL}/api/local-media?path=${encodeURIComponent(emptyMedia)}`);
   assert.equal(emptyNormal.status, 200);
   assert.equal((await emptyNormal.arrayBuffer()).byteLength, 0);
 
-  const emptyRange = await fetch(`${BASE_URL}/api/local-media?path=${encodeURIComponent(emptyJson)}`, {
+  const emptyRange = await fetch(`${BASE_URL}/api/local-media?path=${encodeURIComponent(emptyMedia)}`, {
     headers: { Range: "bytes=0-100" },
   });
   assert.ok([200, 416].includes(emptyRange.status));
 
-  // 6 MB .json dosyası: tam akış + SHA-256 + 206 Partial Content + bozuk & sınır dışı Range
-  const mediaFile = path.join(TMP_DIR, "stream_6mb.json");
+  // 6 MB medya dosyası: tam akış + SHA-256 + 206 Partial Content + bozuk & sınır dışı Range
+  const mediaFile = path.join(MEDIA_DIR, "stream_6mb.wav");
   const chunk = Buffer.from('{"k":"MinusCanliTest1234567890"}\n'.repeat(1024));
   const fd = fs.openSync(mediaFile, "w");
   for (let i = 0; i < 180; i++) fs.writeSync(fd, chunk);
@@ -311,7 +330,6 @@ test("LIVE 5: 40 eşzamanlı istek fırtınası + fuzzing + izole oturum tam ya�
   const createRes = await fetch(`${BASE_URL}/api/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ working_dir: TMP_DIR }),
   });
   assert.equal(createRes.status, 200);
   const created = await createRes.json();

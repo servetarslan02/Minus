@@ -18,6 +18,19 @@ pub(super) async fn api_stop_stream(
     if let Some(job) = maybe_job {
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
+        // Kısmi yanıt ve araç geçmişinin SQLite'a yazılması için kısa süre bekle (maks 800ms).
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                let notified = job.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if job.inner.lock().unwrap_or_else(|e| e.into_inner()).done {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
         return Json(json!({ "ok": true, "cancelled": true }));
     }
     Json(json!({ "ok": true, "cancelled": false }))
@@ -110,7 +123,7 @@ pub(super) async fn api_truncate_session(
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
         // Aktif akış görevi kapanana kadar bekle ki truncate sonrası DB/metrics/prefix diriltilmesin.
-        let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+        let wait_res = tokio::time::timeout(Duration::from_millis(2500), async {
             loop {
                 let notified = job.notify.notified();
                 tokio::pin!(notified);
@@ -122,8 +135,16 @@ pub(super) async fn api_truncate_session(
             }
         })
         .await;
+        if wait_res.is_err() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "Aktif akış durdurulurken zaman aşımı oluştu; birkaç saniye sonra tekrar deneyin." })),
+            )
+                .into_response();
+        }
     }
     chat::invalidate_session_prefix_cache(&sid);
+    crate::server::bg_jobs::clear_pending_bg_recalls(&sid);
     if !state.paths.session_db.exists() {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "web-session.db bulunamadı" }))).into_response();
     }
@@ -139,17 +160,20 @@ pub(super) async fn api_truncate_session(
     let outcome = tokio::task::spawn_blocking(move || {
         let sid = sid_db;
         with_db_write(&db_path, |conn| {
-        let mut target_pos = init_target_pos;
-        if target_pos.is_none()
-            && let Some(uidx) = uidx_opt {
-                let mut user_positions = Vec::new();
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT position, message_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
-                )
-                    && let Ok(rows) = stmt.query_map(params![sid], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-                    }) {
-                        for row in rows.flatten() {
+            let tx = conn.unchecked_transaction()?;
+            let mut target_pos = init_target_pos;
+            if target_pos.is_none()
+                && let Some(uidx) = uidx_opt {
+                    let mut user_positions = Vec::new();
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT position, message_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
+                        )?;
+                        let rows = stmt.query_map(params![sid], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                        })?;
+                        for row in rows {
+                            let row = row?;
                             if let Some(raw) = row.1
                                 && let Ok(m) = serde_json::from_str::<Value>(&raw)
                                     && m.get("role").and_then(|v| v.as_str()) == Some("user")
@@ -167,43 +191,45 @@ pub(super) async fn api_truncate_session(
                                     }
                         }
                     }
-                if uidx >= 0 && (uidx as usize) < user_positions.len() {
-                    target_pos = Some(if include_user {
-                        user_positions[uidx as usize]
-                    } else {
-                        user_positions[uidx as usize] + 1
-                    });
-                } else if uidx >= 0 {
-                    // Mesaj henüz DB'ye yazılmamışsa (örn. iptal/hata sonrası Tekrarla),
-                    // zaten silinecek satır yoktur; mevcut durumu koruyup başarıyla dön.
-                    target_pos = Some(i64::MAX);
+                    if uidx >= 0 && (uidx as usize) < user_positions.len() {
+                        target_pos = Some(if include_user {
+                            user_positions[uidx as usize]
+                        } else {
+                            user_positions[uidx as usize] + 1
+                        });
+                    } else if uidx >= 0 {
+                        // Mesaj henüz DB'ye yazılmamışsa (örn. iptal/hata sonrası Tekrarla),
+                        // zaten silinecek satır yoktur; mevcut durumu koruyup başarıyla dön.
+                        target_pos = Some(i64::MAX);
+                    }
                 }
-            }
 
-        let Some(tpos) = target_pos else {
-            return Ok(None);
-        };
+            let Some(tpos) = target_pos else {
+                return Ok(None);
+            };
 
-        let deleted = if tpos == i64::MAX {
-            0
-        } else {
-            conn.execute(
-                "DELETE FROM session_items WHERE session_id = ?1 AND position >= ?2",
-                params![sid, tpos],
-            )?
-        };
+            let deleted = if tpos == i64::MAX {
+                0
+            } else {
+                tx.execute(
+                    "DELETE FROM session_items WHERE session_id = ?1 AND position >= ?2",
+                    params![sid, tpos],
+                )?
+            };
 
-        let mut rem_assistant = 0usize;
-        let mut in_assistant_turn = false;
-        let mut new_ctx = 0i64;
-        let mut remaining = 0usize;
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT message_json, usage_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
-        )
-            && let Ok(rows) = stmt.query_map(params![sid], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
-            }) {
-                for row in rows.flatten() {
+            let mut rem_assistant = 0usize;
+            let mut in_assistant_turn = false;
+            let mut new_ctx = 0i64;
+            let mut remaining = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT message_json, usage_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
+                )?;
+                let rows = stmt.query_map(params![sid], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let row = row?;
                     remaining += 1;
                     if let Some(u_raw) = row.1
                         && let Ok(lu) = serde_json::from_str::<Value>(&u_raw) {
@@ -243,9 +269,9 @@ pub(super) async fn api_truncate_session(
                         }
                 }
             }
-
-        Ok(Some((deleted, remaining, new_ctx, rem_assistant)))
-    })
+            tx.commit()?;
+            Ok(Some((deleted, remaining, new_ctx, rem_assistant)))
+        })
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -292,11 +318,48 @@ pub(super) async fn api_truncate_session(
     .into_response()
 }
 
+const MAX_WEB_METRICS_SESSIONS: usize = 500;
+
+fn is_valid_metrics_sid(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 128
+        && sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn prune_web_metrics_cap(all: &mut serde_json::Map<String, Value>, keep_sid: &str) {
+    if all.len() <= MAX_WEB_METRICS_SESSIONS {
+        return;
+    }
+    let mut dated: Vec<(u64, String)> = all
+        .iter()
+        .filter(|(k, _)| k.as_str() != keep_sid)
+        .map(|(k, v)| {
+            let ts = v.get("updated_at_ms").and_then(|t| t.as_u64()).unwrap_or(0);
+            (ts, k.clone())
+        })
+        .collect();
+    dated.sort_by_key(|(ts, _)| *ts);
+    let excess = all.len().saturating_sub(MAX_WEB_METRICS_SESSIONS);
+    for (_, old_sid) in dated.into_iter().take(excess) {
+        all.remove(&old_sid);
+    }
+}
+
 pub(super) async fn api_session_metrics(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
+    let sid = sid.trim().to_string();
+    if !is_valid_metrics_sid(&sid) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Geçersiz oturum kimliği" })),
+        )
+            .into_response();
+    }
     let turn_index = body.get("turn_index").and_then(|v| v.as_u64()).map(|v| v as usize);
     let meta = body
         .get("meta")
@@ -306,46 +369,49 @@ pub(super) async fn api_session_metrics(
     let ctx_len = tokio::task::spawn_blocking(move || {
         let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = load_web_metrics(&state.paths.web_metrics_json);
-        let entry = all
-            .entry(sid)
-            .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
-        if let Some(obj) = entry.as_object_mut() {
-            if !obj.contains_key("turns") || !obj["turns"].is_array() {
-                obj.insert("turns".into(), json!([]));
-            }
-            if let Some(turns) = obj.get_mut("turns").and_then(|v| v.as_array_mut()) {
-                if let Some(ti) = turn_index {
-                    if ti <= 2_000 && ti <= turns.len().saturating_add(64) {
-                        while turns.len() <= ti {
-                            turns.push(json!({}));
-                        }
-                        let mut merged = turns[ti].as_object().cloned().unwrap_or_default();
-                        for (k, v) in &meta {
-                            merged.insert(k.clone(), v.clone());
-                        }
-                        turns[ti] = Value::Object(merged);
-                    }
-                } else if turns.len() < 2_000 {
-                    turns.push(Value::Object(meta.clone()));
+        let cl = {
+            let entry = all
+                .entry(sid.clone())
+                .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
+            if let Some(obj) = entry.as_object_mut() {
+                if !obj.contains_key("turns") || !obj["turns"].is_array() {
+                    obj.insert("turns".into(), json!([]));
                 }
+                if let Some(turns) = obj.get_mut("turns").and_then(|v| v.as_array_mut()) {
+                    if let Some(ti) = turn_index {
+                        if ti <= 2_000 && ti <= turns.len().saturating_add(64) {
+                            while turns.len() <= ti {
+                                turns.push(json!({}));
+                            }
+                            let mut merged = turns[ti].as_object().cloned().unwrap_or_default();
+                            for (k, v) in &meta {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                            turns[ti] = Value::Object(merged);
+                        }
+                    } else if turns.len() < 2_000 {
+                        turns.push(Value::Object(meta.clone()));
+                    }
+                }
+                let cl = meta
+                    .get("contextLen")
+                    .or_else(|| meta.get("inputTokens"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if cl > 0 {
+                    obj.insert("context_len".into(), json!(cl));
+                }
+                obj.insert("updated_at_ms".into(), json!(now_ms()));
             }
-            let cl = meta
-                .get("contextLen")
-                .or_else(|| meta.get("inputTokens"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if cl > 0 {
-                obj.insert("context_len".into(), json!(cl));
-            }
-            obj.insert("updated_at_ms".into(), json!(now_ms()));
-        }
-        let cl = entry.get("context_len").and_then(|v| v.as_i64()).unwrap_or(0);
+            entry.get("context_len").and_then(|v| v.as_i64()).unwrap_or(0)
+        };
+        prune_web_metrics_cap(&mut all, &sid);
         save_web_metrics(&state.paths.web_metrics_json, &all);
         cl
     })
     .await
     .unwrap_or(0);
-    Json(json!({ "ok": true, "context_len": ctx_len }))
+    Json(json!({ "ok": true, "context_len": ctx_len })).into_response()
 }
 
 /// Ajan turu ortasında, iptalde veya kapanmada güncel `context_len` değerini kalıcı olarak kaydeder.

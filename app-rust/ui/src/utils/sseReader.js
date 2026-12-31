@@ -55,6 +55,7 @@ export async function readSseStream(reader, applyEventBatch) {
     }
   };
 
+  const MAX_SSE_LINE_BUF = 4 * 1024 * 1024;
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -67,8 +68,15 @@ export async function readSseStream(reader, applyEventBatch) {
         break;
       }
       buf += dec.decode(value, { stream: true });
+      if (buf.length > MAX_SSE_LINE_BUF && !buf.includes("\n")) {
+        buf = "";
+        continue;
+      }
       const lines = buf.split("\n");
       buf = lines.pop() || "";
+      if (buf.length > MAX_SSE_LINE_BUF) {
+        buf = "";
+      }
 
       let forceFlush = false;
       for (const ln of lines) {
@@ -82,6 +90,9 @@ export async function readSseStream(reader, applyEventBatch) {
     }
   } finally {
     flushPending();
+    try {
+      reader?.releaseLock?.();
+    } catch {}
   }
   return flushPending;
 }

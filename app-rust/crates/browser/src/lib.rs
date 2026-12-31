@@ -68,17 +68,28 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_forbidden_ip(std::net::IpAddr::V4(mapped));
             }
             let seg = v6.segments();
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b;
+            let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_v4_compat =
+                seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_v4_compat
         }
     }
 }
@@ -106,8 +117,31 @@ fn is_loopback_or_local_host(host: &str) -> bool {
 }
 
 /// Dahili LLM motoru, Minus web/embed sunucusu ve CDP hata ayıklama portlarını tarayıcı gezintisinden korur.
+/// Sabit varsayılanlara ek olarak ortam değişkenleriyle yapılandırılmış portları da dinamik olarak korur.
 pub fn is_protected_local_port(port: u16) -> bool {
-    matches!(port, 8765 | 18081 | 18082 | 18084 | 18500 | 47831 | 9222)
+    if matches!(
+        port,
+        8765 | 18081 | 18082 | 18083 | 18084 | 18500 | 47831 | 9222
+    ) {
+        return true;
+    }
+    [
+        "MINUS_WEB_PORT",
+        "JARVIS_WEB_PORT",
+        "JARVIS_AGENT_API_PORT",
+        "JARVIS_LLAMA_PORT",
+        "JARVIS_STRATA_PORT",
+        "JARVIS_STRATA_ENGINE_PORT",
+        "JARVIS_GEMINI_PORT",
+        "MINUS_CDP_PORT",
+    ]
+    .iter()
+    .any(|var| {
+        std::env::var(var)
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .is_some_and(|p| p == port)
+    })
 }
 
 /// Gömülü WebView2 ve canlı CDP tarayıcı gezintisi için merkezi URL güvenlik politikası:
@@ -125,12 +159,18 @@ pub fn is_safe_browser_navigation_url(raw: &str) -> Result<(), String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| "Geçersiz URL: alan adı boş.".to_string())?;
+    if host.contains('%') {
+        return Err(format!("Güvenlik koruması: alan adında percent-encoding yasaktır: {host}"));
+    }
     let h_clean = host.trim_end_matches('.').to_ascii_lowercase();
     if h_clean == "metadata.google.internal" || h_clean.ends_with(".internal") {
         return Err(format!("Güvenlik koruması: dahili metadata adresi engellendi: {host}"));
     }
     let ip_str = h_clean.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+        if is_forbidden_ip(ip) && !is_loopback_or_local_host(host) {
+            return Err(format!("Güvenlik koruması: özel/CGNAT/ULA/metadata IP engellendi: {ip}"));
+        }
         let is_meta_or_unspec = match ip {
             std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
             std::net::IpAddr::V6(v6) => {
@@ -149,12 +189,19 @@ pub fn is_safe_browser_navigation_url(raw: &str) -> Result<(), String> {
     if is_loopback_or_local_host(host)
         && let Some(port) = parsed.port_or_known_default()
     {
-        if port == 8765 {
+        let web_port = std::env::var("MINUS_WEB_PORT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(8765);
+        if port == 8765 || port == web_port {
             let path = parsed.path();
-            let is_browser_home = path == "/browser-home" || path.starts_with("/browser-home/");
+            let low_path = path.to_ascii_lowercase();
+            let has_dot_trick = low_path.contains("..") || low_path.contains("%2e");
+            let is_browser_home =
+                !has_dot_trick && (path == "/browser-home" || path.starts_with("/browser-home/"));
             if !is_browser_home {
                 return Err(
-                    "Güvenlik koruması: gömülü tarayıcıdan Minus ana API/arayüz portuna (:8765) erişim engellendi."
+                    "Güvenlik koruması: gömülü tarayıcıdan Minus ana API/arayüz portuna erişim engellendi."
                         .to_string(),
                 );
             }
@@ -164,6 +211,22 @@ pub fn is_safe_browser_navigation_url(raw: &str) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Async DNS çözümlemeli tarayıcı gezinme doğrulaması (public web için özel IP'leri engeller).
+pub async fn is_safe_browser_navigation_url_async(raw: &str) -> Result<(), String> {
+    is_safe_browser_navigation_url(raw)?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Geçersiz URL biçimi.".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    if is_loopback_or_local_host(host) {
+        return Ok(());
+    }
+    WebAccessPolicy::for_public_web().check_url_and_resolve(trimmed).await?;
     Ok(())
 }
 
@@ -348,9 +411,10 @@ fn strip_html_comments(html: &str) -> String {
 /// `<script>`, `<style>`, `<noscript>`, `<svg>`, `<iframe>` ve HTML yorumlarını atlayıp temel Markdown metni çıkarır.
 pub fn html_to_markdown(html: &str) -> String {
     let mut cleaned = strip_html_comments(html);
-    for tag in ["script", "style", "noscript", "svg", "iframe"] {
+    for tag in ["script", "style", "noscript", "svg", "iframe", "template"] {
         cleaned = strip_tag_block(&cleaned, tag);
     }
+    cleaned = strip_hidden_elements(&cleaned);
 
     let mut out = String::with_capacity(cleaned.len() / 2);
     let mut in_tag = false;
@@ -403,7 +467,7 @@ pub fn html_to_markdown(html: &str) -> String {
 
 fn strip_tag_block(html: &str, tag: &str) -> String {
     let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+    let close_prefix = format!("</{tag}");
     let low = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
     let mut idx = 0;
@@ -426,8 +490,24 @@ fn strip_tag_block(html: &str, tag: &str) -> String {
                 idx = start + gt_rel + 1;
                 continue;
             }
-        if let Some(end_rel) = low[start..].find(&close) {
-            idx = start + end_rel + close.len();
+        // `</script>` yanında `</script >` veya `</script\n>` biçimli kapanışları da yakala
+        let mut scan = after_open;
+        let mut closed_at = None;
+        while let Some(end_rel) = low[scan..].find(&close_prefix) {
+            let c_start = scan + end_rel;
+            let after_close = c_start + close_prefix.len();
+            if let Some(gt_rel) = low[after_close..].find('>')
+                && low[after_close..after_close + gt_rel]
+                    .bytes()
+                    .all(|b| b.is_ascii_whitespace())
+                {
+                    closed_at = Some(after_close + gt_rel + 1);
+                    break;
+                }
+            scan = after_close;
+        }
+        if let Some(end_idx) = closed_at {
+            idx = end_idx;
         } else {
             return out;
         }
@@ -436,9 +516,104 @@ fn strip_tag_block(html: &str, tag: &str) -> String {
     out
 }
 
+fn is_hidden_opening_tag(attrs_lower: &str) -> bool {
+    let compact: String = attrs_lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("display:none")
+        || compact.contains("visibility:hidden")
+        || compact.contains("aria-hidden=\"true\"")
+        || compact.contains("aria-hidden='true'")
+        || compact.contains("aria-hidden=true")
+    {
+        return true;
+    }
+    // Bağımsız `hidden` özniteliği (ör. `<div hidden>` veya `<span hidden="">`)
+    attrs_lower
+        .split(|c: char| c.is_whitespace() || c == '=' || c == '/' || c == '>')
+        .any(|tok| tok == "hidden")
+}
+
+fn strip_hidden_elements(html: &str) -> String {
+    let low = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut idx = 0usize;
+    while let Some(rel) = low[idx..].find('<') {
+        let start = idx + rel;
+        out.push_str(&html[idx..start]);
+        let Some(gt_rel) = low[start..].find('>') else {
+            out.push_str(&html[start..]);
+            return out;
+        };
+        let tag_end = start + gt_rel + 1;
+        let inner = &low[start + 1..start + gt_rel];
+        let trimmed = inner.trim_start();
+        if trimmed.starts_with('/') || trimmed.starts_with('!') {
+            out.push_str(&html[start..tag_end]);
+            idx = tag_end;
+            continue;
+        }
+        let tag_name_end = trimmed
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(trimmed.len());
+        let tag_name = &trimmed[..tag_name_end];
+        let attrs = &trimmed[tag_name_end..];
+        if !tag_name.is_empty() && is_hidden_opening_tag(attrs) {
+            if inner.trim_end().ends_with('/') {
+                idx = tag_end;
+                continue;
+            }
+            // Eşleşen kapanış etiketini (iç içe aynı etiketleri sayarak) bul
+            let open_pat = format!("<{tag_name}");
+            let close_pat = format!("</{tag_name}");
+            let mut depth = 1usize;
+            let mut scan = tag_end;
+            while depth > 0 && scan < low.len() {
+                let next_open = low[scan..].find(&open_pat).map(|r| scan + r);
+                let next_close = low[scan..].find(&close_pat).map(|r| scan + r);
+                match (next_open, next_close) {
+                    (Some(o), Some(c)) if o < c => {
+                        let after = o + open_pat.len();
+                        let valid = low
+                            .as_bytes()
+                            .get(after)
+                            .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'));
+                        if valid {
+                            depth += 1;
+                        }
+                        scan = after;
+                    }
+                    (_, Some(c)) => {
+                        if let Some(c_gt) = low[c..].find('>') {
+                            depth -= 1;
+                            scan = c + c_gt + 1;
+                        } else {
+                            scan = low.len();
+                            break;
+                        }
+                    }
+                    _ => {
+                        scan = low.len();
+                        break;
+                    }
+                }
+            }
+            idx = scan;
+            continue;
+        }
+        out.push_str(&html[start..tag_end]);
+        idx = tag_end;
+    }
+    out.push_str(&html[idx..]);
+    out
+}
+
 fn is_secret_core(core: &str) -> bool {
     let lower = core.to_ascii_lowercase();
-    if lower.starts_with("sk-")
+    let is_aws_key = (core.starts_with("AKIA") || core.starts_with("ASIA"))
+        && core.len() == 20
+        && core.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    if is_aws_key
+        || lower.starts_with("sk-")
+        || lower.starts_with("sk_live_")
         || lower.starts_with("ghp_")
         || lower.starts_with("gho_")
         || lower.starts_with("ghu_")
@@ -446,15 +621,15 @@ fn is_secret_core(core: &str) -> bool {
         || lower.starts_with("github_pat_")
         || lower.starts_with("hf_")
         || lower.starts_with("aiza")
-        || lower.starts_with("akia")
-        || lower.starts_with("asia")
         || lower.starts_with("xoxb-")
         || lower.starts_with("xoxp-")
         || lower.starts_with("xoxa-")
         || lower.starts_with("xoxr-")
+        || lower.starts_with("xoxs-")
         || lower.starts_with("glpat-")
         || lower.starts_with("npm_")
         || lower.starts_with("jvs_")
+        || core.starts_with("ya29.")
     {
         return true;
     }
@@ -514,7 +689,8 @@ fn is_sensitive_key_name(key: &str) -> bool {
     let k = key
         .trim()
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | ',' | ';'))
-        .to_ascii_lowercase();
+        .replace(['İ', 'I'], "i")
+        .to_lowercase();
     matches!(
         k.as_str(),
         "password"
@@ -530,6 +706,8 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "private_key"
             | "client_secret"
             | "sifre"
+            | "şifre"
+            | "şifresi"
             | "parola"
     ) || k.ends_with("_secret")
         || k.ends_with("_token")
@@ -537,15 +715,9 @@ fn is_sensitive_key_name(key: &str) -> bool {
         || k.ends_with("_password")
 }
 
-fn redact_url_query_params(tok: &str) -> Option<String> {
-    let q_idx = tok.find('?')?;
-    let (prefix, rest) = tok.split_at(q_idx + 1);
-    let (query, frag) = match rest.find('#') {
-        Some(f) => (&rest[..f], &rest[f..]),
-        None => (rest, ""),
-    };
+fn redact_kv_segment(seg: &str) -> (String, bool) {
     let mut changed = false;
-    let parts: Vec<String> = query
+    let parts: Vec<String> = seg
         .split('&')
         .map(|pair| {
             if let Some((k, v)) = pair.split_once('=') {
@@ -562,21 +734,59 @@ fn redact_url_query_params(tok: &str) -> Option<String> {
             pair.to_string()
         })
         .collect();
-    if changed {
-        Some(format!("{prefix}{}{frag}", parts.join("&")))
-    } else {
-        None
-    }
+    (parts.join("&"), changed)
 }
 
-/// JSON yapısını bozmadan yalnızca dize yapraklarına PII/gizli anahtar redaksiyonu uygular.
+fn redact_url_query_params(tok: &str) -> Option<String> {
+    if !tok.contains('?') && !tok.contains('#') {
+        return None;
+    }
+    let mut changed = false;
+    if let Some(q_idx) = tok.find('?') {
+        let (prefix, rest) = tok.split_at(q_idx + 1);
+        let (query, frag) = match rest.find('#') {
+            Some(f) => (&rest[..f], Some(&rest[f + 1..])),
+            None => (rest, None),
+        };
+        let (q_out, q_changed) = redact_kv_segment(query);
+        changed |= q_changed;
+        let frag_out = match frag {
+            Some(f) => {
+                let (fo, fc) = redact_kv_segment(f);
+                changed |= fc;
+                format!("#{fo}")
+            }
+            None => String::new(),
+        };
+        if changed {
+            return Some(format!("{prefix}{q_out}{frag_out}"));
+        }
+        return None;
+    }
+    if let Some(h_idx) = tok.find('#') {
+        let (prefix, frag) = tok.split_at(h_idx + 1);
+        let (f_out, f_changed) = redact_kv_segment(frag);
+        if f_changed {
+            return Some(format!("{prefix}{f_out}"));
+        }
+    }
+    None
+}
+
+/// JSON yapısını bozmadan hassas anahtar adlarını ve dize yapraklarındaki PII/gizli anahtarları redakte eder.
 pub fn redact_json_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact_sensitive_text(s)),
         Value::Array(arr) => Value::Array(arr.iter().map(redact_json_value).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, val)| (k.clone(), redact_json_value(val)))
+                .map(|(k, val)| {
+                    if is_sensitive_key_name(k) && val.is_string() {
+                        (k.clone(), Value::String("[REDACTED]".to_string()))
+                    } else {
+                        (k.clone(), redact_json_value(val))
+                    }
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -618,22 +828,35 @@ pub fn redact_sensitive_text(text: &str) -> String {
                     i += 1;
                     continue;
                 }
-                // Boşluklu telefon kalıpları: "+90 532 123 45 67" veya "0532 123 45 67"
-                if (core == "+90" || (core.len() == 4 && core.starts_with("05") && core.bytes().all(|b| b.is_ascii_digit())))
-                    && i + 3 < raw_tokens.len()
-                {
-                    let max_span = if core == "+90" { 5 } else { 4 };
-                    if i + max_span <= raw_tokens.len() {
-                        let joined: String = raw_tokens[i..i + max_span]
-                            .iter()
-                            .map(|t| trim_punct(t))
-                            .collect::<Vec<_>>()
-                            .join("");
-                        if is_phone_token(&joined) {
-                            out.push("[REDACTED]".to_string());
-                            i += max_span;
-                            continue;
+                // Boşluklu telefon kalıpları: "+90 532 123 45 67", "0532 123 45 67", "0532 123 4567", "(555) 123 4567"
+                let looks_phone_start = core == "+90"
+                    || (core.starts_with('+') && core.len() >= 2 && core.len() <= 4 && core[1..].bytes().all(|b| b.is_ascii_digit()))
+                    || (core.len() == 4 && core.starts_with("05") && core.bytes().all(|b| b.is_ascii_digit()))
+                    || (tok.starts_with('(') && core.len() == 3 && core.bytes().all(|b| b.is_ascii_digit()));
+                if looks_phone_start && i + 2 < raw_tokens.len() {
+                    let mut matched_span = 0usize;
+                    for span in [5usize, 4, 3] {
+                        if i + span <= raw_tokens.len() {
+                            let joined: String = raw_tokens[i..i + span]
+                                .iter()
+                                .map(|t| trim_punct(t))
+                                .collect::<Vec<_>>()
+                                .join("-");
+                            let compact: String = raw_tokens[i..i + span]
+                                .iter()
+                                .map(|t| trim_punct(t))
+                                .collect::<Vec<_>>()
+                                .join("");
+                            if is_phone_token(&compact) || is_phone_token(&joined) {
+                                matched_span = span;
+                                break;
+                            }
                         }
+                    }
+                    if matched_span > 0 {
+                        out.push("[REDACTED]".to_string());
+                        i += matched_span;
+                        continue;
                     }
                 }
                 if let Some(redacted_url) = redact_url_query_params(tok) {
@@ -680,13 +903,28 @@ pub fn redact_sensitive_text(text: &str) -> String {
         .join("\n")
 }
 
-/// Sistemdeki Chrome ve Edge adaylarını döndürür.
+/// Sistemdeki Chrome, Chromium ve Edge adaylarını platforma göre döndürür.
 pub fn find_system_chromium_candidates() -> Vec<PathBuf> {
-    let candidates = [
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &[
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
     ];
     candidates
         .iter()
@@ -699,9 +937,28 @@ pub fn find_system_chromium() -> Option<PathBuf> {
     find_system_chromium_candidates().into_iter().next()
 }
 
-fn cdp_port_ready(port: u16) -> bool {
+/// Yalnızca TCP portunun açık olması yetmez; `/json/version` CDP yanıtını doğrulayarak
+/// başka bir servisin CDP portu sanılmasını önler.
+pub(crate) fn cdp_port_ready(port: u16) -> bool {
+    use std::io::{Read, Write};
     let sa = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(150)).is_ok()
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+    let req = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 2048];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let first_line = text.lines().next().unwrap_or("");
+    first_line.starts_with("HTTP/1.") && first_line.contains(" 200")
+        && (text.contains("webSocketDebuggerUrl") || text.contains("\"Browser\""))
 }
 
 static CDP_LAUNCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -880,11 +1137,12 @@ impl ResearchStore {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let safe_limit = limit.min(10_000) as i64;
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, query, status, report_md, citations_json, created_at_ms
              FROM research_runs ORDER BY created_at_ms DESC LIMIT ?1",
         )
-            && let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            && let Ok(rows) = stmt.query_map(params![safe_limit], |r| {
                 let c_raw: String = r.get(4)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
@@ -1056,5 +1314,98 @@ mod tests {
         assert!(!saved_url.contains("leak98765"), "saved_url={saved_url}");
         assert!(saved_url.contains("api_key=[REDACTED]"), "saved_url={saved_url}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn browser_p1_regressions_ports_ssrf_hidden_html_and_redaction() {
+        // 1. 18083 (AudioCpp TTS) korunmalı
+        assert!(is_protected_local_port(18083));
+        assert!(is_safe_browser_navigation_url("http://127.0.0.1:18083/tts").is_err());
+
+        // 2. Özel IP'ler, %2e path traversal ve percent-encoded host engellenmeli
+        assert!(is_safe_browser_navigation_url("http://10.0.0.1/admin").is_err());
+        assert!(is_safe_browser_navigation_url("http://192.168.1.1/").is_err());
+        assert!(is_safe_browser_navigation_url("http://127.0.0.1:8765/browser-home/%2e%2e/api/status").is_err());
+        assert!(is_safe_browser_navigation_url("http://127%2e0%2e0%2e1:8765/").is_err());
+
+        // 3. html_to_markdown gizli öğeleri ve <template> bloklarını temizlemeli
+        let html = r#"
+            <h1>Başlık</h1>
+            <div style="display: none">GİZLİ_PROMPT_ENJEKSİYONU</div>
+            <span style="visibility:hidden">GİZLİ_2</span>
+            <p hidden>GİZLİ_3</p>
+            <div aria-hidden="true">GİZLİ_4</div>
+            <template><p>GİZLİ_5</p></template>
+            <p>Görünür metin</p>
+        "#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("Başlık") && md.contains("Görünür metin"), "md={md}");
+        for hidden in ["GİZLİ_PROMPT", "GİZLİ_2", "GİZLİ_3", "GİZLİ_4", "GİZLİ_5"] {
+            assert!(!md.contains(hidden), "gizli içerik sızdı ({hidden}): {md}");
+        }
+
+        // 4. redact_json_value hassas anahtar adlarını redakte etmeli ve "Asia"/"Asian" bozulmamalı
+        let j = json!({
+            "api_key": "short123",
+            "password": "pw",
+            "region": "Asia and Asian market",
+            "aws": concat!("ASIA", "IOSFODNN7EXAMPLE")
+        });
+        let red = redact_json_value(&j);
+        assert_eq!(red["api_key"], json!("[REDACTED]"));
+        assert_eq!(red["password"], json!("[REDACTED]"));
+        assert_eq!(red["region"], json!("Asia and Asian market"));
+        assert!(!red["aws"].as_str().unwrap().contains("IOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn p16_spaced_closing_script_tr_redaction_fragment_phone_and_cdp_port_ready() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // P16-2: boşluklu kapanış etiketi `</script >` ve `</STYLE \t>` tam temizlenmeli
+        let html = "<p>Önce</p><script>steal()</script ><style >body{display:none}</style \n><p>Sonra</p>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("Önce") && md.contains("Sonra"), "md={md}");
+        assert!(!md.contains("steal()"), "spaced script kapanışı sızdı: {md}");
+        assert!(!md.contains("display:none"), "spaced style kapanışı sızdı: {md}");
+
+        // P16-3: Türkçe `ŞİFRE`/`şifre`, URL `#fragment` ve 3 tokenlı boşluklu telefon
+        let frag_url = format!("{}://docs.rs/oauth#access_token=fragTok99&state=ok", "https");
+        let text = format!("ŞİFRE=gizliTr1 şifre: gizliTr2 Tel: 0532 123 4567 ve (555) 123 4567 URL: {frag_url}");
+        let red = redact_sensitive_text(&text);
+        assert!(!red.contains("gizliTr1"), "ŞİFRE redakte edilmeli: {red}");
+        assert!(!red.contains("gizliTr2"), "şifre redakte edilmeli: {red}");
+        assert!(!red.contains("0532"), "3 tokenlı 05xx telefon redakte edilmeli: {red}");
+        assert!(!red.contains("555"), "3 tokenlı (555) telefon redakte edilmeli: {red}");
+        assert!(!red.contains("fragTok99"), "URL fragment token redakte edilmeli: {red}");
+        assert!(red.contains("state=ok"), "zararsız fragment parametresi korunmalı: {red}");
+
+        // P16-9: cdp_port_ready sahte HTTP 200 sunucusunu reddetmeli, gerçek CDP /json/version yanıtını kabul etmeli
+        let fake_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fake_port = fake_listener.local_addr().unwrap().port();
+        let fake_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = fake_listener.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+            }
+        });
+        assert!(!cdp_port_ready(fake_port), "CDP olmayan HTTP 200 servisi kabul edilmemeli");
+        let _ = fake_srv.join();
+
+        let cdp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        let cdp_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = cdp_listener.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let body = r#"{"Browser":"Chrome/130.0","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/browser/1"}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        assert!(cdp_port_ready(cdp_port), "geçerli CDP /json/version yanıtı kabul edilmeli");
+        let _ = cdp_srv.join();
     }
 }

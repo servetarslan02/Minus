@@ -42,7 +42,6 @@ fn attach_parent_console_if_needed() {}
 fn install_serve_ctrl_handler() {
     unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
         SERVE_STOP_REQUESTED.store(true, Ordering::SeqCst);
-        server::shutdown_all_processes();
         1
     }
     unsafe extern "system" {
@@ -97,6 +96,13 @@ fn print_cli_help() {
            Minus.exe start [ajan] [--lean]    Dis CLI ajanini (claude, codex, aider, ...) yerel proxy ile baslatir\n\
            Minus.exe --help | -h              Bu yardim metnini gosterir"
     );
+}
+
+fn is_known_cli_subcommand(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--help" | "-h" | "help" | "bench" | "eval" | "serve" | "mcp-stdio" | "start"
+    )
 }
 
 fn main() -> wry::Result<()> {
@@ -178,7 +184,14 @@ fn main() -> wry::Result<()> {
                     }
                 }
             }
-            _ => {}
+            other => {
+                if !is_known_cli_subcommand(other) {
+                    attach_parent_console_if_needed();
+                    eprintln!("[minus] Bilinmeyen komut: {other}");
+                    print_cli_help();
+                    std::process::exit(2);
+                }
+            }
         }
     }
 
@@ -223,5 +236,14 @@ mod cli_tests {
         assert_eq!(agent2, "codex");
         assert!(lean2);
         assert_eq!(extra2, vec!["-p".to_string(), "selam".to_string()]);
+    }
+
+    #[test]
+    fn known_cli_subcommands_reject_unknown_args() {
+        assert!(super::is_known_cli_subcommand("serve"));
+        assert!(super::is_known_cli_subcommand("--help"));
+        assert!(super::is_known_cli_subcommand("mcp-stdio"));
+        assert!(!super::is_known_cli_subcommand("bilinmeyen-komut"));
+        assert!(!super::is_known_cli_subcommand("--unknown-flag"));
     }
 }

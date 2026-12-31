@@ -1,58 +1,131 @@
 import React from "react";
-import { motion } from "framer-motion";
-import { GitBranch, Layers, RotateCcw, Sparkles, Zap } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, FileDiff, GitBranch, Layers, RotateCcw, Sparkles, Zap } from "lucide-react";
 import { Highlight } from "prism-react-renderer";
 import MarkdownBlock from "../MarkdownBlock.jsx";
-import { MinusLogo, Badge, StatusDot } from "../ui.jsx";
-import { AnimatedAccordionCard, EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
-import { summarizeToolArgs, formatDuration, extractPlainText, parsePartialJsonFields } from "../../utils/chatHelpers.js";
+import { Badge, StatusDot } from "../ui.jsx";
+import { summarizeToolArgs, formatDuration, extractPlainText, parsePartialJsonFields, groupAssistantBlocks, summarizeToolGroup } from "../../utils/chatHelpers.js";
+import { extractSessionFileChanges } from "../../utils/floatingDockLayout.js";
 import { detectPrismLang, getVsCodeChrome, classifyTerminalLine, detectGenericOutputKind, parseSearchLine, parseDirListLine } from "../../utils/codeTheme.js";
 import { LiveElapsed, CopyBtn, AutoScrollPane } from "./ChatWidgets.jsx";
 
 const MemoMarkdownBlock = React.memo(MarkdownBlock);
 
-export default function AssistantMessageBubble({ m, idx, ctx }) {
-  const { forkFromMessage, liveMetrics, messages, regenerateFromAssistant, setPreviewArtifact, slots, streaming, theme, toast } = ctx;
+const TOOL_LABELS = {
+  read_file: "Dosya okundu",
+  edit_file: "Dosya düzenlendi",
+  write_file: "Dosya yazıldı",
+  search_files: "Dosyalarda arandı",
+  find_files: "Dosya bulundu",
+  list_directory: "Dizin listelendi",
+  directory_tree: "Dizin ağacı",
+  powershell: "Komut",
+  run_background_job: "Arka plan görevi",
+  view_background_job: "Görev çıktısı",
+  list_background_jobs: "Arka plan görevleri",
+  stop_background_job: "Görev durduruldu",
+  web_search: "Web araması",
+  web_fetch_content: "Sayfa okundu",
+  browser_control: "Tarayıcı",
+  desktop_control: "Masaüstü",
+  rag_search: "RAG araması",
+  memory_search: "Hafıza araması",
+  memory_add: "Hafıza kaydı",
+  manage_todos: "Plan güncellendi",
+  read_skill: "Beceri yüklendi",
+  find_tool: "Araç arandı",
+  call_expert_tool: "Uzman araç",
+};
+
+function formatToolSummaryClean(rawName, rawArgs) {
+  const label = TOOL_LABELS[rawName] || rawName;
+  let preview = summarizeToolArgs(rawArgs) || "";
+  if (preview) {
+    preview = preview
+      .replace(/[A-Z]:[\\/]Users[\\/][^\\/]+[\\/]Minus[\\/]/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (preview.toLowerCase() === label.toLowerCase() || preview.toLowerCase() === String(rawName).toLowerCase()) {
+      preview = "";
+    } else if (preview.length > 72) {
+      preview = `${preview.slice(0, 71)}…`;
+    }
+  }
+  return { label, preview };
+}
+
+/** Sıfır GPU/framer-motion yüküyle şeffaf, sohbete gömülü açılır satır */
+function EmbeddedCollapsible({ defaultOpen = false, forceOpen = false, className = "", headerClassName = "", style, renderHeader, children }) {
+  const [userOpen, setUserOpen] = React.useState(defaultOpen);
+  const open = forceOpen || userOpen;
+  const chevron = open ? (
+    <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+  ) : (
+    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+  );
+  return (
+    <div style={style} className={className}>
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => setUserOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setUserOpen((v) => !v);
+          }
+        }}
+        className={headerClassName}
+      >
+        {renderHeader(chevron, open)}
+      </div>
+      {open && children}
+    </div>
+  );
+}
+
+const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, idx, ctx }) {
+  const { forkFromMessage, liveMetrics, messages, openReviewPanel, regenerateFromAssistant, setPreviewArtifact, slots, streaming, theme, toast } = ctx;
   const [expandedTools, setExpandedTools] = React.useState({});
   const toggleToolExpand = (key) => setExpandedTools((prev) => ({ ...prev, [key]: !prev[key] }));
-  const vs = getVsCodeChrome(theme);
+  const bgJobsById = React.useMemo(
+    () => new Map((slots?.bg_jobs || []).map((j) => [j.job_id, j])),
+    [slots?.bg_jobs]
+  );
+  const turnChanges = React.useMemo(() => extractSessionFileChanges([m], 0), [m]);
+  const turnAdded = React.useMemo(
+    () => turnChanges.files.reduce((acc, f) => acc + (Number(f.added) || 0), 0),
+    [turnChanges]
+  );
+  const turnRemoved = React.useMemo(
+    () => turnChanges.files.reduce((acc, f) => acc + (Number(f.removed) || 0), 0),
+    [turnChanges]
+  );
+  const vs = React.useMemo(() => getVsCodeChrome(theme), [theme]);
   const isLightTheme = vs.isLight;
   const prismTheme = vs.prismTheme;
   const vsBoxCls = vs.boxCls;
   const vsHeaderCls = vs.headerCls;
   const vsGutterCls = vs.gutterCls;
   const vsRowHoverCls = vs.rowHoverCls;
+  const msgKey = m.id || m.ts || m.created_at || idx;
   return (
-                  <motion.div
-                    key={idx}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
-                    className="flex items-start gap-3 group min-w-0"
+                  <div
+                    key={msgKey}
+                    className="flex flex-col gap-2 group min-w-0"
                   >
-                    <MinusLogo size={30} active={Boolean(m.live)} className="mt-0.5 rounded-[10px] shrink-0" />
-                    <div className="flex-1 min-w-0 flex flex-col gap-2.5">
-                      <div className="flex items-center gap-2 h-4 leading-none">
-                        <span className="glass-heading text-[13px] font-semibold tracking-[-0.01em]">
-                          Minus
-                        </span>
-                        {m.live ? (
-                          <span className="glass-btn-accent inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium">
+                    <div className="flex-1 min-w-0 flex flex-col gap-2">
+                      {m.live && (
+                        <div className="flex items-center gap-2 h-4 leading-none">
+                          <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
                             <StatusDot state="accent" pulse className="w-1.5 h-1.5" />
-                            Üretiyor…
+                            <span>Üretiyor…</span>
                           </span>
-                        ) : m.meta?.saat ? (
-                          <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)]">
-                            {m.meta.saat}
-                          </span>
-                        ) : null}
-                      </div>
-                      {/* Kronolojik bloklar — düşünme, metin, kod ve her araç çağrısı tek tek sırayla */}
-                      {(m.blocks || []).map((b, bi) => {
+                        </div>
+                      )}
+                      {/* Kronolojik bloklar — ardışık 2+ araç çağrısı tek katlanabilir özet satırında gruplanır */}
+                      {(() => {
                         const renderToolCard = (b, bi, keyPrefix = "t") => {
-                          const liveBgJob = b.bgJobId
-                            ? (slots?.bg_jobs || []).find((j) => j.job_id === b.bgJobId)
-                            : null;
+                          const liveBgJob = b.bgJobId ? bgJobsById.get(b.bgJobId) || null : null;
                           const isBgRunning = Boolean(liveBgJob && liveBgJob.status === "running");
                           const isBgKilled = Boolean(liveBgJob && liveBgJob.status === "killed");
                           const isBgFailed = Boolean(liveBgJob && liveBgJob.status === "failed");
@@ -69,7 +142,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                             durMsVal > 0 && durMsVal < 1000
                               ? `${Math.round(durMsVal)}ms`
                               : formatDuration(durMsVal);
-                          const cmdPreview = summarizeToolArgs(b.args);
+                          const { label: toolLabel, preview: cmdPreview } = formatToolSummaryClean(b.name, b.args);
                           const hasErr = !!b.isError || isBgFailed || isBgKilled;
                           const hasSplitStreams = Boolean(b.stdout || b.stderr);
                           const badgeTone = !b.done
@@ -89,10 +162,10 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                             ? b.exitCode !== null && b.exitCode !== undefined
                               ? `Hata · ${b.exitCode}`
                               : "Hata"
-                            : "Tamamlandı";
+                            : "";
                           return (
-                            <AnimatedAccordionCard
-                              key={`${keyPrefix}-${b.id || bi}`}
+                            <EmbeddedCollapsible
+                              key={`${msgKey}-${keyPrefix}-${b.id || bi}`}
                               defaultOpen={false}
                               forceOpen={Boolean(b.partial) || (!b.done && (Boolean(b.stdout) || Boolean(b.stderr) || Boolean(b.result)))}
                               style={
@@ -102,8 +175,8 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                   ? { borderColor: "var(--danger-border)" }
                                   : undefined
                               }
-                              className="glass-tool-card w-full min-w-0 rounded-2xl overflow-hidden"
-                              headerClassName="px-3.5 py-2.5 font-mono text-xs flex items-center justify-between gap-2 select-none cursor-pointer hover:bg-[var(--bg-hover)] transition"
+                              className="glass-tool-card w-full min-w-0 rounded-[10px] overflow-hidden"
+                              headerClassName="px-2.5 py-1.5 text-[12.5px] flex items-center justify-between gap-2 select-none cursor-pointer transition"
                               renderHeader={(chevron) => (
                                 <>
                                   <span className="flex items-center gap-2 min-w-0 flex-1">
@@ -113,11 +186,11 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       pulse={isRunning}
                                       className="w-1.5 h-1.5 shrink-0"
                                     />
-                                    <span className="text-[var(--text-primary)] font-medium shrink-0">
-                                      {b.partial ? `Hazırlanıyor: ${b.name}` : b.name}
+                                    <span className="text-[var(--text-secondary)] font-medium shrink-0">
+                                      {b.partial ? `Hazırlanıyor: ${toolLabel}` : toolLabel}
                                     </span>
                                     {cmdPreview && (
-                                      <span className="truncate text-[11px] text-[var(--text-muted)] font-normal">
+                                      <span className="truncate text-[12px] font-mono text-[var(--text-muted)] font-normal">
                                         {cmdPreview}
                                       </span>
                                     )}
@@ -127,7 +200,9 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       </Badge>
                                     )}
                                     {b.cached && (
-                                      <Badge tone="success">Önbellek</Badge>
+                                      <span className="text-[10.5px] text-[var(--success-text)]/80 shrink-0">
+                                        önbellek
+                                      </span>
                                     )}
                                     {b.offloadedPath && (
                                       <span
@@ -149,23 +224,23 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                           }
                                         }}
                                         title={`Tam çıktı dosyaya aktarıldı (yolu kopyalamak için tıkla): ${b.offloadedPath}`}
-                                        className="cursor-pointer inline-flex"
+                                        className="cursor-pointer inline-flex text-[10.5px] text-[var(--warning-text)]/80 hover:underline shrink-0"
                                       >
-                                        <Badge tone="warn">Dosyada</Badge>
+                                        dosyada
                                       </span>
                                     )}
                                   </span>
                                   <span className="flex items-center gap-2 shrink-0">
                                     {isRunning ? (
-                                      <span className="text-[10.5px] font-mono tabular text-[var(--warning-text)]">
-                                        <LiveElapsed startTs={liveBgJob?.started_ms || b.startedAt || Date.now()} />
+                                      <span className="text-[11px] font-mono tabular text-[var(--warning-text)]">
+                                        <LiveElapsed startTs={liveBgJob?.started_ms || b.startedAt} />
                                       </span>
                                     ) : dur ? (
-                                      <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)]">
+                                      <span className="text-[11px] font-mono tabular text-[var(--text-muted)]">
                                         {dur}
                                       </span>
                                     ) : null}
-                                    <Badge tone={badgeTone}>{badgeText}</Badge>
+                                    {badgeText && <Badge tone={badgeTone}>{badgeText}</Badge>}
                                   </span>
                                 </>
                               )}
@@ -173,13 +248,13 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                               {(b.args || b.stdout || b.stderr || b.result) && (
                                 <AutoScrollPane
                                   contentKey={`${b.args?.length || 0}-${b.stdout?.length || 0}-${b.stderr?.length || 0}-${b.result?.length || 0}-${b.done ? 1 : 0}`}
-                                  className="border-t border-[var(--border-subtle)] max-h-[40vh] overflow-y-auto"
+                                  className="border-t border-[var(--border-subtle)] max-h-[280px] overflow-y-auto"
                                 >
                                   {(() => {
                                     const tName = b.name || "";
-                                    const isWrite = tName === "dosya_yaz" || tName === "write_file";
-                                    const isEdit = tName === "dosya_duzenle" || tName === "edit_file";
-                                    const isRead = tName === "dosya_oku" || tName === "read_file";
+                                    const isWrite = tName === "write_file";
+                                    const isEdit = tName === "edit_file";
+                                    const isRead = tName === "read_file";
                                     const isShell = ["powershell", "shell", "run_background_job", "view_background_job", "stop_background_job"].includes(tName);
                                     let parsedArgs = null;
                                     if (b.args) {
@@ -189,7 +264,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                     }
                                     const partialArgs = parsedArgs || (b.args ? parsePartialJsonFields(b.args) : null);
 
-                                    // 1) dosya_duzenle (Tamamlanmış diff kartı VEYA canlı yazılırken akan diff önizlemesi)
+                                    // 1) edit_file (Tamamlanmış diff kartı VEYA canlı yazılırken akan diff önizlemesi)
                                     if (isEdit && b.result && b.result.includes("```diff\n")) {
                                       const idx = b.result.indexOf("```diff\n");
                                       const rest = b.result.slice(idx + 8);
@@ -220,14 +295,14 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                         }
                                         if (line.startsWith("+")) {
                                           addCnt++;
-                                          diffRows.push({ kind: "add", num: newLn++, text: line.slice(1).replace(/^ /, "") });
+                                          diffRows.push({ kind: "add", num: newLn++, text: line.slice(1) });
                                         } else if (line.startsWith("-")) {
                                           delCnt++;
-                                          diffRows.push({ kind: "del", num: oldLn++, text: line.slice(1).replace(/^ /, "") });
+                                          diffRows.push({ kind: "del", num: oldLn++, text: line.slice(1) });
                                         } else {
                                           const num = newLn++;
                                           oldLn++;
-                                          diffRows.push({ kind: "ctx", num, text: line });
+                                          diffRows.push({ kind: "ctx", num, text: line.startsWith(" ") ? line.slice(1) : line });
                                         }
                                       });
                                       const diffLang = detectPrismLang(parsedArgs?.path || parsedArgs?.dosya || fileLabel);
@@ -238,13 +313,13 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                             <div className={vsHeaderCls}>
                                               <div className="flex items-center gap-2 min-w-0">
                                                 {rangeLabel && (
-                                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-400 text-[10px] shrink-0">
+                                                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] text-[10px] shrink-0">
                                                     {rangeLabel}
                                                   </span>
                                                 )}
                                                 <span className="inline-flex items-center gap-1.5 text-[10.5px] shrink-0">
-                                                  <span className="text-emerald-400">+{addCnt}</span>
-                                                  <span className="text-rose-400">-{delCnt}</span>
+                                                  <span className="text-[var(--success-text)]">+{addCnt}</span>
+                                                  <span className="text-[var(--danger-text)]">-{delCnt}</span>
                                                   <span className={isLightTheme ? "text-[#6e6e6e]" : "text-[#858585]"}>· {diffRows.length} satır</span>
                                                 </span>
                                               </div>
@@ -253,22 +328,23 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                             <Highlight theme={prismTheme} code={diffCode} language={diffLang}>
                                               {({ tokens, getTokenProps }) => (
                                                 <div className="py-1.5 font-mono text-[11.5px] leading-[1.6] overflow-x-auto">
+                                                  <div className="min-w-full w-max">
                                                   {diffRows.map((row, di) => {
                                                     const rowTokens = tokens[di] || [];
                                                     const rowBg =
                                                       row.kind === "add"
-                                                        ? (isLightTheme ? "bg-emerald-500/[0.12] border-l-2 border-emerald-500" : "bg-emerald-500/[0.13] border-l-2 border-emerald-400")
+                                                        ? (isLightTheme ? "bg-emerald-500/[0.12] border-l-2 border-emerald-600" : "bg-emerald-500/[0.13] border-l-2 border-emerald-400")
                                                         : row.kind === "del"
-                                                          ? (isLightTheme ? "bg-rose-500/[0.12] border-l-2 border-rose-500" : "bg-rose-500/[0.13] border-l-2 border-rose-400")
+                                                          ? (isLightTheme ? "bg-rose-500/[0.12] border-l-2 border-rose-600" : "bg-rose-500/[0.13] border-l-2 border-rose-400")
                                                           : "border-l-2 border-transparent";
                                                     const sign =
                                                       row.kind === "add"
-                                                        ? <span className="w-4 select-none text-emerald-400 font-bold shrink-0">+</span>
+                                                        ? <span className={`w-4 select-none font-bold shrink-0 ${isLightTheme ? "text-emerald-700" : "text-emerald-400"}`}>+</span>
                                                         : row.kind === "del"
-                                                          ? <span className="w-4 select-none text-rose-400 font-bold shrink-0">-</span>
+                                                          ? <span className={`w-4 select-none font-bold shrink-0 ${isLightTheme ? "text-rose-700" : "text-rose-400"}`}>-</span>
                                                           : <span className="w-4 select-none shrink-0"> </span>;
                                                     return (
-                                                      <div key={di} className={`flex px-2 ${rowBg}`}>
+                                                      <div key={di} className={`flex min-w-full pl-2 pr-4 ${rowBg}`}>
                                                         <span className={vsGutterCls}>{row.num}</span>
                                                         {sign}
                                                         <span className="whitespace-pre">
@@ -279,6 +355,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       </div>
                                                     );
                                                   })}
+                                                  </div>
                                                 </div>
                                               )}
                                             </Highlight>
@@ -287,7 +364,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       );
                                     }
 
-                                    // 1b) dosya_duzenle canlı akış (argümanlar henüz yazılırken old_text / new_text canlı akışı)
+                                    // 1b) edit_file canlı akış (argümanlar henüz yazılırken old_text / new_text canlı akışı)
                                     if (isEdit && partialArgs) {
                                       const liveOld = partialArgs.old_text ?? partialArgs.eski_metin;
                                       const liveNew = partialArgs.new_text ?? partialArgs.yeni_metin;
@@ -309,13 +386,13 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                               <div className={vsHeaderCls}>
                                                 <div className="flex items-center gap-2 min-w-0">
                                                   {isLiveEdit && (
-                                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px] animate-pulse shrink-0">
+                                                    <span className="px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning-text)] text-[10px] animate-pulse shrink-0">
                                                       Düzenleniyor…
                                                     </span>
                                                   )}
                                                   <span className="inline-flex items-center gap-1.5 text-[10.5px] shrink-0">
-                                                    {newLines.length > 0 && <span className="text-emerald-400">+{newLines.length}</span>}
-                                                    {oldLines.length > 0 && <span className="text-rose-400">-{oldLines.length}</span>}
+                                                    {newLines.length > 0 && <span className="text-[var(--success-text)]">+{newLines.length}</span>}
+                                                    {oldLines.length > 0 && <span className="text-[var(--danger-text)]">-{oldLines.length}</span>}
                                                     <span className={isLightTheme ? "text-[#6e6e6e]" : "text-[#858585]"}>· {oldLines.length + newLines.length} satır</span>
                                                   </span>
                                                 </div>
@@ -323,6 +400,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                               <Highlight theme={prismTheme} code={liveCode} language={liveLang}>
                                                 {({ tokens, getTokenProps }) => (
                                                   <div className="py-1.5 font-mono text-[11.5px] leading-[1.6] overflow-x-auto">
+                                                    <div className="min-w-full w-max">
                                                     {liveRows.map((row, di) => {
                                                       const rowTokens = tokens[di] || [];
                                                       const isAdd = row.kind === "add";
@@ -330,10 +408,14 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       return (
                                                         <div
                                                           key={`${row.kind}-${di}`}
-                                                          className={`flex px-2 border-l-2 ${isAdd ? "bg-emerald-500/[0.13] border-emerald-400" : "bg-rose-500/[0.13] border-rose-400"}`}
+                                                          className={`flex min-w-full pl-2 pr-4 border-l-2 ${
+                                                            isAdd
+                                                              ? (isLightTheme ? "bg-emerald-500/[0.12] border-emerald-600" : "bg-emerald-500/[0.13] border-emerald-400")
+                                                              : (isLightTheme ? "bg-rose-500/[0.12] border-rose-600" : "bg-rose-500/[0.13] border-rose-400")
+                                                          }`}
                                                         >
                                                           <span className={vsGutterCls}>{row.num}</span>
-                                                          <span className={`w-4 select-none font-bold shrink-0 ${isAdd ? "text-emerald-400" : "text-rose-400"}`}>
+                                                          <span className={`w-4 select-none font-bold shrink-0 ${isAdd ? (isLightTheme ? "text-emerald-700" : "text-emerald-400") : (isLightTheme ? "text-rose-700" : "text-rose-400")}`}>
                                                             {isAdd ? "+" : "-"}
                                                           </span>
                                                           <span className="whitespace-pre">
@@ -347,6 +429,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                         </div>
                                                       );
                                                     })}
+                                                    </div>
                                                   </div>
                                                 )}
                                               </Highlight>
@@ -356,12 +439,10 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       }
                                     }
 
-                                    // 2) dosya_yaz (VS Code tarzı canlı akan satır numaralı renkli kod kartı)
+                                    // 2) write_file (VS Code tarzı canlı akan satır numaralı renkli kod kartı)
                                     const writeContent =
                                       parsedArgs?.content ??
-                                      parsedArgs?.icerik ??
-                                      partialArgs?.content ??
-                                      partialArgs?.icerik;
+                                      partialArgs?.content;
                                     if (isWrite && typeof writeContent === "string") {
                                       const isLiveWrite = Boolean(b.partial || !b.done);
                                       const normalized = writeContent.replace(/\r\n/g, "\n");
@@ -383,11 +464,11 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                             <div className={vsHeaderCls}>
                                               <div className="flex items-center gap-2 min-w-0">
                                                 {isLiveWrite ? (
-                                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px] animate-pulse shrink-0">
+                                                  <span className="px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success-text)] text-[10px] animate-pulse shrink-0">
                                                     Yazılıyor… · {totalLines} satır
                                                   </span>
                                                 ) : (
-                                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px] shrink-0">
+                                                  <span className="px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success-text)] text-[10px] shrink-0">
                                                     +{totalLines} satır
                                                   </span>
                                                 )}
@@ -407,8 +488,9 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       … önceki {startOffset} satır yazıldı
                                                     </div>
                                                   )}
+                                                  <div className="min-w-full w-max">
                                                   {tokens.map((lineTokens, li) => (
-                                                    <div key={startOffset + li} className={`flex px-2 ${vsRowHoverCls}`}>
+                                                    <div key={startOffset + li} className={`flex min-w-full pl-2 pr-4 ${vsRowHoverCls}`}>
                                                       <span className={vsGutterCls}>
                                                         {startOffset + li + 1}
                                                       </span>
@@ -422,6 +504,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       </span>
                                                     </div>
                                                   ))}
+                                                  </div>
                                                   {!isLiveWrite && totalLines > 120 && (
                                                     <div className={`px-3 pt-1.5 pb-0.5 flex items-center justify-between gap-2 text-[10.5px] border-t ${isLightTheme ? "border-[#e5e5e5] text-[#6e6e6e]" : "border-[#2d2d2d] text-[#858585]"}`}>
                                                       <span>
@@ -432,7 +515,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       <button
                                                         type="button"
                                                         onClick={() => toggleToolExpand(writeExpandKey)}
-                                                        className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 transition cursor-pointer shrink-0"
+                                                        className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 transition cursor-pointer shrink-0"
                                                       >
                                                         {isWriteExpanded ? "Daralt" : `Tümünü göster (${totalLines} satır)`}
                                                       </button>
@@ -446,7 +529,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       );
                                     }
 
-                                    // 3) dosya_oku (VS Code tarzı satır numaralı renkli okuma kartı)
+                                    // 3) read_file (VS Code tarzı satır numaralı renkli okuma kartı)
                                     if (isRead && b.result) {
                                       const fp = parsedArgs?.path || parsedArgs?.dosya || "dosya";
                                       const readLang = detectPrismLang(fp);
@@ -473,7 +556,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                           <div className={vsBoxCls}>
                                             <div className={vsHeaderCls}>
                                               <div className="flex items-center gap-2 min-w-0">
-                                                <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-400 text-[10px] shrink-0">
+                                                <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] text-[10px] shrink-0">
                                                   {rangeTag || `${bodyLines.length} satır`}
                                                 </span>
                                                 {rangeTag && (
@@ -492,10 +575,11 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                             <Highlight theme={prismTheme} code={readCode} language={readLang}>
                                               {({ tokens, getTokenProps }) => (
                                                 <div className={`py-1.5 font-mono text-[11.5px] leading-[1.6] overflow-x-auto overflow-y-auto ${isReadExpanded ? "max-h-[520px]" : "max-h-[280px]"}`}>
+                                                  <div className="min-w-full w-max">
                                                   {sliced.map((row, li) => {
                                                     const lineTokens = tokens[li] || [];
                                                     return (
-                                                      <div key={li} className={`flex px-2 ${vsRowHoverCls}`}>
+                                                      <div key={li} className={`flex min-w-full pl-2 pr-4 ${vsRowHoverCls}`}>
                                                         <span className={vsGutterCls}>{row.num}</span>
                                                         <span className="whitespace-pre">
                                                           {lineTokens.length > 0
@@ -505,6 +589,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       </div>
                                                     );
                                                   })}
+                                                  </div>
                                                   {bodyLines.length > 120 && (
                                                     <div className={`px-3 pt-1.5 pb-0.5 flex items-center justify-between gap-2 text-[10.5px] border-t ${isLightTheme ? "border-[#e5e5e5] text-[#6e6e6e]" : "border-[#2d2d2d] text-[#858585]"}`}>
                                                       <span>
@@ -515,7 +600,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       <button
                                                         type="button"
                                                         onClick={() => toggleToolExpand(readExpandKey)}
-                                                        className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 transition cursor-pointer shrink-0"
+                                                        className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 transition cursor-pointer shrink-0"
                                                       >
                                                         {isReadExpanded ? "Daralt" : `Tümünü göster (${bodyLines.length} satır)`}
                                                       </button>
@@ -563,7 +648,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                 </span>
                                                 {totalShellLines > 0 && (
                                                   <span className={`text-[11px] shrink-0 ${vs.mutedCls}`}>
-                                                    · {outLines.length} satır{errLines.length > 0 ? ` · ${errLines.length} hata` : ""}
+                                                    · {outLines.length} satır{errLines.length > 0 ? ` · ${errLines.length} ${hasErr ? "hata" : "stderr"}` : ""}
                                                   </span>
                                                 )}
                                               </div>
@@ -640,7 +725,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                       <button
                                                         type="button"
                                                         onClick={() => toggleToolExpand(shellExpandKey)}
-                                                        className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 transition cursor-pointer shrink-0"
+                                                        className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 transition cursor-pointer shrink-0"
                                                       >
                                                         {isShellExpanded ? "Daralt" : `Tümünü göster (${outLines.length} satır)`}
                                                       </button>
@@ -650,14 +735,14 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                               );
                                             })()}
                                             {errLines.length > 0 && (
-                                              <div className={`py-1.5 border-t border-rose-500/25 bg-rose-500/[0.08] leading-[1.55] overflow-x-auto ${isLiveShell ? "" : "max-h-[200px] overflow-y-auto"}`}>
+                                              <div className={`py-1.5 border-t leading-[1.55] overflow-x-auto ${hasErr ? "border-rose-500/25 bg-rose-500/[0.08]" : isLightTheme ? "border-[#e5e5e5] bg-[#f8f8f8]/70" : "border-[#2d2d2d] bg-white/[0.02]"} ${isLiveShell ? "" : "max-h-[200px] overflow-y-auto"}`}>
                                                 {errLines.slice(isLiveShell ? -200 : 0).map((ln, li) => (
                                                   <div key={li} className="flex px-2.5">
                                                     <span className={vsGutterCls}>{li + 1}</span>
-                                                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[#f48771]">
+                                                    <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${hasErr ? "text-[#f48771]" : vs.mutedCls}`}>
                                                       {ln || " "}
                                                       {isLiveShell && li === Math.min(errLines.length, 200) - 1 && (
-                                                        <span className="inline-block w-1.5 h-3.5 bg-rose-400 animate-pulse ml-0.5 align-middle rounded-sm" />
+                                                        <span className={`inline-block w-1.5 h-3.5 animate-pulse ml-0.5 align-middle rounded-sm ${hasErr ? "bg-rose-400" : "bg-[var(--text-muted)]"}`} />
                                                       )}
                                                     </span>
                                                   </div>
@@ -669,7 +754,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                       );
                                     }
 
-                                    // 5) Diğer TÜM araçlar (directory_tree, dizin_listele, dosya_ara, grep, web_search, hafiza, todo, tarayici, MCP vb.)
+                                    // 5) Diğer TÜM araçlar (directory_tree, list_directory, search_files, web_search, hafiza, todo, tarayici, MCP vb.)
                                     const activeArgsObj = parsedArgs || partialArgs;
                                     const argPairs =
                                       activeArgsObj && typeof activeArgsObj === "object" && !Array.isArray(activeArgsObj)
@@ -696,7 +781,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                             <div className={vsHeaderCls}>
                                               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                                                 {isLiveGeneric && (
-                                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-400 text-[10px] animate-pulse shrink-0">
+                                                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] text-[10px] animate-pulse shrink-0">
                                                     Akıyor…
                                                   </span>
                                                 )}
@@ -764,7 +849,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                 <button
                                                   type="button"
                                                   onClick={() => toggleToolExpand(genExpandKey)}
-                                                  className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 transition cursor-pointer shrink-0"
+                                                  className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 transition cursor-pointer shrink-0"
                                                 >
                                                   {isGenExpanded ? "Daralt" : `Tümünü göster (${outLines.length} satır)`}
                                                 </button>
@@ -775,8 +860,9 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                 <Highlight theme={prismTheme} code={visibleOut.join("\n")} language="json">
                                                   {({ tokens, getTokenProps }) => (
                                                     <div className={`py-1.5 leading-[1.6] overflow-x-auto overflow-y-auto ${maxHCls}`}>
+                                                      <div className="min-w-full w-max">
                                                       {tokens.map((lineToks, li) => (
-                                                        <div key={genOffset + li} className={`flex px-2 ${vsRowHoverCls}`}>
+                                                        <div key={genOffset + li} className={`flex min-w-full pl-2 pr-4 ${vsRowHoverCls}`}>
                                                           <span className={vsGutterCls}>{genOffset + li + 1}</span>
                                                           <span className="whitespace-pre">
                                                             {lineToks.map((tok, ti) => (
@@ -785,6 +871,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                           </span>
                                                         </div>
                                                       ))}
+                                                      </div>
                                                       {expandFooter}
                                                     </div>
                                                   )}
@@ -869,11 +956,15 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                                         <span className={vsGutterCls}>{genOffset + li + 1}</span>
                                                         {parsedSearch ? (
                                                           <span className="whitespace-pre-wrap break-words">
-                                                            <span className={isLightTheme ? "text-[#267f99]" : "text-[#4ec9b0]"}>{parsedSearch.file}</span>
-                                                            <span className={vs.mutedCls}>:</span>
+                                                            {parsedSearch.file && (
+                                                              <>
+                                                                <span className={isLightTheme ? "text-[#267f99]" : "text-[#4ec9b0]"}>{parsedSearch.file}</span>
+                                                                <span className={vs.mutedCls}>:</span>
+                                                              </>
+                                                            )}
                                                             <span className={isLightTheme ? "text-[#795e26] font-semibold" : "text-[#dcdcaa] font-semibold"}>{parsedSearch.lineNum}</span>
                                                             <span className={vs.mutedCls}>: </span>
-                                                            <span className={vs.bodyTextCls}>{parsedSearch.content}</span>
+                                                            <span className={parsedSearch.isMatch ? vs.bodyTextCls : vs.mutedCls}>{parsedSearch.content}</span>
                                                           </span>
                                                         ) : (
                                                           <span className={`whitespace-pre-wrap break-words ${vs.bodyTextCls}`}>{ln || " "}</span>
@@ -908,81 +999,134 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                                   })()}
                                 </AutoScrollPane>
                               )}
-                            </AnimatedAccordionCard>
+                            </EmbeddedCollapsible>
                           );
                         };
 
-                        if (b.type === "reasoning") {
-                          const isLastStreaming =
-                            m.live && bi === (m.blocks?.length || 0) - 1;
-                          const charLen = (b.text || "").length;
-                          return (
-                            <AnimatedAccordionCard
-                              key={`r-${bi}`}
-                              defaultOpen={false}
-                              forceOpen={isLastStreaming}
-                              className="glass-reasoning-card w-full min-w-0 rounded-xl overflow-hidden group/r"
-                              headerClassName="px-3 py-1.5 text-[11px] text-[var(--warning-text)] flex items-center justify-between gap-2 select-none cursor-pointer hover:bg-[var(--bg-hover)] transition"
-                              chevronClassName="text-[var(--warning-text)]"
-                              renderHeader={(chevron) => (
-                                <>
-                                  <span className="flex items-center gap-1.5 min-w-0">
-                                    {chevron}
+                        return groupAssistantBlocks(m.blocks || []).map((entry) => {
+                          if (entry.kind === "tool_group") {
+                            const summary = summarizeToolGroup(entry.items);
+                            const running = summary.runningBlock;
+                            const runningInfo = running ? formatToolSummaryClean(running.name, running.args) : null;
+                            const durLabel =
+                              summary.totalDurMs > 0 && summary.totalDurMs < 1000
+                                ? `${Math.round(summary.totalDurMs)}ms`
+                                : formatDuration(summary.totalDurMs);
+                            return (
+                              <EmbeddedCollapsible
+                                key={`${msgKey}-tg-${entry.firstIndex}`}
+                                defaultOpen={false}
+                                data-testid="tool-call-group"
+                                style={
+                                  running
+                                    ? { borderColor: "var(--warning-border)" }
+                                    : summary.errCount > 0
+                                    ? { borderColor: "var(--danger-border)" }
+                                    : undefined
+                                }
+                                className="glass-tool-card w-full min-w-0 rounded-[10px] overflow-hidden"
+                                headerClassName="px-2.5 py-1.5 text-[12.5px] flex items-center justify-between gap-2 select-none cursor-pointer transition"
+                                renderHeader={(chevron) => (
+                                  <>
+                                    <span className="flex items-center gap-2 min-w-0 flex-1">
+                                      {chevron}
+                                      <StatusDot
+                                        state={running ? "warn" : summary.errCount > 0 ? "err" : "on"}
+                                        pulse={Boolean(running)}
+                                        className="w-1.5 h-1.5 shrink-0"
+                                      />
+                                      <span className="text-[var(--text-secondary)] font-medium shrink-0">
+                                        {summary.total} işlem
+                                      </span>
+                                      <span className="truncate text-[12px] font-mono text-[var(--text-muted)] font-normal">
+                                        {running && runningInfo
+                                          ? `${runningInfo.label}${runningInfo.preview ? ` · ${runningInfo.preview}` : ""}`
+                                          : summary.breakdown}
+                                      </span>
+                                    </span>
+                                    <span className="flex items-center gap-2 shrink-0">
+                                      {running ? (
+                                        <span className="text-[11px] font-mono tabular text-[var(--warning-text)]">
+                                          <LiveElapsed startTs={running.startedAt} />
+                                        </span>
+                                      ) : durLabel ? (
+                                        <span className="text-[11px] font-mono tabular text-[var(--text-muted)]">
+                                          {durLabel}
+                                        </span>
+                                      ) : null}
+                                      {summary.errCount > 0 && (
+                                        <Badge tone="danger">{summary.errCount} hata</Badge>
+                                      )}
+                                    </span>
+                                  </>
+                                )}
+                              >
+                                <div className="p-1.5 space-y-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40">
+                                  {entry.items.map((it) => renderToolCard(it.block, it.index, "tg"))}
+                                </div>
+                              </EmbeddedCollapsible>
+                            );
+                          }
+
+                          const b = entry.block;
+                          const bi = entry.index;
+                          if (!b) return null;
+
+                          if (b.type === "reasoning") {
+                            const isLastStreaming =
+                              m.live && bi === (m.blocks?.length || 0) - 1;
+                            const charLen = (b.text || "").length;
+                            return (
+                              <EmbeddedCollapsible
+                                key={`${msgKey}-r-${b.id || bi}`}
+                                defaultOpen={false}
+                                forceOpen={isLastStreaming}
+                                className="glass-reasoning-card w-full min-w-0 rounded-[9px] overflow-hidden"
+                                headerClassName="px-2 py-1 text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-secondary)] flex items-center gap-1.5 select-none cursor-pointer transition"
+                                renderHeader={(chevron) => (
+                                  <>
                                     <Sparkles
-                                      className={`w-3 h-3 text-[var(--warning-text)] shrink-0 ${
-                                        isLastStreaming ? "animate-pulse" : ""
+                                      className={`w-3 h-3 shrink-0 opacity-70 ${
+                                        isLastStreaming ? "animate-pulse text-[var(--accent-text)]" : ""
                                       }`}
                                     />
-                                    <span className="font-semibold tracking-tight">
+                                    <span className="font-normal">
                                       {isLastStreaming ? "Düşünüyor…" : "Düşünme süreci"}
                                     </span>
                                     {!isLastStreaming && charLen > 0 && (
-                                      <span className="text-[10px] font-mono text-[var(--text-muted)] px-1.5 py-0.2 rounded bg-[var(--bg-canvas)]/40 border border-[var(--border-subtle)]">
-                                        {charLen.toLocaleString()} krk
+                                      <span className="text-[11px] font-mono opacity-65">
+                                        · {charLen.toLocaleString()} krk
                                       </span>
                                     )}
-                                  </span>
-                                  <Badge tone="warn" className="shrink-0 text-[10px] py-0">
-                                    {isLastStreaming ? "Canlı" : "Tamamlandı"}
-                                  </Badge>
-                                </>
-                              )}
-                            >
-                              <AutoScrollPane
-                                as="pre"
-                                contentKey={`${b.text?.length || 0}-${isLastStreaming ? 1 : 0}`}
-                                className="px-3 pb-2.5 pt-2 border-t border-[var(--warning-border)]/35 font-mono italic text-[11px] leading-snug text-[var(--text-secondary)]/85 whitespace-pre-wrap break-words max-h-[20vh] overflow-y-auto"
-                              >
-                                {b.text}
-                                {isLastStreaming && (
-                                  <span className="inline-block w-1.5 h-3 bg-[var(--warning)] animate-pulse ml-0.5 align-middle rounded-sm" />
+                                    {chevron}
+                                  </>
                                 )}
-                              </AutoScrollPane>
-                            </AnimatedAccordionCard>
+                              >
+                                <AutoScrollPane
+                                  as="pre"
+                                  contentKey={`${b.text?.length || 0}-${isLastStreaming ? 1 : 0}`}
+                                  className="px-3 pb-2.5 pt-2 border-t border-[var(--border-subtle)] font-mono text-[11.5px] leading-relaxed text-[var(--text-secondary)]/85 whitespace-pre-wrap break-words max-h-[200px] overflow-y-auto"
+                                >
+                                  {b.text}
+                                  {isLastStreaming && (
+                                    <span className="inline-block w-1.5 h-3 bg-[var(--accent)] animate-pulse ml-0.5 align-middle rounded-sm" />
+                                  )}
+                                </AutoScrollPane>
+                              </EmbeddedCollapsible>
+                            );
+                          }
+
+                          if (b.type === "tool") {
+                            return renderToolCard(b, bi);
+                          }
+
+                          return (
+                            <div key={`${msgKey}-x-${b.id || bi}`} className="w-full min-w-0">
+                              <MemoMarkdownBlock content={b.text} theme={theme} onPreview={setPreviewArtifact} />
+                            </div>
                           );
-                        }
-
-                        if (b.type === "tool") {
-                          return renderToolCard(b, bi);
-                        }
-
-                        const prevIsReasoning = bi > 0 && m.blocks[bi - 1]?.type === "reasoning";
-                        const hasReasoningInMsg = (m.blocks || []).some((x) => x.type === "reasoning");
-                        const showAnswerLabel =
-                          prevIsReasoning || (hasReasoningInMsg && bi > 0 && b.type === "text" && m.blocks[bi - 1]?.type !== "text");
-
-                        return (
-                          <div key={`x-${bi}`} className="w-full min-w-0">
-                            {showAnswerLabel && (
-                              <div className="inline-flex items-center gap-1.5 mb-2 px-2 py-0.5 rounded-full bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-text)]">
-                                <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
-                                Yanıt
-                              </div>
-                            )}
-                            <MemoMarkdownBlock content={b.text} theme={theme} onPreview={setPreviewArtifact} />
-                          </div>
-                        );
-                      })}
+                        });
+                      })()}
 
                       {m.live && (!m.blocks || m.blocks.length === 0) && (
                         <div className="glass-metrics-bar inline-flex items-center gap-2.5 self-start px-3.5 py-2 rounded-2xl">
@@ -1042,7 +1186,7 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                           <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[11px] font-mono tabular text-[var(--text-muted)]">
                             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
                               <StatusDot state={isReadingPhase ? "info" : "accent"} pulse className="w-1.5 h-1.5" />
-                              <LiveElapsed startTs={m.meta.startTs} />
+                              <LiveElapsed startTs={m.meta?.startTs} />
                             </span>
 
                             {isReadingPhase && (
@@ -1095,6 +1239,68 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                           </div>
                         );
                       })()}
+
+                      {/* Deterministic Task Verification Gate rozeti */}
+                      {m.meta?.verification && Number(m.meta.verification.checked) > 0 && (
+                        <div
+                          data-testid="turn-verification-badge"
+                          title={
+                            (m.meta.verification.details || [])
+                              .map((d) => `${d.ok ? "✓" : "✗"} ${d.path}: ${d.message}`)
+                              .join("\n") || undefined
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium mt-1 ${
+                            m.meta.verification.passed
+                              ? "border-[#3fb950]/25 bg-[#3fb950]/[0.08] text-[#3fb950]"
+                              : "border-[#f0b44c]/30 bg-[#f0b44c]/[0.1] text-[#f0b44c]"
+                          }`}
+                        >
+                          {m.meta.verification.passed ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Doğrulandı · {m.meta.verification.checked} dosya</span>
+                            </>
+                          ) : (
+                            <>
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Doğrulama uyarısı · {m.meta.verification.failed}/{m.meta.verification.checked} hata
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Antigravity tarzı tur bazlı değiştirilen dosyalar özeti */}
+                      {turnChanges.files.length > 0 && (
+                        <div
+                          data-testid="turn-file-summary-bar"
+                          className="w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2 flex items-center justify-between gap-2 mt-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openReviewPanel?.(turnChanges.files[0]?.path || null)}
+                            className="inline-flex items-center gap-2 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer min-w-0"
+                          >
+                            <span className="truncate">
+                              {turnChanges.files.length} dosya değiştirildi
+                            </span>
+                            <span className="inline-flex items-center gap-1 font-mono text-[12.5px] tabular font-medium shrink-0">
+                              <span className="text-[#3fb950]">+{turnAdded}</span>
+                              <span className="text-[#f85149]">-{turnRemoved}</span>
+                            </span>
+                            <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openReviewPanel?.(turnChanges.files[0]?.path || null)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-active)] text-[12.5px] font-medium text-[var(--text-primary)] transition cursor-pointer shrink-0"
+                          >
+                            <FileDiff className="w-3.5 h-3.5 opacity-80" />
+                            <span>İncele</span>
+                          </button>
+                        </div>
+                      )}
 
                       {/* Tamamlanan mesaj alt bilgisi — tek kaynak Strata /metrics requests[0] */}
                       {!m.live && (m.blocks?.length > 0 || m.meta?.durMs || m.meta?.inputTokens || m.meta?.outputTokens) && (
@@ -1173,6 +1379,8 @@ export default function AssistantMessageBubble({ m, idx, ctx }) {
                         </div>
                       )}
                     </div>
-                  </motion.div>
+                  </div>
   );
-}
+});
+
+export default AssistantMessageBubble;

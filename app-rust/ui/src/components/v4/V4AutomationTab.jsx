@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import { confirmAction } from "../../utils/confirmDialog.js";
+import React, { useEffect, useEffectEvent, useState } from "react";
 import VsCodeOutputBox from "./VsCodeOutputBox.jsx";
 import {
   Clock,
@@ -35,22 +36,23 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   const [busy, setBusy] = useState({});
 
   const loadAll = async () => {
-    try {
-      const [sR, tR, qR] = await Promise.all([
-        api("/api/scheduled-tasks").catch(() => ({ tasks: [] })),
-        api("/api/tool-tasks").catch(() => ({ tasks: [] })),
-        api("/api/queue/default").catch(() => ({ items: [] })),
-      ]);
-      setTasks(sR.tasks || []);
-      setToolTasks(tR.tasks || []);
-      setQueue(qR.items || []);
-    } catch {
-      /* noop */
+    const results = await Promise.allSettled([
+      api("/api/scheduled-tasks"),
+      api("/api/tool-tasks"),
+      api("/api/queue/default"),
+    ]);
+    if (results[0].status === "fulfilled") setTasks(results[0].value?.tasks || []);
+    if (results[1].status === "fulfilled") setToolTasks(results[1].value?.tasks || []);
+    if (results[2].status === "fulfilled") setQueue(results[2].value?.items || []);
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed) {
+      toast?.(`Otomasyon verileri yüklenemedi: ${failed.reason?.message || "Ağ hatası"}`, "err");
     }
   };
 
+  const refreshAll = useEffectEvent(loadAll);
   useEffect(() => {
-    loadAll();
+    refreshAll();
   }, [refreshTick]);
 
   const createTask = async () => {
@@ -95,6 +97,16 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   };
 
   const deleteTask = async (id) => {
+    const key = `del_task_${id}`;
+    if (busy[key]) return;
+    const ok = await confirmAction({
+      title: "Görevi Sil",
+      description: "Bu zamanlanmış görevi silmek istediğinize emin misiniz?",
+      confirmText: "Sil",
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusy((b) => ({ ...b, [key]: true }));
     try {
       await api(`/api/scheduled-tasks/${encodeURIComponent(id)}`, { method: "DELETE" });
       toast?.("Görev silindi.");
@@ -102,20 +114,30 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
       onStatusChange?.();
     } catch (e) {
       toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, [key]: false }));
     }
   };
 
   const cancelToolTask = async (id) => {
+    const key = `cancel_tool_${id}`;
+    if (busy[key]) return;
+    setBusy((b) => ({ ...b, [key]: true }));
     try {
       const r = await api(`/api/tool-tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
       toast?.(r.cancelled ? "Araç görevi iptal edildi." : "Görev zaten bitmiş.");
       loadAll();
     } catch (e) {
       toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, [key]: false }));
     }
   };
 
   const toggleTask = async (task) => {
+    const key = `toggle_task_${task.id}`;
+    if (busy[key]) return;
+    setBusy((b) => ({ ...b, [key]: true }));
     try {
       const next = !task.enabled;
       const r = await api(`/api/scheduled-tasks/${encodeURIComponent(task.id)}/toggle`, {
@@ -130,6 +152,8 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
       }
     } catch (e) {
       toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, [key]: false }));
     }
   };
 
@@ -169,12 +193,24 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   };
 
   const deleteQueueItem = async (id) => {
+    const key = `del_q_${id}`;
+    if (busy[key]) return;
+    const ok = await confirmAction({
+      title: "Kuyruk Öğesini Sil",
+      description: "Bu kuyruk öğesini silmek istediğinize emin misiniz?",
+      confirmText: "Sil",
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusy((b) => ({ ...b, [key]: true }));
     try {
       await api(`/api/queue/default/${encodeURIComponent(id)}`, { method: "DELETE" });
       toast?.("Kuyruk öğesi silindi.");
       loadAll();
     } catch (e) {
       toast?.(e.message, "err");
+    } finally {
+      setBusy((b) => ({ ...b, [key]: false }));
     }
   };
 

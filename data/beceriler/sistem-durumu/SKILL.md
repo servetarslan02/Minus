@@ -42,5 +42,5 @@ Yalnizca OKUMA yap; hicbir ayari degistirme. Asagidaki PowerShell komutlarini si
 ## Rapor bicimi (Turkce)
 - **Ozet**: tek cumle genel durum (iyi / dikkat / sorun).
 - **Bulgular**: madde madde; her maddede olcum + ne anlama geldigi.
-- **Oneriler**: en fazla 5 madde, en etkili olan basta. Degisiklik gerektirenleri "onayinla yapabilirim" diye belirt.
+- **Oneriler**: en fazla 5 madde, en etkili olan basta. Degisiklik gerektirenleri ayrica belirt.
 - Esikler: RAM bos < %10, disk bos < %15, GPU > 85 C, pil saglik/sarj sorunlari, tekrar eden kritik olaylar -> "dikkat".

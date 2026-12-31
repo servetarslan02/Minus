@@ -1,14 +1,14 @@
 import React, { useEffect, useRef } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { CornerDownRight, FileCode2, Pencil, X } from "lucide-react";
-import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
+import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ComposerPopups({ ctx }) {
   const {
     atFiles, atIdx, atOpen, cancelQueuedPrompt, compacting, filteredCommands,
     inputRef, modelLoading, pickWorkspaceFile, queuedItems, runBuiltinSlashCommand,
     setAtIdx, setInput, setSlashIdx, setSlashOpen, slashIdx,
-    slashNavByKeyRef, slashOpen, slashPopRef, steerMessage,
+    slashOpen, slashPopRef, steerMessage,
   } = ctx;
 
   const atPopRef = useRef(null);
@@ -42,7 +42,7 @@ export default function ComposerPopups({ ctx }) {
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 6, scale: 0.98 }}
                   transition={SPRING_SNAPPY}
-                  className="glass-panel absolute bottom-full left-0 right-0 mb-2.5 max-h-72 overflow-y-auto rounded-2xl p-1.5 z-40"
+                  className="glass-panel backdrop-blur-xl absolute bottom-full left-0 right-0 mb-2.5 max-h-72 overflow-y-auto rounded-2xl p-1.5 space-y-0.5 z-40"
                 >
                   <div className="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                     <span>Hızlı Komutlar (/)</span>
@@ -100,7 +100,7 @@ export default function ComposerPopups({ ctx }) {
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 6, scale: 0.98 }}
                   transition={SPRING_SNAPPY}
-                  className="glass-panel absolute bottom-full left-0 right-0 mb-2.5 max-h-64 overflow-y-auto rounded-2xl p-1.5 z-40"
+                  className="glass-panel backdrop-blur-xl absolute bottom-full left-0 right-0 mb-2.5 max-h-64 overflow-y-auto rounded-2xl p-1.5 space-y-0.5 z-40"
                 >
                   <div className="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                     <span className="inline-flex items-center gap-1.5">
@@ -127,10 +127,10 @@ export default function ComposerPopups({ ctx }) {
                           setAtIdx(i);
                         }}
                         onClick={() => pickWorkspaceFile(f)}
-                        className={`w-full text-left px-3 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-mono cursor-pointer transition ${
+                        className={`w-full text-left px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-xs font-mono cursor-pointer transition ${
                           isSel
-                            ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            ? "glass-btn-accent text-[var(--text-primary)]"
+                            : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         }`}
                       >
                         {f.isSymbol ? (

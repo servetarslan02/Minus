@@ -58,7 +58,7 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/capabilities", get(system::api_capabilities))
         .route("/api/remote/tunnel/start", post(system::api_remote_tunnel_start))
         .route("/api/remote/config", get(auth_mw::api_remote_config_get).post(auth_mw::api_remote_config_post))
-        .route("/api/eval/run", get(system::api_eval_run))
+        .route("/api/eval/run", post(system::api_eval_run))
         .route("/api/file-history", get(system::api_file_history_list))
         .route("/api/file-history/undo", post(system::api_file_history_undo))
         .route("/api/maintenance/backup-all", post(system::api_maintenance_backup_all))

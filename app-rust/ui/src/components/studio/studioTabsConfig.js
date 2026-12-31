@@ -12,8 +12,8 @@ export const TAB_GROUPS = [
       },
       {
         id: "v4hub",
-        label: "v4 Hub & Proxy",
-        desc: "Dış uygulamalara bağlanma, belge arşivi (RAG), web araştırması, ses ve zamanlanmış işleri yönet",
+        label: "Bağlantılar & RAG",
+        desc: "Dış uygulama proxy köprüsü, belge arşivi (RAG), ses hatları ve zamanlanmış otomasyonlar",
         icon: Sparkles,
       },
       {

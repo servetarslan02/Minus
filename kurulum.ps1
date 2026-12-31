@@ -1,4 +1,4 @@
-# Minus — Tek Komutla Kurulum ve Derleme Betiği (Windows PowerShell)
+﻿# Minus — Tek Komutla Kurulum ve Derleme Betiği (Windows PowerShell)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
@@ -25,13 +25,20 @@ foreach ($t in $templates) {
 
 Write-Host "==> 2/4 Arayüz bağımlılıkları yükleniyor ve derleniyor (React + Vite)..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "app-rust\ui")
-npm install
+if (Test-Path "package-lock.json") {
+    npm ci
+} else {
+    npm install
+}
+if ($LASTEXITCODE -ne 0) { throw "npm bağımlılık yüklemesi başarısız oldu (kod: $LASTEXITCODE)" }
 npm run build
+if ($LASTEXITCODE -ne 0) { throw "npm run build başarısız oldu (kod: $LASTEXITCODE)" }
 Pop-Location
 
 Write-Host "==> 3/4 Rust uygulaması derleniyor (Minus.exe)..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "app-rust")
-cargo build --release --bin Minus
+cargo build --release --locked --bin Minus
+if ($LASTEXITCODE -ne 0) { throw "cargo build başarısız oldu (kod: $LASTEXITCODE)" }
 Copy-Item ".\target\release\Minus.exe" (Join-Path $Root "Minus.exe") -Force
 Pop-Location
 

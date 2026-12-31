@@ -21,7 +21,7 @@ metadata:
 - Dosyalari `edit_file` ile hedefli degistir; tum dosyayi bastan yazma (yeni dosya haric).
 - Mevcut kod stiline, isimlendirmeye ve klasor yapisina uy.
 - Paket/modul adini hafizadan yazma: kurulu surumun kaynagina bak (`node_modules/<paket>/package.json` ve `exports`, Python'da `pip show -f <paket>` ya da `site-packages`). Ayni "bulunamadi / no module / has no exported member" hatasi 2 kez gelirse tahmini birak, kaynagi oku.
-- Kullanacagin kutuphane, framework veya dil ozelligindeki bir API'den (fonksiyon adi, parametre, surum) emin degilsen YAZMADAN ONCE guncel belgeye bak: `call_expert_tool` uzerinden `call_mcp(server: "docs", tool: "resolve-library-id")` ve `query-docs` ile ilgili kismi cek (Rust, C++, CSS/MDN, React, Tailwind, Next.js, TypeScript, Three.js, Python ve cogu kutuphane var). Projenin kendi paket surumune uy. Hatirladigin eski bir API'yi dogru varsayma.
+- Kullanacagin kutuphane, framework veya dil ozelligindeki bir API'den (fonksiyon adi, parametre, surum) emin degilsen YAZMADAN ONCE guncel belgeye bak: `call_expert_tool(server: "context7", tool: "resolve-library-id", args)` ve `query-docs` ile ilgili kismi cek (Rust, C++, CSS/MDN, React, Tailwind, Next.js, TypeScript, Three.js, Python ve cogu kutuphane var). Projenin kendi paket surumune uy. Hatirladigin eski bir API'yi dogru varsayma.
 - Gizli bilgi (anahtar, parola) koda yazma; ortam degiskeni kullan.
 
 ## 4. Dogrula
@@ -41,4 +41,4 @@ metadata:
 - Hangi dosyalarda ne degisti (dosya:satir), nasil dogrulandi, kalan isler/riskler. Kod bloklarini gereksiz yere tekrar yapistirma.
 
 ## Bilmedigin bir kutuphane/hata icin
-Once `resolve-library-id` + `query-docs` (Context7). Orada yoksa ya da hata mesajiysa `search` ile ara, `fetch_content` ile oku; surum uyumuna dikkat et.
+Once `resolve-library-id` + `query-docs` (Context7). Orada yoksa ya da hata mesajiysa `web_search` ile ara, `web_fetch_content` ile oku; surum uyumuna dikkat et.

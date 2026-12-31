@@ -17,6 +17,12 @@ export function detectMediaKind(rawPath) {
   return { kind: "unknown", ext };
 }
 
+/** Yerel dosyayı türüne uygun uçtan verir: tablolar metin okuma ucundan, ikili medya akış ucundan. */
+export function localMediaUrl(rawPath, kind) {
+  const ep = kind === "table" ? "/api/file" : kind === "image" ? "/api/local-image" : "/api/local-media";
+  return `${ep}?path=${encodeURIComponent(rawPath)}`;
+}
+
 export function basenameOf(rawPath) {
   const clean = String(rawPath || "").split(/[?#]/)[0];
   const parts = clean.split(/[\\/]/);
@@ -33,7 +39,7 @@ export default function MediaViewerPage({ rawPath }) {
   })();
   const { kind, ext } = detectMediaKind(decoded);
   const fileName = basenameOf(decoded);
-  const mediaUrl = `/api/local-media?path=${encodeURIComponent(decoded)}`;
+  const mediaUrl = localMediaUrl(decoded, kind);
 
   return (
     <div className="w-screen h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col overflow-hidden">
@@ -60,6 +66,8 @@ export default function MediaViewerPage({ rawPath }) {
           <iframe
             src={mediaUrl}
             title={fileName}
+            sandbox="allow-same-origin"
+            referrerPolicy="no-referrer"
             className="flex-1 w-full border-0 bg-white"
           />
         </div>

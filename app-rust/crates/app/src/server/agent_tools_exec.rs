@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(test)]
 pub(super) fn execute_agent_tool(state: &AppState, name: &str, args: &Value) -> ToolExecResult {
     execute_agent_tool_impl(None, Some(state), None, name, args)
 }
@@ -24,7 +25,6 @@ fn execute_agent_tool_impl(
         None => return ToolExecResult::error_only("AppState eksik".to_string(), 0),
     };
     let started = std::time::Instant::now();
-    let name = minus_tools::canonical_tool_name(name);
     if name == "powershell" || name == "shell" {
         let cmd_str = args
             .get("command")
@@ -38,6 +38,9 @@ fn execute_agent_tool_impl(
         if let Err(reason) = guard::check_command(cmd_str) {
             return ToolExecResult::error_only(format!("Güvenlik engeli: {reason}"), started.elapsed().as_millis() as u64);
         }
+        if let Some(redirect_msg) = check_prefer_native_file_tool(cmd_str) {
+            return ToolExecResult::error_only(redirect_msg, started.elapsed().as_millis() as u64);
+        }
         if let Err(reason) = crate::v4::system::global_self_kill_guard()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -48,32 +51,16 @@ fn execute_agent_tool_impl(
         if let Err(reason) = state.supervisor.check_shell_command(cmd_str) {
             return ToolExecResult::error_only(format!("Güvenlik engeli: {reason}"), started.elapsed().as_millis() as u64);
         }
-        let cwd = args
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| state.paths.root.clone());
+        let cwd = match resolve_command_cwd(state, sid, args) {
+            Ok(p) => p,
+            Err(reason) => return ToolExecResult::error_only(reason, started.elapsed().as_millis() as u64),
+        };
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(60)
             .clamp(1, 60);
-        let full_cmd = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd_str}");
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full_cmd])
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        if let Some(s) = sid.filter(|v| !v.trim().is_empty()) {
-            cmd.env("MINUS_SESSION_ID", s);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
+        let mut cmd = super::shell_host::command(cmd_str, &cwd, sid);
         let started_ms = now_ms();
         return match cmd.spawn() {
             Ok(mut child) => {
@@ -82,38 +69,86 @@ fn execute_agent_tool_impl(
                 let shared_out = Arc::new(Mutex::new(String::new()));
                 let stdout_buf = Arc::new(Mutex::new(String::new()));
                 let stderr_buf = Arc::new(Mutex::new(String::new()));
+                let promoted = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let out_pipe = child.stdout.take();
                 let err_pipe = child.stderr.take();
                 let out_handle = out_pipe.map(|mut r| {
                     let s_all = shared_out.clone();
                     let s_out = stdout_buf.clone();
+                    let prom = promoted.clone();
                     std::thread::spawn(move || {
                         let mut buf = [0u8; 4096];
-                        while let Ok(n) = r.read(&mut buf) {
-                            if n == 0 { break; }
-                            let txt = String::from_utf8_lossy(&buf[..n]).to_string();
-                            bg_jobs::append_shared_output(&s_all, &txt);
-                            bg_jobs::append_shared_output(&s_out, &txt);
+                        let mut pending = Vec::new();
+                        loop {
+                            match r.read(&mut buf) {
+                                Ok(0) => {
+                                    let tail = decode_ps_utf8_streaming(&mut pending, &[], true);
+                                    if !tail.is_empty() {
+                                        bg_jobs::append_shared_output(&s_all, &tail);
+                                        if !prom.load(std::sync::atomic::Ordering::Relaxed) {
+                                            bg_jobs::append_shared_output(&s_out, &tail);
+                                        }
+                                    }
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let txt = decode_ps_utf8_streaming(&mut pending, &buf[..n], false);
+                                    if !txt.is_empty() {
+                                        bg_jobs::append_shared_output(&s_all, &txt);
+                                        if !prom.load(std::sync::atomic::Ordering::Relaxed) {
+                                            bg_jobs::append_shared_output(&s_out, &txt);
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
                         }
                     })
                 });
                 let err_handle = err_pipe.map(|mut r| {
                     let s_all = shared_out.clone();
                     let s_err = stderr_buf.clone();
+                    let prom = promoted.clone();
                     std::thread::spawn(move || {
                         let mut buf = [0u8; 4096];
+                        let mut pending = Vec::new();
                         let mut first = true;
-                        while let Ok(n) = r.read(&mut buf) {
-                            if n == 0 { break; }
-                            let raw = String::from_utf8_lossy(&buf[..n]);
-                            let cleaned = hooks::strip_ps_error_noise(&raw);
-                            if !cleaned.trim().is_empty() {
-                                if first {
-                                    bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
-                                    first = false;
+                        loop {
+                            match r.read(&mut buf) {
+                                Ok(0) => {
+                                    let raw = decode_ps_utf8_streaming(&mut pending, &[], true);
+                                    if !raw.is_empty() {
+                                        let cleaned = hooks::strip_ps_error_noise(&raw);
+                                        if !cleaned.trim().is_empty() {
+                                            if first {
+                                                bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
+                                            }
+                                            bg_jobs::append_shared_output(&s_all, &cleaned);
+                                            if !prom.load(std::sync::atomic::Ordering::Relaxed) {
+                                                bg_jobs::append_shared_output(&s_err, &cleaned);
+                                            }
+                                        }
+                                    }
+                                    break;
                                 }
-                                bg_jobs::append_shared_output(&s_all, &cleaned);
-                                bg_jobs::append_shared_output(&s_err, &cleaned);
+                                Ok(n) => {
+                                    let raw = decode_ps_utf8_streaming(&mut pending, &buf[..n], false);
+                                    if raw.is_empty() {
+                                        continue;
+                                    }
+                                    let cleaned = hooks::strip_ps_error_noise(&raw);
+                                    if !cleaned.trim().is_empty() {
+                                        if first {
+                                            bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
+                                            first = false;
+                                        }
+                                        bg_jobs::append_shared_output(&s_all, &cleaned);
+                                        if !prom.load(std::sync::atomic::Ordering::Relaxed) {
+                                            bg_jobs::append_shared_output(&s_err, &cleaned);
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
                             }
                         }
                     })
@@ -130,7 +165,8 @@ fn execute_agent_tool_impl(
                 }
 
                 if let Some(exit_code) = exited_code {
-                    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                    let _ = child.wait();
+                    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
                     while std::time::Instant::now() < drain_deadline {
                         let out_done = out_handle.as_ref().map(|h| h.is_finished()).unwrap_or(true);
                         let err_done = err_handle.as_ref().map(|h| h.is_finished()).unwrap_or(true);
@@ -144,7 +180,15 @@ fn execute_agent_tool_impl(
                     let duration_ms = started.elapsed().as_millis() as u64;
                     let stdout_raw = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
                     let stderr_raw = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
-                    let is_error = exit_code.unwrap_or(-1) != 0 || !stderr_raw.trim().is_empty();
+                    // Cargo/git/npm gibi araclar ilerleme satirlarini (Compiling, Doc-tests vb.)
+                    // stderr'e yazar ama exit_code 0 doner; yalnizca sifirdan farkli cikis kodu
+                    // veya PowerShell'in non-terminating hata imzalari gercek hata sayilir.
+                    // `2>&1` yerel stderr'i NativeCommandError'a sarar; o durumda karar çıkış kodunundur.
+                    let ps_non_terminating_err = !stderr_raw.contains("NativeCommandError")
+                        && (stderr_raw.contains("FullyQualifiedErrorId")
+                            || stderr_raw.contains("CategoryInfo")
+                            || stderr_raw.contains("ParserError"));
+                    let is_error = exit_code.unwrap_or(-1) != 0 || ps_non_terminating_err;
                     let mut combined = String::new();
                     if !stdout_raw.trim().is_empty() {
                         combined.push_str(&stdout_raw);
@@ -164,10 +208,14 @@ fn execute_agent_tool_impl(
                         exit_code,
                         is_error,
                         duration_ms,
-                        combined: trim_head_tail(&combined, 12000),
+                        // Tam metin dosyaya taşınıp modele bütçeli özet verilir (bkz. minus_agent::tool_output).
+                        combined: trim_head_tail(&combined, 400_000),
                         cached: false,
                     }
                 } else {
+                    promoted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     let (job_id, pid) = bg_jobs::promote_child_to_bg_job(
                         state_arc,
                         sid,
@@ -195,12 +243,11 @@ fn execute_agent_tool_impl(
     if let Some(res) = try_exec_fs_tool_with_sid(state, sid, name, args) {
         return ToolExecResult::from_text(res, started.elapsed().as_millis() as u64);
     }
-    let txt = execute_agent_tool_inner(state, name, args);
+    let txt = execute_agent_tool_inner(state, sid, name, args);
     ToolExecResult::from_text(txt, started.elapsed().as_millis() as u64)
 }
 
-pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Value) -> String {
-    let name = minus_tools::canonical_tool_name(name);
+pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name: &str, args: &Value) -> String {
     if let Some(res) = try_exec_bg_job_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_fs_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_memory_tool(state, name, args) { return res; }
@@ -212,55 +259,17 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if raw_url.is_empty() {
-                return "Hata: Geçerli bir http(s) URL veya yerel medya/3B/PDF dosya yolu gerekli.".to_string();
-            }
-            let target_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                raw_url.to_string()
-            } else {
-                let low = raw_url.to_ascii_lowercase();
-                if low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("data:") {
-                    return "Hata: Geçerli bir http:// veya https:// URL ya da desteklenen yerel medya dosyası gerekli.".to_string();
-                }
-                let cleaned = raw_url.strip_prefix("file:").map(|s| s.trim_start_matches('/')).unwrap_or(raw_url);
-                let ext = std::path::Path::new(cleaned)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_supported_media = matches!(
-                    ext.as_str(),
-                    "glb" | "gltf" | "fbx" | "obj" | "stl"
-                        | "wav" | "mp3" | "ogg" | "m4a" | "flac"
-                        | "mp4" | "webm" | "pdf" | "csv" | "json"
-                        | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
-                );
-                if !is_supported_media {
-                    return "Hata: Geçerli bir http:// veya https:// URL ya da desteklenen medya/3B/PDF dosyası gerekli.".to_string();
-                }
-                let mut encoded = String::with_capacity(cleaned.len() * 2);
-                for b in cleaned.as_bytes() {
-                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                        encoded.push(*b as char);
-                    } else {
-                        encoded.push_str(&format!("%{:02X}", b));
-                    }
-                }
-                format!("http://127.0.0.1:{}/?media_viewer={}", state.paths.web_port, encoded)
+            let active_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
+            let target_url = match validate_open_browser_target(raw_url, active_port, &state.paths.root) {
+                Ok(u) => u,
+                Err(e) => return e,
             };
             crate::v4::extras::record_live_browser_action("open_browser", &json!({ "url": target_url }));
             if crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(target_url.clone())) {
                 return format!("Canlı gömülü tarayıcıda açıldı: {target_url}");
             }
-            let mut cmd = Command::new("cmd.exe");
-            cmd.args(["/C", "start", "", &target_url]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            match cmd.spawn() {
-                Ok(_) => format!("Tarayıcıda açıldı: {target_url}"),
+            match open_url_without_shell(&target_url) {
+                Ok(()) => format!("Tarayıcıda açıldı: {target_url}"),
                 Err(e) => format!("Tarayıcı açma hatası: {e}"),
             }
         }
@@ -279,11 +288,17 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 if urls.is_empty() {
                     return "Hata: parallel_fetch için 'urls' dizisi gerekli.".to_string();
                 }
-                let http = state.http.clone();
-                let pages = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(crate::v4::extras::parallel_fetch_pages(&http, &urls))
+                let web_pol = minus_browser::WebAccessPolicy::for_public_web();
+                if let Some((u, err)) = urls.iter().find_map(|u| web_pol.check_url(u).err().map(|e| (u, e))) {
+                    return format!("Güvenlik engeli (parallel_fetch SSRF): '{u}' -> {err}");
+                }
+                let pages = run_async_from_sync(async move {
+                    crate::v4::extras::parallel_fetch_pages(&urls).await
                 });
+                let pages = match pages {
+                    Ok(pages) => pages,
+                    Err(e) => return format!("Error: parallel_fetch could not run: {e}"),
+                };
                 return truncate_utf8_chars(
                     &serde_json::to_string_pretty(&json!({ "ok": true, "pages": pages })).unwrap_or_default(),
                     12000,
@@ -309,33 +324,25 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                     } else {
                         None
                     };
+                    let mut rewritten_safe_local = false;
                     if let Some(local_path) = local_candidate {
-                        let pb = std::path::PathBuf::from(&local_path);
-                        let ext = pb
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let is_supported = matches!(
-                            ext.as_str(),
-                            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
-                                | "pdf" | "mp4" | "webm" | "wav" | "mp3" | "ogg" | "glb" | "gltf"
-                        );
-                        if is_supported && !is_protected_windows_path(&pb) && pb.is_file() {
-                            let encoded = percent_encoding::utf8_percent_encode(
-                                &local_path,
-                                percent_encoding::NON_ALPHANUMERIC,
-                            )
-                            .to_string();
-                            let viewer_url = format!(
-                                "http://127.0.0.1:{}/?media_viewer={}",
-                                state.paths.web_port, encoded
-                            );
-                            if let Some(obj) = t_args.as_object_mut() {
-                                obj.insert("url".to_string(), json!(viewer_url));
+                        let port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
+                        match validate_open_browser_target(&local_path, port, &state.paths.root) {
+                            Ok(viewer_url) => {
+                                if let Some(obj) = t_args.as_object_mut() {
+                                    obj.insert("url".to_string(), json!(viewer_url));
+                                }
+                                rewritten_safe_local = true;
+                            }
+                            Err(err) => {
+                                return format!("Güvenlik engeli ({tool}): {err}");
                             }
                         }
                     }
+                    if !rewritten_safe_local
+                        && let Err(err) = chat::tool_runner::validate_agent_browser_url(trimmed) {
+                            return format!("Güvenlik engeli ({tool}): {err}");
+                        }
                 }
             call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, tool, &t_args)
         }
@@ -363,9 +370,9 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 .filter(|s| !s.is_empty())
                 .map(|s| {
                     let p = std::path::PathBuf::from(s);
-                    if p.is_absolute() { p } else { state.paths.root.join(p) }
+                    if p.is_absolute() { p } else { session_workspace(state, sid).join(p) }
                 })
-                .unwrap_or_else(|| state.paths.root.clone());
+                .unwrap_or_else(|| session_workspace(state, sid));
             if is_protected_windows_path(&target) {
                 return "Güvenlik engeli: Korumalı sistem veya sır dizini analiz edilemez.".to_string();
             }
@@ -382,7 +389,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 .filter(|s| !s.is_empty())
                 .map(|s| {
                     let p = std::path::PathBuf::from(s);
-                    if p.is_absolute() { p } else { state.paths.root.join(p) }
+                    if p.is_absolute() { p } else { session_workspace(state, sid).join(p) }
                 });
             if let Some(ref t) = target
                 && is_protected_windows_path(t)
@@ -390,21 +397,16 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 return "Güvenlik engeli: Korumalı sistem veya sır yolunda AST araması yapılamaz.".to_string();
             }
             let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
-            match minus_tools::project_intel::run_ast_grep(
-                &state.paths.root,
-                pat,
-                lang,
-                target.as_deref(),
-                lim,
-            ) {
+            let target = target.unwrap_or_else(|| session_workspace(state, sid));
+            match minus_tools::project_intel::run_ast_grep(&state.paths.root, pat, lang, &target, lim, &is_protected_windows_path) {
                 Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
                 Err(e) => format!("AST arama hatası: {e}"),
             }
         }
         "create_skill" => {
-            let raw_name = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let desc = args.get("description").or_else(|| args.get("aciklama")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let body = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
             let slug: String = minus_memory::normalize_tr_lower(raw_name)
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
@@ -414,7 +416,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 .take(64)
                 .collect();
             if slug.is_empty() || !minus_memory::is_valid_skill_name(&slug) || body.is_empty() {
-                return "Hata: beceri_olustur için geçerli 'ad' ve 'icerik' gerekli.".to_string();
+                return "Hata: create_skill için geçerli name ve content gerekli.".to_string();
             }
             let dir = state.paths.skills_dir.join(&slug);
             let md_path = dir.join("SKILL.md");
@@ -488,12 +490,14 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
                 Err(e) => format!("Beceri yazma hatası: {e}"),
             }
         }
-        "screen_config" => {
-            "Disabled: Legacy screen tool is deprecated. Use desktop_control (Terminator MCP) for all Windows desktop and UI automation.".to_string()
+        "find_tool" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if query.is_empty() {
+                return "Hata: query gerekli (yapmak istediğin işi birkaç sözcükle yaz).".to_string();
+            }
+            tool_catalog::find_tool(&state.paths.arac_index_db, &state.paths.root, &load_mcps(state), query)
         }
         other => match dispatch_builtin_tool(
-            &state.paths.root,
-            &state.paths.arac_index_db,
             &state.paths.skills_dir,
             other,
             args,
@@ -501,6 +505,271 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, name: &str, args: &Valu
             Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
             Err(e) => format!("Araç hatası ({other}): {e}"),
         },
+    }
+}
+
+pub(crate) fn check_prefer_native_file_tool(cmd_str: &str) -> Option<String> {
+    const LEGIT_SHELL_HEADS: &[&str] = &[
+        "cargo", "rustc", "rustup", "npm", "npx", "node", "pnpm", "yarn", "git",
+        "python", "python3", "py", "pip", "pytest", "cmake", "msbuild", "dotnet",
+        "docker", "kubectl", "netstat", "tasklist", "taskkill", "get-process",
+        "stop-process", "start-process", "copy-item", "move-item", "remove-item",
+        "new-item", "rename-item", "compress-archive", "expand-archive",
+        "invoke-webrequest", "invoke-restmethod", "curl", "curl.exe", "sqlite3",
+        "winget", "choco", "reg", "sc.exe", "wmic", "systeminfo", "whoami",
+        "hostname", "ipconfig", "ping", "test-netconnection", "mkdir", "rmdir", "del",
+        "copy", "move", "ren", "measure-object", "group-object", "get-filehash", "get-acl",
+    ];
+
+    // Ortam değişkeni, kayıt defteri ve sertifika sürücülerinin yerel araç karşılığı yoktur.
+    let low = cmd_str.to_ascii_lowercase();
+    if ["env:", "hklm:", "hkcu:", "cert:", "registry::"].iter().any(|d| low.contains(d)) && !low.contains("$env:") {
+        return None;
+    }
+
+    let mut heads: Vec<String> = Vec::new();
+    for seg in cmd_str.split([';', '|', '\n', '\r']) {
+        let mut s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // `$m = Select-String ...` veya `$f = ...` atamalarında sağ taraftaki komutu çıkar
+        if s.starts_with('$')
+            && let Some(eq_pos) = s.find('=') {
+                let rhs = s[eq_pos + 1..].trim_start();
+                if rhs.starts_with('"') || rhs.starts_with('\'') || rhs.starts_with('@') {
+                    continue;
+                }
+                s = rhs;
+            }
+        let s = s.trim_start_matches(['(', '&', '.', ' ']);
+        let head = s
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\''))
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !head.is_empty() {
+            heads.push(head);
+        }
+    }
+
+    if heads.iter().any(|h| LEGIT_SHELL_HEADS.contains(&h.as_str())) {
+        return None;
+    }
+
+    if heads.iter().any(|h| matches!(h.as_str(), "select-string" | "sls" | "grep")) {
+        return Some(
+            "ENGEL: Dosya içi arama için powershell (Select-String/grep) yasaktır. Bunun yerine doğrudan search_files aracını kullan (birden fazla aramayı tek turda paralel çağırabilirsin)."
+                .to_string(),
+        );
+    }
+    if heads.iter().any(|h| matches!(h.as_str(), "get-content" | "gc" | "cat" | "type")) {
+        return Some(
+            "ENGEL: Dosya okumak için powershell (Get-Content/cat) yasaktır. Bunun yerine doğrudan read_file aracını kullan (start_line/end_line ile satır aralığı verebilir, birden fazla dosyayı tek turda paralel okuyabilirsin)."
+                .to_string(),
+        );
+    }
+    if heads.iter().any(|h| matches!(h.as_str(), "get-childitem" | "gci" | "ls" | "dir")) {
+        return Some(
+            "ENGEL: Dizin listelemek için powershell (Get-ChildItem/ls/dir) yasaktır. Ada göre dosya bulmak için find_files (ör. pattern: \"*.rs\"), klasör içeriği için list_directory kullan."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Komutun çalışacağı klasör: `cwd` verilmemişse sohbetin kendi klasörü, göreliyse ona göre.
+/// Sohbetin klasörü ilk kullanımda oluşturulur; başka bir klasör yoksa açık hata döner.
+pub(super) fn resolve_command_cwd(state: &AppState, sid: Option<&str>, args: &Value) -> Result<PathBuf, String> {
+    let ws = session_workspace(state, sid);
+    let cwd = match args.get("cwd").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => ws.join(c),
+        None => ws,
+    };
+    validate_ps_cwd(&cwd)?;
+    if !cwd.is_dir() {
+        let own = sid.and_then(|s| session_sandbox_dir(&state.paths.root, s)).is_some_and(|sb| cwd.starts_with(sb));
+        if !own || fs::create_dir_all(&cwd).is_err() {
+            return Err(format!("Error: cwd does not exist: {}", cwd.display()));
+        }
+    }
+    Ok(cwd)
+}
+
+pub(crate) fn validate_ps_cwd(cwd: &Path) -> Result<(), String> {
+    if is_protected_windows_path(cwd) {
+        return Err("Güvenlik engeli: korumalı/hassas dizinde PowerShell çalıştırılamaz.".to_string());
+    }
+    Ok(())
+}
+
+fn decode_ps_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8], eof: bool) -> String {
+    pending.extend_from_slice(chunk);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(s) = std::str::from_utf8(&pending[..valid_up_to]) {
+                        out.push_str(s);
+                    }
+                    pending.drain(..valid_up_to);
+                }
+                if let Some(err_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    pending.drain(..err_len);
+                } else {
+                    if eof && !pending.is_empty() {
+                        out.push('\u{FFFD}');
+                        pending.clear();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_async_from_sync<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
+    }
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(rt.block_on(fut))
+    })
+    .join()
+    .unwrap_or_else(|_| Err("background thread stopped unexpectedly".to_string()))
+}
+
+pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspace_root: &Path) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Hata: Geçerli bir http(s) URL veya yerel medya/3B/PDF dosya yolu gerekli.".to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        if trimmed.chars().any(|c| matches!(c, '"' | '<' | '>' | '|' | '`' | ' ' | '\t')) {
+            return Err("Güvenlik engeli: URL geçersiz/tehlikeli karakter içeriyor.".to_string());
+        }
+        let safe = crate::server::chat::tool_runner::validate_agent_browser_url(trimmed)?;
+        minus_browser::WebAccessPolicy::for_public_web().check_url(&safe)?;
+        return Ok(safe);
+    }
+    if low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("data:") {
+        return Err("Hata: Tehlikeli URL şeması engellendi.".to_string());
+    }
+    let cleaned = trimmed
+        .strip_prefix("file:")
+        .map(|s| s.trim_start_matches('/'))
+        .unwrap_or(trimmed);
+    let raw_pb = std::path::PathBuf::from(cleaned);
+    let pb = if raw_pb.is_absolute() {
+        raw_pb
+    } else {
+        workspace_root.join(raw_pb)
+    };
+    if is_protected_windows_path(&pb) {
+        return Err("Güvenlik engeli: Korumalı sistem veya sır dosyası tarayıcıda açılamaz.".to_string());
+    }
+    let ext = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_supported_media = matches!(
+        ext.as_str(),
+        "glb" | "gltf" | "fbx" | "obj" | "stl"
+            | "wav" | "mp3" | "ogg" | "m4a" | "flac"
+            | "mp4" | "webm" | "pdf" | "csv" | "json"
+            | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
+    );
+    if !is_supported_media {
+        return Err("Hata: Geçerli bir http:// veya https:// URL ya da desteklenen bir yerel medya/3B/PDF dosyası gerekli.".to_string());
+    }
+    let meta = fs::symlink_metadata(&pb)
+        .map_err(|_| "Hata: Yerel medya dosyası bulunamadı.".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Güvenlik engeli: Sembolik bağ veya dizin tarayıcıda açılamaz.".to_string());
+    }
+    let canon_root = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("Çalışma alanı kökü çözülemedi: {e}"))?;
+    let canon_file = fs::canonicalize(&pb)
+        .map_err(|e| format!("Dosya yolu çözülemedi: {e}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("Güvenlik engeli: Çalışma alanı dışındaki yerel dosya tarayıcıda açılamaz.".to_string());
+    }
+    let canon_str = canon_file.to_string_lossy();
+    let clean_for_url = canon_str.strip_prefix("\\\\?\\").unwrap_or(&canon_str);
+    let mut encoded = String::with_capacity(clean_for_url.len() * 2);
+    for b in clean_for_url.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    Ok(format!("http://127.0.0.1:{web_port}/?media_viewer={encoded}"))
+}
+
+fn open_url_without_shell(target_url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(target_url).encode_wide().chain(Some(0)).collect();
+        // SAFETY: Geçerli null-sonlandırılmış UTF-16 işaretçileri ShellExecuteW'ye aktarılır;
+        // cmd.exe kabuk yorumlaması yapılmaz.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("ShellExecuteW başarısız (kod: {rc})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(target_url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -558,6 +827,81 @@ mod create_skill_module13_tests {
         assert_eq!(v2["version"], json!("3.1"), "Frontmatter sürümü doğru raporlanmalı");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn open_browser_target_blocks_ssrf_protected_paths_and_dangerous_schemes() {
+        let root = std::env::temp_dir().join(format!("minus_open_br_root_{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("minus_open_br_out_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ok_pdf = root.join("rapor.pdf");
+        let out_pdf = outside.join("disari.pdf");
+        fs::write(&ok_pdf, b"%PDF-1.4").unwrap();
+        fs::write(&out_pdf, b"%PDF-1.4").unwrap();
+
+        assert!(validate_open_browser_target("", 8765, &root).is_err());
+        assert!(validate_open_browser_target("javascript:alert(1)", 8765, &root).is_err());
+        assert!(validate_open_browser_target("http://127.0.0.1:8765/api/status", 8765, &root).is_err());
+        assert!(validate_open_browser_target("http://169.254.169.254/latest/meta-data", 8765, &root).is_err());
+        assert!(validate_open_browser_target("http://10.0.0.1/", 8765, &root).is_err());
+        assert!(validate_open_browser_target("https://example.com/\"&calc", 8765, &root).is_err());
+        assert!(validate_open_browser_target("https://example.com/a|b", 8765, &root).is_err());
+        assert!(validate_open_browser_target(r"C:\Windows\System32\calc.exe", 8765, &root).is_err());
+        assert!(validate_open_browser_target(r"C:\Users\serve\Minus\data\auth.json", 8765, &root).is_err());
+        assert!(validate_open_browser_target(&out_pdf.to_string_lossy(), 8765, &root).is_err(), "Workspace dışı PDF engellenmeli");
+        assert!(validate_open_browser_target(&ok_pdf.to_string_lossy(), 8765, &root).is_ok(), "Workspace içi PDF izinli olmalı");
+        assert!(validate_open_browser_target("https://example.com/?a=1&b=2", 8765, &root).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ps_cwd_utf8_streaming_and_current_thread_runtime_helper() {
+        assert!(validate_ps_cwd(Path::new(r"C:\Windows\System32")).is_err());
+        let ok_dir = std::env::temp_dir();
+        assert!(validate_ps_cwd(&ok_dir).is_ok());
+
+        let s = "Türkçe şğüöçı çıktı";
+        let mut pending = Vec::new();
+        let mut out = String::new();
+        for ch in s.as_bytes().chunks(3) {
+            out.push_str(&decode_ps_utf8_streaming(&mut pending, ch, false));
+        }
+        out.push_str(&decode_ps_utf8_streaming(&mut pending, &[], true));
+        assert_eq!(out, s);
+
+        // Must not panic even when called from a current_thread runtime
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let val = rt.block_on(async { run_async_from_sync(async { 42usize }) });
+        assert_eq!(val, Ok(42));
+    }
+
+    #[test]
+    fn prefer_native_file_tool_blocks_file_cmdlets_and_allows_real_shell_pipelines() {
+        assert!(check_prefer_native_file_tool(r#"Get-Content "app-rust\crates\app\src\server\status.rs""#).is_some());
+        assert!(check_prefer_native_file_tool(r#"Select-String -Path "app-rust\crates\app\src\server" -Pattern "foo""#).is_some());
+        assert!(check_prefer_native_file_tool(r#"$f="$env:TEMP\minus\denetim_raporu.txt"; Get-Content $f | Select-Object -First 20"#).is_some());
+        assert!(check_prefer_native_file_tool(r#"$f="a.txt"; $m=Select-String -Path $f -Pattern "x""#).is_some());
+        assert!(check_prefer_native_file_tool(r#"Get-ChildItem app-rust\crates"#).is_some());
+        assert!(check_prefer_native_file_tool(r#"cat src\main.rs"#).is_some());
+        assert!(check_prefer_native_file_tool(r#"grep -n "foo" src\main.rs"#).is_some());
+
+        // Gerçek derleme/test/git/sistem komutları izinli kalmalı
+        assert!(check_prefer_native_file_tool(r#"cargo test 2>&1 | Select-String "FAILED""#).is_none());
+        assert!(check_prefer_native_file_tool(r#"git status"#).is_none());
+        assert!(check_prefer_native_file_tool(r#"Write-Output 'CORE_PS_OK_İÖÜ'"#).is_none());
+        assert!(check_prefer_native_file_tool(r#"netstat -ano | Select-String "LISTENING""#).is_none());
+        assert!(check_prefer_native_file_tool(r#"npm run build"#).is_none());
+        assert!(check_prefer_native_file_tool("Get-ChildItem Env:").is_none());
+        assert!(check_prefer_native_file_tool("Get-ChildItem src -Recurse | Measure-Object -Sum Length").is_none());
+        assert!(check_prefer_native_file_tool("Write-Output 'x'; Get-Content a.txt").is_some());
     }
 }
 

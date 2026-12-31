@@ -26,6 +26,13 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
         return true;
     }
 
+    let raw_low = raw.to_ascii_lowercase();
+    if raw_low == "\\etc\\shadow"
+        || raw_low.starts_with("\\etc\\shadow\\")
+        || raw_low.starts_with("\\proc\\")
+    {
+        return true;
+    }
     // Symlink / NTFS directory junction kaçışını yakalamak için mevcut en derin atayı kanonikleştir.
     let mut check_path = path.to_path_buf();
     let mut probe = path;
@@ -82,17 +89,78 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
             return true;
         }
     }
-    // Minus kimlik doğrulama ve bulut API anahtarı dosyalarını ajan/medya erişiminden koru
+    // Minus kimlik doğrulama, bulut anahtarı, DB ve evrensel sır dosyalarını ajan/medya erişiminden koru
     // (Win32 sonda nokta/boşluk normalizasyonu bypass'ına karşı trim_end_matches uygulanır)
+    if stripped == "/etc/shadow"
+        || stripped.starts_with("/etc/shadow")
+        || stripped.starts_with("/proc/")
+        || stripped.starts_with("\\etc\\shadow")
+        || stripped.starts_with("\\proc\\")
+    {
+        return true;
+    }
+    // Herhangi bir yol segmentinde Windows ayrılmış aygıt adlarını (CON, PRN, AUX, NUL, COM1..9, LPT1..9) engelle
+    for seg in stripped.split('\\') {
+        let seg_trim = seg.trim_end_matches(['.', ' ']);
+        if seg_trim.is_empty() {
+            continue;
+        }
+        let stem = seg_trim.split('.').next().unwrap_or("");
+        if matches!(
+            stem,
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        ) {
+            return true;
+        }
+    }
     let file_name = norm
         .file_name()
         .and_then(|n| n.to_str())
         .map(|n| n.trim_end_matches(['.', ' ']).to_ascii_lowercase())
         .unwrap_or_default();
-    matches!(
-        file_name.as_str(),
-        "auth.json" | "cloud-providers.json" | "embed-config.json"
-    ) && stripped.contains("\\data\\")
+
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".kdbx")
+        || matches!(
+            file_name.as_str(),
+            ".npmrc"
+                | ".netrc"
+                | ".git-credentials"
+                | "id_rsa"
+                | "id_ed25519"
+                | "auth.json"
+                | "cloud-providers.json"
+                | "embed-config.json"
+                | "minus-memory.db"
+                | "web-session.db"
+                | "session.db"
+        )
 }
 
 pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
@@ -110,6 +178,7 @@ pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
 }
 
 fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -118,14 +187,15 @@ fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, content)?;
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
     if let Err(err) = fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() && fs::remove_file(path).is_ok() && fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-        }
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -137,16 +207,69 @@ fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_wri
     if target.is_absolute() {
         return target;
     }
-    let has_dir_sep = p_str.contains('/') || p_str.contains('\\');
-    if !has_dir_sep
-        && let Some(sb_dir) = sid.and_then(|s| session_sandbox_dir(&state.paths.root, s)) {
-            let cat = sandbox_category_for_file(p_str);
-            let sb_path = sb_dir.join(cat).join(p_str);
-            if is_write || sb_path.exists() {
-                return sb_path;
+    let in_ws = session_workspace(state, sid).join(&target);
+    // Yalnızca adı verilen yeni dosya türüne göre alt klasöre konur; kökte zaten varsa yerinde kalır.
+    if !in_ws.exists()
+        && !p_str.contains(['/', '\\'])
+        && let Some(sb) = sid.and_then(|s| session_sandbox_dir(&state.paths.root, s))
+    {
+        let sorted = sb.join(sandbox_category_for_file(p_str)).join(p_str);
+        if is_write || sorted.exists() {
+            return sorted;
+        }
+    }
+    in_ws
+}
+
+/// Dosya yolunu normalize eder ve yalnızca korumalı sistem/sır/ayrılmış aygıt yollarını engeller.
+/// PC genelinde tüm normal klasörlere (okuma, yazma, düzenleme, arama, listeleme) izin verir.
+/// Yolu `\\?\` öneki olmadan gösterir.
+fn shown(p: &Path) -> String {
+    minus_tools::search::display_path(p, Path::new(""))
+}
+
+fn resolve_and_confine_fs_path(
+    state: &AppState,
+    sid: Option<&str>,
+    p_str: &str,
+    is_write: bool,
+) -> Result<PathBuf, String> {
+    let candidate = resolve_fs_tool_path(state, sid, p_str, is_write);
+    if is_protected_windows_path(&candidate) {
+        return Err("Güvenlik engeli: Korumalı sistem, sır veya ayrılmış aygıt yoluna erişilemez.".to_string());
+    }
+    let mut probe = candidate.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if p != probe => probe = p,
+            _ => break,
+        }
+    }
+    let resolved = if probe.exists() {
+        let canon_ancestor = fs::canonicalize(probe)
+            .map_err(|e| format!("Yol doğrulanamadı ({}): {e}", candidate.display()))?;
+        let rel_tail = candidate.strip_prefix(probe).unwrap_or_else(|_| Path::new(""));
+        let mut out = canon_ancestor;
+        for comp in rel_tail.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::Normal(c) => out.push(c),
+                _ => {
+                    return Err("Güvenlik engeli: Geçersiz yol bileşeni.".to_string());
+                }
             }
         }
-    state.paths.root.join(target)
+        out
+    } else {
+        candidate
+    };
+    if is_protected_windows_path(&resolved) {
+        return Err("Güvenlik engeli: Korumalı sistem, sır veya ayrılmış aygıt yoluna erişilemez.".to_string());
+    }
+    Ok(resolved)
 }
 
 pub(super) fn try_exec_fs_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
@@ -160,14 +283,25 @@ pub(super) fn try_exec_fs_tool_with_sid(
     args: &Value,
 ) -> Option<String> {
     let out = match name {
-        "dosya_oku" | "read_file" => {
+        "read_file" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
             }
-            let abs = resolve_fs_tool_path(state, sid, p_str, false);
-            if is_protected_windows_path(&abs) {
-                return Some("Güvenlik engeli: Korumalı sistem veya sır dosyasından okuma yapılamaz.".to_string());
+            let raw_candidate = resolve_fs_tool_path(state, sid, p_str, false);
+            if let Ok(sym_meta) = fs::symlink_metadata(&raw_candidate)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
+            }
+            let abs = match resolve_and_confine_fs_path(state, sid, p_str, false) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
+            };
+            if let Ok(sym_meta) = fs::symlink_metadata(&abs)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
             }
             let ext_lower = abs
                 .extension()
@@ -177,70 +311,110 @@ pub(super) fn try_exec_fs_tool_with_sid(
             if matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
                 return Some(match fs::metadata(&abs) {
                     Ok(meta) => {
-                        let ps = abs.display().to_string();
+                        let ps = shown(&abs).to_string();
                         format!(
                             "Görsel dosyası yüklendi ({} bayt): {ps}\n\n![Görsel]({ps})",
                             meta.len()
                         )
                     }
-                    Err(e) => format!("Görsel okuma hatası ({}): {e}", abs.display()),
+                    Err(e) => format!("Görsel okuma hatası ({}): {e}", shown(&abs)),
                 });
+            }
+            if ext_lower == "pdf" {
+                let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                return Some(read_pdf_text_with_slice(&abs, start_opt, end_opt));
             }
             const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
             if let Ok(meta) = fs::metadata(&abs)
                 && meta.len() > MAX_FS_READ_BYTES {
                     return Some(format!(
-                        "Hata: Dosya çok büyük ({:.1} MB > 16 MB sınırı): {}. Belirli bir bölüm için `search_files` veya `powershell` (Get-Content -TotalCount) kullanın.",
+                        "Hata: Dosya çok büyük ({:.1} MB > 16 MB sınırı): {}. Belirli bir bölüm için `search_files` veya `read_file` (start_line/end_line) kullanın.",
                         (meta.len() as f64) / (1024.0 * 1024.0),
-                        abs.display()
+                        shown(&abs)
                     ));
                 }
-            match fs::read_to_string(&abs) {
-                Ok(txt) => {
-                    const MAX_READ_CHARS: usize = 64_000;
-                    let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    let total_lines = txt.lines().count();
-                    let total_chars = txt.chars().count();
-                    if start_opt.is_some() || end_opt.is_some() {
-                        let lines: Vec<&str> = txt.lines().collect();
-                        if total_lines == 0 {
-                            return Some("[Satır 0..0 / Toplam 0]\n(boş dosya)".to_string());
-                        }
-                        let s = start_opt.unwrap_or(1).max(1).min(total_lines);
-                        let e = end_opt.unwrap_or(total_lines).max(s).min(total_lines);
-                        let mut out = format!("[Satır {s}..{e} / Toplam {total_lines}]\n");
-                        for (offset, line) in lines[(s - 1)..e].iter().enumerate() {
-                            out.push_str(&format!("{}: {}\n", s + offset, line));
-                        }
-                        if out.chars().count() > MAX_READ_CHARS {
-                            let head = truncate_utf8_chars(&out, MAX_READ_CHARS);
-                            let shown_lines = head.lines().count().saturating_sub(1);
-                            format!(
-                                "{head}\n\n[KESİLDİ: 64.000 karakter sınırına ulaşıldı (yaklaşık satır {s}..{} gösterildi, toplam {total_lines} satır / {total_chars} karakter). Devamını okumak için dosya_oku aracını start_line={} ve end_line={} ile çağır.]",
-                                s + shown_lines.saturating_sub(1),
-                                s + shown_lines,
-                                (s + shown_lines + 399).min(total_lines)
-                            )
-                        } else {
-                            out
-                        }
-                    } else if total_chars > MAX_READ_CHARS {
-                        let head = truncate_utf8_chars(&txt, MAX_READ_CHARS);
-                        let shown_lines = head.lines().count();
-                        format!(
-                            "{head}\n\n[KESİLDİ: Dosya büyük olduğu için ilk 64.000 karakter (~{shown_lines} satır) gösterildi. Toplam {total_lines} satır / {total_chars} karakter var. Kalanını okumak için dosya_oku aracını start_line={} ve end_line={} parametreleriyle kullan.]",
-                            shown_lines + 1,
-                            (shown_lines + 400).min(total_lines.max(shown_lines + 1))
-                        )
-                    } else {
-                        txt
-                    }
+            let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+            const MAX_READ_CHARS: usize = 64_000;
+            let txt = match fs::read(&abs) {
+                Ok(bytes) => match decode_text_bytes(&bytes) {
+                    Some(s) => s,
+                    None => return Some(format!("Hata: İkili (binary) dosya metin olarak okunamaz: {}", shown(&abs))),
+                },
+                Err(e) => return Some(format!("Okuma hatası ({}): {e}", shown(&abs))),
+            };
+            if start_opt.is_some() || end_opt.is_some() {
+                let req_s = start_opt.unwrap_or(1).max(1);
+                let req_e = end_opt.unwrap_or(usize::MAX).max(req_s);
+                let all_lines: Vec<&str> = txt.lines().collect();
+                let total_lines = all_lines.len();
+                let total_chars = txt.chars().count();
+                if total_lines == 0 {
+                    return Some("[Satır 0..0 / Toplam 0]\n(boş dosya)".to_string());
                 }
-                Err(e) => format!("Okuma hatası ({}): {e}", abs.display()),
+                if req_s > total_lines {
+                    return Some(format!(
+                        "[Satır {req_s}..{req_s} / Toplam {total_lines}]\n(istenen başlangıç satırı dosya sonunu aşıyor)"
+                    ));
+                }
+                let actual_e = req_e.min(total_lines);
+                let header = format!("[Satır {req_s}..{actual_e} / Toplam {total_lines}]\n");
+                let mut out = header;
+                let mut out_chars = out.chars().count();
+                let mut shown_lines: usize = 0;
+                let mut truncated = false;
+                for (offset, text) in all_lines[req_s - 1..actual_e].iter().enumerate() {
+                    let ln = req_s + offset;
+                    let formatted = format!("{ln}: {text}\n");
+                    let fc = formatted.chars().count();
+                    if out_chars + fc > MAX_READ_CHARS {
+                        if shown_lines == 0 {
+                            let avail = MAX_READ_CHARS.saturating_sub(out_chars);
+                            out.push_str(&truncate_utf8_chars(&formatted, avail));
+                            shown_lines = 1;
+                        }
+                        truncated = true;
+                        break;
+                    }
+                    out.push_str(&formatted);
+                    out_chars += fc;
+                    shown_lines += 1;
+                }
+                if truncated {
+                    let last_shown = req_s + shown_lines.saturating_sub(1);
+                    let next_s = (last_shown + 1).min(total_lines);
+                    let next_e = (next_s + 399).min(total_lines);
+                    format!(
+                        "{out}\n[KESİLDİ: 64.000 karakter sınırına ulaşıldı (satır {req_s}..{last_shown} gösterildi, toplam {total_lines} satır / {total_chars} karakter). Devamını okumak için read_file aracını start_line={next_s} ve end_line={next_e} ile çağır.]"
+                    )
+                } else {
+                    out
+                }
+            } else {
+                let total_lines = txt.lines().count();
+                let total_chars = txt.chars().count();
+                if total_chars > MAX_READ_CHARS {
+                    let raw_head = truncate_utf8_chars(&txt, MAX_READ_CHARS);
+                    let (head, shown_lines) = match raw_head.rfind('\n') {
+                        Some(nl) => {
+                            let clean_head = &raw_head[..nl];
+                            let cnt = clean_head.split('\n').count();
+                            (clean_head, cnt)
+                        }
+                        None => (raw_head.as_str(), 1),
+                    };
+                    let next_s = (shown_lines + 1).min(total_lines.max(1));
+                    let next_e = (next_s + 399).min(total_lines.max(next_s));
+                    format!(
+                        "{head}\n\n[KESİLDİ: Dosya büyük olduğu için ilk {shown_lines} tam satır (≤ 64.000 karakter) gösterildi. Toplam {total_lines} satır / {total_chars} karakter var. Kalanını okumak için read_file aracını start_line={next_s} ve end_line={next_e} parametreleriyle kullan.]"
+                    )
+                } else {
+                    txt
+                }
             }
         }
-        "dosya_duzenle" | "edit_file" => {
+        "edit_file" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
             let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
@@ -251,10 +425,16 @@ pub(super) fn try_exec_fs_tool_with_sid(
             if old_text.is_empty() {
                 return Some("Hata: old_text boş".to_string());
             }
-            let abs = resolve_fs_tool_path(state, sid, p_str, false);
-            if is_protected_windows_path(&abs) {
-                return Some("Güvenlik engeli: Korumalı sistem veya sır dosyası düzenlenemez.".to_string());
+            let raw_candidate = resolve_fs_tool_path(state, sid, p_str, false);
+            if let Ok(sym_meta) = fs::symlink_metadata(&raw_candidate)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) düzenlenemez.".to_string());
             }
+            let abs = match resolve_and_confine_fs_path(state, sid, p_str, false) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
+            };
             if let Ok(sym_meta) = fs::symlink_metadata(&abs)
                 && sym_meta.file_type().is_symlink()
             {
@@ -266,233 +446,258 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     return Some(format!(
                         "Hata: Düzenlenecek dosya çok büyük ({:.1} MB > 16 MB sınırı): {}",
                         (meta.len() as f64) / (1024.0 * 1024.0),
-                        abs.display()
+                        shown(&abs)
                     ));
                 }
-            let existing = match fs::read_to_string(&abs) {
-                Ok(txt) => txt,
-                Err(e) => return Some(format!("Okuma hatası ({}): {e}", abs.display())),
+            let bytes = match fs::read(&abs) {
+                Ok(b) => b,
+                Err(e) => return Some(format!("Okuma hatası ({}): {e}", shown(&abs))),
             };
-            let count = existing.matches(old_text).count();
+            let Some((existing, encoding)) = TextEncoding::decode(&bytes) else {
+                return Some(format!("Hata: Metin dosyası değil, düzenlenemez: {}", shown(&abs)));
+            };
+            let (mut match_spans, mut match_mode) = find_edit_spans(&existing, old_text);
+            // Model read_file çıktısındaki "12: " satır numaralarını da kopyaladıysa onları atıp yeniden dene.
+            let unnumbered = if match_spans.is_empty() { strip_line_numbers(old_text) } else { None };
+            let unnumbered_new;
+            let (old_text, new_text) = match &unnumbered {
+                Some(clean) => {
+                    (match_spans, match_mode) = find_edit_spans(&existing, clean);
+                    unnumbered_new = strip_line_numbers(new_text).unwrap_or_else(|| new_text.to_string());
+                    (clean.as_str(), unnumbered_new.as_str())
+                }
+                None => (old_text, new_text),
+            };
+            let count = match_spans.len();
             if count == 0 {
-                return Some(format!("Hata: old_text dosyada bulunamadı ({}).", abs.display()));
+                let diag = build_edit_not_found_diagnostic(&existing, old_text, &abs);
+                return Some(diag);
             }
             if count > 1 && !replace_all {
+                let line_nums: Vec<String> = match_spans
+                    .iter()
+                    .take(8)
+                    .map(|&(pos, _)| (existing[..pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
+                    .collect();
                 return Some(format!(
-                    "Hata: old_text dosyada {count} kez geçti; daha fazla bağlam ver veya replace_all: true kullan."
+                    "Hata: old_text dosyada {count} kez geçti (Satır: {}); daha fazla çevre satırı (bağlam) ver veya replace_all: true kullan.",
+                    line_nums.join(", ")
                 ));
             }
-            let start_line = existing
-                .find(old_text)
-                .map(|pos| existing[..pos].bytes().filter(|&b| b == b'\n').count() + 1)
-                .unwrap_or(1);
-            let old_line_cnt = old_text.lines().count().max(1);
-            let new_line_cnt = new_text.lines().count().max(1);
-            let end_line = start_line + new_line_cnt.saturating_sub(1);
-            if let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs) {
-                eprintln!("[tools_fs] edit_file snapshot hatası ({}): {e}", abs.display());
-            }
-            let (updated, replaced_count) = if replace_all {
-                (existing.replace(old_text, new_text), count)
+            let file_uses_crlf = existing.contains("\r\n");
+            let effective_new_text = if match_mode == EditMatchMode::Exact {
+                new_text.to_string()
             } else {
-                (existing.replacen(old_text, new_text, 1), 1)
+                normalize_eol_for_file(new_text, file_uses_crlf)
             };
-            match atomic_write_text(&abs, &updated) {
+            let old_line_cnt = old_text.lines().count().max(1);
+            let new_line_cnt = effective_new_text.lines().count().max(1);
+            let old_nl_delta = effective_new_text.bytes().filter(|&b| b == b'\n').count() as isize
+                - old_text.bytes().filter(|&b| b == b'\n').count() as isize;
+            let affected_spans: &[(usize, usize)] = if replace_all {
+                &match_spans
+            } else {
+                &match_spans[..1]
+            };
+            let match_lines: Vec<usize> = affected_spans
+                .iter()
+                .map(|&(pos, _)| existing[..pos].bytes().filter(|&b| b == b'\n').count() + 1)
+                .collect();
+            if let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs) {
+                eprintln!("[tools_fs] edit_file snapshot hatası ({}): {e}", shown(&abs));
+            }
+            let mut updated = String::with_capacity(existing.len() + effective_new_text.len());
+            let mut cursor = 0usize;
+            for &(s, e) in affected_spans {
+                if s >= cursor && e <= existing.len() && s <= e {
+                    updated.push_str(&existing[cursor..s]);
+                    updated.push_str(&effective_new_text);
+                    cursor = e;
+                }
+            }
+            updated.push_str(&existing[cursor..]);
+            let replaced_count = affected_spans.len();
+            let Some(encoded) = encoding.encode(&updated) else {
+                return Some("Hata: Yeni metin dosyanın ANSI (Windows-1254) kodlamasında yazılamıyor; dosyayı UTF-8 olarak write_file ile yeniden yaz.".to_string());
+            };
+            match minus_tools::atomic_write_bytes(&abs, &encoded) {
                 Ok(()) => {
                     let syntax_note = hooks::validate_file_syntax(p_str, &updated)
                         .map(|w| format!("\n[UYARI] {w}"))
                         .unwrap_or_default();
-                    let mut diff_lines: Vec<String> = Vec::new();
+                    let mut diff_body_lines: Vec<String> = Vec::new();
                     for l in old_text.lines() {
-                        diff_lines.push(format!("- {l}"));
+                        diff_body_lines.push(format!("- {l}"));
                     }
                     for l in new_text.lines() {
-                        diff_lines.push(format!("+ {l}"));
+                        diff_body_lines.push(format!("+ {l}"));
                     }
-                    let line_label = if start_line == end_line {
-                        format!("Satır {start_line}")
+                    let diff_body = diff_body_lines.join("\n");
+                    const MAX_DIFF_HUNKS: usize = 20;
+                    let mut hunks: Vec<String> = Vec::new();
+                    for (idx, &orig_ln) in match_lines.iter().take(MAX_DIFF_HUNKS).enumerate() {
+                        let shifted = (orig_ln as isize + (idx as isize) * old_nl_delta).max(1) as usize;
+                        hunks.push(format!(
+                            "@@ -{orig_ln},{old_line_cnt} +{shifted},{new_line_cnt} @@ Satır {orig_ln}\n{diff_body}"
+                        ));
+                    }
+                    if match_lines.len() > MAX_DIFF_HUNKS {
+                        hunks.push(format!(
+                            "... (+{} ek değişiklik gizlendi)",
+                            match_lines.len() - MAX_DIFF_HUNKS
+                        ));
+                    }
+                    let line_label = if match_lines.len() == 1 {
+                        let s = match_lines[0];
+                        let e = s + new_line_cnt.saturating_sub(1);
+                        if s == e {
+                            format!("Satır {s}")
+                        } else {
+                            format!("Satır {s}–{e}")
+                        }
                     } else {
-                        format!("Satır {start_line}–{end_line}")
+                        let preview: Vec<String> = match_lines.iter().take(10).map(|n| n.to_string()).collect();
+                        if match_lines.len() > 10 {
+                            format!("Satır {}, … (+{})", preview.join(", "), match_lines.len() - 10)
+                        } else {
+                            format!("Satır {}", preview.join(", "))
+                        }
                     };
                     let diff_block = format!(
-                        "\n```diff\n--- {}\n+++ {}\n@@ -{start_line},{old_line_cnt} +{start_line},{new_line_cnt} @@ {line_label}\n{}\n```",
-                        abs.display(),
-                        abs.display(),
-                        diff_lines.join("\n")
+                        "\n```diff\n--- {}\n+++ {}\n{}\n```",
+                        shown(&abs),
+                        shown(&abs),
+                        hunks.join("\n")
                     );
                     format!(
                         "Düzenlendi: {} ({line_label}, {replaced_count} değişiklik, {} bayt){syntax_note}{diff_block}",
-                        abs.display(),
+                        shown(&abs),
                         updated.len()
                     )
                 }
-                Err(e) => format!("Yazma hatası ({}): {e}", abs.display()),
+                Err(e) => format!("Yazma hatası ({}): {e}", shown(&abs)),
             }
         }
-        "dosya_ara" | "search_files" | "search_files_content" => {
-            let query = args.get("query").or_else(|| args.get("pattern")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if query.is_empty() {
-                return Some("Hata: query boş".to_string());
-            }
-            let q_norm = query.to_lowercase().replace('\u{0307}', "");
-            let root_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let base = if root_arg.is_empty() {
-                state.paths.root.clone()
-            } else {
-                let p = std::path::PathBuf::from(root_arg);
-                if p.is_absolute() { p } else { state.paths.root.join(p) }
-            };
-            if is_protected_windows_path(&base) {
-                return Some("Güvenlik engeli: Korumalı sistem veya sır dizininde arama yapılamaz.".to_string());
-            }
-            let ext_filter = args
-                .get("ext")
+        "search_files" | "search_files_content" => search_files_tool(state, sid, args),
+        "find_files" => {
+            let pattern = args
+                .get("pattern")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("name"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-            let max_results = args
-                .get("max_results")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(200)
-                .clamp(1, 2000) as usize;
-            const SKIP_DIRS: &[&str] = &[
-                ".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__",
-            ];
-            let mut stack = vec![base.clone()];
-            let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-            if let Ok(canon_base) = fs::canonicalize(&base) {
-                visited_dirs.insert(canon_base);
+                .unwrap_or("")
+                .trim();
+            if pattern.is_empty() {
+                return Some("Hata: pattern boş (ör. \"*.rs\", \"src/**/*.tsx\", \"config\").".to_string());
             }
-            let mut hits: Vec<String> = Vec::new();
-            while let Some(dir) = stack.pop() {
-                if hits.len() >= max_results {
-                    break;
-                }
-                let Ok(entries) = fs::read_dir(&dir) else { continue };
-                for entry in entries.flatten() {
-                    if hits.len() >= max_results {
-                        break;
-                    }
-                    let p = entry.path();
-                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    let Ok(ft) = entry.file_type() else { continue };
-                    if ft.is_symlink() || is_protected_windows_path(&p) {
-                        continue;
-                    }
-                    if ft.is_dir() {
-                        if !fname.starts_with('.') && !SKIP_DIRS.contains(&fname)
-                            && let Ok(canon) = fs::canonicalize(&p)
-                                && visited_dirs.insert(canon) {
-                                    stack.push(p);
-                                }
-                        continue;
-                    }
-                    if let Some(ref wanted_ext) = ext_filter {
-                        let f_ext = p
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if f_ext != *wanted_ext {
-                            continue;
-                        }
-                    }
-                    let Ok(meta) = entry.metadata() else { continue };
-                    if meta.len() == 0 || meta.len() > 10 * 1024 * 1024 {
-                        continue;
-                    }
-                    let Ok(bytes) = fs::read(&p) else { continue };
-                    if bytes.contains(&0) {
-                        continue;
-                    }
-                    let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-                    let rel = p
-                        .strip_prefix(&state.paths.root)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .to_string();
-                    for (idx, line) in text.lines().enumerate() {
-                        if line.to_lowercase().replace('\u{0307}', "").contains(&q_norm) {
-                            let preview = truncate_utf8_chars(line.trim(), 400);
-                            hits.push(format!("{rel}:{}: {preview}", idx + 1));
-                            if hits.len() >= max_results {
-                                break;
-                            }
-                        }
-                    }
-                }
+            let base = match search_base(state, sid, args) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
+            };
+            if !base.is_dir() {
+                return Some(format!("Hata: Klasör bulunamadı: {}", shown(&base)));
             }
-            if hits.is_empty() {
-                format!("Eşleşme bulunamadı: {query}")
-            } else {
-                truncate_utf8_chars(&hits.join("\n"), 64000)
+            let max = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 1000) as usize;
+            match minus_tools::search::find_files(&base, &session_workspace(state, sid), pattern, max, protected_path_filter()) {
+                Ok(t) => t,
+                Err(e) => format!("Hata: {e}"),
             }
         }
-        "dosya_yaz" | "write_file" => {
+        "write_file" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
             }
-            let abs = resolve_fs_tool_path(state, sid, p_str, true);
-            if is_protected_windows_path(&abs) {
-                return Some("Güvenlik engeli: Korumalı sistem veya sır dosyasına yazılamaz.".to_string());
-            }
+            let abs = match resolve_and_confine_fs_path(state, sid, p_str, true) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
+            };
             if let Ok(sym_meta) = fs::symlink_metadata(&abs)
                 && sym_meta.file_type().is_symlink()
             {
                 return Some("Güvenlik engeli: Sembolik bağ (symlink) üzerine yazılamaz.".to_string());
             }
-            if let Some(parent) = abs.parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Some(parent) = abs.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                return Some(format!("Klasör oluşturulamadı ({}): {e}", shown(parent)));
             }
             if let Ok(sym_meta) = fs::symlink_metadata(&abs)
                 && sym_meta.is_file()
                 && let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs)
             {
-                eprintln!("[tools_fs] write_file snapshot hatası ({}): {e}", abs.display());
+                eprintln!("[tools_fs] write_file snapshot hatası ({}): {e}", shown(&abs));
             }
             match atomic_write_text(&abs, content) {
                 Ok(()) => {
                     let syntax_note = hooks::validate_file_syntax(p_str, content)
                         .map(|w| format!("\n[UYARI] {w}"))
                         .unwrap_or_default();
-                    format!("Yazıldı: {} ({} bayt){syntax_note}", abs.display(), content.len())
+                    format!("Yazıldı: {} ({} bayt){syntax_note}", shown(&abs), content.len())
                 }
-                Err(e) => format!("Yazma hatası ({}): {e}", abs.display()),
+                Err(e) => format!("Yazma hatası ({}): {e}", shown(&abs)),
             }
         }
-        "dizin_listele" | "list_directory" => {
+        "list_directory" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").trim();
-            let target = std::path::PathBuf::from(p_str);
-            let abs = if target.is_absolute() {
-                target
-            } else {
-                state.paths.root.join(target)
-            };
-            if is_protected_windows_path(&abs) {
-                return Some("Güvenlik engeli: Korumalı sistem dizini listelenemez.".to_string());
+            let raw_candidate = resolve_fs_tool_path(state, sid, p_str, false);
+            if let Ok(sym_meta) = fs::symlink_metadata(&raw_candidate)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
             }
+            let abs = match resolve_and_confine_fs_path(state, sid, p_str, false) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
+            };
+            if let Ok(sym_meta) = fs::symlink_metadata(&abs)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
+            }
+            const MAX_LIST_ENTRIES: usize = 500;
+            let max_entries = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 2_000))
+                .unwrap_or(MAX_LIST_ENTRIES);
             match fs::read_dir(&abs) {
                 Ok(entries) => {
                     let mut rows = Vec::new();
+                    let mut total_seen: usize = 0;
                     for e in entries.flatten() {
                         let ep = e.path();
                         if is_protected_windows_path(&ep) {
                             continue;
                         }
-                        let ft = if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { "dir" } else { "file" };
-                        let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        total_seen += 1;
+                        if rows.len() >= max_entries {
+                            continue;
+                        }
+                        let (ft, sz) = match e.file_type() {
+                            Ok(t) if t.is_symlink() => ("symlink", 0u64),
+                            Ok(t) if t.is_dir() => ("dir", 0u64),
+                            _ => ("file", e.metadata().map(|m| m.len()).unwrap_or(0)),
+                        };
                         rows.push(format!("{ft}\t{}\t{sz}", e.file_name().to_string_lossy()));
                     }
                     rows.sort();
                     if rows.is_empty() {
                         "(boş klasör)".to_string()
+                    } else if total_seen > rows.len() {
+                        format!(
+                            "{}\n[KESİLDİ: {} öğeden ilk {} tanesi gösterildi ({} ek öğe gizlendi).]",
+                            rows.join("\n"),
+                            total_seen,
+                            rows.len(),
+                            total_seen - rows.len()
+                        )
                     } else {
                         rows.join("\n")
                     }
                 }
-                Err(e) => format!("Dizin okuma hatası ({}): {e}", abs.display()),
+                Err(e) => format!("Dizin okuma hatası ({}): {e}", shown(&abs)),
             }
         }
         "directory_tree" => {
@@ -501,12 +706,21 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 .get("max_depth")
                 .and_then(|v| v.as_u64())
                 .map(|d| d as usize);
-            let target = std::path::PathBuf::from(p_str);
-            let abs = if target.is_absolute() {
-                target
-            } else {
-                state.paths.root.join(target)
+            let raw_candidate = resolve_fs_tool_path(state, sid, p_str, false);
+            if let Ok(sym_meta) = fs::symlink_metadata(&raw_candidate)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
+            }
+            let abs = match resolve_and_confine_fs_path(state, sid, p_str, false) {
+                Ok(p) => p,
+                Err(e) => return Some(e),
             };
+            if let Ok(sym_meta) = fs::symlink_metadata(&abs)
+                && sym_meta.file_type().is_symlink()
+            {
+                return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
+            }
             const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__"];
             const MAX_TREE_ENTRIES: usize = 2_000;
             const MAX_TREE_CHARS: usize = 64_000;
@@ -570,7 +784,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             if is_protected_windows_path(&abs) {
                 "Güvenlik engeli: Korumalı sistem dizini taranamaz.".to_string()
             } else if !abs.is_dir() {
-                format!("Dizin bulunamadı: {}", abs.display())
+                format!("Dizin bulunamadı: {}", shown(&abs))
             } else {
                 walk_tree(&abs, 0, max_depth, &mut visited, &mut lines, &mut truncated);
                 if lines.is_empty() {
@@ -612,6 +826,635 @@ mod security_tests {
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\.gnupg\secring.gpg")));
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\.kube\config")));
         assert!(is_protected_windows_path(Path::new(r"C:\Users\serve\AppData\Local\Google\Chrome\User Data\Default\Cookies")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\.env")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\.env.production")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\server.pem")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\private.key")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\minus-memory.db")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\CON")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\NUL.txt")));
+        assert!(is_protected_windows_path(Path::new(r"C:\proj\COM1")));
+        assert!(is_protected_windows_path(Path::new("/etc/shadow")));
         assert!(!is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\README.md")));
     }
+
+    #[test]
+    fn atomic_write_text_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("minus_atomic_write_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("note.txt");
+        super::atomic_write_text(&p, "first").unwrap();
+        super::atomic_write_text(&p, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_matcher_handles_crlf_lf_whitespace_and_diagnostics() {
+        // 1. CRLF dosya + LF old_text (Windows'ta en sık hata sebebi)
+        let crlf_doc = "fn alpha() {\r\n    let x = 1;\r\n    println!(\"{x}\");\r\n}\r\n";
+        let (spans, mode) = super::find_edit_spans(crlf_doc, "    let x = 1;\n    println!(\"{x}\");");
+        assert_eq!(mode, super::EditMatchMode::NormalizedEol);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&crlf_doc[spans[0].0..spans[0].1], "    let x = 1;\r\n    println!(\"{x}\");");
+
+        // 2. Girinti / satır sonu boşluğu farkı (LineTrimmed fallback)
+        let (spans_ws, mode_ws) = super::find_edit_spans(crlf_doc, "  let x = 1;  \n  println!(\"{x}\");");
+        assert_eq!(mode_ws, super::EditMatchMode::LineTrimmed);
+        assert_eq!(spans_ws.len(), 1);
+
+        // 3. Dosya sonu EOL koruması
+        assert_eq!(super::normalize_eol_for_file("a\nb\n", true), "a\r\nb\r\n");
+        assert_eq!(super::normalize_eol_for_file("a\r\nb\r\n", false), "a\nb\n");
+
+        // 4. Satır numarası kopyalama uyarısı ve en yakın satır ipucu
+        let diag = super::build_edit_not_found_diagnostic(
+            crlf_doc,
+            "2: let x = 999;",
+            Path::new("demo.rs"),
+        );
+        assert!(diag.contains("satır numarası"));
+        let diag2 = super::build_edit_not_found_diagnostic(
+            crlf_doc,
+            "fn alpha() {\n    let x = 999;\n}",
+            Path::new("demo.rs"),
+        );
+        assert!(diag2.contains("fn alpha()"));
+    }
+
+    #[test]
+    fn decode_text_bytes_handles_utf8_utf16le_utf16be_and_rejects_binary() {
+        // 1. UTF-8 with BOM
+        let utf8_bom = b"\xEF\xBB\xBFhello world\n";
+        assert_eq!(super::decode_text_bytes(utf8_bom).as_deref(), Some("hello world\n"));
+
+        // 2. UTF-16 LE with BOM (PowerShell 5.1 '>' / Out-File çıktısı)
+        let mut utf16_le = vec![0xFFu8, 0xFEu8];
+        for u in "warning: test\r\n".encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(super::decode_text_bytes(&utf16_le).as_deref(), Some("warning: test\r\n"));
+
+        // 3. UTF-16 BE with BOM
+        let mut utf16_be = vec![0xFEu8, 0xFFu8];
+        for u in "error: fail\n".encode_utf16() {
+            utf16_be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(super::decode_text_bytes(&utf16_be).as_deref(), Some("error: fail\n"));
+
+        // 4. Non-UTF-8 ANSI / Windows-1254 text (no NUL bytes) -> lossy decode, never crashes
+        let ansi = b"test \xFD\xFE ok\n";
+        assert!(super::decode_text_bytes(ansi).unwrap().contains("test"));
+
+        // 5. Genuine binary (NUL bytes without UTF-16 structure) -> None
+        let bin = b"\x7FELF\x00\x00\x00\x01\x02\x00\x00\x00";
+        assert!(super::decode_text_bytes(bin).is_none());
+    }
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    // 1. UTF-16 LE BOM (PowerShell 5.1 '>' / Out-File varsayılanı)
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let rest = &bytes[2..];
+        let units: Vec<u16> = rest
+            .as_chunks::<2>().0.iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    // 2. UTF-16 BE BOM
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let rest = &bytes[2..];
+        let units: Vec<u16> = rest
+            .as_chunks::<2>().0.iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    // 3. UTF-8 (isteğe bağlı UTF-8 BOM temizlenir)
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if s.contains('\0') {
+            return None;
+        }
+        return Some(s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string());
+    }
+    // 4. BOM'suz UTF-16 LE sezgisi (çift uzunluk, tek indekslerde yoğun 0x00, çift indekslerde neredeyse hiç 0x00 yok)
+    if bytes.len() >= 8 && bytes.len().is_multiple_of(2) {
+        let sample_pairs = (bytes.len() / 2).min(256);
+        let mut odd_nul = 0usize;
+        let mut even_nul = 0usize;
+        for i in 0..sample_pairs {
+            if bytes[2 * i] == 0 {
+                even_nul += 1;
+            }
+            if bytes[2 * i + 1] == 0 {
+                odd_nul += 1;
+            }
+        }
+        if odd_nul * 10 >= sample_pairs * 4 && even_nul * 20 <= sample_pairs {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>().0.iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+    }
+    // 5. NUL baytı içermiyorsa Windows-1254 / Latin-1 metin -> Türkçe ANSI kod sayfasıyla oku
+    if !bytes.contains(&0) {
+        return Some(encoding_rs::WINDOWS_1254.decode_without_bom_handling(bytes).0.into_owned());
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditMatchMode {
+    Exact,
+    NormalizedEol,
+    LineTrimmed,
+}
+
+fn normalize_eol_for_file(text: &str, use_crlf: bool) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if use_crlf {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    }
+}
+
+/// Düzenlenen dosyanın kodlaması; kaydederken aynen korunur.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextEncoding {
+    Utf8,
+    Utf16Le,
+    Windows1254,
+}
+
+impl TextEncoding {
+    fn decode(bytes: &[u8]) -> Option<(String, Self)> {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return (!bytes.contains(&0)).then(|| (s.to_string(), Self::Utf8));
+        }
+        if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            let (text, had_errors) = encoding_rs::UTF_16LE.decode_without_bom_handling(body);
+            return (!had_errors).then(|| (text.into_owned(), Self::Utf16Le));
+        }
+        if bytes.contains(&0) || bytes.starts_with(&[0xFE, 0xFF]) {
+            return None;
+        }
+        let (text, _) = encoding_rs::WINDOWS_1254.decode_without_bom_handling(bytes);
+        Some((text.into_owned(), Self::Windows1254))
+    }
+
+    fn encode(self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Utf8 => Some(text.as_bytes().to_vec()),
+            Self::Utf16Le => {
+                let mut out = vec![0xFF, 0xFE];
+                text.encode_utf16().for_each(|u| out.extend(u.to_le_bytes()));
+                Some(out)
+            }
+            Self::Windows1254 => {
+                let (bytes, _, unmappable) = encoding_rs::WINDOWS_1254.encode(text);
+                (!unmappable).then(|| bytes.into_owned())
+            }
+        }
+    }
+}
+
+/// Dolu satırların tümü `12: ` biçiminde numaralıysa numaraları atar.
+fn strip_line_numbers(text: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut any = false;
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            out.push(line);
+            continue;
+        }
+        let (no, rest) = line.split_once(':')?;
+        if no.is_empty() || !no.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        any = true;
+        out.push(rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    any.then(|| out.join("\n"))
+}
+
+#[cfg(test)]
+mod edit_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn encodings_round_trip_and_line_numbers_are_stripped() {
+        for enc in [TextEncoding::Utf16Le, TextEncoding::Windows1254, TextEncoding::Utf8] {
+            let raw = enc.encode("ığüşöçİ\r\nx").unwrap();
+            let (text, got) = TextEncoding::decode(&raw).unwrap();
+            assert_eq!((text.as_str(), got), ("ığüşöçİ\r\nx", enc));
+        }
+        assert!(TextEncoding::Windows1254.encode("漢").is_none());
+        assert!(TextEncoding::decode(&[1, 0, 200, 0]).is_none());
+        assert_eq!(strip_line_numbers("12: let a;\n13:   b").as_deref(), Some("let a;\n  b"));
+        assert!(strip_line_numbers("12: a\nfn x() {}").is_none());
+    }
+}
+
+fn find_edit_spans(existing: &str, old_text: &str) -> (Vec<(usize, usize)>, EditMatchMode) {
+    // 1. Birebir bayt eşleşmesi
+    let exact: Vec<(usize, usize)> = existing
+        .match_indices(old_text)
+        .map(|(s, m)| (s, s + m.len()))
+        .collect();
+    if !exact.is_empty() {
+        return (exact, EditMatchMode::Exact);
+    }
+
+    // 2. CRLF <-> LF normalize eşleşmesi (orijinal bayt ofset haritasıyla)
+    let norm_old = old_text.replace("\r\n", "\n");
+    let mut norm_existing = String::with_capacity(existing.len());
+    let mut norm_to_orig: Vec<usize> = Vec::with_capacity(existing.len() + 1);
+    let bytes = existing.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+            norm_existing.push('\n');
+            norm_to_orig.push(idx);
+            idx += 2;
+        } else {
+            let Some(ch) = existing[idx..].chars().next() else { break };
+            let clen = ch.len_utf8();
+            norm_existing.push(ch);
+            for b in 0..clen {
+                norm_to_orig.push(idx + b);
+            }
+            idx += clen;
+        }
+    }
+    norm_to_orig.push(existing.len());
+
+    let eol_matches: Vec<(usize, usize)> = norm_existing
+        .match_indices(&norm_old)
+        .map(|(ns, m)| (norm_to_orig[ns], norm_to_orig[ns + m.len()]))
+        .collect();
+    if !eol_matches.is_empty() {
+        return (eol_matches, EditMatchMode::NormalizedEol);
+    }
+
+    // 3. Satır bazlı kırpılmış (girinti / satır sonu boşluğu toleranslı) eşleşme
+    let trailing_nl = norm_old.ends_with('\n');
+    let mut old_lines: Vec<&str> = norm_old.split('\n').collect();
+    if trailing_nl {
+        old_lines.pop();
+    }
+    if old_lines.is_empty() || !old_lines.iter().any(|l| !l.trim().is_empty()) {
+        return (Vec::new(), EditMatchMode::Exact);
+    }
+
+    struct LineSpan<'a> {
+        start: usize,
+        end_no_eol: usize,
+        end_with_eol: usize,
+        text: &'a str,
+    }
+    let mut ex_lines: Vec<LineSpan<'_>> = Vec::new();
+    let mut pos = 0usize;
+    while pos < existing.len() {
+        let rest = &existing[pos..];
+        if let Some(nl_rel) = rest.find('\n') {
+            let end_with_eol = pos + nl_rel + 1;
+            let end_no_eol = if nl_rel > 0 && rest.as_bytes()[nl_rel - 1] == b'\r' {
+                pos + nl_rel - 1
+            } else {
+                pos + nl_rel
+            };
+            ex_lines.push(LineSpan {
+                start: pos,
+                end_no_eol,
+                end_with_eol,
+                text: &existing[pos..end_no_eol],
+            });
+            pos = end_with_eol;
+        } else {
+            let end = existing.len();
+            let end_no_eol = if rest.ends_with('\r') { end - 1 } else { end };
+            ex_lines.push(LineSpan {
+                start: pos,
+                end_no_eol,
+                end_with_eol: end,
+                text: &existing[pos..end_no_eol],
+            });
+            break;
+        }
+    }
+
+    let win = old_lines.len();
+    if ex_lines.len() >= win {
+        let mut trimmed_spans: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i + win <= ex_lines.len() {
+            let all_match = (0..win).all(|k| ex_lines[i + k].text.trim() == old_lines[k].trim());
+            if all_match {
+                let s = ex_lines[i].start;
+                let e = if trailing_nl {
+                    ex_lines[i + win - 1].end_with_eol
+                } else {
+                    ex_lines[i + win - 1].end_no_eol
+                };
+                trimmed_spans.push((s, e));
+                i += win;
+            } else {
+                i += 1;
+            }
+        }
+        if !trimmed_spans.is_empty() {
+            return (trimmed_spans, EditMatchMode::LineTrimmed);
+        }
+    }
+
+    (Vec::new(), EditMatchMode::Exact)
+}
+
+fn build_edit_not_found_diagnostic(existing: &str, old_text: &str, abs: &Path) -> String {
+    let mut msg = format!("Hata: old_text dosyada bulunamadı ({}).", shown(abs));
+
+    // read_file satır numarası öneki (ör. "123: kod" veya "123 | kod") yapıştırılmış mı?
+    let has_line_prefix = old_text.lines().any(|l| {
+        let t = l.trim_start();
+        let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        let after = &t[digits..];
+        after.starts_with(": ") || after.starts_with(" | ") || after.starts_with('|')
+    });
+    if has_line_prefix {
+        msg.push_str(
+            "\n[İPUCU] old_text içine satır numarası (ör. '123:') ekleme; yalnızca ham dosya metnini yaz.",
+        );
+    }
+
+    // En ayırt edici eşleşen satırı bulup dosyadaki gerçek satırları göster
+    let mut candidates: Vec<&str> = old_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() >= 4)
+        .collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let all_lines: Vec<&str> = existing.lines().collect();
+    let hit_idx = candidates.iter().find_map(|needle| {
+        let needle_low = needle.to_ascii_lowercase();
+        all_lines
+            .iter()
+            .position(|l| l.to_ascii_lowercase().contains(&needle_low))
+    });
+    if let Some(hit_idx) = hit_idx {
+        let from = hit_idx.saturating_sub(2);
+        let to = (hit_idx + 3).min(all_lines.len());
+        msg.push_str("\n[YAKIN EŞLEŞME — dosyadaki güncel satırlar]:");
+        for (i, line) in all_lines[from..to].iter().enumerate() {
+            msg.push_str(&format!("\n{}: {}", from + i + 1, line));
+        }
+    }
+    msg.push_str("\nÖnce read_file ile güncel satırları okuyup old_text'i birebir eşleştir.");
+    msg
+}
+
+
+
+fn extract_pdf_plain_text(abs: &Path) -> Result<String, String> {
+    const PY_SCRIPT: &str = r#"import sys
+try:
+    from pypdf import PdfReader
+except Exception as e:
+    print(f"PYPDF_IMPORT_ERR: {e}", file=sys.stderr)
+    sys.exit(2)
+reader = PdfReader(sys.argv[1])
+out = []
+for idx, page in enumerate(reader.pages, 1):
+    txt = page.extract_text() or ""
+    out.append(f"--- Sayfa {idx} / {len(reader.pages)} ---\n{txt}")
+sys.stdout.write("\n\n".join(out))
+"#;
+    let mut cmd = Command::new("python");
+    cmd.args(["-c", PY_SCRIPT, &abs.to_string_lossy()])
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("PDF okuma için Python çalıştırılamadı ({}): {e}", shown(abs)))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("PDF metin çıkarma hatası ({}): {err}", shown(abs)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn read_pdf_text_with_slice(abs: &Path, start_opt: Option<usize>, end_opt: Option<usize>) -> String {
+    const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+    if let Ok(meta) = fs::metadata(abs)
+        && meta.len() > MAX_PDF_BYTES
+    {
+        return format!(
+            "Hata: PDF dosyası çok büyük ({:.1} MB > 64 MB sınırı): {}",
+            (meta.len() as f64) / (1024.0 * 1024.0),
+            shown(abs)
+        );
+    }
+    let text = match extract_pdf_plain_text(abs) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
+    if total_lines == 0 {
+        return format!("[PDF — 0 satır metin çıkarıldı: {}]", shown(abs));
+    }
+    let req_s = start_opt.unwrap_or(1).max(1);
+    let req_e = end_opt.unwrap_or(total_lines).max(req_s).min(total_lines);
+    if req_s > total_lines {
+        return format!("[PDF Satır {req_s}..{req_s} / Toplam {total_lines}]\n(istenen başlangıç satırı PDF sonunu aşıyor)");
+    }
+    const MAX_READ_CHARS: usize = 64_000;
+    let mut out = format!("[PDF Satır {req_s}..{req_e} / Toplam {total_lines}]\n");
+    let mut out_chars = out.chars().count();
+    let mut shown = 0usize;
+    let mut truncated = false;
+    for (idx, line) in all_lines[req_s - 1..req_e].iter().enumerate() {
+        let formatted = format!("{}: {line}\n", req_s + idx);
+        let f_chars = formatted.chars().count();
+        if out_chars + f_chars > MAX_READ_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push_str(&formatted);
+        out_chars += f_chars;
+        shown += 1;
+    }
+    if truncated {
+        let next_line = req_s + shown;
+        out.push_str(&format!(
+            "\n[KESİLDİ: 64.000 karakter sınırı. Devamı için read_file ile start_line={next_line} kullanın.]"
+        ));
+    }
+    out
+}
+
+fn protected_path_filter() -> minus_tools::search::PathFilter {
+    std::sync::Arc::new(|p: &Path| is_protected_windows_path(p))
+}
+
+fn search_base(state: &AppState, sid: Option<&str>, args: &Value) -> Result<PathBuf, String> {
+    let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw.is_empty() {
+        let ws = session_workspace(state, sid);
+        fs::canonicalize(&ws).map_err(|_| {
+            format!("Error: this chat's own folder is still empty ({}). To search elsewhere pass 'path' with an absolute folder.", ws.display())
+        })
+    } else {
+        resolve_and_confine_fs_path(state, sid, raw, false)
+    }
+}
+
+/// `search_files`: ripgrep motoruyla dosya içi arama (tek dosya, klasör ve PDF).
+fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> String {
+    use minus_tools::search::{GlobFilter, LineMatcher, SearchRequest, display_path, search_dir, search_text};
+    let query = args.get("query").or_else(|| args.get("pattern")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    if query.is_empty() {
+        return "Hata: query boş".to_string();
+    }
+    let workspace = session_workspace(state, sid);
+    let regex_opt = args.get("regex").and_then(|v| v.as_bool());
+    let matcher = match LineMatcher::compile(query, regex_opt) {
+        Ok(m) => m,
+        Err(e) => return format!("Hata: {e}"),
+    };
+    let base = match search_base(state, sid, args) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !base.exists() {
+        return format!("Hata: Yol bulunamadı: {}. find_files ile doğru yolu bul.", shown(&base));
+    }
+    let context = args
+        .get("context_lines")
+        .or_else(|| args.get("context"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(10) as usize;
+    let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 2000) as usize;
+    let ext = args
+        .get("ext")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches(['*', '.']).to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let glob = match args.get("glob").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(g) => match GlobFilter::new(g) {
+            Ok(g) => Some(g),
+            Err(e) => return format!("Hata: {e}"),
+        },
+        None => None,
+    };
+
+    let run = |m: &LineMatcher| -> Result<(String, bool, usize), String> {
+        if base.is_file() {
+            let is_pdf = base.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            let text = if is_pdf {
+                extract_pdf_plain_text(&base)?
+            } else {
+                let bytes = fs::read(&base).map_err(|e| format!("Okuma hatası ({}): {e}", shown(&base)))?;
+                decode_text_bytes(&bytes)
+                    .ok_or_else(|| format!("Hata: İkili (binary) dosyada aranamaz: {}", shown(&base)))?
+            };
+            let (lines, n) = search_text(m, &text, context, max_results);
+            let mut out = String::new();
+            if n > 0 {
+                out = format!("{}\n{}\n", display_path(&base, &workspace), lines.join("\n"));
+                if n >= max_results {
+                    out.push_str(&format!("[Sınır: ilk {n} eşleşme gösterildi.]\n"));
+                }
+            }
+            return Ok((out, false, 1));
+        }
+        if ext.as_deref() == Some("pdf") {
+            return Ok((search_pdfs_in_dir(&workspace, &base, m, context, max_results), false, 0));
+        }
+        let r = search_dir(&SearchRequest {
+            root: &base,
+            workspace: &workspace,
+            matcher: m,
+            ext: ext.as_deref(),
+            glob: glob.as_ref(),
+            context,
+            max_results,
+            files_only: args.get("files_only").and_then(|v| v.as_bool()).unwrap_or(false),
+            blocked: protected_path_filter(),
+        });
+        let mut text = r.text;
+        if r.used_ignored {
+            text.push_str("[Not: eşleşmeler .gitignore kapsamındaki dosyalarda bulundu.]\n");
+        }
+        Ok((text, r.timed_out, r.scanned))
+    };
+
+    let mut res = run(&matcher);
+    // grep alışkanlığıyla yazılmış `a\|b` hiç eşleşmezse `a|b` olarak bir kez daha dene.
+    if matches!(&res, Ok((t, _, _)) if t.is_empty())
+        && query.contains("\\|")
+        && regex_opt != Some(false)
+        && let Ok(alt) = LineMatcher::compile(&query.replace("\\|", "|"), Some(true))
+    {
+        res = run(&alt);
+    }
+    match res {
+        Err(e) => e,
+        Ok((t, true, scanned)) if t.is_empty() => format!(
+            "Arama 15 sn sınırında durdu ({scanned} dosya tarandı), eşleşme bulunamadı: {query}. Daha dar path, ext veya glob ver."
+        ),
+        Ok((t, _, scanned)) if t.is_empty() => format!("Eşleşme bulunamadı: {query} ({scanned} dosya tarandı)"),
+        Ok((mut t, timed_out, _)) => {
+            if timed_out {
+                t.push_str("[UYARI: 15 sn sınırına ulaşıldı; sonuçlar kısmi.]\n");
+            }
+            t
+        }
+    }
+}
+
+fn search_pdfs_in_dir(
+    workspace: &Path,
+    base: &Path,
+    matcher: &minus_tools::search::LineMatcher,
+    context: usize,
+    max_results: usize,
+) -> String {
+    let listing =
+        minus_tools::search::find_files(base, Path::new(""), "*.pdf", 40, protected_path_filter()).unwrap_or_default();
+    let mut out = String::new();
+    let mut total = 0usize;
+    for path in listing.lines().filter_map(|l| l.split_once('\t').map(|(p, _)| PathBuf::from(p))) {
+        if total >= max_results {
+            break;
+        }
+        let Ok(text) = extract_pdf_plain_text(&path) else { continue };
+        let (lines, n) = minus_tools::search::search_text(matcher, &text, context, max_results - total);
+        if n > 0 {
+            total += n;
+            out.push_str(&format!(
+                "{}\n{}\n",
+                minus_tools::search::display_path(&path, workspace),
+                lines.join("\n")
+            ));
+        }
+    }
+    out
 }

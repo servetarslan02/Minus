@@ -54,6 +54,25 @@ pub async fn api_audio_tts(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let started = Instant::now();
+    let text_len = body
+        .get("input")
+        .or_else(|| body.get("text"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    if text_len > MAX_TTS_STREAM_CHARS {
+        return Json(json!({
+            "ok": false,
+            "error": format!("TTS metni en fazla {MAX_TTS_STREAM_CHARS} karakter olabilir.")
+        }));
+    }
+    let body_bytes = serde_json::to_vec(&body).map(|v| v.len()).unwrap_or(usize::MAX);
+    if body_bytes > 128 * 1024 {
+        return Json(json!({
+            "ok": false,
+            "error": "TTS istek gövdesi 128 KB sınırını aşıyor."
+        }));
+    }
     let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
     match state.http.post(&url).json(&body).timeout(Duration::from_secs(120)).send().await {
         Ok(resp) => {
@@ -164,22 +183,56 @@ pub async fn api_audio_stt_status() -> Json<Value> {
     }))
 }
 
+fn sanitize_audio_mime(mime: &str) -> &'static str {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("audio/webm")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "audio/webm" => "audio/webm",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "audio/wav",
+        "audio/ogg" | "audio/opus" => "audio/ogg",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "audio/mp4",
+        "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+        "audio/flac" => "audio/flac",
+        "audio/aac" => "audio/aac",
+        _ => "audio/webm",
+    }
+}
+
 pub async fn api_audio_stt(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let started = Instant::now();
+    let allow_cloud_stt = body
+        .get("allow_cloud_stt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let clean_mime = sanitize_audio_mime(
+        body.get("mime").and_then(|v| v.as_str()).unwrap_or("audio/webm"),
+    );
+    let lang = sanitize_audio_lang(body.get("language").and_then(|v| v.as_str()));
     let raw_b64 = body
         .get("audio_base64")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64).to_string();
-    if b64_body.len() > MAX_STT_BASE64_CHARS {
+    let b64_slice = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64);
+    if b64_slice.len() > MAX_STT_BASE64_CHARS {
         return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (maksimum 25 MiB)." }));
     }
-    let b64_for_decode = b64_body.clone();
-    let bytes = match tokio::task::spawn_blocking(move || decode_base64_simple(&b64_for_decode)).await {
+    let b64_owned = b64_slice.to_string();
+    // Bulut STT kapalıysa base64 kopyası tutulmaz; ham JSON gövdesi erken bırakılır.
+    let b64_for_cloud = if allow_cloud_stt {
+        Some(b64_owned.clone())
+    } else {
+        None
+    };
+    drop(body);
+    let bytes = match tokio::task::spawn_blocking(move || decode_base64_simple(&b64_owned)).await {
         Ok(Ok(b)) if b.len() > MAX_STT_AUDIO_BYTES => {
             return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (maksimum 25 MiB)." }));
         }
@@ -188,30 +241,16 @@ pub async fn api_audio_stt(
         Ok(Err(e)) => return Json(json!({ "ok": false, "error": e })),
         Err(e) => return Json(json!({ "ok": false, "error": format!("Ses çözme hatası: {e}") })),
     };
-    let mime = body
-        .get("mime")
-        .and_then(|v| v.as_str())
-        .unwrap_or("audio/webm");
-    let clean_mime_owned: String = mime
-        .split(';')
-        .next()
-        .unwrap_or("audio/webm")
-        .trim()
-        .chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '"')
-        .collect();
-    let clean_mime = if clean_mime_owned.is_empty() {
-        "audio/webm"
-    } else {
-        clean_mime_owned.as_str()
-    };
-    let lang = sanitize_audio_lang(body.get("language").and_then(|v| v.as_str()));
     let fname = if clean_mime.contains("wav") {
         "audio.wav"
     } else if clean_mime.contains("ogg") {
         "audio.ogg"
     } else if clean_mime.contains("mp4") || clean_mime.contains("m4a") {
         "audio.m4a"
+    } else if clean_mime.contains("mpeg") {
+        "audio.mp3"
+    } else if clean_mime.contains("flac") {
+        "audio.flac"
     } else {
         "audio.webm"
     };
@@ -229,7 +268,7 @@ pub async fn api_audio_stt(
         let fname_s = fname.to_string();
         let mime_s = clean_mime.to_string();
         let lang_s = lang.clone();
-        let payload = tokio::task::spawn_blocking(move || {
+        let payload = match tokio::task::spawn_blocking(move || {
             let mut p = Vec::with_capacity(bytes.len() + 256);
             p.extend_from_slice(
                 format!(
@@ -247,7 +286,12 @@ pub async fn api_audio_stt(
             p
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return Json(json!({ "ok": false, "error": format!("STT gövdesi hazırlanamadı: {e}") }));
+            }
+        };
         match state
             .http
             .post(&url)
@@ -261,7 +305,10 @@ pub async fn api_audio_stt(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let val = resp.json::<Value>().await.unwrap_or(json!({}));
+                let raw_txt = minus_browser::read_response_text_limited(resp, 2 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let val = serde_json::from_str::<Value>(&raw_txt).unwrap_or(json!({}));
                 let text = val
                     .get("text")
                     .and_then(|v| v.as_str())
@@ -285,13 +332,29 @@ pub async fn api_audio_stt(
         }
     }
 
+    if !allow_cloud_stt {
+        let ms = started.elapsed().as_millis() as u64;
+        return Json(json!({
+            "ok": false,
+            "ms": ms,
+            "error": if last_err.is_empty() {
+                "Yerel whisper-server kapalı; bulut STT için allow_cloud_stt: true gerekir.".to_string()
+            } else {
+                format!("Yerel STT başarısız ({last_err}); bulut STT için allow_cloud_stt: true gerekir.")
+            }
+        }));
+    }
+    let b64_body = b64_for_cloud.unwrap_or_default();
+
     let data_dir = state.paths.data_dir.clone();
     let cfg = tokio::task::spawn_blocking(move || minus_rag::load_embed_config(&data_dir))
         .await
         .unwrap_or_default();
 
     // 2. Katman: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo)
-    if let Some((acc, tok)) = minus_rag::discover_cloudflare_creds(&cfg) {
+    if let Some((acc, tok)) = minus_rag::discover_cloudflare_creds(&cfg)
+        && minus_rag::is_valid_cf_account_id(&acc)
+    {
         let cf_url = format!(
             "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/@cf/openai/whisper-large-v3-turbo",
             acc.trim()
@@ -309,7 +372,9 @@ pub async fn api_audio_stt(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(val) = resp.json::<Value>().await {
+                if let Ok(raw_txt) = minus_browser::read_response_text_limited(resp, 2 * 1024 * 1024).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw_txt)
+                {
                     let text = val
                         .pointer("/result/text")
                         .and_then(|v| v.as_str())
@@ -335,7 +400,9 @@ pub async fn api_audio_stt(
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let txt = resp.text().await.unwrap_or_default();
+                let txt = minus_browser::read_response_text_limited(resp, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
                 let safe_snip: String = redact_error_secrets(&txt, &tok).chars().take(180).collect();
                 last_err = format!("cloudflare_whisper HTTP {code}: {safe_snip}");
             }
@@ -372,7 +439,9 @@ pub async fn api_audio_stt(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(val) = resp.json::<Value>().await {
+                if let Ok(raw_txt) = minus_browser::read_response_text_limited(resp, 2 * 1024 * 1024).await
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw_txt)
+                {
                     let raw = val
                         .pointer("/candidates/0/content/parts/0/text")
                         .and_then(|v| v.as_str())
@@ -433,6 +502,14 @@ mod tests {
         assert!(is_stt_silence_hallucination("Abone olmayı unutmayın!"));
         assert!(is_stt_silence_hallucination("Altyazı M.K."));
         assert!(!is_stt_silence_hallucination("Bugün hava çok güzel."));
+    }
+
+    #[test]
+    fn sanitize_audio_mime_enforces_allowlist() {
+        assert_eq!(sanitize_audio_mime("audio/wav; codecs=pcm"), "audio/wav");
+        assert_eq!(sanitize_audio_mime("AUDIO/OGG"), "audio/ogg");
+        assert_eq!(sanitize_audio_mime("audio/x-evil-payload"), "audio/webm");
+        assert_eq!(sanitize_audio_mime("text/html"), "audio/webm");
     }
 }
 

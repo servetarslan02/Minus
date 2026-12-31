@@ -10,14 +10,55 @@ use serde_json::{json, Value};
 use std::{
     convert::Infallible,
     env, fs,
+    path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use tokio::sync::mpsc;
+
+static LLAMA_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static AGENT_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn rotate_and_create_log(path: &Path) -> std::io::Result<fs::File> {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() > 0
+    {
+        let mut prev_os = path.as_os_str().to_os_string();
+        prev_os.push(".prev");
+        let prev = std::path::PathBuf::from(prev_os);
+        let _ = fs::remove_file(&prev);
+        let _ = fs::rename(path, &prev);
+    }
+    fs::File::create(path)
+}
+
+fn is_sse_stream_stopped_event(chunk: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(chunk);
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(payload)
+            && val.get("type").and_then(|v| v.as_str()) == Some("stream_stopped")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn start_llama_server(state: &AppState) -> Value {
+    let _lifecycle_guard = LLAMA_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if port_open(state.paths.llama_port) {
         return json!({ "ok": true, "already_running": true, "running": true });
     }
@@ -31,10 +72,10 @@ pub fn start_llama_server(state: &AppState) -> Value {
     let _ = fs::create_dir_all(&state.paths.slot_kv_dir);
     let _ = fs::create_dir_all(&state.paths.logs_dir);
 
-    let out_log = fs::File::create(state.paths.logs_dir.join("llama-server.out.log"))
+    let out_log = rotate_and_create_log(&state.paths.logs_dir.join("llama-server.out.log"))
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    let err_log = fs::File::create(state.paths.logs_dir.join("llama-server.log"))
+    let err_log = rotate_and_create_log(&state.paths.logs_dir.join("llama-server.log"))
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
@@ -70,7 +111,11 @@ pub fn start_llama_server(state: &AppState) -> Value {
     if !path_parts.is_empty() {
         let cur_path = env::var("PATH").unwrap_or_default();
         path_parts.push(cur_path);
-        cmd.env("PATH", path_parts.join(";"));
+        #[cfg(windows)]
+        let sep = ";";
+        #[cfg(not(windows))]
+        let sep = ":";
+        cmd.env("PATH", path_parts.join(sep));
     }
 
     match cmd.spawn() {
@@ -87,6 +132,9 @@ pub fn start_llama_server(state: &AppState) -> Value {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let running = port_open(state.paths.llama_port);
+            if !running {
+                let _ = state.supervisor.stop_child("llama-server");
+            }
             json!({
                 "ok": running,
                 "started": running,
@@ -101,15 +149,24 @@ pub fn start_llama_server(state: &AppState) -> Value {
 
 /// `llama-server.exe` sürecini doğrudan durdurur — PowerShell gerektirmez (Aşama 3.3).
 pub fn stop_llama_server(state: &AppState) -> Value {
+    let _lifecycle_guard = LLAMA_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let _ = state.supervisor.stop_child("llama-server");
     if let Some(mut c) = state.llama_proc.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = c.kill();
         let _ = c.wait();
     }
-    json!({ "ok": true, "running": port_open(state.paths.llama_port) })
+    let running = port_open(state.paths.llama_port);
+    json!({ "ok": !running, "running": running })
 }
 
 pub fn start_agent_api(state: &AppState) -> Value {
+    let _lifecycle_guard = AGENT_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if port_open(state.paths.agent_api_port) {
         return json!({ "ok": true, "already_running": true });
     }
@@ -117,7 +174,7 @@ pub fn start_agent_api(state: &AppState) -> Value {
         return json!({ "ok": false, "error": format!("Bulunamadı: {}", state.paths.docker_agent_exe.display()) });
     }
     let _ = fs::create_dir_all(&state.paths.logs_dir);
-    let (agent_out, agent_err) = match fs::File::create(state.paths.logs_dir.join("agent-api-web.log")) {
+    let (agent_out, agent_err) = match rotate_and_create_log(&state.paths.logs_dir.join("agent-api-web.log")) {
         Ok(f) => {
             let err = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
             (Stdio::from(f), err)
@@ -167,6 +224,7 @@ pub fn start_agent_api(state: &AppState) -> Value {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            let _ = state.supervisor.stop_child("docker-agent");
             json!({ "ok": false, "error": "docker-agent portu zaman aşımına uğradı" })
         }
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -174,19 +232,25 @@ pub fn start_agent_api(state: &AppState) -> Value {
 }
 
 pub fn stop_agent_api(state: &AppState) -> Value {
+    let _lifecycle_guard = AGENT_LIFECYCLE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let _ = state.supervisor.stop_child("docker-agent");
     if let Some(mut c) = state.agent_proc.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = c.kill();
         let _ = c.wait();
     }
-    json!({ "ok": true, "running": port_open(state.paths.agent_api_port) })
+    let running = port_open(state.paths.agent_api_port);
+    json!({ "ok": !running, "running": running })
 }
 
 pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(128);
     tokio::spawn(async move {
         let mut idx = 0usize;
-        let mut saw_stopped = false;
+        let mut stopped_emitted = false;
+        let mut last_emit = std::time::Instant::now();
         loop {
             // Kilitten önce Notify kaydını etkinleştir: notify_waiters() çağrısı
             // kilit bırakma ile await arasında asla kaybolmaz (1 sn takılmayı önler).
@@ -205,17 +269,19 @@ pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
             };
             let had_chunk = !chunk.is_empty();
             for bytes in chunk {
-                if bytes.windows(14).any(|w| w == b"stream_stopped") {
-                    saw_stopped = true;
+                if is_sse_stream_stopped_event(&bytes) {
+                    stopped_emitted = true;
                 }
                 if tx.send(Ok(bytes)).await.is_err() {
                     return;
                 }
+                last_emit = std::time::Instant::now();
             }
             if is_done {
                 // İptal yarışı koruması: arka plan görevi henüz stream_stopped yazmadan
                 // cancelled=true ile kapanıyorsak istemciye kesin user_cancelled + [DONE] ilet.
-                if is_cancelled && !saw_stopped {
+                if is_cancelled && !stopped_emitted {
+                    stopped_emitted = true;
                     let _ = tx
                         .send(Ok(Bytes::from_static(
                             b"data: {\"type\":\"stream_stopped\",\"reason\":\"user_cancelled\"}\n\n",
@@ -223,10 +289,17 @@ pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
                         .await;
                     let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
                 }
+                let _ = stopped_emitted;
                 break;
             }
             if !had_chunk {
                 let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
+                if last_emit.elapsed() >= Duration::from_secs(15) {
+                    if tx.send(Ok(Bytes::from_static(b": keep-alive\n\n"))).await.is_err() {
+                        return;
+                    }
+                    last_emit = std::time::Instant::now();
+                }
             }
         }
     });
@@ -280,15 +353,15 @@ mod tests {
 
     #[test]
     fn repair_and_parse_tool_calls() {
-        let raw = "```json\n{\"name\": \"not_oku\", \"arguments\": {\"ad\": \"plan.md\" , }, \"note\": \"a,}\"}\n```";
-        let repaired = repair_json_snippet(raw).expect("should repair json");
-        assert_eq!(repaired["name"], json!("not_oku"));
+        let raw = "```json\n{\"name\": \"note_read\", \"arguments\": {\"ad\": \"plan.md\" , }, \"note\": \"a,}\"}\n```";
+        let repaired = repair_relaxed_json(raw).expect("should repair json");
+        assert_eq!(repaired["name"], json!("note_read"));
         assert_eq!(repaired["note"], json!("a,}"));
 
-        let text = "Kontrol ediyorum <tool_call>{\"name\":\"arac_bul\",\"arguments\":{\"sorgu\":\"ekran\"}}</tool_call> tamam.";
-        let calls = parse_tool_calls(text);
+        let text = "Kontrol ediyorum <tool_call>{\"name\":\"find_tool\",\"arguments\":{\"query\":\"ekran\"}}</tool_call> tamam.";
+        let calls = extract_healed_tool_calls(text);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["name"], json!("arac_bul"));
+        assert_eq!(calls[0].name, "find_tool");
     }
 
     #[test]
@@ -516,5 +589,45 @@ mod tests {
         assert!(summary_fb.contains("[OTOMATIK OZET]"));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn rotate_and_create_log_preserves_previous_log() {
+        let dir = std::env::temp_dir().join(format!("minus_rot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("llama-server.log");
+        fs::write(&log_path, "first run\n").unwrap();
+        {
+            use std::io::Write;
+            let mut f = rotate_and_create_log(&log_path).unwrap();
+            writeln!(f, "second run").unwrap();
+        }
+        let prev = dir.join("llama-server.log.prev");
+        assert_eq!(fs::read_to_string(&prev).unwrap(), "first run\n");
+        assert!(fs::read_to_string(&log_path).unwrap().contains("second run"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pipe_job_response_does_not_skip_cancel_when_content_mentions_stream_stopped() {
+        use axum::body::to_bytes;
+        let job = Arc::new(StreamJob {
+            inner: Mutex::new(StreamJobInner {
+                events: vec![Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"stream_stopped\"}}]}\n\n",
+                )],
+                done: false,
+                cancelled: true,
+                start_ts: 0,
+                user_text: "test".into(),
+            }),
+            notify: tokio::sync::Notify::new(),
+        });
+        let resp = pipe_job_response(job);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("\"type\":\"stream_stopped\""));
+        assert!(text.contains("data: [DONE]"));
     }
 }

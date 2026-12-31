@@ -1,13 +1,24 @@
+import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useState } from "react";
 import { Cloud, Play, Plus, Trash2, Zap } from "lucide-react";
-import { getAuthHeaders } from "../../api.js";
+import { api } from "../../api.js";
 import { Badge, Button } from "../ui.jsx";
+
+function isSafeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export default function CloudProvidersCard({ onActivated, toast }) {
   const [providers, setProviders] = useState([]);
   const [activeId, setActiveId] = useState("local");
   const [edits, setEdits] = useState({});
-  const [busyId, setBusyId] = useState("");
+  const [busyMap, setBusyMap] = useState({});
+  const setBusyKey = (k, val) => setBusyMap((prev) => ({ ...prev, [k]: val }));
   const [testResult, setTestResult] = useState({});
   const [customOpen, setCustomOpen] = useState(false);
   const [customForm, setCustomForm] = useState({
@@ -20,8 +31,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
 
   const loadProviders = useCallback(async () => {
     try {
-      const r = await fetch("/api/cloud/providers", { headers: getAuthHeaders() });
-      const d = await r.json();
+      const d = await api("/api/cloud/providers");
       if (d?.ok && Array.isArray(d.providers)) {
         setProviders(d.providers);
         setActiveId(d.active_id || "local");
@@ -37,11 +47,18 @@ export default function CloudProvidersCard({ onActivated, toast }) {
     edits[p.id]?.[key] !== undefined ? edits[p.id][key] : fallback;
 
   const setField = (id, key, val) => {
-    setEdits((prev) => ({ ...prev, [id]: { ...(prev[id] || {}), [key]: val } }));
+    setEdits((prev) => ({ ...prev, [id]: { ...prev[id], [key]: val } }));
   };
 
   const saveProvider = async (p) => {
-    setBusyId(`save:${p.id}`);
+    const key = `save:${p.id}`;
+    if (busyMap[key]) return;
+    const baseUrl = getField(p, "base_url", p.base_url || "");
+    if (baseUrl && !isSafeHttpUrl(baseUrl)) {
+      toast?.("Geçerli bir http/https bağlantı adresi girin", "err");
+      return;
+    }
+    setBusyKey(key, true);
     try {
       const body = {
         id: p.id,
@@ -53,57 +70,55 @@ export default function CloudProvidersCard({ onActivated, toast }) {
         enabled: true,
       };
       if (p.provider !== "cloudflare" || edits[p.id]?.base_url !== undefined) {
-        body.base_url = getField(p, "base_url", p.base_url || "");
+        body.base_url = baseUrl;
       }
-      const r = await fetch("/api/cloud/providers", {
+      const d = await api("/api/cloud/providers", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify(body),
       });
-      const d = await r.json();
       if (d?.ok) {
         setProviders(d.providers || []);
         setActiveId(d.active_id || "local");
         setEdits((prev) => ({ ...prev, [p.id]: {} }));
         toast?.(`${p.name} kaydedildi`, "ok");
       } else {
-        toast?.(d?.error || "Kaydedilemedi", "error");
+        toast?.(d?.error || "Kaydedilemedi", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Kaydetme sırasında bağlantı hatası", "error");
+      toast?.(e?.message || "Kaydetme sırasında bağlantı hatası", "err");
     } finally {
-      setBusyId("");
+      setBusyKey(key, false);
     }
   };
 
   const testProvider = async (p) => {
-    setBusyId(`test:${p.id}`);
+    const key = `test:${p.id}`;
+    if (busyMap[key]) return;
+    setBusyKey(key, true);
     try {
-      const r = await fetch("/api/cloud/providers/test", {
+      const d = await api("/api/cloud/providers/test", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ id: p.id }),
       });
-      const d = await r.json();
       setTestResult((prev) => ({ ...prev, [p.id]: d }));
       if (d?.ok) toast?.(`${p.name}: OK (${d.latency_ms} ms)`, "ok");
-      else toast?.(d?.error || "Bağlantı testi başarısız", "error");
+      else toast?.(d?.error || "Bağlantı testi başarısız", "err");
     } catch (e) {
-      toast?.(e?.message || "Bağlantı testi sırasında hata oluştu", "error");
+      toast?.(e?.message || "Bağlantı testi sırasında hata oluştu", "err");
     } finally {
-      setBusyId("");
+      setBusyKey(key, false);
     }
   };
 
   const activateProvider = async (id) => {
-    setBusyId(`act:${id}`);
+    const key = `act:${id}`;
+    if (busyMap[key]) return;
+    setBusyKey(key, true);
     try {
-      const r = await fetch("/api/cloud/providers/activate", {
+      const d = await api("/api/cloud/providers/activate", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ id }),
       });
-      const d = await r.json();
       if (d?.ok) {
         setProviders(d.providers || []);
         setActiveId(d.active_id || "local");
@@ -113,49 +128,60 @@ export default function CloudProvidersCard({ onActivated, toast }) {
           "ok"
         );
       } else {
-        toast?.(d?.error || "Aktifleştirilemedi", "error");
+        toast?.(d?.error || "Aktifleştirilemedi", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Aktifleştirme sırasında hata oluştu", "error");
+      toast?.(e?.message || "Aktifleştirme sırasında hata oluştu", "err");
     } finally {
-      setBusyId("");
+      setBusyKey(key, false);
     }
   };
 
   const deleteProvider = async (id) => {
-    setBusyId(`del:${id}`);
+    const key = `del:${id}`;
+    if (busyMap[key]) return;
+    const ok = await confirmAction({
+      title: "Sağlayıcıyı Sil",
+      description: `"${id}" bulut sağlayıcısı yapılandırmadan kaldırılacak.`,
+      confirmText: "Sil",
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusyKey(key, true);
     try {
-      const r = await fetch(`/api/cloud/providers/${encodeURIComponent(id)}`, {
+      const d = await api(`/api/cloud/providers/${encodeURIComponent(id)}`, {
         method: "DELETE",
-        headers: getAuthHeaders(),
       });
-      const d = await r.json();
       if (d?.ok) {
         setProviders(d.providers || []);
         setActiveId(d.active_id || "local");
         onActivated?.();
         toast?.(`${id} temizlendi / silindi`, "ok");
       } else {
-        toast?.(d?.error || "Silinemedi", "error");
+        toast?.(d?.error || "Silinemedi", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Silme sırasında bağlantı hatası", "error");
+      toast?.(e?.message || "Silme sırasında bağlantı hatası", "err");
     } finally {
-      setBusyId("");
+      setBusyKey(key, false);
     }
   };
 
   const addCustom = async () => {
     const id = customForm.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
     if (!id || !customForm.base_url.trim()) {
-      toast?.("Sağlayıcı kısa adı ve bağlantı adresi gerekli", "error");
+      toast?.("Sağlayıcı kısa adı ve bağlantı adresi gerekli", "err");
       return;
     }
-    setBusyId("custom");
+    if (!isSafeHttpUrl(customForm.base_url.trim())) {
+      toast?.("Geçerli bir http/https bağlantı adresi girin", "err");
+      return;
+    }
+    if (busyMap.custom) return;
+    setBusyKey("custom", true);
     try {
-      const r = await fetch("/api/cloud/providers", {
+      const d = await api("/api/cloud/providers", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           id,
           provider: "custom",
@@ -166,19 +192,18 @@ export default function CloudProvidersCard({ onActivated, toast }) {
           enabled: true,
         }),
       });
-      const d = await r.json();
       if (d?.ok) {
         setProviders(d.providers || []);
         setCustomForm({ id: "", name: "", base_url: "", model: "", api_key: "" });
         setCustomOpen(false);
         toast?.("Özel bulut sağlayıcısı eklendi", "ok");
       } else {
-        toast?.(d?.error || "Özel sağlayıcı eklenemedi", "error");
+        toast?.(d?.error || "Özel sağlayıcı eklenemedi", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Özel sağlayıcı eklenirken bağlantı hatası", "error");
+      toast?.(e?.message || "Özel sağlayıcı eklenirken bağlantı hatası", "err");
     } finally {
-      setBusyId("");
+      setBusyKey("custom", false);
     }
   };
 
@@ -201,7 +226,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
             <Button
               size="xs"
               variant="secondary"
-              disabled={busyId === "act:local"}
+              disabled={Boolean(busyMap["act:local"])}
               onClick={() => activateProvider("local")}
               className="!h-8 !rounded-xl"
             >
@@ -251,7 +276,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
             <Button
               size="xs"
               variant="primary"
-              disabled={busyId === "custom"}
+              disabled={Boolean(busyMap.custom)}
               onClick={addCustom}
               className="!h-9 !rounded-xl shrink-0"
             >
@@ -287,7 +312,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
                   <Button
                     size="xs"
                     variant="ghost"
-                    disabled={busyId === `test:${p.id}` || !p.has_key}
+                    disabled={Boolean(busyMap[`test:${p.id}`]) || !p.has_key}
                     onClick={() => testProvider(p)}
                     title="Canlı bağlantı testi"
                     className="!h-8 !rounded-xl"
@@ -298,7 +323,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
                   <Button
                     size="xs"
                     variant={isAct ? "secondary" : "primary"}
-                    disabled={busyId === `act:${p.id}` || !p.has_key || isAct}
+                    disabled={Boolean(busyMap[`act:${p.id}`]) || !p.has_key || isAct}
                     onClick={() => activateProvider(p.id)}
                     className="!h-8 !rounded-xl"
                   >
@@ -309,7 +334,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
                     <Button
                       size="xs"
                       variant="danger"
-                      disabled={busyId === `del:${p.id}`}
+                      disabled={Boolean(busyMap[`del:${p.id}`])}
                       onClick={() => deleteProvider(p.id)}
                       title="Anahtarı temizle / sil"
                       className="!h-8 !w-8 !p-0 !rounded-xl"
@@ -339,7 +364,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
                     size="xs"
                     variant="secondary"
                     className="!h-9 !rounded-xl shrink-0"
-                    disabled={busyId === `save:${p.id}`}
+                    disabled={Boolean(busyMap[`save:${p.id}`])}
                     onClick={() => saveProvider(p)}
                   >
                     Kaydet

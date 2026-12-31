@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { api, getAuthHeaders } from "../api.js";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { api } from "../api.js";
 import { mergeSessionContextsFromServer } from "../utils/contextMath.js";
 import {
   createScrollLatch,
@@ -12,32 +12,47 @@ import {
 
 export function useAppTelemetry({
   sbSearch, setStatus, setSessions, setModelsData,
-  setSlots, setLiveMetrics, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
+  setSlots, setLiveMetrics, setSessionCtxById,
   setRunningSessionIds, setCompletedUnreadIds, toast,
   activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
   scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
-  svcPopOpen, setSvcPopOpen, svcPopRef, wsPopOpen, setWsPopOpen, wsPopRef,
+  svcPopOpen, setSvcPopOpen, svcPopRef,
   slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
-  setStudioOpen, setStudioTab, setCmdOpen,
-  newChat, openSession, messages, sessionId,
-  setBackendCommands, setAtOpen, setAtQuery, setAtIdx, input, setSlashIdx,
+  setStudioOpen, setCmdOpen,
+  newChat, openSession, messages,
+  setAtOpen,
   slashNavByKeyRef,
-  inputRef, mediaRecRef, sessions, setPreviewArtifact, setRenamingId, setWorkDir,
-  slashIdx, streaming, turnRef, vadAudioCtxRef, vadTimerRef, workDir,
+  inputRef, setPreviewArtifact, setRenamingId,
+  slashIdx, streaming, turnRef,
 }) {
+  const sbSearchRef = useRef(sbSearch);
+  sbSearchRef.current = sbSearch;
+  const statusInFlightRef = useRef(false);
+  const statusAbortRef = useRef(null);
+  const slotsInFlightRef = useRef(false);
+  const slotsAbortRef = useRef(null);
+
   const refreshStatus = async () => {
+    if (statusInFlightRef.current) return;
+    statusInFlightRef.current = true;
+    statusAbortRef.current?.abort();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    statusAbortRef.current = ctrl;
     try {
-      const st = await api("/api/status");
+      const st = await api("/api/status", ctrl ? { signal: ctrl.signal } : {});
       setStatus(st);
-      if (st.root_dir) setWorkDir((prev) => prev || st.root_dir);
     } catch {
       /* yoksay */
+    } finally {
+      if (statusAbortRef.current === ctrl) statusAbortRef.current = null;
+      statusInFlightRef.current = false;
     }
   };
 
-  const loadSessions = async (q = sbSearch) => {
+  const loadSessions = async (q) => {
+    const query = q !== undefined ? q : sbSearchRef.current;
     try {
-      const d = await api(`/api/sessions?limit=90&q=${encodeURIComponent(q)}`);
+      const d = await api(`/api/sessions?limit=90&q=${encodeURIComponent(query ?? "")}`);
       const list = d.sessions || [];
       setSessions(list);
       setSessionCtxById((prev) =>
@@ -45,7 +60,7 @@ export function useAppTelemetry({
       );
       return list;
     } catch {
-      return [];
+      return null;
     }
   };
 
@@ -57,6 +72,14 @@ export function useAppTelemetry({
       /* yoksay */
     }
   };
+
+  // Bir kez kurulan dinleyici ve zamanlayıcılar her çalıştığında güncel işlevleri kullanır.
+  const refreshStatusNow = useEffectEvent(refreshStatus);
+  const loadSessionsNow = useEffectEvent(loadSessions);
+  const loadModelsNow = useEffectEvent(loadModels);
+  const openSessionNow = useEffectEvent(openSession);
+  const newChatNow = useEffectEvent(newChat);
+  const notify = useEffectEvent(toast);
 
   const wakeSlotsPollRef = useRef(null);
   const bgRunningRef = useRef(0);
@@ -81,10 +104,16 @@ export function useAppTelemetry({
         schedule();
         return;
       }
+      if (slotsInFlightRef.current) {
+        schedule();
+        return;
+      }
+      slotsInFlightRef.current = true;
+      slotsAbortRef.current?.abort();
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      slotsAbortRef.current = ctrl;
       try {
-        const r = await fetch("/api/slots", { headers: getAuthHeaders() });
-        if (!r.ok) return;
-        const d = await r.json();
+        const d = await api("/api/slots", ctrl ? { signal: ctrl.signal } : {});
         if (!alive) return;
         setSlots((prev) =>
           prev &&
@@ -141,11 +170,11 @@ export function useAppTelemetry({
               }
               return merged;
             });
-            toast?.("Arka plandaki sohbet yanıtı hazır.");
+            notify("Arka plandaki sohbet yanıtı hazır.");
             if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted" && document.hidden) {
               try { new Notification("Minus", { body: "Arka plandaki sohbet yanıtı hazır." }); } catch {}
             }
-            loadSessions?.();
+            loadSessionsNow();
           }
           prevActiveSidsRef.current = activeSids;
         }
@@ -156,7 +185,7 @@ export function useAppTelemetry({
           (activeSids.includes(sidNow) || (prevRecallSeq !== null && recallSeq > prevRecallSeq))
         ) {
           reattachInFlightRef.current = true;
-          Promise.resolve(openSession?.(sidNow)).finally(() => {
+          Promise.resolve(openSessionNow(sidNow)).finally(() => {
             setTimeout(() => {
               reattachInFlightRef.current = false;
             }, 600);
@@ -164,7 +193,7 @@ export function useAppTelemetry({
         }
         const strataExactUsed =
           d.context_fill?.source === "strata-metrics" ? Number(d.context_fill.used || 0) : null;
-        if (strataExactUsed !== null && sidNow && streamingRef.current) {
+        if (strataExactUsed !== null && strataExactUsed > 0 && sidNow && streamingRef.current) {
           setSessionCtxById((prev) =>
             prev[sidNow] === strataExactUsed ? prev : { ...prev, [sidNow]: strataExactUsed }
           );
@@ -348,6 +377,8 @@ export function useAppTelemetry({
       } catch {
         /* yoksay */
       } finally {
+        if (slotsAbortRef.current === ctrl) slotsAbortRef.current = null;
+        slotsInFlightRef.current = false;
         schedule();
       }
     };
@@ -360,8 +391,14 @@ export function useAppTelemetry({
       alive = false;
       wakeSlotsPollRef.current = null;
       if (timer) clearTimeout(timer);
+      slotsAbortRef.current?.abort();
+      slotsAbortRef.current = null;
+      slotsInFlightRef.current = false;
     };
-  }, []);
+  }, [
+    activeSessionRef, streamingRef, turnRef, slotSampleRef, setSlots, setLiveMetrics, setSessionCtxById,
+    setRunningSessionIds, setCompletedUnreadIds,
+  ]);
 
   useEffect(() => {
     if (streaming) {
@@ -370,30 +407,58 @@ export function useAppTelemetry({
   }, [streaming]);
 
   useEffect(() => {
-    refreshStatus();
-    loadModels();
-    loadSessions("");
+    let mounted = true;
+    let retryTimer = null;
+    refreshStatusNow();
+    loadModelsNow();
+    const restoreLastSession = (attempt = 0) => {
+      loadSessionsNow("").then((list) => {
+        if (!mounted || activeSessionRef.current) return;
+        if (!Array.isArray(list)) {
+          if (attempt < 2) {
+            retryTimer = setTimeout(() => restoreLastSession(attempt + 1), 600);
+          }
+          return;
+        }
+        try {
+          const lastSid = localStorage.getItem("minus-last-session");
+          if (lastSid && list.some((s) => s && s.id === lastSid)) {
+            openSessionNow(lastSid);
+          } else if (lastSid) {
+            localStorage.removeItem("minus-last-session");
+          }
+        } catch {
+          /* yoksay */
+        }
+      });
+    };
+    restoreLastSession(0);
     const iv = setInterval(() => {
-      if (!document.hidden) refreshStatus();
+      if (!document.hidden) refreshStatusNow();
     }, 1500);
     const onVis = () => {
-      if (!document.hidden) refreshStatus();
+      if (!document.hidden) refreshStatusNow();
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
+      mounted = false;
+      if (retryTimer) clearTimeout(retryTimer);
       clearInterval(iv);
       document.removeEventListener("visibilitychange", onVis);
+      statusAbortRef.current?.abort();
+      statusAbortRef.current = null;
+      statusInFlightRef.current = false;
     };
-  }, []);
+  }, [activeSessionRef]);
 
   useEffect(() => {
     if (!didMountSearchRef.current) {
       didMountSearchRef.current = true;
       return;
     }
-    const t = setTimeout(() => loadSessions(sbSearch), 180);
+    const t = setTimeout(() => loadSessionsNow(sbSearch), 180);
     return () => clearTimeout(t);
-  }, [sbSearch]);
+  }, [sbSearch, didMountSearchRef]);
 
   const atBottomRef = useRef(true);
   const scrollLatchRef = useRef(null);
@@ -495,7 +560,7 @@ export function useAppTelemetry({
       el.removeEventListener("touchmove", handleTouchMove);
       ro?.disconnect();
     };
-  }, []);
+  }, [scrollRef, chatContentRef]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -514,7 +579,7 @@ export function useAppTelemetry({
       });
       setShowScrollDown(nextShow);
     }
-  }, [messages, streaming]);
+  }, [messages, streaming, scrollRef]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -528,7 +593,7 @@ export function useAppTelemetry({
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        newChat();
+        newChatNow();
       }
       if (e.key === "Escape") {
         setModelPopOpen(false);
@@ -538,41 +603,18 @@ export function useAppTelemetry({
         setPreviewArtifact(null);
         setStudioOpen(false);
         setCmdOpen(false);
-        setWsPopOpen(false);
         setRenamingId(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [
+    setModelPopOpen, setSvcPopOpen, setSlashOpen, setAtOpen, setPreviewArtifact, setStudioOpen, setCmdOpen, setRenamingId,
+  ]);
 
   useEffect(() => {
-    return () => {
-      if (vadTimerRef.current) {
-        clearInterval(vadTimerRef.current);
-        vadTimerRef.current = null;
-      }
-      if (vadAudioCtxRef.current) {
-        vadAudioCtxRef.current.close().catch(() => {});
-        vadAudioCtxRef.current = null;
-      }
-      try {
-        const mr = mediaRecRef.current;
-        if (mr) {
-          mr.onstop = null;
-          if (mr.state !== "inactive") mr.stop();
-          mr.stream?.getTracks().forEach((tr) => tr.stop());
-        }
-      } catch {}
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!wsPopOpen && !modelPopOpen && !svcPopOpen && !slashOpen) return;
+    if (!modelPopOpen && !svcPopOpen && !slashOpen) return;
     const onOutsideClick = (e) => {
-      if (wsPopOpen && wsPopRef.current && !wsPopRef.current.contains(e.target)) {
-        setWsPopOpen(false);
-      }
       if (modelPopOpen && modelPopRef.current && !modelPopRef.current.contains(e.target)) {
         setModelPopOpen(false);
       }
@@ -591,7 +633,10 @@ export function useAppTelemetry({
     };
     document.addEventListener("mousedown", onOutsideClick);
     return () => document.removeEventListener("mousedown", onOutsideClick);
-  }, [wsPopOpen, modelPopOpen, svcPopOpen, slashOpen]);
+  }, [
+    modelPopOpen, svcPopOpen, slashOpen, modelPopRef, svcPopRef, slashPopRef, slashBtnRef, inputRef,
+    setModelPopOpen, setSvcPopOpen, setSlashOpen,
+  ]);
 
   useEffect(() => {
     if (!slashOpen || !slashNavByKeyRef.current) return;
@@ -604,7 +649,7 @@ export function useAppTelemetry({
     }
     const el = container.querySelector(`[data-slash-idx="${slashIdx}"]`);
     el?.scrollIntoView({ block: "nearest" });
-  }, [slashOpen, slashIdx]);
+  }, [slashOpen, slashIdx, slashNavByKeyRef, slashPopRef]);
 
   return { refreshStatus, loadSessions, loadModels, scrollToBottom, atBottomRef, showScrollDown, setShowScrollDown };
 }

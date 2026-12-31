@@ -1,18 +1,34 @@
 import ComposerPopups from "./ComposerPopups.jsx";
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Plus, ArrowUp, ArrowDown, Square, X, Mic, MicOff } from "lucide-react";
+import { Plus, ArrowRight, ArrowDown, Square, X, Mic, MicOff, Paperclip, Globe, Video, ChevronDown, ChevronRight } from "lucide-react";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
+import { api } from "../../api.js";
+import { Badge } from "../ui.jsx";
+import ModelBrandIcon from "../ModelBrandIcon.jsx";
 import { EffortToggle } from "./ChatWidgets.jsx";
 import ContextRing from "./ContextRing.jsx";
 import { buildPromptHistory, loadInputHistory, pushInputHistory, stepInputHistory } from "../../utils/inputHistory.js";
 
 export default function ChatComposer({ ctx, padClassName = "" }) {
-  const { activeCtx, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, cancelQueuedPrompt, compacting, currentSessionCtx, diffDismissedBySession, diffFile, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, markPathsReverted, messages, modelLoading, onAcceptOrDismissDiff, openDiffDrawer, pickWorkspaceFile, queuedItems, revertedPaths, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slashPopRef, slots, steerMessage, stopStream, streaming, toast, todos, toggleMic, tokenMeta } = ctx;
+  const { activateModel, activeCtx, activeModel, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, compacting, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, loadModels, messages, modelLoading, modelPopOpen, modelPopRef, modelsData, openStudio, pickWorkspaceFile, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setModelPopOpen, setSlashIdx, setSlashOpen, setSvcPopOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slots, stopStream, streaming, toast, toggleMic, tokenMeta } = ctx;
   const queueMode = Boolean(streaming || compacting || modelLoading);
   const [storedHistory, setStoredHistory] = useState(() => loadInputHistory());
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const plusMenuRef = useRef(null);
   const historyNavRef = useRef({ cursor: -1, draft: "" });
   const promptHistory = useMemo(() => buildPromptHistory(messages, storedHistory), [messages, storedHistory]);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const onDown = (e) => {
+      if (plusMenuRef.current && !plusMenuRef.current.contains(e.target)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [plusMenuOpen]);
 
   const recordSentPrompt = (txt) => {
     if (String(txt || "").trim()) {
@@ -38,14 +54,15 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   whileTap={{ scale: 0.94 }}
                   title="En alta in"
                   aria-label="En alta in"
-                  className="glass-panel absolute -top-11 right-3 w-8 h-8 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center z-30 cursor-pointer transition-colors"
+                  data-testid="scroll-to-bottom-btn"
+                  className="absolute -top-11 left-1/2 -translate-x-1/2 w-8 h-8 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-active)] shadow-[0_6px_18px_rgba(0,0,0,0.45)] flex items-center justify-center z-30 cursor-pointer transition-colors"
                 >
                   <ArrowDown className="w-4 h-4" />
                 </motion.button>
               )}
             </AnimatePresence>
             <ComposerPopups ctx={ctx} />
-            <div className="composer-dock rounded-[24px] flex flex-col">
+            <div className="composer-dock rounded-[18px] flex flex-col">
               <AnimatePresence>
                 {attachUrl && (
                   <motion.div
@@ -269,30 +286,116 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
+                    if (!input.trim() && !attachUrl && attachedDocs.length === 0) return;
                     recordSentPrompt(input);
                     const trimmed = input.trim();
-                    if (queueMode && (trimmed || attachedDocs.length > 0) && !trimmed.startsWith("/")) {
+                    if (queueMode && !trimmed.startsWith("/")) {
                       enqueuePrompt(input);
                     } else {
                       sendMessage();
                     }
                   }
                 }}
-                placeholder="Minus'a bir şey sor… (/ komut · @ dosya)"
-                className="w-full min-w-0 bg-transparent text-[14.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none resize-none leading-relaxed min-h-[46px] max-h-[220px] px-4 pt-3.5 pb-2"
+                placeholder="İstediğinizi sorun, bahsetmek için @, işlemler için /"
+                className="w-full min-w-0 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none resize-none leading-relaxed min-h-[44px] max-h-[220px] px-4 pt-3.5 pb-2"
               />
 
-              <div className="flex items-center justify-between gap-2 px-3 pb-3 pt-1">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => fileRef.current?.click()}
-                    className="glass-btn h-8 px-2.5 rounded-full flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-                    title="Görsel veya belge ekle (PDF, DOCX, TXT, kod · sürükle-bırak · Ctrl+V)"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Ekle</span>
-                  </button>
+              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <div ref={plusMenuRef} className="relative">
+                    <button
+                      type="button"
+                      data-testid="composer-plus-btn"
+                      onClick={() => setPlusMenuOpen((v) => !v)}
+                      className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer shrink-0 transition ${
+                        plusMenuOpen
+                          ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                      title="Dosya ekle veya araç modu seç"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                    {plusMenuOpen && (
+                      <div
+                        data-testid="composer-plus-popover"
+                        className="absolute left-0 bottom-9 w-[224px] rounded-[12px] border border-[var(--border)] bg-[var(--bg-elevated)] py-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.65)] z-50"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            fileRef.current?.click();
+                          }}
+                          className="w-full px-3 py-2 text-left text-[12.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center gap-2.5 cursor-pointer transition"
+                        >
+                          <Paperclip className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                          <span>Dosya veya görsel ekle</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            setInput((prev) =>
+                              prev.startsWith("@derin-arastirma ")
+                                ? prev
+                                : `@derin-arastirma ${prev}`
+                            );
+                            setTimeout(() => inputRef.current?.focus(), 30);
+                          }}
+                          className="w-full px-3 py-2 text-left text-[12.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center gap-2.5 cursor-pointer transition"
+                        >
+                          <Globe className="w-3.5 h-3.5 text-[#3b76f6]" />
+                          <span>Derin Araştırma</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setPlusMenuOpen(false);
+                            const ytMatch = String(input || "").match(
+                              /https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/)[^\s]+/i
+                            );
+                            if (ytMatch) {
+                              toast?.("YouTube transkripti çekiliyor…");
+                              try {
+                                const res = await api("/api/youtube/transcript", {
+                                  method: "POST",
+                                  body: JSON.stringify({ url: ytMatch[0] }),
+                                });
+                                const txt = String(res?.transcript || res?.text || "").trim();
+                                if (res?.ok && txt) {
+                                  setAttachedDocs((prev) => [
+                                    ...prev.slice(-4),
+                                    {
+                                      filename: `youtube-${res.video_id || "transkript"}.txt`,
+                                      chars: txt.length,
+                                      text: txt.slice(0, 18000),
+                                    },
+                                  ]);
+                                  toast?.("YouTube transkripti sohbete eklendi.");
+                                } else {
+                                  toast?.(res?.error || "Transkript alınamadı.", "err");
+                                }
+                              } catch (e) {
+                                toast?.(`Transkript hatası: ${e.message}`, "err");
+                              }
+                            } else {
+                              setInput((prev) =>
+                                prev.trim()
+                                  ? `Bu YouTube videosunun transkriptini çıkarıp özetle: ${prev}`
+                                  : "YouTube linkini yapıştırıp tekrar '+ → YouTube Transkript' seç veya doğrudan gönder: "
+                              );
+                            }
+                            setTimeout(() => inputRef.current?.focus(), 30);
+                          }}
+                          className="w-full px-3 py-2 text-left text-[12.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center gap-2.5 cursor-pointer transition"
+                        >
+                          <Video className="w-3.5 h-3.5 text-[#f85149]" />
+                          <span>YouTube Transkript</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <input
                     ref={fileRef}
                     type="file"
@@ -305,6 +408,93 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                       for (const f of files) attachAnyFile(f);
                     }}
                   />
+                  {/* Model Seçici (Mesaj Kutusunun İçinde — Antigravity Stili + Marka İkonları) */}
+                  <div ref={modelPopRef} className="relative min-w-0">
+                    <button
+                      type="button"
+                      data-testid="composer-model-btn"
+                      onClick={() => {
+                        setModelPopOpen((v) => !v);
+                        setSvcPopOpen?.(false);
+                        setPlusMenuOpen(false);
+                        loadModels?.();
+                      }}
+                      className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer min-w-0"
+                      title="Model seç veya değiştir"
+                    >
+                      <ModelBrandIcon name={activeModel} size={15} />
+                      <span className="truncate max-w-[170px] sm:max-w-[210px]">{activeModel}</span>
+                      <ChevronDown className="w-3.5 h-3.5 opacity-65 shrink-0" />
+                    </button>
+
+                    {modelPopOpen && (
+                      <div
+                        data-testid="composer-model-popover"
+                        className="glass-panel absolute bottom-10 left-0 w-[348px] max-w-[calc(100vw-32px)] max-h-[420px] overflow-y-auto rounded-[14px] p-1.5 z-50"
+                      >
+                        <div className="px-2.5 py-1.5 text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                          HuggingFace Hub LLM Modelleri
+                        </div>
+                        <div className="space-y-0.5">
+                          {(modelsData?.models || [])
+                            .filter((m) => m.kind !== "embedding")
+                            .map((m) => {
+                              const isActive =
+                                (m.in_ini && m.in_ini === activeModel) ||
+                                m.id === activeModel ||
+                                Boolean(m.active_strata);
+                              return (
+                                <button
+                                  key={`${m.id}-${m.path}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setModelPopOpen(false);
+                                    activateModel?.(m);
+                                  }}
+                                  className={`w-full text-left px-2.5 py-2 rounded-[9px] flex items-center justify-between gap-2.5 transition cursor-pointer border ${
+                                    isActive
+                                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                                      : "border-transparent hover:bg-[var(--bg-hover)]"
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <ModelBrandIcon name={m.name || m.id} size={18} />
+                                    <div className="min-w-0">
+                                      <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
+                                        {m.name}
+                                      </div>
+                                      <div className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+                                        {m.quant} · {m.size_gb} GB · parça {m.shards}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  {m.missing_on_disk ? (
+                                    <Badge tone="warn">Diskte Yok</Badge>
+                                  ) : !m.is_complete ? (
+                                    <Badge tone="danger">Eksik</Badge>
+                                  ) : isActive ? (
+                                    <Badge tone="accent">Aktif</Badge>
+                                  ) : null}
+                                </button>
+                              );
+                            })}
+                        </div>
+                        <div className="border-t border-[var(--border)] mt-1.5 pt-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setModelPopOpen(false);
+                              openStudio?.("models");
+                            }}
+                            className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between cursor-pointer transition"
+                          >
+                            <span>Model & context parametrelerini yönet</span>
+                            <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -329,10 +519,10 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                   <button
                     type="button"
                     onClick={toggleMic}
-                    className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer shrink-0 transition ${
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer shrink-0 transition ${
                       listening
-                        ? "glass-btn-accent animate-pulse"
-                        : "glass-btn text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)] animate-pulse"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     }`}
                     title={
                       listening
@@ -343,7 +533,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                     {listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
                   </button>
                   <AnimatePresence mode="wait" initial={false}>
-                    {streaming && !input.trim() ? (
+                    {streaming && !input.trim() && !attachUrl && attachedDocs.length === 0 ? (
                       <motion.button
                         key="stop-btn"
                         type="button"
@@ -354,8 +544,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         whileTap={{ scale: 0.92 }}
                         transition={SPRING_SNAPPY}
                         onClick={stopStream}
-                        style={{ background: "var(--text-primary)", color: "var(--bg-canvas)" }}
-                        className="w-8 h-8 rounded-full flex items-center justify-center hover:opacity-90 cursor-pointer shrink-0"
+                        className="w-8 h-8 rounded-full bg-[#ef4444]/15 border border-[#ef4444]/35 text-[#f87171] hover:bg-[#ef4444]/25 flex items-center justify-center cursor-pointer shrink-0 transition"
                         title="Durdur"
                       >
                         <Square className="w-3 h-3 fill-current" />
@@ -367,16 +556,21 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         initial={{ opacity: 0, scale: 0.8 }}
                         animate={{ opacity: 1, scale: 1 }}
                         exit={{ opacity: 0, scale: 0.8 }}
-                        whileHover={!input.trim() && attachedDocs.length === 0 ? undefined : { scale: 1.05 }}
-                        whileTap={!input.trim() && attachedDocs.length === 0 ? undefined : { scale: 0.92 }}
+                        whileHover={!input.trim() && !attachUrl && attachedDocs.length === 0 ? undefined : { scale: 1.05 }}
+                        whileTap={!input.trim() && !attachUrl && attachedDocs.length === 0 ? undefined : { scale: 0.92 }}
                         transition={SPRING_SNAPPY}
-                        disabled={!input.trim() && attachedDocs.length === 0}
+                        disabled={!input.trim() && !attachUrl && attachedDocs.length === 0}
                         onClick={() => {
                           recordSentPrompt(input);
-                          enqueuePrompt(input);
+                          const trimmed = input.trim();
+                          if (trimmed.startsWith("/")) {
+                            sendMessage();
+                          } else {
+                            enqueuePrompt(input);
+                          }
                         }}
                         style={
-                          input.trim() || attachedDocs.length > 0
+                          input.trim() || attachUrl || attachedDocs.length > 0
                             ? {
                                 background: "var(--accent)",
                                 color: "var(--accent-fg)",
@@ -396,7 +590,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                               : "Kuyruğa gönder / Yönlendir (Enter)"
                         }
                       >
-                        <ArrowUp className="w-4 h-4 stroke-[2.5]" />
+                        <ArrowRight className="w-4 h-4 stroke-[2.2]" />
                       </motion.button>
                     ) : (
                       <motion.button
@@ -416,9 +610,8 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         style={
                           input.trim() || attachUrl || attachedDocs.length > 0
                             ? {
-                                background: "var(--accent)",
-                                color: "var(--accent-fg)",
-                                boxShadow: "0 2px 10px var(--accent-soft)",
+                                background: "#3b76f6",
+                                color: "#ffffff",
                               }
                             : {
                                 background: "var(--bg-hover)",
@@ -428,7 +621,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         className="w-8 h-8 rounded-full flex items-center justify-center hover:brightness-110 disabled:cursor-not-allowed cursor-pointer shrink-0 transition"
                         title="Gönder (Enter)"
                       >
-                        <ArrowUp className="w-4 h-4 stroke-[2.5]" />
+                        <ArrowRight className="w-4 h-4 stroke-[2.2]" />
                       </motion.button>
                     )}
                   </AnimatePresence>
@@ -436,9 +629,11 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
               </div>
             </div>
 
-            <div className="text-center text-[10.5px] text-[var(--text-muted)] mt-2">
-              {tokenMeta || "Enter gönder · Shift+Enter yeni satır · Ctrl+V görsel yapıştır · Ctrl+K Stüdyo"}
-            </div>
+            {tokenMeta && (
+              <div className="text-center text-[10.5px] text-[var(--text-muted)] mt-1.5">
+                {tokenMeta}
+              </div>
+            )}
           </div>
         </div>
     </>

@@ -12,6 +12,10 @@ const ALLOWED_KAGGLE_KINDS: &[&str] = &[
     "video",
 ];
 
+fn normalize_kaggle_kind(raw: &str) -> String {
+    minus_core::fold_tr_lower(raw.trim())
+}
+
 fn build_kaggle_cmd(root_dir: &Path, args: &[&str]) -> StdCommand {
     let venv_py = root_dir
         .join("tools")
@@ -57,20 +61,21 @@ pub(super) fn is_valid_kaggle_kimlik(s: &str) -> bool {
 
 const MAX_KAGGLE_CMD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 
-fn kill_process_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let pid = child.id().to_string();
-        let mut tk = StdCommand::new("taskkill");
-        tk.args(["/PID", &pid, "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = tk.status();
+fn drain_pipe_bounded<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    buf
 }
 
 fn run_cmd_with_timeout(
@@ -80,23 +85,14 @@ fn run_cmd_with_timeout(
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap = MAX_KAGGLE_CMD_OUTPUT_BYTES as usize;
     let stdout_t = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.take(MAX_KAGGLE_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe.map(|r| drain_pipe_bounded(r, cap)).unwrap_or_default()
     });
     let stderr_t = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.take(MAX_KAGGLE_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe.map(|r| drain_pipe_bounded(r, cap)).unwrap_or_default()
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -104,7 +100,7 @@ fn run_cmd_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    kill_process_tree(&mut child);
+                    minus_core::kill_process_tree(&mut child);
                     let _ = stdout_t.join();
                     let _ = stderr_t.join();
                     return Err(format!("komut {} sn zaman aşımına uğradı", timeout.as_secs()));
@@ -112,7 +108,7 @@ fn run_cmd_with_timeout(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                kill_process_tree(&mut child);
+                minus_core::kill_process_tree(&mut child);
                 let _ = stdout_t.join();
                 let _ = stderr_t.join();
                 return Err(e.to_string());
@@ -129,21 +125,31 @@ fn run_cmd_with_timeout(
 }
 
 pub(super) fn atomic_write_json(path: &Path, serialized: &str) -> bool {
+    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static JSON_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = JSON_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("job.json");
     let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    if fs::write(&tmp, serialized).is_err() {
+    let write_ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()
+        })
+        .is_ok();
+    if !write_ok {
+        let _ = fs::remove_file(&tmp);
         return false;
     }
-    if fs::rename(&tmp, path).is_ok() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if path.exists() && fs::remove_file(path).is_ok() && fs::rename(&tmp, path).is_ok() {
+    for attempt in 0..4u64 {
+        if fs::rename(&tmp, path).is_ok() {
             return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
         }
     }
     let _ = fs::remove_file(&tmp);
@@ -298,11 +304,28 @@ fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str
     }
 }
 
+static KAGGLE_LIVE_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const KAGGLE_LIVE_COOLDOWN_SECS: f64 = 15.0;
+
 pub(super) async fn api_kaggle_pending(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let live = q.get("live").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let _live_permit = if live {
+        match tokio::time::timeout(Duration::from_secs(2), KAGGLE_LIVE_SEMAPHORE.acquire()).await {
+            Ok(Ok(p)) => Some(p),
+            _ => {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Çok fazla eşzamanlı canlı Kaggle durum sorgusu; lütfen biraz sonra tekrar deneyin.",
+                    "jobs": []
+                }));
+            }
+        }
+    } else {
+        None
+    };
     let root_dir = state.paths.root.clone();
     let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
     let res = tokio::task::spawn_blocking(move || {
@@ -317,11 +340,12 @@ pub(super) async fn api_kaggle_pending(
                 .collect();
             files.sort();
             for path in files {
-                let kind = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
+                let kind = normalize_kaggle_kind(
+                    path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+                );
+                if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
+                    continue;
+                }
                 let Ok(raw) = fs::read_to_string(&path) else {
                     continue;
                 };
@@ -345,16 +369,17 @@ pub(super) async fn api_kaggle_pending(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("PENDING")
                     .to_string();
-                let mut status_raw = v
-                    .get("last_status_raw")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let mut status_raw = minus_browser::redact_sensitive_text(
+                    v.get("last_status_raw")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(""),
+                );
                 let mut checked_at = v
                     .get("last_checked_at")
                     .and_then(|x| x.as_f64())
                     .unwrap_or(0.0);
-                if live && is_valid_kaggle_kimlik(&kimlik) {
+                let cooldown_ok = checked_at <= 0.0 || (now_secs - checked_at) >= KAGGLE_LIVE_COOLDOWN_SECS;
+                if live && cooldown_ok && is_valid_kaggle_kimlik(&kimlik) {
                     let mut cmd = build_kaggle_cmd(&root_dir, &["kernels", "status", &kimlik]);
                     if let Ok(out) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(25)) {
                         let txt = format!(
@@ -365,7 +390,9 @@ pub(super) async fn api_kaggle_pending(
                         let parsed = parse_kaggle_status(&txt);
                         if parsed != "UNKNOWN" {
                             status = parsed.to_string();
-                            status_raw = txt.lines().last().unwrap_or("").trim().to_string();
+                            status_raw = minus_browser::redact_sensitive_text(
+                                txt.lines().last().unwrap_or("").trim(),
+                            );
                             checked_at = now_unix_secs();
                             persist_job_status(&path, &mut v, &status, &status_raw);
                         }
@@ -402,7 +429,7 @@ pub(super) async fn api_kaggle_dismiss(
     let pending_dir = state.paths.data_dir.join("veri").join("uretim-bekleyen");
     let mut targets: Vec<String> = Vec::new();
     if let Some(kind) = body.get("kind").and_then(|v| v.as_str()) {
-        let k = kind.trim().to_lowercase();
+        let k = normalize_kaggle_kind(kind);
         if !k.is_empty() {
             targets.push(k);
         }
@@ -410,7 +437,7 @@ pub(super) async fn api_kaggle_dismiss(
     if let Some(arr) = body.get("kinds").and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                let k = s.trim().to_lowercase();
+                let k = normalize_kaggle_kind(s);
                 if !k.is_empty() && !targets.contains(&k) {
                     targets.push(k);
                 }
@@ -446,12 +473,7 @@ pub(super) async fn api_kaggle_resume(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let kind = body
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+    let kind = normalize_kaggle_kind(body.get("kind").and_then(|v| v.as_str()).unwrap_or(""));
     if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
         return (
             StatusCode::BAD_REQUEST,
@@ -487,7 +509,8 @@ pub(super) async fn api_kaggle_resume(
     }
 
     // Önce canlı durumu kontrol et; COMPLETE değilse hemen bilgi ver (UI'ı kilitleme)
-    let kimlik = fs::read_to_string(&pending_file)
+    let kimlik = tokio::fs::read_to_string(&pending_file)
+        .await
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.get("kimlik").and_then(|x| x.as_str()).map(|x| x.to_string()))
@@ -520,10 +543,20 @@ pub(super) async fn api_kaggle_resume(
                         "error": format!("İş henüz tamamlanmadı ({parsed}). Bitince indirilebilir.")
                     });
                 }
+                if parsed == "ERROR" || parsed == "CANCELLED" {
+                    return json!({
+                        "ok": false,
+                        "status": parsed,
+                        "error": format!("Kaggle işi başarısız veya iptal edildi ({parsed}); devam/indirme yapılamaz.")
+                    });
+                }
             }
         }
         let mut cmd = StdCommand::new(find_python_exe(&root_dir));
-        cmd.arg("-I").arg(&uret_py).arg("devam").arg(&kind_owned);
+        cmd.arg("-s").arg(&uret_py).arg("devam").arg(&kind_owned);
+        if let Some(dir) = uret_py.parent() {
+            cmd.current_dir(dir);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -626,6 +659,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn collect_kaggle_startup_notifications_filtered<FStatus, FDownload>(
     pending_dir: &Path,
     session_db: &Path,
@@ -650,11 +684,9 @@ where
         .collect();
     files.sort();
     for path in files {
-        let kind = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
+        let kind = normalize_kaggle_kind(
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+        );
         if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
             continue;
         }
@@ -758,6 +790,124 @@ where
         .collect()
 }
 
+fn collect_kaggle_startup_notifications_with_paths<FStatus, FDownload>(
+    pending_dir: &Path,
+    session_db: &Path,
+    now_secs: f64,
+    busy_sessions: &std::collections::HashSet<String>,
+    mut check_status: FStatus,
+    mut run_download: FDownload,
+) -> Vec<(String, String, Vec<PathBuf>)>
+where
+    FStatus: FnMut(&str) -> String,
+    FDownload: FnMut(&str) -> (bool, String),
+{
+    let Ok(entries) = fs::read_dir(pending_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+
+    let mut by_session: BTreeMap<String, (Vec<String>, Vec<PathBuf>)> = BTreeMap::new();
+    for path in files {
+        let kind = normalize_kaggle_kind(
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+        );
+        if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if v.get("notified_at").and_then(|x| x.as_f64()).is_some() {
+            continue;
+        }
+        let kimlik = v.get("kimlik").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let hedef = v.get("hedef").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let zaman = v.get("zaman").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if !is_valid_kaggle_kimlik(&kimlik) {
+            continue;
+        }
+        let mut status = v
+            .get("last_status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("PENDING")
+            .to_string();
+        if !is_finished_status(&status) {
+            let live = check_status(&kimlik);
+            if !live.is_empty() && live != "UNKNOWN" {
+                status = live;
+                persist_job_status(&path, &mut v, &status, "");
+            }
+        }
+        if !is_finished_status(&status) {
+            if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let sid_opt =
+            resolve_kaggle_session_id(&v).filter(|sid| session_exists_in_db(session_db, sid));
+        if let Some(ref sid) = sid_opt
+            && busy_sessions.contains(sid)
+        {
+            continue;
+        }
+        if status == "COMPLETE" {
+            let (dl_ok, dl_tail) = run_download(&kind);
+            if mark_job_notified(&path, &mut v)
+                && let Some(sid) = sid_opt
+            {
+                let msg = if dl_ok {
+                    format!(
+                        "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nÇıktı açılışta otomatik olarak hedef klasöre indirildi:\n{dl_tail}"
+                    )
+                } else {
+                    format!(
+                        "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nİş Kaggle'da COMPLETE oldu ancak açılıştaki otomatik indirme tamamlanamadı:\n{dl_tail}"
+                    )
+                };
+                let entry = by_session.entry(sid).or_default();
+                entry.0.push(msg);
+                if dl_ok {
+                    entry.1.push(path);
+                }
+            }
+        } else if mark_job_notified(&path, &mut v)
+            && let Some(sid) = sid_opt
+        {
+            let msg = format!(
+                "[Kaggle GPU İşi Sonlandı] tür={kind}, kimlik={kimlik}, durum={status}"
+            );
+            let entry = by_session.entry(sid).or_default();
+            entry.0.push(msg);
+            entry.1.push(path);
+        }
+    }
+
+    by_session
+        .into_iter()
+        .map(|(sid, (parts, paths))| {
+            let combined = format!(
+                "{}\n\nKullanıcıya yukarıdaki Kaggle GPU iş(ler)inin sonucunu kısaca bildir.",
+                parts.join("\n\n")
+            );
+            (sid, combined, paths)
+        })
+        .collect()
+}
+
 fn is_any_model_backend_ready(state: &AppState) -> bool {
     minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir).is_some()
         || port_open(state.paths.strata_port)
@@ -815,9 +965,9 @@ where
         })
         .collect();
     let session_db = state.paths.session_db.clone();
-    let notifications: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+    let notifications: Vec<(String, String, Vec<PathBuf>)> = tokio::task::spawn_blocking(move || {
         let now_secs = now_unix_secs();
-        collect_kaggle_startup_notifications_filtered(
+        collect_kaggle_startup_notifications_with_paths(
             &pending_dir,
             &session_db,
             now_secs,
@@ -839,8 +989,9 @@ where
             None
         }
     };
+    let port = actual_web_port().unwrap_or(state.paths.web_port);
     let mut sent = 0usize;
-    for (sid, msg) in notifications {
+    for (sid, msg, paths_to_delete) in notifications {
         let is_streaming_now = state
             .active_streams
             .lock()
@@ -853,7 +1004,7 @@ where
         }
         let url = format!(
             "http://127.0.0.1:{}/api/sessions/{}/send",
-            state.paths.web_port, sid
+            port, sid
         );
         let payload = json!({
             "content": msg,
@@ -867,6 +1018,9 @@ where
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 sent += 1;
+                for p in paths_to_delete {
+                    let _ = fs::remove_file(p);
+                }
             }
             Ok(resp) => {
                 eprintln!("[minus] kaggle bildirim HTTP {} ({sid})", resp.status());
@@ -929,7 +1083,10 @@ pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
                         return (false, "uret.py bulunamadı".to_string());
                     }
                     let mut dl_cmd = StdCommand::new(find_python_exe(&root_for_dl));
-                    dl_cmd.arg("-I").arg(&uret_py).arg("devam").arg(kind);
+                    dl_cmd.arg("-s").arg(&uret_py).arg("devam").arg(kind);
+                    if let Some(dir) = uret_py.parent() {
+                        dl_cmd.current_dir(dir);
+                    }
                     #[cfg(windows)]
                     {
                         use std::os::windows::process::CommandExt;
@@ -983,6 +1140,16 @@ mod tests {
             .unwrap();
         }
         db_path
+    }
+
+    #[test]
+    fn t2_15_p2_1_kaggle_kind_handles_turkish_dotted_i() {
+        assert_eq!(normalize_kaggle_kind(" İSKELET "), "iskelet");
+        assert_eq!(normalize_kaggle_kind("MUZİK"), "muzik");
+        assert_eq!(normalize_kaggle_kind("VİDEO"), "video");
+        assert!(ALLOWED_KAGGLE_KINDS.contains(&normalize_kaggle_kind("İSKELET").as_str()));
+        assert_eq!(minus_core::fold_tr_lower("İSTANBUL"), "istanbul");
+        assert_eq!(minus_core::fold_tr_lower("İPTAL"), "iptal");
     }
 
     #[test]

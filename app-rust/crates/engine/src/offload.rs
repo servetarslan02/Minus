@@ -105,7 +105,7 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
     let req_65k_q4 = model_size_mib.saturating_add(estimate_kv_cache_mib(model_size_mib, 65_536, "q4_0"));
     let req_32k_q4 = model_size_mib.saturating_add(estimate_kv_cache_mib(model_size_mib, 32_768, "q4_0"));
 
-    let (cache_k, cache_v, ctx_size, n_gpu_layers, flash_attn) = if cpu_only {
+    let (cache_k, cache_v, mut ctx_size, n_gpu_layers, flash_attn) = if cpu_only {
         notes.push("CPU-only mod: GPU VRAM yok, tüm katmanlar RAM/CPU üzerinde çalıştırılacak.".into());
         ("q4_0".into(), "q4_0".into(), 16_384, "0".into(), false)
     } else if vram_after_mtp >= req_131k_q8 {
@@ -122,8 +122,16 @@ pub fn plan_offload(model_name: &str, model_size_mib: u64, hw: &HardwareBudget) 
         ("q4_0".into(), "q4_0".into(), 32_768, ngl, true)
     };
 
+    if total_mem_mib < model_size_mib {
+        ctx_size = if total_mem_mib.saturating_mul(2) < model_size_mib {
+            4_096
+        } else {
+            8_192
+        };
+    }
+
     let (temperature, top_p, top_k) = match family.as_str() {
-        "qwen4" => (0.8, 0.95, 64),
+        "qwen4" => (0.6, 0.95, 20),
         "gemma4" => (0.7, 0.95, 64),
         "deepseek" => (0.6, 0.95, 40),
         _ => (0.7, 0.9, 40),
@@ -167,5 +175,16 @@ mod tests {
             estimate_kv_cache_mib(20_000, 131_072, "q8_0")
                 > estimate_kv_cache_mib(4_000, 131_072, "q8_0")
         );
+
+        let oom_hw = HardwareBudget {
+            vram_total_mib: 0,
+            vram_free_mib: 0,
+            ram_free_mib: 8_192,
+            cpu_cores: 8,
+        };
+        let oom_plan = plan_offload("Qwen4-35B-A3B", 20_000, &oom_hw);
+        assert_eq!(oom_plan.ctx_size, 4_096);
+        assert_eq!(oom_plan.top_k, 20);
+        assert!((oom_plan.temperature - 0.6).abs() < 0.01);
     }
 }

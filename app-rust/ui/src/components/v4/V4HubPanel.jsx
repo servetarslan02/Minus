@@ -1,34 +1,26 @@
 import React, { useEffect, useState } from "react";
-import { motion } from "framer-motion";
 import {
   Network,
   Database,
-  Globe,
-  Gauge,
   Sparkles,
   Workflow,
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api.js";
 import { StatusDot, Button } from "../ui.jsx";
-import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import V4ProxyTab from "./V4ProxyTab.jsx";
 import V4RagTab from "./V4RagTab.jsx";
-import V4ResearchTab from "./V4ResearchTab.jsx";
-import V4EngineTab from "./V4EngineTab.jsx";
 import V4CreativeTab from "./V4CreativeTab.jsx";
 import V4AutomationTab from "./V4AutomationTab.jsx";
 
 const SUB_TABS = [
   { id: "proxy", label: "Proxy & Ajanlar", icon: Network },
   { id: "rag", label: "Bilgi & RAG", icon: Database },
-  { id: "research", label: "Araştırma & Web", icon: Globe },
-  { id: "engine", label: "Motor & Kalite", icon: Gauge },
-  { id: "creative", label: "Ses & Yaratıcı", icon: Sparkles },
-  { id: "automation", label: "Otomasyon & Proje", icon: Workflow },
+  { id: "creative", label: "Ses & Şablonlar", icon: Sparkles },
+  { id: "automation", label: "Otomasyon", icon: Workflow },
 ];
 
-export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
+export default function V4HubPanel({ toast, refreshKey = 0 }) {
   const [subTab, setSubTab] = useState("proxy");
   const [refreshTick, setRefreshTick] = useState(0);
   const combinedTick = refreshTick + refreshKey;
@@ -114,8 +106,8 @@ export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
         </div>
       </div>
 
-      {/* Sub-tab Navigation Bar */}
-      <div className="flex flex-wrap items-center gap-1 p-1 rounded-2xl bg-[var(--bg-sidebar)] border border-[var(--border)] shrink-0">
+      {/* Sub-tab Navigation Bar — sıfır GPU animasyonu */}
+      <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] shrink-0">
         {SUB_TABS.map((t) => {
           const Icon = t.icon;
           const active = subTab === t.id;
@@ -124,29 +116,14 @@ export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
               key={t.id}
               type="button"
               onClick={() => setSubTab(t.id)}
-              className={`relative flex-1 min-w-[125px] h-8 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-[11.5px] font-medium transition-colors cursor-pointer ${
+              className={`flex-1 min-w-[125px] h-8 inline-flex items-center justify-center gap-1.5 px-3 rounded-lg text-[12px] font-medium transition-colors cursor-pointer border ${
                 active
-                  ? "text-[var(--text-primary)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  ? "bg-[var(--bg-elevated)] border-[var(--border)] text-[var(--text-primary)]"
+                  : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               }`}
             >
-              {active && (
-                <motion.span
-                  layoutId="v4hub-subtab-pill"
-                  transition={SPRING_SNAPPY}
-                  style={{
-                    background: "var(--bg-elevated)",
-                    borderColor: "var(--border-strong)",
-                  }}
-                  className="absolute inset-0 rounded-xl border shadow-sm"
-                />
-              )}
-              <Icon
-                className={`relative z-10 w-3.5 h-3.5 shrink-0 ${
-                  active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"
-                }`}
-              />
-              <span className="relative z-10 truncate">{t.label}</span>
+              <Icon className="w-3.5 h-3.5 shrink-0 opacity-85" />
+              <span className="truncate">{t.label}</span>
             </button>
           );
         })}
@@ -159,12 +136,6 @@ export default function V4HubPanel({ toast, status, refreshKey = 0 }) {
         )}
         {subTab === "rag" && (
           <V4RagTab toast={notify} refreshTick={combinedTick} onStatusChange={loadSummary} />
-        )}
-        {subTab === "research" && (
-          <V4ResearchTab toast={notify} refreshTick={combinedTick} />
-        )}
-        {subTab === "engine" && (
-          <V4EngineTab toast={notify} status={status} refreshTick={combinedTick} />
         )}
         {subTab === "creative" && (
           <V4CreativeTab toast={notify} refreshTick={combinedTick} onStatusChange={loadSummary} />

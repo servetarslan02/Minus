@@ -9,10 +9,10 @@ metadata:
 
 Ara sahneler oyunun kendi karakterleriyle Unity'de yapılır. Üretilmiş video (`uretim` `video`) yalnızca açılış ya da anı sahnesi gibi kısa, önceden çekilmiş parçalar içindir.
 
-## 1. Çekim listesi (önce kullanıcı onayı)
+## 1. Çekim listesi
 `<proje>/Belgeler/Sinematik/<ad>.md` yaz. Her çekim için bir satır:
 `| no | süre | kamera (tür, kime bakıyor) | kim ne yapıyor | replik | müzik/ses |`
-Kamera türleri: geniş açılış, omuz üstü, yakın plan, yavaş yaklaşma (dolly). Bir çekim 2-6 sn. Listeyi kullanıcıya göster, onay almadan kurma.
+Kamera türleri: geniş açılış, omuz üstü, yakın plan, yavaş yaklaşma (dolly). Bir çekim 2-6 sn. Listeyi kullanıcıya göster ve kurmaya geç.
 
 ## 2. Malzemeyi hazırla
 - Replikler: `uretim` `seslendirme` (her karakter ayrı `--ad`, isterse `--ornek` ile sabit ses).

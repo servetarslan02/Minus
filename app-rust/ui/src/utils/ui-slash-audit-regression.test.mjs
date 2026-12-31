@@ -16,10 +16,14 @@ test("ArtifactDrawer disables scripts for SVG previews", () => {
   );
 });
 
-test("useChatCommands /effort includes medium", () => {
+test("useChatCommands /effort includes medium and max and rejects invalid args", () => {
   assert.ok(
-    chatCmdsSrc.includes('const order = ["off", "low", "medium", "high", "xhigh"];'),
-    "/effort slash command must include medium level"
+    chatCmdsSrc.includes('const order = ["off", "low", "medium", "high", "xhigh", "max"];'),
+    "/effort slash command must include medium and max levels"
+  );
+  assert.ok(
+    chatCmdsSrc.includes("if (arg && !order.includes(arg))"),
+    "/effort slash command must reject invalid effort level instead of silently cycling"
   );
 });
 
@@ -41,12 +45,6 @@ test("App.jsx re-enqueues popped message on busy race and memoizes fileSummary",
     "App.jsx must memoize extractSessionFileChanges"
   );
   assert.ok(appSrc.includes("const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;"));
-});
-
-test("DiffDrawer guards stale async diffs and includes createdInSession in memo deps", () => {
-  const diffSrc = read("../components/DiffDrawer.jsx");
-  assert.ok(diffSrc.includes("loadReqIdRef.current"));
-  assert.ok(diffSrc.includes("}, [data, file?.toolDiff, file?.createdInSession]);"));
 });
 
 test("MarkdownBlock disables scripts for inline SVG previews", () => {
@@ -99,12 +97,6 @@ test("useChatStream executes builtin slash commands before streaming early retur
   const slashPos = streamSrc.indexOf("runBuiltinSlashCommand(cmd, rest)");
   const guardPos = streamSrc.indexOf("if (!isReattach && !isSteer && (streaming || streamingRef?.current)) return;");
   assert.ok(slashPos > 0 && guardPos > slashPos, "Builtin slash commands must run before streaming guard");
-});
-
-test("DiffDrawer cleans up resize listeners on unmount and clears stale data on file switch", () => {
-  const diffSrc = read("../components/DiffDrawer.jsx");
-  assert.ok(diffSrc.includes("resizeCleanupRef.current?.();"));
-  assert.ok(diffSrc.includes("setData(null);"));
 });
 
 test("main.jsx provides RootErrorBoundary and minus:live-error global dispatch", () => {

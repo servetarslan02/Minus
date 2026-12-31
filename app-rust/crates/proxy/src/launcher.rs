@@ -22,8 +22,23 @@ pub fn build_agent_launch_profile(
     if jarvis_port == 0 {
         return Err("Geçersiz proxy portu: 0".into());
     }
-    let model = model.replace(['\r', '\n'], " ");
     let model = model.trim();
+    if model.is_empty() {
+        return Err("Model adı boş olamaz.".into());
+    }
+    if model.len() > 160 {
+        return Err("Model adı çok uzun (en fazla 160 karakter).".into());
+    }
+    if model.starts_with('-') || model.contains(" -") {
+        return Err("Güvenlik engeli: model adı CLI bayrağı ('-' / ' -') içeremez.".into());
+    }
+    if model.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{FF07}' | '\u{FF02}' | '`')
+            || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | ' '))
+    }) {
+        return Err("Güvenlik engeli: model adı geçersiz karakter içeriyor.".into());
+    }
     let base_http = format!("http://127.0.0.1:{jarvis_port}");
     let base_http = if lean {
         format!("{base_http}/lean")
@@ -128,23 +143,30 @@ pub fn build_agent_launch_profile(
         env.insert("JARVIS_LEAN_MODE".into(), "1".into());
     }
 
-    let mut ps_parts: Vec<String> = env
-        .iter()
-        .map(|(k, v)| format!("$env:{k}='{}'", v.replace('\'', "''")))
-        .collect();
+    let ps_quote = |s: &str| -> Result<String, String> {
+        if s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{FF07}' | '\u{FF02}' | '`')
+        }) {
+            return Err("PowerShell komut değerinde kontrol karakteri, backtick veya akıllı tırnak engellendi.".into());
+        }
+        Ok(format!("'{}'", s.replace('\'', "''")))
+    };
+    let mut ps_parts: Vec<String> = Vec::with_capacity(env.len() + 1);
+    for (k, v) in &env {
+        ps_parts.push(format!("$env:{k}={}", ps_quote(v)?));
+    }
     let arg_str = if args.is_empty() {
         String::new()
     } else {
-        let quoted: Vec<String> = args
-            .iter()
-            .map(|a| {
-                if a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':')) {
-                    a.clone()
-                } else {
-                    format!("'{}'", a.replace('\'', "''"))
-                }
-            })
-            .collect();
+        let mut quoted: Vec<String> = Vec::with_capacity(args.len());
+        for a in &args {
+            if a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')) {
+                quoted.push(a.clone());
+            } else {
+                quoted.push(ps_quote(a)?);
+            }
+        }
         format!(" {}", quoted.join(" "))
     };
     ps_parts.push(format!("{binary}{arg_str}"));
@@ -157,4 +179,24 @@ pub fn build_agent_launch_profile(
         powershell_command: ps_parts.join("; "),
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_blocks_smart_quotes_control_chars_and_flag_injection() {
+        for agent in ["claude", "codex", "opencode", "aider", "gemini", "hermes", "cursor"] {
+            assert!(build_agent_launch_profile(agent, 8765, "--exec=calc", false).is_err(), "{agent} --exec");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen --exec=calc", false).is_err(), "{agent} embedded flag");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen\u{2019};calc", false).is_err(), "{agent} U+2019");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen\u{FF07};calc", false).is_err(), "{agent} fullwidth quote");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen`ncalc", false).is_err(), "{agent} backtick");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen\0bad", false).is_err(), "{agent} NUL");
+            assert!(build_agent_launch_profile(agent, 8765, "", false).is_err(), "{agent} empty");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen3:32b", false).is_ok(), "{agent} valid");
+        }
+        assert!(build_agent_launch_profile("aider", 8765, "openai/gpt-4o", true).is_ok());
+    }
 }

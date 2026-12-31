@@ -36,10 +36,7 @@
     "--spec-min-p",
     "0.5"
   ],
-  "user_args": [
-    "--vram-reserve-mib",
-    "256"
-  ],
+  "user_args": [],
   "vision": {
     "gpu": false,
     "max_tokens": 300,

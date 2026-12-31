@@ -29,14 +29,15 @@ export function computeContextRingState({
   messages = [],
   cachedTokens = 0,
 }) {
-  // Gerçek Strata /metrics verisi YALNIZCA aktif akış (streaming) sırasında birebir kullanılır.
-  // Boşta (idle) iken Strata'nın global KV durumu farklı bir sohbete veya yeniden başlatma sonrası 0'a ait olabilir;
-  // bu yüzden oturumun kaydedilmiş sessionCtx değeri korunur.
+  // Gerçek Strata /metrics verisi YALNIZCA aktif akış (streaming) sırasında ve anlamlı
+  // bir doluluk (used > 0) raporlandığında birebir kullanılır; soğuk başlangıçta veya akış
+  // yeni başlamışken Strata used=0 dönerse oturumun kaydedilmiş sessionCtx değeri korunur.
   const strataFill =
     streaming &&
     !cloudActive &&
     slots?.context_fill?.source === "strata-metrics" &&
-    Number(slots.context_fill.max_context || 0) > 0
+    Number(slots.context_fill.max_context || 0) > 0 &&
+    (Number(slots.context_fill.used || 0) > 0 || !(Number(sessionCtx || 0) > 0))
       ? slots.context_fill
       : null;
 
@@ -207,7 +208,7 @@ export function computeContextRingState({
 }
 
 export function mergeSessionContextsFromServer(prev, sessions, activeSessionId, isStreaming) {
-  const next = { ...(prev || {}) };
+  const next = { ...prev };
   for (const s of sessions || []) {
     if (!s || !s.id) continue;
     const isActiveStreaming = Boolean(isStreaming) && activeSessionId === s.id;

@@ -104,9 +104,14 @@ fn read_ws_frame<R: Read>(stream: &mut R) -> Result<(bool, u8, Vec<u8>), String>
 }
 
 fn next_ws_mask() -> [u8; 4] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
     static MASK_SEQ: AtomicU32 = AtomicU32::new(0x1337_429A);
-    let v = MASK_SEQ.fetch_add(0x9E37_79B9, Ordering::Relaxed) ^ (minus_core::now_ms() as u32);
-    v.to_be_bytes()
+    let seq = MASK_SEQ.fetch_add(0x9E37_79B9, Ordering::Relaxed);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u32(seq);
+    let r = h.finish();
+    ((r as u32) ^ ((r >> 32) as u32)).to_be_bytes()
 }
 
 fn base64_encode_bytes(bytes: &[u8]) -> String {
@@ -207,7 +212,45 @@ pub fn cdp_ws_command(ws_url: &str, method: &str, params: Value) -> Result<Value
     cdp_ws_command_with_timeout(ws_url, method, params, Duration::from_secs(12))
 }
 
-pub fn cdp_ws_command_with_timeout(
+pub fn validate_ws_handshake_response(hdr: &str, expected_accept: &str) -> Result<(), String> {
+    let first_line = hdr.lines().next().unwrap_or("");
+    if !first_line.contains(" 101 ") {
+        return Err(format!("CDP WebSocket 101 yanıtı alınamadı: {first_line}"));
+    }
+    let accept_ok = hdr.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                && v.trim() == expected_accept
+        } else {
+            false
+        }
+    });
+    if !accept_ok {
+        return Err("CDP WebSocket Sec-WebSocket-Accept doğrulaması başarısız.".to_string());
+    }
+    Ok(())
+}
+
+fn validate_finite_coord(
+    val: Option<&Value>,
+    default: f64,
+    min: f64,
+    max: f64,
+    field: &str,
+) -> Result<f64, String> {
+    let n = match val {
+        None | Some(Value::Null) => default,
+        Some(v) => v
+            .as_f64()
+            .ok_or_else(|| format!("Geçersiz koordinat ({field}): sayı beklenir"))?,
+    };
+    if !n.is_finite() || n < min || n > max {
+        return Err(format!("Sınır dışı koordinat ({field}): {n}"));
+    }
+    Ok(n)
+}
+
+fn cdp_ws_command_with_timeout(
     ws_url: &str,
     method: &str,
     params: Value,
@@ -220,9 +263,9 @@ pub fn cdp_ws_command_with_timeout(
         Duration::from_secs(4),
     )
     .map_err(|e| format!("CDP bağlantı hatası ({addr}): {e}"))?;
-    let io_timeout = timeout.max(Duration::from_secs(8));
+    let io_timeout = timeout.max(Duration::from_millis(50));
     let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(io_timeout));
 
     let ws_key = build_ws_key();
     let handshake = format!(
@@ -246,16 +289,7 @@ pub fn cdp_ws_command_with_timeout(
     }
     let hdr_str = String::from_utf8_lossy(&hdr_buf);
     let expected_accept = compute_ws_accept(&ws_key);
-    let accept_ok = hdr_str.lines().any(|l| {
-        if let Some((k, v)) = l.split_once(':') {
-            k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == expected_accept
-        } else {
-            false
-        }
-    });
-    if !hdr_str.contains(" 101 ") || !accept_ok {
-        return Err(format!("CDP WebSocket yükseltme/doğrulama başarısız: {}", hdr_str.lines().next().unwrap_or("")));
-    }
+    validate_ws_handshake_response(&hdr_str, &expected_accept)?;
 
     let req = json!({ "id": 1, "method": method, "params": params });
     let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
@@ -266,7 +300,7 @@ pub fn cdp_ws_command_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let mut msg_buf: Vec<u8> = Vec::new();
-    for _ in 0..1000 {
+    loop {
         let now = Instant::now();
         if now >= deadline {
             return Err(format!("CDP komutu zaman aşımı: {method}"));
@@ -313,7 +347,6 @@ pub fn cdp_ws_command_with_timeout(
             _ => {}
         }
     }
-    Err(format!("CDP komutu zaman aşımı: {method}"))
 }
 
 fn is_eligible_browser_page_target(t: &Value) -> bool {
@@ -323,12 +356,34 @@ fn is_eligible_browser_page_target(t: &Value) -> bool {
         .and_then(|v| v.as_str())
         .map(|s| !s.is_empty())
         .unwrap_or(false);
-    let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let is_browser_home = url.starts_with("http://127.0.0.1:8765/browser-home")
-        || url.starts_with("http://localhost:8765/browser-home");
-    let is_jarvis_ui = !is_browser_home
-        && (url.starts_with("http://127.0.0.1:8765")
-            || url.starts_with("http://localhost:8765"));
+    let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let web_port = std::env::var("MINUS_WEB_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(8765);
+    let is_jarvis_ui = if let Ok(parsed) = reqwest::Url::parse(url) {
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let is_local = host == "127.0.0.1" || host == "localhost" || host == "::1";
+        let port = parsed.port_or_known_default().unwrap_or(0);
+        if is_local && (port == 8765 || port == web_port) {
+            let path = parsed.path();
+            let low_path = path.to_ascii_lowercase();
+            let has_dot_trick = low_path.contains("..") || low_path.contains("%2e");
+            let is_browser_home =
+                !has_dot_trick && (path == "/browser-home" || path.starts_with("/browser-home/"));
+            !is_browser_home
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     is_page && has_ws && !is_jarvis_ui
 }
 
@@ -438,8 +493,8 @@ pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Resul
             }
         }
         "click" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let x = validate_finite_coord(payload.get("x"), 0.0, 0.0, 16384.0, "x")?;
+            let y = validate_finite_coord(payload.get("y"), 0.0, 0.0, 16384.0, "y")?;
             let _ = cdp_ws_command(
                 ws_url,
                 "Input.dispatchMouseEvent",
@@ -452,10 +507,10 @@ pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Resul
             )
         }
         "scroll" => {
-            let x = payload.get("x").and_then(|v| v.as_f64()).unwrap_or(640.0);
-            let y = payload.get("y").and_then(|v| v.as_f64()).unwrap_or(400.0);
-            let dx = payload.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let dy = payload.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(180.0);
+            let x = validate_finite_coord(payload.get("x"), 640.0, 0.0, 16384.0, "x")?;
+            let y = validate_finite_coord(payload.get("y"), 400.0, 0.0, 16384.0, "y")?;
+            let dx = validate_finite_coord(payload.get("deltaX"), 0.0, -20000.0, 20000.0, "deltaX")?;
+            let dy = validate_finite_coord(payload.get("deltaY"), 180.0, -20000.0, 20000.0, "deltaY")?;
             cdp_ws_command(
                 ws_url,
                 "Input.dispatchMouseEvent",
@@ -520,13 +575,25 @@ pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Resul
 
 /// Çalışan CDP tarayıcıdaki açık sekmeleri listeler (`http://127.0.0.1:{port}/json/list`).
 pub async fn cdp_list_tabs(http: &Client, cdp_port: u16) -> Result<Value, String> {
+    const MAX_CDP_LIST_BYTES: usize = 4 * 1024 * 1024;
     let resp = http
         .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
         .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("CDP sekme listesi HTTP {status} döndü."));
+    }
+    if resp.content_length().unwrap_or(0) > MAX_CDP_LIST_BYTES as u64 {
+        return Err("CDP sekme listesi yanıtı boyut sınırını aştı.".into());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_CDP_LIST_BYTES {
+        return Err("CDP sekme listesi yanıtı boyut sınırını aştı.".into());
+    }
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())
 }
 
 fn percent_encode_query_component(raw: &str) -> String {
@@ -671,6 +738,46 @@ mod ws_tests {
         ];
         let picked = select_page_target(&tabs, Some(tab2_url)).unwrap();
         assert_eq!(picked["webSocketDebuggerUrl"], json!("ws://127.0.0.1:9222/t2"));
+
+        // [::1]:8765 Jarvis UI sekmesi de dışlanmalı, /browser-home izinli olmalı
+        let v6_ui = json!({ "type": "page", "url": "http://[::1]:8765/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/v6" });
+        let v6_home = json!({ "type": "page", "url": "http://[::1]:8765/browser-home", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/v6h" });
+        assert!(!is_eligible_browser_page_target(&v6_ui));
+        assert!(is_eligible_browser_page_target(&v6_home));
+        assert_ne!(next_ws_mask(), next_ws_mask());
+    }
+
+    #[test]
+    fn p16_ws_handshake_validation_and_finite_coord_bounds() {
+        let accept = compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ==");
+        let ok_hdr = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        assert!(validate_ws_handshake_response(&ok_hdr, &accept).is_ok());
+
+        // Yıkıcı: başlık değerinde "101" geçse bile durum satırı 200 ise reddedilmeli
+        let spoof_200 = format!(
+            "HTTP/1.1 200 OK\r\nX-Fake: 101 \r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        assert!(validate_ws_handshake_response(&spoof_200, &accept).is_err());
+
+        // Yıkıcı: yanlış veya eksik Sec-WebSocket-Accept reddedilmeli
+        let bad_accept = "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong\r\n\r\n";
+        assert!(validate_ws_handshake_response(bad_accept, &accept).is_err());
+        let missing_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        assert!(validate_ws_handshake_response(missing_accept, &accept).is_err());
+
+        // P16-5: validate_finite_coord sınır ve tip doğrulaması
+        assert_eq!(validate_finite_coord(None, 640.0, 0.0, 16384.0, "x").unwrap(), 640.0);
+        assert_eq!(validate_finite_coord(Some(&json!(null)), 180.0, -20000.0, 20000.0, "dy").unwrap(), 180.0);
+        assert_eq!(validate_finite_coord(Some(&json!(120.5)), 0.0, 0.0, 16384.0, "x").unwrap(), 120.5);
+        assert!(validate_finite_coord(Some(&json!(-1.0)), 0.0, 0.0, 16384.0, "x").is_err());
+        assert!(validate_finite_coord(Some(&json!(99999.0)), 0.0, 0.0, 16384.0, "x").is_err());
+        assert!(validate_finite_coord(Some(&json!("120")), 0.0, 0.0, 16384.0, "x").is_err());
+
+        // cdp_dispatch_action("click"/"scroll") sınır dışı koordinatı WS açmadan reddetmeli
+        assert!(cdp_dispatch_action("ws://127.0.0.1:9222/x", "click", &json!({ "x": -5, "y": 10 })).is_err());
+        assert!(cdp_dispatch_action("ws://127.0.0.1:9222/x", "scroll", &json!({ "deltaY": 999999 })).is_err());
     }
 }
 

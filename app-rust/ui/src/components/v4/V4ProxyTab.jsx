@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import { confirmAction } from "../../utils/confirmDialog.js";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import VsCodeOutputBox from "./VsCodeOutputBox.jsx";
 import {
   Copy,
@@ -8,6 +9,8 @@ import {
   KeyRound,
   RefreshCw,
   Check,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import { api } from "../../api.js";
 import { Panel, Badge, Button, FieldLabel } from "../ui.jsx";
@@ -33,6 +36,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
   const [lean, setLean] = useState(false);
   const [profile, setProfile] = useState(null);
   const [copiedId, setCopiedId] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
 
   const [monitor, setMonitor] = useState([]);
   const [replayView, setReplayView] = useState(null);
@@ -108,7 +112,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
       if (rR) {
         const cfg = rR.config || rR;
         setRemote((prev) => ({
-          ...(prev || {}),
+          ...prev,
           ...cfg,
           api_key: cfg.new_api_key || cfg.api_key || prev?.api_key || "",
         }));
@@ -144,8 +148,9 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
     loadAll();
   }, [refreshTick]);
 
+  const refreshLaunchProfile = useEffectEvent(loadLaunchProfile);
   useEffect(() => {
-    loadLaunchProfile(agent, lean);
+    refreshLaunchProfile(agent, lean);
   }, [agent, lean, refreshTick]);
 
   const updateRemote = async (patch) => {
@@ -161,7 +166,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
       });
       const cfg = r.config || r;
       setRemote((prev) => ({
-        ...(prev || {}),
+        ...prev,
         ...cfg,
         api_key: cfg.new_api_key || cfg.api_key || prev?.api_key || "",
       }));
@@ -360,7 +365,19 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
                 size="xs"
                 variant="secondary"
                 disabled={busy.remote}
-                onClick={() => updateRemote({ bind_lan: !remote?.bind_lan })}
+                onClick={async () => {
+                  const nextBind = !remote?.bind_lan;
+                  if (nextBind) {
+                    const ok = await confirmAction({
+                      title: "Yerel Ağ Erişimi",
+                      description: "Yerel ağ (0.0.0.0) dinleme açıldığında aynı ağdaki cihazlar API'ye erişebilir. Devam edilsin mi?",
+                      confirmText: "Devam Et",
+                      tone: "danger",
+                    });
+                    if (!ok) return;
+                  }
+                  updateRemote({ bind_lan: nextBind });
+                }}
                 className="!h-8 !rounded-xl shrink-0"
               >
                 {remote?.bind_lan ? "Yerel Yap" : "LAN Aç"}
@@ -374,6 +391,7 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
               <div className="flex items-center gap-2">
                 <input
                   readOnly
+                  type={remote?.api_key && !showApiKey ? "password" : "text"}
                   value={
                     remote?.api_key ||
                     (remote?.key_count > 0
@@ -382,6 +400,17 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
                   }
                   className="flex-1 min-w-0 ui-input !h-9 !rounded-xl font-mono text-[11px]"
                 />
+                {remote?.api_key && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    className="!h-9 !w-9 !p-0 !rounded-xl shrink-0"
+                    title={showApiKey ? "Anahtarı gizle" : "Anahtarı göster"}
+                  >
+                    {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </Button>
+                )}
                 <Button
                   size="xs"
                   variant="secondary"

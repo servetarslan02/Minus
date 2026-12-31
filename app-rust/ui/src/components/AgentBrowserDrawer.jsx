@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   X, ArrowLeft, ArrowRight, RotateCw, Home, Plus, Code2, FileText, Loader2,
   Star, Copy, Check, BookOpen, Search, Maximize2, Minimize2, ZoomIn, ZoomOut, Globe, MoreHorizontal,
-  Bug, Database,
+  Bug, Database, ChevronDown,
 } from "lucide-react";
-import { getAuthHeaders } from "../api.js";
+import { api, apiOk } from "../api.js";
+import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
 const ENGINES = [
   { id: "ddg", label: "DDG", title: "DuckDuckGo" },
@@ -13,10 +15,29 @@ const ENGINES = [
   { id: "youtube", label: "YT", title: "YouTube" },
 ];
 
+function isPrivateOrLocalHost(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || !h.includes(".")) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".lan")) {
+    return true;
+  }
+  if (h === "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [, a, b] = ipv4.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  return false;
+}
+
 function getFaviconUrl(url) {
   try {
     const u = new URL(url);
-    if (u.hostname === "127.0.0.1" || u.hostname === "localhost") return "";
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    if (isPrivateOrLocalHost(u.hostname)) return "";
     return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(u.hostname)}&sz=32`;
   } catch {
     return "";
@@ -34,12 +55,16 @@ export default function AgentBrowserDrawer({
   onSendPageToChat,
   onClose,
 }) {
-  const [urlInput, setUrlInput] = useState("http://127.0.0.1:8765/browser-home");
+  const [urlInput, setUrlInput] = useState(() =>
+    typeof window !== "undefined" ? `${window.location.origin}/browser-home` : "/browser-home"
+  );
   const [tabs, setTabs] = useState([]);
   const [extracting, setExtracting] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [enginePickerOpen, setEnginePickerOpen] = useState(false);
+  const [resizing, setResizing] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [zoomPct, setZoomPct] = useState(100);
   const [expanded, setExpanded] = useState(false);
@@ -47,15 +72,22 @@ export default function AgentBrowserDrawer({
   const [agentAction, setAgentAction] = useState(null);
   const [savingRag, setSavingRag] = useState(false);
   const [ragSavedMsg, setRagSavedMsg] = useState("");
+  const [browserErr, setBrowserErr] = useState("");
   const closedTabsRef = useRef([]);
   const [engine, setEngine] = useState(() => {
     try { return localStorage.getItem("minus-search-engine") || "ddg"; } catch { return "ddg"; }
   });
   const [bookmarks, setBookmarks] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("minus-browser-bookmarks") || "[]"); } catch { return []; }
+    try {
+      const parsed = JSON.parse(localStorage.getItem("minus-browser-bookmarks") || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
   });
   const [historyList, setHistoryList] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("minus-browser-history") || "[]"); } catch { return []; }
+    try {
+      const parsed = JSON.parse(localStorage.getItem("minus-browser-history") || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
   });
 
   const hostRef = useRef(null);
@@ -98,12 +130,18 @@ export default function AgentBrowserDrawer({
     });
   }, []);
 
+  const pullInFlightRef = useRef(false);
+  const pullAbortRef = useRef(null);
+  const layoutTimerRef = useRef(null);
+
   const pullState = useCallback(async () => {
-    if (document.hidden) return;
+    if (document.hidden || pullInFlightRef.current) return;
+    pullInFlightRef.current = true;
+    pullAbortRef.current?.abort();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    pullAbortRef.current = ctrl;
     try {
-      const r = await fetch("/api/browser/native/state", { headers: getAuthHeaders() });
-      if (!r.ok) return;
-      const d = await r.json();
+      const d = await api("/api/browser/native/state", ctrl ? { signal: ctrl.signal } : {});
       if (d.url && document.activeElement?.dataset?.browserUrl !== "1") {
         setUrlInput(d.url.includes("/browser-home") ? "" : d.url);
       }
@@ -113,16 +151,24 @@ export default function AgentBrowserDrawer({
         if (act?.url && !act.url.includes("/browser-home")) recordHistory(act.url, act.title);
       }
       setAgentAction(d.last_agent_action || null);
-    } catch {}
+      setBrowserErr("");
+    } catch (e) {
+      if (e?.name !== "AbortError" && !ctrl?.signal?.aborted) {
+        setBrowserErr(`Tarayıcı durumu alınamadı: ${e?.message || "bağlantı hatası"}`);
+      }
+    }
+    finally {
+      if (pullAbortRef.current === ctrl) pullAbortRef.current = null;
+      pullInFlightRef.current = false;
+    }
   }, [recordHistory]);
 
-  const syncLayout = useCallback(async (forceHide = false) => {
+  const syncLayoutNow = useCallback(async (forceHide = false) => {
     const el = hostRef.current;
     if (forceHide || !open || obstructed || !el || document.hidden) {
       try {
-        await fetch("/api/browser/native/layout", {
+        await api("/api/browser/native/layout", {
           method: "POST",
-          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
           body: JSON.stringify({ visible: false, x: 0, y: 0, width: 0, height: 0 }),
         });
       } catch {}
@@ -136,24 +182,41 @@ export default function AgentBrowserDrawer({
     const h = Math.round(rect.height * dpr);
     if (w < 40 || h < 40) return;
     try {
-      const r = await fetch("/api/browser/native/layout", {
+      const d = await api("/api/browser/native/layout", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ visible: true, x, y, width: w, height: h }),
       });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.url && document.activeElement?.dataset?.browserUrl !== "1") {
-          setUrlInput(d.url.includes("/browser-home") ? "" : d.url);
-        }
-        schedule(() => pullState(), 120);
+      if (d.url && document.activeElement?.dataset?.browserUrl !== "1") {
+        setUrlInput(d.url.includes("/browser-home") ? "" : d.url);
       }
-    } catch {}
+      setBrowserErr("");
+      schedule(() => pullState(), 120);
+    } catch (e) {
+      setBrowserErr(`Tarayıcı yerleşimi güncellenemedi: ${e?.message || "bağlantı hatası"}`);
+    }
   }, [open, obstructed, pullState, schedule]);
+
+  const syncLayout = useCallback((forceHide = false) => {
+    if (forceHide) {
+      clearTimeout(layoutTimerRef.current);
+      layoutTimerRef.current = null;
+      syncLayoutNow(true);
+      return;
+    }
+    if (layoutTimerRef.current) return;
+    layoutTimerRef.current = setTimeout(() => {
+      layoutTimerRef.current = null;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => syncLayoutNow(false));
+      } else {
+        syncLayoutNow(false);
+      }
+    }, 60);
+  }, [syncLayoutNow]);
 
   useEffect(() => {
     if (!open) { syncLayout(true); return; }
-    syncLayout(false);
+    syncLayoutNow(false);
     const el = hostRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => syncLayout(false));
@@ -163,54 +226,101 @@ export default function AgentBrowserDrawer({
     window.addEventListener("resize", onResizeWin);
     document.addEventListener("visibilitychange", onVis);
     return () => {
+      clearTimeout(layoutTimerRef.current);
+      layoutTimerRef.current = null;
       ro.disconnect();
       window.removeEventListener("resize", onResizeWin);
       document.removeEventListener("visibilitychange", onVis);
       syncLayout(true);
     };
-  }, [open, obstructed, width, syncLayout]);
+  }, [open, obstructed, syncLayout, syncLayoutNow]);
 
   useEffect(() => {
-    if (!open || obstructed) return;
+    if (!open || obstructed) {
+      pullAbortRef.current?.abort();
+      pullAbortRef.current = null;
+      pullInFlightRef.current = false;
+      return;
+    }
     pullState();
-    const id = setInterval(pullState, 1200);
-    return () => clearInterval(id);
+    const id = setInterval(pullState, 2500);
+    return () => {
+      clearInterval(id);
+      pullAbortRef.current?.abort();
+      pullAbortRef.current = null;
+      pullInFlightRef.current = false;
+    };
   }, [open, obstructed, refreshTick, pullState]);
 
+  const startResize = (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    draggingRef.current = true;
+    setResizing(true);
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch {}
+    // Sürükleme sırasında Win32 WebView2 fare olaylarını çalmasın diye geçici gizle
+    syncLayout(true);
+  };
+
+  const onResizeMove = (e) => {
+    if (!draggingRef.current) return;
+    if (e.buttons === 0) {
+      endResize(e);
+      return;
+    }
+    const minW = 360;
+    const maxW = Math.max(minW, Math.round(window.innerWidth * 0.78));
+    const next = Math.max(minW, Math.min(maxW, Math.round(window.innerWidth - e.clientX)));
+    onResize?.(next);
+    setExpanded(next >= Math.round(window.innerWidth * 0.62));
+  };
+
+  const endResize = (e) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setResizing(false);
+    try { e?.currentTarget?.releasePointerCapture?.(e.pointerId); } catch {}
+    schedule(() => syncLayoutNow(false), 30);
+  };
+
   useEffect(() => {
-    const onMove = (e) => {
-      if (!draggingRef.current) return;
-      const next = Math.max(380, Math.min(Math.round(window.innerWidth * 0.78), window.innerWidth - e.clientX));
-      onResize?.(next);
+    const onGlobalUp = () => {
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        setResizing(false);
+        schedule(() => syncLayoutNow(false), 30);
+      }
     };
-    const onUp = () => {
-      if (draggingRef.current) { draggingRef.current = false; syncLayout(false); }
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("pointerup", onGlobalUp);
+    window.addEventListener("pointercancel", onGlobalUp);
+    window.addEventListener("blur", onGlobalUp);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointerup", onGlobalUp);
+      window.removeEventListener("pointercancel", onGlobalUp);
+      window.removeEventListener("blur", onGlobalUp);
     };
-  }, [onResize, syncLayout]);
+  }, [syncLayoutNow, schedule]);
 
   const sendAction = useCallback(async (payload) => {
     try {
-      const r = await fetch("/api/browser/native/action", {
+      const d = await api("/api/browser/native/action", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify(payload),
       });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.url && document.activeElement?.dataset?.browserUrl !== "1") {
-          setUrlInput(d.url.includes("/browser-home") ? "" : d.url);
-        }
-        if (Array.isArray(d.tabs) && d.tabs.length > 0) setTabs(d.tabs);
-        schedule(() => pullState(), 140);
-        schedule(() => pullState(), 450);
+      if (d?.ok === false) {
+        setBrowserErr(d?.error || "Tarayıcı işlemi başarısız oldu.");
+        return;
       }
-    } catch {}
+      if (d.url && document.activeElement?.dataset?.browserUrl !== "1") {
+        setUrlInput(d.url.includes("/browser-home") ? "" : d.url);
+      }
+      if (Array.isArray(d.tabs) && d.tabs.length > 0) setTabs(d.tabs);
+      setBrowserErr("");
+      schedule(() => pullState(), 140);
+      schedule(() => pullState(), 450);
+    } catch (e) {
+      setBrowserErr(`Tarayıcı işlemi başarısız: ${e?.message || "bağlantı hatası"}`);
+    }
   }, [pullState, schedule]);
 
   const handleNavigate = (e, overrideUrl) => {
@@ -225,16 +335,13 @@ export default function AgentBrowserDrawer({
     if (extracting || !onSendPageToChat) return;
     setExtracting(true);
     try {
-      const r = await fetch("/api/browser/native/extract", { method: "POST", headers: getAuthHeaders() });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.ok) {
-          const preferred = d.selection ? `[Seçili Metin]\n${d.selection}` : d.text;
-          onSendPageToChat({ ...d, text: preferred });
-        }
-      }
-    } catch {}
-    finally { setExtracting(false); }
+      const d = await apiOk("/api/browser/native/extract", { method: "POST" });
+      const preferred = d.selection ? `[Seçili Metin]\n${d.selection}` : d.text;
+      setBrowserErr("");
+      onSendPageToChat({ ...d, text: preferred });
+    } catch (e) {
+      setBrowserErr(`Sayfa içeriği alınamadı: ${e?.message || "bağlantı hatası"}`);
+    } finally { setExtracting(false); }
   };
 
   const handleSendErrorsToChat = async () => {
@@ -242,27 +349,26 @@ export default function AgentBrowserDrawer({
     setExtracting(true);
     setMoreOpen(false);
     try {
-      const r = await fetch("/api/browser/native/extract", { method: "POST", headers: getAuthHeaders() });
-      if (r.ok) {
-        const d = await r.json();
-        const cErrs = Array.isArray(d.console_errors) ? d.console_errors : [];
-        const nErrs = Array.isArray(d.net_errors) ? d.net_errors : [];
-        const lines = [];
-        if (cErrs.length > 0) {
-          lines.push("Konsol Hataları:");
-          for (const e of cErrs) lines.push(`- [${e.level || "error"}] ${e.text || ""}`);
-        }
-        if (nErrs.length > 0) {
-          lines.push("Ağ Hataları (HTTP >= 400 / Bağlantı):");
-          for (const e of nErrs) lines.push(`- [${e.status ?? 0}] ${e.url || ""} ${e.error || ""}`.trim());
-        }
-        const report = lines.length > 0
-          ? lines.join("\n")
-          : "Bu sayfada şu ana kadar konsol veya ağ hatası yakalanmadı.";
-        onSendPageToChat({ url: d.url || currentUrl, title: `${d.title || "Sayfa"} — Hata Raporu`, text: report });
+      const d = await apiOk("/api/browser/native/extract", { method: "POST" });
+      const cErrs = Array.isArray(d.console_errors) ? d.console_errors : [];
+      const nErrs = Array.isArray(d.net_errors) ? d.net_errors : [];
+      const lines = [];
+      if (cErrs.length > 0) {
+        lines.push("Konsol Hataları:");
+        for (const e of cErrs) lines.push(`- [${e.level || "error"}] ${e.text || ""}`);
       }
-    } catch {}
-    finally { setExtracting(false); }
+      if (nErrs.length > 0) {
+        lines.push("Ağ Hataları (HTTP >= 400 / Bağlantı):");
+        for (const e of nErrs) lines.push(`- [${e.status ?? 0}] ${e.url || ""} ${e.error || ""}`.trim());
+      }
+      const report = lines.length > 0
+        ? lines.join("\n")
+        : "Bu sayfada şu ana kadar konsol veya ağ hatası yakalanmadı.";
+      setBrowserErr("");
+      onSendPageToChat({ url: d.url || currentUrl, title: `${d.title || "Sayfa"} — Hata Raporu`, text: report });
+    } catch (e) {
+      setBrowserErr(`Sayfa hata raporu alınamadı: ${e?.message || "bağlantı hatası"}`);
+    } finally { setExtracting(false); }
   };
 
   const handleSaveToRag = async () => {
@@ -270,13 +376,11 @@ export default function AgentBrowserDrawer({
     setSavingRag(true);
     setRagSavedMsg("");
     try {
-      const r = await fetch("/api/browser/native/rag-save", {
+      const d = await apiOk("/api/browser/native/rag-save", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ url: currentUrl, title: activeTab?.title || "" }),
       });
-      const d = await r.json();
-      setRagSavedMsg(d?.ok ? `RAG +${d.chunks_added || 0}` : "Hata");
+      setRagSavedMsg(`RAG +${d.chunks_added || 0}`);
       schedule(() => setRagSavedMsg(""), 2400);
     } catch {
       setRagSavedMsg("Hata");
@@ -295,11 +399,10 @@ export default function AgentBrowserDrawer({
     try { localStorage.setItem("minus-browser-bookmarks", JSON.stringify(next)); } catch {}
   };
 
-  const cycleEngine = () => {
-    const idx = ENGINES.findIndex((e) => e.id === engine);
-    const next = ENGINES[(idx + 1) % ENGINES.length].id;
-    setEngine(next);
-    try { localStorage.setItem("minus-search-engine", next); } catch {}
+  const selectEngine = (id) => {
+    setEngine(id);
+    setEnginePickerOpen(false);
+    try { localStorage.setItem("minus-search-engine", id); } catch {}
   };
 
   const toggleExpand = () => {
@@ -344,9 +447,7 @@ export default function AgentBrowserDrawer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, obstructed, activeTabId, sendAction, schedule]);
-
-  if (!open) return null;
+  }, [open, obstructed, activeTabId, activeTab, sendAction, schedule]);
 
   const qLow = urlInput.trim().toLowerCase();
   const suggestions = urlFocused
@@ -357,19 +458,36 @@ export default function AgentBrowserDrawer({
   const activeEng = ENGINES.find((e) => e.id === engine) || ENGINES[0];
 
   return (
-    <aside
-      data-browser-drawer="1"
-      style={{ width: `${width}px` }}
-      className="relative h-screen shrink-0 flex flex-col bg-[var(--bg-surface)] border-l border-[var(--border)] z-20"
-    >
+    <AnimatePresence>
+      {open && (
+        <motion.aside
+          key="agent-browser-drawer"
+          data-browser-drawer="1"
+          initial={{ opacity: 0, x: 24 }}
+          animate={{ opacity: 1, x: 0 }}
+          exit={{ opacity: 0, x: 24 }}
+          transition={SPRING_SNAPPY}
+          style={{ width: `${width}px` }}
+          className="relative h-screen shrink-0 flex flex-col bg-[var(--bg-sidebar)] pr-2 pb-2 z-20 select-none"
+        >
+      {/* Geniş, pointer-capture destekli yeniden boyutlandırma tutamacı */}
       <div
-        onMouseDown={() => { draggingRef.current = true; }}
+        onPointerDown={startResize}
+        onPointerMove={onResizeMove}
+        onPointerUp={endResize}
+        onPointerCancel={endResize}
         title="Genişliği sürükleyerek ayarla"
-        className="absolute -left-[3px] top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[var(--accent-border)] transition-colors z-30"
-      />
+        className={`absolute -left-1.5 top-0 bottom-0 w-3 cursor-col-resize z-40 flex items-center justify-center group`}
+      >
+        <span
+          className={`w-[3px] h-12 rounded-full transition-colors ${
+            resizing ? "bg-[#3b76f6]" : "bg-transparent group-hover:bg-[var(--border-strong)]"
+          }`}
+        />
+      </div>
 
-      {/* Sekme Çubuğu — Sol Kenar & ChatTopBar ile birebir 52px yatay hiza */}
-      <div className="h-[52px] px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center gap-1.5 shrink-0">
+      {/* Sekme Çubuğu — ChatTopBar ile birebir 46px yatay hiza */}
+      <div className="h-[46px] px-1.5 flex items-center gap-1.5 shrink-0">
         <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
           {(tabs.length > 0 ? tabs : [{ id: 1, title: "Yeni Sekme", active: true }]).map((t, idx) => {
             const fav = getFaviconUrl(t.url);
@@ -378,15 +496,15 @@ export default function AgentBrowserDrawer({
                 key={t.id}
                 ref={t.active ? activeTabRef : null}
                 onClick={() => sendAction({ action: "switch_tab", id: t.id })}
-                className={`group h-8 min-w-[96px] max-w-[176px] px-2.5 rounded-xl flex items-center gap-1.5 text-[11.5px] cursor-pointer shrink-0 transition border ${
+                className={`group h-7 min-w-[92px] max-w-[172px] px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] cursor-pointer shrink-0 transition border ${
                   t.active
-                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] border-[var(--accent-border)] font-semibold shadow-sm"
-                    : "bg-[var(--bg-surface)]/70 text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] border-[var(--border)] font-medium"
+                    : "bg-transparent text-[var(--text-secondary)] border-transparent hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
                 title={t.url || t.title}
               >
                 {t.loading ? (
-                  <Loader2 className="w-3 h-3 shrink-0 animate-spin text-[var(--accent)]" />
+                  <Loader2 className="w-3 h-3 shrink-0 animate-spin text-[#3b76f6]" />
                 ) : fav ? (
                   <img src={fav} alt="" className="w-3.5 h-3.5 rounded-sm shrink-0" onError={(e) => { e.currentTarget.style.display = "none"; }} />
                 ) : (
@@ -395,8 +513,14 @@ export default function AgentBrowserDrawer({
                 <span className="truncate flex-1">{t.title || `Sekme ${idx + 1}`}</span>
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); sendAction({ action: "close_tab", id: t.id }); }}
-                  className="w-4 h-4 rounded-md inline-flex items-center justify-center opacity-70 hover:opacity-100 hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (t?.url && !t.url.includes("/browser-home")) {
+                      closedTabsRef.current.push(t.url);
+                    }
+                    sendAction({ action: "close_tab", id: t.id });
+                  }}
+                  className="w-4 h-4 rounded inline-flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
                   title="Sekmeyi kapat (Ctrl+W)"
                 >
                   <X className="w-2.5 h-2.5" />
@@ -408,31 +532,28 @@ export default function AgentBrowserDrawer({
 
         {agentAction?.tool && (
           <span
-            className="h-7 px-2 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10.5px] font-medium text-[var(--accent-text)] inline-flex items-center gap-1 shrink-0 animate-pulse"
+            className="h-6 px-2 rounded-md bg-[var(--accent-soft)] text-[10.5px] font-medium text-[var(--accent-text)] inline-flex items-center gap-1 shrink-0 animate-pulse"
             title={`Ajan şu anda çalışıyor: ${agentAction.tool}`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
-            <span>Ajan: {agentAction.tool.replace("browser_", "")}</span>
+            <span>{agentAction.tool.replace("browser_", "")}</span>
           </span>
         )}
-        {tabs.length > 1 && (
-          <span className="h-7 px-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[10.5px] font-mono tabular text-[var(--text-secondary)] inline-flex items-center justify-center shrink-0">
-            {tabs.length}
-          </span>
-        )}
-        <button type="button" onClick={() => sendAction({ action: "new_tab" })} aria-label="Yeni sekme" className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-primary)] cursor-pointer shrink-0" title="Yeni sekme (Ctrl+T)">
+        <button type="button" onClick={() => sendAction({ action: "new_tab" })} aria-label="Yeni sekme" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title="Yeni sekme (Ctrl+T)">
           <Plus className="w-3.5 h-3.5" />
         </button>
-        <button type="button" onClick={toggleExpand} aria-label={expanded ? "Normal boyut" : "Genişlet"} className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title={expanded ? "Normal boyut" : "Genişlet"}>
+        <button type="button" onClick={toggleExpand} aria-label={expanded ? "Normal boyut" : "Genişlet"} className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title={expanded ? "Normal boyut" : "Genişlet"}>
           {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
         </button>
-        <button type="button" onClick={onClose} aria-label="Tarayıcı panelini kapat" className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title="Tarayıcı panelini kapat">
+        <button type="button" onClick={onClose} aria-label="Tarayıcı panelini kapat" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title="Tarayıcı panelini kapat">
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
 
-      {/* Adres & Araç Çubuğu — Tüm kontroller 32px (h-8 rounded-xl) simetrisinde */}
-      <form onSubmit={handleNavigate} className="relative h-11 px-2.5 border-b border-[var(--border-subtle)] flex items-center gap-1.5 shrink-0 bg-[var(--bg-canvas)]/75">
+      {/* Yuvarlatılmış Obsidian Tarayıcı Penceresi (Sohbet penceresiyle birebir) */}
+      <div className="flex-1 min-h-0 flex flex-col rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] overflow-hidden">
+      {/* Adres & Araç Çubuğu */}
+      <form onSubmit={handleNavigate} className="relative h-11 px-2.5 border-b border-[var(--border-subtle)] flex items-center gap-1.5 shrink-0 bg-[var(--bg-surface)]/55">
         <div className="flex items-center gap-0.5 shrink-0">
           <button type="button" onClick={() => sendAction({ action: "back" })} aria-label="Geri" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Geri"><ArrowLeft className="w-3.5 h-3.5" /></button>
           <button type="button" onClick={() => sendAction({ action: "forward" })} aria-label="İleri" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="İleri"><ArrowRight className="w-3.5 h-3.5" /></button>
@@ -440,14 +561,20 @@ export default function AgentBrowserDrawer({
           <button type="button" onClick={() => sendAction({ action: "home" })} aria-label="Başlangıç Sayfası" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Minus Başlangıç Sayfası"><Home className="w-3.5 h-3.5" /></button>
         </div>
 
-        <div className="flex-1 min-w-0 h-8 px-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border)] focus-within:border-[var(--accent-border)] flex items-center gap-1.5 transition">
+        <div className="flex-1 min-w-0 h-8 px-1.5 rounded-[10px] bg-[var(--bg-canvas)] border border-[var(--border)] focus-within:border-[var(--border-strong)] flex items-center gap-1.5 transition">
           <button
             type="button"
-            onClick={cycleEngine}
-            className="h-6 px-2 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[10px] font-semibold text-[var(--accent-text)] cursor-pointer shrink-0 hover:brightness-110 transition"
-            title={`Arama motoru: ${activeEng.title} (değiştirmek için tıkla; ayrıca !g, !yt, !gh)`}
+            data-testid="browser-engine-btn"
+            onClick={() => setEnginePickerOpen((v) => !v)}
+            className={`h-6 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 transition ${
+              enginePickerOpen
+                ? "bg-[var(--bg-active)] border-[var(--border-strong)] text-[var(--text-primary)]"
+                : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+            title={`Arama motoru seç: ${activeEng.title}`}
           >
-            {activeEng.label}
+            <span>{activeEng.title}</span>
+            <ChevronDown className="w-3 h-3 opacity-70" />
           </button>
           <input
             ref={urlInputRef}
@@ -461,13 +588,13 @@ export default function AgentBrowserDrawer({
             className="flex-1 min-w-0 h-full bg-transparent text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           <div className="flex items-center gap-0.5 shrink-0">
-            <button type="button" onClick={toggleBookmark} className={`w-6 h-6 rounded-lg inline-flex items-center justify-center cursor-pointer transition hover:bg-[var(--bg-hover)] ${isBookmarked ? "text-[var(--warning)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`} title={isBookmarked ? "Yer iminden çıkar" : "Yer imine ekle"}>
+            <button type="button" onClick={toggleBookmark} className={`w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer transition hover:bg-[var(--bg-hover)] ${isBookmarked ? "text-[var(--warning)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`} title={isBookmarked ? "Yer iminden çıkar" : "Yer imine ekle"}>
               <Star className={`w-3 h-3 ${isBookmarked ? "fill-current" : ""}`} />
             </button>
             <button
               type="button"
               onClick={() => { navigator.clipboard?.writeText(currentUrl)?.then(() => { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); })?.catch?.(() => {}); }}
-              className="w-6 h-6 rounded-lg inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+              className="w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               title="URL'yi kopyala"
             >
               {copiedUrl ? <Check className="w-3 h-3 text-[var(--success-text)]" /> : <Copy className="w-3 h-3" />}
@@ -481,10 +608,10 @@ export default function AgentBrowserDrawer({
               type="button"
               disabled={extracting}
               onClick={handleExtractToChat}
-              className="h-8 px-2 rounded-xl glass-btn inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50"
+              className="h-7 px-2 rounded-lg hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50 transition"
               title="Açık web sayfasını sohbete ekle"
             >
-              {extracting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
+              {extracting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
               <span className="hidden 2xl:inline">Sohbete Aktar</span>
             </button>
           )}
@@ -492,19 +619,46 @@ export default function AgentBrowserDrawer({
           <button
             type="button"
             onClick={() => setMoreOpen((v) => !v)}
-            className={`h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center cursor-pointer transition ${moreOpen ? "text-[var(--accent-text)] border-[var(--accent-border)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
+            className={`h-7 w-7 rounded-lg inline-flex items-center justify-center cursor-pointer transition ${moreOpen ? "bg-[var(--bg-active)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"}`}
             title="Sayfa araçları (Bul, Okuma Modu, Yakınlaştır)"
           >
             <MoreHorizontal className="w-4 h-4" />
           </button>
 
           {hasArtifact && (
-            <button type="button" onClick={onSwitchToArtifact} className="h-8 w-8 rounded-xl glass-btn inline-flex items-center justify-center text-[var(--text-secondary)] cursor-pointer shrink-0" title="Kod Önizleme">
+            <button type="button" onClick={onSwitchToArtifact} className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title="Kod Önizleme">
               <Code2 className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
       </form>
+
+      {/* Satır içi Arama Motoru Seçim Şeridi (Tek tıkla istenen motoru seç, WebView2 kapatmaz) */}
+      {enginePickerOpen && (
+        <div
+          data-testid="browser-engine-picker"
+          className="h-9 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center gap-1.5 shrink-0"
+        >
+          <span className="text-[11px] text-[var(--text-muted)] mr-1 shrink-0">Arama motoru:</span>
+          {ENGINES.map((eng) => {
+            const active = eng.id === engine;
+            return (
+              <button
+                key={eng.id}
+                type="button"
+                onClick={() => selectEngine(eng.id)}
+                className={`h-6 px-2.5 rounded-md text-[11.5px] font-medium transition cursor-pointer border ${
+                  active
+                    ? "bg-[#3b76f6] border-[#3b76f6] text-white"
+                    : "bg-[var(--bg-canvas)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border)]"
+                }`}
+              >
+                {eng.title}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Satır içi Sayfa Araçları Şeridi (Win32 WebView2 tarafından asla kapatılmaz) */}
       {moreOpen && (
@@ -595,6 +749,19 @@ export default function AgentBrowserDrawer({
           <button type="button" onClick={() => setFindOpen(false)} className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"><X className="w-3 h-3" /></button>
         </form>
       )}
+      {browserErr && (
+        <div className="px-3 py-1.5 bg-[var(--danger-soft)] border-b border-[var(--danger-border)] text-[var(--danger-text)] text-[11px] flex items-center justify-between gap-2 shrink-0">
+          <span className="truncate">{browserErr}</span>
+          <button
+            type="button"
+            onClick={() => setBrowserErr("")}
+            className="text-[var(--danger-text)] opacity-80 hover:opacity-100 shrink-0 cursor-pointer"
+            aria-label="Hatayı kapat"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <div ref={hostRef} className="flex-1 min-h-0 w-full bg-[var(--bg-canvas)] relative flex items-center justify-center">
         <div className="pointer-events-none select-none flex flex-col items-center gap-2 text-center px-6 opacity-60">
@@ -607,6 +774,9 @@ export default function AgentBrowserDrawer({
           </div>
         </div>
       </div>
-    </aside>
+      </div>
+        </motion.aside>
+      )}
+    </AnimatePresence>
   );
 }

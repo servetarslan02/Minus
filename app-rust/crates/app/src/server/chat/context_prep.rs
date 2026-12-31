@@ -9,23 +9,80 @@ const MAX_SESSION_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const SESSION_PREFIX_TTL_MS: i64 = 30 * 60 * 1000;
 const EMBED_CIRCUIT_COOLDOWN_MS: i64 = 60 * 1000;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct LivePrefixKey {
+    pub(super) active_model: String,
+    pub(super) workspace: String,
+    pub(super) rules_hash: u64,
+    pub(super) agents_hash: u64,
+    pub(super) skills_hash: u64,
+}
+
 struct LivePrefixEntry {
+    key: LivePrefixKey,
     messages: Vec<Value>,
     last_used_ms: i64,
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn hash_skills_dir_meta(skills_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return 0;
+    };
+    let mut items: Vec<String> = Vec::new();
+    for entry in entries.flatten().take(256) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        items.push(format!("{name}:{mtime}"));
+    }
+    items.sort();
+    fnv1a64(items.join("|").as_bytes())
+}
+
 static SESSION_LIVE_PREFIX: OnceLock<Mutex<HashMap<String, LivePrefixEntry>>> = OnceLock::new();
 static EMBED_COOLDOWN_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+static EMBED_CONSECUTIVE_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const EMBED_FAIL_THRESHOLD: u32 = 3;
 
 fn live_prefix_map() -> &'static Mutex<HashMap<String, LivePrefixEntry>> {
     SESSION_LIVE_PREFIX.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn approx_messages_bytes(messages: &[Value]) -> usize {
-    messages.iter().map(|m| m.to_string().len()).sum()
+fn approx_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Number(_) => 12,
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => 2 + arr.iter().map(|x| approx_value_bytes(x) + 1).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, val)| k.len() + 4 + approx_value_bytes(val))
+                .sum::<usize>()
+        }
+    }
 }
 
-pub(super) fn snapshot_session_live_messages(sid: &str, messages: &[Value]) {
+fn approx_messages_bytes(messages: &[Value]) -> usize {
+    messages.iter().map(approx_value_bytes).sum()
+}
+
+pub(super) fn snapshot_session_live_messages(sid: &str, key: LivePrefixKey, messages: &[Value]) {
     if sid.is_empty() || messages.is_empty() {
         return;
     }
@@ -48,6 +105,7 @@ pub(super) fn snapshot_session_live_messages(sid: &str, messages: &[Value]) {
     map.insert(
         sid.to_string(),
         LivePrefixEntry {
+            key,
             messages: messages.to_vec(),
             last_used_ms: now,
         },
@@ -67,14 +125,14 @@ pub(crate) fn clear_all_session_prefix_caches() {
     map.clear();
 }
 
-fn get_session_live_messages(sid: &str) -> Option<Vec<Value>> {
+fn get_session_live_messages(sid: &str, expected_key: &LivePrefixKey) -> Option<Vec<Value>> {
     if sid.is_empty() {
         return None;
     }
     let now = now_ms();
     let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.get_mut(sid)?;
-    if now.saturating_sub(entry.last_used_ms) > SESSION_PREFIX_TTL_MS {
+    if now.saturating_sub(entry.last_used_ms) > SESSION_PREFIX_TTL_MS || &entry.key != expected_key {
         map.remove(sid);
         return None;
     }
@@ -107,6 +165,7 @@ pub(super) struct PreparedChat {
     pub(super) backend_base: String,
     pub(super) request_model: String,
     pub(super) cloud_provider: Option<minus_agent::cloud::CloudProviderConfig>,
+    pub(super) prefix_key: LivePrefixKey,
 }
 
 pub(super) async fn prepare_chat_context(
@@ -115,40 +174,58 @@ pub(super) async fn prepare_chat_context(
     content_bg: &str,
     image_data_url_bg: &str,
     active_model: &str,
+    web_enabled: bool,
 ) -> PreparedChat {
-            let live_cached = get_session_live_messages(sid_bg);
-            let has_live_cache = live_cached.is_some();
-            let mut messages: Vec<Value> = live_cached.unwrap_or_default();
             let active_workspace = state_bg.paths.root.to_string_lossy().to_string();
-            let (rules_txt, agents_md, stable_start_ctx, history) = if has_live_cache {
-                (String::new(), String::new(), String::new(), Vec::new())
-            } else {
+            let (rules_txt_raw, agents_md_raw, skills_hash) = {
                 let kurallar_path = state_bg.paths.kurallar_md.clone();
                 let data_dir = state_bg.paths.data_dir.clone();
                 let root_dir = state_bg.paths.root.clone();
-                let mem_db = state_bg.paths.memory_db.clone();
                 let skills_dir = state_bg.paths.skills_dir.clone();
-                let sess_db = state_bg.paths.session_db.clone();
-                let sid_owned = sid_bg.to_string();
-                let ws_owned = active_workspace.clone();
                 tokio::task::spawn_blocking(move || {
                     let rules_txt = fs::read_to_string(&kurallar_path)
                         .map(|r| truncate_utf8_chars(r.trim(), 8000))
                         .unwrap_or_default();
                     let agents_md = load_instruction_files(&data_dir, Some(&root_dir));
-                    let start_ctx = build_session_start_context_scoped(&mem_db, &ws_owned);
-                    let skill_catalog = build_skill_catalog(&skills_dir, 6000);
-                    let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
-                        (true, true) => String::new(),
-                        (false, true) => start_ctx,
-                        (true, false) => skill_catalog,
-                        (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
-                    };
-                    let history = load_recent_session_messages(&sess_db, &sid_owned, 400);
-                    (rules_txt, agents_md, stable_start_ctx, history)
+                    let skills_hash = hash_skills_dir_meta(&skills_dir);
+                    (rules_txt, agents_md, skills_hash)
                 })
                 .await
                 .unwrap_or_default()
+            };
+            let prefix_key = LivePrefixKey {
+                active_model: active_model.to_string(),
+                workspace: active_workspace.clone(),
+                rules_hash: fnv1a64(rules_txt_raw.as_bytes()),
+                agents_hash: fnv1a64(agents_md_raw.as_bytes()),
+                skills_hash,
+            };
+            let live_cached = get_session_live_messages(sid_bg, &prefix_key);
+            let has_live_cache = live_cached.is_some();
+            let mut messages: Vec<Value> = live_cached.unwrap_or_default();
+            let (rules_txt, agents_md, stable_start_ctx, history) = if has_live_cache {
+                (String::new(), String::new(), String::new(), Vec::new())
+            } else {
+                let mem_db = state_bg.paths.memory_db.clone();
+                let skills_dir = state_bg.paths.skills_dir.clone();
+                let sess_db = state_bg.paths.session_db.clone();
+                let sid_owned = sid_bg.to_string();
+                let ws_owned = active_workspace.clone();
+                let (start_ctx, skill_catalog, history) = tokio::task::spawn_blocking(move || {
+                    let start_ctx = build_session_start_context_scoped(&mem_db, &ws_owned);
+                    let skill_catalog = build_skill_catalog(&skills_dir, 6000);
+                    let history = load_recent_session_messages(&sess_db, &sid_owned, 400);
+                    (start_ctx, skill_catalog, history)
+                })
+                .await
+                .unwrap_or_default();
+                let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => start_ctx,
+                    (true, false) => skill_catalog,
+                    (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
+                };
+                (rules_txt_raw, agents_md_raw, stable_start_ctx, history)
             };
             let auto_ctx_allowed = should_inject_auto_context(content_bg, has_live_cache || !history.is_empty());
             let has_mem_emb = if auto_ctx_allowed
@@ -176,18 +253,28 @@ pub(super) async fn prepare_chat_context(
                         Ok((mut vecs, _)) => {
                             let v = vecs.as_mut().and_then(|v| v.pop());
                             if v.is_none() {
-                                EMBED_COOLDOWN_UNTIL_MS.store(
-                                    now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
-                                    Ordering::Relaxed,
-                                );
+                                let fails = EMBED_CONSECUTIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                                if fails >= EMBED_FAIL_THRESHOLD {
+                                    EMBED_COOLDOWN_UNTIL_MS.store(
+                                        now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
+                                        Ordering::Relaxed,
+                                    );
+                                    EMBED_CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
+                                }
+                            } else {
+                                EMBED_CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
                             }
                             v
                         }
                         Err(_) => {
-                            EMBED_COOLDOWN_UNTIL_MS.store(
-                                now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
-                                Ordering::Relaxed,
-                            );
+                            let fails = EMBED_CONSECUTIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                            if fails >= EMBED_FAIL_THRESHOLD {
+                                EMBED_COOLDOWN_UNTIL_MS.store(
+                                    now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
+                                    Ordering::Relaxed,
+                                );
+                                EMBED_CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
+                            }
                             None
                         }
                     }
@@ -197,7 +284,7 @@ pub(super) async fn prepare_chat_context(
             };
             let prompt_ctx = if auto_ctx_allowed {
                 let mem_db = state_bg.paths.memory_db.clone();
-                let prompt_owned = content_bg.to_string();
+                let prompt_owned = minus_browser::redact_sensitive_text(content_bg);
                 let ws_owned = active_workspace.clone();
                 let (ctx, hit_ids) = tokio::task::spawn_blocking(move || {
                     build_prompt_context_hybrid_with_hits(
@@ -220,9 +307,11 @@ pub(super) async fn prepare_chat_context(
             } else {
                 String::new()
             };
-            let (skill_mentions, skill_hint_opt, rag_ctx, active_todos_ctx) = {
+            let (skill_mentions, skill_hint_opt, rag_ctx, active_todos_ctx, episodic_ctx) = {
                 let sdir = state_bg.paths.skills_dir.clone();
                 let data_dir = state_bg.paths.data_dir.clone();
+                let mem_db_ep = state_bg.paths.memory_db.clone();
+                let ws_ep = active_workspace.clone();
                 let todos_path = session_todos_path(state_bg, Some(sid_bg));
                 let c_owned = content_bg.to_string();
                 tokio::task::spawn_blocking(move || {
@@ -256,31 +345,15 @@ pub(super) async fn prepare_chat_context(
                     } else {
                         String::new()
                     };
-                    let items = todos::load_todos(&todos_path);
-                    let has_open = items
-                        .iter()
-                        .any(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti");
-                    let active_todos_ctx = if !items.is_empty() && has_open {
-                        let lines: Vec<String> = items
-                            .iter()
-                            .take(20)
-                            .map(|it| {
-                                format!(
-                                    "- [{}] ({}) {}",
-                                    it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
-                                    it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
-                                    it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
-                                )
-                            })
-                            .collect();
-                        format!(
-                            "[AKTİF AJAN PLANI]\n{}\nKURAL: Bir adımı tamamladığında hemen `manage_todos(action='update', id='...', status='done')` ile işaretle ve sıradaki adımı `in_progress` yap. Plan tamamen bittiyse veya geçersizse `manage_todos(action='clear')` çağır.",
-                            lines.join("\n")
-                        )
+                    let episodic_ctx = if auto_ctx_allowed {
+                        minus_memory::recall_similar_episodic_run(&mem_db_ep, &ws_ep, &c_owned)
+                            .unwrap_or_default()
                     } else {
                         String::new()
                     };
-                    (mentions, hint, rag_ctx, active_todos_ctx)
+                    let items = todos::load_todos(&todos_path);
+                    let active_todos_ctx = todos::format_plan_context(&items);
+                    (mentions, hint, rag_ctx, active_todos_ctx, episodic_ctx)
                 })
                 .await
                 .unwrap_or_default()
@@ -297,7 +370,7 @@ pub(super) async fn prepare_chat_context(
             let skill_hint = skill_hint_opt
                 .map(|s| format!("[ÖNERİLEN BECERİ: {s} — read_skill ile aç]"))
                 .unwrap_or_default();
-            let dynamic_snippets = [skill_ctx, skill_hint, rag_ctx, active_todos_ctx]
+            let dynamic_snippets = [skill_ctx, skill_hint, rag_ctx, episodic_ctx, active_todos_ctx]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -310,11 +383,20 @@ pub(super) async fn prepare_chat_context(
             });
             let session_sandbox = session_sandbox_dir(&state_bg.paths.root, sid_bg)
                 .unwrap_or_else(|| calismalar_root.join("genel"));
+            // Sohbetin klasörü ilk mesajda hazır olur; yoksa model boş klasör yerine başka sohbetlerinkine bakıyor.
+            let _ = fs::create_dir_all(&session_sandbox);
             let session_sandbox_str = session_sandbox.display().to_string();
             let tool_inst = if has_live_cache {
                 String::new()
             } else {
-                format!("Core tools: powershell, run_background_job, view_background_job, list_background_jobs, stop_background_job, read_file, edit_file, write_file, search_files, list_directory, web_search, web_fetch_content, browser_control, desktop_control, rag_search, memory_search, memory_add, find_tool, read_skill, manage_todos. Expert tools (invoke via call_expert_tool to keep schema fixed and preserve KV-cache): analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, note_search, list_sessions, read_session, session_search, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills. For 3+ step tasks, first create a checklist with manage_todos(action='batch_create', tasks=[...]) and update progress with manage_todos(action='update', id, status='in_progress'|'done'). Use run_background_job / view_background_job / list_background_jobs / stop_background_job for long-running commands and servers. PowerShell commands exceeding 60s are auto-promoted to a background job (job_id) with automatic recall; do not poll view_background_job in a loop. Always use desktop_control (Terminator MCP) for Windows desktop/app automation. Use edit_file when modifying existing files (UI shows inline diff cards) and search_files or ast_search for code search. SESSION SANDBOX RULE: Your session workspace is `{session_sandbox_str}`. Unless the user specifies another path, save all newly created files organized under `{session_sandbox_str}` (`belgeler\\`, `kodlar\\`, `medya\\`, `veriler\\` — `write_file` creates parent folders automatically). Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.")
+                let web_note = if web_enabled {
+                    ""
+                } else {
+                    " WEB_DISABLED: Web/network tools (web_search, web_fetch_content, browser_control, open_browser, parallel_fetch) are disabled by the user for this turn."
+                };
+                let minus_root = state_bg.paths.root.display();
+                let place_rule = format!("SESSION FOLDER: this chat works in its own folder `{session_sandbox_str}`. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. Minus itself, the app you run in, lives in `{minus_root}`.");
+                format!("Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. Old tool results are dropped from context as it fills: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and update each step's status. {place_rule} Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.{web_note}")
             };
             // Prefix-Stable Prompt Caching: canlı oturumda önceki byte-identical prefix korunur; aksi halde sabit önek + DB geçmişi yüklenir.
             let prompt_bundle = PrefixStablePrompt::build(
@@ -335,46 +417,58 @@ pub(super) async fn prepare_chat_context(
             }
             let wrapped_user = prompt_bundle.wrap_user_message(content_bg);
             if !image_data_url_bg.is_empty() {
-                let mut parts: Vec<Value> = Vec::new();
-                if !wrapped_user.is_empty() {
-                    parts.push(json!({ "type": "text", "text": wrapped_user }));
-                }
-                parts.push(json!({ "type": "image_url", "image_url": { "url": image_data_url_bg } }));
-                messages.push(json!({ "role": "user", "content": parts }));
+                super::append_user_multimodal_merged(&mut messages, &wrapped_user, image_data_url_bg);
             } else {
-                messages.push(json!({ "role": "user", "content": wrapped_user }));
+                super::append_user_message_merged(&mut messages, &wrapped_user);
             }
 
             let est_tokens = estimate_messages_tokens(&messages) as u64;
-            let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&state_bg.paths.data_dir);
-            let prefer_strata = active_model.starts_with("strata-")
-                || active_model.eq_ignore_ascii_case("strata")
-                || !port_open(state_bg.paths.llama_port);
-            let use_strata = cloud_provider.is_none() && prefer_strata && port_open(state_bg.paths.strata_port);
-            let backend_base = if let Some(ref cp) = cloud_provider {
-                cp.resolved_base_url()
-            } else if use_strata {
-                state_bg.paths.strata_base()
-            } else {
-                state_bg.paths.llama_base()
-            };
-            let request_model = if let Some(ref cp) = cloud_provider {
-                cp.resolved_model()
-            } else if use_strata {
-                active_model.to_string()
-            } else {
-                let ini_raw = fs::read_to_string(&state_bg.paths.modeller_ini).unwrap_or_default();
-                let sections = parse_ini_sections(&ini_raw);
-                if sections.contains_key(active_model) && active_model != "strata" {
-                    active_model.to_string()
+            let data_dir_b = state_bg.paths.data_dir.clone();
+            let modeller_ini_b = state_bg.paths.modeller_ini.clone();
+            let lp = state_bg.paths.llama_port;
+            let sp = state_bg.paths.strata_port;
+            let active_model_b = active_model.to_string();
+            let (cloud_provider, use_strata, backend_base, request_model) = tokio::task::spawn_blocking(move || {
+                let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&data_dir_b);
+                let prefer_strata = active_model_b.starts_with("strata-")
+                    || active_model_b.eq_ignore_ascii_case("strata")
+                    || !port_open(lp);
+                let use_strata = cloud_provider.is_none() && prefer_strata && port_open(sp);
+                let backend_base = if let Some(ref cp) = cloud_provider {
+                    cp.resolved_base_url()
+                } else if use_strata {
+                    format!("http://127.0.0.1:{sp}")
                 } else {
-                    sections
-                        .keys()
-                        .find(|k| *k != "*" && *k != "strata")
-                        .cloned()
-                        .unwrap_or_else(|| active_model.to_string())
-                }
-            };
+                    format!("http://127.0.0.1:{lp}")
+                };
+                let request_model = if let Some(ref cp) = cloud_provider {
+                    cp.resolved_model()
+                } else if use_strata {
+                    active_model_b
+                } else {
+                    let ini_raw = fs::read_to_string(&modeller_ini_b).unwrap_or_default();
+                    let sections = parse_ini_sections(&ini_raw);
+                    if sections.contains_key(&active_model_b) && active_model_b != "strata" {
+                        active_model_b
+                    } else {
+                        sections
+                            .keys()
+                            .find(|k| *k != "*" && *k != "strata")
+                            .cloned()
+                            .unwrap_or(active_model_b)
+                    }
+                };
+                (cloud_provider, use_strata, backend_base, request_model)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    None,
+                    false,
+                    state_bg.paths.llama_base(),
+                    active_model.to_string(),
+                )
+            });
     PreparedChat {
         messages,
         llm_user_text: wrapped_user,
@@ -383,6 +477,7 @@ pub(super) async fn prepare_chat_context(
         backend_base,
         request_model,
         cloud_provider,
+        prefix_key,
     }
 }
 

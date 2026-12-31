@@ -171,11 +171,11 @@ test("real UI pipeline: sseEventBatch offloadedPath feeds ContextRing without bl
   const hugeOut = "satir_verisi_1234567890\n".repeat(400); // ~9600 karakter
   const sseLines = [
     `data: ${JSON.stringify({ type: "stream_started" })}\n`,
-    `data: ${JSON.stringify({ type: "tool_call", tool_call: { id: "t1", function: { name: "dosya_oku", arguments: '{"path":"big.log"}' } } })}\n`,
+    `data: ${JSON.stringify({ type: "tool_call", tool_call: { id: "t1", function: { name: "read_file", arguments: '{"path":"big.log"}' } } })}\n`,
     `data: ${JSON.stringify({
       type: "tool_call_response",
       tool_call_id: "t1",
-      name: "dosya_oku",
+      name: "read_file",
       response: hugeOut,
       stdout: hugeOut,
       stderr: "",
@@ -370,7 +370,7 @@ test("chatHelpers handles edge-case tool updates, null/negative durations, and m
     blocks: [
       { type: "reasoning", text: "iç düşünce" },
       { type: "text", text: "İlk paragraf" },
-      { type: "tool", name: "dosya_oku", result: "ham çıktı" },
+      { type: "tool", name: "read_file", result: "ham çıktı" },
       { type: "text", text: "İkinci paragraf" },
     ],
   });
@@ -480,4 +480,270 @@ test("computeContextRingState uses exact Strata context_fill during live reading
     },
   });
   assert.equal(r4.totalUsed, 5000);
+});
+
+test("parsePartialJsonFields blocks __proto__, constructor, prototype pollution", () => {
+  const full = parsePartialJsonFields(
+    '{"__proto__":{"polluted":true},"constructor":{"x":1},"prototype":{"y":2},"path":"ok.txt"}'
+  );
+  assert.equal(full.path, "ok.txt");
+  assert.equal(Object.prototype.hasOwnProperty.call(full, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(full, "constructor"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(full, "prototype"), false);
+  assert.equal(({}).polluted, undefined);
+
+  const partial = parsePartialJsonFields(
+    '{"__proto__": "evil", "constructor": 123, "prototype": true, "command": "echo hi'
+  );
+  assert.equal(partial.command, "echo hi");
+  assert.equal(Object.prototype.hasOwnProperty.call(partial, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(partial, "constructor"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(partial, "prototype"), false);
+  assert.equal(({}).polluted, undefined);
+});
+
+test("safeHtml injectSrcDocCsp, markdownUrlTransform, and sanitizeMermaidSvg enforce strict security", async () => {
+  const { injectSrcDocCsp, markdownUrlTransform, sanitizeMermaidSvg } = await import("./safeHtml.js");
+
+  const doc1 = injectSrcDocCsp("<html><head><title>x</title></head><body>hi</body></html>");
+  assert.match(doc1, /Content-Security-Policy/);
+  assert.match(doc1, /connect-src 'none'/);
+
+  const doc2 = injectSrcDocCsp("<div>hello</div>");
+  assert.match(doc2, /^<!doctype html><html><head>.*connect-src 'none'.*<body><div>hello<\/div><\/body><\/html>$/);
+
+  assert.equal(markdownUrlTransform("https://example.com/a", "href"), "https://example.com/a");
+  assert.equal(markdownUrlTransform("mailto:a@b.com", "href"), "mailto:a@b.com");
+  assert.equal(markdownUrlTransform("#sec", "href"), "#sec");
+  assert.equal(markdownUrlTransform("/api/local-image?path=x", "src"), "/api/local-image?path=x");
+  assert.equal(markdownUrlTransform("data:image/png;base64,AAAA", "src"), "data:image/png;base64,AAAA");
+  assert.equal(markdownUrlTransform("javascript:alert(1)", "href"), "");
+  assert.equal(markdownUrlTransform("file:///C:/Windows/win.ini", "href"), "");
+  assert.equal(markdownUrlTransform("data:image/svg+xml;base64,PHN2Zz4=", "src"), "");
+
+  const dirtySvg = '<svg onload="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">x</a></svg>';
+  const cleanSvg = sanitizeMermaidSvg(dirtySvg);
+  assert.doesNotMatch(cleanSvg, /<script/i);
+  assert.doesNotMatch(cleanSvg, /onload=/i);
+  assert.doesNotMatch(cleanSvg, /javascript:/i);
+});
+
+test("resolveConfirmEnterTarget distinguishes cancel, secondary, and primary buttons", async () => {
+  const { resolveConfirmEnterTarget } = await import("./confirmDialogKey.js");
+  const cancelBtn = { id: "cancel" };
+  const secondaryBtn = { id: "secondary" };
+  const primaryBtn = { id: "primary" };
+
+  assert.equal(resolveConfirmEnterTarget(cancelBtn, cancelBtn, secondaryBtn), false);
+  assert.equal(resolveConfirmEnterTarget(secondaryBtn, cancelBtn, secondaryBtn), "secondary");
+  assert.equal(resolveConfirmEnterTarget(primaryBtn, cancelBtn, secondaryBtn), true);
+  assert.equal(resolveConfirmEnterTarget(null, cancelBtn, secondaryBtn), true);
+});
+
+test("api and apiOk handle Content-Type, ok:false, sessionStorage fallback, and 401 prompt", async () => {
+  const { api, apiOk, getAuthHeaders } = await import("../api.js");
+  const origFetch = globalThis.fetch;
+  const origSessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const origWindow = globalThis.window;
+  const calls = [];
+  const store = new Map();
+
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+  });
+  globalThis.window = {
+    prompt: () => "secret-session-key",
+  };
+  let authAttempt = 0;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url === "/api/auth-check") {
+      authAttempt += 1;
+      if (authAttempt === 1) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+    }
+    if (url === "/api/fail-ok") {
+      return new Response(JSON.stringify({ ok: false, error: "bad payload" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  try {
+    await api("/api/get-only");
+    assert.equal(calls[0].opts.headers["Content-Type"], undefined);
+
+    await api("/api/post-json", { method: "POST", body: JSON.stringify({ a: 1 }) });
+    assert.equal(calls[1].opts.headers["Content-Type"], "application/json");
+
+    await assert.rejects(() => apiOk("/api/fail-ok"), /bad payload/);
+
+    const authRes = await api("/api/auth-check");
+    assert.equal(authRes.ok, true);
+    assert.equal(getAuthHeaders()["x-api-key"], "secret-session-key");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origSessionDesc) {
+      Object.defineProperty(globalThis, "sessionStorage", origSessionDesc);
+    } else {
+      delete globalThis.sessionStorage;
+    }
+    globalThis.window = origWindow;
+  }
+});
+
+test("createApplyEventBatch ignores stale session/gen updates and supports dispose()", async () => {
+  let messages = [{ role: "assistant", blocks: [], meta: {} }];
+  const activeSessionRef = { current: "s1" };
+  const streamGenRef = { current: 1 };
+  const turnMeta = { startTs: 1000 };
+  const turnRef = { current: { decoded: 0, reasonTokens: 0, readSpeed: 0, writeSpeed: 0 } };
+
+  const batch = createApplyEventBatch({
+    sid: "s1",
+    isReattach: false,
+    startTs: 1000,
+    turnMeta,
+    turnRef,
+    autoSpeakRef: { current: false },
+    setMessages: (fn) => { messages = fn(messages); },
+    setTokenMeta: () => {},
+    setSessionCtxById: () => {},
+    setBrowserOpen: () => {},
+    setBrowserRefreshTick: () => {},
+    setTodos: () => {},
+    activeSessionRef,
+    streamGenRef,
+    expectedGen: 1,
+  });
+
+  batch([{ type: "message_chunk", content: "hello" }]);
+  assert.equal(messages[0].blocks[0].text, "hello");
+
+  // Session switched -> stale batch must not mutate messages
+  activeSessionRef.current = "s2";
+  batch([{ type: "message_chunk", content: "stale" }]);
+  assert.equal(messages[0].blocks[0].text, "hello");
+
+  // Restore session, increment gen -> stale gen must not mutate
+  activeSessionRef.current = "s1";
+  streamGenRef.current = 2;
+  batch([{ type: "message_chunk", content: "stale2" }]);
+  assert.equal(messages[0].blocks[0].text, "hello");
+
+  // Dispose -> must not mutate even if session/gen match
+  streamGenRef.current = 1;
+  batch.dispose();
+  batch([{ type: "message_chunk", content: "after-dispose" }]);
+  assert.equal(messages[0].blocks[0].text, "hello");
+});
+
+test("createApplyEventBatch stores verification_result SSE events in message meta", () => {
+  let messages = [{ role: "assistant", blocks: [], meta: {} }];
+  const turnRef = { current: { startTs: 1, firstTokenTs: 0, tokens: 0, liveContent: 0, liveReason: 0 } };
+  const batch = createApplyEventBatch({
+    sid: "s_ver",
+    turnRef,
+    setMessages: (fn) => {
+      messages = fn(messages);
+    },
+    setSessionCtxById: () => {},
+    setBrowserOpen: () => {},
+    setBrowserRefreshTick: () => {},
+    setTodos: () => {},
+  });
+
+  batch([
+    {
+      type: "verification_result",
+      passed: false,
+      checked: 2,
+      failed: 1,
+      attempt: 1,
+      details: [{ path: "bad.json", ok: false, check: "json_parse", message: "JSON hatası" }],
+    },
+  ]);
+  assert.equal(messages[0].meta.verification.passed, false);
+  assert.equal(messages[0].meta.verification.failed, 1);
+  assert.equal(messages[0].meta.verification.attempt, 1);
+
+  batch([
+    {
+      type: "verification_result",
+      passed: true,
+      checked: 2,
+      failed: 0,
+      attempt: 2,
+      details: [{ path: "bad.json", ok: true, check: "verified", message: "Doğrulandı." }],
+    },
+  ]);
+  assert.equal(messages[0].meta.verification.passed, true);
+  assert.equal(messages[0].meta.verification.checked, 2);
+  assert.equal(messages[0].meta.verification.attempt, 2);
+});
+
+import { groupAssistantBlocks, summarizeToolGroup } from "./chatHelpers.js";
+
+test("groupAssistantBlocks collapses 2+ consecutive tool blocks into tool_group while preserving single tools and non-tool blocks", () => {
+  const blocks = [
+    { type: "reasoning", text: "düşünüyor" },
+    { type: "tool", name: "read_file", done: true, durationMs: 120 },
+    { type: "text", text: "ara metin" },
+    { type: "tool", name: "search_files", done: true, durationMs: 250 },
+    { type: "tool", name: "read_file", done: true, durationMs: 180 },
+    { type: "tool", name: "edit_file", done: true, durationMs: 300, isError: true },
+    { type: "tool", name: "powershell", done: false, startedAt: 1000 },
+    { type: "text", text: "sonuç" },
+  ];
+
+  const grouped = groupAssistantBlocks(blocks);
+  assert.equal(grouped.length, 5);
+  assert.equal(grouped[0].kind, "block");
+  assert.equal(grouped[0].block.type, "reasoning");
+  assert.equal(grouped[1].kind, "block");
+  assert.equal(grouped[1].block.name, "read_file");
+  assert.equal(grouped[2].kind, "block");
+  assert.equal(grouped[2].block.text, "ara metin");
+  assert.equal(grouped[3].kind, "tool_group");
+  assert.equal(grouped[3].items.length, 4);
+  assert.equal(grouped[3].firstIndex, 3);
+  assert.equal(grouped[4].kind, "block");
+  assert.equal(grouped[4].block.text, "sonuç");
+
+  const summary = summarizeToolGroup(grouped[3].items);
+  assert.equal(summary.total, 4);
+  assert.equal(summary.breakdown, "1 okuma, 1 arama, 1 düzenleme, 1 komut");
+  assert.equal(summary.totalDurMs, 730);
+  assert.equal(summary.errCount, 1);
+  assert.equal(summary.runningBlock.name, "powershell");
+});
+
+test("cold-start context persistence: Strata used=0 during stream start never zeroes saved sessionCtx", () => {
+  const coldStreamRing = computeContextRingState({
+    streaming: true,
+    sessionCtx: 124873,
+    maxCtx: 262144,
+    messages: [{ role: "user", content: "devam" }],
+    slots: {
+      phase: "idle",
+      context_fill: {
+        source: "strata-metrics",
+        state: "idle",
+        max_context: 262144,
+        used: 0,
+        pct: 0,
+        cached: 0,
+        reading: 0,
+        answer: 0,
+        free: 262144,
+      },
+    },
+  });
+  assert.equal(Boolean(coldStreamRing.isStrataExact), false);
+  assert.equal(coldStreamRing.totalUsed, 124873);
+  assert.equal(coldStreamRing.pct, 48);
 });

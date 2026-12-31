@@ -1,12 +1,14 @@
 pub mod extras;
 pub mod sqlite_gate;
 pub use extras::{
-    build_skill_catalog, list_skill_catalog_entries, resolve_skill_mentions, CharacterCard,
+    build_skill_catalog, episodic_run_to_skill, list_episodic_runs, list_skill_catalog_entries,
+    recall_similar_episodic_run, record_episodic_run, resolve_skill_mentions, CharacterCard,
     CharacterStore, LibraryStore,
 };
 pub use sqlite_gate::{open_sqlite_wal, with_db_write};
+pub use context::normalize_workspace_key;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
@@ -83,15 +85,7 @@ pub(crate) fn merge_keywords_tr(a: &str, b: &str) -> String {
     out.join(", ")
 }
 
-pub fn open_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
-    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4000;");
-    Ok(conn)
-}
+pub use sqlite_gate::open_sqlite_ro;
 
 type WebMetricsCacheEntry = (Option<SystemTime>, u64, Map<String, Value>);
 
@@ -134,57 +128,114 @@ pub fn load_web_metrics(path: &Path) -> Map<String, Value> {
 }
 
 #[cfg(windows)]
-fn atomic_replace_file(src: &Path, dst: &Path) -> bool {
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     unsafe extern "system" {
         fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
     }
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ) != 0
+    for attempt in 0..6u64 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) != 0
+        };
+        if ok {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let code = err.raw_os_error().unwrap_or(0);
+        if (code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED) && attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(5 + attempt * 5));
+            continue;
+        }
+        return Err(err);
     }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+pub(crate) fn sync_file_path(path: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+pub(crate) fn atomic_write_file(dst: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = atomic_replace_file(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn save_web_metrics(path: &Path, map: &Map<String, Value>) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let Ok(s) = serde_json::to_string(&Value::Object(map.clone())) else {
+        return;
+    };
+    if atomic_write_file(path, s.as_bytes()).is_err() {
+        return;
     }
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        minus_core::now_ms()
-    ));
-    if let Ok(s) = serde_json::to_string(&Value::Object(map.clone()))
-        && fs::write(&tmp, &s).is_ok()
+    if let Ok(meta) = fs::metadata(path)
+        && let Ok(mut g) = web_metrics_cache().lock()
     {
-        #[cfg(windows)]
-        let moved = atomic_replace_file(&tmp, path) || fs::rename(&tmp, path).is_ok();
-        #[cfg(not(windows))]
-        let moved = fs::rename(&tmp, path).is_ok();
-        if !moved {
-            let _ = fs::remove_file(&tmp);
-            let _ = fs::write(path, &s);
+        if g.len() >= 16 && !g.contains_key(path) {
+            g.clear();
         }
-        if let Ok(meta) = fs::metadata(path)
-            && let Ok(mut g) = web_metrics_cache().lock()
-        {
-            g.insert(
-                path.to_path_buf(),
-                (meta.modified().ok(), meta.len(), map.clone()),
-            );
-        }
+        g.insert(
+            path.to_path_buf(),
+            (meta.modified().ok(), meta.len(), map.clone()),
+        );
     }
 }
 
-pub(crate) fn ensure_memory_workspace_column(conn: &Connection) {
+const MEMORY_SCHEMA_VERSION: i64 = 2;
+
+pub(crate) fn ensure_memory_schema_migrated(conn: &Connection) {
     if !table_exists(conn, "memory_items") {
+        return;
+    }
+    let uv: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if uv >= MEMORY_SCHEMA_VERSION {
         return;
     }
     let cols: Vec<String> = conn
@@ -205,10 +256,15 @@ pub(crate) fn ensure_memory_workspace_column(conn: &Connection) {
     if !cols.iter().any(|n| n == "last_accessed_at") {
         let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN last_accessed_at TEXT;");
     }
-    ensure_memory_fts_table(conn);
+    let _ = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_status_norm ON memory_items(status, normalized_content);
+         CREATE INDEX IF NOT EXISTS idx_memory_items_status_imp_id ON memory_items(status, importance DESC, id DESC);",
+    );
+    backfill_memory_fts_table(conn);
+    let _ = conn.execute_batch(&format!("PRAGMA user_version = {MEMORY_SCHEMA_VERSION};"));
 }
 
-pub(crate) fn ensure_memory_fts_table(conn: &Connection) {
+fn backfill_memory_fts_table(conn: &Connection) {
     if !table_exists(conn, "memory_items") {
         return;
     }
@@ -241,7 +297,7 @@ pub(crate) fn ensure_memory_fts_table(conn: &Connection) {
     if !created {
         return;
     }
-    // Eksik aktif kayıtları FTS indeksine ekle (yalnızca fts_cnt == 0 olduğunda değil, her kısmi kaymada!)
+    // Tek seferlik FTS5 doldurma/temizleme (PRAGMA user_version göçü sırasında çalışır)
     let _ = conn.execute(
         "DELETE FROM memory_items_fts WHERE rowid NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
         [],
@@ -275,7 +331,7 @@ pub(crate) fn sync_memory_fts_row(
     if !table_exists(conn, "memory_items_fts") {
         return Ok(());
     }
-    let _ = conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id]);
+    conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id])?;
     conn.execute(
         "INSERT INTO memory_items_fts (rowid, norm_content, norm_keywords, norm_category) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -288,14 +344,15 @@ pub(crate) fn sync_memory_fts_row(
     Ok(())
 }
 
-pub(crate) fn delete_memory_fts_row(conn: &Connection, id: i64) {
+pub(crate) fn delete_memory_fts_row(conn: &Connection, id: i64) -> Result<(), rusqlite::Error> {
     if table_exists(conn, "memory_items_fts") {
-        let _ = conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id]);
+        conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id])?;
     }
+    Ok(())
 }
 
 /// Bağlama enjekte edilen aktif hafıza kayıtlarının erişim sayacını ve son erişim zamanını
-/// tek bir SQLite transaction içinde atomik olarak günceller.
+/// tek bir SQLite transaction içinde atomik olarak günceller (FTS5 taraması yapmaz).
 pub fn touch_memory_access(db_path: &Path, ids: &[i64]) {
     if ids.is_empty() || !db_path.exists() {
         return;
@@ -304,14 +361,14 @@ pub fn touch_memory_access(db_path: &Path, ids: &[i64]) {
         if !table_exists(conn, "memory_items") {
             return Ok(());
         }
-        ensure_memory_workspace_column(conn);
-        let tx = conn.transaction()?;
+        ensure_memory_schema_migrated(conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare(
                 "UPDATE memory_items SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = datetime('now') WHERE id = ?1",
             )?;
             for &id in ids {
-                let _ = stmt.execute(params![id]);
+                stmt.execute(params![id])?;
             }
         }
         tx.commit()?;
@@ -330,7 +387,7 @@ pub fn list_memories_scoped(
     workspace: &str,
     limit: usize,
 ) -> Vec<Value> {
-    let ws_norm = normalize_tr_lower(workspace.trim());
+    let ws_norm = normalize_workspace_key(workspace);
     let s_low = normalize_tr_lower(search);
     let mut items = Vec::new();
     if !db_path.exists() || limit == 0 {
@@ -412,16 +469,26 @@ pub fn list_memories_scoped(
                     {
                         continue;
                     }
-                    let row_ws_norm = normalize_tr_lower(row_ws.trim());
+                    let row_ws_norm = normalize_workspace_key(&row_ws);
                     if !ws_norm.is_empty() && !row_ws_norm.is_empty() && row_ws_norm != ws_norm {
                         continue;
                     }
+                    let age_days = crate::context::age_days_from_sqlite_ts(
+                        if !updated_at.is_empty() { &updated_at } else { &created_at },
+                    );
+                    let quality_score = crate::maintenance::compute_memory_quality_score(
+                        importance,
+                        age_days,
+                        access_count,
+                        false,
+                    );
                     let obj = json!({
                         "id": id,
                         "content": content,
                         "category": cat,
                         "keywords": keywords,
                         "importance": importance,
+                        "quality_score": (quality_score * 100.0).round() / 100.0,
                         "created_at": created_at,
                         "updated_at": updated_at,
                         "memory_type": memory_type,
@@ -452,6 +519,34 @@ pub fn list_memories_scoped(
     items
 }
 
+fn find_active_duplicate(
+    tx: &Connection,
+    norm: &str,
+    ws_norm: &str,
+) -> Result<Option<(i64, String, String)>, rusqlite::Error> {
+    let mut st = tx.prepare(
+        "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel')
+         FROM memory_items
+         WHERE status = 'active' AND normalized_content = ?1
+         ORDER BY id DESC",
+    )?;
+    let rows = st.query_map(params![norm], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, kw, rws, cat) = row?;
+        if normalize_workspace_key(&rws) == ws_norm {
+            return Ok(Some((id, kw, cat)));
+        }
+    }
+    Ok(None)
+}
+
 pub fn add_memory(
     db_path: &Path,
     content: &str,
@@ -478,10 +573,10 @@ pub fn add_memory_scoped(
     let kw_clean = keywords.trim();
     let imp = if importance.is_finite() { importance.clamp(0.0, 1.0) } else { 0.7 };
     let ws_clean = workspace.trim();
-    let ws_norm = normalize_tr_lower(ws_clean);
+    let ws_norm = normalize_workspace_key(ws_clean);
     with_db_write(db_path, |conn| {
         if !table_exists(conn, "memory_items") && !table_exists(conn, "memories") {
-            let _ = conn.execute_batch(
+            conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS memory_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     memory_type TEXT NOT NULL DEFAULT 'semantic',
@@ -497,37 +592,15 @@ pub fn add_memory_scoped(
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );",
-            );
+            )?;
         }
         if table_exists(conn, "memory_items") {
-            ensure_memory_workspace_column(conn);
-            ensure_memory_fts_table(conn);
-            let tx = conn.transaction()?;
+            ensure_memory_schema_migrated(conn);
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let norm = normalize_tr_lower(content_clean);
-            let existing_match: Option<(i64, String, String)> = tx
-                .prepare(
-                    "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel') FROM memory_items
-                     WHERE status = 'active' AND normalized_content = ?1
-                     ORDER BY id DESC",
-                )
-                .ok()
-                .and_then(|mut st| {
-                    st.query_map(params![norm], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })
-                    .ok()
-                    .and_then(|rows| {
-                        rows.flatten()
-                            .find(|(_, _, rws, _)| normalize_tr_lower(rws.trim()) == ws_norm)
-                            .map(|(id, kw, _, cat)| (id, kw, cat))
-                    })
-                });
-            if let Some((existing_id, existing_kw, existing_cat)) = existing_match {
+            if let Some((existing_id, existing_kw, existing_cat)) =
+                find_active_duplicate(&tx, &norm, &ws_norm)?
+            {
                 let merged_kw = merge_keywords_tr(&existing_kw, kw_clean);
                 tx.execute(
                     "UPDATE memory_items
@@ -564,8 +637,10 @@ pub fn delete_memory(db_path: &Path, id: i64) -> Result<usize, String> {
     }
     with_db_write(db_path, |conn| {
         if table_exists(conn, "memory_items") {
-            let n = conn.execute("DELETE FROM memory_items WHERE id = ?1", params![id])?;
-            delete_memory_fts_row(conn, id);
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let n = tx.execute("DELETE FROM memory_items WHERE id = ?1", params![id])?;
+            delete_memory_fts_row(&tx, id)?;
+            tx.commit()?;
             Ok(n)
         } else if table_exists(conn, "memories") {
             conn.execute("DELETE FROM memories WHERE id = ?1", params![id])
@@ -592,10 +667,9 @@ pub fn supersede_memory(
     }
     with_db_write(db_path, |conn| {
         if table_exists(conn, "memory_items") {
-            ensure_memory_workspace_column(conn);
-            ensure_memory_fts_table(conn);
+            ensure_memory_schema_migrated(conn);
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let use_items = table_exists(&tx, "memory_items");
         let (old_cat, old_imp, old_kw, old_ws) = if use_items {
             let row = tx.query_row(
@@ -615,7 +689,7 @@ pub fn supersede_memory(
                 "UPDATE memory_items SET status = 'superseded', updated_at = datetime('now') WHERE id = ?1",
                 params![old_id],
             )?;
-            delete_memory_fts_row(&tx, old_id);
+            delete_memory_fts_row(&tx, old_id)?;
             row
         } else if table_exists(&tx, "memories") {
             let old = tx.query_row(
@@ -642,25 +716,7 @@ pub fn supersede_memory(
         let new_id = if use_items {
             let norm = normalize_tr_lower(new_clean);
             let old_ws_norm = normalize_tr_lower(old_ws.trim());
-            let existing_match: Option<(i64, String, String)> = tx
-                .prepare(
-                    "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel') FROM memory_items
-                     WHERE status = 'active' AND normalized_content = ?1
-                     ORDER BY id DESC",
-                )
-                .ok()
-                .and_then(|mut st| {
-                    st.query_map(params![norm], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-                    })
-                    .ok()
-                    .and_then(|rows| {
-                        rows.flatten()
-                            .find(|(_, _, rws, _)| normalize_tr_lower(rws.trim()) == old_ws_norm)
-                            .map(|(id, kw, _, cat)| (id, kw, cat))
-                    })
-                });
-            if let Some((eid, ekw, ecat)) = existing_match {
+            if let Some((eid, ekw, ecat)) = find_active_duplicate(&tx, &norm, &old_ws_norm)? {
                 let merged_kw = merge_keywords_tr(&ekw, &old_kw);
                 tx.execute(
                     "UPDATE memory_items SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now') WHERE id = ?3",
@@ -714,8 +770,10 @@ pub use graph::{
 };
 use graph::{cosine_sim_f32, decode_f32_le_bytes};
 pub use maintenance::{
-    backup_memory_db, clean_old_images, prune_old_memories, record_memory_episode,
-    retention_clean_sessions, retention_clean_sessions_excluding, retention_find_old_sessions, search_sessions_history,
+    backup_memory_db, clean_old_images, compute_memory_quality_score, consolidate_memories,
+    ensure_memory_quality_columns, prune_old_memories, recompute_quality_scores,
+    record_memory_episode, retention_clean_sessions, retention_clean_sessions_excluding,
+    retention_find_old_sessions, search_sessions_history,
 };
 pub use notes_skills::{
     delete_note, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
@@ -1350,6 +1408,77 @@ mod workspace_tests {
         assert_eq!(sup_cnt, 1);
         let (act, sup) = memory_edge_stats(&db);
         assert!(act >= 330 && sup >= 1, "stats beklenen aralıkta değil: active={act}, superseded={sup}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_lib_schema_user_version_indexes_tx_delete_and_web_metrics_cache_safety() {
+        let base = std::env::temp_dir().join(format!("jarvis_p1_lib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db = base.join("memory.db");
+
+        let id1 = add_memory_scoped(&db, "P1 şema ve FTS testi", "karar", "fts", 0.8, "").unwrap();
+        let (uv, idx_norm, idx_imp): (i64, i64, i64) = {
+            let conn = open_sqlite_ro(&db).unwrap();
+            let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let i1: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_memory_items_status_norm'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let i2: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_memory_items_status_imp_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (uv, i1, i2)
+        };
+        assert_eq!(uv, 2);
+        assert_eq!(idx_norm, 1);
+        assert_eq!(idx_imp, 1);
+
+        // touch_memory_access yalnızca UPDATE çalıştırmalı, FTS backfill (NOT IN) taraması yapmamalı
+        with_db_write(&db, |conn| {
+            conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id1])?;
+            Ok(())
+        })
+        .unwrap();
+        touch_memory_access(&db, &[id1]);
+        let (acc, fts_cnt): (i64, i64) = {
+            let conn = open_sqlite_ro(&db).unwrap();
+            let acc: i64 = conn
+                .query_row("SELECT access_count FROM memory_items WHERE id = ?1", params![id1], |r| r.get(0))
+                .unwrap();
+            let fts_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memory_items_fts WHERE rowid = ?1", params![id1], |r| r.get(0))
+                .unwrap();
+            (acc, fts_cnt)
+        };
+        assert_eq!(acc, 1);
+        assert_eq!(fts_cnt, 0, "touch_memory_access FTS backfill taraması yapmamalı");
+
+        // delete_memory hem memory_items hem memory_items_fts satırını tek transaction'da silmeli
+        let id2 = add_memory_scoped(&db, "Silinecek FTS kaydı", "test", "sil", 0.5, "").unwrap();
+        assert_eq!(delete_memory(&db, id2).unwrap(), 1);
+        let fts_after: i64 = open_sqlite_ro(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM memory_items_fts WHERE rowid = ?1", params![id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_after, 0);
+
+        // save_web_metrics başarısız yazmada web_metrics_cache'i zehirlememeli
+        let bad_metrics_dir = base.join("metrics_as_dir");
+        std::fs::create_dir_all(&bad_metrics_dir).unwrap();
+        let mut m = Map::new();
+        m.insert("hits".into(), json!(99));
+        save_web_metrics(&bad_metrics_dir, &m);
+        assert!(load_web_metrics(&bad_metrics_dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

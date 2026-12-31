@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 
-export function useModelControl({ setModelPopOpen, setSvcPopOpen, setModelSwitching, loadModels, refreshStatus, toast }) {
+export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels, refreshStatus, toast }) {
   const quickSvc = async (type, action) => {
     const map = {
       agent: "/api/agent/control",

@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { AlertOctagon, Send, X } from "lucide-react";
+import { EASE_OUT_EXPO } from "./MotionPrimitives.jsx";
 
 export default function LiveErrorBanner({ onSendErrorToAgent }) {
   const [liveErr, setLiveErr] = useState(null);
@@ -22,14 +24,14 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
     return () => window.removeEventListener("minus:live-error", onLiveErr);
   }, []);
 
-  if (!liveErr) return null;
-
   const dismiss = () => {
+    if (!liveErr) return;
     dismissedIdsRef.current.add(liveErr.id);
     setLiveErr(null);
   };
 
   const sendToAgent = () => {
+    if (!liveErr) return;
     const report = [
       "[CANLI HATA RAPORU]",
       `Kaynak: ${liveErr.source}`,
@@ -44,7 +46,17 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
   };
 
   return (
-    <div className="px-4 pt-2.5 shrink-0 z-20" data-testid="live-error-banner">
+    <AnimatePresence>
+      {liveErr && (
+        <motion.div
+          key={liveErr.id}
+          initial={{ height: 0, opacity: 0, y: -6 }}
+          animate={{ height: "auto", opacity: 1, y: 0 }}
+          exit={{ height: 0, opacity: 0, y: -6 }}
+          transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+          className="overflow-hidden px-4 pt-2.5 shrink-0 z-20"
+          data-testid="live-error-banner"
+        >
       <div className="max-w-[760px] mx-auto px-3.5 py-2 rounded-2xl border border-[var(--danger-border)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl text-[var(--text-primary)] flex items-center justify-between gap-3 shadow-md">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-7 h-7 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] flex items-center justify-center text-[var(--danger-text)] shrink-0">
@@ -76,6 +88,8 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
           </button>
         </div>
       </div>
-    </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

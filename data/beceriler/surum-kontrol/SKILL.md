@@ -1,13 +1,13 @@
 ---
 name: surum-kontrol
-description: Unity projesinde git ile güvenli ilerleme: her çalışan adımda commit, bozulursa geri dönme.
+description: "Unity projesinde git ile güvenli ilerleme: her çalışan adımda commit, bozulursa geri dönme."
 metadata:
   version: "1.0"
 ---
 
 # Sürüm kontrolü (git)
 
-Her proje `projeler\<Proje>` içinde kendi git deposudur (`.gitignore` Unity'ye göre hazır). Yeni projede şablonlar `ajan\gitignore.sablon` ve `ajan\gitattributes.sablon`; `git init -b main`, kopyala, ilk commit.
+Her proje kendi git deposudur (Unity projesi için `.gitignore` ve `.gitattributes` dosyalarını oluşturup `git init -b main` ile ilk commit'i al).
 
 ## Kural
 - Riskli iş öncesi: `git status`, temizse devam. Kirliyse önce commit.

@@ -21,8 +21,8 @@ metadata:
 
 ## 3. Hazir Kaliteli Bilesen, Animasyon & Guncel Dokuman Kullan
 Sifirdan kaba bilesen yazmak yerine bagli ucretsiz MCP sunucularini kullan:
-- **Bilesenler (`shadcn`):** `mcp_cagir(server: "shadcn", ...)` ile form, tablo, modal, drawer, command palette gibi erisilebilir bilesenleri kayitlardan (shadcn/ui, Origin UI, Aceternity, React Bits) cek.
-- **Animasyon & Efektler (`magicui`):** `mcp_cagir(server: "magicui", ...)` ile `listRegistryItems` / `getRegistryItem` uzerinden akici metin girisleri, marquee, bento grid, arka plan dokulari ve mikro etkilesimler ekle.
+- **Bilesenler (`shadcn`):** `call_expert_tool(server: "shadcn", tool, args)` ile form, tablo, modal, drawer, command palette gibi erisilebilir bilesenleri kayitlardan (shadcn/ui, Origin UI, Aceternity, React Bits) cek.
+- **Animasyon & Efektler (`magicui`):** `call_expert_tool(server: "magicui", tool, args)` ile `listRegistryItems` / `getRegistryItem` uzerinden akici metin girisleri, marquee, bento grid, arka plan dokulari ve mikro etkilesimler ekle.
 - **Guncel CSS / JS / Backend Dokumani (`context7`):** Tailwind v4, React, Next.js, Motion/GSAP, FastAPI, Axum, Prisma vb. kütüphanelerde eski API uydurmak yerine `mcp_cagir(server: "context7", tool: "resolve-library-id")` ve `query-docs` ile guncel belgeyi cek.
 
 ## 4. Modern CSS & Animasyon Kurallari
@@ -31,7 +31,7 @@ Sifirdan kaba bilesen yazmak yerine bagli ucretsiz MCP sunucularini kullan:
 - Her zaman `@media (prefers-reduced-motion: reduce)` destegi ekle.
 
 ## 5. Gorerek Dogrula (Kor Kodlama Yapma)
-- Sayfayi derledikten sonra `mcp_cagir(server: "chrome-devtools", ...)` ile canli tarayicida ac:
+- Sayfayi derledikten sonra `call_expert_tool(server: "chrome-devtools", tool, args)` ile canli tarayicida ac:
   1. Masaustu ve mobil genislikte ekran goruntusu al, hizalama/tasma/kesilme var mi kontrol et.
   2. Konsol hatalarini, kirik gorsel/font yuklemelerini ve ag (4xx/5xx) hatalarini sifirla.
   3. Klavye odagi (`Tab`, `Esc`), tiklama alani boyutu ve renk kontrastini (a11y) dogrula; gordugun kusurlari duzeltip tekrar kontrol et.

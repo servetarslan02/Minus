@@ -92,6 +92,24 @@ async fn resolve_kv_target(state: &AppState) -> (String, &'static str, Option<St
     }
 }
 
+fn mask_cloudflare_account_in_url(url: &str) -> String {
+    if let Some(idx) = url.find("/accounts/") {
+        let prefix = &url[..idx + "/accounts/".len()];
+        let rest = &url[idx + "/accounts/".len()..];
+        if let Some(slash) = rest.find('/') {
+            return format!("{prefix}***{}", &rest[slash..]);
+        }
+        return format!("{prefix}***");
+    }
+    url.to_string()
+}
+
+/// Yönlendirme hazırlığının sonucu: yanıt hazır ya da uç nokta seçimi gerekiyor.
+enum RoutePrep {
+    Done(Value),
+    Route { router: Box<EngineRouter>, cloud_name: Option<String>, cloud_model: Option<String>, presets: Vec<Value> },
+}
+
 pub async fn api_engine_route(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -108,6 +126,7 @@ pub async fn api_engine_route(
         _ => TaskClass::Interactive,
     };
     let paths = state.paths.clone();
+    let task_str_bg = task_str.clone();
     let res = tokio::task::spawn_blocking(move || {
         let (active_model, _, _) = read_active_model_from_yaml(&paths.qwen_yaml);
         let mut router = EngineRouter::from_paths(&paths, active_model, get_strata_api_key());
@@ -116,14 +135,14 @@ pub async fn api_engine_route(
 
         if task == TaskClass::Embedding {
             if embed_provider == "disabled" {
-                return json!({
+                return RoutePrep::Done(json!({
                     "ok": true,
-                    "task": task_str,
+                    "task": task_str_bg,
                     "selected": Value::Null,
                     "decision": Value::Null,
                     "reason": "Embedding devre dışı (embed-config.json).",
                     "endpoints": router.endpoints
-                });
+                }));
             }
             if embed_provider != "local" {
                 let (ep_name, ep_url, model) = if embed_provider == "cloudflare" {
@@ -131,8 +150,7 @@ pub async fn api_engine_route(
                         "https://api.cloudflare.com/client/v4/accounts/<account_id>/ai/run".to_string()
                     } else {
                         format!(
-                            "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
-                            embed_cfg.cf_account_id.trim(),
+                            "https://api.cloudflare.com/client/v4/accounts/***/ai/run/{}",
                             embed_cfg.cf_model.trim()
                         )
                     };
@@ -159,13 +177,13 @@ pub async fn api_engine_route(
                 };
                 let mut endpoints = router.endpoints;
                 endpoints.push(ep.clone());
-                return json!({
+                return RoutePrep::Done(json!({
                     "ok": true,
-                    "task": task_str,
+                    "task": task_str_bg,
                     "selected": ep,
                     "decision": decision,
                     "endpoints": endpoints
-                });
+                }));
             }
             router.embed_model = Some(embed_cfg.model.clone());
         } else {
@@ -190,38 +208,44 @@ pub async fn api_engine_route(
             router.endpoints.push(EngineEndpoint {
                 name: format!("cloud:{}", cp.provider),
                 kind: BackendKind::OpenAiCompat,
-                base_url: cp.resolved_base_url(),
+                base_url: mask_cloudflare_account_in_url(&cp.resolved_base_url()),
                 api_key: None,
                 priority: 3,
             });
         }
 
-        let mut decision = router.route(&paths, task);
-        if let (Some(d), Some(cname), Some(cmodel)) =
-            (&mut decision, &cloud_name, &cloud_model)
-            && d.endpoint.name == *cname
-        {
-            d.model = cmodel.clone();
-        }
-        let selected = decision.as_ref().map(|d| d.endpoint.clone());
-        let reason = if selected.is_none() {
-            Some("Aktif yerel motor (strata / llama.cpp) veya bulut sağlayıcı bulunamadı.")
-        } else {
-            None
-        };
         let presets = list_vram_presets(&paths.root);
-        json!({
-            "ok": true,
-            "task": task_str,
-            "selected": selected,
-            "decision": decision,
-            "reason": reason,
-            "endpoints": router.endpoints,
-            "presets": presets
-        })
+        RoutePrep::Route { router: Box::new(router), cloud_name, cloud_model, presets }
     })
-    .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .await;
+    let res = match res {
+        Ok(RoutePrep::Done(early)) => early,
+        Ok(RoutePrep::Route { router, cloud_name, cloud_model, presets }) => {
+            let mut decision = router.route(&state.paths, task).await;
+            if let (Some(d), Some(cname), Some(cmodel)) =
+                (&mut decision, &cloud_name, &cloud_model)
+                && d.endpoint.name == *cname
+            {
+                d.model = cmodel.clone();
+            }
+            let selected = decision.as_ref().map(|d| d.endpoint.clone());
+            let reason = if selected.is_none() {
+                Some("Aktif yerel motor (strata / llama.cpp) veya bulut sağlayıcı bulunamadı.")
+            } else {
+                None
+            };
+            json!({
+                "ok": true,
+                "task": task_str,
+                "selected": selected,
+                "decision": decision,
+                "reason": reason,
+                "endpoints": router.endpoints,
+                "presets": presets
+            })
+        }
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    };
     Json(res)
 }
 

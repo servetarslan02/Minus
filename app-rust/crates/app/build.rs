@@ -9,10 +9,18 @@ fn collect_files(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            println!("cargo:warning=build.rs symlink atlandı: {}", path.display());
+            continue;
+        }
+        if ft.is_dir() {
             println!("cargo:rerun-if-changed={}", path.display());
             collect_files(&path, base, out);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             println!("cargo:rerun-if-changed={}", path.display());
             if let Ok(rel) = path.strip_prefix(base) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -43,9 +51,9 @@ fn find_windows_rc_exe() -> Option<PathBuf> {
     None
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     // Windows EXE icine dogrudan minus.ico gom (ek crate gerektirmeden)
     #[cfg(target_os = "windows")]
@@ -58,19 +66,37 @@ fn main() {
                 let rc_file = out_dir.join("minus_app.rc");
                 let res_file = out_dir.join("minus_app.res");
                 let rc_content = format!("1 ICON \"{ico_escaped}\"\n");
-                if fs::write(&rc_file, rc_content).is_ok() {
-                    let status = Command::new(&rc_exe)
-                        .args([
-                            "/nologo",
-                            "/fo",
-                            &res_file.to_string_lossy(),
-                            &rc_file.to_string_lossy(),
-                        ])
-                        .status();
-                    if matches!(status, Ok(s) if s.success()) && res_file.is_file() {
-                        println!("cargo:rustc-link-arg-bins={}", res_file.display());
+                match fs::write(&rc_file, rc_content) {
+                    Ok(()) => {
+                        let status = Command::new(&rc_exe)
+                            .args([
+                                "/nologo",
+                                "/fo",
+                                &res_file.to_string_lossy(),
+                                &rc_file.to_string_lossy(),
+                            ])
+                            .status();
+                        match status {
+                            Ok(s) if s.success() && res_file.is_file() => {
+                                println!("cargo:rustc-link-arg-bins={}", res_file.display());
+                            }
+                            Ok(s) => {
+                                println!(
+                                    "cargo:warning=rc.exe başarısız oldu (çıkış={:?}); EXE ikonu gömülemedi.",
+                                    s.code()
+                                );
+                            }
+                            Err(e) => {
+                                println!("cargo:warning=rc.exe çalıştırılamadı ({e}); EXE ikonu gömülemedi.");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!("cargo:warning=minus_app.rc yazılamadı ({e}); EXE ikonu gömülemedi.");
                     }
                 }
+            } else {
+                println!("cargo:warning=Windows Kits rc.exe bulunamadı; EXE ikonu gömülemedi.");
             }
         }
     }
@@ -117,5 +143,6 @@ fn main() {
     code.push_str("    }\n");
     code.push_str("}\n");
 
-    fs::write(&dest, code).expect("embedded_ui.rs yazilamadi");
+    fs::write(&dest, code)?;
+    Ok(())
 }

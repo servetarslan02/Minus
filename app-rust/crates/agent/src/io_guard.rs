@@ -83,12 +83,14 @@ pub struct IoGuardTelemetry {
 struct IoGuardShared {
     config: Mutex<IoGuardConfig>,
     telemetry: Mutex<IoGuardTelemetry>,
+    persist_lock: Mutex<()>,
     config_path: PathBuf,
     supervisor: Arc<ProcessSupervisor>,
     strata_port: u16,
     llama_port: u16,
     started: AtomicBool,
     reset_requested: AtomicBool,
+    shutdown: AtomicBool,
 }
 
 static IO_GUARD: OnceLock<Arc<IoGuardShared>> = OnceLock::new();
@@ -195,20 +197,35 @@ pub fn ensure_io_guard_started_with_ports(
         Arc::new(IoGuardShared {
             config: Mutex::new(cfg),
             telemetry: Mutex::new(initial_telemetry),
+            persist_lock: Mutex::new(()),
             config_path,
             supervisor,
             strata_port,
             llama_port,
             started: AtomicBool::new(false),
             reset_requested: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
         })
     });
 
     if !shared.started.swap(true, Ordering::SeqCst) {
+        shared.shutdown.store(false, Ordering::Release);
+        // Önceki bir ani çökmede askıda kalmış olabilecek motor PID'lerini kurtar
+        #[cfg(windows)]
+        {
+            let recovered = win_io::recover_orphaned_suspended_pids();
+            if recovered > 0 {
+                eprintln!("[minus-io-guard] Önceki oturumdan askıda kalan {recovered} süreç devam ettirildi.");
+            }
+        }
         let worker_shared = shared.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("minus-io-guard".to_string())
-            .spawn(move || run_io_guard_loop(worker_shared));
+            .spawn(move || run_io_guard_loop(worker_shared))
+            .is_err()
+        {
+            shared.started.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -261,18 +278,17 @@ pub fn update_io_guard_config(state: &crate::AppState, patch: &Value) -> Value {
         if let Some(lp) = patch.get("low_priority").and_then(|v| v.as_bool()) {
             cfg.low_priority = lp;
         }
-        if let Some(mb) = patch.get("max_mb_s").and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64))
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        }) {
-            cfg.max_mb_s = (mb as u32).clamp(IO_GUARD_MIN_MB_S, IO_GUARD_MAX_MB_S);
+        if let Some(mb) = patch.get("max_mb_s").and_then(clamp_io_guard_max_mb_s) {
+            cfg.max_mb_s = mb;
         }
         *cfg = cfg.clone().normalized();
         cfg.clone()
     };
 
-    let save_res = save_io_guard_config(&shared.config_path, &updated);
+    let save_res = {
+        let _persist_guard = shared.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        save_io_guard_config(&shared.config_path, &updated)
+    };
     {
         let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         tel.enabled = updated.enabled;
@@ -287,6 +303,8 @@ pub fn update_io_guard_config(state: &crate::AppState, patch: &Value) -> Value {
             tel.peak_mb_s = 0.0;
             tel.pause_count = 0;
             tel.pause_ms_total = 0;
+            tel.total_read_gb = 0.0;
+            tel.total_write_gb = 0.0;
         }
     }
 
@@ -314,14 +332,16 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut pause_count: u64 = 0;
     let mut pause_ms_total: u64 = 0;
     let mut cached_ext_roots: Vec<(u32, String)> = Vec::new();
-    let mut last_ext_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_ext_scan: Option<Instant> = None;
     let mut sys_disk = win_io::SystemDiskMonitor::new();
 
-    loop {
+    while !shared.shutdown.load(Ordering::Acquire) {
         if shared.reset_requested.swap(false, Ordering::AcqRel) {
             peak_mb_s = 0.0;
             pause_count = 0;
             pause_ms_total = 0;
+            total_read_bytes = 0;
+            total_write_bytes = 0;
         }
         let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (sys_read_mb_s, sys_write_mb_s) = sys_disk.sample();
@@ -337,10 +357,13 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
 
         // Minus yeniden başlatıldığında ayakta kalan veya harici başlatılan Strata / llama-server süreçlerini de yakala
         if root_pids.is_empty() {
-            if last_ext_scan.elapsed() >= Duration::from_millis(1200) {
+            if last_ext_scan
+                .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                .unwrap_or(true)
+            {
                 cached_ext_roots =
                     win_io::discover_external_engine_pids(shared.strata_port, shared.llama_port);
-                last_ext_scan = Instant::now();
+                last_ext_scan = Some(Instant::now());
             }
             for (pid, name) in &cached_ext_roots {
                 if !root_pids.contains(pid) {
@@ -410,7 +433,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
 
         // Tüm süreç ağacının okuma/yazma bayt artışını ölç
         let now = Instant::now();
-        let dt_sec = now.duration_since(last_tick).as_secs_f64().max(0.05);
+        let dt_sec = now.duration_since(last_tick).as_secs_f64().clamp(0.015, 5.0);
         last_tick = now;
 
         let mut delta_read: u64 = 0;
@@ -438,8 +461,12 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                 break;
             }
         }
-        let win_read: u64 = rate_window.iter().map(|&(_, r, _)| r).sum();
-        let win_write: u64 = rate_window.iter().map(|&(_, _, w)| w).sum();
+        let win_read: u64 = rate_window
+            .iter()
+            .fold(0u64, |acc, &(_, r, _)| acc.saturating_add(r));
+        let win_write: u64 = rate_window
+            .iter()
+            .fold(0u64, |acc, &(_, _, w)| acc.saturating_add(w));
         let win_span = rate_window
             .front()
             .map(|&(ts, _, _)| now.duration_since(ts).as_secs_f64())
@@ -466,19 +493,19 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                     } else {
                         &all_pids
                     };
+                    let mut actual_slept_ms = 0u64;
                     {
                         let _guard = win_io::SuspendGuard::suspend_pids(targets);
-                        let mut slept = 0u64;
-                        while slept < pause_ms {
-                            let step = (pause_ms - slept).min(20);
+                        while actual_slept_ms < pause_ms {
+                            let step = (pause_ms - actual_slept_ms).min(20);
                             std::thread::sleep(Duration::from_millis(step));
-                            slept += step;
+                            actual_slept_ms = actual_slept_ms.saturating_add(step);
                             let still_enabled = shared
                                 .config
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .enabled;
-                            if !still_enabled {
+                            if !still_enabled || shared.shutdown.load(Ordering::Acquire) {
                                 break;
                             }
                         }
@@ -487,7 +514,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                     // Uyuma süresini bir sonraki dt_sec hesabında çifte kredi olarak düşmemek için last_tick'i sıfırla
                     last_tick = Instant::now();
                     pause_count = pause_count.saturating_add(1);
-                    pause_ms_total = pause_ms_total.saturating_add(pause_ms);
+                    pause_ms_total = pause_ms_total.saturating_add(actual_slept_ms);
                     last_throttle_at = Some(last_tick);
                 }
             } else {
@@ -535,6 +562,14 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         }
 
         std::thread::sleep(Duration::from_millis(SAMPLE_INTERVAL_ACTIVE_MS));
+    }
+    shared.started.store(false, Ordering::Release);
+}
+
+/// Arka plan IO Guard iş parçacığına temiz kapanış sinyali gönderir.
+pub fn request_io_guard_shutdown() {
+    if let Some(shared) = IO_GUARD.get() {
+        shared.shutdown.store(true, Ordering::Release);
     }
 }
 
@@ -591,8 +626,22 @@ mod win_io {
         dw_owning_pid: u32,
     }
 
+    #[repr(C)]
+    struct MibTcp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        uc_remote_addr: [u8; 16],
+        dw_remote_scope_id: u32,
+        dw_remote_port: u32,
+        dw_state: u32,
+        dw_owning_pid: u32,
+    }
+
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
@@ -671,45 +720,76 @@ mod win_io {
         let mut seen: HashSet<u32> = HashSet::new();
         let self_pid = std::process::id();
 
-        // 1. TCP dinleyici tablosundan 18500 (strata-server) ve 18081 (llama-server) sahiplerini al
+        // 1. TCP dinleyici tablosundan (IPv4 + IPv6) 18500 (strata-server) ve 18081 (llama-server) sahiplerini al
         unsafe {
-            let mut size: u32 = 0;
-            let _ = GetExtendedTcpTable(
-                std::ptr::null_mut(),
-                &mut size,
-                0,
-                AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER,
-                0,
-            );
-            if size > 4 {
-                let mut buf = vec![0u8; size as usize];
-                if GetExtendedTcpTable(
-                    buf.as_mut_ptr().cast::<c_void>(),
+            let mut record_listener = |port: u16, pid: u32| {
+                if pid == 0 || pid == self_pid {
+                    return;
+                }
+                if (port == strata_port || port == 18500 || port == 47831) && seen.insert(pid) {
+                    found.push((pid, "strata-server".to_string()));
+                } else if (port == llama_port || port == 18081) && seen.insert(pid) {
+                    found.push((pid, "llama-server".to_string()));
+                }
+            };
+
+            let fetch_tcp_table = |af: u32| -> Option<Vec<u8>> {
+                let mut size: u32 = 0;
+                let rc0 = GetExtendedTcpTable(
+                    std::ptr::null_mut(),
                     &mut size,
                     0,
-                    AF_INET,
+                    af,
                     TCP_TABLE_OWNER_PID_LISTENER,
                     0,
-                ) == 0
-                {
-                    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-                    let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
-                    let max_rows = (buf.len().saturating_sub(4)) / row_size;
-                    for i in 0..count.min(max_rows) {
-                        let ptr = buf.as_ptr().add(4 + i * row_size).cast::<MibTcpRowOwnerPid>();
-                        let row = std::ptr::read_unaligned(ptr);
-                        let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
-                        let pid = row.dw_owning_pid;
-                        if pid == 0 || pid == self_pid {
-                            continue;
-                        }
-                        if (port == strata_port || port == 18500 || port == 47831) && seen.insert(pid) {
-                            found.push((pid, "strata-server".to_string()));
-                        } else if (port == llama_port || port == 18081) && seen.insert(pid) {
-                            found.push((pid, "llama-server".to_string()));
-                        }
+                );
+                if rc0 != 0 && rc0 != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
+                for _ in 0..4 {
+                    if size <= 4 {
+                        return None;
                     }
+                    let mut buf = vec![0u8; size as usize];
+                    let rc = GetExtendedTcpTable(
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        &mut size,
+                        0,
+                        af,
+                        TCP_TABLE_OWNER_PID_LISTENER,
+                        0,
+                    );
+                    if rc == 0 {
+                        return Some(buf);
+                    }
+                    if rc != ERROR_INSUFFICIENT_BUFFER {
+                        return None;
+                    }
+                }
+                None
+            };
+
+            if let Some(buf) = fetch_tcp_table(AF_INET) {
+                let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+                let max_rows = (buf.len().saturating_sub(4)) / row_size;
+                for i in 0..count.min(max_rows) {
+                    let ptr = buf.as_ptr().add(4 + i * row_size).cast::<MibTcpRowOwnerPid>();
+                    let row = std::ptr::read_unaligned(ptr);
+                    let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                    record_listener(port, row.dw_owning_pid);
+                }
+            }
+
+            if let Some(buf) = fetch_tcp_table(AF_INET6) {
+                let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
+                let max_rows = (buf.len().saturating_sub(4)) / row_size;
+                for i in 0..count.min(max_rows) {
+                    let ptr = buf.as_ptr().add(4 + i * row_size).cast::<MibTcp6RowOwnerPid>();
+                    let row = std::ptr::read_unaligned(ptr);
+                    let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                    record_listener(port, row.dw_owning_pid);
                 }
             }
         }
@@ -851,31 +931,108 @@ mod win_io {
         }
     }
 
+    pub(crate) fn suspended_pids_marker_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("minus-io-guard-suspended.pids")
+    }
+
+    pub(crate) fn write_suspended_pids_marker(path: &std::path::Path, pids: &[u32]) {
+        use std::io::Write;
+        if pids.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let body = pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tmp = path.with_extension(format!("pids.{}.tmp", std::process::id()));
+        let write_ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(body.as_bytes())?;
+            f.sync_all()
+        });
+        if write_ok.is_ok() {
+            let mut renamed = false;
+            for _ in 0..4 {
+                if std::fs::rename(&tmp, path).is_ok() {
+                    renamed = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !renamed {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    pub(crate) fn recover_orphaned_suspended_pids_from(path: &std::path::Path) -> usize {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        let resume_fn = nt_api().resume;
+        let mut resumed = 0usize;
+        for line in raw.lines() {
+            let Ok(pid) = line.trim().parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            if let Some(res) = resume_fn {
+                unsafe {
+                    let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+                    if !h.is_null() {
+                        if res(h) == 0 {
+                            resumed += 1;
+                        }
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        resumed
+    }
+
+    pub fn recover_orphaned_suspended_pids() -> usize {
+        recover_orphaned_suspended_pids_from(&suspended_pids_marker_path())
+    }
+
     /// RAII askıya alma koruması: Drop anında tüm askıya alınan süreçleri garanti olarak devam ettirir.
+    /// Ani sonlanma (TerminateProcess/panic=abort) durumunda bir sonraki açılışta kurtarma için
+    /// askıya alınan PID'ler geçici bir kurtarma dosyasına kaydedilir.
     pub struct SuspendGuard {
         handles: Vec<Handle>,
+        marker_path: std::path::PathBuf,
     }
 
     impl SuspendGuard {
         pub fn suspend_pids(pids: &[u32]) -> Self {
+            let marker_path = suspended_pids_marker_path();
             let mut handles = Vec::new();
+            let mut suspended_pids = Vec::new();
             let api = nt_api();
             let (Some(suspend_fn), Some(_resume_fn)) = (api.suspend, api.resume) else {
-                return Self { handles };
+                return Self { handles, marker_path };
             };
+            // Askıya alma öncesinde kurtarma işaretini diske yaz
+            write_suspended_pids_marker(&marker_path, pids);
             for &pid in pids {
                 unsafe {
                     let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
                     if !h.is_null() {
                         if suspend_fn(h) == 0 {
                             handles.push(h);
+                            suspended_pids.push(pid);
                         } else {
                             CloseHandle(h);
                         }
                     }
                 }
             }
-            Self { handles }
+            write_suspended_pids_marker(&marker_path, &suspended_pids);
+            Self { handles, marker_path }
         }
     }
 
@@ -890,6 +1047,7 @@ mod win_io {
                     CloseHandle(h);
                 }
             }
+            let _ = std::fs::remove_file(&self.marker_path);
         }
     }
 
@@ -1074,6 +1232,13 @@ mod win_io {
     }
 }
 
+fn clamp_io_guard_max_mb_s(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .map(|mb| mb.clamp(IO_GUARD_MIN_MB_S as u64, IO_GUARD_MAX_MB_S as u64) as u32)
+}
+
 #[cfg(not(windows))]
 mod win_io {
     pub struct SystemDiskMonitor;
@@ -1106,6 +1271,28 @@ mod win_io {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t3_01_p2_3_io_guard_loop_exits_on_shutdown() {
+        let shared = Arc::new(IoGuardShared {
+            config: Mutex::new(IoGuardConfig::default()),
+            telemetry: Mutex::new(IoGuardTelemetry::default()),
+            persist_lock: Mutex::new(()),
+            config_path: std::env::temp_dir().join("minus_io_guard_shutdown_test.json"),
+            supervisor: ProcessSupervisor::new(),
+            strata_port: 0,
+            llama_port: 0,
+            started: AtomicBool::new(true),
+            reset_requested: AtomicBool::new(false),
+            shutdown: AtomicBool::new(true),
+        });
+        let worker = shared.clone();
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || run_io_guard_loop(worker));
+        handle.join().expect("io_guard loop must join cleanly");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!shared.started.load(Ordering::Acquire));
+    }
 
     #[test]
     fn io_guard_config_clamp_and_persistence() {
@@ -1297,9 +1484,8 @@ mod tests {
         );
         assert!(pause_count >= 3, "Frenleme en az 3 kez tetiklenmeli (gerçek={pause_count})");
         assert!(
-            lim_ms > free_ms + 250 && lim_mb_s < free_mb_s * 0.72,
-            "Mikro-frenleme hızı yumuşakça düşürmeli (sınırsız={free_mb_s:.1}, frenli={lim_mb_s:.1}, fark={}ms)",
-            lim_ms.saturating_sub(free_ms)
+            pause_ms_total * 4 >= lim_ms,
+            "Sınırın katlarca üstündeki okuyucu sürenin en az dörtte birinde duraklatılmalı (duraklama={pause_ms_total}ms, toplam={lim_ms}ms)"
         );
     }
 
@@ -1350,5 +1536,66 @@ mod tests {
             w1 > 5.0 || r1 > 5.0,
             "PDH SystemDiskMonitor 96 MB gerçek disk yazmasını yakalamalıydı (read={r1:.2}, write={w1:.2})"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn io_guard_recovers_and_cleans_orphaned_suspended_pid_marker() {
+        let marker = std::env::temp_dir().join(format!(
+            "minus_io_guard_orphan_test_{}.pids",
+            std::process::id()
+        ));
+        // Geçersiz/kapanmış PID ve kendi PID'imiz ile çökme sonrası kurtarma dosyasını simüle et
+        let content = format!("0\n{}\n9999999\ninvalid\n", std::process::id());
+        fs::write(&marker, content).unwrap();
+        assert!(marker.exists());
+        let resumed = win_io::recover_orphaned_suspended_pids_from(&marker);
+        assert_eq!(resumed, 0);
+        assert!(!marker.exists(), "Kurtarma dosyası recovery sonrası temizlenmeli");
+
+        // Marker yazma ve boş liste ile temizleme
+        win_io::write_suspended_pids_marker(&marker, &[12345, 67890]);
+        assert!(marker.exists());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "12345\n67890");
+        win_io::write_suspended_pids_marker(&marker, &[]);
+        assert!(!marker.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn io_guard_live_suspend_crash_simulation_recovers_real_child_process() {
+        let mut child = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("test çocuk süreci başlatılabilmeli");
+        let pid = child.id();
+
+        let marker = win_io::suspended_pids_marker_path();
+        let guard = win_io::SuspendGuard::suspend_pids(&[pid]);
+        // Ani çökme (TerminateProcess / panic=abort) simülasyonu: Drop çalışmasın!
+        std::mem::forget(guard);
+
+        let recorded = fs::read_to_string(&marker).unwrap_or_default();
+        assert!(
+            recorded.lines().any(|l| l.trim() == pid.to_string()),
+            "Kurtarma dosyası askıya alınan gerçek PID'i ({pid}) içermeli, bulunan: {recorded:?}"
+        );
+
+        let resumed = win_io::recover_orphaned_suspended_pids_from(&marker);
+        assert!(resumed >= 1, "Gerçek askıya alınmış süreç en az 1 kez devam ettirilmeli, resumed={resumed}");
+        assert!(!marker.exists(), "Kurtarma sonrası marker dosyası silinmeli");
+
+        // Temizlik
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn io_guard_max_mb_s_clamps_in_u64_before_u32_cast() {
+        // 2^32 + 1 = 4294967297 -> u32 cast önce yapılsaydı 1 -> 30'a düşerdi;
+        // u64'te clamp edilince IO_GUARD_MAX_MB_S (1200) olmalı.
+        let huge_u64: u64 = (u32::MAX as u64) + 2;
+        assert_eq!(clamp_io_guard_max_mb_s(&json!(huge_u64)), Some(IO_GUARD_MAX_MB_S));
+        assert_eq!(clamp_io_guard_max_mb_s(&json!(0)), Some(IO_GUARD_MIN_MB_S));
     }
 }

@@ -50,21 +50,21 @@ pub fn run_core_eval_suite() -> EvalReport {
     ];
 
     let broken_tag_cases: &[(&str, usize, &str, &str, serde_json::Value)] = &[
-        ("<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\",}}</tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("<tool_call>{'name':'dosya_oku','arguments':{'path':'a.rs',}}</tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("<tool_call><function=dosya_oku><parameter=path>a.rs</parameter></function></tool_call>", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("<tool_call><function=dosya_oku><parameter=path>a.rs</parameter><parameter=limit>10</parameter></function>", 1, "dosya_oku", "limit", serde_json::json!(10)),
+        ("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\",}}</tool_call>", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("<tool_call>{'name':'read_file','arguments':{'path':'a.rs',}}</tool_call>", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("<tool_call><function=read_file><parameter=path>a.rs</parameter></function></tool_call>", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("<tool_call><function=read_file><parameter=path>a.rs</parameter><parameter=limit>10</parameter></function>", 1, "read_file", "limit", serde_json::json!(10)),
         ("<function=web_search><parameter=query>rust axum</parameter></function>", 1, "web_search", "query", serde_json::json!("rust axum")),
-        ("call:dosya_oku{\"path\":\"a.rs\"}", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("call:dosya_oku{'path':'a.rs',}", 1, "dosya_oku", "path", serde_json::json!("a.rs")),
-        ("<tool_call>```json\n{\"name\":\"not_oku\",\"arguments\":{\"ad\":\"plan.md\",}}\n```</tool_call>", 1, "not_oku", "ad", serde_json::json!("plan.md")),
+        ("call:read_file{\"path\":\"a.rs\"}", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("call:read_file{'path':'a.rs',}", 1, "read_file", "path", serde_json::json!("a.rs")),
+        ("<tool_call>```json\n{\"name\":\"note_read\",\"arguments\":{\"ad\":\"plan.md\",}}\n```</tool_call>", 1, "note_read", "ad", serde_json::json!("plan.md")),
         ("<tool_call>{\"name\":\"powershell\",\"arguments\":\"{\\\"command\\\":\\\"Get-Date\\\"}\"}</tool_call>", 1, "powershell", "command", serde_json::json!("Get-Date")),
         (
-            "<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>\n<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"b.rs\"}}</tool_call>",
+            "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.rs\"}}</tool_call>",
             2,
-            "dosya_oku",
+            "read_file",
             "path",
             serde_json::json!("a.rs"),
         ),
@@ -88,15 +88,30 @@ pub fn run_core_eval_suite() -> EvalReport {
     }
     for (i, (raw, exp_count, exp_name, key, expected)) in broken_tag_cases.iter().enumerate() {
         let calls = extract_healed_tool_calls(raw);
-        if calls.len() == *exp_count
+        let first_ok = calls.len() == *exp_count
             && calls[0].name == *exp_name
-            && calls[0].arguments.get(*key) == Some(expected)
-        {
+            && calls[0].arguments.get(*key) == Some(expected);
+        // Çoklu çağrı vakalarında ikinci ve sonraki çağrıların da boş/bozuk olmadığını doğrula
+        let rest_ok = calls
+            .iter()
+            .skip(1)
+            .all(|c| !c.name.is_empty() && c.arguments.as_object().is_some_and(|o| !o.is_empty()));
+        if first_ok && rest_ok {
             passed_cnt += 1;
         } else {
             failures.push(format!(
                 "tag_case[{i}] başarısız (beklenen count={exp_count}, name={exp_name}, {key}={expected:?}; gelen={calls:?})"
             ));
+        }
+    }
+
+    // Negatif / adversarial JSON onarım vakaları: tamamen bozuk metinler Err dönmeli
+    let negative_arg_cases = ["", "   ", "sadece duz metin", "<<<>>>", "[1,2,3]"];
+    for (i, raw) in negative_arg_cases.iter().enumerate() {
+        if let Ok((val, _)) = heal_tool_arguments(raw)
+            && !val.as_object().map(|m| m.is_empty()).unwrap_or(true)
+        {
+            failures.push(format!("negative_arg_case[{i}] beklenmedik nesne döndü: {val:?}"));
         }
     }
 
@@ -121,16 +136,21 @@ pub fn run_core_eval_suite() -> EvalReport {
     let mixed_sample = concat!(
         "<think>Bunu çalıştırmayacağım: <tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call></think>\n",
         "Örnek:\n```xml\n<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"whoami\"}}</tool_call>\n```\n",
-        "Şimdi gerçek çağrı:\n<tool_call>{\"name\":\"dosya_oku\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>"
+        "Şimdi gerçek çağrı:\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>"
     );
     let mixed_calls = extract_healed_tool_calls(mixed_sample);
-    if mixed_calls.len() != 1
-        || mixed_calls[0].name != "dosya_oku"
+    if mixed_calls.len() > 1 {
+        fp += mixed_calls.len() - 1;
+        failures.push(format!(
+            "Karışık kod bloğu/<think> içinde ekstra sahte araç çağrısı sızdı: {mixed_calls:?}"
+        ));
+    } else if mixed_calls.is_empty()
+        || mixed_calls[0].name != "read_file"
         || mixed_calls[0].arguments.get("path") != Some(&serde_json::json!("a.rs"))
     {
-        fp += 1;
+        // Yanlış negatif (false negative) fp sayacına değil failures listesine yazılır
         failures.push(format!(
-            "Karışık kod bloğu/<think> + gerçek araç çağrısı izolasyonu başarısız: {mixed_calls:?}"
+            "Karışık kod bloğu/<think> + gerçek araç çağrısı yakalanamadı (false negative): {mixed_calls:?}"
         ));
     }
     if fp > 0 {

@@ -1,5 +1,9 @@
 import { useEffect } from "react";
-import { api, getAuthHeaders } from "../api.js";
+import { api } from "../api.js";
+
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_DOC_BYTES = 24 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 
 const RICH_DROP_EXTS = new Set([
   "glb", "gltf", "fbx", "obj", "stl",
@@ -8,14 +12,21 @@ const RICH_DROP_EXTS = new Set([
 ]);
 
 export function useAttachments({
-  workDir, setWorkDir, setWsDraft, setWsPopOpen, setRecentDirs,
   sessionId, activeSessionRef, setSessionId, setSessionCtxById, loadSessions, setQueuedItems,
   setAttachUrl, attachedDocs, setAttachedDocs,
   atOpen, atQuery, setAtFiles, setAtOpen, setAtIdx, setAtQuery,
-  input, setInput, inputRef, compactingRef, modelLoadingRef, onEnqueuedDuringBusy, toast,
+  setInput, inputRef, compactingRef, modelLoadingRef, onEnqueuedDuringBusy, toast,
 }) {
   const attachImageFile = (file) => {
     if (!file || !file.type?.startsWith("image/")) return;
+    if (file.type === "image/svg+xml" || /\.svg$/i.test(file.name || "")) {
+      toast("SVG görselleri güvenlik nedeniyle doğrudan eklenemez.", "err");
+      return;
+    }
+    if (typeof file.size === "number" && file.size > MAX_IMAGE_BYTES) {
+      toast("Görsel boyutu 20 MB sınırını aşıyor.", "err");
+      return;
+    }
     const r = new FileReader();
     r.onload = () => setAttachUrl(String(r.result || ""));
     r.onerror = () => toast("Görsel dosyası okunamadı.", "err");
@@ -30,6 +41,16 @@ export function useAttachments({
     }
     const ext = (file.name || "").split(".").pop()?.toLowerCase() || "";
     const isRichMedia = RICH_DROP_EXTS.has(ext);
+    const maxBytes = isRichMedia ? MAX_MEDIA_BYTES : MAX_DOC_BYTES;
+    if (typeof file.size === "number" && file.size > maxBytes) {
+      toast(
+        isRichMedia
+          ? "Medya dosyası 100 MB sınırını aşıyor."
+          : "Belge boyutu 24 MB sınırını aşıyor.",
+        "err"
+      );
+      return;
+    }
     const r = new FileReader();
     r.onload = async () => {
       try {
@@ -58,9 +79,8 @@ export function useAttachments({
             ]);
             const viewerUrl = `${window.location.origin}/?media_viewer=${encodeURIComponent(res.path)}`;
             window.dispatchEvent(new CustomEvent("minus:open-browser", { detail: { url: viewerUrl } }));
-            fetch("/api/browser/native/action", {
+            api("/api/browser/native/action", {
               method: "POST",
-              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
               body: JSON.stringify({ action: "navigate", url: viewerUrl }),
             }).catch(() => {});
             toast(`Dosya önizlendi ve ajana eklendi: ${res.filename}`);
@@ -94,15 +114,14 @@ export function useAttachments({
     r.readAsDataURL(file);
   };
 
-  // Çalışma klasörü değiştiğinde sembol ve dosya önbelleğini arka planda ısıt
+  // Açılışta sembol ve dosya önbelleğini arka planda ısıt
   useEffect(() => {
     const t = setTimeout(() => {
-      const rootEnc = encodeURIComponent(workDir || "");
-      api(`/api/workspace/symbols?root=${rootEnc}&q=&limit=1`).catch(() => {});
-      api(`/api/workspace/files?root=${rootEnc}&q=&limit=1`).catch(() => {});
+      api(`/api/workspace/symbols?q=&limit=1`).catch(() => {});
+      api(`/api/workspace/files?q=&limit=1`).catch(() => {});
     }, 250);
     return () => clearTimeout(t);
-  }, [workDir]);
+  }, []);
 
   useEffect(() => {
     if (!atOpen) return;
@@ -111,10 +130,10 @@ export function useAttachments({
       try {
         const [rFiles, rSyms] = await Promise.all([
           api(
-            `/api/workspace/files?root=${encodeURIComponent(workDir || "")}&q=${encodeURIComponent(atQuery)}&limit=14`
+            `/api/workspace/files?q=${encodeURIComponent(atQuery)}&limit=14`
           ).catch(() => ({ files: [] })),
           api(
-            `/api/workspace/symbols?root=${encodeURIComponent(workDir || "")}&q=${encodeURIComponent(atQuery)}&limit=12`
+            `/api/workspace/symbols?q=${encodeURIComponent(atQuery)}&limit=12`
           ).catch(() => ({ symbols: [] })),
         ]);
         if (!cancelled) {
@@ -134,7 +153,7 @@ export function useAttachments({
       cancelled = true;
       clearTimeout(t);
     };
-  }, [atOpen, atQuery, workDir]);
+  }, [atOpen, atQuery, setAtFiles, setAtIdx]);
 
   const pickWorkspaceFile = async (fileObj) => {
     if (!fileObj?.path) return;
@@ -210,12 +229,15 @@ export function useAttachments({
       inputRef.current.style.height = "auto";
     }
     let sid = activeSessionRef?.current || sessionId;
+    const initialSid = sid;
     if (!sid) {
       try {
         const s = await api("/api/sessions", {
           method: "POST",
-          body: JSON.stringify({ working_dir: workDir }),
         });
+        if (activeSessionRef && activeSessionRef.current !== initialSid) {
+          return;
+        }
         sid = s.id;
         if (activeSessionRef) activeSessionRef.current = sid;
         setSessionId?.(sid);
@@ -236,6 +258,9 @@ export function useAttachments({
         method: "POST",
         body: JSON.stringify({ content: clean }),
       });
+      if (activeSessionRef && activeSessionRef.current !== sid) {
+        return;
+      }
       if (res?.ok === false) {
         setInput(rawClean);
         if (docsSnap.length > 0) setAttachedDocs(docsSnap);
@@ -283,21 +308,5 @@ export function useAttachments({
     }
   };
 
-  const selectWorkspaceDir = (dir) => {
-    const clean = String(dir || "").trim();
-    if (!clean) return;
-    setWorkDir(clean);
-    setWsDraft("");
-    setWsPopOpen(false);
-    setRecentDirs((prev) => {
-      const next = [clean, ...prev.filter((d) => d !== clean)].slice(0, 6);
-      try {
-        localStorage.setItem("minus_recent_dirs", JSON.stringify(next));
-      } catch {}
-      return next;
-    });
-    toast(`Çalışma klasörü: ${clean}`);
-  };
-
-  return { attachImageFile, attachAnyFile, pickWorkspaceFile, enqueuePrompt, cancelQueuedPrompt, selectWorkspaceDir };
+  return { attachImageFile, attachAnyFile, pickWorkspaceFile, enqueuePrompt, cancelQueuedPrompt };
 }

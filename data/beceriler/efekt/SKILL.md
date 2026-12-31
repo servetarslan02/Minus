@@ -12,7 +12,7 @@ metadata:
 - Malzeme: URP `Universal Render Pipeline/Particles/Unlit`, Surface Type Transparent, Blending Additive (ışık, ateş, büyü) ya da Alpha (duman, toz). `manage_material` ile kur.
 
 ## Efekti kur
-- `manage_vfx` `particle_*` ile ParticleSystem; eylem ve özellik adlarını bilmiyorsan `arac_yardim("manage_vfx")`. VFX Graph yerine ParticleSystem kullan (daha basit, URP'de sorunsuz).
+- `manage_vfx` `particle_*` ile ParticleSystem; eylem ve özellik adlarını bilmiyorsan `find_tool("manage_vfx")`. VFX Graph yerine ParticleSystem kullan (daha basit, URP'de sorunsuz).
 - Kılıç/hızlı hareket izi: `trail_*` ile TrailRenderer (genişlik eğrisi uca doğru incelir, ömür 0,1-0,2 sn).
 - Her efekt kısa ömürlü bir prefab: `Assets/Efektler/<Ad>.prefab`, Looping kapalı, Stop Action = Destroy, efekt başına en fazla ~200 parçacık.
 - Tipik ayarlar: vuruş kıvılcımı (patlama 15-30 parçacık, ömür 0,2-0,4 sn, hız 4-8, küçülerek söner); büyü (dönen halka + parlayan çekirdek + ışık); toz (yavaş, büyüyen, alfası azalan).

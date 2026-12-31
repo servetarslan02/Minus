@@ -5,9 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const RELEASE_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\release\\Minus.exe";
-const ROOT_EXE = "C:\\Users\\serve\\Minus\\Minus.exe";
+const REPO_ROOT = process.env.MINUS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const RELEASE_EXE = process.env.MINUS_EXE || path.join(REPO_ROOT, "app-rust", "target", "release", "Minus.exe");
+const ROOT_EXE = path.join(REPO_ROOT, "Minus.exe");
 const MINUS_EXE = fs.existsSync(RELEASE_EXE) ? RELEASE_EXE : ROOT_EXE;
 const PORT = 18797;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -67,10 +69,17 @@ test("LIVE-MEM-1: Boş DB sınırları, doğrulama, CRUD, Türkçe İ/ı tekille
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ max_age_days: -50, max_importance: 9.5 }),
   });
-  assert.equal(pruneMissing.status, 200);
-  const pruneJ = await pruneMissing.json();
+  assert.equal(pruneMissing.status, 400, "Yaş sınırı olmadan gerçek budama reddedilmeli");
+  const pruneDry = await fetch(`${BASE_URL}/api/memory/prune`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ max_age_days: -50, max_importance: 9.5, dry_run: true }),
+  });
+  assert.equal(pruneDry.status, 200);
+  const pruneJ = await pruneDry.json();
   assert.equal(pruneJ.ok, true);
   assert.equal(pruneJ.deleted, 0);
+  assert.equal(pruneJ.would_delete, 0);
   assert.equal(pruneJ.max_age_days, 0);
   assert.equal(pruneJ.max_importance, 1);
   assert.equal(fs.existsSync(TMP_MEMORY_DB), false, "Boş DB üzerinde delete/prune dosya yaratmamalı");
@@ -289,7 +298,7 @@ test("LIVE-MEM-3: Ajan hafıza araçları (/api/tools/call) + 20 paralel yazma f
     })
   ).json();
   assert.equal(tAdd.ok, true, `memory_add ok dönmeli: ${JSON.stringify(tAdd)}`);
-  const createdId = Number(tAdd?.result?.id || 0);
+  const createdId = Number(/id=(\d+)/.exec(tAdd?.result)?.[1] || 0);
   assert.ok(createdId > 0, `memory_add geçerli id döndürmeli: ${JSON.stringify(tAdd)}`);
 
   const tSearch = await (
@@ -355,53 +364,60 @@ test("LIVE-MEM-4: Türkçe alias'lar, kanonik yedek yolu, 400 doğrulaması ve �
   });
   assert.equal(badGraph.status, 400, "Boş subject ile POST /api/memory/graph HTTP 400 dönmeli");
 
-  // 2. Türkçe alias'lar (/api/tools/call): hafiza_ekle -> hafiza_ara -> hafiza_durum -> hafiza_arsivle
+  const goodGraph = await fetch(`${BASE_URL}/api/memory/graph`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ subject: "Minus", predicate: "motor", object: "Strata" }),
+  });
+  assert.equal(goodGraph.status, 200);
+
+  // 2. /api/tools/call: memory_add -> memory_search -> memory_status -> memory_archive
   const trAdd = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "hafiza_ekle",
-        args: { icerik: "Türkçe alias doğrulama: Vulkan GPU", kategori: "sistem", workspace: "C:\\TRProj" },
+        name: "memory_add",
+        args: { content: "Araç ucu doğrulama: Vulkan GPU", category: "sistem", workspace: "C:\\TRProj" },
       }),
     })
   ).json();
-  assert.equal(trAdd.ok, true, `hafiza_ekle ok dönmeli: ${JSON.stringify(trAdd)}`);
+  assert.equal(trAdd.ok, true, `memory_add ok dönmeli: ${JSON.stringify(trAdd)}`);
 
   const trSearch = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "hafiza_ara",
-        args: { sorgu: "Vulkan GPU", workspace: "C:\\TRProj" },
+        name: "memory_search",
+        args: { query: "Vulkan GPU", workspace: "C:\\TRProj" },
       }),
     })
   ).json();
   assert.equal(trSearch.ok, true);
-  assert.ok(JSON.stringify(trSearch.result).includes("Vulkan GPU"), "hafiza_ara workspace kaydını bulmalı");
+  assert.ok(JSON.stringify(trSearch.result).includes("Vulkan GPU"), "memory_search workspace kaydını bulmalı");
 
   const trStatus = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "hafiza_durum", args: {} }),
+      body: JSON.stringify({ name: "memory_status", args: {} }),
     })
   ).json();
   assert.equal(trStatus.ok, true);
-  assert.ok(Number(trStatus.result.active_records) >= 1);
-  assert.ok(Number(trStatus.result.active_edges) >= 1, `memory_status active_edges içermeli: ${JSON.stringify(trStatus)}`);
+  assert.ok(Number(/kaydı: (\d+)/.exec(trStatus.result)?.[1]) >= 1);
+  assert.ok(Number(/kenarı: (\d+)/.exec(trStatus.result)?.[1]) >= 1, `memory_status active_edges içermeli: ${JSON.stringify(trStatus)}`);
 
   const trArch = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "hafiza_arsivle", args: {} }),
+      body: JSON.stringify({ name: "memory_archive", args: {} }),
     })
   ).json();
   assert.equal(trArch.ok, true);
   assert.ok(
-    String(trArch.result.backup || "").includes("yedekler"),
+    String(trArch.result).includes("yedekler"),
     `memory_archive kanonik yedekler klasörüne yazmalı: ${JSON.stringify(trArch)}`
   );
 
@@ -414,7 +430,7 @@ test("LIVE-MEM-4: Türkçe alias'lar, kanonik yedek yolu, 400 doğrulaması ve �
     })
   ).json();
   assert.equal(q1.ok, true);
-  assert.equal(q1.result.edges.length, 0);
+  assert.equal(q1.result.length, 0);
 
   const q2 = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
@@ -423,7 +439,7 @@ test("LIVE-MEM-4: Türkçe alias'lar, kanonik yedek yolu, 400 doğrulaması ve �
       body: JSON.stringify({ name: "memory_graph_query", args: { query: "CacheKurbani", limit: 10 } }),
     })
   ).json();
-  assert.equal(q2.cached, true, "İkinci aynı sorgu önbellekten gelmeli");
+  assert.equal(q2.result.length, 0);
 
   // REST üzerinden kenar ekle -> önbellek anında temizlenmeli
   const restAdd = await (
@@ -444,8 +460,7 @@ test("LIVE-MEM-4: Türkçe alias'lar, kanonik yedek yolu, 400 doğrulaması ve �
       body: JSON.stringify({ name: "memory_graph_query", args: { query: "CacheKurbani", limit: 10 } }),
     })
   ).json();
-  assert.equal(q3.cached, false, "REST POST /api/memory/graph sonrası eski önbellek dönmemeli");
-  assert.ok(q3.result.edges.some((e) => e.object === "CanliV1"), "Yeni eklenen kenar anında görünmeli");
+  assert.ok(q3.result.some((e) => e.object === "CanliV1"), "Yeni eklenen kenar anında görünmeli");
 
   // REST üzerinden kenarı sil -> önbellek tekrar anında temizlenmeli
   const restDel = await (await fetch(`${BASE_URL}/api/memory/graph/${edgeId}`, { method: "DELETE" })).json();
@@ -459,8 +474,7 @@ test("LIVE-MEM-4: Türkçe alias'lar, kanonik yedek yolu, 400 doğrulaması ve �
       body: JSON.stringify({ name: "memory_graph_query", args: { query: "CacheKurbani", limit: 10 } }),
     })
   ).json();
-  assert.equal(q4.cached, false, "REST DELETE /api/memory/graph/{id} sonrası eski önbellek dönmemeli");
-  assert.equal(q4.result.edges.length, 0, "Silinen kenar önbellekten geri dönmemeli");
+  assert.equal(q4.result.length, 0, "Silinen kenar önbellekten geri dönmemeli");
 });
 
 test("LIVE-MEM-5: Çift supersede engeli, global baskınlıkta workspace önceliği, 2-hop limit tavanı ve MCP JSON-RPC", async () => {
@@ -476,7 +490,7 @@ test("LIVE-MEM-5: Çift supersede engeli, global baskınlıkta workspace önceli
     })
   ).json();
   assert.equal(addRes.ok, true);
-  const oldId = Number(addRes.result.id);
+  const oldId = Number(/id=(\d+)/.exec(addRes.result)?.[1] || 0);
 
   const upd1 = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
@@ -582,7 +596,7 @@ test("LIVE-MEM-5: Çift supersede engeli, global baskınlıkta workspace önceli
     })
   ).json();
   assert.equal(mcpQ1.ok, true);
-  assert.equal(mcpQ1.result.edges.length, 0);
+  assert.equal(mcpQ1.result.length, 0);
 
   const mcpQ2 = await (
     await fetch(`${BASE_URL}/api/tools/call`, {
@@ -591,7 +605,7 @@ test("LIVE-MEM-5: Çift supersede engeli, global baskınlıkta workspace önceli
       body: JSON.stringify({ name: "memory_graph_query", args: { query: "McpClient", limit: 10 } }),
     })
   ).json();
-  assert.equal(mcpQ2.cached, true);
+  assert.equal(mcpQ2.result.length, 0);
 
   const mcpGraph = await (
     await fetch(`${BASE_URL}/mcp`, {
@@ -617,8 +631,7 @@ test("LIVE-MEM-5: Çift supersede engeli, global baskınlıkta workspace önceli
       body: JSON.stringify({ name: "memory_graph_query", args: { query: "McpClient", limit: 10 } }),
     })
   ).json();
-  assert.equal(mcpQ3.cached, false, "MCP /mcp yazması sonrası eski önbellek dönmemeli");
-  assert.ok(mcpQ3.result.edges.some((e) => e.object === "JSON-RPC-2.0"), "MCP üzerinden eklenen kenar anında görünmeli");
+  assert.ok(mcpQ3.result.some((e) => e.object === "JSON-RPC-2.0"), "MCP üzerinden eklenen kenar anında görünmeli");
 });
 
 test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, session_search ve FTS5/BM25 + access_count", async () => {
@@ -676,7 +689,6 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
     await fetch(`${BASE_URL}/api/sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ working_dir: TMP_DIR }),
     })
   ).json();
   const sid = sessRes.id;
@@ -713,7 +725,7 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
     "Compact epizotu GET /api/memory episodes listesinde görünmeli"
   );
 
-  // session_search: REST + /api/tools/call (İngilizce & Türkçe alias)
+  // session_search: REST + /api/tools/call
   const ssRest = await (await fetch(`${BASE_URL}/api/sessions/search?q=${encodeURIComponent(`iğdır ${uniqToken}`)}`)).json();
   assert.equal(ssRest.ok, true);
   assert.ok(ssRest.items.some((s) => s.session_id === sid), `REST /api/sessions/search oturumu bulmalı: ${JSON.stringify(ssRest)}`);
@@ -722,13 +734,13 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
     await fetch(`${BASE_URL}/api/tools/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "sohbet_ara", args: { sorgu: `istanbul ${uniqToken}`, limit: 5 } }),
+      body: JSON.stringify({ name: "session_search", args: { query: `istanbul ${uniqToken}`, limit: 5 } }),
     })
   ).json();
   assert.equal(ssTool.ok, true);
-  assert.ok(ssTool.result.items.some((s) => s.session_id === sid), `sohbet_ara aracı oturumu bulmalı: ${JSON.stringify(ssTool)}`);
+  assert.ok(ssTool.result.some((s) => s.session_id === sid), `session_search aracı oturumu bulmalı: ${JSON.stringify(ssTool)}`);
 
-  // 3. note_search: POST /api/notes -> GET /api/notes/search -> /api/tools/call (not_ara) -> /mcp (note_search)
+  // 3. note_search: POST /api/notes -> GET /api/notes/search -> /api/tools/call (note_search) -> /mcp (note_search)
   const noteName = `live-test-not-${Date.now()}.md`;
   const saveNoteResp = await (
     await fetch(`${BASE_URL}/api/notes`, {
@@ -748,11 +760,11 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
       await fetch(`${BASE_URL}/api/tools/call`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: "not_ara", args: { sorgu: `ığdır ${uniqToken}`, limit: 5 } }),
+        body: JSON.stringify({ name: "note_search", args: { query: `ığdır ${uniqToken}`, limit: 5 } }),
       })
     ).json();
     assert.equal(nsTool.ok, true);
-    assert.ok(nsTool.result.items.some((n) => n.name === noteName), `not_ara aracı notu bulmalı: ${JSON.stringify(nsTool)}`);
+    assert.ok(nsTool.result.some((n) => n.name === noteName), `note_search aracı notu bulmalı: ${JSON.stringify(nsTool)}`);
 
     const nsMcp = await (
       await fetch(`${BASE_URL}/mcp`, {
@@ -769,8 +781,7 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
     assert.equal(nsMcp?.result?.isError, false);
     assert.ok(String(nsMcp?.result?.content?.[0]?.text || "").includes(noteName), `MCP note_search notu bulmalı: ${JSON.stringify(nsMcp)}`);
   } finally {
-    const realNotePath = path.join("C:\\Users\\serve\\Minus\\notlar", noteName);
-    try { if (fs.existsSync(realNotePath)) fs.unlinkSync(realNotePath); } catch {}
+    await fetch(`${BASE_URL}/api/notes/${encodeURIComponent(noteName)}`, { method: "DELETE" });
   }
 });
 
@@ -912,7 +923,7 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
       })
     ).json();
     assert.equal(r1.ok, true);
-    assert.equal(r1.result.content, "VERSIYON_BIR_ICERIK");
+    assert.equal(r1.result, "VERSIYON_BIR_ICERIK");
 
     const r2 = await (
       await fetch(`${BASE_URL}/api/tools/call`, {
@@ -921,7 +932,7 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
         body: JSON.stringify({ name: "note_read", args: { name: cacheNote } }),
       })
     ).json();
-    assert.equal(r2.cached, true, "2. note_read önbellekten gelmeli");
+    assert.equal(r2.result, r1.result);
 
     await fetch(`${BASE_URL}/api/notes`, {
       method: "POST",
@@ -935,11 +946,9 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
         body: JSON.stringify({ name: "note_read", args: { name: cacheNote } }),
       })
     ).json();
-    assert.equal(r3.cached, false, "REST POST /api/notes sonrası note_read önbelleği temizlenmeli");
-    assert.equal(r3.result.content, "VERSIYON_IKI_GUNCEL", "Güncel not içeriği anında dönmeli");
+      assert.equal(r3.result, "VERSIYON_IKI_GUNCEL", "Güncel not içeriği anında dönmeli");
   } finally {
-    const p = path.join("C:\\Users\\serve\\Minus\\notlar", cacheNote);
-    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+    await fetch(`${BASE_URL}/api/notes/${encodeURIComponent(cacheNote)}`, { method: "DELETE" });
   }
 
   // 5. 5 paralel compact yarışı -> yalnızca 1 episode oluşmalı + bozuk JSON & multi_content session_search + silinen oturum düşmeli
@@ -947,7 +956,6 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
     await fetch(`${BASE_URL}/api/sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ working_dir: TMP_DIR }),
     })
   ).json();
   const rsid = raceSess.id;

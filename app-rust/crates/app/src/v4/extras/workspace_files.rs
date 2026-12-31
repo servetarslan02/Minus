@@ -14,6 +14,30 @@ use std::{
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn has_symlink_to_root(path: &std::path::Path, stop_at: &std::path::Path) -> bool {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+        if cur == stop_at {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    false
+}
+
+fn is_sensitive_workspace_file(path: &std::path::Path) -> bool {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    minus_rag::is_sensitive_filename(fname)
+}
+
 fn take_chars_with_truncated(raw: &str, limit: usize) -> (String, usize, bool) {
     let mut out = String::new();
     let mut count = 0usize;
@@ -51,7 +75,24 @@ pub async fn api_workspace_files(
             return Json(json!({ "ok": false, "error": "Korumalı sistem dizini listelenemez." }));
         }
     let res = tokio::task::spawn_blocking(move || {
-        let root = req_root.filter(|p| p.is_dir()).unwrap_or(default_root);
+        let Ok(canon_default) = std::fs::canonicalize(&default_root) else {
+            return json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." });
+        };
+        let root = if let Some(req_r) = req_root {
+            let cand = if req_r.is_absolute() { req_r } else { default_root.join(req_r) };
+            if crate::server::is_protected_windows_path(&cand) || has_symlink_to_root(&cand, &default_root) {
+                return json!({ "ok": false, "error": "Korumalı veya sembolik bağ içeren dizin listelenemez." });
+            }
+            let Ok(canon_req) = std::fs::canonicalize(&cand) else {
+                return json!({ "ok": false, "error": "İstenen kök dizin bulunamadı." });
+            };
+            if !canon_req.starts_with(&canon_default) || !canon_req.is_dir() {
+                return json!({ "ok": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki dizinler listelenebilir." });
+            }
+            canon_req
+        } else {
+            canon_default
+        };
         let ignored: HashSet<&str> = [
             ".git",
             "node_modules",
@@ -85,17 +126,21 @@ pub async fn api_workspace_files(
                     break;
                 }
                 let p = entry.path();
-                if crate::server::is_protected_windows_path(&p) {
+                if crate::server::is_protected_windows_path(&p) || is_sensitive_workspace_file(&p) {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
                     continue;
                 }
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if p.is_dir() {
+                if ft.is_dir() {
                     if depth < 6 && !ignored.contains(name) && !name.starts_with('.') {
                         stack.push((p, depth + 1));
                     }
                     continue;
                 }
-                if !p.is_file() {
+                if !ft.is_file() {
                     continue;
                 }
                 let rel = p
@@ -145,24 +190,31 @@ pub async fn api_workspace_file_read(
     }
     let root = state.paths.root.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+            return json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." });
+        };
         let raw_p = PathBuf::from(&path_str);
         let p = if raw_p.is_absolute() {
-            if crate::server::is_protected_windows_path(&raw_p) {
-                return json!({ "ok": false, "error": "Korumalı sistem dosyası okunamaz." });
-            }
             raw_p
         } else {
-            match minus_core::safe_resolve_under(&root, &path_str) {
-                Some(resolved) => resolved,
-                None => {
-                    return json!({ "ok": false, "error": "Geçersiz veya çalışma dizini dışına taşan yol." });
-                }
-            }
+            root.join(&path_str)
         };
-        if let Ok(canon) = std::fs::canonicalize(&p)
-            && crate::server::is_protected_windows_path(&canon) {
-                return json!({ "ok": false, "error": "Korumalı sistem dosyası okunamaz." });
-            }
+        if crate::server::is_protected_windows_path(&p) || is_sensitive_workspace_file(&p) {
+            return json!({ "ok": false, "error": "Korumalı veya hassas dosya okunamaz." });
+        }
+        if has_symlink_to_root(&p, &root) {
+            return json!({ "ok": false, "error": "Sembolik bağ (symlink) dosyası okunamaz." });
+        }
+        let Ok(canon) = std::fs::canonicalize(&p) else {
+            return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
+        };
+        if !canon.starts_with(&canon_root)
+            || crate::server::is_protected_windows_path(&canon)
+            || is_sensitive_workspace_file(&canon)
+        {
+            return json!({ "ok": false, "error": "Güvenlik engeli: çalışma alanı dışındaki veya korumalı dosya okunamaz." });
+        }
+        let p = canon;
         if !p.is_file() {
             return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
         }
@@ -205,12 +257,19 @@ pub async fn api_workspace_file_read(
 }
 
 pub(crate) fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    const MAX_BASE64_INPUT_BYTES: usize = 32 * 1024 * 1024;
+    if input.len() > MAX_BASE64_INPUT_BYTES {
+        return Err("Base64 verisi 32 MB boyut sınırını aşıyor".to_string());
+    }
     let cleaned: Vec<u8> = input
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 == 1 {
+        return Err("Geçersiz base64 uzunluğu".to_string());
     }
     let val = |b: u8| -> Option<u8> {
         match b {
@@ -222,24 +281,52 @@ pub(crate) fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
             _ => None,
         }
     };
+    let total_chunks = cleaned.len().div_ceil(4);
     let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
-    for chunk in cleaned.chunks(4) {
-        if chunk.len() < 2 {
-            break;
-        }
+    for (idx, chunk) in cleaned.chunks(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
         let a = val(chunk[0]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
         let b = val(chunk[1]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
         out.push((a << 2) | (b >> 4));
-        if chunk.len() >= 3 && chunk[2] != b'=' {
-            let c = val(chunk[2]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
-            out.push((b << 4) | (c >> 2));
-            if chunk.len() == 4 && chunk[3] != b'=' {
-                let d = val(chunk[3]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
-                out.push((c << 6) | d);
+        match chunk.len() {
+            2 => {}
+            3 => {
+                if chunk[2] == b'=' {
+                    return Err("Geçersiz base64 dolgusu (padding)".to_string());
+                }
+                let c = val(chunk[2]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
+                out.push((b << 4) | (c >> 2));
             }
+            4 => {
+                if chunk[2] == b'=' {
+                    if !is_last || chunk[3] != b'=' {
+                        return Err("Geçersiz base64 dolgusu (padding)".to_string());
+                    }
+                } else {
+                    let c = val(chunk[2]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
+                    out.push((b << 4) | (c >> 2));
+                    if chunk[3] == b'=' {
+                        if !is_last {
+                            return Err("Geçersiz base64 dolgusu (padding)".to_string());
+                        }
+                    } else {
+                        let d = val(chunk[3]).ok_or_else(|| "Geçersiz base64 karakteri".to_string())?;
+                        out.push((c << 6) | d);
+                    }
+                }
+            }
+            _ => return Err("Geçersiz base64 bloğu".to_string()),
         }
     }
     Ok(out)
+}
+
+struct TempAttachGuard(PathBuf);
+
+impl Drop for TempAttachGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 pub async fn api_chat_extract_attachment(
@@ -290,11 +377,22 @@ pub async fn api_chat_extract_attachment(
         if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
             return json!({ "ok": false, "error": format!("Geçici ek klasörü oluşturulamadı: {e}") });
         }
+        use std::io::Write as _;
         let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = tmp_dir.join(format!("{}_{}_{}", now_ms(), seq, safe_name));
-        if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+        let tmp_path = tmp_dir.join(format!("{}_{}_{}_{}", now_ms(), std::process::id(), seq, safe_name));
+        let mut tmp_file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => f,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+        };
+        let _tmp_guard = TempAttachGuard(tmp_path.clone());
+        if let Err(e) = tmp_file.write_all(&bytes).and_then(|_| tmp_file.flush()) {
             return json!({ "ok": false, "error": e.to_string() });
         }
+        drop(tmp_file);
         let ext = tmp_path
             .extension()
             .and_then(|e| e.to_str())
@@ -307,7 +405,6 @@ pub async fn api_chat_extract_attachment(
             _ => std::fs::read_to_string(&tmp_path)
                 .or_else(|_| Ok(String::from_utf8_lossy(&bytes).into_owned())),
         };
-        let _ = std::fs::remove_file(&tmp_path);
         match extracted {
             Ok(raw_text) => {
                 let (text, chars, truncated) = take_chars_with_truncated(&raw_text, 24_000);
@@ -337,6 +434,10 @@ mod tests {
         assert_eq!(decode_base64_simple("TWVyaGFiYQ==").unwrap(), b"Merhaba");
         assert_eq!(decode_base64_simple("TWVy aGFi YQ==\n").unwrap(), b"Merhaba");
         assert!(decode_base64_simple("***!").is_err());
+        assert!(decode_base64_simple("A").is_err());
+        assert!(decode_base64_simple("TWVyA").is_err());
+        assert!(decode_base64_simple("TW==TWVy").is_err());
+        assert!(decode_base64_simple("TW=A").is_err());
     }
 
     #[test]

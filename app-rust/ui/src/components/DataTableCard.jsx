@@ -1,13 +1,34 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, ExternalLink, FolderOpen, Search, Table2 } from "lucide-react";
-import { getAuthHeaders } from "../api.js";
+import { api, getAuthHeaders } from "../api.js";
+
+const DANGEROUS_TABLE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function detectCsvDelimiter(s) {
+  let inQuotes = false;
+  const counts = { ",": 0, ";": 0, "\t": 0 };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"') {
+      if (inQuotes && s[i + 1] === '"') i++;
+      else inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === "\n") break;
+      if (ch === "," || ch === ";" || ch === "\t") counts[ch] += 1;
+    }
+  }
+  if (counts["\t"] > counts[","] && counts["\t"] >= counts[";"]) return "\t";
+  if (counts[";"] > counts[","]) return ";";
+  return ",";
+}
 
 function parseCsvText(text) {
   const rows = [];
   let row = [];
   let cell = "";
   let inQuotes = false;
-  const s = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const s = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const delim = detectCsvDelimiter(s);
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (inQuotes) {
@@ -21,7 +42,7 @@ function parseCsvText(text) {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ",") {
+    } else if (ch === delim) {
       row.push(cell);
       cell = "";
     } else if (ch === "\n") {
@@ -40,13 +61,14 @@ function parseCsvText(text) {
   if (rows.length === 0) return { columns: [], records: [] };
   const seenCols = new Map();
   const columns = rows[0].map((c, idx) => {
-    const base = c.trim() || `Sütun ${idx + 1}`;
+    const rawCol = c.trim() || `Sütun ${idx + 1}`;
+    const base = DANGEROUS_TABLE_KEYS.has(rawCol) ? `_${rawCol}` : rawCol;
     const count = (seenCols.get(base) || 0) + 1;
     seenCols.set(base, count);
     return count === 1 ? base : `${base} (${count})`;
   });
   const records = rows.slice(1).map((r) => {
-    const obj = {};
+    const obj = Object.create(null);
     columns.forEach((col, idx) => {
       obj[col] = r[idx] !== undefined ? r[idx] : "";
     });
@@ -56,7 +78,8 @@ function parseCsvText(text) {
 }
 
 function parseJsonToTable(text) {
-  const data = JSON.parse(text);
+  const cleanText = String(text || "").replace(/^\uFEFF/, "");
+  const data = JSON.parse(cleanText);
   let arr = Array.isArray(data) ? data : null;
   if (!arr && data && typeof data === "object") {
     const firstArrKey = Object.keys(data).find((k) => Array.isArray(data[k]) && data[k].length > 0);
@@ -73,18 +96,25 @@ function parseJsonToTable(text) {
   if (typeof arr[0] !== "object" || arr[0] === null) {
     return {
       columns: ["#", "Değer"],
-      records: arr.map((v, i) => ({ "#": i + 1, Değer: String(v ?? "") })),
+      records: arr.map((v, i) => {
+        const obj = Object.create(null);
+        obj["#"] = i + 1;
+        obj["Değer"] = String(v ?? "");
+        return obj;
+      }),
     };
   }
   const colSet = new Set();
   for (const item of arr.slice(0, 200)) {
     if (item && typeof item === "object") {
-      Object.keys(item).forEach((k) => colSet.add(k));
+      Object.keys(item).forEach((k) => {
+        if (!DANGEROUS_TABLE_KEYS.has(k)) colSet.add(k);
+      });
     }
   }
   const columns = Array.from(colSet);
   const records = arr.map((item) => {
-    const obj = {};
+    const obj = Object.create(null);
     for (const c of columns) {
       const v = item?.[c];
       obj[c] = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "");
@@ -118,37 +148,64 @@ export default function DataTableCard({
     }
     if (!mediaUrl) return;
     let cancelled = false;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     setLoading(true);
     const isLocalApi = mediaUrl.startsWith("/api/") ||
       (typeof window !== "undefined" && mediaUrl.startsWith(`${window.location.origin}/api/`));
     const MAX_TABLE_BYTES = 5 * 1024 * 1024;
-    fetch(mediaUrl, isLocalApi ? { headers: getAuthHeaders() } : { credentials: "omit" })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    (async () => {
+      try {
+        const r = await fetch(mediaUrl, {
+          ...(isLocalApi ? { headers: getAuthHeaders() } : { credentials: "omit" }),
+          signal: ctrl?.signal,
+        });
+        if (!r.ok) {
+          const detail = isLocalApi ? await r.json().catch(() => null) : null;
+          throw new Error(detail?.error || `HTTP ${r.status}`);
+        }
         const len = Number(r.headers.get("content-length") || 0);
         if (len > MAX_TABLE_BYTES) {
           throw new Error("Dosya önizleme sınırını (5 MB) aşıyor.");
         }
-        return r.text();
-      })
-      .then((t) => {
-        if (t.length > MAX_TABLE_BYTES) {
-          throw new Error("Dosya önizleme sınırını (5 MB) aşıyor.");
+        let t = "";
+        if (r.body && typeof r.body.getReader === "function") {
+          const reader = r.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let received = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            received += value ? value.byteLength : 0;
+            if (received > MAX_TABLE_BYTES) {
+              try { await reader.cancel(); } catch {}
+              throw new Error("Dosya önizleme sınırını (5 MB) aşıyor.");
+            }
+            t += decoder.decode(value, { stream: true });
+          }
+          t += decoder.decode();
+        } else {
+          t = await r.text();
+          if (t.length > MAX_TABLE_BYTES) {
+            throw new Error("Dosya önizleme sınırını (5 MB) aşıyor.");
+          }
         }
+        // /api/file metni JSON zarfında döner; ham dosya URL'leri olduğu gibi okunur.
+        if (isLocalApi) t = String(JSON.parse(t).content ?? "");
         if (!cancelled) {
           setText(t);
           setErr("");
           setLoading(false);
         }
-      })
-      .catch((e) => {
-        if (!cancelled) {
+      } catch (e) {
+        if (!cancelled && e?.name !== "AbortError") {
           setErr(`Veri okunamadı: ${e.message}`);
           setLoading(false);
         }
-      });
+      }
+    })();
     return () => {
       cancelled = true;
+      ctrl?.abort();
     };
   }, [mediaUrl, rawText]);
 
@@ -197,9 +254,8 @@ export default function DataTableCard({
 
   const handleReveal = () => {
     if (!rawPath) return;
-    fetch("/api/reveal-file", {
+    api("/api/reveal-file", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...getAuthHeaders() },
       body: JSON.stringify({ path: rawPath }),
     }).catch(() => {});
   };

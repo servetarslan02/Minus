@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -23,11 +23,17 @@ const SKIP_DIRS: &[&str] = &[
 struct GitignoreRule {
     pattern: String,
     negated: bool,
+    dir_prefix: String,
 }
 
-/// `.gitignore` kurallarını yükler (dizin, dosya adı, `*.uzantı`, `**/`, `!negation` ve göreli yol kalıpları).
-fn load_gitignore_rules(root: &Path) -> Vec<GitignoreRule> {
-    let Ok(raw) = fs::read_to_string(root.join(".gitignore")) else {
+/// `.gitignore` kurallarını yükler (dizin, dosya adı, `*.uzantı`, `**/`, `!negation`, genel `*` glob ve göreli yol kalıpları).
+fn load_gitignore_rules_for(dir: &Path, dir_prefix: &str) -> Vec<GitignoreRule> {
+    const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
+    let gi_path = dir.join(".gitignore");
+    if fs::metadata(&gi_path).map(|m| m.len() > MAX_GITIGNORE_BYTES).unwrap_or(true) {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&gi_path) else {
         return Vec::new();
     };
     raw.lines()
@@ -49,21 +55,57 @@ fn load_gitignore_rules(root: &Path) -> Vec<GitignoreRule> {
                 Some(GitignoreRule {
                     pattern: cleaned,
                     negated,
+                    dir_prefix: dir_prefix.to_string(),
                 })
             }
         })
         .collect()
 }
 
+fn load_gitignore_rules(root: &Path) -> Vec<GitignoreRule> {
+    load_gitignore_rules_for(root, "")
+}
+
+/// Basit `*` ve `?` joker karakter eşleştiricisi (case-insensitive ASCII).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn rule_matches(name: &str, rel_path: &str, rule: &str) -> bool {
-    if let Some(suffix) = rule.strip_prefix('*') {
-        !suffix.contains('/') && name.ends_with(suffix)
-    } else if let Some((dir_part, pat_part)) = rule.split_once("/*") {
-        rel_path
-            .rsplit_once('/')
-            .is_some_and(|(parent, _)| parent == dir_part && name.ends_with(pat_part))
-    } else if rule.contains('/') {
-        rel_path == rule || rel_path.starts_with(&format!("{rule}/"))
+    if rule.contains('/') {
+        if rule.contains('*') || rule.contains('?') {
+            glob_match(rule, rel_path)
+        } else {
+            rel_path.eq_ignore_ascii_case(rule)
+                || rel_path
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", rule.to_ascii_lowercase()))
+        }
+    } else if rule.contains('*') || rule.contains('?') {
+        glob_match(rule, name)
     } else {
         name.eq_ignore_ascii_case(rule)
     }
@@ -72,7 +114,14 @@ fn rule_matches(name: &str, rel_path: &str, rule: &str) -> bool {
 fn matches_gitignore(name: &str, rel_path: &str, rules: &[GitignoreRule]) -> bool {
     let mut ignored = false;
     for r in rules {
-        if rule_matches(name, rel_path, &r.pattern) {
+        let local_rel = if r.dir_prefix.is_empty() {
+            rel_path
+        } else if let Some(rest) = rel_path.strip_prefix(&format!("{}/", r.dir_prefix)) {
+            rest
+        } else {
+            continue;
+        };
+        if rule_matches(name, local_rel, &r.pattern) {
             ignored = !r.negated;
         }
     }
@@ -84,6 +133,7 @@ struct ProjectWalkState {
     ext_counts: BTreeMap<String, usize>,
     top_dirs: Vec<String>,
     manifests: Vec<String>,
+    manifests_truncated: bool,
     total_files: usize,
     skipped_gitignore: usize,
 }
@@ -101,6 +151,32 @@ fn walk_project_stats(
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
+    // Alt dizinlerdeki yerel `.gitignore` kurallarını da kapsama ekle.
+    let sub_rules: Option<Vec<GitignoreRule>> = if depth > 0 {
+        let rel_dir = dir
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let extra = load_gitignore_rules_for(dir, &rel_dir);
+        if extra.is_empty() {
+            None
+        } else {
+            let mut combined: Vec<GitignoreRule> = rules
+                .iter()
+                .map(|r| GitignoreRule {
+                    pattern: r.pattern.clone(),
+                    negated: r.negated,
+                    dir_prefix: r.dir_prefix.clone(),
+                })
+                .collect();
+            combined.extend(extra);
+            Some(combined)
+        }
+    } else {
+        None
+    };
+    let active_rules: &[GitignoreRule] = sub_rules.as_deref().unwrap_or(rules);
+
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
         if name.starts_with('.') && name != ".github" {
@@ -117,7 +193,7 @@ fn walk_project_stats(
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| name.clone());
-        if matches_gitignore(&name, &rel, rules) {
+        if matches_gitignore(&name, &rel, active_rules) {
             state.skipped_gitignore += 1;
             continue;
         }
@@ -128,18 +204,21 @@ fn walk_project_stats(
             if depth == 0 {
                 state.top_dirs.push(name);
             }
-            walk_project_stats(root, &path, depth + 1, rules, state);
+            walk_project_stats(root, &path, depth + 1, active_rules, state);
         } else if meta.is_file() {
             state.total_files += 1;
             let low = name.to_ascii_lowercase();
-            if (matches!(
+            if matches!(
                 low.as_str(),
                 "cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "requirements.txt"
             ) || low.ends_with(".csproj")
-                || low.ends_with(".sln"))
-                && state.manifests.len() < 20
+                || low.ends_with(".sln")
             {
-                state.manifests.push(path.to_string_lossy().to_string());
+                if state.manifests.len() < 20 {
+                    state.manifests.push(path.to_string_lossy().to_string());
+                } else {
+                    state.manifests_truncated = true;
+                }
             }
             let ext = path
                 .extension()
@@ -163,27 +242,36 @@ pub fn analyze_project(root: &Path) -> Value {
         ext_counts,
         mut top_dirs,
         manifests,
+        manifests_truncated,
         total_files,
         skipped_gitignore,
     } = state;
 
+    let manifest_names: Vec<String> = manifests
+        .iter()
+        .filter_map(|m| Path::new(m).file_name().and_then(|n| n.to_str()))
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
     let mut stack: Vec<&'static str> = Vec::new();
-    if manifests.iter().any(|m| m.ends_with("Cargo.toml")) {
+    if manifest_names.iter().any(|m| m == "cargo.toml") {
         stack.push("Rust");
     }
-    if manifests.iter().any(|m| m.ends_with("package.json")) {
+    if manifest_names.iter().any(|m| m == "package.json") {
         stack.push("Node.js / JS / TS");
     }
-    if manifests
+    if manifest_names
         .iter()
-        .any(|m| m.ends_with("pyproject.toml") || m.ends_with("requirements.txt"))
+        .any(|m| m == "pyproject.toml" || m == "requirements.txt")
     {
         stack.push("Python");
     }
-    if manifests.iter().any(|m| m.ends_with(".csproj") || m.ends_with(".sln")) {
+    if manifest_names
+        .iter()
+        .any(|m| m.ends_with(".csproj") || m.ends_with(".sln"))
+    {
         stack.push("C# / .NET");
     }
-    if manifests.iter().any(|m| m.ends_with("go.mod")) {
+    if manifest_names.iter().any(|m| m == "go.mod") {
         stack.push("Go");
     }
 
@@ -198,6 +286,7 @@ pub fn analyze_project(root: &Path) -> Value {
         "tech_stack": stack,
         "total_files_scanned": total_files,
         "truncated": total_files >= 4000,
+        "manifests_truncated": manifests_truncated,
         "skipped_by_gitignore": skipped_gitignore,
         "gitignore_rules_loaded": rules.len(),
         "top_directories": top_dirs,
@@ -207,33 +296,86 @@ pub fn analyze_project(root: &Path) -> Value {
 }
 
 /// `tools/ast-grep/sg.exe` üzerinden sıfır-Python yapısal AST kod araması çalıştırır.
+/// `lang` verilip hiç eşleşme çıkmazsa (ör. JS dosyalarında `ts`) dil dosya uzantısından seçilerek yeniden aranır.
+/// Hedefin izinli olup olmadığına çağıran karar verir.
 pub fn run_ast_grep(
     root: &Path,
     pattern: &str,
     lang: &str,
-    target_path: Option<&Path>,
+    target: &Path,
     max_matches: usize,
+    blocked: &dyn Fn(&Path) -> bool,
 ) -> Result<Value, String> {
+    let first = run_ast_grep_once(root, pattern, lang, target, max_matches, blocked)?;
+    if lang.trim().is_empty() || first["total_matches"] != json!(0) {
+        return Ok(first);
+    }
+    let mut any = run_ast_grep_once(root, pattern, "", target, max_matches, blocked)?;
+    if any["total_matches"] != json!(0) {
+        any["note"] = json!(format!("no match with lang='{}'; these matches come from the other languages in this path", lang.trim()));
+    }
+    Ok(any)
+}
+
+fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_matches: usize, blocked: &dyn Fn(&Path) -> bool) -> Result<Value, String> {
     let pat = pattern.trim();
     if pat.is_empty() {
         return Err("AST pattern gerekli (ör. 'fn $NAME($$$)').".into());
     }
-    let ag_dir = root.join("tools").join("ast-grep");
-    let sg_exe = if ag_dir.join("ast-grep.exe").is_file() {
-        ag_dir.join("ast-grep.exe")
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Çalışma alanı kökü çözülemedi ({}): {e}", root.display()))?;
+    let candidates: &[&str] = if cfg!(windows) {
+        &["ast-grep.exe", "sg.exe"]
     } else {
-        ag_dir.join("sg.exe")
+        &["ast-grep", "sg"]
     };
-    if !sg_exe.is_file() {
-        return Err(format!("ast-grep.exe bulunamadı: {}", sg_exe.display()));
+    // Önce güvenilir yürütülebilir dizini (current_exe().parent()/tools/ast-grep),
+    // yoksa çalışma alanı kökü (root/tools/ast-grep) üzerinden çözümle.
+    let mut trusted_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe_dir) = std::env::current_exe().and_then(|p| {
+        p.parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "exe parent yok"))
+    })
+        && let Ok(canon_exe_dir) = fs::canonicalize(exe_dir)
+    {
+        trusted_roots.push(canon_exe_dir);
     }
-    let search_path = target_path.unwrap_or(root);
-    let mut cmd = Command::new(&sg_exe);
+    trusted_roots.push(canon_root.clone());
+
+    let mut found: Option<(PathBuf, PathBuf)> = None;
+    'outer: for tr in &trusted_roots {
+        let ag_dir = tr.join("tools").join("ast-grep");
+        for name in candidates {
+            let p = ag_dir.join(name);
+            if p.is_file() {
+                found = Some((p, tr.clone()));
+                break 'outer;
+            }
+        }
+    }
+    let Some((sg_exe, sg_trust_root)) = found else {
+        let fallback = root.join("tools").join("ast-grep").join(candidates[candidates.len() - 1]);
+        return Err(format!("ast-grep ikilisi bulunamadı: {}", fallback.display()));
+    };
+    let sg_meta = fs::symlink_metadata(&sg_exe)
+        .map_err(|e| format!("ast-grep meta verisi okunamadı: {e}"))?;
+    if sg_meta.file_type().is_symlink() {
+        return Err("Güvenlik engeli: ast-grep ikilisi sembolik bağ (symlink) olamaz.".into());
+    }
+    let canon_sg = fs::canonicalize(&sg_exe)
+        .map_err(|e| format!("ast-grep yolu çözülemedi: {e}"))?;
+    if !canon_sg.starts_with(&sg_trust_root) {
+        return Err("Güvenlik engeli: ast-grep ikilisi güvenilir dizin dışında.".into());
+    }
+    let search_path = fs::canonicalize(target)
+        .map_err(|e| format!("Arama yolu çözülemedi ({}): {e}", target.display()))?;
+    let mut cmd = Command::new(&canon_sg);
     cmd.args(["run", "--pattern", pat, "--json=compact"]);
     if !lang.trim().is_empty() {
         cmd.args(["--lang", lang.trim()]);
     }
-    cmd.arg("--").arg(search_path);
+    cmd.arg("--").arg(&search_path);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
@@ -241,55 +383,63 @@ pub fn run_ast_grep(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("sg.exe çalıştırma hatası: {e}"))?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+    const MAX_AST_GREP_BYTES: usize = 8 * 1024 * 1024;
+    fn spawn_limited_reader<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(mut r) = pipe {
+                let _ = r.by_ref().take((MAX_AST_GREP_BYTES + 1) as u64).read_to_end(&mut buf);
+                if buf.len() > MAX_AST_GREP_BYTES {
+                    buf.truncate(MAX_AST_GREP_BYTES);
+                    truncated = true;
+                }
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            }
+            (buf, truncated)
+        })
+    }
+    let stdout_thread = spawn_limited_reader(child.stdout.take());
+    let stderr_thread = spawn_limited_reader(child.stderr.take());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    minus_core::kill_process_tree(&mut child);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     return Err("ast-grep 20 sn zaman aşımına uğradı.".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                minus_core::kill_process_tree(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
                 return Err(format!("sg.exe bekleme hatası: {e}"));
             }
         }
     };
-    let stdout_bytes = stdout_thread.join().unwrap_or_default();
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = stdout_thread.join().unwrap_or_default();
+    let (stderr_bytes, _) = stderr_thread.join().unwrap_or_default();
     if !status.success() && status.code() != Some(1) {
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         let detail = if stderr.is_empty() { "bilinmeyen hata" } else { &stderr };
         return Err(format!("sg.exe hata kodu {:?}: {detail}", status.code()));
     }
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let parsed: Vec<Value> = serde_json::from_str(&stdout).unwrap_or_default();
+    let mut parsed = parse_ast_grep_stdout(&stdout_bytes, stdout_truncated)?;
+    parsed.retain(|m| m.get("file").and_then(|v| v.as_str()).is_some_and(|f| !blocked(Path::new(f))));
     let total = parsed.len();
     let compact: Vec<Value> = parsed
         .into_iter()
@@ -308,6 +458,17 @@ pub fn run_ast_grep(
         "total_matches": total,
         "matches": compact
     }))
+}
+
+fn parse_ast_grep_stdout(stdout_bytes: &[u8], stdout_truncated: bool) -> Result<Vec<Value>, String> {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    if stdout.trim().is_empty() {
+        Ok(Vec::new())
+    } else if stdout_truncated {
+        Err("ast-grep çıktısı 8 MiB güvenlik sınırını aştı; pattern'i daraltın.".into())
+    } else {
+        serde_json::from_str(&stdout).map_err(|e| format!("ast-grep JSON ayrıştırma hatası: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -330,11 +491,31 @@ mod tests {
     fn run_ast_grep_rejects_empty_and_finds_matches() {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let root_dir = crate_dir.join("..").join("..").join("..");
-        assert!(run_ast_grep(&root_dir, "", "rust", None, 5).is_err());
+        assert!(run_ast_grep(&root_dir, "", "rust", &root_dir, 5, &|_| false).is_err());
         let file = crate_dir.join("src").join("project_intel.rs");
-        let res = run_ast_grep(&root_dir, "json!($$$)", "rust", Some(&file), 10).unwrap();
+        let res = run_ast_grep(&root_dir, "json!($$$)", "rust", &file, 10, &|_| false).unwrap();
         assert_eq!(res["ok"], json!(true));
         assert!(res["total_matches"].as_u64().unwrap_or(0) >= 3);
+    }
+
+    #[test]
+    fn run_ast_grep_recovers_from_a_wrong_language_and_hides_blocked_files() {
+        let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("..");
+        let dir = std::env::temp_dir().join(format!("minus_ag_lang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.js"), "const x = JSON.parse(s);\n").unwrap();
+        fs::write(dir.join("gizli.js"), "const y = JSON.parse(t);\n").unwrap();
+        let blocked = |p: &Path| p.ends_with("gizli.js");
+        let run = |lang: &str| run_ast_grep(&root_dir, "JSON.parse($A)", lang, &dir, 10, &blocked).unwrap();
+        for lang in ["js", ""] {
+            assert_eq!(run(lang)["total_matches"], json!(1));
+            assert!(run(lang).get("note").is_none());
+        }
+        let wrong = run("ts");
+        assert_eq!(wrong["total_matches"], json!(1));
+        assert!(wrong["note"].as_str().unwrap().contains("lang='ts'"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -403,6 +584,56 @@ mod tests {
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["total_files_scanned"], json!(1));
         assert_eq!(res["skipped_by_gitignore"], json!(1));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ast_grep_stdout_rejects_malformed_json_and_truncation() {
+        assert!(parse_ast_grep_stdout(b"   \n ", false).unwrap().is_empty());
+        let bad_json = parse_ast_grep_stdout(b"not valid json [", false)
+            .expect_err("Non-empty invalid JSON stdout must return Err, not Ok(0 matches)");
+        assert!(bad_json.contains("JSON ayrıştırma hatası"), "err={bad_json}");
+
+        let trunc_err = parse_ast_grep_stdout(b"[{\"file\":\"a.rs\"}]", true)
+            .expect_err("Truncated >8 MiB stdout must return Err");
+        assert!(trunc_err.contains("8 MiB"), "err={trunc_err}");
+    }
+
+    #[test]
+    fn p04_project_intel_case_insensitive_manifests_truncation_and_sub_gitignore() {
+        let tmp = std::env::temp_dir().join(format!("minus_p04_pi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        // Büyük/küçük harf duyarsız manifest tespiti
+        fs::write(tmp.join("cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(tmp.join("PACKAGE.JSON"), "{}").unwrap();
+        fs::write(tmp.join("Go.Mod"), "module x").unwrap();
+        // Kök .gitignore wildcard glob + alt dizin .gitignore kapsamı
+        fs::write(tmp.join(".gitignore"), "temp_*.log\n").unwrap();
+        fs::write(tmp.join("temp_debug.log"), "skip").unwrap();
+        fs::write(tmp.join("root.secret"), "keep in root").unwrap();
+        fs::write(tmp.join("sub").join(".gitignore"), "*.secret\n").unwrap();
+        fs::write(tmp.join("sub").join("hidden.secret"), "skip in sub").unwrap();
+
+        let res = analyze_project(&tmp);
+        assert_eq!(res["ok"], json!(true));
+        let stack = res["tech_stack"].as_array().unwrap();
+        assert!(stack.iter().any(|v| v == "Rust"), "cargo.toml Rust olarak tanınmalı: {stack:?}");
+        assert!(stack.iter().any(|v| v == "Node.js / JS / TS"), "PACKAGE.JSON Node olarak tanınmalı: {stack:?}");
+        assert!(stack.iter().any(|v| v == "Go"), "Go.Mod Go olarak tanınmalı: {stack:?}");
+        assert_eq!(res["manifests_truncated"], json!(false));
+        assert_eq!(res["skipped_by_gitignore"], json!(2), "temp_debug.log ve sub/hidden.secret atlanmalı");
+
+        // >20 manifest tavanında manifests_truncated = true
+        for i in 0..22 {
+            let d = tmp.join(format!("pkg_{i}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("Cargo.toml"), "[package]").unwrap();
+        }
+        let res2 = analyze_project(&tmp);
+        assert_eq!(res2["manifests"].as_array().unwrap().len(), 20);
+        assert_eq!(res2["manifests_truncated"], json!(true));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

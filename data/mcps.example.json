@@ -1,52 +1,52 @@
 [
   {
     "name": "chrome-devtools",
-    "command": "cmd.exe",
-    "args": "/c npx -y chrome-devtools-mcp@latest",
+    "command": "npx",
+    "args": "-y chrome-devtools-mcp@1.17.0",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "playwright",
-    "command": "cmd.exe",
-    "args": "/c npx -y @playwright/mcp@latest",
+    "command": "npx",
+    "args": "-y @playwright/mcp@0.0.88",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "context7",
-    "command": "cmd.exe",
-    "args": "/c npx -y @upstash/context7-mcp",
+    "command": "npx",
+    "args": "-y @upstash/context7-mcp@4.9.21",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "sequential-thinking",
-    "command": "cmd.exe",
-    "args": "/c npx -y @modelcontextprotocol/server-sequential-thinking",
+    "command": "npx",
+    "args": "-y @modelcontextprotocol/server-sequential-thinking@2.2.2",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "shadcn",
-    "command": "cmd.exe",
-    "args": "/c npx -y shadcn@latest mcp",
+    "command": "npx",
+    "args": "-y shadcn@4.24.1 mcp",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "magicui",
-    "command": "cmd.exe",
-    "args": "/c npx -y @magicuidesign/mcp@latest",
+    "command": "npx",
+    "args": "-y @magicuidesign/mcp@3.1.0",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "docker",
-    "command": "cmd.exe",
-    "args": "/c npx -y @hypnosis/docker-mcp-server",
+    "command": "npx",
+    "args": "-y @hypnosis/docker-mcp-server@2.0.1",
     "url": "",
-    "enable": true
+    "enable": false
   },
   {
     "name": "github",
@@ -57,15 +57,15 @@
   },
   {
     "name": "firecrawl",
-    "command": "cmd.exe",
-    "args": "/c npx -y firecrawl-mcp@latest",
+    "command": "npx",
+    "args": "-y firecrawl-mcp@3.47.0",
     "url": "",
     "enable": false
   },
   {
     "name": "memory-graph",
-    "command": "cmd.exe",
-    "args": "/c npx -y @modelcontextprotocol/server-memory",
+    "command": "npx",
+    "args": "-y @modelcontextprotocol/server-memory@2.2.4",
     "url": "",
     "enable": false
   }

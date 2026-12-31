@@ -140,7 +140,16 @@ fn normalize_terminator_args(tool: &str, args: &Value) -> Value {
 
 fn is_mcp_transport_error(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    low.contains("pipe") || low.contains("kapandı") || low.contains("eof") || low.contains("timeout") || low.contains("closed")
+    low.contains("broken pipe")
+        || low.contains("pipe closed")
+        || low.contains("bağlantı kapandı")
+        || low.contains("oturum kapandı")
+        || low.contains("unexpected eof")
+        || low.contains("connection reset")
+        || low.contains("connection refused")
+        || low.contains("transport closed")
+        || low.contains("channel closed")
+        || low.contains("timed out")
 }
 
 fn is_sensitive_mcp_output_path(path: &std::path::Path) -> bool {
@@ -228,6 +237,9 @@ fn resolve_safe_mcp_output_path(
     Ok(out_path)
 }
 
+const MAX_MCP_IMAGE_B64_BYTES: usize = 28 * 1024 * 1024;
+static MCP_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn save_mcp_image_bytes(
     root: &std::path::Path,
     bytes: &[u8],
@@ -246,7 +258,8 @@ fn save_mcp_image_bytes(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("{file_prefix}_{ts}.{ext}"))?;
+    let seq = MCP_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("{file_prefix}_{ts}_{seq}.{ext}"))?;
     std::fs::write(&out_path, bytes).map_err(|e| format!("Dosya yazılamadı: {e}"))?;
     Ok(out_path)
 }
@@ -266,14 +279,29 @@ fn format_mcp_tool_result(
                     return Some(s.to_string());
                 }
                 if item.get("type").and_then(|t| t.as_str()) == Some("image")
-                    && let Some(b64) = item.get("data").and_then(|d| d.as_str()) {
-                        let mime = item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
-                        if let Ok(bytes) = crate::v4::extras::decode_base64_simple(b64)
-                            && let Ok(saved) = save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix) {
+                    && let Some(b64) = item.get("data").and_then(|d| d.as_str())
+                {
+                    if b64.len() > MAX_MCP_IMAGE_B64_BYTES {
+                        return Some(format!(
+                            "Hata: {img_label} boyutu üst sınırı aşıyor (maksimum 20 MiB)."
+                        ));
+                    }
+                    let mime = item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
+                    match crate::v4::extras::decode_base64_simple(b64) {
+                        Ok(bytes) => match save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix) {
+                            Ok(saved) => {
                                 let ps = saved.display().to_string();
                                 return Some(format!("{img_label} kaydedildi: {ps}\n\n![{img_label}]({ps})"));
                             }
+                            Err(e) => {
+                                return Some(format!("Hata: {img_label} kaydedilemedi: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            return Some(format!("Hata: {img_label} base64 çözülemedi: {e}"));
+                        }
                     }
+                }
                 item.get("type")
                     .and_then(|t| t.as_str())
                     .map(|ty| format!("[{ty} içerik döndü]"))
@@ -304,7 +332,8 @@ pub(crate) fn capture_desktop_screenshot_region_native(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("ekran_{ts}.png"))?;
+    let seq = MCP_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("ekran_{ts}_{seq}.png"))?;
     #[cfg(windows)]
     {
         win_native::capture_screen_region_to_png(&out_path, region)?;
@@ -677,7 +706,10 @@ mod win_native {
         h: u32,
         bgra: &[u8],
     ) -> Result<(), String> {
-        if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        let expected_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4));
+        if w == 0 || h == 0 || expected_len.is_none_or(|n| bgra.len() < n) {
             return Err("Geçersiz ekran görüntüsü boyutu veya piksel tamponu.".to_string());
         }
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -856,10 +888,28 @@ mod win_native {
     }
 }
 
+fn fold_tr_title(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'İ' | 'I' | 'ı' => out.push('i'),
+            '\u{0307}' => {}
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn focus_window_by_title_windows(title_hint: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
-        let ql = title_hint.to_lowercase();
+        let ql = fold_tr_title(title_hint);
         let want_explorer = ql == "explorer"
             || ql == "explorer.exe"
             || ql.contains("dosya gezgini")
@@ -868,7 +918,7 @@ fn focus_window_by_title_windows(title_hint: &str) -> Result<String, String> {
             || ql.contains("gorev cubugu")
             || ql.contains("taskbar");
         for w in win_native::list_visible_windows() {
-            let hit = (!w.title.is_empty() && w.title.to_lowercase().contains(&ql))
+            let hit = (!w.title.is_empty() && fold_tr_title(&w.title).contains(&ql))
                 || (want_explorer && (w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass"))
                 || (want_taskbar && w.class_name == "Shell_TrayWnd");
             if hit {
@@ -881,13 +931,39 @@ fn focus_window_by_title_windows(title_hint: &str) -> Result<String, String> {
     Err(format!("'{title_hint}' başlığıyla eşleşen görünür pencere bulunamadı."))
 }
 
+fn validate_explorer_target_dir(target_dir: Option<&str>) -> Result<String, String> {
+    let Some(raw) = target_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("shell:MyComputerFolder".to_string());
+    };
+    if raw.starts_with('-') || raw.starts_with('/') {
+        return Err("Güvenlik engeli: explorer hedefi bayrak ile başlayamaz.".to_string());
+    }
+    if raw.starts_with(r"\\") {
+        return Err("Güvenlik engeli: UNC ağ yolları engellendi.".to_string());
+    }
+    let low = raw.to_ascii_lowercase();
+    if low.contains("://")
+        || (low.contains(':') && !low.as_bytes().get(1).is_some_and(|&b| b == b':'))
+    {
+        return Err("Güvenlik engeli: URI şemaları explorer hedefi olarak kabul edilmez.".to_string());
+    }
+    let p = std::path::Path::new(raw);
+    let canon = std::fs::canonicalize(p)
+        .map_err(|e| format!("Hedef dizin doğrulanamadı ({raw}): {e}"))?;
+    if !canon.is_dir() {
+        return Err("Hedef yol bir dizin olmalıdır.".to_string());
+    }
+    if is_protected_windows_path(&canon) {
+        return Err("Güvenlik engeli: korumalı Windows sistem dizini açılamaz.".to_string());
+    }
+    let s = canon.to_string_lossy().to_string();
+    Ok(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+}
+
 fn open_explorer_window_windows(target_dir: Option<&str>) -> Result<String, String> {
-    let target = target_dir
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("shell:MyComputerFolder");
+    let target = validate_explorer_target_dir(target_dir)?;
     std::process::Command::new("explorer.exe")
-        .arg(target)
+        .arg(&target)
         .spawn()
         .map_err(|e| format!("Dosya Gezgini açılamadı: {e}"))?;
     #[cfg(windows)]
@@ -1039,6 +1115,16 @@ fn send_global_key_windows(key_expr: &str) -> Result<String, String> {
     }
 }
 
+static TERM_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn shutdown_term_client() {
+    if let Some(lock) = TERM_CLIENT.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 pub(super) fn call_terminator_mcp_persistent(
     root: &std::path::Path,
     tool: &str,
@@ -1146,8 +1232,6 @@ pub(super) fn call_terminator_mcp_persistent(
         }
     }
 
-    static TERM_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
-        std::sync::OnceLock::new();
     let lock = TERM_CLIENT.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
@@ -1463,6 +1547,10 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
                 }
             map.remove("x");
             map.remove("y");
+            if let Some(txt) = map.remove("text")
+                && !map.contains_key("element") {
+                    map.insert("element".to_string(), txt);
+                }
             ("browser_click".to_string(), Value::Object(map))
         }
         "browser_mouse_click_xy" => {
@@ -1499,33 +1587,52 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
     if !text.contains("[Snapshot](") {
         return text.to_string();
     }
+    let canon_out = fs::canonicalize(out_dir).ok();
+    const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024;
     let mut out = String::with_capacity(text.len() + 1024);
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed
             .strip_prefix("- [Snapshot](")
             .or_else(|| trimmed.strip_prefix("[Snapshot]("))
-            && let Some(raw_path) = rest.strip_suffix(')') {
-                let p = std::path::PathBuf::from(raw_path);
-                let resolved = if p.is_file() {
-                    Some(p)
-                } else if let Some(fname) = p.file_name() {
-                    let in_out = out_dir.join(fname);
-                    if in_out.is_file() {
-                        Some(in_out)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(snap_path) = resolved
-                    && let Ok(content) = fs::read_to_string(&snap_path) {
+            && let Some(raw_path) = rest.strip_suffix(')')
+            && let Some(ref canon_dir) = canon_out
+        {
+            let raw_clean = raw_path.trim().replace('\\', "/");
+            // Yalnızca out_dir içindeki tek segmentli, symlink olmayan .yml/.yaml dosyalarına izin ver
+            let is_single_segment = !raw_clean.is_empty()
+                && !raw_clean.contains('/')
+                && !raw_clean.contains("..")
+                && !raw_clean.contains(':');
+            let p = std::path::Path::new(&raw_clean);
+            let ext_ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "yml" | "yaml"))
+                .unwrap_or(false);
+            if is_single_segment
+                && ext_ok
+                && let Some(fname) = p.file_name()
+            {
+                let in_out = out_dir.join(fname);
+                if let Ok(meta) = fs::symlink_metadata(&in_out)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && let Ok(canon_file) = fs::canonicalize(&in_out)
+                    && canon_file.starts_with(canon_dir)
+                    && let Ok(f) = fs::File::open(&canon_file)
+                {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    if f.take(MAX_SNAPSHOT_BYTES).read_to_end(&mut buf).is_ok() {
+                        let content = String::from_utf8_lossy(&buf);
                         out.push_str(&truncate_utf8_chars(&content, 10000));
                         out.push('\n');
                         continue;
                     }
+                }
             }
+        }
         out.push_str(line);
         out.push('\n');
     }
@@ -1617,6 +1724,16 @@ fn spawn_playwright_mcp_client(
         .map_err(|e| format!("Playwright MCP başlatma hatası: {e}"))
 }
 
+static PW_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn shutdown_pw_client() {
+    if let Some(lock) = PW_CLIENT.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 pub(super) fn call_playwright_mcp_persistent(
     supervisor: &Arc<ProcessSupervisor>,
     root: &std::path::Path,
@@ -1624,8 +1741,6 @@ pub(super) fn call_playwright_mcp_persistent(
     tool: &str,
     args: &Value,
 ) -> String {
-    static PW_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
-        std::sync::OnceLock::new();
     let lock = PW_CLIENT.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| {
         let mut g = e.into_inner();
@@ -1715,6 +1830,19 @@ impl ToolExecResult {
         }
     }
 
+    /// Sonucu metninden tahmin etmeden başarılı sayar (`Result` döndüren çağrılar için).
+    pub(super) fn success(txt: String, duration_ms: u64) -> Self {
+        Self {
+            stdout: txt.clone(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            is_error: false,
+            duration_ms,
+            combined: txt,
+            cached: false,
+        }
+    }
+
     pub(super) fn from_cached_text(txt: String, duration_ms: u64) -> Self {
         let mut r = Self::from_text(txt, duration_ms);
         r.cached = true;
@@ -1724,6 +1852,8 @@ impl ToolExecResult {
     pub(super) fn from_text(txt: String, duration_ms: u64) -> Self {
         let trimmed = txt.trim_start();
         let is_err = trimmed.starts_with("Hata:")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("ERROR:")
             || trimmed.starts_with("Okuma hatası")
             || trimmed.starts_with("Yazma hatası")
             || trimmed.starts_with("Güvenlik engeli")
@@ -1732,6 +1862,17 @@ impl ToolExecResult {
             || trimmed.starts_with("Unity MCP hatası")
             || trimmed.starts_with("Playwright aracı hatası")
             || trimmed.starts_with("Playwright MCP başlatma hatası")
+            || trimmed.starts_with("Terminator hatası")
+            || trimmed.starts_with("Terminator MCP hatası")
+            || trimmed.starts_with("Sculta hatası")
+            || trimmed.starts_with("AST hatası")
+            || trimmed.starts_with("Beceri hatası")
+            || trimmed.starts_with("Beceri yazma hatası")
+            || trimmed.starts_with("Dizin okuma hatası")
+            || trimmed.starts_with("Düzenleme hatası")
+            || trimmed.starts_with("Tarayıcı açma hatası")
+            || trimmed.starts_with("RAG hatası")
+            || trimmed.starts_with("Araç hatası")
             || trimmed.starts_with("Çalıştırma hatası");
         Self {
             stdout: if is_err { String::new() } else { txt.clone() },
@@ -1848,7 +1989,7 @@ mod desktop_bridge_tests {
         let _ = fs::create_dir_all(&tmp_dir);
         let yml = tmp_dir.join("page-test.yml");
         let _ = fs::write(&yml, "- button \"Gonder\" [ref=e7]\n");
-        let raw = "### Snapshot r1\n- [Snapshot](..\\page-test.yml)".to_string();
+        let raw = "### Snapshot r1\n- [Snapshot](page-test.yml)".to_string();
         let exp = expand_playwright_snapshot_links(&raw, &tmp_dir);
         let _ = fs::remove_dir_all(&tmp_dir);
         assert!(exp.contains("[ref=e7]"), "expanded: {exp}");
@@ -2022,6 +2163,60 @@ mod desktop_bridge_tests {
 
         // 128 MiB sınırı aşan sahte dev sanal ekran reddedilmeli
         assert!(win_native::compute_clamped_capture_region(0, 0, 20000, 20000, None).is_err());
+    }
+
+    #[test]
+    fn expand_playwright_snapshot_links_blocks_arbitrary_local_file_read() {
+        let base = std::env::temp_dir().join(format!("minus_pw_snap_p0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out_dir = base.join("snaps");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret_file = outside.join("secret.yml");
+        std::fs::write(&secret_file, "TOP_SECRET_VALUE: do_not_leak").unwrap();
+        let valid_snap = out_dir.join("page.yml");
+        std::fs::write(&valid_snap, "- button \"OK\" [ref=e1]").unwrap();
+
+        let abs_input = format!("- [Snapshot]({})", secret_file.display());
+        let abs_out = expand_playwright_snapshot_links(&abs_input, &out_dir);
+        assert!(!abs_out.contains("TOP_SECRET_VALUE"), "Mutlak dış dosya okunmamalı: {abs_out}");
+
+        let trav_input = "- [Snapshot](../outside/secret.yml)";
+        let trav_out = expand_playwright_snapshot_links(trav_input, &out_dir);
+        assert!(!trav_out.contains("TOP_SECRET_VALUE"), "Traversal dış dosya okunmamalı: {trav_out}");
+
+        let ok_out = expand_playwright_snapshot_links("- [Snapshot](page.yml)", &out_dir);
+        assert!(ok_out.contains("[ref=e1]"), "Geçerli snap dosyası genişletilmeli: {ok_out}");
+
+        // NTFS ADS, yanlış uzantı ve dizin reddi
+        std::fs::write(out_dir.join("secret.txt"), "PLAIN_SECRET").unwrap();
+        let _ = std::fs::create_dir_all(out_dir.join("dir.yml"));
+        assert!(!expand_playwright_snapshot_links("- [Snapshot](page.yml:ads)", &out_dir).contains("[ref=e1]"));
+        assert!(!expand_playwright_snapshot_links("- [Snapshot](secret.txt)", &out_dir).contains("PLAIN_SECRET"));
+        assert!(expand_playwright_snapshot_links("- [Snapshot](dir.yml)", &out_dir).contains("[Snapshot](dir.yml)"));
+
+        // 256 KiB üstü büyük snapshot dosyası sınırlanmalı (bellek/bağlam şişmesi önlemi)
+        let big = format!("- button \"START\" [ref=e0]\n{}", "X".repeat(300 * 1024));
+        std::fs::write(out_dir.join("big.yml"), big).unwrap();
+        let big_out = expand_playwright_snapshot_links("- [Snapshot](big.yml)", &out_dir);
+        assert!(big_out.contains("START"));
+        assert!(big_out.len() < 20_000, "Büyük snapshot kesilmeli, len={}", big_out.len());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_explorer_target_dir_blocks_flags_unc_uris_and_protected_paths() {
+        use super::validate_explorer_target_dir;
+        assert_eq!(validate_explorer_target_dir(None).unwrap(), "shell:MyComputerFolder");
+        assert!(validate_explorer_target_dir(Some("/select,C:\\Windows")).is_err());
+        assert!(validate_explorer_target_dir(Some("-flag")).is_err());
+        assert!(validate_explorer_target_dir(Some(r"\\evil-server\share")).is_err());
+        assert!(validate_explorer_target_dir(Some("ms-msdt:id")).is_err());
+        assert!(validate_explorer_target_dir(Some("http://127.0.0.1:8765")).is_err());
+        assert!(validate_explorer_target_dir(Some(r"C:\Windows\System32")).is_err());
     }
 }
 

@@ -30,7 +30,7 @@ Amac: her seferinde ayni, temiz ve tutarli sonuc. Rastgele paket secme; asagidak
 | Fotograf | yer tutucu (gri blok veya gradyan); gercek foto/video gerekirse `gorsel-bulma` becerisi (Pixabay, telifsiz, indirip yerel kullan) |
 
 ## 3. Bilesenleri shadcn ile Ekle
-- Proje kokunde `components.json` yoksa once: `npx shadcn@latest init`. `components.json` olmadan shadcn MCP hata verir.
+- Proje kokunde `components.json` yoksa once: `npx shadcn@4.24.1 init`. `components.json` olmadan shadcn MCP hata verir.
 - Bilesen lazimsa uydurma: `shadcn` MCP ile `search_items_in_registries`, `get_item_examples_from_registries`, `get_add_command_for_items` kullan.
 - Dashboard icin sifirdan cizme: once `dashboard-01` gibi hazir blogu ara, uzerinde degistir.
 - Bir kutuphanenin API'sinden emin degilsen (Next.js, Tailwind, Recharts) `context7` MCP ile `resolve-library-id` + `query-docs` cagir.
@@ -49,7 +49,7 @@ Amac: her seferinde ayni, temiz ve tutarli sonuc. Rastgele paket secme; asagidak
 2. `playwright` MCP ile `browser_navigate` ac. `browser_resize` ile 375x812, 768x1024 ve 1280x800 boyutlarinda `browser_take_screenshot` al ve kontrol et; tasma, ust uste binen oge, kirik hizalama ara.
 3. Koyu tema varsa `browser_emulate_media` (colorScheme dark) ile bir kez daha bak.
 4. Menu, buton, kart gibi etkilesimli ogelerde `browser_hover` ve `browser_click` dene.
-5. `browser_console_messages` ile konsol hatasi/uyarisi kontrol et; gerekirse `chrome-devtools` MCP uzerinden `lighthouse_audit` veya `tools/cdp/fps-olcu.mjs` ile performans olc.
+5. `browser_console_messages` ile konsol hatasi/uyarisi kontrol et; gerekirse `chrome-devtools` MCP uzerinden `lighthouse_audit` ile performans olc.
 6. Buldugun sorunu duzelt, ilgili boyutu yeniden kontrol et ve gelistirme sunucusunu kapat.
 
 ## 6. Raporla

@@ -126,6 +126,172 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
     }
 }
 
+pub(super) fn persist_turn_user_message(
+    session_db: &std::path::Path,
+    sid: &str,
+    user_text: &str,
+    llm_user_text: &str,
+) -> bool {
+    match with_db_write(session_db, |conn| {
+        let tx = conn.transaction()?;
+        let title_snippet: String = user_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(64)
+            .collect();
+        tx.execute(
+            "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, '')",
+            params![sid, title_snippet],
+        )?;
+        if !title_snippet.is_empty() {
+            tx.execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2 AND (title IS NULL OR TRIM(title) = '')",
+                params![title_snippet, sid],
+            )?;
+        }
+        let next_pos: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let user_msg = if !llm_user_text.is_empty() && llm_user_text != user_text {
+            json!({ "role": "user", "content": user_text, "llm_content": llm_user_text })
+        } else {
+            json!({ "role": "user", "content": user_text })
+        };
+        tx.execute(
+            "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', '', ?3, '', '', '')",
+            params![sid, next_pos, user_msg.to_string()],
+        )?;
+        tx.commit()
+    }) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[minus] persist_turn_user_message hatası (sid={sid}): {e}");
+            false
+        }
+    }
+}
+
+pub(super) fn append_turn_tool_items(
+    session_db: &std::path::Path,
+    sid: &str,
+    agent_name: &str,
+    model: &str,
+    items: &[Value],
+) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    match with_db_write(session_db, |conn| {
+        let tx = conn.transaction()?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(1) FROM sessions WHERE id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Ok(());
+        }
+        let first_pos: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        for (pos, th) in (first_pos..).zip(items) {
+            tx.execute(
+                "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, '', ?5, '')",
+                params![sid, pos, agent_name, th.to_string(), model],
+            )?;
+        }
+        tx.commit()
+    }) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[minus] append_turn_tool_items hatası (sid={sid}): {e}");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_turn_assistant_message(
+    session_db: &std::path::Path,
+    sid: &str,
+    agent_name: &str,
+    model: &str,
+    assistant_text: &str,
+    reasoning_text: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> bool {
+    match with_db_write(session_db, |conn| {
+        let tx = conn.transaction()?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(1) FROM sessions WHERE id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Ok(());
+        }
+        let next_pos: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let assistant_msg = if reasoning_text.is_empty() {
+            json!({ "role": "assistant", "content": assistant_text })
+        } else {
+            json!({
+                "role": "assistant",
+                "content": assistant_text,
+                "reasoning_content": reasoning_text
+            })
+        };
+        let usage_json = json!({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "context_length": input_tokens + output_tokens,
+            "updated_at_ms": now_ms()
+        });
+        tx.execute(
+            "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', ?3, ?4, '', ?5, ?6)",
+            params![
+                sid,
+                next_pos,
+                agent_name,
+                assistant_msg.to_string(),
+                model,
+                usage_json.to_string()
+            ],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET input_tokens = COALESCE(input_tokens, 0) + ?1, output_tokens = COALESCE(output_tokens, 0) + ?2 WHERE id = ?3",
+            params![input_tokens, output_tokens, sid],
+        )?;
+        tx.commit()
+    }) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[minus] finalize_turn_assistant_message hatası (sid={sid}): {e}");
+            false
+        }
+    }
+}
+
 pub(super) fn extract_message_content_text(v: &Value) -> String {
     if let Some(s) = v.get("content").and_then(|x| x.as_str())
         && !s.is_empty() {
@@ -169,7 +335,8 @@ pub(super) fn load_recent_session_messages(
     };
     for (pos, raw_opt) in rows.flatten() {
         if let Some(row) = raw_opt
-            && let Ok(v) = serde_json::from_str::<Value>(&row) {
+            && let Ok(mut v) = serde_json::from_str::<Value>(&row) {
+                minus_tools::legacy::upgrade_stored_message(&mut v);
                 raw_msgs.push((pos, v));
             }
     }
@@ -226,22 +393,31 @@ pub(super) fn load_recent_session_messages(
             "assistant" => {
                 flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
                 let content = extract_message_content_text(&v);
-                let tool_calls = v
+                let valid_tcs: Vec<Value> = v
                     .get("tool_calls")
                     .and_then(|x| x.as_array())
-                    .filter(|arr| !arr.is_empty());
-                if let Some(tcs) = tool_calls {
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|tc| {
+                                tc.get("id")
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|id| !id.trim().is_empty())
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !valid_tcs.is_empty() {
                     active_tc_start_idx = Some(out.len());
-                    for tc in tcs {
-                        if let Some(id) = tc.get("id").and_then(|x| x.as_str())
-                            && !id.is_empty() {
-                                expected_tool_ids.insert(id.to_string());
-                            }
+                    for tc in &valid_tcs {
+                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                            expected_tool_ids.insert(id.to_string());
+                        }
                     }
                     out.push(json!({
                         "role": "assistant",
                         "content": if content.is_empty() { Value::Null } else { json!(content) },
-                        "tool_calls": tcs
+                        "tool_calls": valid_tcs
                     }));
                 } else if !content.is_empty() {
                     out.push(json!({ "role": "assistant", "content": content }));
@@ -257,11 +433,15 @@ pub(super) fn load_recent_session_messages(
                         .get("content")
                         .cloned()
                         .unwrap_or_else(|| json!(""));
-                    out.push(json!({
+                    let mut tool_msg = json!({
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": content
-                    }));
+                    });
+                    if let Some(name) = v.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        tool_msg["name"] = json!(name);
+                    }
+                    out.push(tool_msg);
                     if expected_tool_ids.is_empty() {
                         active_tc_start_idx = None;
                     }
@@ -330,14 +510,14 @@ pub(super) fn load_recent_session_messages(
 }
 
 pub(super) fn builtin_agent_tools_schema() -> Value {
-    // KV-Cache-Safe Fixed Core Tool Schema (20 core + 1 call_expert_tool gateway):
+    // KV-Cache-Safe Fixed Core Tool Schema (21 core + 1 call_expert_tool gateway):
     // Remains 100% byte-identical across turns; expert tools run via gateway without schema bloat.
     json!([
         {
             "type": "function",
             "function": {
                 "name": "powershell",
-                "description": "Runs a Windows PowerShell 5.1 command. Commands exceeding 60 seconds are automatically promoted to a background job (job_id) without cancellation and report results on completion.",
+                "description": "Runs a PowerShell command for shell work: builds, tests, git, package managers, system commands. Not for reading, searching, listing or editing files; use read_file, search_files, find_files, list_directory, edit_file, write_file. The real exit code is reported. Commands longer than 60 s become a background job automatically and you are notified when they finish.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -368,7 +548,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "view_background_job",
-                "description": "Reads status (running/done/failed/killed), exit code, and live output of a background job.",
+                "description": "Reads status, exit code and output of a background job. Do not poll: you are notified when a job finishes.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -409,7 +589,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Reads a text file. Use start_line and end_line for large files.",
+                "description": "Reads a text file or PDF. Long files are returned in pages ending with the start_line to continue from. Read whole files instead of many small ranges, and read several files in parallel in one turn.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -425,7 +605,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Applies an exact-match surgical edit to an existing file (with automatic zstd undo backup).",
+                "description": "Replaces old_text with new_text in an existing file and returns the diff, so re-reading afterwards is unnecessary. old_text must be unique in the file unless replace_all is true.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -442,7 +622,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Creates a new file or overwrites an existing file.",
+                "description": "Creates a new file or overwrites an existing file. A note the user wants kept in Minus is not a file: use note_write via call_expert_tool.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -457,13 +637,17 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "Performs a fast pure-Rust text search across the workspace.",
+                "description": "Searches file contents with the ripgrep engine (case-insensitive, respects .gitignore). Results are grouped by file with line numbers. path may be a directory or a single file, including PDF.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string" },
-                        "path": { "type": "string" },
-                        "ext": { "type": "string" },
+                        "query": { "type": "string", "description": "Text or regex pattern (supports '|' alternation, .*, \\d, \\w, \\s, [], ^, $, \\b)" },
+                        "path": { "type": "string", "description": "Directory or single file path (including .pdf)" },
+                        "ext": { "type": "string", "description": "Only this extension, e.g. rs" },
+                        "glob": { "type": "string", "description": "Only matching files, e.g. src/**/*.tsx" },
+                        "files_only": { "type": "boolean", "description": "Return only file paths" },
+                        "regex": { "type": "boolean", "description": "Force regex mode (true) or literal mode (false). Auto-detected if omitted." },
+                        "context_lines": { "type": "integer", "description": "Optional number of context lines (0-10) before and after each match." },
                         "max_results": { "type": "integer" }
                     },
                     "required": ["query"]
@@ -473,8 +657,24 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "find_files",
+                "description": "Finds files and folders by name or glob anywhere under path, newest first. Use this instead of listing directories one by one.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Name part or glob, e.g. config, *.rs, src/**/*.tsx" },
+                        "path": { "type": "string" },
+                        "max_results": { "type": "integer" }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "list_directory",
-                "description": "Lists the contents of a directory.",
+                "description": "Lists one directory. To locate files by name use find_files.",
                 "parameters": {
                     "type": "object",
                     "properties": { "path": { "type": "string" } },
@@ -585,7 +785,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "find_tool",
-                "description": "Searches the tool index for specialized tools and schemas.",
+                "description": "Finds expert and MCP tools for a task and returns ready-to-use call_expert_tool calls with their parameters.",
                 "parameters": {
                     "type": "object",
                     "properties": { "query": { "type": "string" } },
@@ -632,11 +832,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "call_expert_tool",
-                "description": "Invokes specialized tools without bloating the core schema: analyze_project, ast_search, create_skill, call_sculta, unity_tools, call_unity, list_mcp, call_mcp, memory_update, memory_graph_add, memory_graph_query, memory_status, notes_list, note_read, note_write, note_search, list_sessions, read_session, session_search, directory_tree, rag_ingest, spawn_subagent, open_browser, load_tool, search_skills.",
+                "description": tool_catalog::gateway_description(),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "description": "Specialized tool name to invoke" },
+                        "server": { "type": "string", "description": "MCP server name; omit for expert tools" },
+                        "tool": { "type": "string", "description": "Tool name on that server, or expert tool name" },
                         "args": { "type": "object", "description": "Tool arguments" }
                     },
                     "required": ["tool"]

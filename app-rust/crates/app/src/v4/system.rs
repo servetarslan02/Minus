@@ -28,8 +28,13 @@ pub fn global_self_kill_guard() -> &'static Mutex<SelfKillGuard> {
 }
 
 pub async fn api_tool_tasks_cancel(AxumPath(id): AxumPath<String>) -> Json<Value> {
-    let cancelled = global_tool_tasks().cancel(&id);
-    Json(json!({ "ok": true, "id": id, "cancelled": cancelled }))
+    let stopped_bg = crate::server::bg_jobs::stop_bg_job_by_id(&id);
+    let cancelled_task = if stopped_bg {
+        true
+    } else {
+        global_tool_tasks().cancel(&id)
+    };
+    Json(json!({ "ok": true, "id": id, "cancelled": cancelled_task, "stopped_bg_job": stopped_bg }))
 }
 
 pub fn global_file_history() -> &'static Arc<FileHistory> {
@@ -79,8 +84,30 @@ pub async fn api_file_history_undo(
     if crate::server::is_protected_windows_path(&pb) {
         return Json(json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: korumalı sistem veya sır yolu." }));
     }
+    let root = state.paths.root.clone();
     let res = tokio::task::spawn_blocking(move || {
-        match global_file_history().undo_last_edit(&pb) {
+        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+            return json!({ "ok": false, "restored": false, "error": "Çalışma alanı kökü çözülemedi." });
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&pb)
+            && meta.file_type().is_symlink()
+        {
+            return json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: sembolik bağ (symlink) geri yüklenemez." });
+        }
+        let canon_target = if pb.exists() {
+            std::fs::canonicalize(&pb).ok()
+        } else {
+            pb.parent().and_then(|p| std::fs::canonicalize(p).ok()).map(|cp| {
+                cp.join(pb.file_name().unwrap_or_default())
+            })
+        };
+        let Some(canon_pb) = canon_target else {
+            return json!({ "ok": false, "restored": false, "error": "Yol doğrulanamadı." });
+        };
+        if !canon_pb.starts_with(&canon_root) || crate::server::is_protected_windows_path(&canon_pb) {
+            return json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki dosyalar geri yüklenebilir." });
+        }
+        match global_file_history().undo_last_edit(&canon_pb) {
             Ok(true) => json!({ "ok": true, "restored": true, "path": path_str }),
             Ok(false) => json!({ "ok": false, "restored": false, "error": "Geri alınacak kayıt bulunamadı." }),
             Err(e) => json!({ "ok": false, "error": e }),
@@ -91,7 +118,16 @@ pub async fn api_file_history_undo(
     Json(res)
 }
 
+const MAX_FS_WALK_DEPTH: usize = 64;
+
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> usize {
+    copy_dir_recursive_inner(src, dst, 0)
+}
+
+fn copy_dir_recursive_inner(src: &std::path::Path, dst: &std::path::Path, depth: usize) -> usize {
+    if depth > MAX_FS_WALK_DEPTH {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(src) else { return 0 };
     let _ = std::fs::create_dir_all(dst);
     let mut count = 0usize;
@@ -103,7 +139,7 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> usize {
         }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
-            count += copy_dir_recursive(&p, &target);
+            count += copy_dir_recursive_inner(&p, &target, depth + 1);
         } else if meta.is_file() && std::fs::copy(&p, &target).is_ok() {
             count += 1;
         }
@@ -120,7 +156,52 @@ fn compress_file_zstd(src: &std::path::Path, dst_zst: &std::path::Path) -> Resul
         .map_err(|e| e.to_string())
 }
 
+/// Log dosyasını önce aynı dizinde geçici bir ada atomik olarak yeniden adlandırır,
+/// ardından zstd ile arşivleyip geçici dosyayı siler; böylece sıkıştırma sırasında
+/// eşzamanlı eklenen yeni satırların kesilip kaybedilmesi önlenir.
+fn rotate_and_compress_log(
+    log_path: &std::path::Path,
+    arsiv_dir: &std::path::Path,
+    name: &str,
+) -> bool {
+    let ts = minus_core::now_ms();
+    let Some(parent) = log_path.parent() else {
+        return false;
+    };
+    let staging = parent.join(format!("{name}.rotating.{ts}"));
+    if std::fs::rename(log_path, &staging).is_err() {
+        return false;
+    }
+    if std::fs::create_dir_all(arsiv_dir).is_err() {
+        if !log_path.exists() {
+            let _ = std::fs::rename(&staging, log_path);
+        }
+        return false;
+    }
+    let dst = arsiv_dir.join(format!("{name}-{ts}.zst"));
+    match compress_file_zstd(&staging, &dst) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&staging);
+            true
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&dst);
+            if !log_path.exists() {
+                let _ = std::fs::rename(&staging, log_path);
+            }
+            false
+        }
+    }
+}
+
 fn dir_size_bytes(dir: &std::path::Path) -> u64 {
+    dir_size_bytes_inner(dir, 0)
+}
+
+fn dir_size_bytes_inner(dir: &std::path::Path, depth: usize) -> u64 {
+    if depth > MAX_FS_WALK_DEPTH {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut total = 0u64;
     for e in entries.flatten() {
@@ -130,7 +211,7 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
             continue;
         }
         if m.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&p));
+            total = total.saturating_add(dir_size_bytes_inner(&p, depth + 1));
         } else if m.is_file() {
             total = total.saturating_add(m.len());
         }
@@ -139,6 +220,17 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
 }
 
 fn remove_old_files(dir: &std::path::Path, max_age: std::time::Duration) -> usize {
+    remove_old_files_inner(dir, max_age, 0)
+}
+
+fn remove_old_files_inner(
+    dir: &std::path::Path,
+    max_age: std::time::Duration,
+    depth: usize,
+) -> usize {
+    if depth > MAX_FS_WALK_DEPTH {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut removed = 0usize;
     let now = std::time::SystemTime::now();
@@ -149,7 +241,7 @@ fn remove_old_files(dir: &std::path::Path, max_age: std::time::Duration) -> usiz
             continue;
         }
         if m.is_dir() {
-            removed += remove_old_files(&p, max_age);
+            removed += remove_old_files_inner(&p, max_age, depth + 1);
             if std::fs::read_dir(&p).map(|mut it| it.next().is_none()).unwrap_or(false) {
                 let _ = std::fs::remove_dir(&p);
             }
@@ -261,13 +353,8 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
                 continue;
             }
             let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-            if sz > 10 * 1024 * 1024 {
-                let _ = std::fs::create_dir_all(&arsiv_dir);
-                let dst = arsiv_dir.join(format!("{name}-{}.zst", minus_core::now_ms()));
-                if compress_file_zstd(&p, &dst).is_ok() {
-                    let _ = std::fs::File::create(&p);
-                    logs_archived += 1;
-                }
+            if sz > 10 * 1024 * 1024 && rotate_and_compress_log(&p, &arsiv_dir, &name) {
+                logs_archived += 1;
             }
         }
     }
@@ -338,6 +425,10 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
     {
         eprintln!("[minus] bakım chat_generation_runs temizleme hatası: {e}");
     }
+    let memories_merged = minus_memory::consolidate_memories(&paths.memory_db)
+        .ok()
+        .and_then(|v| v.get("merged").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
     let _yedek_pruned = rotate_backup_dirs(&paths.data_dir.join("yedekler"), 4)
         + rotate_backup_dirs(&paths.root.join("yedekler"), 4);
     for db in [&paths.session_db, &paths.memory_db, &rag_db, &profile_stats_db, &gen_runs_db] {
@@ -358,6 +449,7 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
         "tool_cache_pruned": tool_cache_pruned,
         "cdp_cache_mb_freed": (cdp_cache_mb_freed * 10.0).round() / 10.0,
         "logs_archived": logs_archived,
+        "memories_merged": memories_merged,
         "wal_checkpointed": wal_checkpointed,
         "temp_dir": minus_core::jarvis_temp_dir().to_string_lossy()
     })
@@ -381,19 +473,51 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
             return json!({ "ok": false, "error": e.to_string() });
         }
         let rag_db = paths.data_dir.join("veri").join("rag.db");
-        for db in [&paths.memory_db, &paths.session_db, &rag_db] {
-            if db.is_file() {
-                let _ = minus_memory::with_db_write(db, |conn| {
-                    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                });
-            }
-        }
+        let tool_cache_db = {
+            let p1 = paths.data_dir.join("veri").join("tool-onbellek.db");
+            if p1.is_file() { p1 } else { paths.root.join("veri").join("tool-onbellek.db") }
+        };
+        let mcp_db = paths.data_dir.join("mcp_servers.db");
+
         let mut files_copied = 0usize;
         let mut total_bytes = 0u64;
-        let single_files: Vec<(&str, PathBuf)> = vec![
+
+        let persistent_dbs: Vec<(&str, PathBuf)> = vec![
             ("minus-memory.db", paths.memory_db.clone()),
             ("web-session.db", paths.session_db.clone()),
             ("rag.db", rag_db),
+            ("arac-index.db", paths.arac_index_db.clone()),
+            ("tool-onbellek.db", tool_cache_db),
+            ("mcp_servers.db", mcp_db),
+        ];
+        for (name, db_path) in persistent_dbs {
+            if !db_path.is_file() {
+                continue;
+            }
+            let tmp_vacuum = backup_dir.join(format!("{name}.vacuum.tmp"));
+            let _ = std::fs::remove_file(&tmp_vacuum);
+            let vacuum_sql = format!(
+                "VACUUM INTO '{}';",
+                tmp_vacuum.to_string_lossy().replace('\'', "''")
+            );
+            let vacuum_ok = minus_memory::with_db_write(&db_path, |conn| {
+                conn.execute_batch(&vacuum_sql)
+            })
+            .is_ok();
+            let src_for_zst = if vacuum_ok && tmp_vacuum.is_file() {
+                &tmp_vacuum
+            } else {
+                &db_path
+            };
+            let dst_zst = backup_dir.join(format!("{name}.zst"));
+            if let Ok(sz) = compress_file_zstd(src_for_zst, &dst_zst) {
+                files_copied += 1;
+                total_bytes = total_bytes.saturating_add(sz);
+            }
+            let _ = std::fs::remove_file(&tmp_vacuum);
+        }
+
+        let single_files: Vec<(&str, PathBuf)> = vec![
             ("kurallar.md", paths.kurallar_md.clone()),
             ("modeller.ini", paths.modeller_ini.clone()),
             ("qwen4.yaml", paths.qwen_yaml.clone()),
@@ -408,32 +532,29 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
                 }
             }
         }
-        // embed-config.json yedeklenirken API anahtarını redakte et (sır sızıntısını önle)
+        // embed-config.json yedeklenirken API anahtarını redakte et; bozuk JSON varsa ham sırrı asla yedekleme (fail-closed)
         let embed_cfg_path = paths.data_dir.join("embed-config.json");
         if embed_cfg_path.is_file()
             && let Ok(raw) = std::fs::read_to_string(&embed_cfg_path)
+            && let Ok(mut v) = serde_json::from_str::<Value>(&raw)
         {
-            let sanitized = match serde_json::from_str::<Value>(&raw) {
-                Ok(mut v) => {
-                    if let Some(obj) = v.as_object_mut() {
-                        for k in ["api_key", "cf_api_token", "token", "secret"] {
-                            if obj.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
-                                obj.insert(k.to_string(), Value::String("[REDACTED]".to_string()));
-                            }
-                        }
+            if let Some(obj) = v.as_object_mut() {
+                for k in ["api_key", "cf_api_token", "token", "secret"] {
+                    if obj.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
+                        obj.insert(k.to_string(), Value::String("[REDACTED]".to_string()));
                     }
-                    serde_json::to_string_pretty(&v).unwrap_or(raw)
                 }
-                Err(_) => raw,
-            };
-            let tmp_embed = backup_dir.join("embed-config.sanitized.json");
-            if std::fs::write(&tmp_embed, sanitized).is_ok() {
-                let dst_zst = backup_dir.join("embed-config.json.zst");
-                if let Ok(sz) = compress_file_zstd(&tmp_embed, &dst_zst) {
-                    files_copied += 1;
-                    total_bytes = total_bytes.saturating_add(sz);
+            }
+            if let Ok(sanitized) = serde_json::to_string_pretty(&v) {
+                let tmp_embed = backup_dir.join("embed-config.sanitized.json");
+                if std::fs::write(&tmp_embed, sanitized).is_ok() {
+                    let dst_zst = backup_dir.join("embed-config.json.zst");
+                    if let Ok(sz) = compress_file_zstd(&tmp_embed, &dst_zst) {
+                        files_copied += 1;
+                        total_bytes = total_bytes.saturating_add(sz);
+                    }
+                    let _ = std::fs::remove_file(&tmp_embed);
                 }
-                let _ = std::fs::remove_file(&tmp_embed);
             }
         }
         files_copied += copy_dir_recursive(&paths.skills_dir, &backup_dir.join("beceriler"));
@@ -512,7 +633,8 @@ pub async fn api_scheduled_tasks_delete(
 ) -> Json<Value> {
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
     match store.delete(id) {
-        Ok(()) => Json(json!({ "ok": true })),
+        Ok(true) => Json(json!({ "ok": true })),
+        Ok(false) => Json(json!({ "ok": false, "error": "Görev bulunamadı." })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
@@ -525,13 +647,19 @@ pub async fn api_scheduled_tasks_toggle(
     let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
     match store.set_enabled(id, enabled) {
-        Ok(()) => Json(json!({ "ok": true, "id": id, "enabled": enabled })),
+        Ok(true) => Json(json!({ "ok": true, "id": id, "enabled": enabled })),
+        Ok(false) => Json(json!({ "ok": false, "error": "Görev bulunamadı." })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
 
 pub async fn api_tool_tasks_list() -> Json<Value> {
-    Json(json!({ "ok": true, "tasks": global_tool_tasks().list() }))
+    let bg_jobs = crate::server::bg_jobs::list_bg_jobs_for_ui();
+    Json(json!({
+        "ok": true,
+        "tasks": global_tool_tasks().list(),
+        "bg_jobs": bg_jobs
+    }))
 }
 
 pub async fn api_audio_control(
@@ -597,6 +725,63 @@ pub async fn api_audio_control(
             Json(json!({ "ok": true, "stopped": stopped }))
         }
         _ => Json(json!({ "ok": false, "error": "Bilinmeyen ses servisi/aksiyonu" })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_walk_helpers_stop_at_max_depth() {
+        let tmp = std::env::temp_dir().join(format!("minus_sys_depth_{}", minus_core::now_ms()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let sample = tmp.join("a.txt");
+        std::fs::write(&sample, b"hello").unwrap();
+
+        assert_eq!(dir_size_bytes_inner(&tmp, MAX_FS_WALK_DEPTH + 1), 0);
+        assert_eq!(dir_size_bytes_inner(&tmp, MAX_FS_WALK_DEPTH), 5);
+
+        let dst = std::env::temp_dir().join(format!("minus_sys_dst_{}", minus_core::now_ms()));
+        assert_eq!(copy_dir_recursive_inner(&tmp, &dst, MAX_FS_WALK_DEPTH + 1), 0);
+        assert!(!dst.exists());
+
+        assert_eq!(
+            remove_old_files_inner(&tmp, std::time::Duration::from_secs(0), MAX_FS_WALK_DEPTH + 1),
+            0
+        );
+        assert!(sample.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn rotate_and_compress_log_renames_before_compression() {
+        let root = std::env::temp_dir().join(format!("minus_sys_rot_{}", minus_core::now_ms()));
+        let arsiv = root.join("arsiv");
+        std::fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("app.log");
+        std::fs::write(&log_path, b"line1\nline2\n").unwrap();
+
+        assert!(rotate_and_compress_log(&log_path, &arsiv, "app.log"));
+        assert!(!log_path.exists());
+
+        let zsts: Vec<_> = std::fs::read_dir(&arsiv)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".zst"))
+            .collect();
+        assert_eq!(zsts.len(), 1);
+
+        let leftover_staging: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".rotating."))
+            .collect();
+        assert!(leftover_staging.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -1,3 +1,4 @@
+import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
@@ -35,20 +36,41 @@ export default function NotesTab({
   const [noteQ, setNoteQ] = useState("");
   const [todoFilter, setTodoFilter] = useState("all");
   const [copiedNote, setCopiedNote] = useState(false);
+  const [savedSnapshot, setSavedSnapshot] = useState({ name: "", content: "" });
+  const pendingLoadRef = useRef(false);
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
+
+  useEffect(() => {
+    if (pendingLoadRef.current) {
+      pendingLoadRef.current = false;
+      setSavedSnapshot({ name: noteName, content: noteContent });
+    }
+  }, [noteName, noteContent]);
+
+  const isDirty = Boolean(
+    (noteName?.trim() || noteContent?.trim()) &&
+      (noteName !== savedSnapshot.name || noteContent !== savedSnapshot.content)
+  );
+
+  const handleSave = async () => {
+    await saveNote?.();
+    setSavedSnapshot({ name: noteName, content: noteContent });
+  };
 
   useEffect(() => {
     const onKey = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         if (!noteName?.trim() || isBusy("saveNote")) return;
         e.preventDefault();
-        saveNote?.();
+        Promise.resolve(saveNote?.()).then(() => {
+          setSavedSnapshot({ name: noteName, content: noteContent });
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [noteName, isBusy, saveNote]);
+  }, [noteName, noteContent, isBusy, saveNote]);
 
   const filteredNotes = useMemo(() => {
     const q = noteQ.trim().toLowerCase();
@@ -136,9 +158,19 @@ export default function NotesTab({
               size="sm"
               variant="secondary"
               className="!h-8 !rounded-xl"
-              onClick={() => {
+              onClick={async () => {
+                if (isDirty) {
+                  const ok = await confirmAction({
+                    title: "Yeni Not",
+                    description: "Kaydedilmemiş değişiklikler kaybolacak. Yeni not açılsın mı?",
+                    confirmText: "Devam Et",
+                    tone: "danger",
+                  });
+                  if (!ok) return;
+                }
                 setNoteName("yeni-not.md");
                 setNoteContent("");
+                setSavedSnapshot({ name: "yeni-not.md", content: "" });
               }}
             >
               <Plus className="w-3.5 h-3.5" />
@@ -176,7 +208,19 @@ export default function NotesTab({
                       )}
                       <button
                         type="button"
-                        onClick={() => openNote(name)}
+                        onClick={async () => {
+                          if (isDirty && name !== noteName) {
+                            const ok = await confirmAction({
+                              title: "Not Değiştir",
+                              description: "Kaydedilmemiş değişiklikler kaybolacak. Başka nota geçilsin mi?",
+                              confirmText: "Geçiş Yap",
+                              tone: "danger",
+                            });
+                            if (!ok) return;
+                          }
+                          pendingLoadRef.current = true;
+                          openNote(name);
+                        }}
                         className="flex-1 min-w-0 text-left flex items-center gap-2 px-2.5 py-2 text-[11.5px] font-mono cursor-pointer"
                       >
                         <FileText className="w-3.5 h-3.5 shrink-0 opacity-75" />
@@ -217,10 +261,10 @@ export default function NotesTab({
                 variant="primary"
                 className="!h-8 !rounded-xl shrink-0"
                 disabled={isBusy("saveNote") || !noteName?.trim()}
-                onClick={saveNote}
+                onClick={handleSave}
               >
                 <Save className="w-3.5 h-3.5" />
-                Kaydet
+                {isDirty ? "Kaydet *" : "Kaydet"}
               </Button>
             </div>
 
@@ -325,10 +369,15 @@ export default function NotesTab({
           ) : (
             visibleTodos.map((item, idx) => {
               const done = isTodoDone(item);
-              const title = item?.aciklama || item?.title || item?.text || JSON.stringify(item);
+              const title =
+                item?.aciklama ||
+                item?.title ||
+                item?.text ||
+                (typeof item === "string" ? item : "(Başlıksız görev)");
+              const todoKey = item?.id != null ? String(item.id) : `${title}-${idx}`;
               return (
                 <button
-                  key={item?.id ?? idx}
+                  key={todoKey}
                   type="button"
                   onClick={() => toggleTodo(item)}
                   className={`w-full text-left flex items-start gap-2.5 p-3 rounded-xl border transition cursor-pointer ${

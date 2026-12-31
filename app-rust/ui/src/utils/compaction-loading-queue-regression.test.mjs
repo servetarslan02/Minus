@@ -18,8 +18,8 @@ test("ChatComposer routes Enter and send button to enqueuePrompt during compacti
   );
   assert.match(
     composerSrc,
-    /streaming && !input\.trim\(\) \?/,
-    "Stop button contract must remain intact when streaming and input is empty"
+    /streaming && !input\.trim\(\) && !attachUrl && attachedDocs\.length === 0 \?/,
+    "Stop button contract must remain intact when streaming with empty input and no attachments"
   );
   assert.match(
     composerSrc,
@@ -32,7 +32,7 @@ test("ChatComposer routes Enter and send button to enqueuePrompt during compacti
     "Queue button tooltips must reflect compacting and modelLoading states"
   );
   assert.ok(
-    composerSrc.includes("if (queueMode && (trimmed || attachedDocs.length > 0) && !trimmed.startsWith(\"/\"))"),
+    composerSrc.includes("if (queueMode && !trimmed.startsWith(\"/\"))"),
     "Enter key must enqueue non-slash messages while in queueMode"
   );
 });

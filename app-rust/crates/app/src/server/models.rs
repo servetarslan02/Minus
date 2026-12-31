@@ -1,5 +1,58 @@
 use super::*;
 
+const MODEL_SCAN_MAX_DEPTH: usize = 6;
+const MODEL_SCAN_MAX_FILES: usize = 4096;
+
+fn is_symlink_or_junction(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_files_recursive_bounded(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64)>,
+    depth: usize,
+    max_depth: usize,
+    max_files: usize,
+) {
+    if depth > max_depth || out.len() >= max_files || is_symlink_or_junction(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_files {
+            break;
+        }
+        let path = entry.path();
+        if is_symlink_or_junction(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_files_recursive_bounded(&path, out, depth + 1, max_depth, max_files);
+        } else if meta.is_file() {
+            out.push((path, meta.len()));
+        }
+    }
+}
+
 fn read_strata_model_opts_from_yaml(yaml_path: &Path, folder_low: &str) -> Value {
     let mut cfg = serde_json::Map::new();
     cfg.insert("provider".into(), json!("strata"));
@@ -148,7 +201,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
+            .filter(|p| !is_symlink_or_junction(p) && p.is_dir())
             .collect();
         subdirs.sort();
 
@@ -159,7 +212,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 .unwrap_or("strata")
                 .to_string();
             let mut files = Vec::new();
-            collect_files_recursive(&dir, &mut files);
+            collect_files_recursive_bounded(&dir, &mut files, 0, MODEL_SCAN_MAX_DEPTH, MODEL_SCAN_MAX_FILES);
 
             let mut total_bytes: u64 = 0;
             let mut main_ggufs: Vec<(PathBuf, u64)> = Vec::new();
@@ -370,7 +423,8 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.is_dir()
+                !is_symlink_or_junction(p)
+                    && p.is_dir()
                     && p.file_name()
                         .and_then(|n| n.to_str())
                         .map(|s| s.starts_with("models--"))
@@ -391,10 +445,14 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 .replace("--", "/");
             let scan_dir = {
                 let snap = repo_dir.join("snapshots");
-                if snap.is_dir() { snap } else { repo_dir.clone() }
+                if !is_symlink_or_junction(&snap) && snap.is_dir() {
+                    snap
+                } else {
+                    repo_dir.clone()
+                }
             };
             let mut files = Vec::new();
-            collect_files_recursive(&scan_dir, &mut files);
+            collect_files_recursive_bounded(&scan_dir, &mut files, 0, MODEL_SCAN_MAX_DEPTH, MODEL_SCAN_MAX_FILES);
 
             // Aynı dosya adını tekilleştir (symlink/snapshot tekrarı).
             let mut seen_fnames: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -650,5 +708,36 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
         "drafts": drafts,
         "other_repos": other_repos
     }))
+}
+
+#[cfg(test)]
+mod model_scan_tests {
+    use super::collect_files_recursive_bounded;
+
+    #[test]
+    fn collect_files_recursive_bounded_respects_depth_and_file_cap() {
+        let dir = std::env::temp_dir().join(format!("minus_model_scan_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let deep = dir.join("a").join("b").join("c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(dir.join("root.gguf"), b"1").unwrap();
+        std::fs::write(dir.join("a").join("d1.gguf"), b"2").unwrap();
+        std::fs::write(deep.join("d3.gguf"), b"3").unwrap();
+
+        let mut out = Vec::new();
+        collect_files_recursive_bounded(&dir, &mut out, 0, 1, 100);
+        let names: Vec<String> = out
+            .iter()
+            .filter_map(|(p, _)| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .collect();
+        assert!(names.contains(&"root.gguf".to_string()));
+        assert!(names.contains(&"d1.gguf".to_string()));
+        assert!(!names.contains(&"d3.gguf".to_string()), "depth > max_depth should be skipped");
+
+        let mut capped = Vec::new();
+        collect_files_recursive_bounded(&dir, &mut capped, 0, 5, 1);
+        assert_eq!(capped.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

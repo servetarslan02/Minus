@@ -54,6 +54,32 @@ fn read_log_tail(path: &Path, max_chars: usize) -> String {
     }
 }
 
+fn http_health_ready(port: u16) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.") && (head.contains(" 200") || head.contains(" 204"))
+}
+
 fn verify_spawned_server(
     mut child: Child,
     supervisor_name: &str,
@@ -63,10 +89,11 @@ fn verify_spawned_server(
     wait_ms: u64,
     supervisor: &Arc<ProcessSupervisor>,
 ) -> Value {
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let _ = minus_core::assign_child_to_global_job(&child);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(8000));
     loop {
         minus_core::invalidate_port_cache(port);
-        if port_open(port) {
+        if http_health_ready(port) {
             let pid = supervisor.register_child(supervisor_name, child, true);
             return json!({
                 "ok": true,
@@ -95,25 +122,32 @@ fn verify_spawned_server(
             }
             Ok(None) => {}
             Err(e) => {
-                let pid = supervisor.register_child(supervisor_name, child, true);
+                let _ = child.kill();
+                let _ = child.wait();
                 return json!({
                     "ok": false,
                     "started": false,
                     "port_ready": false,
-                    "pid": pid,
                     "port": port,
                     "error": format!("{label} durum kontrolü hatası: {e}")
                 });
             }
         }
         if Instant::now() >= deadline {
-            let pid = supervisor.register_child(supervisor_name, child, true);
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = read_log_tail(stderr_log, 400);
+            let detail = if tail.is_empty() {
+                "sağlık kontrolü zaman aşımına uğradı".to_string()
+            } else {
+                format!("sağlık kontrolü zaman aşımı: {tail}")
+            };
             return json!({
-                "ok": true,
-                "started": true,
+                "ok": false,
+                "started": false,
                 "port_ready": false,
-                "pid": pid,
-                "port": port
+                "port": port,
+                "error": format!("{label} zaman aşımı ({detail})")
             });
         }
         thread::sleep(Duration::from_millis(100));
@@ -233,6 +267,10 @@ pub fn start_whisper_server(
 
     let _ = fs::create_dir_all(&paths.logs_dir);
     let log_path = paths.logs_dir.join("whisper-server.log");
+    if log_path.exists() {
+        let prev_path = paths.logs_dir.join("whisper-server.log.prev");
+        let _ = fs::rename(&log_path, &prev_path);
+    }
     let stderr_stdio = fs::File::create(&log_path)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
@@ -257,7 +295,7 @@ pub fn start_whisper_server(
             "Whisper STT",
             port,
             &log_path,
-            1500,
+            8000,
             supervisor,
         ),
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -361,23 +399,55 @@ pub fn start_audio_tts_server_with_opts(
     }
 }
 
+const MAX_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Akışlı canlı seslendirme (Streaming Read-Aloud): LLM yanıt üretirken tamamlanan
 /// her cümleyi gecikmesiz olarak TTS kuyruğuna çıkarır.
 #[derive(Default, Debug)]
 pub struct SentenceStreamBuffer {
     buf: String,
+    cursor: usize,
 }
 
 impl SentenceStreamBuffer {
+    fn active(&self) -> &str {
+        &self.buf[self.cursor..]
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.cursor >= self.buf.len() {
+            self.buf.clear();
+            self.cursor = 0;
+        } else if self.cursor >= 4096 {
+            self.buf.drain(..self.cursor);
+            self.cursor = 0;
+        }
+    }
+
     pub fn push(&mut self, delta: &str) -> Vec<String> {
-        self.buf.push_str(delta);
         let mut ready = Vec::new();
+        if self.active().len().saturating_add(delta.len()) > MAX_BUFFER_BYTES {
+            if let Some(flushed) = self.flush() {
+                ready.push(flushed);
+            }
+            if delta.len() > MAX_BUFFER_BYTES {
+                let mut cut = MAX_BUFFER_BYTES;
+                while cut > 0 && !delta.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                self.buf.push_str(&delta[..cut]);
+            } else {
+                self.buf.push_str(delta);
+            }
+        } else {
+            self.buf.push_str(delta);
+        }
         loop {
             let split_at = self.find_sentence_boundary();
             match split_at {
                 Some(idx) => {
-                    let s = self.buf[..idx].trim().to_string();
-                    self.buf.drain(..idx);
+                    let s = self.active()[..idx].trim().to_string();
+                    self.cursor += idx;
                     if !s.is_empty() {
                         ready.push(s);
                     }
@@ -385,12 +455,14 @@ impl SentenceStreamBuffer {
                 None => break,
             }
         }
+        self.compact_if_needed();
         ready
     }
 
     pub fn flush(&mut self) -> Option<String> {
-        let rem = self.buf.trim().to_string();
+        let rem = self.active().trim().to_string();
         self.buf.clear();
+        self.cursor = 0;
         if rem.is_empty() {
             None
         } else {
@@ -410,16 +482,20 @@ impl SentenceStreamBuffer {
             .collect::<String>();
         matches!(
             last_word.as_str(),
-            "dr" | "prof" | "doç" | "doc" | "av" | "vb" | "vs" | "ör" | "or" | "bkz" | "mr" | "mrs" | "ms" | "st" | "no" | "sn"
+            "dr" | "prof" | "doç" | "doc" | "av" | "vb" | "vs" | "ör" | "or"
+                | "bkz" | "mr" | "mrs" | "ms" | "st" | "no" | "sn"
+                | "yrd" | "cad" | "mah" | "yy"
         )
     }
 
     fn find_sentence_boundary(&self) -> Option<usize> {
-        let bytes = self.buf.as_bytes();
+        let slice = self.active();
+        let bytes = slice.as_bytes();
         let mut char_count = 0usize;
         let mut last_ws_end: Option<usize> = None;
         let mut max_char_byte_end: Option<usize> = None;
-        for (i, ch) in self.buf.char_indices() {
+        let mut prev_char: Option<char> = None;
+        for (i, ch) in slice.char_indices() {
             char_count += 1;
             let end = i + ch.len_utf8();
             if ch.is_whitespace() && char_count <= MAX_UNPUNCTUATED_CHARS {
@@ -429,30 +505,46 @@ impl SentenceStreamBuffer {
                 max_char_byte_end = Some(end);
             }
             if matches!(ch, '.' | '!' | '?' | '\n') {
+                // Kapanış tırnak/parantez karakterlerini cümleye dahil et
+                let mut split_end = end;
+                while let Some(next_ch) = slice[split_end..].chars().next() {
+                    if matches!(next_ch, '"' | '\'' | '”' | '’' | ')' | ']') {
+                        split_end += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
                 let followed_by_space = if ch == '\n' {
                     true
-                } else if end < bytes.len() {
-                    matches!(bytes[end], b' ' | b'\n' | b'\r' | b'\t')
                 } else {
-                    false
+                    slice[split_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace())
                 };
                 if !followed_by_space {
+                    prev_char = Some(ch);
                     continue;
                 }
                 if ch == '.' {
-                    // Üç nokta ("...") ve yaygın kısaltmalarda ("Dr. ", "vb. ") erken bölme yapma
-                    if i > 0 && bytes[i - 1] == b'.' {
+                    // Üç nokta ("..." veya "…") ve Türkçe sıra sayıları ("1. sırada") ve kısaltmalarda bölme yapma
+                    if (i > 0 && bytes[i - 1] == b'.')
+                        || prev_char.is_some_and(|p| p == '\u{2026}' || p.is_ascii_digit())
+                    {
+                        prev_char = Some(ch);
                         continue;
                     }
-                    if char_count < 6 || Self::is_common_abbreviation(&self.buf[..i]) {
+                    if char_count < 6 || Self::is_common_abbreviation(&slice[..i]) {
+                        prev_char = Some(ch);
                         continue;
                     }
-                    return Some(end);
+                    return Some(split_end);
                 }
                 if char_count >= 3 {
-                    return Some(end);
+                    return Some(split_end);
                 }
             }
+            prev_char = Some(ch);
         }
         if char_count >= MAX_UNPUNCTUATED_CHARS {
             return last_ws_end.or(max_char_byte_end);
@@ -510,7 +602,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         let paths = AppPaths::from_env();
-        let sup = Arc::new(ProcessSupervisor::new());
+        let sup = ProcessSupervisor::new();
         assert_eq!(start_whisper_server(&paths, &sup, None, 0)["ok"], json!(false));
         assert_eq!(start_audio_tts_server(&paths, &sup, 0)["ok"], json!(false));
     }
@@ -563,5 +655,26 @@ mod tests {
         assert!(chunks.iter().all(|c| c.chars().count() <= MAX_UNPUNCTUATED_CHARS));
         let rem = b.flush();
         assert!(rem.is_some());
+    }
+
+    #[test]
+    fn sentence_stream_buffer_handles_turkish_ordinals_abbrevs_nbsp_quotes_and_cap() {
+        let mut b = SentenceStreamBuffer::default();
+        let out = b.push("Yrd. Doç. Ali, Cad. ve Mah. ile 20. yy. tarihinde 1. sırada! \"Merhaba\u{00A0}dünya!\" dedi. ");
+        assert_eq!(
+            out,
+            vec![
+                "Yrd. Doç. Ali, Cad. ve Mah. ile 20. yy. tarihinde 1. sırada!",
+                "\"Merhaba\u{00A0}dünya!\"",
+                "dedi."
+            ]
+        );
+        assert_eq!(b.flush(), None);
+
+        // Yıkıcı: MAX_BUFFER_BYTES aşımında bellek sınırsız büyümemeli
+        let huge = "a".repeat(MAX_BUFFER_BYTES + 1024);
+        let chunks = b.push(&huge);
+        assert!(!chunks.is_empty());
+        assert!(b.active().len() <= MAX_BUFFER_BYTES);
     }
 }

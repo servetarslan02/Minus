@@ -64,7 +64,7 @@ export default function V4RagIngestPanel({
           <input
             value={folderPath}
             onChange={(e) => setFolderPath(e.target.value)}
-            placeholder="C:\Users\serve\Documents\Notlar"
+            placeholder="C:\Belgeler\Notlar"
             className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
           />
           <Button
@@ -86,7 +86,7 @@ export default function V4RagIngestPanel({
           <input
             value={filePath}
             onChange={(e) => setFilePath(e.target.value)}
-            placeholder="C:\Users\serve\Desktop\rapor.pdf"
+            placeholder="C:\Belgeler\rapor.pdf"
             className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
           />
           <Button

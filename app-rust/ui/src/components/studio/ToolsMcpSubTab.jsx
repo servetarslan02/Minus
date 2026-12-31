@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Globe, Plus, Power, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
-import { getAuthHeaders } from "../../api.js";
+import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { BulkBar, Checkbox, EmptyState } from "./StudioPrimitives.jsx";
 
 export default function ToolsMcpSubTab({
   mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
-  mcpTransport, setMcpTransport, saveMcp, toggleMcpEnabled, deleteMcp, bulkDeleteMcps, isBusy,
+  mcpTransport, setMcpTransport, saveMcp, toggleMcpEnabled, deleteMcp, bulkDeleteMcps, isBusy, toast,
 }) {
   const [poolMap, setPoolMap] = useState({});
   const [resetting, setResetting] = useState("");
@@ -20,12 +20,7 @@ export default function ToolsMcpSubTab({
     const ctrl = new AbortController();
     poolAbortRef.current = ctrl;
     try {
-      const r = await fetch("/api/mcps/pool", {
-        headers: getAuthHeaders(),
-        signal: ctrl.signal,
-      });
-      if (!r.ok) return;
-      const d = await r.json();
+      const d = await api("/api/mcps/pool", { signal: ctrl.signal });
       if (!mountedRef.current || poolAbortRef.current !== ctrl) return;
       if (d?.ok && Array.isArray(d.pool)) {
         const next = {};
@@ -59,16 +54,22 @@ export default function ToolsMcpSubTab({
   const resetPoolItem = async (name) => {
     setResetting(name);
     try {
-      const r = await fetch("/api/mcps/pool/reset", {
+      const r = await api("/api/mcps/pool/reset", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ name }),
       });
-      if (r.ok && mountedRef.current) {
+      if (r?.ok === false) {
+        if (mountedRef.current) toast?.(r.error || `MCP havuzu sıfırlanamadı (${name}).`, "err");
+        return;
+      }
+      if (mountedRef.current) {
+        toast?.(`MCP bağlantısı sıfırlandı: ${name}`);
         await refreshPool();
       }
-    } catch {
-      // ağ hatası sessizce yakalanır, durum temizlenir
+    } catch (e) {
+      if (mountedRef.current) {
+        toast?.(`MCP havuzu sıfırlanamadı: ${e?.message || "Ağ hatası"}`, "err");
+      }
     } finally {
       if (mountedRef.current) setResetting("");
     }
@@ -226,15 +227,6 @@ export default function ToolsMcpSubTab({
                         {!isHttp && m.enabled !== false && m.enable !== false && (
                           <Badge tone={warmInfo ? (warmInfo.busy ? "warn" : "accent") : "neutral"} className="tabular">
                             {warmInfo ? (warmInfo.busy ? "Çalışıyor…" : `Sıcak (${warmInfo.call_count || 0})`) : "Soğuk"}
-                          </Badge>
-                        )}
-                        {m.permission_mode && (
-                          <Badge tone={m.permission_mode === "always_allow" ? "warn" : "neutral"}>
-                            {m.permission_mode === "always_ask"
-                              ? "Her Zaman Sor"
-                              : m.permission_mode === "always_allow"
-                                ? "Her Zaman İzin"
-                                : "Değişiklikte Sor"}
                           </Badge>
                         )}
                         {(m.enabled === false || m.enable === false) && (

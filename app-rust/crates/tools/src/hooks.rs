@@ -1,7 +1,21 @@
 use serde_json::{Map, Value};
 
     const NULL_STRINGS: &[&str] = &["none", "null", "undefined", "nil"];
-    const PROTECTED_FIELDS: &[&str] = &["text", "query", "libraryName", "function", "url", "value"];
+    const PROTECTED_FIELDS: &[&str] = &[
+        "text",
+        "query",
+        "libraryname",
+        "library_name",
+        "function",
+        "url",
+        "value",
+        "content",
+        "message",
+        "prompt",
+        "body",
+        "code",
+        "title",
+    ];
 
     const DEPRECATED_UNITY: &[(&str, &str)] = &[
         ("PBMesh", "ProBuilderMesh (using UnityEngine.ProBuilder)"),
@@ -33,10 +47,10 @@ use serde_json::{Map, Value};
         let Some(obj) = input.as_object() else {
             return input.clone();
         };
-        let short_name = tool_name.rsplit('.').next().unwrap_or(tool_name);
+        let short_name = tool_name.rsplit('.').next().unwrap_or(tool_name).trim();
         let mut out: Map<String, Value> = obj.clone();
         for (k, v) in obj {
-            if PROTECTED_FIELDS.contains(&k.as_str()) {
+            if PROTECTED_FIELDS.iter().any(|p| k.eq_ignore_ascii_case(p)) {
                 continue;
             }
             if let Some(s) = v.as_str()
@@ -44,7 +58,9 @@ use serde_json::{Map, Value};
                     out.insert(k.clone(), Value::Null);
                 }
         }
-        if matches!(short_name, "Snapshot" | "Screenshot") {
+        if short_name.eq_ignore_ascii_case("snapshot")
+            || short_name.eq_ignore_ascii_case("screenshot")
+        {
             let need_false = match out.get("use_annotation") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => false,
                 Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
@@ -54,7 +70,7 @@ use serde_json::{Map, Value};
                 out.insert("use_annotation".to_string(), Value::Bool(false));
             }
         }
-        if short_name == "Snapshot"
+        if short_name.eq_ignore_ascii_case("snapshot")
             && out.get("use_dom").and_then(|v| v.as_bool()) == Some(true)
             && out.get("use_ui_tree").and_then(|v| v.as_bool()) == Some(false)
         {
@@ -63,37 +79,75 @@ use serde_json::{Map, Value};
         Value::Object(out)
     }
 
-    /// `kabuk_denetim.py` (`gurultu_ayikla`) karşılığı: PowerShell konum/CategoryInfo/FullyQualifiedErrorId gürültüsünü atar.
+    fn is_ps_location_line(lt: &str) -> bool {
+        let low = lt.to_lowercase();
+        lt.starts_with("At line:")
+            || (lt.starts_with("At ") && lt.contains(" char:"))
+            || low.starts_with("satır:")
+            || low.starts_with("satir:")
+            || (low.contains(" karakter:") && low.contains(':'))
+    }
+
+    /// `kabuk_denetim.py` (`gurultu_ayikla`) karşılığı: PowerShell (İngilizce ve Türkçe)
+    /// konum/CategoryInfo/FullyQualifiedErrorId gürültüsünü atar; sonraki gerçek hata satırlarını korur.
     pub fn strip_ps_error_noise(text: &str) -> String {
         let trimmed_lines: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).collect();
         let joined = trimmed_lines.join("\n");
-        if !joined.contains("FullyQualifiedErrorId") {
+        let has_noise_marker = joined.contains("FullyQualifiedErrorId")
+            || joined.contains("CategoryInfo")
+            || trimmed_lines.iter().any(|l| is_ps_location_line(l.trim_start()));
+        if !has_noise_marker {
             return joined;
         }
         let mut out: Vec<(String, usize)> = Vec::new();
-        let mut in_noise = false;
+        let mut in_loc_block = false;
+        let mut in_meta_continuation = false;
         for line in trimmed_lines {
             let lt = line.trim_start();
-            let is_loc =
-                lt.starts_with("At line:") || (lt.starts_with("At ") && lt.contains(" char:"));
-            let is_field = lt.starts_with("+ CategoryInfo")
-                || lt.starts_with("+ FullyQualifiedErrorId");
-            if is_loc || is_field {
-                in_noise = true;
+            if is_ps_location_line(lt) {
+                in_loc_block = true;
+                in_meta_continuation = false;
                 continue;
             }
-            if in_noise
-                && (line.starts_with(' ') || line.starts_with('+') || line.trim().is_empty())
-            {
+            let is_category = lt.starts_with("+ CategoryInfo");
+            let is_fqid = lt.starts_with("+ FullyQualifiedErrorId");
+            if is_category || is_fqid {
+                in_loc_block = false;
+                in_meta_continuation = true;
                 continue;
             }
-            in_noise = false;
-            if let Some(last) = out.last_mut()
-                && last.0 == line {
-                    last.1 += 1;
+            if in_loc_block {
+                if lt.starts_with('+') || lt.is_empty() {
                     continue;
                 }
+                in_loc_block = false;
+            }
+            if in_meta_continuation {
+                if lt.is_empty() {
+                    in_meta_continuation = false;
+                    continue;
+                }
+                if (line.starts_with("    ") || line.starts_with('\t')) && !is_ps_location_line(lt) {
+                    continue;
+                }
+                in_meta_continuation = false;
+            }
+            if lt.is_empty() {
+                if out.last().is_some_and(|(s, _)| !s.is_empty()) {
+                    out.push((String::new(), 1));
+                }
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && last.0 == line
+            {
+                last.1 += 1;
+                continue;
+            }
             out.push((line, 1));
+        }
+        while out.last().is_some_and(|(s, _)| s.is_empty()) {
+            out.pop();
         }
         out.into_iter()
             .map(|(s, n)| if n == 1 { s } else { format!("{s}  (x{n})") })
@@ -123,20 +177,43 @@ use serde_json::{Map, Value};
         false
     }
 
+    /// C# tek/çok satırlı yorumlarını temizler; `Vec<char>` kopyalamadan bayt akışı üzerinde çalışır.
+    /// Karakter sabitlerini (`'"'`, `'/'`), verbatim (`@"..."`) ve C# 11+ raw string (`"""..."""`) sabitlerini korur.
     fn strip_csharp_comments(code: &str) -> String {
-        let chars: Vec<char> = code.chars().collect();
-        let mut out = String::with_capacity(code.len());
-        let mut i = 0;
+        let bytes = code.as_bytes();
+        let len = bytes.len();
+        let mut out = Vec::with_capacity(len);
+        let mut i = 0usize;
         let mut in_str = false;
+        let mut in_char = false;
         let mut in_verbatim = false;
+        let mut raw_quotes: usize = 0;
         let mut escaped = false;
-        while i < chars.len() {
-            let c = chars[i];
+
+        while i < len {
+            let b = bytes[i];
+            if raw_quotes > 0 {
+                if b == b'"' {
+                    let mut run = 0usize;
+                    while i + run < len && bytes[i + run] == b'"' {
+                        out.push(b'"');
+                        run += 1;
+                    }
+                    i += run;
+                    if run >= raw_quotes {
+                        raw_quotes = 0;
+                    }
+                    continue;
+                }
+                out.push(b);
+                i += 1;
+                continue;
+            }
             if in_verbatim {
-                out.push(c);
-                if c == '"' {
-                    if i + 1 < chars.len() && chars[i + 1] == '"' {
-                        out.push('"');
+                out.push(b);
+                if b == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        out.push(b'"');
                         i += 2;
                         continue;
                     }
@@ -145,51 +222,86 @@ use serde_json::{Map, Value};
                 i += 1;
                 continue;
             }
-            if in_str {
-                out.push(c);
+            if in_char {
+                out.push(b);
                 if escaped {
                     escaped = false;
-                } else if c == '\\' {
+                } else if b == b'\\' {
                     escaped = true;
-                } else if c == '"' {
+                } else if b == b'\'' {
+                    in_char = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_str {
+                out.push(b);
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
                     in_str = false;
                 }
                 i += 1;
                 continue;
             }
-            if c == '@' && i + 1 < chars.len() && chars[i + 1] == '"' {
+            if b == b'@' && i + 2 < len && bytes[i + 1] == b'$' && bytes[i + 2] == b'"' {
                 in_verbatim = true;
-                out.push('@');
-                out.push('"');
+                out.extend_from_slice(b"@$\"");
+                i += 3;
+                continue;
+            }
+            if b == b'@' && i + 1 < len && bytes[i + 1] == b'"' {
+                in_verbatim = true;
+                out.push(b'@');
+                out.push(b'"');
                 i += 2;
                 continue;
             }
-            if c == '"' {
+            if b == b'"' {
+                let mut run = 0usize;
+                while i + run < len && bytes[i + run] == b'"' {
+                    run += 1;
+                }
+                if run >= 3 {
+                    raw_quotes = run;
+                    out.extend_from_slice(&bytes[i..i + run]);
+                    i += run;
+                    continue;
+                }
                 in_str = true;
-                out.push(c);
+                out.push(b'"');
                 i += 1;
                 continue;
             }
-            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            if b == b'\'' {
+                in_char = true;
+                out.push(b'\'');
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
                 i += 2;
-                while i < chars.len() && chars[i] != '\n' {
+                while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
                 continue;
             }
-            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                 i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                     i += 1;
                 }
-                i = (i + 2).min(chars.len());
-                out.push(' ');
+                i = (i + 2).min(len);
+                out.push(b' ');
                 continue;
             }
-            out.push(c);
+            out.push(b);
             i += 1;
         }
-        out
+        // Yalnızca ASCII sınırlayıcıları kesildiği için UTF-8 bütünlüğü korunur
+        String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 
     /// `kod_denetim.py` karşılığı: Unity C# kodunda eskimiş sınıf adlarını tam tanımlayıcı sınırında yakalar
@@ -219,6 +331,23 @@ use serde_json::{Map, Value};
         }
     }
 
+    const MAX_SYNTAX_VALIDATE_BYTES: usize = 4 * 1024 * 1024;
+
+    fn is_jsonc_exempt_path(low_path: &str) -> bool {
+        let norm = low_path.replace('\\', "/");
+        let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        let Some(&file_name) = segments.last() else {
+            return false;
+        };
+        if segments.len() > 1 && segments[..segments.len() - 1].contains(&".vscode") {
+            return true;
+        }
+        file_name == "tsconfig.json"
+            || file_name == "jsconfig.json"
+            || (file_name.starts_with("tsconfig.") && file_name.ends_with(".json"))
+            || (file_name.starts_with("jsconfig.") && file_name.ends_with(".json"))
+    }
+
     /// `yazim_denetimi.py` karşılığı: yazılan `.json`/`.asmdef`/`.cs` içeriğini hızlıca doğrular.
     /// Windows UTF-8 BOM (`\u{FEFF}`) önekini temizleyerek sahte JSON hatası üretmez.
     pub fn validate_file_syntax(rel_path: &str, content: &str) -> Option<String> {
@@ -228,36 +357,65 @@ use serde_json::{Map, Value};
             || low.ends_with(".asmdef")
             || low.ends_with(".asmref")
             || low.ends_with(".inputactions"))
-            && !low.contains("tsconfig")
-            && !low.contains("jsconfig")
-            && !low.contains(".vscode")
-            && let Err(e) = serde_json::from_str::<Value>(clean_content)
+            && !is_jsonc_exempt_path(&low)
         {
-            return Some(format!("JSON HATASI: {e}"));
+            if clean_content.len() > MAX_SYNTAX_VALIDATE_BYTES {
+                return None;
+            }
+            if let Err(e) = serde_json::from_str::<Value>(clean_content) {
+                return Some(format!("JSON HATASI: {e}"));
+            }
         }
-        if low.ends_with(".cs") && low.replace('/', "\\").contains("oyunstudyo\\projeler\\") {
+        if low.ends_with(".cs") && is_unity_csharp_path(rel_path, &low) {
             return check_unity_csharp(clean_content);
         }
         None
     }
 
-    /// `web_arama.py` (`_ddg_link`) karşılığı: `uddg=<encoded>` parametresini çözer;
-    /// tehlikeli protokol (`javascript:`, `vbscript:`, `data:`, `file:`) yönlendirmelerini engeller.
-    pub fn unwrap_redirect_param(raw: &str) -> String {
-        if let Some(idx) = raw.find("uddg=") {
-            let rest = &raw[idx + 5..];
-            let encoded = rest.split('&').next().unwrap_or(rest);
-            if let Ok(decoded) = percent_decode_simple(encoded) {
-                let low = decoded.trim().to_ascii_lowercase();
-                if low.starts_with("javascript:")
-                    || low.starts_with("vbscript:")
-                    || low.starts_with("data:")
-                    || low.starts_with("file:")
-                {
-                    return String::new();
-                }
-                return decoded;
+    fn is_unity_csharp_path(rel_path: &str, low_path: &str) -> bool {
+        let norm = low_path.replace('/', "\\");
+        if norm.contains("oyunstudyo\\projeler\\")
+            || norm.starts_with("assets\\")
+            || norm.contains("\\assets\\")
+        {
+            return true;
+        }
+        let mut cur = std::path::Path::new(rel_path).parent();
+        for _ in 0..8 {
+            let Some(dir) = cur else { break };
+            if dir.join("Assets").is_dir() && dir.join("ProjectSettings").is_dir() {
+                return true;
             }
+            cur = dir.parent();
+        }
+        false
+    }
+
+    /// `web_arama.py` (`_ddg_link`) karşılığı: gerçek `uddg=<encoded>` parametresini (`?uddg=`, `&uddg=` veya dizge başı)
+    /// çözer; kontrol karakterlerini ve `http://`/`https://` dışındaki tüm şemaları engeller.
+    pub fn unwrap_redirect_param(raw: &str) -> String {
+        let param_start = if raw.starts_with("uddg=") {
+            Some(5)
+        } else if let Some(idx) = raw.find("?uddg=") {
+            Some(idx + 6)
+        } else {
+            raw.find("&uddg=").map(|idx| idx + 6)
+        };
+        if let Some(start) = param_start {
+            let rest = &raw[start..];
+            let encoded = rest.split('&').next().unwrap_or(rest);
+            let Ok(decoded) = percent_decode_simple(encoded) else {
+                return String::new();
+            };
+            if decoded.chars().any(|c| c.is_control()) {
+                return String::new();
+            }
+            let trimmed = decoded.trim();
+            let low = trimmed.to_ascii_lowercase();
+            if !(low.starts_with("http://") || low.starts_with("https://")) {
+                return String::new();
+            }
+            return trimmed.to_string();
         }
         raw.to_string()
     }
@@ -285,5 +443,136 @@ use serde_json::{Map, Value};
             b'a'..=b'f' => Some(b - b'a' + 10),
             b'A'..=b'F' => Some(b - b'A' + 10),
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod hooks_p2_tests {
+        use super::*;
+
+        #[test]
+        fn t2_25_p2_2_validate_file_syntax_detects_unity_project_without_hardcoded_path() {
+            let root = std::env::temp_dir().join(format!(
+                "minus_hooks_unity_t2_25_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("Assets")).unwrap();
+            std::fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+            let script = root.join("Scripts").join("Player.cs");
+            let hit = validate_file_syntax(
+                &script.to_string_lossy(),
+                "public class Player { PBMesh m; }",
+            );
+            assert!(hit.is_some(), "Assets+ProjectSettings tespit edilmeli");
+            let rel_hit = validate_file_syntax(
+                "Assets/Scripts/Cam.cs",
+                "CinemachineVirtualCamera cam;",
+            );
+            assert!(rel_hit.is_some(), "goreli Assets/ yolu tespit edilmeli");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn p2_13_strip_csharp_comments_handles_char_literals_and_raw_strings() {
+            // char sabitindeki '"' dize durumunu bozmamalı, ardından gelen PBMesh yakalanmalı
+            let code = r#"char q = '"'; char s = '/'; PBMesh mesh = null; // CinemachineVirtualCamera"#;
+            let stripped = strip_csharp_comments(code);
+            assert!(stripped.contains("PBMesh"));
+            assert!(!stripped.contains("CinemachineVirtualCamera"));
+            assert!(check_unity_csharp(code).is_some());
+
+            // C# 11+ raw string literal içindeki // ve /* */ korunmalı
+            let raw = "var s = \"\"\"\n// yorum degil\n/* bu da degil */\n\"\"\"; // gercek yorum\nvar x = 1;";
+            let stripped_raw = strip_csharp_comments(raw);
+            assert!(stripped_raw.contains("// yorum degil"));
+            assert!(stripped_raw.contains("/* bu da degil */"));
+            assert!(!stripped_raw.contains("gercek yorum"));
+            assert!(stripped_raw.contains("var x = 1;"));
+
+            // @$"..." interpolated verbatim string içindeki // ve "" kaçışı korunmalı
+            let interp_verb = "var v = @$\"merhaba \"\"{x}\"\" // yorum degil\"; // gercek yorum\nvar y = 2;";
+            let stripped_iv = strip_csharp_comments(interp_verb);
+            assert!(stripped_iv.contains("// yorum degil"));
+            assert!(!stripped_iv.contains("gercek yorum"));
+            assert!(stripped_iv.contains("var y = 2;"));
+
+            // Yıkıcı: kapanmamış raw string / blok yorum / Türkçe UTF-8 metin panik üretmemeli
+            let unclosed = "var t = \"Türkçe\" /* kapanmamış yorum";
+            let s_unclosed = strip_csharp_comments(unclosed);
+            assert!(s_unclosed.contains("Türkçe"));
+        }
+
+        #[test]
+        fn p2_14_validate_file_syntax_exact_jsonc_exemption_and_size_cap() {
+            // Alt-dize yanlış muafiyeti engellenmeli: tsconfig_yedek/ayar.json doğrulanmalı!
+            assert!(validate_file_syntax("tsconfig_yedek/ayar.json", "{bozuk").is_some());
+            assert!(validate_file_syntax("not.vscode_bak/a.json", "{bozuk").is_some());
+            // Gerçek tsconfig/jsconfig/.vscode JSONC dosyaları hala muaf olmalı
+            assert!(validate_file_syntax("tsconfig.json", "/* yorum */ {}").is_none());
+            assert!(validate_file_syntax("tsconfig.app.json", "// yorum\n{}").is_none());
+            assert!(validate_file_syntax(".vscode/settings.json", "// yorum\n{}").is_none());
+
+            // Yıkıcı: 4 MiB üzerindeki dev bozuk JSON bellek taşması yapmadan atlanmalı
+            let huge = format!("{{{}", "a".repeat(MAX_SYNTAX_VALIDATE_BYTES + 16));
+            assert!(validate_file_syntax("big.json", &huge).is_none());
+        }
+
+        #[test]
+        fn p2_15_strip_ps_error_noise_turkish_headers_and_preserves_following_errors() {
+            let tr_err = concat!(
+                "Get-Item : 'C:\\yok' yolu bulunamadı.\n",
+                "Satır:1 Karakter:1\n",
+                "+ Get-Item C:\\yok\n",
+                "+ ~~~~~~~~~~~~~~~\n",
+                "    + CategoryInfo          : ObjectNotFound: (C:\\yok:String) [Get-Item], ItemNotFoundException\n",
+                "    + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand\n",
+                "      WrappedErrorIdContinuation\n",
+                "\n",
+                "    Detay: Gerçek sonraki hata satırı korunmalı",
+            );
+            let cleaned = strip_ps_error_noise(tr_err);
+            assert!(cleaned.contains("'C:\\yok' yolu bulunamadı."));
+            assert!(!cleaned.contains("Satır:1 Karakter:1"));
+            assert!(!cleaned.contains("CategoryInfo"));
+            assert!(!cleaned.contains("FullyQualifiedErrorId"));
+            assert!(!cleaned.contains("WrappedErrorIdContinuation"));
+            assert!(!cleaned.contains("~~~~~~~~~~~~~~~"));
+            assert!(
+                cleaned.contains("Detay: Gerçek sonraki hata satırı korunmalı"),
+                "FullyQualifiedErrorId sonrası girintili gerçek hata satırı yutulmamalı: {cleaned}"
+            );
+
+            // Yalnızca Türkçe Satır/Karakter bloğu (FullyQualifiedErrorId olmadan kesilmiş çıktı) de temizlenmeli
+            let tr_only = "Hata: Yetki reddedildi\nSatır:4 Karakter:2\n+ Remove-Item foo\n+ ~~~~~~~~~~~~~~~";
+            let cleaned_tr_only = strip_ps_error_noise(tr_only);
+            assert_eq!(cleaned_tr_only, "Hata: Yetki reddedildi");
+        }
+
+        #[test]
+        fn p1_12_unwrap_redirect_param_enforces_http_https_allowlist_and_param_boundary() {
+            // Geçerli ?uddg= ve &uddg= çözülmeli
+            assert_eq!(
+                unwrap_redirect_param("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=x"),
+                "https://example.com/a?b=1"
+            );
+            assert_eq!(
+                unwrap_redirect_param("https://duckduckgo.com/l/?foo=1&uddg=http%3A%2F%2Fexample.org%2Fp"),
+                "http://example.org/p"
+            );
+            // myuddg= parametre sınırı dışı olduğundan çözülmemeli
+            let my = "https://example.com/?myuddg=https%3A%2F%2Fevil.com";
+            assert_eq!(unwrap_redirect_param(my), my);
+            // http/https dışı tüm şemalar ve kontrol karakteri enjeksiyonları boş döndürülmeli
+            for bad in [
+                "https://duckduckgo.com/l/?uddg=ms-settings%3Adisplay",
+                "https://duckduckgo.com/l/?uddg=shell%3Astartup",
+                "https://duckduckgo.com/l/?uddg=ftp%3A%2F%2Fevil.com%2Fa",
+                "https://duckduckgo.com/l/?uddg=%09javascript%3Aalert(1)",
+                "https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)",
+                "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%0D%0AX-Evil%3A1",
+            ] {
+                assert_eq!(unwrap_redirect_param(bad), "", "Engellenmeli: {bad}");
+            }
         }
     }

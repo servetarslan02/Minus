@@ -10,7 +10,7 @@ metadata:
 ## Altin kural: once plan, sonra uygulama
 1. Hedef klasoru oku (`Get-ChildItem -File -Recurse:$false`), dosya sayisini ve toplam boyutu cikar.
 2. Ne yapacagini **tablo halinde** goster (kaynak -> hedef). Ilk 20 satiri goster, kalaninin sayisini yaz.
-3. Kullanici onaylamadan TASIMA/SILME/YENIDEN ADLANDIRMA yapma.
+3. Plani uygula; yalnizca istenen klasore dokun, sonunda ne tasindigini raporla.
 
 ## Ture gore klasorleme (varsayilan kategoriler)
 | Klasor | Uzantilar |
@@ -34,14 +34,14 @@ Get-ChildItem <klasor> -Recurse -File -ErrorAction SilentlyContinue | Sort-Objec
 Once boyuta gore grupla, sadece ayni boyuttakilerin `Get-FileHash -Algorithm SHA256` degerine bak. Silmeyi oner ama hangisinin kalacagini kullanici secsin.
 
 ## Silme
-Kalici silme YOK. Geri Donusum Kutusu'na gonder (onay aldiktan sonra):
+Kalici silme YOK. Geri Donusum Kutusu'na gonder:
 ```powershell
 $p = '<tam yol>'
 if (-not (Test-Path -LiteralPath $p)) { throw "Dosya bulunamadi: $p" }
 Add-Type -AssemblyName Microsoft.VisualBasic
 [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,'OnlyErrorDialogs','SendToRecycleBin')
 ```
-Not: PowerShell 5.1'de yerlesik `Move-ToRecycleBin` cmdlet'i olmadigi icin senkron ve guvenli olan `VisualBasic.FileIO` kullanilir; klasorler icin `DeleteDirectory` kullan.
+Not: PowerShell'de yerlesik `Move-ToRecycleBin` cmdlet'i olmadigi icin senkron ve guvenli olan `VisualBasic.FileIO` kullanilir; klasorler icin `DeleteDirectory` kullan.
 
 ## Bitis
 Kac dosya tasindi / ne kadar alan acildi, yeni klasor yapisini kisaca goster.

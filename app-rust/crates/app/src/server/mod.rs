@@ -1,5 +1,5 @@
 use crate::model_scan::{
-    collect_files_recursive, detect_quant_from_name, find_hf_hub_dir, parse_gguf_shard_name, round2,
+    detect_quant_from_name, find_hf_hub_dir, parse_gguf_shard_name, round2,
 };
 use crate::sys_stats::{
     query_cpu_stats, query_disk_stats, query_gpu_stats_cached, query_system_ram,
@@ -17,21 +17,21 @@ use futures_util::StreamExt;
 use minus_agent::{
     adopt_strata_model_profile, apply_strata_update, check_strata_updates,
     get_strata_update_progress,
-    clear_old_tool_results, delete_strata_profile, dynamic_offload_limits,
+    clear_old_tool_results, delete_strata_profile,
     estimate_messages_tokens, estimate_tokens,
-    extract_healed_tool_calls, find_strata_config_for_folder, find_strata_config_for_model,
+    find_strata_config_for_folder, find_strata_config_for_model,
     find_strata_runtime, generate_summary_via_llm_with_budget,
     get_active_strata_info, get_io_guard_status, get_strata_api_key,
-    hard_clamp_context, heal_tool_arguments, build_compaction_summary,
+    heal_tool_arguments, build_compaction_summary,
     is_compaction_summary_text, is_context_overflow_error, is_read_only_tool,
     is_strata_managed_by_minus, is_strata_url,
     list_strata_native_configs, load_instruction_files, needs_compaction_at,
-    offload_large_tool_output, pipe_job_response, recommended_compaction_transcript_chars,
+    pipe_job_response, recommended_compaction_transcript_chars,
     rollback_strata_engine,
     scan_strata_model_path, send_llama_chat_stream, start_agent_api, start_llama_server,
     start_strata_server, stop_agent_api, stop_llama_server, stop_strata_server, trim_head_tail,
     update_io_guard_config, AppState, GenerationRunStore,
-    LiveMetrics, PrefixStablePrompt, RepetitionGuard, StreamJob, StreamJobInner,
+    LiveMetrics, PrefixStablePrompt, ProgressGuard, ProgressVerdict, RepetitionGuard, ToolObservation, StreamJob, StreamJobInner,
     ThinkingStreamSplitter,
 };
 use minus_engine::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
@@ -43,15 +43,15 @@ use minus_scheduler::tick_due_tasks;
 use minus_mcp_server::McpRegistryStore;
 use minus_core::{
     find_available_port, find_blocking_pid_windows, now_ms, parse_ini_sections, port_open,
-    read_active_model_from_yaml, read_compaction_threshold_from_yaml, read_max_tokens_from_yaml,
-    read_reasoning_effort_from_yaml, safe_resolve_under, write_ini_sections, AppPaths, PidLock,
-    ProcessSupervisor,
+    read_active_model_from_yaml, read_compaction_threshold_from_yaml,
+    read_max_iterations_from_yaml, read_max_tokens_from_yaml, read_reasoning_effort_from_yaml,
+    safe_resolve_under, write_ini_sections, AppPaths, PidLock, ProcessSupervisor,
 };
 use minus_memory::{
-    add_memory_scoped, backup_memory_db, build_auto_context, build_prompt_context,
+    add_memory_scoped, backup_memory_db, build_prompt_context,
     build_prompt_context_hybrid, build_prompt_context_hybrid_with_hits,
     build_session_start_context, build_session_start_context_scoped, build_skill_catalog,
-    clean_old_images, delete_memory, delete_note, delete_skill, list_memories,
+    clean_old_images, delete_memory, delete_note, delete_skill,
     list_memories_scoped, list_notes, list_skills,
     load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
     record_memory_episode, resolve_skill_mentions, save_global_summary, save_note, save_skill,
@@ -60,7 +60,7 @@ use minus_memory::{
 };
 use minus_tools::{
     audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client,
-    read_text_file_safe, screen_capture, screen_policy, search_tools_with_root, todos, tool_cache,
+    read_text_file_safe, screen_policy, search_tools_with_root, todos, tool_cache,
     unity_bridge, web_search, write_text_file_safe,
 };
 use reqwest::Client;
@@ -100,7 +100,10 @@ pub(crate) fn actual_bind_lan() -> bool {
 mod agent_mcp_bridge;
 mod agent_schema;
 mod agent_tools_exec;
-mod bg_jobs;
+mod mcp_call;
+mod shell_host;
+mod tool_catalog;
+pub(crate) mod bg_jobs;
 mod chat;
 mod cloud_api;
 mod config_api;
@@ -121,7 +124,6 @@ mod sessions_ops;
 mod slots;
 mod status;
 mod tools_cache_api;
-pub(crate) use tools_cache_api::invalidate_memory_tool_caches;
 mod tools_dispatch;
 
 use agent_mcp_bridge::*;
@@ -165,10 +167,16 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         } else {
             0.0
         };
-        let cpu_s = crate::sys_stats::query_cpu_stats();
-        let gpu_s = crate::sys_stats::query_gpu_stats_cached();
-        let ram_s = crate::sys_stats::query_system_ram();
-        let disk_s = crate::sys_stats::query_disk_stats();
+        let (cpu_s, gpu_s, ram_s, disk_s) = tokio::task::spawn_blocking(|| {
+            (
+                crate::sys_stats::query_cpu_stats(),
+                crate::sys_stats::query_gpu_stats_cached(),
+                crate::sys_stats::query_system_ram(),
+                crate::sys_stats::query_disk_stats(),
+            )
+        })
+        .await
+        .unwrap_or((None, None, None, None));
         let mut body = format!(
             "# HELP minus_prompt_tokens_total Toplam prompt token sayısı\n\
              # TYPE minus_prompt_tokens_total counter\n\
@@ -310,7 +318,12 @@ pub fn try_start_backend_thread() -> Result<String, String> {
         };
         rt.block_on(async move {
             let paths = AppPaths::from_env();
-            let http = match Client::builder().pool_max_idle_per_host(8).build() {
+            let http = match Client::builder()
+                .pool_max_idle_per_host(8)
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(300))
+                .build()
+            {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tx.send(Err(format!("HTTP istemcisi oluşturulamadı: {e}")));
@@ -338,7 +351,10 @@ pub fn try_start_backend_thread() -> Result<String, String> {
                     *pl = Some(lock);
                 }
                 Err(e) => {
-                    eprintln!("[minus] PID kilidi alınamadı (ikinci örnek uyarısı): {e}");
+                    let _ = tx.send(Err(format!(
+                        "PID kilidi alınamadı (başka bir Minus örneği çalışıyor olabilir): {e}"
+                    )));
+                    return;
                 }
             }
 
@@ -671,6 +687,9 @@ pub fn try_start_backend_thread() -> Result<String, String> {
                 let p_clone = hiz_paths.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(200));
+                    if lifecycle::is_shutdown_requested() {
+                        return;
+                    }
                     let hiz_exe = p_clone.root.join("qwen4-hiz-rust.exe");
                     if hiz_exe.exists() {
                         let log_file = p_clone.logs_dir.join("strata-server.log");
@@ -694,7 +713,12 @@ pub fn try_start_backend_thread() -> Result<String, String> {
                             use std::os::windows::process::CommandExt;
                             cmd.creation_flags(0x0800_0000);
                         }
-                        if let Ok(child) = cmd.spawn() {
+                        if let Ok(mut child) = cmd.spawn() {
+                            if lifecycle::is_shutdown_requested() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return;
+                            }
                             let mut pending = Some(child);
                             {
                                 let guard = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -704,7 +728,12 @@ pub fn try_start_backend_thread() -> Result<String, String> {
                                     sup.register_child("qwen4-hiz-rust", c, true);
                                 }
                             }
-                            if let Some(c) = pending {
+                            if let Some(mut c) = pending {
+                                if lifecycle::is_shutdown_requested() {
+                                    let _ = c.kill();
+                                    let _ = c.wait();
+                                    return;
+                                }
                                 let mut guard = hiz_child_slot().lock().unwrap_or_else(|e| e.into_inner());
                                 *guard = Some(c);
                             }
@@ -717,7 +746,9 @@ pub fn try_start_backend_thread() -> Result<String, String> {
                 listener,
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
+            .with_graceful_shutdown(lifecycle::wait_for_shutdown())
             .await;
+            shutdown_all_processes();
         });
     });
     rx.recv()

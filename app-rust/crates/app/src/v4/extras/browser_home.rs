@@ -6,7 +6,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Yeni Sekme — Minus Tarayıcı</title>
-<link rel="icon" type="image/png" href="/assets/minus-favicon.png?v=5" />
+<link rel="icon" type="image/png" href="/assets/minus-favicon.png?v=6" />
 <style>
   :root {
     --bg: #0b0c11;
@@ -235,7 +235,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
   <div class="wrap">
     <div class="brand">
       <div class="emblem">
-        <img src="/assets/minus-logo.png?v=5" alt="Minus" />
+        <img src="/assets/minus-logo.png?v=6" alt="Minus" />
       </div>
       <h1>Minus Tarayıcı</h1>
       <p>Hızlı arama, canlı ajan kontrolü ve reklamsız gezinme</p>
@@ -258,7 +258,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
     <div class="sec-head"><span>Hızlı Erişim</span></div>
     <div class="grid four" id="quickGrid"></div>
   </div>
-<script>
+<script nonce="__CSP_NONCE__">
 (() => {
   const theme = localStorage.getItem('jarvis-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', theme);
@@ -298,19 +298,37 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
   };
   renderEngines();
 
+  const isBlockedInternalHost = (h) => {
+    const clean = String(h || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!clean || clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local') || clean.endsWith('.internal')) return true;
+    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
+    if (/^(127\.|10\.|169\.254\.|0\.|192\.168\.)/.test(clean)) return true;
+    const m = /^172\.(\d+)\./.exec(clean);
+    if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+    return false;
+  };
+
   document.getElementById('form').onsubmit = (e) => {
     e.preventDefault();
     const raw = qInput.value.trim();
     if (!raw) return;
-    if (/^https?:\/\//i.test(raw)) { location.href = raw; return; }
-    if (raw.includes('.') && !raw.includes(' ')) { location.href = 'https://' + raw; return; }
-    location.href = ENGINES[eng].url + encodeURIComponent(raw);
+    let target = '';
+    if (/^https?:\/\//i.test(raw)) { target = raw; }
+    else if (raw.includes('.') && !raw.includes(' ')) { target = 'https://' + raw; }
+    else { location.href = ENGINES[eng].url + encodeURIComponent(raw); return; }
+    try {
+      const u = new URL(target);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && !isBlockedInternalHost(u.hostname)) {
+        location.href = u.href;
+      }
+    } catch {}
   };
 
   const makeTile = (title, url) => {
     let parsed;
     try { parsed = new URL(String(url || '')); } catch { return null; }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (isBlockedInternalHost(parsed.hostname)) return null;
     const a = document.createElement('a');
     a.className = 'tile';
     a.href = parsed.href;
@@ -319,10 +337,12 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
     top.className = 'tile-top';
     const ico = document.createElement('div');
     ico.className = 'tile-ico';
-    const img = document.createElement('img');
-    img.src = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=32`;
-    img.onerror = () => { img.style.display = 'none'; };
-    ico.appendChild(img);
+    const badge = document.createElement('span');
+    badge.style.fontSize = '12px';
+    badge.style.fontWeight = '700';
+    badge.style.color = 'var(--accent)';
+    badge.textContent = (String(title || host).trim().charAt(0) || '•').toUpperCase();
+    ico.appendChild(badge);
     const name = document.createElement('span');
     name.className = 'tile-name';
     name.textContent = title || host;
@@ -366,16 +386,53 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+fn generate_csp_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let a = RandomState::new().hash_one((n, minus_core::now_ms()));
+    let b = RandomState::new().hash_one((n.wrapping_mul(0x9E37_79B9_7F4A_7C15), std::process::id()));
+    format!("{a:016x}{b:016x}")
+}
+
+fn render_browser_home_parts() -> (String, String) {
+    let nonce = generate_csp_nonce();
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    );
+    let html = START_PAGE_HTML.replace("__CSP_NONCE__", &nonce);
+    (csp, html)
+}
+
 pub async fn api_browser_home_page() -> impl IntoResponse {
+    let (csp, html) = render_browser_home_parts();
     (
         [
-            (
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https: data:; connect-src 'none'; form-action https:; frame-ancestors 'none'; base-uri 'none'",
-            ),
-            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
-            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, csp),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY".to_string()),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (axum::http::header::REFERRER_POLICY, "no-referrer".to_string()),
         ],
-        Html(START_PAGE_HTML),
+        Html(html),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_home_uses_per_request_script_nonce_and_no_external_favicons() {
+        let (csp1, html1) = render_browser_home_parts();
+        let (csp2, html2) = render_browser_home_parts();
+        assert_ne!(csp1, csp2);
+        assert!(csp1.contains("img-src 'self' data:;"));
+        assert!(!csp1.contains("script-src 'unsafe-inline'"));
+        assert!(!csp1.contains("google.com"));
+        assert!(!html1.contains("google.com/s2/favicons"));
+        assert!(!html1.contains("__CSP_NONCE__"));
+        assert!(html2.contains("<script nonce=\""));
+    }
 }

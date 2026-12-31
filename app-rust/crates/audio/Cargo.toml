@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "minus-audio"
 version.workspace = true
 edition.workspace = true
@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 minus-core = { path = "../core" }
 serde_json.workspace = true
+
+[lints]
+workspace = true

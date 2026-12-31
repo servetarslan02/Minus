@@ -53,6 +53,8 @@ def getir(url, baslik=None, ham=False):
             veri = r.read()
     except urllib.error.HTTPError as e:
         sys.exit(f"HATA: {url.split('?')[0]} -> {e.code} {e.reason}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        sys.exit(f"HATA: {url.split('?')[0]} -> baglanti hatasi ({getattr(e, 'reason', e)})")
     return veri if ham else json.loads(veri)
 
 
@@ -73,7 +75,12 @@ def kaynak_yaz(klasor, kaynak, varlik_id, ad, lisans, url):
 
 
 def secenek(args, ad, varsayilan=None):
-    return args[args.index(ad) + 1] if ad in args else varsayilan
+    if ad not in args:
+        return varsayilan
+    idx = args.index(ad)
+    if idx + 1 >= len(args):
+        sys.exit(f"HATA: {ad} secenegi icin deger gerekli")
+    return args[idx + 1]
 
 
 def pozisyonel(args):
@@ -104,28 +111,124 @@ def ph_ara(terim, args):
     print(f"toplam_gosterilen={n}")
 
 
+def guvenli_ad(parca):
+    """Tek segmentli dosya veya klasör adını yol geçişi / özel karakterlere karşı doğrular."""
+    temiz = str(parca or "").strip()
+    if (
+        not temiz
+        or temiz in (".", "..")
+        or "/" in temiz
+        or "\\" in temiz
+        or ":" in temiz
+        or "\x00" in temiz
+        or any(ord(c) < 32 for c in temiz)
+    ):
+        raise ValueError(f"Güvenlik engeli: geçersiz dosya/klasör adı: {parca!r}")
+    return temiz
+
+
+def guvenli_yol(kok, goreli):
+    """`goreli` yolunu `kok` dizini altına kilitler (Path Traversal / symlink kaçışı koruması)."""
+    kok_real = os.path.realpath(kok)
+    parca = str(goreli or "").replace("\\", "/")
+    if not parca or parca.startswith("/") or "\x00" in parca or ":" in parca:
+        raise ValueError(f"Güvenlik engeli: geçersiz göreli yol: {goreli!r}")
+    hedef = os.path.realpath(os.path.join(kok_real, *parca.split("/")))
+    if os.path.commonpath([kok_real, hedef]) != kok_real or hedef == kok_real:
+        raise ValueError(f"Güvenlik engeli: hedef dizin dışına çıkış tespit edildi: {goreli!r}")
+    return hedef
+
+
+def guvenli_zip_ac(zp, hedef_dizin, max_bytes=512 * 1024 * 1024, max_files=10000):
+    """Zip-Slip, symlink ve Zip Bomb korumalı, 2 aşamalı atomik ZIP çıkarıcı."""
+    hedef_real = os.path.realpath(hedef_dizin)
+    with zipfile.ZipFile(zp) as z:
+        infos = z.infolist()
+        # 1. Aşama: Tek bir bayt bile diske yazmadan tüm girdileri doğrula
+        plan = []
+        planlanan_bayt = 0
+        planlanan_dosya = 0
+        for info in infos:
+            ad = info.filename.replace("\\", "/")
+            # Symlink girdilerini reddet (POSIX S_IFLNK = 0o120000)
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"Güvenlik engeli: ZIP içinde sembolik bağ reddedildi: {ad}")
+            if not ad or ad == "/" or ad.startswith("/") or ":" in ad or "\x00" in ad:
+                raise ValueError(f"Güvenlik engeli: ZIP içinde güvensiz yol: {ad}")
+            parcalar = [p for p in ad.split("/") if p]
+            if any(p == ".." for p in parcalar):
+                raise ValueError(f"Güvenlik engeli: ZIP içinde '..' path traversal tespit edildi: {ad}")
+            if not parcalar:
+                continue
+            hedef = os.path.realpath(os.path.join(hedef_real, *parcalar))
+            if os.path.commonpath([hedef_real, hedef]) != hedef_real:
+                raise ValueError(f"Güvenlik engeli: ZIP hedef dizin dışına çıkıyor: {ad}")
+            if info.is_dir():
+                plan.append((info, hedef, True))
+                continue
+            planlanan_dosya += 1
+            if planlanan_dosya > max_files:
+                raise ValueError(f"Güvenlik engeli: ZIP dosya sayısı sınırı aşıldı (>{max_files})")
+            planlanan_bayt += max(info.file_size, 0)
+            if planlanan_bayt > max_bytes:
+                raise ValueError(f"Güvenlik engeli: ZIP açılmış boyut sınırı aşıldı (>{max_bytes} bayt)")
+            plan.append((info, hedef, False))
+
+        # 2. Aşama: Çıkarma; akış sırasında sınır aşılırsa oluşturulan dosyaları temizle
+        os.makedirs(hedef_real, exist_ok=True)
+        toplam_bayt = 0
+        olusturulan_dosyalar = []
+        try:
+            for info, hedef, is_dir in plan:
+                if is_dir:
+                    os.makedirs(hedef, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(hedef), exist_ok=True)
+                with z.open(info, "r") as src, open(hedef, "wb") as dst:
+                    olusturulan_dosyalar.append(hedef)
+                    while True:
+                        blok = src.read(65536)
+                        if not blok:
+                            break
+                        toplam_bayt += len(blok)
+                        if toplam_bayt > max_bytes:
+                            raise ValueError(f"Güvenlik engeli: ZIP açılmış boyut sınırı aşıldı (>{max_bytes} bayt)")
+                        dst.write(blok)
+        except Exception:
+            for yol in reversed(olusturulan_dosyalar):
+                try:
+                    os.remove(yol)
+                except OSError:
+                    pass
+            raise
+
+
 def ph_indir(vid, hedef, args):
     coz = secenek(args, "--cozunurluk", "1k")
-    f = getir(f"https://api.polyhaven.com/files/{vid}")
-    k = os.path.join(hedef, vid)
+    vid_ok = guvenli_ad(vid)
+    f = getir(f"https://api.polyhaven.com/files/{vid_ok}")
+    k = guvenli_yol(hedef, vid_ok)
     if "hdri" in f:
         s = f["hdri"].get(coz) or next(iter(f["hdri"].values()))
         dosya = s["hdr"]["url"]
-        kaydet(dosya, os.path.join(k, os.path.basename(dosya)))
+        kaydet(dosya, guvenli_yol(k, guvenli_ad(os.path.basename(dosya))))
     elif "fbx" in f or "gltf" in f:
         bicim = "fbx" if "fbx" in f else "gltf"   # Unity FBX'i dogal okur; glTF icin paket gerekir
         s = f[bicim].get(coz) or next(iter(f[bicim].values()))
         ana = s[bicim]
-        kaydet(ana["url"], os.path.join(k, os.path.basename(ana["url"])))
+        kaydet(ana["url"], guvenli_yol(k, guvenli_ad(os.path.basename(ana["url"]))))
         for yol, e in (ana.get("include") or {}).items():
-            kaydet(e["url"], os.path.join(k, yol))
+            inc_url = e.get("url", "") if isinstance(e, dict) else ""
+            if urllib.parse.urlparse(inc_url).scheme not in ("http", "https"):
+                sys.exit(f"HATA: gecersiz include URL: {inc_url}")
+            kaydet(inc_url, guvenli_yol(k, yol))
     else:
         for harita in ("Diffuse", "nor_gl", "Rough", "AO", "Displacement", "arm"):
             if harita in f:
                 s = f[harita].get(coz) or next(iter(f[harita].values()))
                 u = (s.get("jpg") or s.get("png") or next(iter(s.values())))["url"]
-                kaydet(u, os.path.join(k, os.path.basename(u)))
-    kaynak_yaz(hedef, "polyhaven", vid, vid, "CC0", f"https://polyhaven.com/a/{vid}")
+                kaydet(u, guvenli_yol(k, guvenli_ad(os.path.basename(u))))
+    kaynak_yaz(hedef, "polyhaven", vid_ok, vid_ok, "CC0", f"https://polyhaven.com/a/{vid_ok}")
     print(f"indirildi: {k}")
 
 
@@ -139,17 +242,17 @@ def ac_ara(terim, args):
 
 def ac_indir(vid, hedef, args):
     coz = secenek(args, "--cozunurluk", "1K-JPG")
-    d = getir("https://ambientcg.com/api/v2/full_json?" + urllib.parse.urlencode({"id": vid, "include": "downloadData"}))
+    vid_ok = guvenli_ad(vid)
+    d = getir("https://ambientcg.com/api/v2/full_json?" + urllib.parse.urlencode({"id": vid_ok, "include": "downloadData"}))
     a = d["foundAssets"][0]
     for v in a["downloadFolders"]["default"]["downloadFiletypeCategories"]["zip"]["downloads"]:
         if v["attribute"] == coz:
-            k = os.path.join(hedef, vid)
-            zp = os.path.join(k, v["fileName"])
+            k = guvenli_yol(hedef, vid_ok)
+            zp = guvenli_yol(k, guvenli_ad(os.path.basename(v["fileName"])))
             kaydet(v["downloadLink"], zp)
-            with zipfile.ZipFile(zp) as z:
-                z.extractall(k)
+            guvenli_zip_ac(zp, k)
             os.remove(zp)
-            kaynak_yaz(hedef, "ambientcg", vid, a.get("displayName", vid), "CC0", f"https://ambientcg.com/a/{vid}")
+            kaynak_yaz(hedef, "ambientcg", vid_ok, a.get("displayName", vid_ok), "CC0", f"https://ambientcg.com/a/{vid_ok}")
             print(f"indirildi: {k}")
             return
     sys.exit("HATA: bu cozunurluk yok. Secenekler: " + ", ".join(
@@ -167,8 +270,9 @@ def fs_lisans(url):
 
 
 def fs_ara(terim, args):
-    p = {"query": terim, "page_size": 10, "fields": "id,name,duration,license,username,tags", "token": anahtar("FREESOUND_KEY")}
-    d = getir("https://freesound.org/apiv2/search/text/?" + urllib.parse.urlencode(p))
+    t = anahtar("FREESOUND_KEY")
+    p = {"query": terim, "page_size": 10, "fields": "id,name,duration,license,username,tags"}
+    d = getir("https://freesound.org/apiv2/search/text/?" + urllib.parse.urlencode(p), baslik={"Authorization": f"Token {t}"})
     for s in d.get("results", []):
         print(f'id={s["id"]}  "{s["name"]}"  {s["duration"]:.1f}sn  {fs_lisans(s["license"])}  by {s["username"]}')
     print(f'toplam={d.get("count", 0)}')
@@ -176,14 +280,15 @@ def fs_ara(terim, args):
 
 def fs_indir(sid, hedef, args):
     t = anahtar("FREESOUND_KEY")
-    s = getir(f"https://freesound.org/apiv2/sounds/{sid}/?token={t}")
+    sid_ok = guvenli_ad(sid)
+    s = getir(f"https://freesound.org/apiv2/sounds/{sid_ok}/", baslik={"Authorization": f"Token {t}"})
     lis = s["license"]
     if "nc" in lis.lower() or "noncommercial" in lis.lower():
         sys.exit(f"HATA: lisans ticari kullanima kapali ({lis}). Baska ses sec.")
     u = s["previews"]["preview-hq-mp3"]   # orijinal dosya OAuth ister; hq onizleme anahtarla iner
-    dosya = os.path.join(hedef, f"{sid}_{re.sub(r'[^a-z0-9]+', '-', s['name'].lower())[:40]}.mp3")
+    dosya = guvenli_yol(hedef, f"{sid_ok}_{re.sub(r'[^a-z0-9]+', '-', s['name'].lower())[:40]}.mp3")
     kaydet(u, dosya)
-    kaynak_yaz(hedef, "freesound", sid, s["name"], lis, s["url"] + f" (yazar: {s['username']})")
+    kaynak_yaz(hedef, "freesound", sid_ok, s["name"], lis, s["url"] + f" (yazar: {s['username']})")
     print(f"indirildi: {dosya}  lisans: {lis}")
 
 
@@ -206,21 +311,21 @@ SK_LISANS = {"CC0 Public Domain", "CC Attribution"}
 
 def sk_indir(uid, hedef, args):
     t = anahtar("SKETCHFAB_TOKEN")
-    m = getir(f"https://api.sketchfab.com/v3/models/{uid}")
+    uid_ok = guvenli_ad(uid)
+    m = getir(f"https://api.sketchfab.com/v3/models/{uid_ok}")
     lis = (m.get("license") or {}).get("label", "?")
     if lis not in SK_LISANS:
         sys.exit(f"HATA: lisans oyuna uygun degil ({lis}); yalnizca CC0/CC-BY. Baska model sec.")
-    d = getir(f"https://api.sketchfab.com/v3/models/{uid}/download", {"Authorization": f"Token {t}"})
+    d = getir(f"https://api.sketchfab.com/v3/models/{uid_ok}/download", {"Authorization": f"Token {t}"})
     u = (d.get("gltf") or d.get("source") or {}).get("url")
     if not u:
         sys.exit("HATA: indirme baglantisi yok (model indirilebilir degil).")
-    k = os.path.join(hedef, uid)
-    zp = os.path.join(k, "model.zip")
+    k = guvenli_yol(hedef, uid_ok)
+    zp = guvenli_yol(k, "model.zip")
     kaydet(u, zp)
-    with zipfile.ZipFile(zp) as z:
-        z.extractall(k)
+    guvenli_zip_ac(zp, k)
     os.remove(zp)
-    kaynak_yaz(hedef, "sketchfab", uid, m["name"], lis, m["viewerUrl"] + f" (yazar: {m['user']['username']})")
+    kaynak_yaz(hedef, "sketchfab", uid_ok, m["name"], lis, m["viewerUrl"] + f" (yazar: {m['user']['username']})")
     print(f"indirildi: {k}  lisans: {lis}")
 
 
@@ -264,13 +369,13 @@ def oga_indir(slug, hedef, args):
                          if urllib.parse.unquote(u).lower().endswith(OGA_UZANTI)))
     if not linkler:
         sys.exit("HATA: sayfada indirilebilir dosya bulunamadi.")
-    k = os.path.join(hedef, slug)
+    k = guvenli_yol(hedef, slug_ok)
     for u in linkler:
-        dosya = os.path.join(k, urllib.parse.unquote(u.rsplit("/", 1)[1]))
+        dosya_adi = guvenli_ad(os.path.basename(urllib.parse.unquote(u.rsplit("/", 1)[1])))
+        dosya = guvenli_yol(k, dosya_adi)
         kaydet(u, dosya)
         if dosya.lower().endswith(".zip"):
-            with zipfile.ZipFile(dosya) as z:
-                z.extractall(os.path.splitext(dosya)[0])
+            guvenli_zip_ac(dosya, os.path.splitext(dosya)[0])
             os.remove(dosya)
     kaynak_yaz(hedef, "opengameart", slug, ad, uygun[0], f"{OGA}/content/{slug} (yazar: {yazar})")
     print(f"indirildi: {k}  ({len(linkler)} dosya)  lisans: {uygun[0]}  yazar: {yazar}")
@@ -302,8 +407,15 @@ def itch_ara(terim, args):
 def itch_indir(kimlik, hedef, args):
     import http.cookiejar
 
-    yazar, slug = kimlik.split("/", 1)
-    sayfa = f"https://{yazar}.itch.io/{slug}"
+    if "/" not in str(kimlik or ""):
+        raise ValueError(f"Güvenlik engeli: geçersiz itch.io kimliği (yazar/slug beklenir): {kimlik!r}")
+    yazar, slug = str(kimlik).split("/", 1)
+    if not re.fullmatch(r"[a-z0-9-]+", yazar):
+        raise ValueError(f"Güvenlik engeli: geçersiz itch.io yazar adı: {yazar!r}")
+    slug_ok = guvenli_ad(slug)
+    if not re.fullmatch(r"[a-z0-9._-]+", slug_ok, re.IGNORECASE):
+        raise ValueError(f"Güvenlik engeli: geçersiz itch.io paket adı: {slug!r}")
+    sayfa = f"https://{yazar}.itch.io/{slug_ok}"
     ac = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     ac.addheaders = [("User-Agent", "Mozilla/5.0")]
 
@@ -333,19 +445,18 @@ def itch_indir(kimlik, hedef, args):
     yuklemeler = re.findall(r'data-upload_id="(\d+)".*?class="name" title="([^"]+)"', ds, re.S)
     if not yuklemeler or not csrf2:
         sys.exit("HATA: ucretsiz dosya yok (yalnizca ucretli surumler olabilir).")
-    k = os.path.join(hedef, slug)
+    k = guvenli_yol(hedef, slug_ok)
     os.makedirs(k, exist_ok=True)
     for uid, ad in yuklemeler:
         f = json.loads(al(f"{sayfa}/file/{uid}?source=game_download", {"csrf_token": csrf2.group(1)}))
         if "url" not in f:
             print(f"atlandi: {ad} ({f.get('errors') or f})")
             continue
-        dosya = os.path.join(k, re.sub(r'[<>:"/\\|?*]', "_", ad))
+        dosya = guvenli_yol(k, guvenli_ad(re.sub(r'[<>:"/\\|?*]', "_", os.path.basename(ad))))
         with open(dosya, "wb") as h:
             h.write(al(f["url"]))
         if dosya.lower().endswith(".zip"):
-            with zipfile.ZipFile(dosya) as z:
-                z.extractall(os.path.splitext(dosya)[0])
+            guvenli_zip_ac(dosya, os.path.splitext(dosya)[0])
             os.remove(dosya)
         print(f"indi: {ad}")
     baslik = re.search(r"<title>([^<]+)</title>", s)
@@ -363,7 +474,10 @@ def kenney_ara(terim, args):
 
 
 def kenney_indir(slug, hedef, args):
-    sayfa = f"https://kenney.nl/assets/{slug}"
+    slug_ok = guvenli_ad(slug)
+    if not re.fullmatch(r"[a-z0-9-]+", slug_ok):
+        raise ValueError(f"Güvenlik engeli: geçersiz Kenney paket adı: {slug!r}")
+    sayfa = f"https://kenney.nl/assets/{slug_ok}"
     b = {"User-Agent": "Mozilla/5.0", "Referer": sayfa}
     s = getir(sayfa, b, ham=True).decode("utf-8", "replace")
     if "publicdomain/zero" not in s:
@@ -374,13 +488,12 @@ def kenney_indir(slug, hedef, args):
     u = getir(f"https://kenney.nl/download-link/{m.group(1)}", {**b, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"}).get("url")
     if not u:
         sys.exit("HATA: indirme baglantisi alinamadi.")
-    k = os.path.join(hedef, slug)
-    zp = os.path.join(k, f"{slug}.zip")
+    k = guvenli_yol(hedef, slug_ok)
+    zp = guvenli_yol(k, f"{slug_ok}.zip")
     kaydet(u, zp, b)
-    with zipfile.ZipFile(zp) as z:
-        z.extractall(k)
+    guvenli_zip_ac(zp, k)
     os.remove(zp)
-    kaynak_yaz(hedef, "kenney", slug, slug, "CC0", sayfa)
+    kaynak_yaz(hedef, "kenney", slug_ok, slug_ok, "CC0", sayfa)
     print(f"indirildi: {k}  lisans: CC0")
 
 

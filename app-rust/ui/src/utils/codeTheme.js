@@ -1,6 +1,6 @@
 import { themes } from "prism-react-renderer";
 
-export const EXT_TO_PRISM_LANG = {
+const EXT_TO_PRISM_LANG = {
   js: "javascript", mjs: "javascript", cjs: "javascript",
   jsx: "jsx", ts: "typescript", tsx: "tsx",
   py: "python", pyw: "python",
@@ -71,18 +71,13 @@ export function detectGenericOutputKind(toolName, text) {
   const name = String(toolName || "").toLowerCase();
   if (
     name.includes("tree") ||
-    name.includes("dizin_listele") ||
-    name.includes("list_dir") ||
-    name.includes("agac")
+    name.includes("list_dir")
   ) {
     return "tree";
   }
   if (
-    name.includes("dosya_ara") ||
     name.includes("grep") ||
-    name.includes("search_file") ||
-    name.includes("find_file") ||
-    name.includes("metin_ara")
+    name.includes("search_file")
   ) {
     return "search";
   }
@@ -103,9 +98,13 @@ export function detectGenericOutputKind(toolName, text) {
 
 export function parseSearchLine(line) {
   if (typeof line !== "string") return null;
+  // Dosya başlığı altında gruplu biçim: "12: eşleşme", "13- çevre satırı"
+  const grouped = line.match(/^(\d+)([:-]) (.*)$/);
+  if (grouped) return { file: "", lineNum: grouped[1], content: grouped[3], isMatch: grouped[2] === ":" };
+  // Kayıtlı eski sohbetlerdeki "dosya:satır: metin" biçimi
   const m = line.match(/^((?:[a-zA-Z]:)?[^:\n]+):(\d+)(?::\d+)?:\s?(.*)$/);
   if (!m) return null;
-  return { file: m[1], lineNum: m[2], content: m[3] };
+  return { file: m[1], lineNum: m[2], content: m[3], isMatch: true };
 }
 
 export function parseDirListLine(line) {

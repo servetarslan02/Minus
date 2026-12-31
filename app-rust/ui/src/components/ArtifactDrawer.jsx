@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Highlight } from "prism-react-renderer";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
+import { injectSrcDocCsp } from "../utils/safeHtml.js";
 
 const MermaidBlock = lazy(() => import("./MermaidBlock.jsx"));
 
@@ -13,10 +14,10 @@ function buildSrcDoc(lang, code, theme) {
   const fg = isDark ? "#f3f3f6" : "#18181b";
 
   if (lang === "svg") {
-    return `<!doctype html><html><head><meta charset="utf-8"><style>
+    return injectSrcDocCsp(`<!doctype html><html><head><meta charset="utf-8"><style>
       html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};font-family:system-ui,sans-serif;overflow:auto;}
       svg{max-width:96%;max-height:96%;height:auto;}
-    </style></head><body>${code}</body></html>`;
+    </style></head><body>${code}</body></html>`);
   }
 
   if (lang === "mermaid") {
@@ -25,11 +26,11 @@ function buildSrcDoc(lang, code, theme) {
 
   const trimmed = String(code || "").trimStart().toLowerCase();
   if (trimmed.startsWith("<!doctype") || trimmed.startsWith("<html")) {
-    return code;
+    return injectSrcDocCsp(code);
   }
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
+  return injectSrcDocCsp(`<!doctype html><html><head><meta charset="utf-8"><style>
     html,body{margin:0;padding:16px;min-height:100%;box-sizing:border-box;background:${bg};color:${fg};font-family:system-ui,sans-serif;}
-  </style></head><body>${code}</body></html>`;
+  </style></head><body>${code}</body></html>`);
 }
 
 export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {

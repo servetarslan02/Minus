@@ -1,7 +1,7 @@
 mod tabs;
 pub use tabs::{
-    native_browser_tabs_json, native_browser_url, native_browser_visible, send_window_cmd,
-    WindowCmd, DEFAULT_HOME_URL,
+    default_home_url, native_browser_tabs_json, native_browser_url, native_browser_visible,
+    send_window_cmd, WindowCmd, DEFAULT_HOME_URL,
 };
 use tabs::{
     is_main_jarvis_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
@@ -11,31 +11,78 @@ use tabs::{
 
 const ICON_RGBA_48: &[u8] = include_bytes!("../minus-icon-48.rgba");
 
-pub fn apply_webview2_memory_flags() {
-    // Mevcut kullanıcı tanımı yoksa WebView2'yi yüksek görsel kalite + 144 FPS akıcılık + dengeli RAM ve canlı CDP (:9222) ile yapılandır
-    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
-        let flags = [
-            "--remote-debugging-port=9222",
-            "--renderer-process-limit=2",
-            "--process-per-site",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-default-apps",
-            "--disable-breakpad",
-            "--disable-domain-reliability",
-            "--disable-spell-checking",
-            "--disk-cache-size=16777216",
-            "--media-cache-size=4194304",
-            "--disable-features=BackForwardCache,Translate,OptimizationHints,MediaRouter,msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,AutofillServerCommunication,DialMediaRouteProvider,InterestFeedContentSuggestions,Spellcheck",
-            "--js-flags=\"--max-old-space-size=256\"",
-        ]
-        .join(" ");
-        unsafe {
-            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", flags);
-        }
+pub(crate) fn build_webview2_flags(enable_cdp: bool) -> String {
+    let mut flags: Vec<&str> = Vec::with_capacity(14);
+    if enable_cdp {
+        flags.push("--remote-debugging-port=9222");
+        flags.push("--remote-debugging-address=127.0.0.1");
     }
+    flags.extend([
+        "--renderer-process-limit=2",
+        "--process-per-site",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-breakpad",
+        "--disable-domain-reliability",
+        "--disable-spell-checking",
+        "--disk-cache-size=16777216",
+        "--media-cache-size=4194304",
+        "--disable-features=BackForwardCache,Translate,OptimizationHints,MediaRouter,msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,AutofillServerCommunication,DialMediaRouteProvider,InterestFeedContentSuggestions,Spellcheck",
+        "--js-flags=\"--max-old-space-size=256\"",
+    ]);
+    flags.join(" ")
+}
+
+pub fn apply_webview2_memory_flags() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Release derlemede CDP (:9222) güvenlik nedeniyle varsayılan kapalıdır;
+        // yalnızca debug derlemede veya açık `MINUS_ENABLE_CDP=1` opt-in ile açılır.
+        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+            let enable_cdp = cfg!(debug_assertions)
+                || std::env::var("MINUS_ENABLE_CDP").ok().as_deref() == Some("1");
+            let flags = build_webview2_flags(enable_cdp);
+            unsafe {
+                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", flags);
+            }
+        }
+    });
+}
+
+pub(crate) fn url_origin_key(raw: &str) -> Option<String> {
+    let u = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = u.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port = u.port_or_known_default()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+pub(crate) fn can_eval_on_tab(
+    tab_id: u32,
+    tab_url: &str,
+    req_tab_id: Option<u32>,
+    expected_origin: Option<&str>,
+) -> bool {
+    // Fail-closed: tab_id ve expected_origin zorunlu; tehlikeli/korumalı URL'lerde JS çalıştırılmaz
+    let (Some(wanted_id), Some(exp)) = (req_tab_id, expected_origin) else {
+        return false;
+    };
+    if wanted_id != tab_id || is_main_jarvis_ui_url(tab_url) || !is_webview_url_allowed(tab_url) {
+        return false;
+    }
+    let Some(exp_key) = url_origin_key(exp) else {
+        return false;
+    };
+    let Some(actual_key) = url_origin_key(tab_url) else {
+        return false;
+    };
+    exp_key == actual_key
 }
 
 const MAX_NATIVE_TABS: usize = 12;
@@ -53,6 +100,32 @@ fn persistent_webview_profile_dir(subdir: &str) -> std::path::PathBuf {
 
 pub(crate) fn is_webview_url_allowed(raw: &str) -> bool {
     minus_browser::is_safe_browser_navigation_url(raw).is_ok()
+}
+
+pub(crate) fn is_devtools_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var("MINUS_ENABLE_CDP").ok().as_deref() == Some("1")
+}
+
+pub(crate) fn extract_app_origin(url: &str) -> String {
+    let low = url.trim().to_ascii_lowercase();
+    if let Some(scheme_end) = low.find("://") {
+        let rest = &low[scheme_end + 3..];
+        let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+        format!("{}{}", &low[..scheme_end + 3], host_port)
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn is_main_webview_nav_allowed(nav_url: &str, nav_origin: &str) -> bool {
+    let low = nav_url.trim().to_ascii_lowercase();
+    if low == "about:blank" {
+        return true;
+    }
+    if let Some(blob_inner) = low.strip_prefix("blob:") {
+        return is_same_app_origin(blob_inner, nav_origin);
+    }
+    is_same_app_origin(nav_url, nav_origin)
 }
 
 pub(crate) fn is_same_app_origin(nav_url: &str, app_origin: &str) -> bool {
@@ -78,8 +151,9 @@ fn build_child_tab(
     rect: wry::Rect,
     visible: bool,
 ) -> Option<NativeTab> {
+    let home_url = default_home_url();
     let clean_url = if url.trim().is_empty() || !is_webview_url_allowed(url) {
-        DEFAULT_HOME_URL
+        home_url.as_str()
     } else {
         url.trim()
     };
@@ -87,7 +161,7 @@ fn build_child_tab(
         .with_url(clean_url)
         .with_bounds(rect)
         .with_visible(visible)
-        .with_devtools(true)
+        .with_devtools(is_devtools_enabled())
         .with_initialization_script(COOKIE_CONSENT_AUTO_DISMISS_JS)
         .with_navigation_handler(move |nav_url| {
             if !is_webview_url_allowed(&nav_url) {
@@ -165,27 +239,14 @@ pub fn run_window(url: String) -> wry::Result<()> {
     let initial_focus_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial_focus_flag = initial_focus_done.clone();
 
-    let app_origin = {
-        let low = url.to_ascii_lowercase();
-        if let Some(scheme_end) = low.find("://") {
-            let rest = &low[scheme_end + 3..];
-            let host_port = rest.split('/').next().unwrap_or("");
-            format!("{}{}", &low[..scheme_end + 3], host_port)
-        } else {
-            String::new()
-        }
-    };
+    let app_origin = extract_app_origin(&url);
     let nav_origin = app_origin.clone();
     let webview = wry::WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&url)
         .with_background_color((24, 24, 28, 255))
-        .with_devtools(true)
+        .with_devtools(is_devtools_enabled())
         .with_navigation_handler(move |nav_url| {
-            let low = nav_url.to_ascii_lowercase();
-            if low.starts_with("about:") || low.starts_with("blob:") {
-                return true;
-            }
-            if is_same_app_origin(&nav_url, &nav_origin) {
+            if is_main_webview_nav_allowed(&nav_url, &nav_origin) {
                 return true;
             }
             // Dış URL'lerin ana Minus arayüzünü ezmesini engelle; gömülü tarayıcı sekmesine yönlendir.
@@ -246,10 +307,16 @@ pub fn run_window(url: String) -> wry::Result<()> {
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
             } => {
+                if let Ok(mut g) = window_proxy_store().lock() {
+                    *g = None;
+                }
                 crate::server::shutdown_all_processes();
                 *control_flow = tao::event_loop::ControlFlow::Exit;
             }
             tao::event::Event::LoopDestroyed => {
+                if let Ok(mut g) = window_proxy_store().lock() {
+                    *g = None;
+                }
                 crate::server::shutdown_all_processes();
             }
             tao::event::Event::WindowEvent {
@@ -415,11 +482,12 @@ pub fn run_window(url: String) -> wry::Result<()> {
                     }
                 }
                 WindowCmd::BrowserHome => {
-                    set_native_browser_url(DEFAULT_HOME_URL);
+                    let home = default_home_url();
+                    set_native_browser_url(&home);
                     if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == active_tab_id) {
-                        tab.url = DEFAULT_HOME_URL.to_string();
-                        tab.title = short_title_from_url(DEFAULT_HOME_URL);
-                        let _ = tab.webview.load_url(DEFAULT_HOME_URL);
+                        tab.url = home.clone();
+                        tab.title = short_title_from_url(&home);
+                        let _ = tab.webview.load_url(&home);
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
                     }
                 }
@@ -438,9 +506,20 @@ pub fn run_window(url: String) -> wry::Result<()> {
                         let _ = tab.webview.evaluate_script("window.location.reload()");
                     }
                 }
-                WindowCmd::BrowserEval(js) => {
-                    if let Some(tab) = browser_tabs.iter().find(|t| t.id == active_tab_id) {
-                        let _ = tab.webview.evaluate_script(&js);
+                WindowCmd::BrowserEval {
+                    tab_id,
+                    expected_origin,
+                    script,
+                } => {
+                    if let Some(tab) = browser_tabs.iter().find(|t| t.id == active_tab_id)
+                        && can_eval_on_tab(
+                            tab.id,
+                            &tab.url,
+                            tab_id,
+                            expected_origin.as_deref(),
+                        )
+                    {
+                        let _ = tab.webview.evaluate_script(&script);
                     }
                 }
                 WindowCmd::TabNavigated { id, url } => {
@@ -503,5 +582,46 @@ mod webview_url_policy_tests {
         assert!(!is_same_app_origin(&format!("{origin}0/"), origin));
         assert!(!is_same_app_origin(&format!("{origin}@spoof/"), origin));
         assert!(!is_same_app_origin("data:text/html,<h1>blocked</h1>", origin));
+    }
+
+    #[test]
+    fn cdp_port_is_disabled_by_default_and_browser_eval_checks_tab_and_origin() {
+        use super::{build_webview2_flags, can_eval_on_tab};
+        let off = build_webview2_flags(false);
+        assert!(!off.contains("--remote-debugging-port"), "CDP kapalıyken port bayrağı olmamalı: {off}");
+        let on = build_webview2_flags(true);
+        assert!(on.contains("--remote-debugging-port=9222"));
+        assert!(on.contains("--remote-debugging-address=127.0.0.1"));
+
+        // BrowserEval fail-closed TOCTOU + ana UI + tehlikeli şema/port koruması
+        assert!(can_eval_on_tab(2, "https://example.com/page", Some(2), Some("https://example.com")));
+        assert!(!can_eval_on_tab(2, "https://example.com/page", None, Some("https://example.com")));
+        assert!(!can_eval_on_tab(2, "https://example.com/page", Some(2), None));
+        assert!(!can_eval_on_tab(3, "https://example.com/page", Some(2), Some("https://example.com")));
+        assert!(!can_eval_on_tab(2, "https://evil.example/page", Some(2), Some("https://example.com")));
+        assert!(!can_eval_on_tab(2, "http://127.0.0.1:8765/", Some(2), Some("http://127.0.0.1:8765")));
+        assert!(!can_eval_on_tab(2, "http://127.0.0.1:18081/", Some(2), Some("http://127.0.0.1:18081")));
+        assert!(!can_eval_on_tab(2, "file:///C:/Windows/win.ini", Some(2), Some("file://")));
+        assert!(!can_eval_on_tab(2, "javascript:alert(1)", Some(2), Some("https://example.com")));
+    }
+
+    #[test]
+    fn extract_app_origin_splits_query_and_fragment_and_restricts_about_blob() {
+        use super::{extract_app_origin, is_main_webview_nav_allowed};
+        assert_eq!(
+            extract_app_origin("http://127.0.0.1:8765?tab=1#top"),
+            "http://127.0.0.1:8765"
+        );
+        assert_eq!(
+            extract_app_origin("http://127.0.0.1:8765#frag"),
+            "http://127.0.0.1:8765"
+        );
+        let origin = "http://127.0.0.1:8765";
+        assert!(is_main_webview_nav_allowed("about:blank", origin));
+        assert!(!is_main_webview_nav_allowed("about:srcdoc", origin));
+        assert!(!is_main_webview_nav_allowed("about:config", origin));
+        assert!(is_main_webview_nav_allowed("blob:http://127.0.0.1:8765/uuid-1", origin));
+        assert!(!is_main_webview_nav_allowed("blob:https://evil.example/uuid-1", origin));
+        assert!(!is_main_webview_nav_allowed("blob:null/uuid-1", origin));
     }
 }

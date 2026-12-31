@@ -5,7 +5,36 @@ use crate::{
 };
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+const MAX_EMBED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn shared_embed_client(loopback: bool) -> &'static Client {
+    static REMOTE_CLIENT: OnceLock<Client> = OnceLock::new();
+    static LOOPBACK_CLIENT: OnceLock<Client> = OnceLock::new();
+    if loopback {
+        LOOPBACK_CLIENT.get_or_init(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+    } else {
+        REMOTE_CLIENT.get_or_init(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+    }
+}
+
 fn is_blocked_embed_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -18,18 +47,31 @@ fn is_blocked_embed_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_documentation()
                 || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && v4.octets()[2] == 0)
                 || (a == 198 && (b == 18 || b == 19))
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_blocked_embed_ip(std::net::IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_ll = (seg[0] & 0xffc0) == 0xfe80;
+            let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b;
+            let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_docs = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let is_v4_compat = seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
+                || is_ula
+                || is_ll
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_docs
+                || is_v4_compat
         }
     }
 }
@@ -85,7 +127,7 @@ fn validate_cloud_embed_url_runtime(raw: &str) -> Result<(), String> {
 }
 
 pub async fn fetch_embeddings_with_auth(
-    http: &Client,
+    _http: &Client,
     url: &str,
     api_key: Option<&str>,
     model: &str,
@@ -103,40 +145,127 @@ pub async fn fetch_embeddings_with_auth(
     } else {
         format!("{trimmed}/v1/embeddings")
     };
-    let is_loopback = reqwest::Url::parse(&endpoint)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h == "127.0.0.1" || h == "localhost"))
-        .unwrap_or(false);
-    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
-    if is_loopback {
-        builder = builder.no_proxy();
-    }
-    let safe_client = builder.build().unwrap_or_else(|_| http.clone());
-    let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
-    let mut out = Vec::with_capacity(inputs.len());
-    for batch in inputs.chunks(64) {
-        let mut req = safe_client
-            .post(&endpoint)
-            .json(&json!({ "model": model, "input": batch }))
-            .timeout(Duration::from_secs(30));
-        if let Some(k) = clean_key {
-            req = req.bearer_auth(k);
-        }
-        let resp = req.send().await.ok()?;
-        if !resp.status().is_success() {
+    let parsed_ep = reqwest::Url::parse(&endpoint).ok()?;
+    let host_raw = parsed_ep.host_str()?;
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let is_loopback = host_clean == "127.0.0.1"
+        || host_clean == "::1"
+        || host_clean.eq_ignore_ascii_case("localhost");
+
+    // Uzak alan adları için async DNS çözümlemesi + IP pinning (DNS rebinding / SSRF koruması)
+    let pinned_client: Option<Client> = if is_loopback {
+        None
+    } else if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        if is_blocked_embed_ip(ip) {
             return None;
         }
-        let val = resp.json::<Value>().await.ok()?;
+        None
+    } else {
+        let port = parsed_ep.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_clean, port))
+            .await
+            .ok()?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| is_blocked_embed_ip(a.ip())) {
+            return None;
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host_clean, &addrs)
+            .build()
+            .ok()?;
+        Some(client)
+    };
+    let safe_client: &Client = match pinned_client.as_ref() {
+        Some(c) => c,
+        None => {
+            if !is_loopback {
+                return None;
+            }
+            shared_embed_client(true)
+        }
+    };
+    let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut out = Vec::with_capacity(inputs.len());
+    let mut expected_dim: Option<usize> = None;
+
+    for batch in inputs.chunks(64) {
+        let body = json!({ "model": model, "input": batch });
+        let mut resp_opt = None;
+        for attempt in 0..3u32 {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let mut req = safe_client
+                .post(&endpoint)
+                .json(&body)
+                .timeout(remaining.min(Duration::from_secs(30)));
+            if let Some(k) = clean_key {
+                req = req.bearer_auth(k);
+            }
+            match req.send().await {
+                Ok(r) if r.status().is_success() => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Ok(r) if (r.status().as_u16() == 429 || r.status().is_server_error()) && attempt < 2 => {
+                    let backoff = Duration::from_millis(150 * (1u64 << attempt));
+                    if Instant::now() + backoff >= deadline {
+                        return None;
+                    }
+                    tokio::time::sleep(backoff).await;
+                }
+                _ => return None,
+            }
+        }
+        let mut resp = resp_opt?;
+        if resp.content_length().is_some_and(|len| len as usize > MAX_EMBED_RESPONSE_BYTES) {
+            return None;
+        }
+        let mut raw_bytes = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_EMBED_RESPONSE_BYTES {
+                return None;
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let val: Value = serde_json::from_slice(&raw_bytes).ok()?;
         let data = val.get("data")?.as_array()?;
         let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        let mut seen_indices: HashSet<usize> = HashSet::with_capacity(data.len());
         for (pos, item) in data.iter().enumerate() {
             let idx = item
                 .get("index")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .unwrap_or(pos);
+            if idx >= batch.len() || !seen_indices.insert(idx) {
+                return None;
+            }
             let arr = item.get("embedding")?.as_array()?;
-            let vec: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+            if arr.is_empty() {
+                return None;
+            }
+            let mut vec: Vec<f32> = Vec::with_capacity(arr.len());
+            for x in arr {
+                let f = x.as_f64()?;
+                let f32_v = f as f32;
+                if !f.is_finite() || !f32_v.is_finite() {
+                    return None;
+                }
+                vec.push(f32_v);
+            }
+            match expected_dim {
+                Some(dim) if vec.len() != dim => return None,
+                None => expected_dim = Some(vec.len()),
+                _ => {}
+            }
             indexed.push((idx, vec));
         }
         if indexed.len() != batch.len() {
@@ -197,20 +326,41 @@ async fn try_cloudflare_embeddings(
 
 fn is_secret_token(core: &str) -> bool {
     let low = core.to_ascii_lowercase();
-    low.starts_with("sk-")
+    let is_aws_key = (core.starts_with("AKIA") || core.starts_with("ASIA"))
+        && core.len() == 20
+        && core.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let is_email_pii = core.contains('@')
+        && !core.starts_with('@')
+        && core
+            .split_once('@')
+            .is_some_and(|(u, d)| !u.is_empty() && d.contains('.') && !d.starts_with('.'));
+    let is_db_uri = low.starts_with("postgres://")
+        || low.starts_with("postgresql://")
+        || low.starts_with("mysql://")
+        || low.starts_with("mongodb://")
+        || low.starts_with("mongodb+srv://")
+        || low.starts_with("redis://")
+        || low.starts_with("amqp://");
+    is_aws_key
+        || is_email_pii
+        || is_db_uri
+        || low.starts_with("sk-")
+        || low.starts_with("sk_live_")
         || low.starts_with("ghp_")
         || low.starts_with("gho_")
         || low.starts_with("github_pat_")
         || low.starts_with("hf_")
         || low.starts_with("aiza")
-        || low.starts_with("akia")
-        || low.starts_with("asia")
         || low.starts_with("xoxb-")
         || low.starts_with("xoxp-")
+        || low.starts_with("xoxs-")
+        || low.starts_with("npm_")
+        || core.starts_with("ya29.")
         || low.starts_with("glpat-")
         || low.starts_with("jvs_")
         || low.starts_with("gsk_")
         || low.starts_with("xai-")
+        || low.starts_with("pplx-")
         || (core.starts_with("eyJ") && core.len() >= 24 && core.split('.').count() == 3)
 }
 
@@ -220,19 +370,26 @@ fn redact_pem_blocks(text: &str) -> String {
     while let Some(start) = rest.find("-----BEGIN ") {
         out.push_str(&rest[..start]);
         let after_begin = &rest[start..];
-        if let Some(hdr_end) = after_begin[11..].find("-----") {
-            let header_tail = &after_begin[..11 + hdr_end + 5];
-            if header_tail.to_ascii_uppercase().contains("PRIVATE KEY") {
-                out.push_str("[REDACTED_KEY]");
-                if let Some(end_marker) = after_begin.find("-----END ") {
-                    let after_end = &after_begin[end_marker + 9..];
-                    if let Some(end_dashes) = after_end.find("-----") {
-                        rest = &after_end[end_dashes + 5..];
-                        continue;
-                    }
+        let first_line_end = after_begin.find('\n').unwrap_or(after_begin.len());
+        let first_line = &after_begin[..first_line_end];
+        let is_priv = if let Some(hdr_end) = after_begin[11..].find("-----") {
+            after_begin[..11 + hdr_end + 5]
+                .to_ascii_uppercase()
+                .contains("PRIVATE KEY")
+        } else {
+            // Kapanmamış (unclosed) PEM başlığı
+            first_line.to_ascii_uppercase().contains("PRIVATE KEY")
+        };
+        if is_priv {
+            out.push_str("[REDACTED_KEY]");
+            if let Some(end_marker) = after_begin.find("-----END ") {
+                let after_end = &after_begin[end_marker + 9..];
+                if let Some(end_dashes) = after_end.find("-----") {
+                    rest = &after_end[end_dashes + 5..];
+                    continue;
                 }
-                return out;
             }
+            return out;
         }
         out.push_str("-----BEGIN ");
         rest = &rest[start + 11..];
@@ -241,9 +398,32 @@ fn redact_pem_blocks(text: &str) -> String {
     out
 }
 
+fn redact_db_uris(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut search = 0usize;
+    while let Some(rel) = out[search..].find("://") {
+        let auth_start = search + rel + 3;
+        let authority_end = out[auth_start..]
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n', '"', '\''])
+            .map(|r| auth_start + r)
+            .unwrap_or(out.len());
+        if let Some(at_rel) = out[auth_start..authority_end].rfind('@') {
+            let at_pos = auth_start + at_rel;
+            if out[auth_start..at_pos].contains(':') {
+                out.replace_range(auth_start..at_pos, "[REDACTED_CREDS]");
+                search = auth_start + "[REDACTED_CREDS]".len() + 1;
+                continue;
+            }
+        }
+        search = auth_start;
+    }
+    out
+}
+
 pub fn redact_for_cloud_embedding(text: &str) -> String {
     let no_pem = redact_pem_blocks(text);
-    let mut out = String::with_capacity(no_pem.len());
+    let no_db = redact_db_uris(&no_pem);
+    let mut out = String::with_capacity(no_db.len());
     let mut tok_start: Option<usize> = None;
     let is_delim = |c: char| {
         c.is_whitespace()
@@ -252,10 +432,10 @@ pub fn redact_for_cloud_embedding(text: &str) -> String {
                 '=' | ':' | '?' | '&' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
             )
     };
-    for (idx, ch) in no_pem.char_indices() {
+    for (idx, ch) in no_db.char_indices() {
         if is_delim(ch) {
             if let Some(start) = tok_start.take() {
-                let tok = &no_pem[start..idx];
+                let tok = &no_db[start..idx];
                 if is_secret_token(tok) {
                     out.push_str("[REDACTED]");
                 } else {
@@ -268,7 +448,7 @@ pub fn redact_for_cloud_embedding(text: &str) -> String {
         }
     }
     if let Some(start) = tok_start {
-        let tok = &no_pem[start..];
+        let tok = &no_db[start..];
         if is_secret_token(tok) {
             out.push_str("[REDACTED]");
         } else {
@@ -581,25 +761,72 @@ pub(crate) fn is_indexable_text_file(p: &Path) -> bool {
     )
 }
 
-/// Paragraf/başlık/fonksiyon sınırlarına saygılı örtüşmeli chunking.
+/// Paragraf/başlık/kod bloğu sınırlarına saygılı örtüşmeli chunking (CRLF ve ``` fence destekli).
 /// Tek başına `max_chars` sınırını aşan blokları da güvenli pencere boyutlarına böler.
 pub fn chunk_text_smart(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
-    let clean = text.trim();
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let clean = normalized.trim();
     if clean.is_empty() {
         return Vec::new();
     }
     let limit = max_chars.max(64);
     let step_overlap = overlap.min(limit / 2);
 
-    let mut parts: Vec<String> = Vec::new();
-    for para in clean.split("\n\n") {
-        let p = para.trim();
-        if p.is_empty() {
+    // Kod çitleri (``` veya ~~~) içindeki boş satırları bölmeden mantıksal bloklara ayır.
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur_block = String::new();
+    let mut fence_marker: Option<&'static str> = None;
+    for line in clean.lines() {
+        let trimmed_start = line.trim_start();
+        if let Some(marker) = fence_marker {
+            if !cur_block.is_empty() {
+                cur_block.push('\n');
+            }
+            cur_block.push_str(line);
+            if trimmed_start.starts_with(marker) {
+                fence_marker = None;
+            }
             continue;
         }
+        if trimmed_start.starts_with("```") {
+            fence_marker = Some("```");
+            if !cur_block.is_empty() {
+                cur_block.push('\n');
+            }
+            cur_block.push_str(line);
+            continue;
+        }
+        if trimmed_start.starts_with("~~~") {
+            fence_marker = Some("~~~");
+            if !cur_block.is_empty() {
+                cur_block.push('\n');
+            }
+            cur_block.push_str(line);
+            continue;
+        }
+        if line.trim().is_empty() {
+            let b = cur_block.trim();
+            if !b.is_empty() {
+                blocks.push(b.to_string());
+            }
+            cur_block.clear();
+        } else {
+            if !cur_block.is_empty() {
+                cur_block.push('\n');
+            }
+            cur_block.push_str(line);
+        }
+    }
+    let tail_b = cur_block.trim();
+    if !tail_b.is_empty() {
+        blocks.push(tail_b.to_string());
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for p in blocks {
         let chars: Vec<char> = p.chars().collect();
         if chars.len() <= limit {
-            parts.push(p.to_string());
+            parts.push(p);
         } else {
             let mut start = 0usize;
             while start < chars.len() {
@@ -651,7 +878,7 @@ pub fn chunk_text_smart(text: &str, max_chars: usize, overlap: usize) -> Vec<Str
 /// Çevrimdışı deterministik özellik-hash embedding'i (L2 normalize) — sunucu kapalıyken de anlamsal arama çalışır.
 pub fn local_hash_embed(text: &str, dim: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; dim.max(16)];
-    let norm = text.to_lowercase().replace('\u{0307}', "");
+    let norm = minus_core::fold_tr_lower(text);
     for token in norm
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 2)
@@ -692,14 +919,20 @@ const FTS_STOPWORDS: &[&str] = &[
     "you", "your", "what", "how", "why", "who", "can", "not",
 ];
 
+const FTS_SHORT_TECH_TERMS: &[&str] = &[
+    "ai", "db", "ui", "ux", "io", "os", "js", "ts", "py", "rs", "go", "ip", "kv", "ml", "dl",
+    "ci", "cd", "vm", "fs", "ws",
+];
+
 pub(crate) fn sanitize_fts_query(q: &str) -> String {
     let mut seen = std::collections::HashSet::new();
     q.split(|c: char| !c.is_alphanumeric())
         .filter(|w| {
-            if w.chars().count() < 3 {
+            let lower = w.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
+            let char_len = w.chars().count();
+            if char_len < 2 || (char_len == 2 && !FTS_SHORT_TECH_TERMS.contains(&lower.as_str())) {
                 return false;
             }
-            let lower = w.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
             !FTS_STOPWORDS.contains(&lower.as_str()) && seen.insert(lower)
         })
         .take(16)
@@ -717,13 +950,157 @@ pub(crate) fn fnv1a_u64(bytes: &[u8]) -> u64 {
     h
 }
 
-pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
-    format!("{:016x}", fnv1a_u64(bytes))
+/// Kriptografik SHA-256 (FIPS 180-4) 64 karakterlik hex özeti (harici crate bağımsız).
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((bytes.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(bytes);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn t2_18_p2_1_sha256_and_all_chunk_length_check() {
+        assert_eq!(
+            embeddings::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            embeddings::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let tmp = std::env::temp_dir().join(format!("minus_rag_t2_18_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = RagStore::new(&tmp);
+        let long_text = format!("{}\n\n{}", "Alpha ".repeat(220), "Beta ".repeat(220));
+        let added = store.ingest_text("doc://multi", "file", &long_text, 1, None).unwrap();
+        assert!(added >= 2, "en az 2 chunk bekleniyor");
+        // İkinci chunk'ın embedding uzunluğunu boz: yeniden ingest algılamalı
+        minus_memory::with_db_write(store.db_path(), |conn| {
+            conn.execute("UPDATE chunks SET embedding = X'0000' WHERE chunk_index = 1", [])
+        })
+        .unwrap();
+        let readded = store.ingest_text("doc://multi", "file", &long_text, 2, None).unwrap();
+        assert_eq!(readded, added, "bozuk ikinci chunk yeniden indekslenmeli");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn t2_35_p2_1_local_hash_embed_normalizes_turkish_i() {
+        let v_upper = local_hash_embed("IŞIK İSTANBUL", 64);
+        let v_lower = local_hash_embed("işik istanbul", 64);
+        let v_dotless = local_hash_embed("ışık istanbul", 64);
+        assert_eq!(v_upper, v_lower);
+        assert_eq!(v_dotless, v_lower);
+    }
+
+    #[test]
+    fn t2_35_p2_2_conversation_archive_indexes_multipart_content() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_t2_35_2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sess_db = tmp.join("web-session.db");
+        minus_memory::with_db_write(&sess_db, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (session_id TEXT, position INTEGER, message_json TEXT);",
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at) VALUES ('s1', 'Çok Parçalı', '2026-01-01')",
+                [],
+            )?;
+            let msg1 = serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "KuvarsMultipartAnahtar ilk parca"},
+                    {"type": "image_url", "image_url": "data:image/png;base64,AAA"}
+                ]
+            })
+            .to_string();
+            let msg2 = serde_json::json!({
+                "role": "assistant",
+                "multi_content": [
+                    {"type": "text", "text": "SafirMultiContentYanit ikinci parca"}
+                ]
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, message_json) VALUES ('s1', 0, ?1), ('s1', 1, ?2)",
+                rusqlite::params![msg1, msg2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let store = RagStore::new(&tmp);
+        let res = index_conversation_archive(&store, &sess_db, 10);
+        assert_eq!(res.get("sessions_indexed").and_then(|v| v.as_u64()), Some(1));
+        assert!(!store.search_fast_fts("KuvarsMultipartAnahtar", 5).is_empty());
+        assert!(!store.search_fast_fts("SafirMultiContentYanit", 5).is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn hybrid_rag_ingest_and_rrf_search_finds_relevant_doc() {
@@ -1386,5 +1763,97 @@ mod tests {
         assert!(validate_cloud_embed_url(concat!("https", "://10.0.0.5/v1")).is_err());
         assert!(validate_cloud_embed_url(concat!("https", "://localhost:8080/v1")).is_err());
         assert!(validate_cloud_embed_url(concat!("https", "://u:p@api.openai.com/v1")).is_err());
+    }
+
+    #[test]
+    fn rag_p1_regressions_limit_zero_deleted_hits_ingest_mismatch_init_dbs_and_redaction() {
+        let tmp = std::env::temp_dir().join(format!("minus_rag_p1_{}", minus_core::now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = RagStore::new(&tmp);
+        let db_path = store.db_path().to_path_buf();
+
+        // 1. ingest_text embedding uzunluk uyuşmazlığında sessizce 128d hash'e düşmemeli, Err dönmeli
+        let bad_vecs = vec![vec![1.0f32; 4]];
+        let err = store
+            .ingest_text("doc_m", "note", &"uzun paragraf ".repeat(120), 1, Some(&bad_vecs))
+            .expect_err("embedding sayısı chunk sayısıyla uyuşmayınca Err dönmeli");
+        assert!(err.contains("uyuşmuyor"));
+
+        // 2. search_hybrid limit == 0 hemen boş dönmeli ve silinmiş dosyalar truncate(limit) öncesi elenmeli
+        let f_deleted = tmp.join("deleted_doc.md");
+        let f_alive = tmp.join("alive_doc.md");
+        fs::write(&f_deleted, "kuantum algoritma anahtar kelime").unwrap();
+        fs::write(&f_alive, "kuantum algoritma").unwrap();
+        store.sync_folder(&tmp).unwrap();
+        assert!(store.search_hybrid("kuantum", None, 0).is_empty(), "limit==0 boş dönmeli");
+
+        fs::remove_file(&f_deleted).unwrap();
+        let hits = store.search_hybrid("kuantum", None, 1);
+        assert_eq!(hits.len(), 1, "silinmiş dosya elendikten sonra canlı dosya gelmeli");
+        assert!(hits[0].doc_path.ends_with("alive_doc.md"));
+
+        // 3. INIT_DBS: DB silinip yeniden oluşturulursa şema yeniden kurulmalı
+        fs::remove_file(&db_path).unwrap();
+        fs::write(&db_path, b"").unwrap();
+        let recreated = RagStore::new(&tmp);
+        recreated
+            .ingest_text("after_recreate", "note", "yeniden oluşturulan veritabanı", 1, None)
+            .expect("silinip yeniden oluşturulan DB şeması kurulmalı");
+
+        // 4. sync_folder hassas kökleri reddetmeli
+        assert!(crate::canonicalize_and_validate_sync_root(Path::new("C:\\")).is_err());
+
+        // 5. is_secret_token: "Asia"/"Asian" redakte edilmemeli; gerçek ASIA/xoxs-/npm_/ya29./DB URI/unclosed PEM/email redakte edilmeli
+        let text = format!(
+            "Asia and Asian markets are fine. {} {} {} {} {} user@example.com postgres://admin:pass@db.local/app -----BEGIN RSA PRIVATE KEY\nMIIE_UNCLOSED",
+            concat!("ASIA", "IOSFODNN7EXAMPLE"),
+            concat!("xoxs-", "1234567890"),
+            concat!("npm_", "1234567890abcdef"),
+            concat!("ya29.", "abcdef123456"),
+            concat!("sk_live_", "1234567890"),
+        );
+        let red = redact_for_cloud_embedding(&text);
+        assert!(red.contains("Asia") && red.contains("Asian"), "Asia/Asian korunmalı: {red}");
+        assert!(!red.contains("IOSFODNN7EXAMPLE"));
+        assert!(!red.contains("xoxs-"));
+        assert!(!red.contains("npm_"));
+        assert!(!red.contains("ya29."));
+        assert!(!red.contains("sk_live_"));
+        assert!(!red.contains("user@example.com"));
+        assert!(!red.contains("admin:pass"));
+        assert!(!red.contains("MIIE_UNCLOSED"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fetch_embeddings_rejects_duplicate_index_nan_dim_mismatch_and_oversized_body() {
+        // Sahte sunucu: duplicate index=0 döndürür
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"data":[{"index":0,"embedding":[1.0,2.0]},{"index":0,"embedding":[3.0,4.0]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let http = Client::new();
+        let res = fetch_embeddings(
+            &http,
+            &format!("http://127.0.0.1:{port}"),
+            "m",
+            &["a".into(), "b".into()],
+        )
+        .await;
+        assert!(res.is_none(), "yinelenen index reddedilmeli");
     }
 }

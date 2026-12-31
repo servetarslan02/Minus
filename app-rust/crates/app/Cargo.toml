@@ -36,6 +36,10 @@ tao.workspace = true
 wry.workspace = true
 zstd.workspace = true
 base64 = "0.23.1"
+encoding_rs = "0.8.44"
+
+[dev-dependencies]
+minus-agent = { path = "../agent", features = ["test-allow-local-cloud"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
@@ -43,6 +47,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -58,3 +63,6 @@ windows = { version = "0.62.2", features = [
     "Win32_Security",
     "Win32_System_IO",
 ] }
+
+[lints]
+workspace = true

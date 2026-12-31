@@ -48,7 +48,8 @@ class RootErrorBoundary extends React.Component {
   }
 }
 
-if (typeof window !== "undefined") {
+if (typeof window !== "undefined" && !window.__minusGlobalErrorHooksInstalled) {
+  window.__minusGlobalErrorHooksInstalled = true;
   window.addEventListener("error", (ev) => {
     window.dispatchEvent(
       new CustomEvent("minus:live-error", {
@@ -67,14 +68,18 @@ if (typeof window !== "undefined") {
 }
 
 const mediaViewerPath = new URLSearchParams(window.location.search).get("media_viewer");
-
-createRoot(document.getElementById("root")).render(
-  <React.StrictMode>
-    <RootErrorBoundary>
-      <MotionConfig reducedMotion="user">
-        {mediaViewerPath ? <MediaViewerPage rawPath={mediaViewerPath} /> : <App />}
-        <GlassTooltipLayer />
-      </MotionConfig>
-    </RootErrorBoundary>
-  </React.StrictMode>
-);
+const rootEl = document.getElementById("root");
+if (rootEl) {
+  createRoot(rootEl).render(
+    <React.StrictMode>
+      <RootErrorBoundary>
+        <MotionConfig reducedMotion="user">
+          {mediaViewerPath ? <MediaViewerPage rawPath={mediaViewerPath} /> : <App />}
+          <GlassTooltipLayer />
+        </MotionConfig>
+      </RootErrorBoundary>
+    </React.StrictMode>
+  );
+} else {
+  console.error("[minus-ui] #root öğesi bulunamadı; arayüz başlatılamadı.");
+}

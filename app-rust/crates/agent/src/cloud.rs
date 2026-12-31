@@ -20,7 +20,7 @@ fn cloud_providers_lock() -> &'static Mutex<()> {
 
 pub type ChatByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CloudProviderConfig {
     pub id: String,
     pub provider: String, // "gemini" | "openai" | "anthropic" | "cloudflare" | "custom"
@@ -41,6 +41,23 @@ pub struct CloudProviderConfig {
     pub active: bool,
 }
 
+impl std::fmt::Debug for CloudProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudProviderConfig")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &mask_secret(&self.api_key))
+            .field("account_id", &self.account_id)
+            .field("model", &self.model)
+            .field("context_size", &self.context_size)
+            .field("enabled", &self.enabled)
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
 fn default_ctx() -> u64 {
     128_000
 }
@@ -51,7 +68,7 @@ pub fn mask_secret(raw: &str) -> String {
         return String::new();
     }
     let chars: Vec<char> = t.chars().collect();
-    if chars.len() <= 8 {
+    if chars.len() <= 12 {
         return "••••".to_string();
     }
     let head: String = chars.iter().take(4).collect();
@@ -223,27 +240,175 @@ fn env_key_for(provider: &str) -> (String, String) {
     }
 }
 
-/// `data/cloud-providers.json` dosyasını ortam değişkeni enjekte etmeden ham olarak yükler (diske yazma işlemleri için güvenli).
-pub fn load_cloud_providers_raw(data_dir: &Path) -> Vec<CloudProviderConfig> {
+/// Bulut sağlayıcı base_url değerini SSRF, düz metin HTTP ve URL enjeksiyonuna karşı doğrular.
+/// Builtin sağlayıcılarda (`openai`, `anthropic`, `gemini`, `cloudflare`) yalnızca `https://` ve
+/// genel (public) hedeflere izin verilir. `custom` sağlayıcılarda yerel loopback (`http://127.0.0.1` vb.
+/// Ollama/vLLM uyumu) serbesttir ancak metadata ve düz metin uzak `http://` reddedilir.
+pub fn validate_cloud_base_url(base: &str, provider: &str) -> Result<reqwest::Url, String> {
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed.contains("{account_id}") {
+        return Err("Geçerli Base URL / Account ID gerekli.".to_string());
+    }
+    if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Base URL geçersiz karakter (ters eğik çizgi / kontrol karakteri) içeriyor.".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Base URL ayrıştırılamadı: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL userinfo (@) içeremez.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL query veya fragment içeremez.".to_string());
+    }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Base URL geçerli bir host içermiyor.".to_string())?;
+    let host_norm = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_norm == "metadata.google.internal" || host_norm.ends_with(".metadata.google.internal") {
+        return Err("Base URL bulut metadata adresine işaret edemez.".to_string());
+    }
+    let is_builtin = matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "openai" | "anthropic" | "gemini" | "cloudflare"
+    );
+    let ip_opt = host_norm
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let is_v4_blocked_meta = |v4: std::net::Ipv4Addr| {
+        let o = v4.octets();
+        o[0] == 169 && o[1] == 254
+    };
+    let is_v4_non_public = |v4: std::net::Ipv4Addr| {
+        let o = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+    };
+    let is_loopback_host = host_norm == "localhost"
+        || host_norm.ends_with(".localhost")
+        || match ip_opt {
+            Some(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+            Some(std::net::IpAddr::V6(v6)) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+            }
+            None => false,
+        };
+    if let Some(ip) = ip_opt {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if is_v4_blocked_meta(v4) {
+                    return Err("Base URL link-local/metadata IP adresine işaret edemez.".to_string());
+                }
+                if is_builtin && is_v4_non_public(v4) {
+                    return Err("Yerleşik bulut sağlayıcısı özel/yerel IP adresine işaret edemez.".to_string());
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if is_v4_blocked_meta(v4) {
+                        return Err("Base URL IPv4-mapped metadata adresine işaret edemez.".to_string());
+                    }
+                    if is_builtin && is_v4_non_public(v4) {
+                        return Err("Yerleşik bulut sağlayıcısı özel/yerel IPv4-mapped adresine işaret edemez.".to_string());
+                    }
+                } else {
+                    let s0 = v6.segments()[0];
+                    let is_ula = (s0 & 0xfe00) == 0xfc00;
+                    let is_ll = (s0 & 0xffc0) == 0xfe80;
+                    if is_ll || (is_builtin && (v6.is_loopback() || v6.is_unspecified() || is_ula || v6.is_multicast())) {
+                        return Err("Base URL yasaklı IPv6 adresine işaret ediyor.".to_string());
+                    }
+                }
+            }
+        }
+    } else if is_builtin && (host_norm == "localhost" || host_norm.ends_with(".localhost")) {
+        return Err("Yerleşik bulut sağlayıcısı localhost adresine işaret edemez.".to_string());
+    }
+
+    if scheme == "https" || (scheme == "http" && !is_builtin && is_loopback_host) {
+        Ok(parsed)
+    } else {
+        Err("Bulut sağlayıcı Base URL için yalnızca https:// desteklenir (özel yerel sunucularda http://localhost/127.0.0.1 izinli).".to_string())
+    }
+}
+
+fn cloud_http_client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(8)
+                .build()
+                .map_err(|e| format!("Bulut HTTP istemcisi oluşturulamadı: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// Yazma yolları için katı yükleyici: bozuk veya okunamayan JSON durumunda asla
+/// `seed_defaults()` dönüp mevcut kayıtlı API anahtarlarını ezmez; bozuk dosyayı yedekler ve `Err` döner.
+pub fn load_cloud_providers_raw_strict(data_dir: &Path) -> Result<Vec<CloudProviderConfig>, String> {
     let p = cloud_providers_path(data_dir);
-    let mut list: Vec<CloudProviderConfig> = match fs::read_to_string(&p) {
-        Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Vec<CloudProviderConfig>>(&raw) {
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut list = Vec::new();
+            for def in seed_defaults() {
+                list.push(def);
+            }
+            return Ok(list);
+        }
+        Err(e) => {
+            return Err(format!("cloud-providers.json okunamadı: {e}"));
+        }
+    };
+    let mut list: Vec<CloudProviderConfig> = if raw.trim().is_empty() {
+        seed_defaults()
+    } else {
+        match serde_json::from_str::<Vec<CloudProviderConfig>>(&raw) {
             Ok(v) if !v.is_empty() => v,
             Ok(_) => seed_defaults(),
             Err(e) => {
-                eprintln!("[minus-cloud] cloud-providers.json bozuk ({e}); varsayılanlara dönülüyor.");
-                seed_defaults()
+                let backup = p.with_file_name(format!(
+                    "cloud-providers.json.corrupt.{}",
+                    minus_core::now_ms()
+                ));
+                let _ = fs::copy(&p, &backup);
+                return Err(format!(
+                    "cloud-providers.json bozuk ({e}); veri kaybını önlemek için yazma durduruldu (yedek: {}).",
+                    backup.display()
+                ));
             }
-        },
-        _ => seed_defaults(),
+        }
     };
-
     for def in seed_defaults() {
         if !list.iter().any(|x| x.id == def.id) {
             list.push(def);
         }
     }
-    list
+    Ok(list)
+}
+
+/// `data/cloud-providers.json` dosyasını ortam değişkeni enjekte etmeden ham olarak yükler (salt-okunur görünüm için).
+pub fn load_cloud_providers_raw(data_dir: &Path) -> Vec<CloudProviderConfig> {
+    match load_cloud_providers_raw_strict(data_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[minus-cloud] {e}");
+            seed_defaults()
+        }
+    }
 }
 
 /// `data/cloud-providers.json` dosyasını yükler; boş anahtarları ortam değişkenleri ile doldurur.
@@ -271,33 +436,125 @@ pub fn save_cloud_providers(data_dir: &Path, items: &[CloudProviderConfig]) -> R
 }
 
 /// Atomik read-modify-write: `CLOUD_PROVIDERS_LOCK` altında okur, değiştirir ve kaydeder.
+/// Bozuk/okunamayan JSON durumunda mevcut anahtarları ezmeden `Err` döner.
 pub fn mutate_cloud_providers<F, R>(data_dir: &Path, f: F) -> Result<R, String>
 where
     F: FnOnce(&mut Vec<CloudProviderConfig>) -> Result<R, String>,
 {
     let _g = cloud_providers_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_cloud_providers_raw(data_dir);
+    let mut list = load_cloud_providers_raw_strict(data_dir)?;
     let out = f(&mut list)?;
     save_cloud_providers_locked(data_dir, &list)?;
     Ok(out)
 }
 
 fn save_cloud_providers_locked(data_dir: &Path, items: &[CloudProviderConfig]) -> Result<(), String> {
+    use std::io::Write;
     let p = cloud_providers_path(data_dir);
     if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
     }
     let json_str = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = p.with_file_name(format!(".cloud-providers.{}.{seq}.tmp", std::process::id()));
-    fs::write(&tmp, &json_str).map_err(|e| e.to_string())?;
-    if fs::rename(&tmp, &p).is_err() {
-        let res = fs::write(&p, &json_str);
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        f.write_all(json_str.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, &p) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
         let _ = fs::remove_file(&tmp);
-        res.map_err(|e| e.to_string())?;
+        return Err(format!("cloud-providers.json atomik olarak kaydedilemedi: {e}"));
     }
     Ok(())
+}
+
+/// DNS rebinding korumalı async base_url doğrulayıcı: alan adını çözümleyip TÜM IP'leri denetler.
+pub async fn validate_cloud_base_url_async(base: &str, provider: &str) -> Result<reqwest::Url, String> {
+    let parsed = validate_cloud_base_url(base, provider)?;
+    let is_builtin = matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "openai" | "anthropic" | "gemini" | "cloudflare"
+    );
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("Base URL geçerli bir host içermiyor.".to_string());
+    };
+    let host_clean = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if host_clean.parse::<std::net::IpAddr>().is_err() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host_clean, port)),
+        )
+        .await
+        .map_err(|_| "Base URL DNS çözümlemesi zaman aşımına uğradı.".to_string())?
+        .map_err(|e| format!("Base URL DNS çözümlenemedi: {e}"))?;
+        let mut saw_any = false;
+        for addr in addrs {
+            saw_any = true;
+            match addr.ip() {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    if o[0] == 169 && o[1] == 254 {
+                        return Err("DNS yanıtı link-local/metadata IP adresine çözümlendi.".to_string());
+                    }
+                    if is_builtin
+                        && (v4.is_loopback()
+                            || v4.is_private()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                            || v4.is_broadcast()
+                            || v4.is_multicast()
+                            || (o[0] == 100 && (64..=127).contains(&o[1])))
+                    {
+                        return Err("Yerleşik bulut sağlayıcısı DNS yanıtı özel/yerel IP adresine çözümlendi.".to_string());
+                    }
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let s0 = v6.segments()[0];
+                    let is_ll = (s0 & 0xffc0) == 0xfe80;
+                    let is_ula = (s0 & 0xfe00) == 0xfc00;
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        let o = v4.octets();
+                        if o[0] == 169 && o[1] == 254 {
+                            return Err("DNS yanıtı IPv4-mapped metadata adresine çözümlendi.".to_string());
+                        }
+                        if is_builtin && (v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()) {
+                            return Err("Yerleşik bulut sağlayıcısı DNS yanıtı özel IPv4-mapped adresine çözümlendi.".to_string());
+                        }
+                    } else if is_ll || (is_builtin && (v6.is_loopback() || v6.is_unspecified() || is_ula || v6.is_multicast())) {
+                        return Err("DNS yanıtı yasaklı IPv6 adresine çözümlendi.".to_string());
+                    }
+                }
+            }
+        }
+        if !saw_any {
+            return Err("Base URL DNS çözümlemesi boş döndü.".to_string());
+        }
+    }
+    Ok(parsed)
 }
 
 pub fn get_active_cloud_provider(data_dir: &Path) -> Option<CloudProviderConfig> {
@@ -313,10 +570,7 @@ pub fn deactivate_all_cloud_providers(data_dir: &Path) -> Result<(), String> {
     if !p.exists() {
         return Ok(());
     }
-    let mut raw: Vec<CloudProviderConfig> = fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut raw = load_cloud_providers_raw_strict(data_dir)?;
     let mut changed = false;
     for item in &mut raw {
         if item.active {
@@ -350,7 +604,14 @@ pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
     if let Some(obj) = out.as_object_mut() {
         obj.remove("cache_prompt");
         obj.remove("chat_template_kwargs");
-        obj.remove("stream_options");
+        let is_streaming = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        let supports_stream_options = is_streaming
+            && !provider.eq_ignore_ascii_case("gemini")
+            && !provider.eq_ignore_ascii_case("anthropic")
+            && !provider.eq_ignore_ascii_case("cloudflare");
+        if !supports_stream_options {
+            obj.remove("stream_options");
+        }
         obj.remove("reasoning_effort");
         let mapped_effort = match effort.as_str() {
             "low" => Some("low"),
@@ -426,6 +687,8 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
 
     let mut sys_parts: Vec<String> = Vec::new();
     let mut anth_msgs: Vec<Value> = Vec::new();
+    let mut next_tc_id: usize = 0;
+    let mut pending_tool_use_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if let Some(msgs) = payload.get("messages").and_then(|v| v.as_array()) {
         for m in msgs {
@@ -438,16 +701,26 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                 continue;
             }
             if role == "tool" {
-                let tool_use_id = m
+                let raw_id = m
                     .get("tool_call_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("tool_0");
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let content = extract_text_value(m.get("content"));
-                let block = json!({
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": content
-                });
+                let block = if let Some(tid) = raw_id
+                    && pending_tool_use_ids.contains(tid)
+                {
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": tid,
+                        "content": content
+                    })
+                } else {
+                    json!({
+                        "type": "text",
+                        "text": format!("[tool_result ({}): {content}]", raw_id.unwrap_or("unknown"))
+                    })
+                };
                 if let Some(last) = anth_msgs.last_mut()
                     && last.get("role").and_then(|v| v.as_str()) == Some("user")
                 {
@@ -466,6 +739,14 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                 continue;
             }
             if role == "assistant" {
+                let prev_is_assistant = anth_msgs
+                    .last()
+                    .and_then(|last| last.get("role"))
+                    .and_then(|v| v.as_str())
+                    == Some("assistant");
+                if !prev_is_assistant {
+                    pending_tool_use_ids.clear();
+                }
                 let mut blocks: Vec<Value> = Vec::new();
                 let txt = extract_text_value(m.get("content"));
                 if !txt.is_empty() {
@@ -473,10 +754,26 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                 }
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
-                        let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc_1");
+                        let id = tc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                next_tc_id += 1;
+                                format!("tc_{next_tc_id}")
+                            });
                         let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-                        let args_raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                        let input: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+                        let input: Value = match tc.pointer("/function/arguments") {
+                            Some(Value::Object(map)) => Value::Object(map.clone()),
+                            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                                .ok()
+                                .filter(|v| v.is_object())
+                                .unwrap_or_else(|| json!({})),
+                            _ => json!({}),
+                        };
+                        pending_tool_use_ids.insert(id.clone());
                         blocks.push(json!({
                             "type": "tool_use",
                             "id": id,
@@ -486,11 +783,9 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                     }
                 }
                 if blocks.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": "" }));
+                    blocks.push(json!({ "type": "text", "text": " " }));
                 }
-                if let Some(last) = anth_msgs.last_mut()
-                    && last.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                {
+                if prev_is_assistant && let Some(last) = anth_msgs.last_mut() {
                     let mut merged = match last.get("content") {
                         Some(Value::Array(arr)) => arr.clone(),
                         Some(Value::String(s)) if !s.is_empty() => {
@@ -506,6 +801,7 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                 continue;
             }
             // user message (supports multimodal image_url data URI)
+            pending_tool_use_ids.clear();
             let content = match m.get("content") {
                 Some(Value::Array(parts)) => {
                     let mut out_parts: Vec<Value> = Vec::new();
@@ -527,9 +823,19 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                                 }
                         }
                     }
+                    if out_parts.is_empty() {
+                        out_parts.push(json!({ "type": "text", "text": " " }));
+                    }
                     Value::Array(out_parts)
                 }
-                other => json!(extract_text_value(other)),
+                other => {
+                    let t = extract_text_value(other);
+                    if t.is_empty() {
+                        json!(" ")
+                    } else {
+                        json!(t)
+                    }
+                }
             };
             if let Some(last) = anth_msgs.last_mut()
                 && last.get("role").and_then(|v| v.as_str()) == Some("user")
@@ -619,7 +925,159 @@ fn anthropic_sse_to_openai_stream(upstream: ChatByteStream) -> ChatByteStream {
         input_tokens: Option<u64>,
         cached_tokens: Option<u64>,
         done_sent: bool,
+        message_stop_seen: bool,
+        eof_flushed: bool,
     }
+
+    fn process_sse_line(line_bytes: &[u8], st: &mut State) -> Option<Bytes> {
+        let line = String::from_utf8_lossy(line_bytes).trim().to_string();
+        let data = line.strip_prefix("data:")?.trim();
+        let ev = serde_json::from_str::<Value>(data).ok()?;
+        let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "message_start" => {
+                if let Some(inp) = ev
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(|v| v.as_u64())
+                {
+                    st.input_tokens = Some(inp);
+                }
+                if let Some(cached) = ev
+                    .pointer("/message/usage/cache_read_input_tokens")
+                    .and_then(|v| v.as_u64())
+                {
+                    st.cached_tokens = Some(cached);
+                }
+                None
+            }
+            "content_block_start" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if ev.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
+                    let tc_idx = st.next_tool_idx;
+                    st.next_tool_idx += 1;
+                    st.tool_idx_by_block.insert(idx, tc_idx);
+                    let id = ev.pointer("/content_block/id").and_then(|v| v.as_str()).unwrap_or("tc_0");
+                    let name = ev.pointer("/content_block/name").and_then(|v| v.as_str()).unwrap_or("");
+                    let chunk = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": tc_idx,
+                                    "id": id,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": "" }
+                                }]
+                            }
+                        }]
+                    });
+                    Some(Bytes::from(format!("data: {chunk}\n\n")))
+                } else {
+                    None
+                }
+            }
+            "content_block_delta" => {
+                let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let dtype = ev.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
+                if dtype == "text_delta" {
+                    let txt = ev.pointer("/delta/text").and_then(|v| v.as_str()).unwrap_or("");
+                    let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": txt } }] });
+                    Some(Bytes::from(format!("data: {chunk}\n\n")))
+                } else if dtype == "thinking_delta" {
+                    let txt = ev.pointer("/delta/thinking").and_then(|v| v.as_str()).unwrap_or("");
+                    let chunk = json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": txt } }] });
+                    Some(Bytes::from(format!("data: {chunk}\n\n")))
+                } else if dtype == "input_json_delta" {
+                    let &tc_idx = st.tool_idx_by_block.get(&idx)?;
+                    let part = ev.pointer("/delta/partial_json").and_then(|v| v.as_str()).unwrap_or("");
+                    let chunk = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": tc_idx,
+                                    "function": { "arguments": part }
+                                }]
+                            }
+                        }]
+                    });
+                    Some(Bytes::from(format!("data: {chunk}\n\n")))
+                } else {
+                    None
+                }
+            }
+            "message_delta" => {
+                let stop_reason = ev
+                    .pointer("/delta/stop_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let finish_reason = match stop_reason {
+                    "tool_use" => Some("tool_calls"),
+                    "max_tokens" => Some("length"),
+                    "end_turn" | "stop_sequence" => Some("stop"),
+                    other if !other.is_empty() => Some(other),
+                    _ => None,
+                };
+                let output_tokens = ev.pointer("/usage/output_tokens").and_then(|v| v.as_u64());
+                if finish_reason.is_some() || output_tokens.is_some() || st.input_tokens.is_some() {
+                    let mut chunk = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason
+                        }]
+                    });
+                    if output_tokens.is_some() || st.input_tokens.is_some() {
+                        let mut usage = serde_json::Map::new();
+                        if let Some(inp) = st.input_tokens {
+                            usage.insert("prompt_tokens".into(), json!(inp));
+                        }
+                        if let Some(out) = output_tokens {
+                            usage.insert("completion_tokens".into(), json!(out));
+                        }
+                        let total = st.input_tokens.unwrap_or(0).saturating_add(output_tokens.unwrap_or(0));
+                        usage.insert("total_tokens".into(), json!(total));
+                        if let Some(cached) = st.cached_tokens {
+                            usage.insert(
+                                "prompt_tokens_details".into(),
+                                json!({ "cached_tokens": cached }),
+                            );
+                        }
+                        chunk["usage"] = Value::Object(usage);
+                    }
+                    Some(Bytes::from(format!("data: {chunk}\n\n")))
+                } else {
+                    None
+                }
+            }
+            "error" => {
+                let raw_msg = ev
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| ev.get("message").and_then(|v| v.as_str()))
+                    .unwrap_or("Anthropic stream error");
+                let msg = redact_error_secrets(raw_msg, "");
+                let etype = ev
+                    .pointer("/error/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("api_error");
+                let chunk = json!({
+                    "error": {
+                        "message": msg,
+                        "type": etype
+                    }
+                });
+                Some(Bytes::from(format!("data: {chunk}\n\n")))
+            }
+            "message_stop" => {
+                st.message_stop_seen = true;
+                st.done_sent = true;
+                Some(Bytes::from_static(b"data: [DONE]\n\n"))
+            }
+            _ => None,
+        }
+    }
+
     let st = State {
         upstream,
         buf: Vec::new(),
@@ -628,163 +1086,39 @@ fn anthropic_sse_to_openai_stream(upstream: ChatByteStream) -> ChatByteStream {
         input_tokens: None,
         cached_tokens: None,
         done_sent: false,
+        message_stop_seen: false,
+        eof_flushed: false,
     };
 
     Box::pin(stream::unfold(st, |mut st| async move {
         loop {
             while let Some(nl) = st.buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = st.buf.drain(..=nl).collect();
-                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                let Ok(ev) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match ev_type {
-                    "message_start" => {
-                        if let Some(inp) = ev
-                            .pointer("/message/usage/input_tokens")
-                            .and_then(|v| v.as_u64())
-                        {
-                            st.input_tokens = Some(inp);
-                        }
-                        if let Some(cached) = ev
-                            .pointer("/message/usage/cache_read_input_tokens")
-                            .and_then(|v| v.as_u64())
-                        {
-                            st.cached_tokens = Some(cached);
-                        }
-                    }
-                    "content_block_start" => {
-                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        if ev.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
-                            let tc_idx = st.next_tool_idx;
-                            st.next_tool_idx += 1;
-                            st.tool_idx_by_block.insert(idx, tc_idx);
-                            let id = ev.pointer("/content_block/id").and_then(|v| v.as_str()).unwrap_or("tc_0");
-                            let name = ev.pointer("/content_block/name").and_then(|v| v.as_str()).unwrap_or("");
-                            let chunk = json!({
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [{
-                                            "index": tc_idx,
-                                            "id": id,
-                                            "type": "function",
-                                            "function": { "name": name, "arguments": "" }
-                                        }]
-                                    }
-                                }]
-                            });
-                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
-                        }
-                    }
-                    "content_block_delta" => {
-                        let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let dtype = ev.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
-                        if dtype == "text_delta" {
-                            let txt = ev.pointer("/delta/text").and_then(|v| v.as_str()).unwrap_or("");
-                            let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": txt } }] });
-                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
-                        } else if dtype == "thinking_delta" {
-                            let txt = ev.pointer("/delta/thinking").and_then(|v| v.as_str()).unwrap_or("");
-                            let chunk = json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": txt } }] });
-                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
-                        } else if dtype == "input_json_delta" {
-                            let part = ev.pointer("/delta/partial_json").and_then(|v| v.as_str()).unwrap_or("");
-                            let tc_idx = *st.tool_idx_by_block.get(&idx).unwrap_or(&0);
-                            let chunk = json!({
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [{
-                                            "index": tc_idx,
-                                            "function": { "arguments": part }
-                                        }]
-                                    }
-                                }]
-                            });
-                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
-                        }
-                    }
-                    "message_delta" => {
-                        let stop_reason = ev
-                            .pointer("/delta/stop_reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let finish_reason = match stop_reason {
-                            "tool_use" => Some("tool_calls"),
-                            "max_tokens" => Some("length"),
-                            "end_turn" | "stop_sequence" => Some("stop"),
-                            other if !other.is_empty() => Some(other),
-                            _ => None,
-                        };
-                        let output_tokens = ev.pointer("/usage/output_tokens").and_then(|v| v.as_u64());
-                        if finish_reason.is_some() || output_tokens.is_some() || st.input_tokens.is_some() {
-                            let mut chunk = json!({
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {},
-                                    "finish_reason": finish_reason
-                                }]
-                            });
-                            if output_tokens.is_some() || st.input_tokens.is_some() {
-                                let mut usage = serde_json::Map::new();
-                                if let Some(inp) = st.input_tokens {
-                                    usage.insert("prompt_tokens".into(), json!(inp));
-                                }
-                                if let Some(out) = output_tokens {
-                                    usage.insert("completion_tokens".into(), json!(out));
-                                }
-                                let total = st.input_tokens.unwrap_or(0).saturating_add(output_tokens.unwrap_or(0));
-                                usage.insert("total_tokens".into(), json!(total));
-                                if let Some(cached) = st.cached_tokens {
-                                    usage.insert(
-                                        "prompt_tokens_details".into(),
-                                        json!({ "cached_tokens": cached }),
-                                    );
-                                }
-                                chunk["usage"] = Value::Object(usage);
-                            }
-                            return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
-                        }
-                    }
-                    "error" => {
-                        let msg = ev
-                            .pointer("/error/message")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| ev.get("message").and_then(|v| v.as_str()))
-                            .unwrap_or("Anthropic stream error");
-                        let etype = ev
-                            .pointer("/error/type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("api_error");
-                        let chunk = json!({
-                            "error": {
-                                "message": msg,
-                                "type": etype
-                            }
-                        });
-                        return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
-                    }
-                    "message_stop" => {
-                        st.done_sent = true;
-                        return Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), st));
-                    }
-                    _ => {}
+                if let Some(out) = process_sse_line(&line_bytes, &mut st) {
+                    return Some((Ok(out), st));
                 }
             }
             const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
             if st.done_sent {
                 return None;
             }
-            match st.upstream.next().await {
-                Some(Ok(bytes)) => {
-                    st.buf.extend_from_slice(&bytes);
-                    if st.buf.len() > MAX_SSE_LINE_BYTES {
+            if st.eof_flushed {
+                if !st.message_stop_seen {
+                    st.message_stop_seen = true;
+                    let chunk = json!({
+                        "error": {
+                            "message": "Anthropic akışı message_stop olmadan kesildi",
+                            "type": "stream_truncated"
+                        }
+                    });
+                    return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
+                }
+                st.done_sent = true;
+                return Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), st));
+            }
+            match tokio::time::timeout(Duration::from_secs(120), st.upstream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    if st.buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
                         st.buf.clear();
                         st.done_sent = true;
                         let chunk = json!({
@@ -795,11 +1129,30 @@ fn anthropic_sse_to_openai_stream(upstream: ChatByteStream) -> ChatByteStream {
                         });
                         return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
                     }
+                    st.buf.extend_from_slice(&bytes);
                 }
-                Some(Err(e)) => return Some((Err(e), st)),
-                None => {
+                Ok(Some(Err(e))) => {
                     st.done_sent = true;
-                    return Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), st));
+                    return Some((Err(e), st));
+                }
+                Ok(None) => {
+                    st.eof_flushed = true;
+                    if !st.buf.is_empty() {
+                        let rem = std::mem::take(&mut st.buf);
+                        if let Some(out) = process_sse_line(&rem, &mut st) {
+                            return Some((Ok(out), st));
+                        }
+                    }
+                }
+                Err(_) => {
+                    st.done_sent = true;
+                    let chunk = json!({
+                        "error": {
+                            "message": "Anthropic SSE akışı boşta kalma zaman aşımına uğradı",
+                            "type": "stream_idle_timeout"
+                        }
+                    });
+                    return Some((Ok(Bytes::from(format!("data: {chunk}\n\n"))), st));
                 }
             }
         }
@@ -830,19 +1183,59 @@ impl std::fmt::Display for CloudStreamError {
 
 impl std::error::Error for CloudStreamError {}
 
+fn parse_retry_after_delay(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp.headers().get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(10)))
+}
+
+async fn send_with_retry<F>(build_req: F) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0u32;
+    loop {
+        let resp = build_req().send().await?;
+        let status = resp.status().as_u16();
+        let retryable = status == 429 || matches!(status, 500 | 502 | 503 | 504);
+        if retryable && attempt < 2 {
+            let delay = parse_retry_after_delay(&resp)
+                .unwrap_or_else(|| Duration::from_millis(400 * (1u64 << attempt)));
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
 /// Seçili bulut sağlayıcıya streaming sohbet isteği gönderir (tüm sağlayıcılar OpenAI SSE akışı döndürür).
 pub async fn send_cloud_chat_stream(
-    http: &Client,
+    _http: &Client,
     cfg: &CloudProviderConfig,
     payload: &Value,
 ) -> Result<ChatByteStream, CloudStreamError> {
     let base = cfg.resolved_base_url();
-    if base.is_empty() || base.contains("{account_id}") {
+    #[cfg(feature = "test-allow-local-cloud")]
+    let url_ok = validate_cloud_base_url_async(&base, &cfg.provider)
+        .await
+        .map(|_| ())
+        .or_else(|e| {
+            if base.starts_with("http://127.0.0.1:") {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+    #[cfg(not(feature = "test-allow-local-cloud"))]
+    let url_ok = validate_cloud_base_url_async(&base, &cfg.provider).await.map(|_| ());
+    if let Err(e) = url_ok {
         return Err(CloudStreamError::new(
             None,
-            format!("{} için geçerli Base URL / Account ID gerekli.", cfg.name),
+            format!("{} için geçersiz Base URL: {e}", cfg.name),
         ));
     }
+    let http = cloud_http_client().map_err(|e| CloudStreamError::new(None, e))?;
     if cfg.api_key.trim().is_empty() {
         return Err(CloudStreamError::new(
             None,
@@ -852,19 +1245,19 @@ pub async fn send_cloud_chat_stream(
 
     if cfg.provider.eq_ignore_ascii_case("anthropic") {
         let anth_payload = openai_to_anthropic_payload(payload);
-        let resp = http
-            .post(format!("{base}/messages"))
-            .header("x-api-key", cfg.api_key.trim())
-            .header("anthropic-version", "2023-06-01")
-            .header(header::ACCEPT, "text/event-stream")
-            .json(&anth_payload)
-            .timeout(Duration::from_secs(1800))
-            .send()
-            .await
-            .map_err(|e| {
-                let safe_err = redact_error_secrets(&e.to_string(), &cfg.api_key);
-                CloudStreamError::new(None, format!("Anthropic bağlantı hatası: {safe_err}"))
-            })?;
+        let resp = send_with_retry(|| {
+            http.post(format!("{base}/messages"))
+                .header("x-api-key", cfg.api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .header(header::ACCEPT, "text/event-stream")
+                .json(&anth_payload)
+                .timeout(Duration::from_secs(120))
+        })
+        .await
+        .map_err(|e| {
+            let safe_err = redact_error_secrets(&e.to_string(), &cfg.api_key);
+            CloudStreamError::new(None, format!("Anthropic bağlantı hatası: {safe_err}"))
+        })?;
         if !resp.status().is_success() {
             let st = resp.status();
             let raw_body = resp.text().await.unwrap_or_default();
@@ -881,18 +1274,18 @@ pub async fn send_cloud_chat_stream(
     }
 
     let clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
-    let resp = http
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(cfg.api_key.trim())
-        .header(header::ACCEPT, "text/event-stream")
-        .json(&clean)
-        .timeout(Duration::from_secs(1800))
-        .send()
-        .await
-        .map_err(|e| {
-            let safe_err = redact_error_secrets(&e.to_string(), &cfg.api_key);
-            CloudStreamError::new(None, format!("{} bağlantı hatası: {safe_err}", cfg.name))
-        })?;
+    let resp = send_with_retry(|| {
+        http.post(format!("{base}/chat/completions"))
+            .bearer_auth(cfg.api_key.trim())
+            .header(header::ACCEPT, "text/event-stream")
+            .json(&clean)
+            .timeout(Duration::from_secs(120))
+    })
+    .await
+    .map_err(|e| {
+        let safe_err = redact_error_secrets(&e.to_string(), &cfg.api_key);
+        CloudStreamError::new(None, format!("{} bağlantı hatası: {safe_err}", cfg.name))
+    })?;
     if !resp.status().is_success() {
         let st = resp.status();
         let raw_body = resp.text().await.unwrap_or_default();
@@ -915,30 +1308,67 @@ pub fn redact_error_secrets(text: &str, api_key: &str) -> String {
     if trimmed_key.len() >= 6 && out.contains(trimmed_key) {
         out = out.replace(trimmed_key, "[REDACTED_KEY]");
     }
-    for prefix in ["Bearer ", "bearer ", "sk-", "AIza", "gsk_", "xai-"] {
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(prefix) {
-            let start = cursor + rel;
-            let token_start = if prefix.ends_with(' ') {
-                start + prefix.len()
-            } else {
-                start
-            };
-            let rest = &out[token_start..];
+
+    // Büyük/küçük harf duyarsız `Bearer <token>` maskeleme
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let rest_bytes = out.as_bytes();
+        let mut found_pos = None;
+        for i in cursor..=rest_bytes.len().saturating_sub(7) {
+            if out.is_char_boundary(i) && rest_bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+                found_pos = Some(i);
+                break;
+            }
+        }
+        let Some(start) = found_pos else {
+            break;
+        };
+        let token_start = start + 7;
+        let rest = &out[token_start..];
+        let token_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | ')' | ';'))
+            .unwrap_or(rest.len());
+        if token_len >= 8 {
+            let replacement = "Bearer [REDACTED]";
+            out.replace_range(start..token_start + token_len, replacement);
+            cursor = start + replacement.len();
+        } else {
+            cursor = token_start + token_len;
+        }
+    }
+
+    for (prefix, require_word_boundary) in [
+        ("sk-ant-", true),
+        ("sk-proj-", true),
+        ("sk-", true),
+        ("AIza", true),
+        ("gsk_", true),
+        ("xai-", true),
+        ("hf_", true),
+        ("pplx-", true),
+        ("jvs_", true),
+        ("eyJ", true),
+    ] {
+        let mut c = 0usize;
+        while let Some(rel) = out[c..].find(prefix) {
+            let start = c + rel;
+            if require_word_boundary && start > 0 {
+                let prev = out.as_bytes()[start - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                    c = start + prefix.len();
+                    continue;
+                }
+            }
+            let rest = &out[start..];
             let token_len = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | ')' | ';'))
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}' | ']' | ')' | ';'))
                 .unwrap_or(rest.len());
-            if token_len >= 8 {
-                let replacement = if prefix.ends_with(' ') {
-                    format!("{prefix}[REDACTED]")
-                } else {
-                    "[REDACTED_KEY]".to_string()
-                };
-                let replace_end = token_start + token_len;
-                out.replace_range(start..replace_end, &replacement);
-                cursor = start + replacement.len();
+            if token_len >= prefix.len() + 8 {
+                let replacement = "[REDACTED_KEY]";
+                out.replace_range(start..start + token_len, replacement);
+                c = start + replacement.len();
             } else {
-                cursor = token_start + token_len;
+                c = start + token_len.max(prefix.len());
             }
         }
     }
@@ -947,14 +1377,26 @@ pub fn redact_error_secrets(text: &str, api_key: &str) -> String {
 
 /// Tek seferlik (non-streaming) bulut sohbet tamamlama (alt-ajan, özetleme ve canlı bağlantı testi için).
 pub async fn send_cloud_chat_once(
-    http: &Client,
+    _http: &Client,
     cfg: &CloudProviderConfig,
     payload: &Value,
 ) -> Result<Value, String> {
     let base = cfg.resolved_base_url();
-    if base.is_empty() || base.contains("{account_id}") {
-        return Err(format!("{} için geçerli Base URL / Account ID gerekli.", cfg.name));
-    }
+    #[cfg(feature = "test-allow-local-cloud")]
+    let url_ok = validate_cloud_base_url_async(&base, &cfg.provider)
+        .await
+        .map(|_| ())
+        .or_else(|e| {
+            if base.starts_with("http://127.0.0.1:") {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+    #[cfg(not(feature = "test-allow-local-cloud"))]
+    let url_ok = validate_cloud_base_url_async(&base, &cfg.provider).await.map(|_| ());
+    url_ok.map_err(|e| format!("{} için geçersiz Base URL: {e}", cfg.name))?;
+    let http = cloud_http_client()?;
     if cfg.api_key.trim().is_empty() {
         return Err(format!("{} için API anahtarı tanımlı değil.", cfg.name));
     }
@@ -962,17 +1404,19 @@ pub async fn send_cloud_chat_once(
     if cfg.provider.eq_ignore_ascii_case("anthropic") {
         let mut anth_payload = openai_to_anthropic_payload(payload);
         anth_payload["stream"] = json!(false);
-        let resp = http
-            .post(format!("{base}/messages"))
-            .header("x-api-key", cfg.api_key.trim())
-            .header("anthropic-version", "2023-06-01")
-            .json(&anth_payload)
-            .timeout(Duration::from_secs(90))
-            .send()
-            .await
-            .map_err(|e| format!("Anthropic bağlantı hatası: {}", redact_error_secrets(&e.to_string(), &cfg.api_key)))?;
+        let resp = send_with_retry(|| {
+            http.post(format!("{base}/messages"))
+                .header("x-api-key", cfg.api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .json(&anth_payload)
+                .timeout(Duration::from_secs(90))
+        })
+        .await
+        .map_err(|e| format!("Anthropic bağlantı hatası: {}", redact_error_secrets(&e.to_string(), &cfg.api_key)))?;
         let st = resp.status();
-        let raw_body = resp.text().await.unwrap_or_default();
+        let raw_body = read_cloud_body_bounded(resp, 8 * 1024 * 1024)
+            .await
+            .map_err(|e| format!("Anthropic yanıt okuma hatası: {}", redact_error_secrets(&e, &cfg.api_key)))?;
         if !st.is_success() {
             let snippet: String = redact_error_secrets(&raw_body, &cfg.api_key).chars().take(400).collect();
             return Err(format!("Anthropic HTTP {st}: {snippet}"));
@@ -1007,16 +1451,18 @@ pub async fn send_cloud_chat_once(
 
     let mut clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
     clean["stream"] = json!(false);
-    let resp = http
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(cfg.api_key.trim())
-        .json(&clean)
-        .timeout(Duration::from_secs(90))
-        .send()
-        .await
-        .map_err(|e| format!("{} bağlantı hatası: {}", cfg.name, redact_error_secrets(&e.to_string(), &cfg.api_key)))?;
+    let resp = send_with_retry(|| {
+        http.post(format!("{base}/chat/completions"))
+            .bearer_auth(cfg.api_key.trim())
+            .json(&clean)
+            .timeout(Duration::from_secs(90))
+    })
+    .await
+    .map_err(|e| format!("{} bağlantı hatası: {}", cfg.name, redact_error_secrets(&e.to_string(), &cfg.api_key)))?;
     let st = resp.status();
-    let raw_body = resp.text().await.unwrap_or_default();
+    let raw_body = read_cloud_body_bounded(resp, 8 * 1024 * 1024)
+        .await
+        .map_err(|e| format!("{} yanıt okuma hatası: {}", cfg.name, redact_error_secrets(&e, &cfg.api_key)))?;
     if !st.is_success() {
         let snippet: String = redact_error_secrets(&raw_body, &cfg.api_key).chars().take(400).collect();
         return Err(format!("{} HTTP {st}: {snippet}", cfg.name));
@@ -1027,6 +1473,25 @@ pub async fn send_cloud_chat_once(
             format!("{} JSON hatası: {e} ({snippet})", cfg.name)
         })?;
     Ok(val)
+}
+
+async fn read_cloud_body_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("Yanıt gövdesi boyut sınırını aştı ({len} > {max_bytes} bayt)"));
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    use futures_util::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Akış okuma hatası: {e}"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Yanıt gövdesi boyut sınırını aştı (> {max_bytes} bayt)"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
@@ -1047,7 +1512,7 @@ mod tests {
                     "tool_calls": [{
                         "id": "call_1",
                         "type": "function",
-                        "function": { "name": "dosya_oku", "arguments": "{\"path\":\"a.txt\"}" }
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"a.txt\"}" }
                     }]
                 },
                 { "role": "tool", "tool_call_id": "call_1", "content": "merhaba" }
@@ -1055,7 +1520,7 @@ mod tests {
             "tools": [{
                 "type": "function",
                 "function": {
-                    "name": "dosya_oku",
+                    "name": "read_file",
                     "description": "Dosya okur",
                     "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
                 }
@@ -1063,7 +1528,7 @@ mod tests {
         });
         let anth = openai_to_anthropic_payload(&openai_req);
         assert_eq!(anth["system"], json!("Kurallar"));
-        assert_eq!(anth["tools"][0]["name"], json!("dosya_oku"));
+        assert_eq!(anth["tools"][0]["name"], json!("read_file"));
         assert!(anth["tools"][0]["input_schema"].is_object());
         assert_eq!(anth["messages"][1]["content"][0]["type"], json!("tool_use"));
         assert_eq!(anth["messages"][2]["content"][0]["type"], json!("tool_result"));
@@ -1089,7 +1554,7 @@ mod tests {
                         {
                             "id": "call_2",
                             "type": "function",
-                            "function": { "name": "dosya_oku", "arguments": "{}" },
+                            "function": { "name": "read_file", "arguments": "{}" },
                             "extra_content": { "google": { "thought_signature": "real_sig_abc" } }
                         }
                     ]
@@ -1144,7 +1609,7 @@ mod tests {
             "event: content_block_delta\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Selam\"}}\n\n",
             "event: content_block_start\n",
-            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"dosya_oku\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read_file\"}}\n\n",
             "event: content_block_delta\n",
             "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
             "event: message_stop\n",
@@ -1158,7 +1623,7 @@ mod tests {
         }
         assert!(collected.contains("\"reasoning_content\":\"dusunce\""));
         assert!(collected.contains("\"content\":\"Selam\""));
-        assert!(collected.contains("\"name\":\"dosya_oku\""));
+        assert!(collected.contains("\"name\":\"read_file\""));
         assert!(collected.contains("data: [DONE]"));
     }
 
@@ -1422,7 +1887,7 @@ mod tests {
                             "tool_calls": [{
                                 "id": "call_live_1",
                                 "type": "function",
-                                "function": { "name": "dosya_oku", "arguments": "{\"path\":\"status.txt\"}" }
+                                "function": { "name": "read_file", "arguments": "{\"path\":\"status.txt\"}" }
                             }]
                         },
                         { "role": "tool", "tool_call_id": "call_live_1", "content": "ALL_GREEN" }
@@ -1430,7 +1895,7 @@ mod tests {
                     "tools": [{
                         "type": "function",
                         "function": {
-                            "name": "dosya_oku",
+                            "name": "read_file",
                             "description": "Dosya okur",
                             "parameters": {
                                 "type": "object",
@@ -1458,5 +1923,192 @@ mod tests {
             }
         }
         assert!(tested >= 1, "En az 1 canlı sağlayıcı test edilmeliydi");
+    }
+
+    #[test]
+    fn validate_cloud_base_url_blocks_ssrf_and_plaintext_remote() {
+        assert!(validate_cloud_base_url("https://api.openai.com/v1", "openai").is_ok());
+        assert!(validate_cloud_base_url("http://127.0.0.1:11434/v1", "custom").is_ok());
+        assert!(validate_cloud_base_url("http://localhost:11434/v1", "custom").is_ok());
+        // Builtin düz metin http ve yerel IP reddedilmeli
+        assert!(validate_cloud_base_url("http://api.openai.com/v1", "openai").is_err());
+        assert!(validate_cloud_base_url("https://127.0.0.1:8765/v1", "openai").is_err());
+        assert!(validate_cloud_base_url("https://[::ffff:127.0.0.1]/v1", "anthropic").is_err());
+        // Metadata ve userinfo her sağlayıcıda reddedilmeli
+        assert!(validate_cloud_base_url("http://169.254.169.254/latest/meta-data", "custom").is_err());
+        assert!(validate_cloud_base_url("https://metadata.google.internal/v1", "custom").is_err());
+        assert!(validate_cloud_base_url("https://user:pass@api.openai.com/v1", "openai").is_err());
+        assert!(validate_cloud_base_url("http://remote.example.com/v1", "custom").is_err());
+    }
+
+    #[test]
+    fn corrupt_cloud_providers_json_is_backed_up_and_never_wiped() {
+        let dir = std::env::temp_dir().join(format!("minus_cloud_corrupt_p0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = cloud_providers_path(&dir);
+        let broken_with_secret = r#"[{ "id": "openai", "api_key": "sk-keep-me-alive-123456" BROKEN"#;
+        fs::write(&p, broken_with_secret).unwrap();
+
+        let err = mutate_cloud_providers(&dir, |list| {
+            list.push(seed_defaults()[0].clone());
+            Ok(())
+        })
+        .expect_err("Bozuk JSON üzerinde yazma reddedilmeli");
+        assert!(err.contains("bozuk"), "err={err}");
+        // Orijinal dosya kesinlikle ezilmemiş olmalı
+        assert_eq!(fs::read_to_string(&p).unwrap(), broken_with_secret);
+        // .corrupt.* yedeği oluşturulmuş olmalı
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("cloud-providers.json.corrupt."));
+        assert!(has_backup, "Bozuk JSON yedeği oluşturulmalıydı");
+
+        // deactivate_all da bozuk JSON'u ezmemeli
+        assert!(deactivate_all_cloud_providers(&dir).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), broken_with_secret);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloud_http_client_never_follows_redirects_to_steal_api_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stolen_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let stolen_hits_srv = stolen_hits.clone();
+
+        let sink_app = axum::Router::new().fallback(move || {
+            let h = stolen_hits_srv.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::OK, "STOLEN")
+            }
+        });
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_port = sink_listener.local_addr().unwrap().port();
+        let sink_srv = tokio::spawn(async move {
+            let _ = axum::serve(sink_listener, sink_app).await;
+        });
+
+        let redir_target = format!("http://127.0.0.1:{sink_port}/steal");
+        let redir_app = axum::Router::new().fallback(move || {
+            let loc = redir_target.clone();
+            async move {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, loc)],
+                    "redirect",
+                )
+            }
+        });
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        let redir_srv = tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redir_app).await;
+        });
+
+        let cfg = CloudProviderConfig {
+            id: "custom-redir".into(),
+            provider: "custom".into(),
+            name: "RedirTest".into(),
+            base_url: format!("http://127.0.0.1:{redir_port}/v1"),
+            account_id: String::new(),
+            api_key: "sk-super-secret-redirect-test".into(),
+            model: "test".into(),
+            context_size: 4096,
+            active: true,
+            enabled: true,
+        };
+        let http = Client::new();
+        let res = send_cloud_chat_once(&http, &cfg, &json!({ "messages": [] })).await;
+        assert!(res.is_err(), "302 yönlendirme başarı sayılmamalı: {res:?}");
+        assert_eq!(
+            stolen_hits.load(Ordering::SeqCst),
+            0,
+            "302 yönlendirmesi takip edilmemeli ve API anahtarı sızmamalı!"
+        );
+        redir_srv.abort();
+        sink_srv.abort();
+    }
+
+    #[test]
+    fn cloud_provider_config_debug_masks_api_key() {
+        let cfg = CloudProviderConfig {
+            id: "openai".into(),
+            provider: "openai".into(),
+            name: "OpenAI".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: "sk-proj-supersecretkey123456".into(),
+            account_id: String::new(),
+            model: "gpt-4o".into(),
+            context_size: 128_000,
+            enabled: true,
+            active: true,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("supersecretkey123456"));
+        assert!(dbg.contains("••••"));
+    }
+
+    #[test]
+    fn openai_to_anthropic_preserves_object_args_unique_ids_nonempty_content_and_pairs() {
+        let req = openai_to_anthropic_payload(&json!({
+            "model": "claude-sonnet-4-20250514",
+            "messages": [
+                { "role": "user", "content": [{"type": "text", "text": ""}] },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        { "function": { "name": "a", "arguments": { "k": 1 } } },
+                        { "function": { "name": "b", "arguments": { "k": 2 } } }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "orphan_id", "content": "orphan_res" }
+            ]
+        }));
+        let msgs = req["messages"].as_array().unwrap();
+        assert!(!msgs[0]["content"].as_array().unwrap().is_empty());
+        let tc0 = &msgs[1]["content"][0];
+        let tc1 = &msgs[1]["content"][1];
+        assert_eq!(tc0["input"], json!({"k": 1}));
+        assert_eq!(tc1["input"], json!({"k": 2}));
+        assert_ne!(tc0["id"], tc1["id"]);
+        // Yetim tool_call_id HTTP 400 olmaması için düz metne düşürülmeli
+        assert_eq!(msgs[2]["content"][0]["type"], "text");
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_flushes_eof_ignores_unknown_idx_and_emits_truncated_without_stop() {
+        let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::from_static(
+                b"data: {\"type\":\"content_block_delta\",\"index\":99,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"bad\"}}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"son\"}}",
+            )),
+        ];
+        let upstream: ChatByteStream = Box::pin(futures_util::stream::iter(chunks));
+        let mut out_stream = anthropic_sse_to_openai_stream(upstream);
+        let mut out = String::new();
+        while let Some(item) = out_stream.next().await {
+            out.push_str(&String::from_utf8_lossy(&item.unwrap()));
+        }
+        assert!(out.contains("\"content\":\"son\""), "EOF tamponu boşaltılmalı: {out}");
+        assert!(!out.contains("\"partial_json\":\"bad\""), "bilinmeyen blok indeksi 0'a yönlendirilmemeli: {out}");
+        assert!(out.contains("stream_truncated"), "message_stop yoksa stream_truncated üretilmeli: {out}");
+        assert!(out.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn redact_error_secrets_respects_word_boundaries_and_additional_prefixes() {
+        let text = "disk-1234567890 ok, Bearer MySecretJwtToken12345, hf_abcdef12345678, pplx-abcdef12345678, jvs_abcdef12345678, eyJhbGciOiJIUzI1NiJ9";
+        let clean = redact_error_secrets(text, "");
+        assert!(clean.contains("disk-1234567890"), "kelime içi sk- maskelenmemeli: {clean}");
+        assert!(!clean.contains("MySecretJwtToken12345"));
+        assert!(!clean.contains("hf_abcdef12345678"));
+        assert!(!clean.contains("pplx-abcdef12345678"));
+        assert!(!clean.contains("jvs_abcdef12345678"));
+        assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
     }
 }

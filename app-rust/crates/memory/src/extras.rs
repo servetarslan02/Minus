@@ -19,8 +19,25 @@ pub const MAX_CHARACTER_SYSTEM_PROMPT_CHARS: usize = 16_000;
 pub const MAX_CHARACTER_FIRST_MSG_CHARS: usize = 4_000;
 pub const MAX_CHARACTER_TAGS_CHARS: usize = 400;
 
-fn clip_trimmed(s: &str, max_chars: usize) -> String {
-    let t = s.trim();
+fn clip_single_line(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        collapsed.chars().take(max_chars).collect::<String>().trim_end().to_string()
+    }
+}
+
+fn clip_multiline(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect();
+    let t = cleaned.trim();
     if t.chars().count() <= max_chars {
         t.to_string()
     } else {
@@ -40,40 +57,38 @@ impl LibraryStore {
         Self { db_path }
     }
 
-    fn ensure_schema(path: &Path) -> Result<(), String> {
-        with_db_write(path, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS prompt_templates (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    category TEXT NOT NULL DEFAULT 'genel',
-                    content TEXT NOT NULL,
-                    created_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS sidebar_sections (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE,
-                    sort_order INTEGER NOT NULL DEFAULT 0
-                );",
-            )
-        })
+    fn ensure_schema_on(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS prompt_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'genel',
+                content TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sidebar_sections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );",
+        )
     }
 
     pub fn add_template(&self, title: &str, category: &str, content: &str) -> Result<i64, String> {
-        let clean_content = clip_trimmed(content, MAX_TEMPLATE_CONTENT_CHARS);
+        let clean_content = clip_multiline(content, MAX_TEMPLATE_CONTENT_CHARS);
         if clean_content.is_empty() {
             return Err("Şablon içeriği boş olamaz.".to_string());
         }
         let clean_title = {
-            let t = clip_trimmed(title, MAX_TEMPLATE_TITLE_CHARS);
+            let t = clip_single_line(title, MAX_TEMPLATE_TITLE_CHARS);
             if t.is_empty() { "Şablon".to_string() } else { t }
         };
         let clean_cat = {
-            let c = clip_trimmed(category, MAX_TEMPLATE_CATEGORY_CHARS);
+            let c = clip_single_line(category, MAX_TEMPLATE_CATEGORY_CHARS);
             if c.is_empty() { "genel".to_string() } else { c }
         };
-        Self::ensure_schema(&self.db_path)?;
         with_db_write(&self.db_path, |conn| {
+            Self::ensure_schema_on(conn)?;
             conn.execute(
                 "INSERT INTO prompt_templates (title, category, content, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![clean_title, clean_cat, clean_content, now_ms()],
@@ -110,10 +125,10 @@ impl LibraryStore {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
+        match conn.prepare(
             "SELECT id, title, category, content, created_at_ms FROM prompt_templates ORDER BY id DESC",
-        )
-            && let Ok(rows) = stmt.query_map([], |r| {
+        ) {
+            Ok(mut stmt) => match stmt.query_map([], |r| {
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "title": r.get::<_, String>(1)?,
@@ -122,10 +137,18 @@ impl LibraryStore {
                     "created_at_ms": r.get::<_, i64>(4)?,
                 }))
             }) {
-                for row in rows.flatten() {
-                    out.push(row);
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(v) => out.push(v),
+                            Err(e) => eprintln!("[minus-library] şablon satırı okuma hatası: {e}"),
+                        }
+                    }
                 }
-            }
+                Err(e) => eprintln!("[minus-library] prompt_templates sorgu hatası: {e}"),
+            },
+            Err(e) => eprintln!("[minus-library] prompt_templates hazırlama hatası: {e}"),
+        }
         out
     }
 }
@@ -151,30 +174,28 @@ impl CharacterStore {
         Self { db_path }
     }
 
-    fn ensure_schema(path: &Path) -> Result<(), String> {
-        with_db_write(path, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS characters (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE,
-                    system_prompt TEXT NOT NULL,
-                    first_message TEXT NOT NULL DEFAULT '',
-                    tags TEXT NOT NULL DEFAULT ''
-                );",
-            )
-        })
+    fn ensure_schema_on(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS characters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                system_prompt TEXT NOT NULL,
+                first_message TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT ''
+            );",
+        )
     }
 
     pub fn upsert(&self, name: &str, system_prompt: &str, first_message: &str, tags: &str) -> Result<i64, String> {
-        let clean_name = clip_trimmed(name, MAX_CHARACTER_NAME_CHARS);
+        let clean_name = clip_single_line(name, MAX_CHARACTER_NAME_CHARS);
         if clean_name.is_empty() {
             return Err("Karakter adı gerekli.".to_string());
         }
-        let clean_sys = clip_trimmed(system_prompt, MAX_CHARACTER_SYSTEM_PROMPT_CHARS);
-        let clean_first = clip_trimmed(first_message, MAX_CHARACTER_FIRST_MSG_CHARS);
-        let clean_tags = clip_trimmed(tags, MAX_CHARACTER_TAGS_CHARS);
-        Self::ensure_schema(&self.db_path)?;
+        let clean_sys = clip_multiline(system_prompt, MAX_CHARACTER_SYSTEM_PROMPT_CHARS);
+        let clean_first = clip_multiline(first_message, MAX_CHARACTER_FIRST_MSG_CHARS);
+        let clean_tags = clip_single_line(tags, MAX_CHARACTER_TAGS_CHARS);
         with_db_write(&self.db_path, |conn| {
+            Self::ensure_schema_on(conn)?;
             conn.execute(
                 "INSERT INTO characters (name, system_prompt, first_message, tags) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(name) DO UPDATE SET system_prompt = excluded.system_prompt, first_message = excluded.first_message, tags = excluded.tags",
@@ -217,8 +238,8 @@ impl CharacterStore {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id, name, system_prompt, first_message, tags FROM characters ORDER BY name ASC")
-            && let Ok(rows) = stmt.query_map([], |r| {
+        match conn.prepare("SELECT id, name, system_prompt, first_message, tags FROM characters ORDER BY name ASC") {
+            Ok(mut stmt) => match stmt.query_map([], |r| {
                 Ok(CharacterCard {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -227,10 +248,18 @@ impl CharacterStore {
                     tags: r.get(4)?,
                 })
             }) {
-                for row in rows.flatten() {
-                    out.push(row);
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(card) => out.push(card),
+                            Err(e) => eprintln!("[minus-characters] karakter satırı okuma hatası: {e}"),
+                        }
+                    }
                 }
-            }
+                Err(e) => eprintln!("[minus-characters] characters sorgu hatası: {e}"),
+            },
+            Err(e) => eprintln!("[minus-characters] characters hazırlama hatası: {e}"),
+        }
         out
     }
 }
@@ -307,10 +336,10 @@ pub fn resolve_skill_mentions(text: &str, skills_dir: &Path) -> Vec<(String, Str
             let name: String = raw
                 .trim_end_matches(|c: char| ".,;:!?)]\"'".contains(c))
                 .to_string();
-            if name.is_empty() || name != name.to_lowercase() {
-                continue;
-            }
-            if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+            if name.is_empty()
+                || name != name.to_ascii_lowercase()
+                || !crate::notes_skills::is_valid_skill_name(&name)
+            {
                 continue;
             }
             if loaded.iter().any(|(n, _): &(String, String)| n == &name) {
@@ -413,7 +442,13 @@ pub fn list_skill_catalog_entries(skills_dir: &Path) -> Vec<(String, String)> {
     skill_paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut parsed: Vec<(String, String)> = Vec::with_capacity(skill_paths.len());
     for (name, skill_md) in skill_paths {
-        let content = fs::read_to_string(&skill_md).unwrap_or_default();
+        let content = match fs::read_to_string(&skill_md) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[minus-skills] '{name}' SKILL.md okunamadı: {e}");
+                continue;
+            }
+        };
         let desc = extract_catalog_skill_description(&content);
         parsed.push((name, desc));
     }
@@ -454,6 +489,226 @@ pub fn build_skill_catalog(skills_dir: &Path, max_chars: usize) -> String {
         }
     }
     out
+}
+
+/// `episodic_runs` tablosunu `minus-memory.db` içinde idempotent oluşturur.
+fn ensure_episodic_runs_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS episodic_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace TEXT NOT NULL DEFAULT '',
+            goal TEXT NOT NULL,
+            tools_used_json TEXT NOT NULL DEFAULT '[]',
+            outcome TEXT NOT NULL DEFAULT 'success',
+            lessons TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_episodic_runs_ws ON episodic_runs(workspace, created_at_ms DESC);",
+    )
+}
+
+/// Çok adımlı bir görev tamamlandığında epizodik hafıza kaydı ekler (0 LLM çağrısı).
+pub fn record_episodic_run(
+    db_path: &Path,
+    workspace: &str,
+    goal: &str,
+    tools_used: &[String],
+    outcome: &str,
+    lessons: &str,
+) -> Result<i64, String> {
+    let goal_clean: String = goal.trim().chars().take(320).collect();
+    if goal_clean.is_empty() {
+        return Err("Epizodik görev hedefi boş olamaz.".to_string());
+    }
+    let ws_norm = crate::context::normalize_workspace_key(workspace);
+    let mut dedup_tools: Vec<String> = Vec::new();
+    for t in tools_used {
+        let s = t.trim();
+        if !s.is_empty() && !dedup_tools.iter().any(|x| x == s) {
+            dedup_tools.push(s.to_string());
+            if dedup_tools.len() >= 20 {
+                break;
+            }
+        }
+    }
+    let tools_json = serde_json::to_string(&dedup_tools).unwrap_or_else(|_| "[]".to_string());
+    let outcome_clean = match outcome.trim().to_ascii_lowercase().as_str() {
+        "failed" | "error" => "failed",
+        "partial" => "partial",
+        _ => "success",
+    };
+    let lessons_clean: String = lessons.trim().chars().take(600).collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    with_db_write(db_path, |conn| {
+        ensure_episodic_runs_schema(conn)?;
+        conn.execute(
+            "INSERT INTO episodic_runs (workspace, goal, tools_used_json, outcome, lessons, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ws_norm, goal_clean, tools_json, outcome_clean, lessons_clean, ts],
+        )?;
+        let id = conn.last_insert_rowid();
+        // En fazla 300 epizodik kayıt tut
+        let _ = conn.execute(
+            "DELETE FROM episodic_runs WHERE id NOT IN (SELECT id FROM episodic_runs ORDER BY id DESC LIMIT 300)",
+            [],
+        );
+        Ok(id)
+    })
+}
+
+/// Epizodik görev kayıtlarını listeler (workspace verilirse yalnızca ilgili proje + global).
+pub fn list_episodic_runs(db_path: &Path, workspace: &str, limit: usize) -> Vec<Value> {
+    if !db_path.exists() || limit == 0 {
+        return Vec::new();
+    }
+    let ws_norm = crate::context::normalize_workspace_key(workspace);
+    let Ok(conn) = open_sqlite_ro(db_path) else {
+        return Vec::new();
+    };
+    let Ok(mut st) = conn.prepare(
+        "SELECT id, workspace, goal, tools_used_json, outcome, lessons, created_at_ms
+         FROM episodic_runs ORDER BY created_at_ms DESC, id DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    let scan = (limit.saturating_mul(4)).clamp(40, 300) as i64;
+    let Ok(rows) = st.query_map(params![scan], |r| {
+        let tools_raw: String = r.get(3)?;
+        let tools: Vec<String> = serde_json::from_str(&tools_raw).unwrap_or_default();
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "workspace": r.get::<_, String>(1)?,
+            "goal": r.get::<_, String>(2)?,
+            "tools_used": tools,
+            "outcome": r.get::<_, String>(4)?,
+            "lessons": r.get::<_, String>(5)?,
+            "created_at_ms": r.get::<_, i64>(6)?,
+        }))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter(|v| {
+            if ws_norm.is_empty() {
+                return true;
+            }
+            let rws = v.get("workspace").and_then(|x| x.as_str()).unwrap_or("");
+            rws.is_empty() || rws == ws_norm
+        })
+        .take(limit)
+        .collect()
+}
+
+/// Benzer bir önceki başarılı görevi deterministik token kesişimiyle bulup bağlama enjekte edilecek özeti döndürür.
+pub fn recall_similar_episodic_run(db_path: &Path, workspace: &str, query: &str) -> Option<String> {
+    let q_low = crate::normalize_tr_lower(query);
+    let q_tokens: std::collections::HashSet<&str> = q_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .collect();
+    if q_tokens.len() < 2 {
+        return None;
+    }
+    let runs = list_episodic_runs(db_path, workspace, 40);
+    let mut best: Option<(usize, Value)> = None;
+    for r in runs {
+        if r.get("outcome").and_then(|v| v.as_str()) != Some("success") {
+            continue;
+        }
+        let goal = r.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+        let g_low = crate::normalize_tr_lower(goal);
+        let overlap = q_tokens
+            .iter()
+            .filter(|&&tok| g_low.contains(tok))
+            .count();
+        if overlap >= 2 && best.as_ref().is_none_or(|(b, _)| overlap > *b) {
+            best = Some((overlap, r));
+        }
+    }
+    let (_, chosen) = best?;
+    let goal = chosen.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+    let tools: Vec<&str> = chosen
+        .get("tools_used")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let lessons = chosen.get("lessons").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = format!("[BENZER ÖNCEKİ GÖREV ÇÖZÜMÜ]\nHedef: {goal}");
+    if !tools.is_empty() {
+        out.push_str(&format!("\nKullanılan Araçlar: {}", tools.join(", ")));
+    }
+    if !lessons.is_empty() {
+        out.push_str(&format!("\nÖzet/Ders: {lessons}"));
+    }
+    Some(out)
+}
+
+/// Başarılı bir epizodik görev kaydından `skills_dir/<slug>/SKILL.md` prosedürel beceri taslağı üretir.
+pub fn episodic_run_to_skill(
+    db_path: &Path,
+    skills_dir: &Path,
+    run_id: i64,
+) -> Result<Value, String> {
+    let conn = open_sqlite_ro(db_path).map_err(|e| format!("DB açılamadı: {e}"))?;
+    let (goal, tools_raw, lessons): (String, String, String) = conn
+        .query_row(
+            "SELECT goal, tools_used_json, lessons FROM episodic_runs WHERE id = ?1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| format!("Epizodik kayıt bulunamadı: #{run_id}"))?;
+    let tools: Vec<String> = serde_json::from_str(&tools_raw).unwrap_or_default();
+
+    let slug_body: String = crate::normalize_tr_lower(&goal)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("-");
+    let skill_name = if slug_body.is_empty() {
+        format!("gorev-{run_id}")
+    } else {
+        format!("ep-{run_id}-{slug_body}")
+    };
+    if !crate::notes_skills::is_valid_skill_name(&skill_name) {
+        return Err(format!("Geçersiz beceri adı üretildi: {skill_name}"));
+    }
+    let desc: String = goal
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '"' { ' ' } else { c })
+        .take(120)
+        .collect();
+    let tools_md = if tools.is_empty() {
+        "- (Araç kaydı yok)".to_string()
+    } else {
+        tools
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{}. `{t}`", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let skill_md = format!(
+        "---\nname: {skill_name}\ndescription: \"{desc}\"\n---\n\n# {skill_name}\n\n## Amaç\n{goal}\n\n## Başarılı Araç Akışı\n{tools_md}\n\n## Notlar & Öğrenilenler\n{}\n",
+        if lessons.trim().is_empty() {
+            "Benzer görevlerde yukarıdaki araç sırasını izle ve sonucu doğrula."
+        } else {
+            lessons.trim()
+        }
+    );
+    crate::notes_skills::save_skill(skills_dir, &skill_name, &skill_md)?;
+    Ok(json!({
+        "ok": true,
+        "skill_name": skill_name,
+        "path": skills_dir.join(&skill_name).join("SKILL.md").to_string_lossy(),
+    }))
 }
 
 #[cfg(test)]
@@ -634,5 +889,96 @@ mod tests {
         crate::delete_skill_index(&db, "kodlama").unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p13_extras_control_char_sanitization_strict_mentions_and_corrupt_catalog_skip() {
+        let tmp = std::env::temp_dir().join(format!("minus_p13_extras_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Kontrol karakterleri tek satırlı alanlardan temizlenmeli, çok satırlı içerikte \n korunmalı
+        let lib = LibraryStore::new(&tmp);
+        lib.add_template("Başlık\x00\x07\nYeniSatır", "kat\x1b\tegori", "Satır1\nSatır2\x00\x07")
+            .unwrap();
+        let tlist = lib.list_templates();
+        assert_eq!(tlist.len(), 1);
+        assert_eq!(tlist[0]["title"], json!("Başlık YeniSatır"));
+        assert_eq!(tlist[0]["category"], json!("kat egori"));
+        assert_eq!(tlist[0]["content"], json!("Satır1\nSatır2"));
+
+        let chars = CharacterStore::new(&tmp);
+        chars
+            .upsert("Mimar\x00\nBot", "Sistem\nSatır2\x07", "Selam\x00", "rust\x1b\ntag")
+            .unwrap();
+        let clist = chars.list();
+        assert_eq!(clist.len(), 1);
+        assert_eq!(clist[0].name, "Mimar Bot");
+        assert_eq!(clist[0].system_prompt, "Sistem\nSatır2");
+        assert_eq!(clist[0].tags, "rust tag");
+
+        // Geçersiz beceri adları (@con, @-bad) ve bozuk UTF-8 SKILL.md katalogdan atlanmalı
+        let sdir = tmp.join("skills");
+        fs::create_dir_all(sdir.join("valid-skill")).unwrap();
+        fs::write(sdir.join("valid-skill").join("SKILL.md"), "# Geçerli Beceri").unwrap();
+        fs::create_dir_all(sdir.join("corrupt-utf8")).unwrap();
+        fs::write(sdir.join("corrupt-utf8").join("SKILL.md"), [0xFFu8, 0xFE, 0x00]).unwrap();
+
+        let mentions = resolve_skill_mentions("@con @nul @valid-skill", &sdir);
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].0, "valid-skill");
+
+        let catalog = list_skill_catalog_entries(&sdir);
+        assert_eq!(catalog.len(), 1, "Bozuk UTF-8 SKILL.md kataloga sahte kayıt olarak girmemeli: {catalog:?}");
+        assert_eq!(catalog[0].0, "valid-skill");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn episodic_to_procedural_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "minus_episodic_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("mem.db");
+        let skills_dir = dir.join("beceriler");
+
+        let id = record_episodic_run(
+            &db,
+            r"C:\Work\Minus",
+            "Rust derleme uyarılarını temizle ve release paketle",
+            &["search_files".into(), "edit_file".into(), "powershell".into()],
+            "success",
+            "cargo check --workspace --all-targets ile 0 uyarı doğrulandı.",
+        )
+        .unwrap();
+        assert!(id > 0);
+
+        let recalled = recall_similar_episodic_run(
+            &db,
+            "c:/work/minus",
+            "Rust derleme uyarılarını temizle",
+        )
+        .expect("benzer epizodik çözüm dönmeli");
+        assert!(recalled.contains("[BENZER ÖNCEKİ GÖREV ÇÖZÜMÜ]"));
+        assert!(recalled.contains("edit_file"));
+
+        // Farklı projeden sızıntı olmamalı
+        assert!(
+            recall_similar_episodic_run(&db, "c:/work/baska", "Rust derleme uyarılarını temizle")
+                .is_none()
+        );
+
+        let created = episodic_run_to_skill(&db, &skills_dir, id).unwrap();
+        assert_eq!(created["ok"], json!(true));
+        let sname = created["skill_name"].as_str().unwrap();
+        let md = fs::read_to_string(skills_dir.join(sname).join("SKILL.md")).unwrap();
+        assert!(md.contains("name: ep-"));
+        assert!(md.contains("edit_file"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

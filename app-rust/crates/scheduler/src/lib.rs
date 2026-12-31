@@ -73,7 +73,8 @@ impl ScheduledTaskStore {
     fn ensure_schema(path: &Path) -> Result<(), String> {
         with_db_write(path, |conn| {
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                "PRAGMA foreign_keys = ON;
+                CREATE TABLE IF NOT EXISTS scheduled_tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
                     schedule TEXT NOT NULL,
@@ -85,12 +86,14 @@ impl ScheduledTaskStore {
                 );
                 CREATE TABLE IF NOT EXISTS task_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_id INTEGER NOT NULL,
+                    task_id INTEGER NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
                     started_at_ms INTEGER NOT NULL,
                     finished_at_ms INTEGER NOT NULL,
                     ok INTEGER NOT NULL,
                     output TEXT NOT NULL
-                );",
+                );
+                CREATE INDEX IF NOT EXISTS idx_task_runs_task_id_id
+                    ON task_runs(task_id, id DESC);",
             )
         })
     }
@@ -102,7 +105,10 @@ impl ScheduledTaskStore {
         action_kind: &str,
         payload: &Value,
     ) -> Result<i64, String> {
-        let _ = Self::ensure_schema(&self.db_path);
+        if !is_valid_cron(schedule) {
+            return Err(format!("Geçersiz cron ifadesi: {schedule}"));
+        }
+        Self::ensure_schema(&self.db_path)?;
         let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
         with_db_write(&self.db_path, |conn| {
             conn.execute(
@@ -118,50 +124,68 @@ impl ScheduledTaskStore {
         if !self.db_path.exists() {
             return Vec::new();
         }
-        let Ok(conn) = open_sqlite_ro(&self.db_path) else {
-            return Vec::new();
+        let conn = match open_sqlite_ro(&self.db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[minus-scheduler] scheduled_tasks.db açılamadı: {e}");
+                return Vec::new();
+            }
         };
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
+        let mut stmt = match conn.prepare(
             "SELECT id, name, schedule, action_kind, payload_json, enabled, last_run_ms, last_status
              FROM scheduled_tasks ORDER BY id DESC",
-        )
-            && let Ok(rows) = stmt.query_map([], |r| {
-                Ok(ScheduledTask {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    schedule: r.get(2)?,
-                    action_kind: r.get(3)?,
-                    payload_json: r.get(4)?,
-                    enabled: r.get::<_, i64>(5)? != 0,
-                    last_run_ms: r.get(6)?,
-                    last_status: r.get(7)?,
-                })
-            }) {
-                for row in rows.flatten() {
-                    out.push(row);
-                }
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[minus-scheduler] scheduled_tasks sorgusu hazırlanamadı: {e}");
+                return Vec::new();
             }
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok(ScheduledTask {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                schedule: r.get(2)?,
+                action_kind: r.get(3)?,
+                payload_json: r.get(4)?,
+                enabled: r.get::<_, i64>(5)? != 0,
+                last_run_ms: r.get(6)?,
+                last_status: r.get(7)?,
+            })
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[minus-scheduler] scheduled_tasks satırları okunamadı: {e}");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok(task) => out.push(task),
+                Err(e) => eprintln!("[minus-scheduler] scheduled_tasks satır hatası: {e}"),
+            }
+        }
         out
     }
 
-    pub fn set_enabled(&self, id: i64, enabled: bool) -> Result<(), String> {
+    pub fn set_enabled(&self, id: i64, enabled: bool) -> Result<bool, String> {
         with_db_write(&self.db_path, |conn| {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE scheduled_tasks SET enabled = ?1 WHERE id = ?2",
                 params![if enabled { 1 } else { 0 }, id],
             )?;
-            Ok(())
+            Ok(changed > 0)
         })
     }
 
-    pub fn delete(&self, id: i64) -> Result<(), String> {
+    pub fn delete(&self, id: i64) -> Result<bool, String> {
         with_db_write(&self.db_path, |conn| {
             let tx = conn.transaction()?;
             tx.execute("DELETE FROM task_runs WHERE task_id = ?1", params![id])?;
-            tx.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+            let deleted = tx.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
             tx.commit()?;
-            Ok(())
+            Ok(deleted > 0)
         })
     }
 
@@ -231,18 +255,22 @@ impl ToolTaskQueue {
         })
     }
 
-    pub fn start_task(&self, id: &str, tool_name: &str) {
+    pub fn start_task(&self, id: &str, tool_name: &str) -> Result<(), String> {
         let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        while map.len() >= TOOL_TASK_MAX_ENTRIES {
-            let evict = map
-                .iter()
-                .filter(|(_, t)| t.status != "running")
-                .min_by_key(|(_, t)| t.finished_at_ms.unwrap_or(t.started_at_ms))
-                .map(|(k, _)| k.clone());
-            if let Some(k) = evict {
-                map.remove(&k);
-            } else {
-                break;
+        if !map.contains_key(id) {
+            while map.len() >= TOOL_TASK_MAX_ENTRIES {
+                let evict = map
+                    .iter()
+                    .filter(|(_, t)| t.status != "running")
+                    .min_by_key(|(_, t)| t.finished_at_ms.unwrap_or(t.started_at_ms))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = evict {
+                    map.remove(&k);
+                } else {
+                    return Err(format!(
+                        "Eşzamanlı çalışan araç görev sınırı ({TOOL_TASK_MAX_ENTRIES}) dolu."
+                    ));
+                }
             }
         }
         map.insert(
@@ -257,19 +285,36 @@ impl ToolTaskQueue {
                 finished_at_ms: None,
             },
         );
+        Ok(())
     }
 
     pub fn append_output(&self, id: &str, chunk: &str) {
+        const TRUNC_MARKER: &str = "\n...[truncated]";
         let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = map.get_mut(id)
-            && t.output.len() < TOOL_TASK_MAX_OUTPUT_BYTES {
-                let remain = TOOL_TASK_MAX_OUTPUT_BYTES - t.output.len();
+        if let Some(t) = map.get_mut(id) {
+            if t.output.ends_with(TRUNC_MARKER) {
+                return;
+            }
+            if t.output.len() + chunk.len() <= TOOL_TASK_MAX_OUTPUT_BYTES {
+                t.output.push_str(chunk);
+            } else {
+                let budget = TOOL_TASK_MAX_OUTPUT_BYTES.saturating_sub(TRUNC_MARKER.len());
+                let remain = budget.saturating_sub(t.output.len());
                 let mut take = remain.min(chunk.len());
                 while take > 0 && !chunk.is_char_boundary(take) {
                     take -= 1;
                 }
                 t.output.push_str(&chunk[..take]);
+                if t.output.len() > budget {
+                    let mut cut = budget;
+                    while cut > 0 && !t.output.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    t.output.truncate(cut);
+                }
+                t.output.push_str(TRUNC_MARKER);
             }
+        }
     }
 
     pub fn finish(&self, id: &str, ok: bool) {
@@ -288,9 +333,12 @@ impl ToolTaskQueue {
 
     pub fn cancel(&self, id: &str) -> bool {
         let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = map.get_mut(id) {
+        if let Some(t) = map.get_mut(id)
+            && t.status == "running"
+        {
             t.cancelled = true;
             t.status = "cancelled".into();
+            t.finished_at_ms = Some(now_ms());
             return true;
         }
         false
@@ -303,7 +351,12 @@ impl ToolTaskQueue {
 
     pub fn list(&self) -> Value {
         let map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let list: Vec<&ToolTaskState> = map.values().collect();
+        let mut list: Vec<&ToolTaskState> = map.values().collect();
+        list.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         json!(list)
     }
 }
@@ -317,12 +370,19 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("jarvis_sched_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = ScheduledTaskStore::new(&tmp);
+        assert!(
+            store
+                .create("Bozuk Cron", "99 99 * * *", "noop", &json!({}))
+                .is_err(),
+            "Geçersiz cron ifadesi reddedilmeli"
+        );
         let id = store
             .create("Günlük RAG Sync", "0 9 * * *", "rag_sync", &json!({"root": "data"}))
             .unwrap();
         assert_eq!(store.list().len(), 1);
         store.record_run(id, true, "12 dosya güncellendi").unwrap();
-        store.set_enabled(id, false).unwrap();
+        assert!(store.set_enabled(id, false).unwrap());
+        assert!(!store.set_enabled(id + 9999, true).unwrap());
         assert!(!store.list()[0].enabled);
         store.delete(id).unwrap();
         assert!(store.list().is_empty());
@@ -332,12 +392,18 @@ mod tests {
     #[test]
     fn tool_task_queue_lifecycle_and_cancel() {
         let q = ToolTaskQueue::new();
-        q.start_task("t1", "powershell");
+        q.start_task("t1", "powershell").unwrap();
         q.append_output("t1", "satir 1\n");
         assert!(q.cancel("t1"));
+        assert!(!q.cancel("t1"), "İptal edilmiş görev tekrar iptal edilememeli");
         q.finish("t1", false);
         let arr = q.list();
         assert_eq!(arr[0]["status"], json!("cancelled"));
+        assert!(arr[0]["finished_at_ms"].as_i64().is_some());
+
+        q.start_task("t2", "powershell").unwrap();
+        q.finish("t2", true);
+        assert!(!q.cancel("t2"), "Tamamlanmış görev iptal edilememeli");
     }
 
     #[test]
@@ -345,7 +411,7 @@ mod tests {
         let q = ToolTaskQueue::new();
         for i in 0..125 {
             let id = format!("t_{i}");
-            q.start_task(&id, "powershell");
+            q.start_task(&id, "powershell").unwrap();
             q.append_output(&id, &"x".repeat(20_000));
             q.finish(&id, true);
         }
@@ -353,6 +419,18 @@ mod tests {
         let list = arr.as_array().unwrap();
         assert_eq!(list.len(), TOOL_TASK_MAX_ENTRIES);
         assert!(list.iter().all(|v| v["output"].as_str().unwrap().len() <= TOOL_TASK_MAX_OUTPUT_BYTES));
+    }
+
+    #[test]
+    fn tool_task_queue_rejects_new_task_when_all_slots_running() {
+        let q = ToolTaskQueue::new();
+        for i in 0..TOOL_TASK_MAX_ENTRIES {
+            q.start_task(&format!("run_{i}"), "powershell").unwrap();
+        }
+        assert!(
+            q.start_task("overflow", "powershell").is_err(),
+            "100 çalışan görev doluyken yeni görev reddedilmeli"
+        );
     }
 
     #[test]
@@ -374,6 +452,34 @@ mod tests {
             .query_row("SELECT LENGTH(CAST(output AS BLOB)) FROM task_runs WHERE task_id = ?1 LIMIT 1", params![id], |r| r.get(0))
             .unwrap();
         assert!((out_len as usize) <= MAX_TASK_RUN_OUTPUT_BYTES);
+
+        // P09-7: idx_task_runs_task_id_id indeksi oluşturulmuş olmalı
+        let idx_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_task_runs_task_id_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_cnt, 1, "task_runs (task_id, id DESC) indeksi mevcut olmalı");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p09_tool_task_queue_truncation_marker_and_deterministic_list_order() {
+        let q = ToolTaskQueue::new();
+        q.start_task("b_task", "shell").unwrap();
+        q.start_task("a_task", "shell").unwrap();
+        q.append_output("a_task", &"A".repeat(TOOL_TASK_MAX_OUTPUT_BYTES + 1024));
+        q.append_output("a_task", "ekstra");
+
+        let list1 = q.list();
+        let list2 = q.list();
+        assert_eq!(list1, list2, "list() deterministik sıralı olmalı");
+        let arr = list1.as_array().unwrap();
+        let a_item = arr.iter().find(|v| v["id"] == json!("a_task")).unwrap();
+        let out = a_item["output"].as_str().unwrap();
+        assert!(out.len() <= TOOL_TASK_MAX_OUTPUT_BYTES);
+        assert!(out.ends_with("\n...[truncated]"), "kesme işareti eksik: tail={}", &out[out.len().saturating_sub(32)..]);
     }
 }

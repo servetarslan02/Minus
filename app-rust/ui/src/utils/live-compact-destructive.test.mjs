@@ -4,16 +4,18 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
-const RELEASE_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\release\\Minus.exe";
-const ROOT_EXE = "C:\\Users\\serve\\Minus\\Minus.exe";
+const REPO_ROOT = process.env.MINUS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const RELEASE_EXE = process.env.MINUS_EXE || path.join(REPO_ROOT, "app-rust", "target", "release", "Minus.exe");
+const ROOT_EXE = path.join(REPO_ROOT, "Minus.exe");
 const MINUS_EXE = fs.existsSync(RELEASE_EXE) ? RELEASE_EXE : ROOT_EXE;
 const PORT = 18796;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
-const SOHBETLER_DIR = "C:\\Users\\serve\\Minus\\calismalar\\sohbetler";
-
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "minus-compact-live-"));
+const SOHBETLER_DIR = process.env.MINUS_SOHBETLER_DIR || path.join(TMP_DIR, "sohbetler");
+fs.mkdirSync(SOHBETLER_DIR, { recursive: true });
 const TMP_SESSION_DB = path.join(TMP_DIR, "compact-live-session.db");
 
 function initIsolatedSessionDb(dbPath) {
@@ -77,14 +79,14 @@ test.before(async () => {
   sohbetlerBefore = fs.existsSync(SOHBETLER_DIR) ? fs.readdirSync(SOHBETLER_DIR).sort() : [];
   initIsolatedSessionDb(TMP_SESSION_DB);
   child = spawn(MINUS_EXE, ["serve"], {
-    cwd: "C:\\Users\\serve\\Minus",
+    cwd: REPO_ROOT,
     env: {
       ...process.env,
       JARVIS_WEB_PORT: String(PORT),
       JARVIS_AUTO_HIZ: "0",
       JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: "ignore",
   });
   await waitForServer();
 });
@@ -106,7 +108,7 @@ test("LIVE-COMPACT-1: Olmayan oturum, keep_recent=0 ve kısa oturum sınırları
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ keep_recent: 6 }),
   });
-  assert.equal(rMissing.status, 200);
+  assert.equal(rMissing.status, 404);
   const jMissing = await rMissing.json();
   assert.equal(jMissing.ok, false);
   assert.equal(jMissing.compacted, false);
@@ -114,7 +116,6 @@ test("LIVE-COMPACT-1: Olmayan oturum, keep_recent=0 ve kısa oturum sınırları
   const cr = await fetch(`${BASE_URL}/api/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ working_dir: TMP_DIR }),
   }).then((r) => r.json());
   const sid = cr.id;
 
@@ -141,7 +142,6 @@ test("LIVE-COMPACT-2: 10 turlu gerçek iş + 5 paralel compact yarışı + metri
   const cr = await fetch(`${BASE_URL}/api/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ working_dir: TMP_DIR }),
   }).then((r) => r.json());
   const sid = cr.id;
 
@@ -248,7 +248,6 @@ test("LIVE-COMPACT-3: Tek aktif kullanıcı + yoğun araç döngüsü (PreserveU
   const cr = await fetch(`${BASE_URL}/api/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ working_dir: TMP_DIR }),
   }).then((r) => r.json());
   const sid = cr.id;
 

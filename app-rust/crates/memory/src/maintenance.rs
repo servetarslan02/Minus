@@ -7,6 +7,24 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+fn next_tmp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_valid_backup_entry(path: &Path, name: &str) -> bool {
+    if let Some(ymd) = name.strip_prefix("minus-memory-") {
+        if let Some(rest) = ymd.strip_prefix("yedek-") {
+            return path.is_file()
+                && rest
+                    .strip_suffix(".db")
+                    .is_some_and(|mid| !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+        }
+        return path.is_dir() && ymd.len() == 8 && ymd.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, String> {
     if !db_path.exists() {
         return Err("Hafıza veritabanı bulunamadı".into());
@@ -16,89 +34,87 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
     let hedef_dir = backup_dir.join(format!("minus-memory-{etiket}"));
     fs::create_dir_all(&hedef_dir).map_err(|e| e.to_string())?;
     let dest = hedef_dir.join("minus-memory.db");
-    let tmp_dest = hedef_dir.join(format!("minus-memory.{}.tmp", now_ms()));
-    if tmp_dest.exists() {
-        let _ = fs::remove_file(&tmp_dest);
-    }
-
-    // Yazma kapısı altında WAL checkpoint + atomik geçici dosyaya VACUUM INTO;
-    // başarısız olursa mevcut günün sağlam yedeği silinmez.
-    let snapshot_ok = with_db_write(db_path, |conn| {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-        let dest_sql = tmp_dest.to_string_lossy().replace('\'', "''");
-        conn.execute_batch(&format!("VACUUM INTO '{dest_sql}'"))?;
-        Ok(())
-    })
-    .is_ok()
-        && tmp_dest.exists();
+    let pid = std::process::id();
+    let tmp_dest = hedef_dir.join(format!("minus-memory.{pid}.{}.tmp", next_tmp_seq()));
+    let _ = fs::remove_file(&tmp_dest);
 
     let prune_buckets = || {
         if let Ok(entries) = fs::read_dir(backup_dir) {
-            let mut dated_dirs = Vec::new();
-            let mut fallback_files = Vec::new();
+            let mut all_backups: Vec<(SystemTime, std::ffi::OsString, std::path::PathBuf)> = Vec::new();
             for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("minus-memory-yedek-") {
-                    fallback_files.push(e);
-                } else if name.starts_with("minus-memory-") {
-                    dated_dirs.push(e);
+                let p = e.path();
+                let fname = e.file_name();
+                let name = fname.to_string_lossy();
+                if is_valid_backup_entry(&p, &name) {
+                    let mtime = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    all_backups.push((mtime, fname, p));
                 }
             }
-            dated_dirs.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
-            for old in dated_dirs.into_iter().skip(MAX_BACKUPS) {
-                let p = old.path();
+            all_backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, _, p) in all_backups.into_iter().skip(MAX_BACKUPS) {
                 if p.is_dir() {
                     let _ = fs::remove_dir_all(p);
                 } else {
                     let _ = fs::remove_file(p);
                 }
             }
-            fallback_files.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
-            for old in fallback_files.into_iter().skip(MAX_BACKUPS) {
-                let _ = fs::remove_file(old.path());
-            }
         }
     };
 
-    if snapshot_ok {
-        let bak_dest = hedef_dir.join("minus-memory.db.prev");
-        let _ = fs::remove_file(&bak_dest);
-        let moved_prev = if dest.exists() {
-            fs::rename(&dest, &bak_dest).is_ok()
-        } else {
-            false
-        };
-        if fs::rename(&tmp_dest, &dest).is_ok() {
-            let _ = fs::remove_file(&bak_dest);
+    // Yazma kapısı altında WAL checkpoint + atomik geçici dosyaya VACUUM INTO + sync_all + atomic_replace_file
+    let vacuum_res = with_db_write(db_path, |conn| {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let dest_sql = tmp_dest.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{dest_sql}'"))?;
+        Ok(())
+    });
+    if vacuum_res.is_ok() && tmp_dest.exists() {
+        let replace_res = crate::sync_file_path(&tmp_dest)
+            .and_then(|()| crate::atomic_replace_file(&tmp_dest, &dest));
+        if replace_res.is_ok() {
             prune_buckets();
             return Ok(dest.to_string_lossy().to_string());
         }
-        // Yeniden adlandırma başarısız olduysa önceki sağlam yedeği geri koy
-        if moved_prev {
-            let _ = fs::rename(&bak_dest, &dest);
-        }
-        let _ = fs::remove_file(&tmp_dest);
-    } else {
-        let _ = fs::remove_file(&tmp_dest);
     }
+    let _ = fs::remove_file(&tmp_dest);
 
-    // Fallback: WAL'ı ana dosyaya aktarıp kopyala
-    let _ = with_db_write(db_path, |conn| {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    // Fallback: with_db_write kilidi altında checked wal_checkpoint(TRUNCATE) + tmp kopya + sync_all + atomik rename
+    let fallback = backup_dir.join(format!("minus-memory-yedek-{}-{}.db", now_ms(), next_tmp_seq()));
+    let tmp_fallback = backup_dir.join(format!(".minus-memory-yedek.{pid}.{}.tmp", next_tmp_seq()));
+    let _ = fs::remove_file(&tmp_fallback);
+    let fb_res = with_db_write(db_path, |conn| {
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("wal_checkpoint(TRUNCATE) busy".to_string()),
+            ));
+        }
+        fs::copy(db_path, &tmp_fallback)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        crate::sync_file_path(&tmp_fallback)
+            .and_then(|()| crate::atomic_replace_file(&tmp_fallback, &fallback))
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         Ok(())
     });
-    let fallback = backup_dir.join(format!("minus-memory-yedek-{}.db", now_ms()));
-    fs::copy(db_path, &fallback).map_err(|e| e.to_string())?;
+    if let Err(e) = fb_res {
+        let _ = fs::remove_file(&tmp_fallback);
+        return Err(e);
+    }
     prune_buckets();
     Ok(fallback.to_string_lossy().to_string())
 }
 
 /// Eski ve düşük önem puanlı kayıtları temizler (Aşama 4.3 retention).
+/// Güvenlik için `max_age_days` en az 1 gün olarak uygulanır.
 pub fn prune_old_memories(db_path: &Path, max_age_days: i64, max_importance: f64) -> usize {
     if !db_path.exists() {
         return 0;
     }
-    let safe_days = max_age_days.max(0);
+    let safe_days = max_age_days.max(1);
     let safe_imp = if max_importance.is_finite() {
         max_importance.clamp(0.0, 1.0)
     } else {
@@ -107,14 +123,16 @@ pub fn prune_old_memories(db_path: &Path, max_age_days: i64, max_importance: f64
     let modifier = format!("-{safe_days} days");
     with_db_write(db_path, |conn| {
         if table_exists(conn, "memory_items") {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let sql = "DELETE FROM memory_items WHERE (importance < ?1 OR status != 'active') AND created_at < datetime('now', ?2)";
-            let n = conn.execute(sql, params![safe_imp, modifier])?;
-            if n > 0 && table_exists(conn, "memory_items_fts") {
-                let _ = conn.execute(
+            let n = tx.execute(sql, params![safe_imp, modifier])?;
+            if n > 0 && table_exists(&tx, "memory_items_fts") {
+                tx.execute(
                     "DELETE FROM memory_items_fts WHERE rowid NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
                     [],
-                );
+                )?;
             }
+            tx.commit()?;
             Ok(n)
         } else if table_exists(conn, "memories") {
             let sql = "DELETE FROM memories WHERE importance < ?1 AND created_at < datetime('now', ?2)";
@@ -245,10 +263,13 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
         }
     }
 
-    // 2) Mesaj ve özet içerikleri
+    // 2) Mesaj ve özet içerikleri (silinmiş oturumların yetim satırlarını SQL JOIN ile ele,
+    // 4000 erken kesme sınırını aşan eski oturumların da bulunabilmesi için yüksek tavan kullan).
     if let Ok(mut st) = conn.prepare(
-        "SELECT session_id, item_type, COALESCE(summary_text, ''), COALESCE(message_json, '')
-         FROM session_items ORDER BY id DESC LIMIT 4000",
+        "SELECT i.session_id, i.item_type, COALESCE(i.summary_text, ''), COALESCE(i.message_json, '')
+         FROM session_items i
+         INNER JOIN sessions s ON s.id = i.session_id
+         ORDER BY i.id DESC LIMIT 50000",
     )
         && let Ok(rows) = st.query_map([], |r| {
             Ok((
@@ -259,7 +280,6 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
             ))
         }) {
             for (sid, item_type, sum_text, msg_json) in rows.flatten() {
-                // Yetim (silinmiş oturuma ait) session_items satırlarını sonuçlara dahil etme
                 if !session_meta.contains_key(&sid) {
                     continue;
                 }
@@ -361,7 +381,7 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
 /// `max_age_days` günden eski VE `summary_text`'i dolu olan oturumları bulur.
 /// Özetsiz oturumlara ASLA dokunulmaz.
 pub fn retention_find_old_sessions(session_db: &Path, max_age_days: i64) -> Vec<(String, String)> {
-    if !session_db.exists() {
+    if max_age_days <= 0 || !session_db.exists() {
         return Vec::new();
     }
     let Ok(conn) = open_sqlite_ro(session_db) else {
@@ -431,25 +451,74 @@ pub fn retention_clean_sessions_excluding(
         });
     }
 
-    let _ = fs::create_dir_all(backup_dir);
+    if let Err(e) = fs::create_dir_all(backup_dir) {
+        return json!({
+            "ok": false,
+            "dry_run": false,
+            "error": format!("Yedek klasörü oluşturulamadı: {e}"),
+            "sessions": targets.len(),
+            "deleted_items": 0,
+            "stale_backups_removed": 0
+        });
+    }
     let backup_path = backup_dir.join(format!("session.db-{}.db", today_ymd()));
     if !backup_path.exists() {
-        let backup_ok = with_db_write(session_db, |conn| {
+        let pid = std::process::id();
+        let tmp_backup = backup_dir.join(format!("session.db-{}.tmp.{}.{}", today_ymd(), pid, next_tmp_seq()));
+        let _ = fs::remove_file(&tmp_backup);
+
+        let vac_ok = with_db_write(session_db, |conn| {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-            let p = backup_path.to_string_lossy().replace('\'', "''");
+            let p = tmp_backup.to_string_lossy().replace('\'', "''");
             conn.execute_batch(&format!("VACUUM INTO '{p}'"))?;
             Ok(())
         })
         .is_ok()
-            && backup_path.exists();
-        if !backup_ok {
-            let _ = fs::copy(session_db, &backup_path);
+            && tmp_backup.exists()
+            && crate::sync_file_path(&tmp_backup)
+                .and_then(|()| crate::atomic_replace_file(&tmp_backup, &backup_path))
+                .is_ok();
+
+        if !vac_ok {
+            let _ = fs::remove_file(&tmp_backup);
+            let fb_res = with_db_write(session_db, |conn| {
+                let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                if busy != 0 {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("wal_checkpoint(TRUNCATE) busy".to_string()),
+                    ));
+                }
+                fs::copy(session_db, &tmp_backup)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                crate::sync_file_path(&tmp_backup)
+                    .and_then(|()| crate::atomic_replace_file(&tmp_backup, &backup_path))
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                Ok(())
+            });
+            if let Err(err) = fb_res {
+                let _ = fs::remove_file(&tmp_backup);
+                return json!({
+                    "ok": false,
+                    "dry_run": false,
+                    "error": format!("Oturum yedeği alınamadı, silme iptal edildi: {err}"),
+                    "sessions": targets.len(),
+                    "deleted_items": 0,
+                    "stale_backups_removed": 0
+                });
+            }
         }
     }
 
-    let deleted_items = with_db_write(session_db, |conn| {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let tx = conn.transaction()?;
+    let deleted_items = match with_db_write(session_db, |conn| {
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("wal_checkpoint(TRUNCATE) busy".to_string()),
+            ));
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut count = 0usize;
         for (sid, _) in &targets {
             count += tx.execute(
@@ -460,8 +529,20 @@ pub fn retention_clean_sessions_excluding(
         tx.commit()?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
         Ok(count)
-    })
-    .unwrap_or(0);
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "dry_run": false,
+                "error": format!("Oturum öğeleri silinemedi: {e}"),
+                "sessions": targets.len(),
+                "deleted_items": 0,
+                "backup": backup_path.to_string_lossy(),
+                "stale_backups_removed": 0
+            });
+        }
+    };
 
     let mut stale_backups_removed = 0usize;
     let cutoff = SystemTime::now()
@@ -607,39 +688,455 @@ pub fn clean_old_images(
         }
     }
 
-    let (messages, images_removed, bytes_saved) = with_db_write(session_db, |wconn| {
+    const VACUUM_MIN_SAVED_BYTES: i64 = 512 * 1024;
+    const VACUUM_MIN_IMAGES: usize = 5;
+
+    match with_db_write(session_db, |wconn| {
         let mut msgs = 0usize;
         let mut imgs = 0usize;
         let mut saved_total = 0i64;
         {
             let tx = wconn.transaction()?;
             for (id, new_json, removed_here, saved) in updates {
-                if tx
-                    .execute(
-                        "UPDATE session_items SET message_json = ?1 WHERE id = ?2",
-                        params![new_json, id],
-                    )
-                    .is_ok()
-                {
-                    msgs += 1;
-                    imgs += removed_here;
-                    saved_total += saved;
-                }
+                tx.execute(
+                    "UPDATE session_items SET message_json = ?1 WHERE id = ?2",
+                    params![new_json, id],
+                )?;
+                msgs += 1;
+                imgs += removed_here;
+                saved_total += saved;
             }
             tx.commit()?;
         }
-        if imgs > 0 {
-            let _ = wconn.execute_batch("VACUUM;");
-        }
+        if (saved_total >= VACUUM_MIN_SAVED_BYTES || imgs >= VACUUM_MIN_IMAGES)
+            && let Err(e) = wconn.execute_batch("VACUUM;") {
+                eprintln!("[minus-maintenance] clean_old_images VACUUM hatası: {e}");
+            }
         Ok((msgs, imgs, saved_total))
-    })
-    .unwrap_or((0, 0, 0));
+    }) {
+        Ok((messages, images_removed, bytes_saved)) => json!({
+            "ok": true,
+            "messages": messages,
+            "images_removed": images_removed,
+            "bytes_saved": bytes_saved.max(0)
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "error": e,
+            "messages": 0,
+            "images_removed": 0,
+            "bytes_saved": 0
+        }),
+    }
+}
 
-    json!({
-        "ok": true,
-        "messages": messages,
-        "images_removed": images_removed,
-        "bytes_saved": bytes_saved.max(0)
+/// `memory_items` tablosuna kalite skoru ve birleştirme (`merged_into`) sütunlarını idempotent ekler.
+pub fn ensure_memory_quality_columns(conn: &rusqlite::Connection) {
+    let _ = conn.execute("ALTER TABLE memory_items ADD COLUMN quality_score REAL DEFAULT 0.75", []);
+    let _ = conn.execute("ALTER TABLE memory_items ADD COLUMN verified INTEGER DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE memory_items ADD COLUMN merged_into INTEGER DEFAULT NULL", []);
+}
+
+/// Çok sinyalli hafıza kalite skoru:
+/// `clamp(0.40 * importance + 0.30 * recency + 0.20 * access_norm + 0.10 * verified, 0.05, 1.0)`
+pub fn compute_memory_quality_score(
+    importance: f64,
+    age_days: f64,
+    access_count: i64,
+    verified: bool,
+) -> f64 {
+    let imp = if importance.is_finite() {
+        importance.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let recency = 1.0 / (1.0 + age_days.max(0.0) / 30.0);
+    let access_norm = (((access_count.max(0) as f64) + 1.0).ln() / 3.0).clamp(0.0, 1.0);
+    let ver = if verified { 1.0 } else { 0.0 };
+    (0.40 * imp + 0.30 * recency + 0.20 * access_norm + 0.10 * ver).clamp(0.05, 1.0)
+}
+
+fn memory_token_set(text: &str) -> std::collections::HashSet<String> {
+    normalize_tr_lower(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn jaccard_similarity(
+    a: &std::collections::HashSet<String>,
+    b: &std::collections::HashSet<String>,
+) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+fn merge_keyword_strings(a: &str, b: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for raw in [a, b] {
+        for tok in raw.split([',', ';', ' ']) {
+            let t = tok.trim();
+            if !t.is_empty() && !seen.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                seen.push(t.to_string());
+                if seen.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+    seen.join(", ")
+}
+
+/// Tüm aktif hafıza kayıtlarının `quality_score` değerlerini günceller.
+pub fn recompute_quality_scores(db_path: &Path) -> Result<usize, String> {
+    if !db_path.exists() {
+        return Ok(0);
+    }
+    with_db_write(db_path, |conn| {
+        if !table_exists(conn, "memory_items") {
+            return Ok(0);
+        }
+        ensure_memory_quality_columns(conn);
+        let rows: Vec<(i64, f64, i64, i64, String)> = {
+            let mut st = conn.prepare(
+                "SELECT id, COALESCE(importance, 0.5), COALESCE(access_count, 0), COALESCE(verified, 0),
+                        COALESCE(NULLIF(updated_at, ''), COALESCE(created_at, ''))
+                 FROM memory_items WHERE status = 'active' AND merged_into IS NULL",
+            )?;
+            let mapped = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            mapped.flatten().collect()
+        };
+        let mut updated = 0usize;
+        for (id, imp, acc, ver, ts) in rows {
+            let age = crate::context::age_days_from_sqlite_ts(&ts);
+            let q = compute_memory_quality_score(imp, age, acc, ver > 0);
+            conn.execute(
+                "UPDATE memory_items SET quality_score = ?1 WHERE id = ?2",
+                params![q, id],
+            )?;
+            updated += 1;
+        }
+        Ok(updated)
     })
+}
+
+/// Aynı `workspace` + `category` içindeki benzer (`Jaccard >= 0.82`) aktif hafıza kayıtlarını
+/// veri silmeden (`status = 'merged'`, `merged_into = canonical_id`) tekilleştirir ve kalite puanlarını günceller.
+pub fn consolidate_memories(db_path: &Path) -> Result<Value, String> {
+    if !db_path.exists() {
+        return Ok(json!({ "ok": true, "scanned": 0, "merged": 0, "clusters": 0, "quality_updated": 0 }));
+    }
+    #[derive(Clone)]
+    struct RowItem {
+        id: i64,
+        workspace: String,
+        category: String,
+        content: String,
+        keywords: String,
+        importance: f64,
+        access_count: i64,
+        tokens: std::collections::HashSet<String>,
+    }
+
+    let (scanned, merged, clusters) = with_db_write(db_path, |conn| {
+        if !table_exists(conn, "memory_items") {
+            return Ok((0usize, 0usize, 0usize));
+        }
+        ensure_memory_quality_columns(conn);
+        let items: Vec<RowItem> = {
+            let mut st = conn.prepare(
+                "SELECT id, COALESCE(workspace, ''), COALESCE(category, 'genel'), COALESCE(content, ''),
+                        COALESCE(keywords, ''), COALESCE(importance, 0.5), COALESCE(access_count, 0)
+                 FROM memory_items
+                 WHERE status = 'active' AND merged_into IS NULL
+                 ORDER BY id DESC LIMIT 1000",
+            )?;
+            let mapped = st.query_map([], |r| {
+                let content: String = r.get(3)?;
+                let tokens = memory_token_set(&content);
+                Ok(RowItem {
+                    id: r.get(0)?,
+                    workspace: crate::context::normalize_workspace_key(&r.get::<_, String>(1)?),
+                    category: normalize_tr_lower(r.get::<_, String>(2)?.trim()),
+                    content,
+                    keywords: r.get(4)?,
+                    importance: r.get(5)?,
+                    access_count: r.get(6)?,
+                    tokens,
+                })
+            })?;
+            mapped.flatten().collect()
+        };
+        let scanned = items.len();
+        let mut by_group: std::collections::HashMap<(String, String), Vec<RowItem>> =
+            std::collections::HashMap::new();
+        for it in items {
+            by_group
+                .entry((it.workspace.clone(), it.category.clone()))
+                .or_default()
+                .push(it);
+        }
+
+        let mut total_merged = 0usize;
+        let mut total_clusters = 0usize;
+        for group in by_group.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut used = vec![false; group.len()];
+            for i in 0..group.len() {
+                if used[i] {
+                    continue;
+                }
+                let mut cluster_idx = vec![i];
+                for j in (i + 1)..group.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    if jaccard_similarity(&group[i].tokens, &group[j].tokens) >= 0.82 {
+                        cluster_idx.push(j);
+                    }
+                }
+                if cluster_idx.len() < 2 {
+                    continue;
+                }
+                for &idx in &cluster_idx {
+                    used[idx] = true;
+                }
+                // Kanonik seçim: en kapsamlı içerik, ardından yüksek önem ve en yeni id
+                let Some(&canon_i) = cluster_idx
+                    .iter()
+                    .max_by(|&&a, &&b| {
+                        group[a]
+                            .content
+                            .len()
+                            .cmp(&group[b].content.len())
+                            .then_with(|| group[a].importance.total_cmp(&group[b].importance))
+                            .then_with(|| group[a].id.cmp(&group[b].id))
+                    })
+                else {
+                    continue;
+                };
+                let canon = &group[canon_i];
+                let mut merged_kw = canon.keywords.clone();
+                let mut max_imp = canon.importance;
+                let mut sum_acc = canon.access_count;
+                for &idx in &cluster_idx {
+                    if idx == canon_i {
+                        continue;
+                    }
+                    let dup = &group[idx];
+                    merged_kw = merge_keyword_strings(&merged_kw, &dup.keywords);
+                    if dup.importance.is_finite() && dup.importance > max_imp {
+                        max_imp = dup.importance;
+                    }
+                    sum_acc = sum_acc.saturating_add(dup.access_count.max(0));
+                    conn.execute(
+                        "UPDATE memory_items SET status = 'archived', merged_into = ?1 WHERE id = ?2",
+                        params![canon.id, dup.id],
+                    )?;
+                    total_merged += 1;
+                }
+                conn.execute(
+                    "UPDATE memory_items SET keywords = ?1, importance = ?2, access_count = ?3 WHERE id = ?4",
+                    params![merged_kw, max_imp, sum_acc, canon.id],
+                )?;
+                total_clusters += 1;
+            }
+        }
+        Ok((scanned, total_merged, total_clusters))
+    })?;
+
+    let quality_updated = recompute_quality_scores(db_path).unwrap_or(0);
+    Ok(json!({
+        "ok": true,
+        "scanned": scanned,
+        "merged": merged,
+        "clusters": clusters,
+        "quality_updated": quality_updated
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{add_memory_scoped, open_sqlite_ro};
+
+    #[test]
+    fn p1_maintenance_single_bucket_prune_min_age_and_fail_closed_retention() {
+        let dir = std::env::temp_dir().join(format!("jarvis_maint_p1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. prune_old_memories: max_age_days=0 geçilse bile en az 1 gün korunmalı (bugünkü kayıt silinmemeli)
+        let db = dir.join("mem.db");
+        let id_today = add_memory_scoped(&db, "Bugünkü düşük önemli kayıt", "temp", "t", 0.1, "").unwrap();
+        let pruned = prune_old_memories(&db, 0, 1.0);
+        assert_eq!(pruned, 0, "max_age_days=0 bugünkü kaydı silmemeli");
+        let cnt: i64 = open_sqlite_ro(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM memory_items WHERE id = ?1", params![id_today], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
+
+        // 2. backup_memory_db: tek havuzda toplam MAX_BACKUPS (4) tutulmalı + ilgisiz klasör silinmemeli
+        let bdir = dir.join("backups");
+        fs::create_dir_all(&bdir).unwrap();
+        for d in ["20200101", "20200102"] {
+            fs::create_dir_all(bdir.join(format!("minus-memory-{d}"))).unwrap();
+        }
+        for ts in ["1000001", "1000002", "1000003"] {
+            fs::write(bdir.join(format!("minus-memory-yedek-{ts}.db")), b"x").unwrap();
+        }
+        let unrelated = bdir.join("minus-memory-custom");
+        fs::create_dir_all(&unrelated).unwrap();
+
+        backup_memory_db(&db, &bdir).unwrap();
+        let valid_kept = fs::read_dir(&bdir)
+            .unwrap()
+            .flatten()
+            .filter(|e| is_valid_backup_entry(&e.path(), &e.file_name().to_string_lossy()))
+            .count();
+        assert_eq!(valid_kept, MAX_BACKUPS, "Tek havuzda tam MAX_BACKUPS (4) yedek tutulmalı");
+        assert!(unrelated.is_dir(), "Sıkı desen dışı klasöre dokunulmamalı");
+
+        // 3. retention_clean_sessions_excluding: yedekleme başarısızsa DELETE ASLA çalışmamalı
+        let sdb = dir.join("session.db");
+        with_db_write(&sdb, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, item_type TEXT, summary_text TEXT, message_json TEXT);
+                 INSERT INTO sessions (id, title, created_at) VALUES ('s_old', 'Eski', '2020-01-01 00:00:00');
+                 INSERT INTO session_items (session_id, item_type, summary_text, message_json) VALUES ('s_old', 'summary', 'ozet', NULL);
+                 INSERT INTO session_items (session_id, item_type, summary_text, message_json) VALUES ('s_old', 'message', NULL, '{\"role\":\"user\"}');",
+            )
+        })
+        .unwrap();
+
+        // backup_dir olarak normal bir dosya vererek yedek klasörü oluşturmayı/yazmayı boz
+        let bad_bdir = dir.join("not_a_dir");
+        fs::write(&bad_bdir, b"blocker").unwrap();
+        let res = retention_clean_sessions(&sdb, &bad_bdir, 30, false);
+        assert_eq!(res["ok"], json!(false), "Yedek başarısızken ok=false dönmeli: {res}");
+        assert_eq!(res["deleted_items"], json!(0));
+        let remaining: i64 = open_sqlite_ro(&sdb)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM session_items WHERE session_id = 's_old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 2, "Yedek başarısızken session_items silinmemeli!");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p13_maintenance_retention_guard_search_beyond_4000_and_clean_images_error() {
+        let dir = std::env::temp_dir().join(format!("minus_p13_maint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sdb = dir.join("sessions.db");
+
+        with_db_write(&sdb, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, item_type TEXT, summary_text TEXT, message_json TEXT);
+                 INSERT INTO sessions (id, title, created_at) VALUES ('s_old', 'Eski Oturum', '2020-01-01 00:00:00');
+                 INSERT INTO sessions (id, title, created_at) VALUES ('s_new', 'Yeni Oturum', '2026-01-01 00:00:00');
+                 INSERT INTO session_items (session_id, item_type, summary_text, message_json) VALUES ('s_old', 'summary', 'ozet metni', NULL);
+                 INSERT INTO session_items (session_id, item_type, summary_text, message_json) VALUES ('s_old', 'message', NULL, '{\"content\":\"benzersiz_kriptografik_hedef_4050\"}');",
+            )?;
+            let tx = conn.transaction()?;
+            for i in 0..4050 {
+                tx.execute(
+                    "INSERT INTO session_items (session_id, item_type, summary_text, message_json) VALUES ('s_new', 'message', NULL, ?1)",
+                    params![format!("{{\"content\":\"dolgu mesaj {i}\"}}")],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+
+        // P13-4: max_age_days <= 0 asla eski oturum döndürmemeli
+        assert!(retention_find_old_sessions(&sdb, 0).is_empty(), "max_age_days=0 boş dönmeli");
+        assert!(retention_find_old_sessions(&sdb, -10).is_empty(), "negatif max_age_days boş dönmeli");
+        assert_eq!(retention_find_old_sessions(&sdb, 30).len(), 1, "pozitif gün eski oturumu bulmalı");
+
+        // P13-4: 4050 yeni satır varken eski oturumdaki mesaj yine de bulunmalı
+        let found = search_sessions_history(&sdb, "benzersiz_kriptografik_hedef_4050", 5);
+        assert_eq!(found.len(), 1, "4000 üstü satırda eski oturum bulunmalı: {found:?}");
+        assert_eq!(found[0]["session_id"], json!("s_old"));
+
+        // P13-3: clean_old_images yazma hatasında (SALT-OKUNUR/kilitli/bozuk hedef) sessizce ok=true dönmemeli
+        let bad_db = dir.join("readonly_or_dir");
+        fs::create_dir_all(&bad_db).unwrap();
+        let res_bad = clean_old_images(&bad_db, 0.0, None);
+        // bad_db klasör olduğu için open_sqlite_ro hata verir -> ilk aşamada ok=false veya boş döner;
+        // gerçek yazma hatası için geçerli DB'de session_items güncellemesini bozan trigger ekleyelim:
+        let sdb_err = dir.join("sessions_write_err.db");
+        with_db_write(&sdb_err, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, item_type TEXT, summary_text TEXT, message_json TEXT);
+                 INSERT INTO sessions (id, title, created_at) VALUES ('s1', 'Test', '2020-01-01 00:00:00');
+                 INSERT INTO session_items (session_id, item_type, summary_text, message_json) VALUES ('s1', 'message', NULL, '{\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}');
+                 CREATE TRIGGER block_update BEFORE UPDATE ON session_items BEGIN SELECT RAISE(ABORT, 'disk_write_blocked'); END;",
+            )
+        })
+        .unwrap();
+        let res_err = clean_old_images(&sdb_err, 0.0, None);
+        assert_eq!(res_err["ok"], json!(false), "Yazma hatasında ok=false dönmeli: {res_err}");
+        assert!(res_err["error"].as_str().unwrap_or("").contains("disk_write_blocked"), "err={res_err}");
+        let _ = res_bad;
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidation_and_quality_scoring() {
+        let dir = std::env::temp_dir().join(format!(
+            "minus_mem_consol_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("mem.db");
+
+        // 5 neredeyse aynı kayıt (aynı workspace + kategori) + 1 farklı kayıt
+        crate::add_memory_scoped(&db, "Kullanıcı Türkçe cevapları kısa ve net ister", "tercih", "turkce", 0.7, "minus").unwrap();
+        crate::add_memory_scoped(&db, "Kullanıcı Türkçe cevapları kısa ve net ister.", "tercih", "kisa", 0.8, "minus").unwrap();
+        crate::add_memory_scoped(&db, "Kullanıcı kısa ve net Türkçe cevapları ister", "tercih", "net", 0.9, "minus").unwrap();
+        crate::add_memory_scoped(&db, "Kullanıcı Türkçe cevapları kısa net ister", "tercih", "ozet", 0.75, "minus").unwrap();
+        crate::add_memory_scoped(&db, "Kullanıcı Türkçe cevapları kısa ve net ister!", "tercih", "dil", 0.85, "minus").unwrap();
+        crate::add_memory_scoped(&db, "Rust derlemesinde sıfır uyarı politikası zorunlu", "kural", "rust", 0.95, "minus").unwrap();
+
+        let rep = consolidate_memories(&db).unwrap();
+        assert_eq!(rep["ok"], json!(true));
+        assert_eq!(rep["merged"], json!(4), "5 benzer kayıttan 4'ü birleştirilmeli: {rep}");
+        assert_eq!(rep["clusters"], json!(1));
+
+        let remaining = crate::list_memories_scoped(&db, "", "", "minus", 20);
+        assert_eq!(remaining.len(), 2, "Yalnızca 1 kanonik + 1 farklı kayıt aktif kalmalı: {remaining:?}");
+        assert!(remaining.iter().all(|m| m["quality_score"].as_f64().unwrap_or(0.0) >= 0.05));
+
+        // Kalite skoru yüksek erişim ve güncellik ile artmalı
+        let q_low = compute_memory_quality_score(0.5, 180.0, 0, false);
+        let q_high = compute_memory_quality_score(0.9, 1.0, 15, true);
+        assert!(q_high > q_low);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 

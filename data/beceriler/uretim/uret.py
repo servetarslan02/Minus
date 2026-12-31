@@ -66,15 +66,26 @@ def ortam():
             import winreg
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
                 e["KAGGLE_API_TOKEN"] = winreg.QueryValueEx(k, "KAGGLE_API_TOKEN")[0]
-        except OSError:
+        except (OSError, ImportError):
             hata("KAGGLE_API_TOKEN tanimli degil")
     e["PYTHONIOENCODING"] = "utf-8"
     return e
 
 
-def kaggle(*a):
-    r = subprocess.run([KAGGLE, *a], capture_output=True, text=True, env=ortam(), encoding="utf-8", errors="replace")
-    return r.returncode, (r.stdout + r.stderr).strip()
+def kaggle(*a, timeout=300):
+    try:
+        r = subprocess.run(
+            [KAGGLE, *a],
+            capture_output=True,
+            text=True,
+            env=ortam(),
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "Kaggle komutu zaman asimina ugradi"
 
 
 def kullanici():
@@ -86,7 +97,21 @@ def kullanici():
 
 
 def secenek(args, ad, varsayilan=None):
-    return args[args.index(ad) + 1] if ad in args else varsayilan
+    if ad not in args:
+        return varsayilan
+    idx = args.index(ad)
+    if idx + 1 >= len(args):
+        hata(f"{ad} secenegi icin deger gerekli")
+    return args[idx + 1]
+
+
+AD_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def dogrula_ad(ad):
+    if not ad or not AD_RE.match(ad):
+        hata(f"Gecersiz --ad '{ad}' (yalnizca [A-Za-z0-9_-], 1-64 karakter)")
+    return ad
 
 
 def bos_ad(hedef, dosya):
@@ -104,13 +129,18 @@ def sira_kilidi(tur):
     f = open(os.path.join(tempfile.gettempdir(), f"jarvis-kaggle-{tur}.kilit"), "a+")
     try:
         import msvcrt
+        kilitle = lambda: msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
     except ImportError:
-        return f
+        try:
+            import fcntl
+            kilitle = lambda: fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            return f
     bekledi = False
     while True:
         try:
             f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            kilitle()
             return f
         except OSError:
             if not bekledi:
@@ -134,7 +164,8 @@ def _siparis_coz(s):
                     _time.sleep(10)
                 else:
                     raise SystemExit("girdi dosyasi veri setinde yok: " + v["_dosya"])
-                i[k] = _b64.b64encode(open(yol[0], "rb").read()).decode()
+                with open(yol[0], "rb") as _bf:
+                    i[k] = _b64.b64encode(_bf.read()).decode()
     return _json.dumps(d)
 '''
 
@@ -148,10 +179,11 @@ def veri_seti_yukle(kul, tur, siparis):
         for k in ("model", "gorsel", "ornek"):
             if isinstance(i.get(k), str) and len(i[k]) > 1000:
                 ad = f"{damga}-{n}-{k}.bin"
-                open(os.path.join(d, ad), "wb").write(base64.b64decode(i[k]))
+                with open(os.path.join(d, ad), "wb") as bf:
+                    bf.write(base64.b64decode(i[k]))
                 i[k] = {"_dosya": ad}
-    json.dump({"title": slug, "id": f"{kul}/{slug}", "licenses": [{"name": "CC0-1.0"}]},
-              open(os.path.join(d, "dataset-metadata.json"), "w"))
+    with open(os.path.join(d, "dataset-metadata.json"), "w", encoding="utf-8") as mf:
+        json.dump({"title": slug, "id": f"{kul}/{slug}", "licenses": [{"name": "CC0-1.0"}]}, mf)
     var, _ = kaggle("datasets", "status", f"{kul}/{slug}")
     k, c = kaggle("datasets", "version", "-p", d, "-m", damga) if var == 0 else kaggle("datasets", "create", "-p", d)
     shutil.rmtree(d, ignore_errors=True)
@@ -171,7 +203,8 @@ def gonder_bekle(tur, siparis, hedef):
     kul = kullanici()
     kimlik = f"{kul}/jarvis-{tur}"
     is_dizin = tempfile.mkdtemp(prefix="kg-")
-    sablon = open(os.path.join(KLASOR, "sablonlar", TURLER[tur]["sablon"]), encoding="utf-8").read()
+    with open(os.path.join(KLASOR, "sablonlar", TURLER[tur]["sablon"]), encoding="utf-8") as sf:
+        sablon = sf.read()
     kod = sablon.replace("__SIPARIS__", repr(json.dumps(siparis, ensure_ascii=False)))
     veri = []
     if len(kod.encode("utf-8")) > KOD_SINIRI:
@@ -179,11 +212,12 @@ def gonder_bekle(tur, siparis, hedef):
         kod = ON_EK + sablon.replace("__SIPARIS__", "_siparis_coz(" + repr(json.dumps(siparis, ensure_ascii=False)) + ")")
         if len(kod.encode("utf-8")) > KOD_SINIRI:
             hata("siparis cok buyuk (metin cok uzun); isi bolun")
-    open(os.path.join(is_dizin, "is.py"), "w", encoding="utf-8").write(kod)
-    json.dump({"id": kimlik, "title": f"jarvis-{tur}", "code_file": "is.py", "language": "python",
-               "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
-               "machine_shape": "NvidiaTeslaT4", "dataset_sources": veri, "competition_sources": [], "kernel_sources": []},
-              open(os.path.join(is_dizin, "kernel-metadata.json"), "w"))
+    with open(os.path.join(is_dizin, "is.py"), "w", encoding="utf-8") as kf:
+        kf.write(kod)
+    with open(os.path.join(is_dizin, "kernel-metadata.json"), "w", encoding="utf-8") as kmf:
+        json.dump({"id": kimlik, "title": f"jarvis-{tur}", "code_file": "is.py", "language": "python",
+                   "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
+                   "machine_shape": "NvidiaTeslaT4", "dataset_sources": veri, "competition_sources": [], "kernel_sources": []}, kmf)
     t_sira = time.time()
     while True:
         k, c = kaggle("kernels", "push", "-p", is_dizin)
@@ -195,9 +229,9 @@ def gonder_bekle(tur, siparis, hedef):
         hata("gonderilemedi: " + c[-400:])
     print("gonderildi:", kimlik, flush=True)
     os.makedirs(BEKLEYEN, exist_ok=True)
-    json.dump({"kimlik": kimlik, "hedef": hedef, "komut": sys.argv[1:], "zaman": time.time(),
-               "session_id": os.environ.get("MINUS_SESSION_ID", "")},
-              open(os.path.join(BEKLEYEN, tur + ".json"), "w", encoding="utf-8"), ensure_ascii=False)
+    with open(os.path.join(BEKLEYEN, tur + ".json"), "w", encoding="utf-8") as bf:
+        json.dump({"kimlik": kimlik, "hedef": hedef, "komut": sys.argv[1:], "zaman": time.time(),
+                   "session_id": os.environ.get("MINUS_SESSION_ID", "")}, bf, ensure_ascii=False)
     bekle_indir(kimlik, tur, hedef)
     shutil.rmtree(is_dizin, ignore_errors=True)
 
@@ -232,11 +266,14 @@ def bekle_indir(kimlik, tur, hedef):
         son = ""
         if gunluk:
             try:
-                son = "".join(x.get("data", "") for x in json.load(open(gunluk[0], encoding="utf-8")))[-1500:]
+                with open(gunluk[0], encoding="utf-8") as gf:
+                    son = "".join(x.get("data", "") for x in json.load(gf))[-1500:]
             except (ValueError, OSError):
-                son = open(gunluk[0], encoding="utf-8", errors="replace").read()[-1500:]
+                with open(gunluk[0], encoding="utf-8", errors="replace") as gf:
+                    son = gf.read()[-1500:]
         hata("uretim basarisiz. Kaggle gunlugunun sonu:\n" + son)
-    rapor = json.load(open(rapor_yol, encoding="utf-8"))
+    with open(rapor_yol, encoding="utf-8") as rf:
+        rapor = json.load(rf)
     for r in rapor:
         if "hata" in r:
             print("HATA", r["ad"], r["hata"])
@@ -253,6 +290,8 @@ def bekle_indir(kimlik, tur, hedef):
     if not rapor:
         hata("hicbir cikti uretilemedi")
     os.makedirs(hedef, exist_ok=True)
+    cikti_kok = os.path.realpath(os.path.join(cikis, "cikti"))
+    hedef_kok = os.path.realpath(hedef)
     yeni = not os.path.exists(os.path.join(hedef, "KAYNAKLAR.md"))
     with open(os.path.join(hedef, "KAYNAKLAR.md"), "a", encoding="utf-8") as f:
         if yeni:
@@ -260,8 +299,15 @@ def bekle_indir(kimlik, tur, hedef):
         for r in rapor:
             adlar = []
             for dosya in r["dosyalar"]:
-                ad = bos_ad(hedef, dosya)
-                shutil.copy(os.path.join(cikis, "cikti", dosya), os.path.join(hedef, ad))
+                temiz_dosya = os.path.basename(dosya)
+                kaynak_yol = os.path.realpath(os.path.join(cikti_kok, temiz_dosya))
+                if os.path.commonpath([cikti_kok, kaynak_yol]) != cikti_kok or not os.path.isfile(kaynak_yol):
+                    raise ValueError(f"Gecersiz cikti dosya yolu: {dosya}")
+                ad = bos_ad(hedef, temiz_dosya)
+                hedef_yol = os.path.realpath(os.path.join(hedef_kok, ad))
+                if os.path.commonpath([hedef_kok, hedef_yol]) != hedef_kok:
+                    raise ValueError(f"Gecersiz hedef dosya yolu: {ad}")
+                shutil.copy(kaynak_yol, hedef_yol)
                 adlar.append(ad)
                 print("indi:", os.path.join(hedef, ad))
             f.write(f"- {', '.join(adlar)} (Jarvis uretimi, Kaggle) - tarif: {r.get('tarif', '')} - "
@@ -295,11 +341,15 @@ def eleven(yol, govde=None, ses_dosyasi=None, form=None):
         h = {"xi-api-key": anahtar}
         if ses_dosyasi:
             sinir = uuid.uuid4().hex
-            veri = b"".join(f'--{sinir}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+            temizle = lambda s: re.sub(r'[\r\n"]+', "_", str(s))
+            veri = b"".join(f'--{sinir}\r\nContent-Disposition: form-data; name="{temizle(k)}"\r\n\r\n{v}\r\n'.encode()
                             for k, v in (form or {}).items())
-            veri += (f'--{sinir}\r\nContent-Disposition: form-data; name="audio"; filename="{os.path.basename(ses_dosyasi)}"'
+            dosya_adi = temizle(os.path.basename(ses_dosyasi))
+            veri += (f'--{sinir}\r\nContent-Disposition: form-data; name="audio"; filename="{dosya_adi}"'
                      f"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
-            veri += open(ses_dosyasi, "rb").read() + f"\r\n--{sinir}--\r\n".encode()
+            with open(ses_dosyasi, "rb") as sf:
+                veri += sf.read()
+            veri += f"\r\n--{sinir}--\r\n".encode()
             h["Content-Type"] = f"multipart/form-data; boundary={sinir}"
         else:
             veri = json.dumps(govde).encode()
@@ -399,10 +449,16 @@ HAZIR_SES_TARIF = {
 }
 
 
+def _b64_dosya(yol):
+    with open(yol, "rb") as bf:
+        return base64.b64encode(bf.read()).decode()
+
+
 def sesler_kaydi(hedef):
     """SESLER.md: karakter -> ses dosyasi ya da eleven:<hazir ses>."""
     try:
-        satirlar = open(os.path.join(hedef, "SESLER.md"), encoding="utf-8").read().splitlines()
+        with open(os.path.join(hedef, "SESLER.md"), encoding="utf-8") as sf:
+            satirlar = sf.read().splitlines()
     except OSError:
         return {}
     kayit = {}
@@ -433,7 +489,8 @@ def eleven_seslendirme(ad, satirlar, ses, model, hedef, yeni):
             hata(f"ElevenLabs kullanilamadi, sebep yukarida ({len(adlar)}/{len(satirlar)} replik indi). Kredi bittiyse ay "
                  "basinda yenilenir; Kaggle'a gecilmez cunku karakterin sesi degisir.")
         ad_ = bos_ad(hedef, f"{ad}-{n:02d}.wav")
-        open(os.path.join(hedef, ad_), "wb").write(wav)
+        with open(os.path.join(hedef, ad_), "wb") as wf:
+            wf.write(wav)
         adlar.append(ad_)
         print("indi:", os.path.join(hedef, ad_))
     kaynak_yaz(hedef, adlar, f"ses {ses}, model {model}")
@@ -453,9 +510,37 @@ def eleven_donustur(kayit, ad, ses, hedef):
         hata("ElevenLabs kullanilamadi, sebep yukarida; ses degistiricinin Kaggle karsiligi yok")
     os.makedirs(hedef, exist_ok=True)
     ad_ = bos_ad(hedef, f"{ad}.wav")
-    open(os.path.join(hedef, ad_), "wb").write(wav)
+    with open(os.path.join(hedef, ad_), "wb") as wf:
+        wf.write(wav)
     print("indi:", os.path.join(hedef, ad_))
     kaynak_yaz(hedef, [ad_], f"ses degistirici, kaynak kayit {os.path.basename(kayit)}, ses {ses}")
+
+
+def _pozitif_int(deger, alan, mn=1, mx=100):
+    try:
+        v = int(deger)
+    except (TypeError, ValueError):
+        hata(f"{alan} gecerli tam sayi olmali: {deger!r}")
+    if v < mn or v > mx:
+        hata(f"{alan} {mn}..{mx} araliginda olmali (verilen: {v})")
+    return v
+
+
+def _pozitif_float(deger, alan, mn=0.5, mx=300.0):
+    try:
+        v = float(deger)
+    except (TypeError, ValueError):
+        hata(f"{alan} gecerli sayi olmali: {deger!r}")
+    if v != v or v < mn or v > mx:
+        hata(f"{alan} {mn}..{mx} araliginda olmali (verilen: {v})")
+    return v
+
+
+def _boyut_coz(deger, alan="--boyut"):
+    parcalar = str(deger or "").lower().split("x")
+    if len(parcalar) != 2:
+        hata(f"{alan} GENISLIKxYUKSEKLIK biciminde olmali (ornek 1024x1024): {deger!r}")
+    return _pozitif_int(parcalar[0], f"{alan} genislik", 64, 4096), _pozitif_int(parcalar[1], f"{alan} yukseklik", 64, 4096)
 
 
 def main():
@@ -472,7 +557,8 @@ def main():
         if len(a) < 2 or a[1] not in TURLER:
             hata("devam TUR [--hedef DIZIN] (TUR: %s)" % ", ".join(TURLER))
         try:
-            kayit = json.load(open(os.path.join(BEKLEYEN, a[1] + ".json"), encoding="utf-8"))
+            with open(os.path.join(BEKLEYEN, a[1] + ".json"), encoding="utf-8") as kf:
+                kayit = json.load(kf)
         except (OSError, ValueError):
             kayit = {}
         hedef = secenek(a, "--hedef") or kayit.get("hedef")
@@ -482,17 +568,18 @@ def main():
         bekle_indir(kayit.get("kimlik") or f"{kullanici()}/jarvis-{a[1]}", a[1], hedef)
         return
     hedef = secenek(a, "--hedef") or hata("--hedef DIZIN gerekli")
-    ad = secenek(a, "--ad") or hata("--ad gerekli (dosya adi on eki, ascii)")
+    ad = dogrula_ad(secenek(a, "--ad") or hata("--ad gerekli (dosya adi on eki, ascii)"))
     if a[0] != "seslendirme" and (len(a) < 2 or a[1].startswith("--")):
         hata("tarif/gorsel eksik")
     if a[0] == "sesdonustur":
         return eleven_donustur(a[1], ad, secenek(a, "--ses") or hata("--ses gerekli (hazir ses adi, ornek Harry)"), hedef)
     if a[0] == "muzik":
-        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": int(secenek(a, "--sure", 60)),
-                                 "adet": int(secenek(a, "--adet", 2))}]}
+        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": _pozitif_int(secenek(a, "--sure", 60), "--sure", 5, 300),
+                                 "adet": _pozitif_int(secenek(a, "--adet", 2), "--adet", 1, 16)}]}
     elif a[0] == "seslendirme":
         m = secenek(a, "--metin") or hata("--metin satirlar.txt gerekli (her satir bir replik)")
-        satirlar = [x.strip() for x in open(m, encoding="utf-8") if x.strip()]
+        with open(m, encoding="utf-8") as mf:
+            satirlar = [x.strip() for x in mf if x.strip()]
         ornek, ses = secenek(a, "--ornek"), secenek(a, "--ses")
         karakter = re.sub(r"-[0-9]+$", "", ad)  # koylu-2 -> koylu
         kayit = sesler_kaydi(hedef).get(karakter, "")
@@ -518,9 +605,10 @@ def main():
             print(f"'{karakter}' kayitli sesiyle uretiliyor: {ornek} (yeni ses istenirse once o -ses.wav'i sil)")
         siparis = {"istekler": [{"ad": ad, "satirlar": satirlar, "motor": motor, "ses": ses,
                                  "duygu": secenek(a, "--duygu", ""),
-                                 "ornek": base64.b64encode(open(ornek, "rb").read()).decode() if ornek else None}]}
+                                 "ornek": _b64_dosya(ornek) if ornek else None}]}
     elif a[0] == "ses":
-        sure, adet = float(secenek(a, "--sure", 3)), int(secenek(a, "--adet", 3))
+        sure = _pozitif_float(secenek(a, "--sure", 3), "--sure", 0.5, 60.0)
+        adet = _pozitif_int(secenek(a, "--adet", 3), "--adet", 1, 16)
         motor = secenek(a, "--motor", "eleven")
         if motor not in ("eleven", "kaggle"):
             hata("--motor eleven ya da kaggle olmali")
@@ -530,31 +618,31 @@ def main():
                 return
         siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": sure, "adet": adet}]}
     elif a[0] == "gorsel":
-        g, y = (int(x) for x in secenek(a, "--boyut", "1024x1024").lower().split("x"))
-        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "adet": int(secenek(a, "--adet", 2)),
+        g, y = _boyut_coz(secenek(a, "--boyut", "1024x1024"))
+        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "adet": _pozitif_int(secenek(a, "--adet", 2), "--adet", 1, 16),
                                  "genislik": g, "yukseklik": y, "seffaf": "--seffaf" in a}]}
     elif a[0] == "hareket":
-        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": float(secenek(a, "--sure", 3)),
-                                 "adet": int(secenek(a, "--adet", 2)), "ayakta": "--yerden" not in a}]}
+        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": _pozitif_float(secenek(a, "--sure", 3), "--sure", 0.5, 60.0),
+                                 "adet": _pozitif_int(secenek(a, "--adet", 2), "--adet", 1, 16), "ayakta": "--yerden" not in a}]}
     elif a[0] == "video":
-        g, y = (int(x) for x in secenek(a, "--boyut", "832x480").lower().split("x"))
+        g, y = _boyut_coz(secenek(a, "--boyut", "832x480"))
         ilk = secenek(a, "--gorsel")
         if ilk and not os.path.isfile(ilk):
             hata("gorsel yok: " + ilk)
-        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": float(secenek(a, "--sure", 5)),
-                                 "adet": int(secenek(a, "--adet", 1)), "genislik": g, "yukseklik": y,
-                                 "gorsel": base64.b64encode(open(ilk, "rb").read()).decode() if ilk else None}]}
+        siparis = {"istekler": [{"ad": ad, "tarif": a[1], "sure": _pozitif_float(secenek(a, "--sure", 5), "--sure", 1.0, 60.0),
+                                 "adet": _pozitif_int(secenek(a, "--adet", 1), "--adet", 1, 8), "genislik": g, "yukseklik": y,
+                                 "gorsel": _b64_dosya(ilk) if ilk else None}]}
     elif a[0] == "iskelet":
         uz = os.path.splitext(a[1])[1].lower().lstrip(".")
         if not os.path.isfile(a[1]) or uz not in ("glb", "fbx", "obj"):
             hata("model yok ya da bicim desteklenmiyor (glb/fbx/obj; gltf ise once glb'ye cevir): " + a[1])
         siparis = {"istekler": [{"ad": ad, "tarif": os.path.basename(a[1]), "uzanti": uz, "insan": "--genel" not in a,
-                                 "model": base64.b64encode(open(a[1], "rb").read()).decode()}]}
+                                 "model": _b64_dosya(a[1])}]}
     else:
         if not os.path.isfile(a[1]):
             hata("gorsel yok: " + a[1])
         siparis = {"istekler": [{"ad": ad, "tarif": os.path.basename(a[1]), "doku": "--dokusuz" not in a,
-                                 "gorsel": base64.b64encode(open(a[1], "rb").read()).decode()}]}
+                                 "gorsel": _b64_dosya(a[1])}]}
     gonder_bekle(a[0], siparis, hedef)
 
 

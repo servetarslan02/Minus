@@ -49,8 +49,10 @@ export default function V4ProxyGatewayRow({
                 </div>
                 <button
                   type="button"
-                  onClick={() => copyText(full, ep.path)}
-                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition"
+                  onClick={() => full && copyText(full, ep.path)}
+                  disabled={!full}
+                  aria-label={`Tam URL kopyala: ${ep.path}`}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition disabled:opacity-40"
                   title="Tam URL kopyala"
                 >
                   {copiedId === ep.path ? (
@@ -106,6 +108,7 @@ export default function V4ProxyGatewayRow({
                 <button
                   key={a.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setAgent(a.id)}
                   style={
                     active
@@ -133,9 +136,12 @@ export default function V4ProxyGatewayRow({
               <Button
                 size="xs"
                 variant="accentSoft"
-                onClick={() =>
-                  copyText(profile?.powershell_command || profile?.powershell_snippet || "", "ps_snippet")
-                }
+                aria-label="PowerShell başlatma komutunu kopyala"
+                disabled={!(profile?.powershell_command || profile?.powershell_snippet)}
+                onClick={() => {
+                  const cmd = profile?.powershell_command || profile?.powershell_snippet || "";
+                  if (cmd) copyText(cmd, "ps_snippet");
+                }}
                 className="!h-8 !rounded-xl"
               >
                 {copiedId === "ps_snippet" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}

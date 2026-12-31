@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
@@ -14,6 +14,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
+import { resolveConfirmEnterTarget } from "../utils/confirmDialogKey.js";
+export { resolveConfirmEnterTarget };
 
 const CONFIRM_ICONS = {
   trash: Trash2,
@@ -51,7 +53,20 @@ const CONFIRM_TONES = {
 
 export function ConfirmDialog({ dialog, onResolve }) {
   const cancelBtnRef = useRef(null);
+  const secondaryBtnRef = useRef(null);
+  const inputRef = useRef(null);
+  const [inputVal, setInputVal] = useState("");
+  const isPrompt = Boolean(dialog?.input);
   const isDanger = (dialog?.tone || "danger") === "danger";
+
+  useEffect(() => {
+    if (dialog?.input) {
+      setInputVal(dialog.defaultValue || "");
+      const t = setTimeout(() => inputRef.current?.focus(), 20);
+      return () => clearTimeout(t);
+    }
+    setInputVal("");
+  }, [dialog]);
 
   useEffect(() => {
     if (!dialog) return;
@@ -64,16 +79,22 @@ export function ConfirmDialog({ dialog, onResolve }) {
       } else if (e.key === "Enter") {
         e.preventDefault();
         e.stopPropagation();
-        if (document.activeElement === cancelBtnRef.current) {
-          onResolve(false);
-        } else {
-          onResolve(true);
+        if (dialog.input) {
+          onResolve(inputVal);
+          return;
         }
+        onResolve(
+          resolveConfirmEnterTarget(
+            typeof document !== "undefined" ? document.activeElement : null,
+            cancelBtnRef.current,
+            secondaryBtnRef.current
+          )
+        );
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [dialog, onResolve]);
+  }, [dialog, onResolve, inputVal]);
 
   const tone = CONFIRM_TONES[dialog?.tone || "danger"] || CONFIRM_TONES.danger;
   const Icon = CONFIRM_ICONS[dialog?.icon || "trash"] || Trash2;
@@ -121,11 +142,25 @@ export function ConfirmDialog({ dialog, onResolve }) {
               </p>
             )}
 
+            {isPrompt && (
+              <div className="mt-3">
+                <input
+                  ref={inputRef}
+                  type={dialog.inputType || "text"}
+                  value={inputVal}
+                  onChange={(e) => setInputVal(e.target.value)}
+                  placeholder={dialog.placeholder || ""}
+                  data-testid="confirm-input"
+                  className="w-full h-9 px-3 rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            )}
+
             <div className="mt-4 flex flex-col gap-1.5">
               <button
                 type="button"
-                autoFocus={!isDanger}
-                onClick={() => onResolve(true)}
+                autoFocus={!isDanger && !isPrompt}
+                onClick={() => onResolve(isPrompt ? inputVal : true)}
                 data-testid="confirm-primary-btn"
                 style={{
                   background: tone.btnBg,
@@ -137,6 +172,7 @@ export function ConfirmDialog({ dialog, onResolve }) {
               </button>
               {dialog.secondaryText && (
                 <button
+                  ref={secondaryBtnRef}
                   type="button"
                   onClick={() => onResolve("secondary")}
                   data-testid="confirm-secondary-btn"
@@ -163,6 +199,13 @@ export function ConfirmDialog({ dialog, onResolve }) {
   );
 }
 
+const ERR_META = {
+  Icon: XCircle,
+  dot: "var(--danger)",
+  iconBg: "var(--danger-soft)",
+  iconColor: "var(--danger-text)",
+};
+
 const TOAST_META = {
   ok: {
     Icon: CheckCircle2,
@@ -170,12 +213,8 @@ const TOAST_META = {
     iconBg: "var(--success-soft)",
     iconColor: "var(--success-text)",
   },
-  err: {
-    Icon: XCircle,
-    dot: "var(--danger)",
-    iconBg: "var(--danger-soft)",
-    iconColor: "var(--danger-text)",
-  },
+  err: ERR_META,
+  error: ERR_META,
   warn: {
     Icon: AlertTriangle,
     dot: "var(--warning)",

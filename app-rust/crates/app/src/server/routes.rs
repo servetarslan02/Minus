@@ -11,6 +11,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/sessions/{id}", get(api_get_session).delete(api_delete_session))
                 .route("/api/sessions/{id}/sandbox", get(api_session_sandbox))
                 .route("/api/sessions/{id}/checkpoint", get(api_session_checkpoint))
+                .route("/api/sessions/{id}/resume", post(api_resume_session))
                 .route("/api/sessions/{id}/send", post(api_send_message))
                 .route("/api/sessions/{id}/stream", get(api_stream_reattach))
                 .route("/api/sessions/{id}/stop", post(api_stop_stream))
@@ -49,6 +50,9 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/memory", get(api_memory_list).post(api_memory_add))
                 .route("/api/memory/context", post(api_memory_context))
                 .route("/api/memory/backup", post(api_memory_backup))
+                .route("/api/memory/consolidate", post(api_memory_consolidate))
+                .route("/api/memory/episodic", get(api_memory_episodic_list))
+                .route("/api/memory/episodic/{id}/to-skill", post(api_memory_episodic_to_skill))
                 .route("/api/memory/prune", post(api_memory_prune))
                 .route("/api/memory/session-start", get(api_memory_session_start))
                 .route("/api/memory/prompt-hook", post(api_memory_prompt_hook))
@@ -86,6 +90,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/tools/call", post(api_tools_call))
                 .route("/api/tools/cache/stats", get(api_tools_cache_stats))
                 .route("/api/tools/cache/clear", post(api_tools_cache_clear))
+                .route("/api/tools/health", get(api_tools_health))
                 .route("/api/mcp/call", post(api_mcp_call))
                 .route("/api/maintenance/rotate-logs", post(api_maintenance_rotate_logs))
                 .route("/api/web-search", post(api_web_search))
@@ -97,6 +102,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/kaggle/dismiss", post(api_kaggle_dismiss))
                 .route("/api/memory/global-summary", post(api_memory_global_summary))
                 .fallback(serve_static)
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
                 .layer(axum::middleware::from_fn(crate::v4::auth_mw::remote_auth_middleware))
                 .layer(
                     CorsLayer::new()
@@ -107,6 +113,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                             axum::http::Method::GET,
                             axum::http::Method::POST,
                             axum::http::Method::PUT,
+                            axum::http::Method::PATCH,
                             axum::http::Method::DELETE,
                             axum::http::Method::OPTIONS,
                         ])
@@ -114,7 +121,8 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                             header::AUTHORIZATION,
                             header::CONTENT_TYPE,
                             axum::http::HeaderName::from_static("x-api-key"),
-                        ]),
+                        ])
+                        .max_age(std::time::Duration::from_secs(600)),
                 )
                 .with_state(state)
 }

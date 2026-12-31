@@ -1,43 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clampDiffDrawerWidth, clampFloatingPos, extractSessionFileChanges, resolveAcceptedMutationCount } from "./floatingDockLayout.js";
+import { clampReviewPanelWidth, extractSessionFileChanges, resolveAcceptedMutationCount } from "./floatingDockLayout.js";
 
-test("clampFloatingPos survives NaN, Infinity, extreme negatives, and tiny viewports", () => {
-  const nanRes = clampFloatingPos({ x: NaN, y: Infinity, parentW: 1280, parentH: 720, elW: 216, elH: 180 });
-  assert.ok(Number.isFinite(nanRes.x) && Number.isFinite(nanRes.y));
-  assert.ok(nanRes.x >= 12 && nanRes.x <= 1280 - 216 - 12);
-  assert.ok(nanRes.y >= 60 && nanRes.y <= 720 - 180 - 16);
-
-  const negRes = clampFloatingPos({ x: -99999, y: -5000, parentW: 1440, parentH: 900, elW: 216, elH: 200 });
-  assert.equal(negRes.x, 12); // snapped cleanly to left margin
-  assert.equal(negRes.y, 60);
-
-  const overRes = clampFloatingPos({ x: 99999, y: 99999, parentW: 1440, parentH: 900, elW: 216, elH: 200 });
-  assert.equal(overRes.x, 1440 - 216 - 12); // snapped cleanly to right margin
-  assert.equal(overRes.y, 900 - 200 - 16);
-
-  // Tiny viewport never produces negative coordinates
-  const tiny = clampFloatingPos({ x: 100, y: 100, parentW: 230, parentH: 200, elW: 216, elH: 180 });
-  assert.equal(tiny.x, 12);
-  assert.equal(tiny.y, 60);
-});
-
-test("clampFloatingPos magnetic edge-snap preserves mid-canvas drops", () => {
-  const mid = clampFloatingPos({ x: 500, y: 240, parentW: 1440, parentH: 900, elW: 216, elH: 160, snapEdge: true });
-  assert.equal(mid.x, 500);
-  assert.equal(mid.y, 240);
-
-  const nearRight = clampFloatingPos({ x: 1200, y: 240, parentW: 1440, parentH: 900, elW: 216, elH: 160, snapEdge: true });
-  assert.equal(nearRight.x, 1440 - 216 - 12);
-});
-
-test("clampDiffDrawerWidth enforces min/max bounds and survives corrupt values", () => {
-  assert.equal(clampDiffDrawerWidth(NaN, 1440), 440);
-  assert.equal(clampDiffDrawerWidth(Infinity, 1440), 440);
-  assert.equal(clampDiffDrawerWidth(-500, 1440), 320);
-  assert.equal(clampDiffDrawerWidth(9999, 1440), Math.round(1440 * 0.78));
-  assert.equal(clampDiffDrawerWidth(520, 1440), 520);
-  assert.equal(clampDiffDrawerWidth(600, 380), 320);
+test("clampReviewPanelWidth enforces min/max bounds and survives corrupt values", () => {
+  assert.equal(clampReviewPanelWidth(NaN, 1440), 440);
+  assert.equal(clampReviewPanelWidth(Infinity, 1440), 440);
+  assert.equal(clampReviewPanelWidth(-500, 1440), 320);
+  assert.equal(clampReviewPanelWidth(9999, 1440), Math.round(1440 * 0.78));
+  assert.equal(clampReviewPanelWidth(520, 1440), 520);
+  assert.equal(clampReviewPanelWidth(600, 380), 320);
 });
 
 test("extractSessionFileChanges updates live during streaming, survives corrupt args, and increments signature", () => {

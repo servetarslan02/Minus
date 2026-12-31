@@ -1,12 +1,54 @@
 use super::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering as TestAtomicOrdering};
 
-fn make_test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TestDirGuard(PathBuf);
+impl Drop for TestDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestServer {
+    addr: std::net::SocketAddr,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(app: Router) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self { addr, handle }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+pub(super) fn make_test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
+    let seq = TEST_DIR_SEQ.fetch_add(1, TestAtomicOrdering::Relaxed);
     let dir = env::temp_dir().join(format!(
-        "minus_app_test_{}_{}_{}",
+        "minus_app_test_{}_{}_{}_{}",
         tag,
         std::process::id(),
-        now_ms()
+        now_ms(),
+        seq
     ));
     let _ = fs::create_dir_all(&dir);
     let data_dir = dir.join("data");
@@ -56,6 +98,10 @@ fn make_test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
     paths.skills_dir = data_dir.join("skills");
     paths.arac_index_db = data_dir.join("veri").join("arac-index.db");
     paths.logs_dir = dir.join("logs");
+    // Makinede çalışan canlı strata/llama.cpp portlarına kazara bağlanmayı önle (kapalı port 1).
+    paths.strata_port = 1;
+    paths.llama_port = 1;
+    paths.web_port = 1;
 
     let state = Arc::new(AppState {
         paths,
@@ -76,7 +122,7 @@ fn protected_windows_path_blocks_traversal_and_unc() {
     assert!(is_protected_windows_path(Path::new(r"C:\Users\..\Windows\win.ini")));
     assert!(is_protected_windows_path(Path::new(r"\\?\C:\Windows\test.txt")));
     assert!(is_protected_windows_path(Path::new("c:/windows")));
-    assert!(!is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\notes.txt")));
+    assert!(!is_protected_windows_path(&env::temp_dir().join("notes.txt")));
 }
 
 #[test]
@@ -85,7 +131,7 @@ fn tools_fs_blocks_traversal_and_supports_read_write_edit() {
 
     let blocked = try_exec_fs_tool(
         &state,
-        "dosya_yaz",
+        "write_file",
         &json!({ "path": r"C:\Users\..\Windows\jarvis_should_not_write.txt", "content": "x" }),
     )
     .expect("dosya_yaz sonuc donmeli");
@@ -93,7 +139,7 @@ fn tools_fs_blocks_traversal_and_supports_read_write_edit() {
 
     let wrote = try_exec_fs_tool(
         &state,
-        "dosya_yaz",
+        "write_file",
         &json!({ "path": "ornek.txt", "content": "satir1\ntekrar\ntekrar\nsatir4\n" }),
     )
     .expect("dosya_yaz sonuc donmeli");
@@ -101,7 +147,7 @@ fn tools_fs_blocks_traversal_and_supports_read_write_edit() {
 
     let ranged = try_exec_fs_tool(
         &state,
-        "dosya_oku",
+        "read_file",
         &json!({ "path": "ornek.txt", "start_line": 2, "end_line": 3 }),
     )
     .expect("dosya_oku sonuc donmeli");
@@ -111,7 +157,7 @@ fn tools_fs_blocks_traversal_and_supports_read_write_edit() {
 
     let ambig = try_exec_fs_tool(
         &state,
-        "dosya_duzenle",
+        "edit_file",
         &json!({ "path": "ornek.txt", "old_text": "tekrar", "new_text": "yeni" }),
     )
     .expect("dosya_duzenle sonuc donmeli");
@@ -119,11 +165,22 @@ fn tools_fs_blocks_traversal_and_supports_read_write_edit() {
 
     let edited = try_exec_fs_tool(
         &state,
-        "dosya_duzenle",
+        "edit_file",
         &json!({ "path": "ornek.txt", "old_text": "tekrar", "new_text": "yeni", "replace_all": true }),
     )
     .expect("dosya_duzenle sonuc donmeli");
     assert!(edited.contains("2 değişiklik"), "Beklenmeyen duzenleme sonucu: {edited}");
+    assert!(edited.contains("Satır 2, 3"), "replace_all tüm satırları göstermeli: {edited}");
+    assert!(edited.contains("@@ -3,1 +3,1 @@"), "replace_all ikinci hunk'ı içermeli: {edited}");
+
+    let _ = try_exec_fs_tool(&state, "write_file", &json!({ "path": "ornek2.txt", "content": "x" }));
+    let listed = try_exec_fs_tool(
+        &state,
+        "list_directory",
+        &json!({ "path": ".", "max_results": 1 }),
+    )
+    .expect("dizin_listele sonuc donmeli");
+    assert!(listed.contains("[KESİLDİ:"), "dizin_listele üst sınır kesintisi göstermeli: {listed}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -151,7 +208,7 @@ async fn dispatch_universal_tool_fetch_content_blocks_non_http() {
     let err = dispatch_universal_tool(
         &state,
         "web",
-        "fetch_content",
+        "web_fetch_content",
         &json!({ "url": "file:///C:/Windows/win.ini" }),
     )
     .await
@@ -351,6 +408,7 @@ async fn router_ping_unique_sessions_and_shell_guard() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn real_prod_db_clone_api_sessions_memory_and_compaction_survival() {
     let prod_paths = AppPaths::from_env();
@@ -491,6 +549,7 @@ async fn real_prod_db_clone_api_sessions_memory_and_compaction_survival() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn real_strata_native_instances_discovery_and_malformed_monitor_chaos() {
@@ -666,19 +725,19 @@ fn compute_strata_context_fill_matches_strata_app_js_exactly() {
 }
 
 #[tokio::test]
-async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
+async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Gerçek 3 turlu ajan döngüsü:
     // Tur 1: dosya_yaz (15.000 krk) + powershell (taskkill self-kill saldırısı!) + todo_yonet
-    // Tur 2: dosya_oku (15.000 krk -> gerçek disk offload + offloaded_path SSE tetikler)
-    // Tur 3: LLM'e giden istekte offload işaretçisinin ve engellenen saldırının varlığını doğrula -> final yanıt
+    // Tur 2: dosya_oku (15.000 krk -> bağlam boşken kırpılmadan döner)
+    // Tur 3: LLM'e giden istekte dosyanın tamamının ve engellenen saldırının varlığını doğrula -> final yanıt
     let round_counter = Arc::new(AtomicUsize::new(0));
-    let round3_saw_offload = Arc::new(AtomicUsize::new(0));
+    let round3_saw_full_read = Arc::new(AtomicUsize::new(0));
     let round3_saw_guard = Arc::new(AtomicUsize::new(0));
 
     let rc = round_counter.clone();
-    let r3_off = round3_saw_offload.clone();
+    let r3_off = round3_saw_full_read.clone();
     let r3_grd = round3_saw_guard.clone();
     let huge_content = (0..350)
         .map(|i| format!("LOG_SATIR_{i:04}: gercek_disk_offload_verisi_abcdefghij"))
@@ -727,17 +786,17 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
                         }))
                         .unwrap();
                         let args_todo = serde_json::to_string(&json!({
-                            "islem": "ekle",
-                            "aciklama": "Yıkıcı test görevi"
+                            "action": "add",
+                            "description": "Yıkıcı test görevi"
                         }))
                         .unwrap();
                         let chunk = json!({
                             "choices": [{
                                 "delta": {
                                     "tool_calls": [
-                                        { "index": 0, "id": "call_w1", "type": "function", "function": { "name": "dosya_yaz", "arguments": args_write } },
+                                        { "index": 0, "id": "call_w1", "type": "function", "function": { "name": "write_file", "arguments": args_write } },
                                         { "index": 1, "id": "call_k2", "type": "function", "function": { "name": "powershell", "arguments": args_kill } },
-                                        { "index": 2, "id": "call_t3", "type": "function", "function": { "name": "todo_yonet", "arguments": args_todo } }
+                                        { "index": 2, "id": "call_t3", "type": "function", "function": { "name": "manage_todos", "arguments": args_todo } }
                                     ]
                                 },
                                 "finish_reason": "tool_calls"
@@ -757,7 +816,7 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
                             "choices": [{
                                 "delta": {
                                     "tool_calls": [
-                                        { "index": 0, "id": "call_r4", "type": "function", "function": { "name": "dosya_oku", "arguments": args_read } }
+                                        { "index": 0, "id": "call_r4", "type": "function", "function": { "name": "read_file", "arguments": args_read } }
                                     ]
                                 },
                                 "finish_reason": "tool_calls"
@@ -766,7 +825,14 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
                         let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
                         ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
                     } else {
-                        if req_txt.contains("TAM ÇIKTI DOSYAYA KAYDEDİLDİ") {
+                        let read = req["messages"].as_array().into_iter().flatten()
+                            .filter(|m| m["role"] == "tool")
+                            .filter_map(|m| m["content"].as_str())
+                            .find(|c| c.contains("LOG_SATIR_"))
+                            .unwrap_or("")
+                            .to_string();
+                        // Küçük bağlamda dosya sayfalanır: ortası atılmaz, devam satırı açıkça söylenir.
+                        if (0..=200).all(|i| read.contains(&format!("LOG_SATIR_{i:04}"))) && read.contains("start_line=") {
                             r3_off.fetch_add(1, Ordering::SeqCst);
                         }
                         let sse = concat!(
@@ -835,8 +901,7 @@ async fn real_agent_multi_round_tool_loop_offload_and_destructive_guard() {
 
     assert_eq!(round_counter.load(Ordering::SeqCst), 3, "Tam 3 ajan turu çalışmalı");
     assert_eq!(round3_saw_guard.load(Ordering::SeqCst), 1, "SelfKillGuard engeli LLM'e tool sonucu olarak dönmeli");
-    assert_eq!(round3_saw_offload.load(Ordering::SeqCst), 1, "15KB dosya okuması gerçek disk offload tetiklemeli");
-    assert!(sse.contains("\"offloaded_path\""), "SSE tool_call_response içinde offloaded_path olmalı");
+    assert_eq!(round3_saw_full_read.load(Ordering::SeqCst), 1, "dosya ortası kırpılmadan, devam satırıyla modele ulaşmalı");
     assert!(sse.contains("3 turlu ajan döngüsü tamamlandı."));
 
     // Disk doğrulaması: big_real.log aktif sohbetin sandbox/belgeler klasörüne gerçekten yazılmış olmalı
@@ -929,13 +994,11 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
             }),
         );
 
-    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let llm_port = llm_listener.local_addr().unwrap().port();
-    let llm_srv = tokio::spawn(async move {
-        let _ = axum::serve(llm_listener, slow_llm).await;
-    });
+    let _llm_srv = TestServer::start(slow_llm).await;
+    let llm_port = _llm_srv.port();
 
     let (base_state, dir) = make_test_state("race_stop");
+    let _dir_guard = TestDirGuard(dir.clone());
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
@@ -951,15 +1014,9 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
     });
     let db_path = state.paths.session_db.clone();
 
-    let app = build_api_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
+    let _server = TestServer::start(build_api_router(state.clone())).await;
     let client = Client::new();
-    let base = format!("http://{addr}");
+    let base = _server.base_url();
 
     let s: Value = client
         .post(format!("{base}/api/sessions"))
@@ -987,7 +1044,40 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
             .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let wait_stream_events = |st: &Arc<AppState>, target_sid: &str, expected_text: &str, min_events: usize| {
+        let st = st.clone();
+        let target_sid = target_sid.to_string();
+        let expected_text = expected_text.to_string();
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let count = st
+                    .active_streams
+                    .lock()
+                    .unwrap()
+                    .get(&target_sid)
+                    .map(|job| {
+                        let g = job.inner.lock().unwrap();
+                        if !g.done && g.user_text == expected_text {
+                            g.events.len()
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                if count >= min_events {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Aktif akış {target_sid} ({expected_text}) 3 sn içinde en az {min_events} olay üretmedi (mevcut={count})"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    };
+
+    wait_stream_events(&state, &sid, "Yavaş uzun yanıt", 2).await;
 
     let c2 = client.clone();
     let b2 = base.clone();
@@ -1002,7 +1092,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
             .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    wait_stream_events(&state, &sid, "Yavaş uzun yanıt", 5).await;
 
     let stop_resp: Value = client
         .post(format!("{base}/api/sessions/{sid}/stop"))
@@ -1041,7 +1131,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
             .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(140)).await;
+    wait_stream_events(&state, &sid, "İlk yavaş istek", 2).await;
 
     let second_sse = client
         .post(format!("{base}/api/sessions/{sid}/send"))
@@ -1065,9 +1155,8 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(integrity, "ok");
 
-    server.abort();
-    llm_srv.abort();
-    let _ = fs::remove_dir_all(&dir);
+    drop(_server);
+    drop(_llm_srv);
 }
 
 #[tokio::test]
@@ -1145,8 +1234,11 @@ async fn real_sqlite_concurrent_session_writes_and_metrics_stress() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
+#[cfg(windows)]
 #[test]
 fn real_background_job_lifecycle_live_stdout_and_kill() {
+    let _serial = bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (state, dir) = make_test_state("bg_jobs");
 
     // 1. SelfKillGuard arka plan işlerinde de taskkill saldırısını engellemeli
@@ -1254,7 +1346,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
                     if r == 0 {
                         // uzman_arac_cagir: args alanını yerel modellerin sık yaptığı gibi JSON STRING olarak gönder
                         let uzman_args = serde_json::to_string(&json!({
-                            "arac": "not_yaz",
+                            "tool": "note_write",
                             "args": "{\"name\":\"uzman_test\",\"content\":\"Uzman ağ geçidi çalıştı\"}"
                         }))
                         .unwrap();
@@ -1264,8 +1356,8 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
                             "choices": [{
                                 "delta": {
                                     "tool_calls": [
-                                        { "index": 0, "id": "c_uzm", "type": "function", "function": { "name": "uzman_arac_cagir", "arguments": uzman_args } },
-                                        { "index": 1, "id": "c_heal", "type": "function", "function": { "name": "dosya_yaz", "arguments": broken_json_args } }
+                                        { "index": 0, "id": "c_uzm", "type": "function", "function": { "name": "call_expert_tool", "arguments": uzman_args } },
+                                        { "index": 1, "id": "c_heal", "type": "function", "function": { "name": "write_file", "arguments": broken_json_args } }
                                     ]
                                 },
                                 "finish_reason": "tool_calls"
@@ -1281,7 +1373,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
                             "choices": [{
                                 "delta": {
                                     "tool_calls": [
-                                        { "index": 0, "id": format!("c_loop_{r}"), "type": "function", "function": { "name": "dosya_oku", "arguments": loop_args } }
+                                        { "index": 0, "id": format!("c_loop_{r}"), "type": "function", "function": { "name": "read_file", "arguments": loop_args } }
                                     ]
                                 },
                                 "finish_reason": "tool_calls"
@@ -1359,7 +1451,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
     assert_eq!(note_txt, "Uzman ağ geçidi çalıştı");
     // 3. RepetitionGuard sonsuz tekrar döngüsünü tespit edip engellemiş olmalı
     assert!(
-        sse.contains("Tekrarlanan araç") || round_counter.load(Ordering::SeqCst) <= 8,
+        sse.contains("Tekrarlanan araç") || sse.contains("Tekrar koruması:"),
         "RepetitionGuard sonsuz döngüyü kesmeliydi, turlar={}, sse={sse}",
         round_counter.load(Ordering::SeqCst)
     );
@@ -1480,6 +1572,7 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_survival() {
@@ -1635,6 +1728,7 @@ async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_su
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn real_file_api_traversal_attack_syntax_hooks_and_undo_snapshot() {
     let (state, dir) = make_test_state("file_hooks");
@@ -1700,6 +1794,7 @@ async fn real_file_api_traversal_attack_syntax_hooks_and_undo_snapshot() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn real_rag_hybrid_fts5_injection_and_folder_sync() {
@@ -1822,16 +1917,16 @@ async fn real_rag_hybrid_fts5_injection_and_folder_sync() {
         .unwrap();
     assert_eq!(stats["ok"], json!(true));
 
-    let rag_db = state_ref.paths.data_dir.join("rag").join("minus-rag.db");
-    if rag_db.exists() {
-        let conn = open_sqlite_ro(&rag_db).unwrap();
-        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
-        assert_eq!(integrity, "ok", "RAG SQLite DB bozulmamış olmalı");
-    }
+    let rag_db = state_ref.paths.data_dir.join("veri").join("rag.db");
+    assert!(rag_db.is_file(), "RAG SQLite DB oluşturulmuş olmalı: {}", rag_db.display());
+    let conn = open_sqlite_ro(&rag_db).unwrap();
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(integrity, "ok", "RAG SQLite DB bozulmamış olmalı");
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn real_mcp_crud_and_unknown_server_error_handling() {
@@ -2017,6 +2112,20 @@ async fn real_mcp_crud_and_unknown_server_error_handling() {
         .unwrap();
     assert_eq!(toggle_perm["mcp"]["permission_mode"], json!("always_ask"));
 
+    // Güvenlik: Onay bayrağı ve read_only gövdeden gelse bile always_ask MCP çağrısı 403 FORBIDDEN dönmeli (P0-15)
+    let bypass_attempt = client
+        .post(format!("{base}/api/mcp/call"))
+        .json(&json!({
+            "ns": "guvenlimcp",
+            "tool": "delete_file",
+            "approved": true,
+            "read_only": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bypass_attempt.status(), reqwest::StatusCode::FORBIDDEN);
+
     // Devre dışı MCP çağrısı 403 dönmeli
     let call_disabled = client
         .post(format!("{base}/api/mcp/call"))
@@ -2025,6 +2134,64 @@ async fn real_mcp_crud_and_unknown_server_error_handling() {
         .await
         .unwrap();
     assert_eq!(call_disabled.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Etkin ama always_ask MCP için gövdeden approved=true/read_only=true bypass girişimi 403 + approval_required dönmeli
+    let _ = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({
+            "name": "guvenlimcp",
+            "command": "cmd.exe",
+            "args": "/c echo ok",
+            "permission_mode": "always_ask",
+            "enable": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let bypass_enabled = client
+        .post(format!("{base}/api/mcp/call"))
+        .json(&json!({
+            "ns": "guvenlimcp",
+            "tool": "read_status",
+            "approved": true,
+            "read_only": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bypass_enabled.status(), reqwest::StatusCode::FORBIDDEN);
+    let bypass_json: Value = bypass_enabled.json().await.unwrap();
+    assert_eq!(bypass_json["approval_required"], json!(true), "bypass_json={bypass_json}");
+
+    // ask_before_changes modunda hem snake_case hem camelCase yıkıcı araçlar gövdeden approved=true ile atlatılamamalı
+    let _ = client
+        .post(format!("{base}/api/mcps"))
+        .json(&json!({
+            "name": "guvenlimcp",
+            "command": "cmd.exe",
+            "args": "/c echo ok",
+            "permission_mode": "ask_before_changes",
+            "enable": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    for tool_name in ["delete_file", "deleteFile"] {
+        let bypass_abc = client
+            .post(format!("{base}/api/mcp/call"))
+            .json(&json!({
+                "ns": "guvenlimcp",
+                "tool": tool_name,
+                "approved": true,
+                "read_only": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bypass_abc.status(), reqwest::StatusCode::FORBIDDEN, "{tool_name} 403 dönmeli");
+        let j: Value = bypass_abc.json().await.unwrap();
+        assert_eq!(j["approval_required"], json!(true), "{tool_name} approval_required=true dönmeli: {j}");
+    }
 
     // Büyük/küçük harf duyarsız silme
     let del_ci = client
@@ -2036,6 +2203,43 @@ async fn real_mcp_crud_and_unknown_server_error_handling() {
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn fs_tools_reach_whole_disk_but_block_secrets_and_reserved_names() {
+    let (state, dir) = make_test_state("p0_fs_confine");
+    let outside = env::temp_dir().join(format!("minus_p0_fs_outside_{}_{}", std::process::id(), now_ms()));
+    let _ = fs::remove_dir_all(&outside);
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("outside.txt"), "OUTSIDE_SECRET").unwrap();
+    fs::write(dir.join(".env"), "TOKEN=123").unwrap();
+    fs::write(dir.join("server.pem"), "KEY").unwrap();
+    fs::create_dir_all(dir.join("backups")).unwrap();
+    fs::write(dir.join("backups").join("auth.json"), "{\"api_keys\":[\"secret\"]}").unwrap();
+
+    // Kullanıcı kararı: araçlar tüm diske erişir; sırlar ve korumalı sistem yolları her yerde kapalıdır.
+    let out = execute_agent_tool(&state, "read_file", &json!({ "path": outside.join("outside.txt").to_string_lossy() }));
+    assert!(out.combined.contains("OUTSIDE_SECRET"), "çalışma alanı dışı okunabilmeli: {}", out.combined);
+    fs::write(outside.join(".env"), "TOKEN=456").unwrap();
+    for tool in ["read_file", "write_file", "edit_file", "search_files"] {
+        let r = execute_agent_tool(&state, tool, &json!({
+            "path": outside.join(".env").to_string_lossy(),
+            "content": "x", "old_text": "TOKEN", "new_text": "b", "query": "TOKEN"
+        }));
+        assert!(r.combined.contains("Güvenlik engeli"), "{tool} dışarıdaki .env dosyasını engellemeli: {}", r.combined);
+    }
+    let found = execute_agent_tool(&state, "search_files", &json!({ "path": outside.to_string_lossy(), "query": "TOKEN" }));
+    assert!(!found.combined.contains("456"), "klasör araması sır dosyasını atlamalı: {}", found.combined);
+    for bad_path in [".env", "server.pem", "backups/auth.json", "CON", "NUL.txt", "file.txt:ads"] {
+        let r = execute_agent_tool(&state, "read_file", &json!({ "path": bad_path }));
+        assert!(r.combined.contains("Güvenlik engeli"), "read_file '{bad_path}' engellemeli: {}", r.combined);
+    }
+    let nul_write = execute_agent_tool(&state, "write_file", &json!({ "path": "NUL.txt", "content": "x" }));
+    assert!(nul_write.combined.contains("Güvenlik engeli"), "NUL.txt engellenmeli: {}", nul_write.combined);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
 }
 
 #[tokio::test]
@@ -2073,13 +2277,13 @@ async fn disabled_mcp_is_blocked_in_dispatch_and_list_and_args_extract_works() {
         .expect_err("enable: false olan MCP çalıştırılmamalı");
     assert!(err.contains("devre dışı"), "Beklenen devre dışı hatası: {err}");
 
-    let list_msg = list_mcp_server_tools(&state, "kapali_mcp").await;
+    let list_msg = mcp_call::list(&state, "kapali_mcp").await.unwrap_err();
     assert!(
         list_msg.contains("devre dışı"),
-        "list_mcp_server_tools da devre dışı MCP için uyarı dönmeli: {list_msg}"
+        "list_mcp da devre dışı MCP için uyarı dönmeli: {list_msg}"
     );
 
-    let summary = list_mcp_server_tools(&state, "").await;
+    let summary = mcp_call::list(&state, "").await.unwrap();
     assert!(!summary.contains("kapali_mcp"), "Özet listede devre dışı MCP olmamalı: {summary}");
     assert!(summary.contains("acik_mcp"), "Özet listede etkin MCP olmalı: {summary}");
 
@@ -2145,6 +2349,7 @@ async fn disabled_mcp_blocks_builtin_fallback_and_pool_http_endpoints_survive_ha
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_parallel_fetch_policy_and_rag_save_work_cleanly() {
@@ -2284,13 +2489,17 @@ async fn browser_parallel_fetch_policy_and_rag_save_work_cleanly() {
     assert_eq!(err_page["ok"], json!(false));
     assert_eq!(err_page["status"], json!(500));
 
-    // 4. agent_tools_exec üzerinden parallel_fetch yönlendirmesi de aynı şekilde çalışmalı
+    // 4. agent_tools_exec üzerinden parallel_fetch yönlendirmesi de SSRF politikasını zorlamalı
     let agent_pf = execute_agent_tool(
         &state,
-        "tarayici_kontrol",
+        "browser_control",
         &json!({ "tool": "parallel_fetch", "args": { "urls": [format!("http://{mock_addr}/ok")] } }),
     );
-    assert!(agent_pf.combined.contains("Axum Test"), "agent_tools_exec parallel_fetch sonucu: {:?}", agent_pf.combined);
+    assert!(
+        agent_pf.combined.contains("SSRF koruması"),
+        "agent_tools_exec parallel_fetch 127.0.0.1'i SSRF ile engellemeli: {:?}",
+        agent_pf.combined
+    );
     mock_srv.abort();
 
     let st: Value = client
@@ -2306,6 +2515,7 @@ async fn browser_parallel_fetch_policy_and_rag_save_work_cleanly() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
@@ -2342,7 +2552,7 @@ async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
                     let args_json = serde_json::to_string(&json!({ "path": sf })).unwrap();
                     let args_esc = serde_json::to_string(&args_json).unwrap();
                     format!(
-                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"dosya_oku\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{args_esc}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read_file\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{args_esc}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                     )
                 } else {
                     let body_str = body.to_string();
@@ -2497,6 +2707,7 @@ async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn real_security_origin_csp_and_workspace_traversal_hardening() {
     let (state, dir) = make_test_state("sec_hardening");
@@ -2593,6 +2804,7 @@ async fn real_security_origin_csp_and_workspace_traversal_hardening() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn real_skills_notes_todos_and_config_full_lifecycle_and_traversal() {
@@ -2742,6 +2954,7 @@ async fn real_skills_notes_todos_and_config_full_lifecycle_and_traversal() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn real_scheduled_tasks_queue_checkpoint_and_maintenance_full_cycle() {
@@ -2893,6 +3106,7 @@ async fn real_scheduled_tasks_queue_checkpoint_and_maintenance_full_cycle() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn real_memory_graph_bitemporal_backup_prune_and_hooks() {
     let (state, dir) = make_test_state("mem_graph_ops");
@@ -3007,6 +3221,8 @@ async fn real_memory_graph_bitemporal_backup_prune_and_hooks() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
+#[cfg(windows)]
 #[tokio::test]
 async fn real_direct_shell_tools_call_cache_undo_and_attachment_chaos() {
     let (state, dir) = make_test_state("shell_undo_attach");
@@ -3113,6 +3329,7 @@ async fn real_direct_shell_tools_call_cache_undo_and_attachment_chaos() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn real_engine_offload_capabilities_metrics_library_characters_and_eval() {
     let (state, dir) = make_test_state("engine_caps_eval");
@@ -3184,19 +3401,26 @@ async fn real_engine_offload_capabilities_metrics_library_characters_and_eval() 
         .unwrap();
     assert_eq!(char_add["ok"], json!(true));
 
-    let eval_res: Value = client.get(format!("{base}/api/eval/run")).send().await.unwrap().json().await.unwrap();
+    let eval_res: Value = client.post(format!("{base}/api/eval/run")).send().await.unwrap().json().await.unwrap();
     assert_eq!(eval_res["ok"], json!(true), "Core eval suite HTTP üzerinden geçmeli: {eval_res}");
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
 
+
+#[cfg(windows)]
 #[tokio::test]
 async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     let (state_raw, dir) = make_test_state("all_44_tools_17_skills");
 
     // 0. Gerçek 17 skill'i orijinal data/beceriler klasöründen geçici skills_dir'e kopyala (orijinale dokunma!)
-    let prod_skills = PathBuf::from(r"C:\Users\serve\Minus\data\beceriler");
+    let prod_skills = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.join("data").join("beceriler"))
+        .unwrap_or_default();
     let mut expected_skills: Vec<String> = Vec::new();
     if prod_skills.is_dir() {
         for entry in fs::read_dir(&prod_skills).unwrap().flatten() {
@@ -3290,7 +3514,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
                 );
                 INSERT INTO araclar (ns, ad, baslik, aciklama, kategori) VALUES
                     ('core', 'dosya_oku', 'Dosya Oku', 'Çalışma dizinindeki dosyayı okur', 'dosya'),
-                    ('uzman', 'proje_analiz', 'Proje Analiz', 'Depo dilini ve yapısını analiz eder', 'kod');",
+                    ('uzman', 'analyze_project', 'Proje Analiz', 'Depo dilini ve yapısını analiz eder', 'kod');",
             )
             .unwrap();
     }
@@ -3301,7 +3525,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     // A) 17 / 17 GERÇEK SKILL DOĞRULAMASI (beceri_oku + beceri_ara)
     // =========================================================================
     for sname in &expected_skills {
-        let read_res = execute_agent_tool(&state, "beceri_oku", &json!({ "ad": sname }));
+        let read_res = execute_agent_tool(&state, "read_skill", &json!({ "name": sname }));
         assert!(
             !read_res.combined.starts_with("Beceri okuma hatası") && read_res.combined.len() > 80,
             "Skill okunabilmeli ve gövdesi dolu olmalı ({sname}): {}",
@@ -3312,7 +3536,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
             "Skill YAML frontmatter (name/description) içermeli ({sname})"
         );
     }
-    let skill_search = dispatch_universal_tool(&state, "beceri_ara", "beceri_ara", &json!({ "query": "rust" }))
+    let skill_search = dispatch_universal_tool(&state, "search_skills", "search_skills", &json!({ "query": "rust" }))
         .await
         .map(|v| v.to_string())
         .unwrap_or_default();
@@ -3329,61 +3553,74 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     assert!(!r_ps.is_error && r_ps.stdout.contains("CORE_PS_OK_"), "powershell gerçek çıktı vermeli: {:?}", r_ps);
 
     // 2-5. run_background_job, view_background_job, list_background_jobs, stop_background_job
-    let bg_start: Value = serde_json::from_str(
-        &execute_agent_tool(&state, "run_background_job", &json!({ "command": "Write-Output 'BG_44_OK'; Start-Sleep -Seconds 20" })).combined,
-    )
-    .unwrap();
-    assert_eq!(bg_start["ok"], json!(true));
-    let bg_id = bg_start["job_id"].as_str().unwrap().to_string();
-    let mut bg_seen = false;
-    for _ in 0..30 {
-        let bg_v: Value = serde_json::from_str(
-            &execute_agent_tool(&state, "view_background_job", &json!({ "job_id": bg_id })).combined,
+    {
+        let _bg_serial = bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let bg_start: Value = serde_json::from_str(
+            &execute_agent_tool(&state, "run_background_job", &json!({ "command": "Write-Output 'BG_44_OK'; Start-Sleep -Seconds 20" })).combined,
         )
         .unwrap();
-        if bg_v["output"].as_str().unwrap_or("").contains("BG_44_OK") {
-            bg_seen = true;
-            break;
+        assert_eq!(bg_start["ok"], json!(true));
+        let bg_id = bg_start["job_id"].as_str().unwrap().to_string();
+        let mut bg_seen = false;
+        for _ in 0..30 {
+            let bg_v: Value = serde_json::from_str(
+                &execute_agent_tool(&state, "view_background_job", &json!({ "job_id": bg_id })).combined,
+            )
+            .unwrap();
+            if bg_v["output"].as_str().unwrap_or("").contains("BG_44_OK") {
+                bg_seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(bg_seen, "view_background_job canlı çıktıyı yakalamalı");
+        let bg_list = execute_agent_tool(&state, "list_background_jobs", &json!({})).combined;
+        assert!(bg_list.contains(&bg_id), "list_background_jobs aktif işi göstermeli");
+        let bg_stop: Value = serde_json::from_str(
+            &execute_agent_tool(&state, "stop_background_job", &json!({ "job_id": bg_id })).combined,
+        )
+        .unwrap();
+        assert_eq!(bg_stop["ok"], json!(true));
     }
-    assert!(bg_seen, "view_background_job canlı çıktıyı yakalamalı");
-    let bg_list = execute_agent_tool(&state, "list_background_jobs", &json!({})).combined;
-    assert!(bg_list.contains(&bg_id), "list_background_jobs aktif işi göstermeli");
-    let bg_stop: Value = serde_json::from_str(
-        &execute_agent_tool(&state, "stop_background_job", &json!({ "job_id": bg_id })).combined,
-    )
-    .unwrap();
-    assert_eq!(bg_stop["ok"], json!(true));
 
     // 6-10. dosya_yaz, dosya_oku, dosya_duzenle, dosya_ara, dizin_listele
-    let w = execute_agent_tool(&state, "dosya_yaz", &json!({ "path": "deneme_44.txt", "content": "SATIR_BIR\nESKI_DEGER_44\n" }));
+    let w = execute_agent_tool(&state, "write_file", &json!({ "path": "deneme_44.txt", "content": "SATIR_BIR\nESKI_DEGER_44\n" }));
     assert!(w.combined.contains("Yazıldı") || w.combined.contains("yazıldı") || dir.join("deneme_44.txt").exists());
-    let r = execute_agent_tool(&state, "dosya_oku", &json!({ "path": "deneme_44.txt" }));
+    let r = execute_agent_tool(&state, "read_file", &json!({ "path": "deneme_44.txt" }));
     assert!(r.combined.contains("ESKI_DEGER_44"), "dosya_oku yazılanı okumalı: {}", r.combined);
-    let e = execute_agent_tool(&state, "dosya_duzenle", &json!({ "path": "deneme_44.txt", "old_text": "ESKI_DEGER_44", "new_text": "YENI_DEGER_44" }));
+    let e = execute_agent_tool(&state, "edit_file", &json!({ "path": "deneme_44.txt", "old_text": "ESKI_DEGER_44", "new_text": "YENI_DEGER_44" }));
     assert!(!e.combined.starts_with("Hata"), "dosya_duzenle başarılı olmalı: {}", e.combined);
     assert!(fs::read_to_string(dir.join("deneme_44.txt")).unwrap().contains("YENI_DEGER_44"));
-    let f = execute_agent_tool(&state, "dosya_ara", &json!({ "query": "YENI_DEGER_44", "path": "." }));
+    let f = execute_agent_tool(&state, "search_files", &json!({ "query": "YENI_DEGER_44", "path": "." }));
     assert!(f.combined.contains("deneme_44.txt"), "dosya_ara güncellenmiş dosyayı bulmalı: {}", f.combined);
-    let ls = execute_agent_tool(&state, "dizin_listele", &json!({ "path": "." }));
+    let ls = execute_agent_tool(&state, "list_directory", &json!({ "path": "." }));
     assert!(ls.combined.contains("deneme_44.txt"), "dizin_listele dosyayı göstermeli: {}", ls.combined);
 
-    // 11. web_search (boş sorgu kontrollü) + 12. web_fetch_content (yerel HTTP sunucudan gerçek HTML çekimi + file:// engeli)
+    // 11. web_search (boş sorgu kontrollü) + 12. web_fetch_content (file:// ve loopback/metadata SSRF engeli)
     let ws_empty = dispatch_universal_tool(&state, "web_search", "web_search", &json!({ "query": "" })).await;
     assert!(ws_empty.is_err() || !ws_empty.unwrap().to_string().is_empty());
     let wf_block = dispatch_universal_tool(&state, "web_fetch_content", "web_fetch_content", &json!({ "url": "file:///C:/Windows/win.ini" })).await;
     assert!(wf_block.is_err(), "web_fetch_content file:// şemasını reddetmeli");
-    let wf_ok = dispatch_universal_tool(&state, "web_fetch_content", "web_fetch_content", &json!({ "url": format!("{mock_base}/doc") }))
-        .await
-        .expect("web_fetch_content yerel HTTP belgesini çekmeli")
-        .to_string();
-    assert!(wf_ok.contains("Minus Test Dokumani"), "web_fetch_content gerçek sayfa içeriğini getirmeli: {wf_ok}");
+    let wf_ssrf_loop = dispatch_universal_tool(&state, "web_fetch_content", "web_fetch_content", &json!({ "url": format!("{mock_base}/doc") })).await;
+    assert!(wf_ssrf_loop.is_err(), "web_fetch_content loopback SSRF adresini reddetmeli");
+    let wf_ssrf_meta = dispatch_universal_tool(&state, "web_fetch_content", "web_fetch_content", &json!({ "url": "http://169.254.169.254/latest/meta-data" })).await;
+    assert!(wf_ssrf_meta.is_err(), "web_fetch_content bulut metadata SSRF adresini reddetmeli");
+    let wf_ssrf_priv = dispatch_universal_tool(&state, "web_fetch_content", "web_fetch_content", &json!({ "url": "http://10.0.0.1/" })).await;
+    assert!(wf_ssrf_priv.is_err(), "web_fetch_content RFC1918 özel IP adresini reddetmeli");
+    for bad_url in [
+        "http://[::ffff:127.0.0.1]/",
+        "http://2130706433/",
+        "http://192.168.1.1/",
+        "http://localhost./",
+    ] {
+        let r = dispatch_universal_tool(&state, "web_fetch_content", "web_fetch_content", &json!({ "url": bad_url })).await;
+        assert!(r.is_err(), "web_fetch_content '{bad_url}' SSRF adresini reddetmeli");
+    }
 
     // 13-14. tarayici_kontrol & masaustu_kontrol (kontrollü parametre doğrulaması)
-    let tk = execute_agent_tool(&state, "tarayici_kontrol", &json!({ "tool": "" }));
+    let tk = execute_agent_tool(&state, "browser_control", &json!({ "tool": "" }));
     assert!(tk.combined.contains("Hata"), "tarayici_kontrol boş tool'da hata dönmeli: {}", tk.combined);
-    let mk = execute_agent_tool(&state, "masaustu_kontrol", &json!({ "action": "" }));
+    let mk = execute_agent_tool(&state, "desktop_control", &json!({ "action": "" }));
     assert!(!mk.combined.is_empty(), "masaustu_kontrol kontrollü yanıt dönmeli");
 
     // 15. rag_ingest (uzman) + rag_search (çekirdek) — gerçek SQLite FTS5 doğrulaması
@@ -3399,7 +3636,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     );
 
     // 16-17. hafiza_ekle + hafiza_ara
-    let h_add = execute_agent_tool(&state, "hafiza_ekle", &json!({ "icerik": "Kullanıcı Rust ve Strata mimarisini tercih eder", "kategori": "tercih" }));
+    let h_add = execute_agent_tool(&state, "memory_add", &json!({ "content": "Kullanıcı Rust ve Strata mimarisini tercih eder", "category": "tercih" }));
     assert!(h_add.combined.contains("id="), "hafiza_ekle ID dönmeli: {}", h_add.combined);
     let mem_id: i64 = h_add
         .combined
@@ -3408,84 +3645,92 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
         .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
         .and_then(|n| n.parse().ok())
         .expect("hafıza ID parse edilmeli");
-    let h_find = execute_agent_tool(&state, "hafiza_ara", &json!({ "sorgu": "Strata" }));
+    let h_find = execute_agent_tool(&state, "memory_search", &json!({ "query": "Strata" }));
     assert!(h_find.combined.contains("Strata"), "hafiza_ara eklenen kaydı bulmalı: {}", h_find.combined);
 
     // 18. arac_bul
-    let ab = dispatch_universal_tool(&state, "arac_bul", "arac_bul", &json!({ "query": "dosya" }))
+    let ab = dispatch_universal_tool(&state, "core", "find_tool", &json!({ "query": "analyze_project" }))
         .await
-        .expect("arac_bul çalışmalı")
+        .expect("find_tool çalışmalı")
         .to_string();
-    assert!(ab.contains("dosya"), "arac_bul dosya araçlarını döndürmeli: {ab}");
+    assert!(ab.contains("call_expert_tool"), "find_tool hazır çağrı biçimi döndürmeli: {ab}");
+    // HTTP ucu kabuk ve dosya yazma araçlarını açmaz
+    for closed in ["powershell", "write_file", "desktop_control"] {
+        assert!(dispatch_universal_tool(&state, "core", closed, &json!({ "command": "whoami" })).await.is_err(), "{closed}");
+    }
+    for (name, file) in [("", ""), ("../secret", ""), ("rust-gelistirme", "../kodlama/SKILL.md"), ("rust-gelistirme", "C:secret.txt")] {
+        let r = execute_agent_tool(&state, "read_skill", &json!({ "name": name, "file": file }));
+        assert!(r.is_error, "read_skill ({name}, {file}) reddedilmeli: {}", r.combined);
+    }
 
     // 19. beceri_oku (yukarıda 17/17 doğrulandı)
     // 20. todo_yonet
-    let td_add = execute_agent_tool(&state, "todo_yonet", &json!({ "action": "ekle", "aciklama": "44 arac testi" }));
+    let td_add = execute_agent_tool(&state, "manage_todos", &json!({ "action": "add", "description": "44 arac testi" }));
     assert!(td_add.combined.contains("44 arac testi") || td_add.combined.contains("eklendi"), "todo_yonet eklemeli: {}", td_add.combined);
-    let td_ls = execute_agent_tool(&state, "todo_yonet", &json!({ "action": "listele" }));
+    let td_ls = execute_agent_tool(&state, "manage_todos", &json!({ "action": "list" }));
     assert!(td_ls.combined.contains("44 arac testi"), "todo_yonet ekleneni listelemeli: {}", td_ls.combined);
 
     // =========================================================================
     // C) 23 UZMAN TOOL — HER BİRİNDE GERÇEK SONUÇ DOĞRULAMASI
     // =========================================================================
     // 1. proje_analiz
-    let pa = execute_agent_tool(&state, "proje_analiz", &json!({ "path": "." }));
+    let pa = execute_agent_tool(&state, "analyze_project", &json!({ "path": "." }));
     assert!(pa.combined.to_lowercase().contains("rust"), "proje_analiz Rust projesini tanımalı: {}", pa.combined);
 
     // 2. ast_ara (boş desen kontrolü + gerçek desen araması)
-    let ast_bad = execute_agent_tool(&state, "ast_ara", &json!({ "pattern": "" }));
+    let ast_bad = execute_agent_tool(&state, "ast_search", &json!({ "pattern": "" }));
     assert!(
         ast_bad.combined.to_lowercase().contains("hata") || ast_bad.combined.contains("pattern gerekli"),
         "ast_ara boş deseni reddetmeli: {}",
         ast_bad.combined
     );
-    let ast_run = execute_agent_tool(&state, "ast_ara", &json!({ "pattern": "fn $NAME", "lang": "rust", "path": "src" }));
+    let ast_run = execute_agent_tool(&state, "ast_search", &json!({ "pattern": "fn $NAME", "lang": "rust", "path": "src" }));
     assert!(!ast_run.combined.is_empty());
 
     // 3. beceri_olustur (ve beceri_oku ile geri doğrulama)
     let bo = execute_agent_tool(
         &state,
-        "beceri_olustur",
-        &json!({ "ad": "dinamik-test-beceri", "icerik": "---\nname: dinamik-test-beceri\ndescription: Test\n---\nDinamik gövde 44" }),
+        "create_skill",
+        &json!({ "name": "dinamik-test-beceri", "content": "---\nname: dinamik-test-beceri\ndescription: Test\n---\nDinamik gövde 44" }),
     );
     assert!(!bo.combined.starts_with("Hata"), "beceri_olustur başarılı olmalı: {}", bo.combined);
-    let bo_read = execute_agent_tool(&state, "beceri_oku", &json!({ "ad": "dinamik-test-beceri" }));
+    let bo_read = execute_agent_tool(&state, "read_skill", &json!({ "name": "dinamik-test-beceri" }));
     assert!(bo_read.combined.contains("Dinamik gövde 44"));
 
     // 4. sculta_cagir
-    let sc = execute_agent_tool(&state, "sculta_cagir", &json!({ "tool": "" }));
+    let sc = execute_agent_tool(&state, "call_sculta", &json!({ "tool": "" }));
     assert!(sc.combined.contains("Error") || sc.combined.contains("Hata"), "unexpected sculta_cagir output: {}", sc.combined);
 
     // 5-6. unity_araclar & unity_cagir
-    let u_list = list_mcp_server_tools(&state, "unity").await;
+    let u_list = mcp_call::list(&state, "unity").await.unwrap();
     assert!(!u_list.is_empty());
     let u_call = dispatch_universal_tool(&state, "unity", "olmayan_unity_araci", &json!({})).await;
     assert!(u_call.is_err() || !u_call.unwrap().to_string().is_empty());
 
     // 7-8. mcp_listele & mcp_cagir
-    let mcp_ls = list_mcp_server_tools(&state, "").await;
+    let mcp_ls = mcp_call::list(&state, "").await.unwrap();
     assert!(mcp_ls.contains("aktif_ornek") && !mcp_ls.contains("firecrawl"), "mcp_listele sadece aktif MCP'leri göstermeli: {mcp_ls}");
     let mcp_dis = dispatch_universal_tool(&state, "firecrawl", "scrape", &json!({})).await;
     assert!(mcp_dis.is_err(), "mcp_cagir devre dışı MCP'yi engellemeli");
 
     // 9. hafiza_guncelle (supersede)
-    let h_upd = execute_agent_tool(&state, "hafiza_guncelle", &json!({ "id": mem_id, "icerik": "Kullanıcı Rust + Strata v2 tercih eder" }));
+    let h_upd = execute_agent_tool(&state, "memory_update", &json!({ "id": mem_id, "content": "Kullanıcı Rust + Strata v2 tercih eder" }));
     assert!(h_upd.combined.contains("superseded"), "hafiza_guncelle supersede yapmalı: {}", h_upd.combined);
 
     // 10-12. hafiza_graf_ekle, hafiza_graf_ara, hafiza_durum
-    let g_add = execute_agent_tool(&state, "hafiza_graf_ekle", &json!({ "ozne": "Minus", "iliski": "kullanir", "nesne": "Strata-v3" }));
+    let g_add = execute_agent_tool(&state, "memory_graph_add", &json!({ "subject": "Minus", "relation": "kullanir", "object": "Strata-v3" }));
     assert!(g_add.combined.contains("Strata-v3"), "hafiza_graf_ekle kenar eklemeli: {}", g_add.combined);
-    let g_find = execute_agent_tool(&state, "hafiza_graf_ara", &json!({ "sorgu": "Strata-v3" }));
+    let g_find = execute_agent_tool(&state, "memory_graph_query", &json!({ "query": "Strata-v3" }));
     assert!(g_find.combined.contains("Strata-v3"), "hafiza_graf_ara kenarı bulmalı: {}", g_find.combined);
-    let h_stat = execute_agent_tool(&state, "hafiza_durum", &json!({}));
+    let h_stat = execute_agent_tool(&state, "memory_status", &json!({}));
     assert!(h_stat.combined.contains("Aktif hafıza kaydı:"), "hafiza_durum sayı dönmeli: {}", h_stat.combined);
 
     // 13-15. not_yaz, not_listele, not_oku
-    let nw = execute_agent_tool(&state, "not_yaz", &json!({ "ad": "test_not_44", "icerik": "NOT_GERCEK_ICERIK_İÖÜ" }));
+    let nw = execute_agent_tool(&state, "note_write", &json!({ "name": "test_not_44", "content": "NOT_GERCEK_ICERIK_İÖÜ" }));
     assert!(nw.combined.contains("Not kaydedildi") || nw.combined.contains("Note saved"), "not_yaz kaydetmeli: {}", nw.combined);
-    let nl = execute_agent_tool(&state, "not_listele", &json!({}));
+    let nl = execute_agent_tool(&state, "notes_list", &json!({}));
     assert!(nl.combined.contains("test_not_44"), "not_listele kaydettiğini göstermeli: {}", nl.combined);
-    let nr = execute_agent_tool(&state, "not_oku", &json!({ "ad": "test_not_44" }));
+    let nr = execute_agent_tool(&state, "note_read", &json!({ "name": "test_not_44" }));
     assert!(nr.combined.contains("NOT_GERCEK_ICERIK_İÖÜ"), "not_oku içeriği geri getirmeli: {}", nr.combined);
 
     // 16-17. list_sessions, read_session
@@ -3513,23 +3758,8 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     assert_eq!(sub_resp["choices"][0]["message"]["content"], json!("ALT_AJAN_CEVABI_OK_44"));
 
     // 21. tarayici_ac (güvenlik reddi)
-    let ta = execute_agent_tool(&state, "tarayici_ac", &json!({ "url": "javascript:alert(1)" }));
+    let ta = execute_agent_tool(&state, "open_browser", &json!({ "url": "javascript:alert(1)" }));
     assert!(ta.combined.contains("Hata"), "tarayici_ac non-http URL'yi reddetmeli: {}", ta.combined);
-
-    // 22. arac_yukle (hem ns.ad hem yalın ad) & 23. beceri_ara (yukarıda doğrulandı)
-    let ay_bare = dispatch_universal_tool(&state, "arac_yukle", "arac_yukle", &json!({ "name": "proje_analiz" }))
-        .await
-        .expect("arac_yukle yalın ad ile şema dönmeli")
-        .to_string();
-    assert!(
-        ay_bare.contains("proje_analiz") && ay_bare.contains("Proje Analiz"),
-        "arac_yukle gerçek metadata dönmeli: {ay_bare}"
-    );
-    let ay_ns = dispatch_universal_tool(&state, "arac_yukle", "arac_yukle", &json!({ "arac": "uzman.proje_analiz" }))
-        .await
-        .expect("arac_yukle ns.ad ile şema dönmeli")
-        .to_string();
-    assert!(ay_ns.contains("uzman") && ay_ns.contains("proje_analiz"));
 
     mock_srv.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -3544,7 +3774,7 @@ fn session_sandbox_enforces_bare_file_write_read_edit() {
     let w_doc = execute_agent_tool_with_ctx(
         &state,
         Some(sid),
-        "dosya_yaz",
+        "write_file",
         &json!({ "path": "rapor.md", "content": "BASLIK\nESKI_SATIR\n" }),
     );
     assert!(w_doc.combined.contains("Yazıldı:"), "dosya_yaz başarılı olmalı: {}", w_doc.combined);
@@ -3556,44 +3786,45 @@ fn session_sandbox_enforces_bare_file_write_read_edit() {
     let w_code = execute_agent_tool_with_ctx(
         &state,
         Some(sid),
-        "dosya_yaz",
+        "write_file",
         &json!({ "path": "script.py", "content": "print(1)\n" }),
     );
     assert!(w_code.combined.contains("Yazıldı:"));
     assert!(dir.join("calismalar").join("sohbetler").join(sid).join("kodlar").join("script.py").is_file());
 
     // 3. Aynı çıplak adla dosya_oku ve dosya_duzenle sorunsuz sandbox'taki dosyayı bulmalı
-    let r_doc = execute_agent_tool_with_ctx(&state, Some(sid), "dosya_oku", &json!({ "path": "rapor.md" }));
+    let r_doc = execute_agent_tool_with_ctx(&state, Some(sid), "read_file", &json!({ "path": "rapor.md" }));
     assert!(r_doc.combined.contains("ESKI_SATIR"), "dosya_oku sandbox dosyasını okumalı: {}", r_doc.combined);
 
     let e_doc = execute_agent_tool_with_ctx(
         &state,
         Some(sid),
-        "dosya_duzenle",
+        "edit_file",
         &json!({ "path": "rapor.md", "old_text": "ESKI_SATIR", "new_text": "YENI_SATIR" }),
     );
     assert!(e_doc.combined.contains("Düzenlendi:"), "dosya_duzenle sandbox dosyasını düzenlemeli: {}", e_doc.combined);
     assert!(fs::read_to_string(&expected_doc).unwrap().contains("YENI_SATIR"));
 
-    // 4. Açık klasör yolu verildiğinde kullanıcının belirttiği yere yazmalı
+    // 4. Göreli klasör yolu da sohbetin kendi klasörünün içinde kalmalı
     let w_explicit = execute_agent_tool_with_ctx(
         &state,
         Some(sid),
-        "dosya_yaz",
+        "write_file",
         &json!({ "path": "ozel_klasor/dis.txt", "content": "OZEL" }),
     );
     assert!(w_explicit.combined.contains("Yazıldı:"));
-    assert!(dir.join("ozel_klasor").join("dis.txt").is_file());
+    assert!(dir.join("calismalar").join("sohbetler").join(sid).join("ozel_klasor").join("dis.txt").is_file());
+    assert!(!dir.join("ozel_klasor").exists());
 
     // 5. 64.000 karakteri aşan dosya okumasında model kalan satır/karakter bilgisini ve KESİLDİ uyarısını almalı
     let huge_text = "SATIR_ORNEGI_1234567890_ABCDEF\n".repeat(2500); // ~77.500 karakter
     execute_agent_tool_with_ctx(
         &state,
         Some(sid),
-        "dosya_yaz",
+        "write_file",
         &json!({ "path": "buyuk_dosya.txt", "content": huge_text }),
     );
-    let r_huge = execute_agent_tool_with_ctx(&state, Some(sid), "dosya_oku", &json!({ "path": "buyuk_dosya.txt" }));
+    let r_huge = execute_agent_tool_with_ctx(&state, Some(sid), "read_file", &json!({ "path": "buyuk_dosya.txt" }));
     assert!(
         r_huge.combined.contains("[KESİLDİ:") && r_huge.combined.contains("start_line="),
         "Büyük dosya okumasında kalan satır bilgisi ve KESİLDİ uyarısı dönmeli: {}",
@@ -3604,17 +3835,12 @@ fn session_sandbox_enforces_bare_file_write_read_edit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tool_english_migration_contract_and_dual_alias_proof() {
-    // 1. Schema Contract Proof: all 21 core tools have 100% English names & param keys
+async fn tool_contract_is_english_only() {
+    // 1. Schema Contract Proof: all 22 core tools have 100% English names & param keys
     let schema_val = builtin_agent_tools_schema();
     let schema = schema_val.as_array().expect("schema must be a JSON array");
-    assert_eq!(schema.len(), 21, "expected 21 core tools in schema, got {}", schema.len());
+    assert_eq!(schema.len(), 22, "expected 22 core tools in schema, got {}", schema.len());
 
-    let legacy_tr_names = [
-        "dosya_oku", "dosya_duzenle", "dosya_yaz", "dosya_ara", "dizin_listele",
-        "tarayici_kontrol", "masaustu_kontrol", "hafiza_ara", "hafiza_ekle",
-        "arac_bul", "beceri_oku", "todo_yonet", "uzman_arac_cagir",
-    ];
     let legacy_tr_params = [
         "sorgu", "icerik", "kategori", "onem", "islem", "baslik", "durum",
         "gorevler", "degistir", "sadece_bitenler", "arac", "ad", "dosya", "aciklama",
@@ -3625,9 +3851,7 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
         let fn_obj = item.get("function").expect("tool entry missing function");
         let name = fn_obj.get("name").and_then(|v| v.as_str()).expect("tool missing name");
         assert!(seen_names.insert(name.to_string()), "duplicate tool name in schema: {name}");
-        assert!(!legacy_tr_names.contains(&name), "legacy Turkish tool name leaked in schema: {name}");
         assert!(name.is_ascii(), "non-ASCII tool name in schema: {name}");
-        assert_eq!(minus_tools::canonical_tool_name(name), name, "schema tool name not canonical: {name}");
 
         if let Some(props) = fn_obj.pointer("/parameters/properties").and_then(|v| v.as_object()) {
             for param_key in props.keys() {
@@ -3637,66 +3861,7 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
         }
     }
 
-    // 2. Canonical Alias & Namespace Mapping Proof (38 tool aliases + 5 namespaces)
-    let tool_pairs = [
-        ("dosya_oku", "read_file"),
-        ("dosya_duzenle", "edit_file"),
-        ("dosya_yaz", "write_file"),
-        ("dosya_ara", "search_files"),
-        ("dizin_listele", "list_directory"),
-        ("tarayici_kontrol", "browser_control"),
-        ("masaustu_kontrol", "desktop_control"),
-        ("hafiza_ara", "memory_search"),
-        ("hafiza_ekle", "memory_add"),
-        ("arac_bul", "find_tool"),
-        ("beceri_oku", "read_skill"),
-        ("todo_yonet", "manage_todos"),
-        ("todo", "manage_todos"),
-        ("uzman_arac_cagir", "call_expert_tool"),
-        ("tarayici_ac", "open_browser"),
-        ("ekran_ayar", "screen_config"),
-        ("hafiza_guncelle", "memory_update"),
-        ("hafiza_arsivle", "memory_archive"),
-        ("hafiza_baglam", "memory_context"),
-        ("hafiza_durum", "memory_status"),
-        ("hafiza_konsolide_et", "memory_consolidate"),
-        ("hafiza_graf_ara", "memory_graph_query"),
-        ("hafiza_graf_ekle", "memory_graph_add"),
-        ("arac_listele", "list_tools"),
-        ("arac_yukle", "load_tool"),
-        ("arac_cagri", "call_tool"),
-        ("beceri_ara", "search_skills"),
-        ("beceri_olustur", "create_skill"),
-        ("todo_listele", "list_todos"),
-        ("not_oku", "note_read"),
-        ("not_yaz", "note_write"),
-        ("not_listele", "notes_list"),
-        ("proje_analiz", "analyze_project"),
-        ("ast_ara", "ast_search"),
-        ("sculta_cagir", "call_sculta"),
-        ("unity_araclar", "unity_tools"),
-        ("unity_cagir", "call_unity"),
-        ("mcp_listele", "list_mcp"),
-        ("mcp_cagir", "call_mcp"),
-    ];
-    for (tr, en) in tool_pairs {
-        assert_eq!(minus_tools::canonical_tool_name(tr), en, "Turkish alias {tr} should map to {en}");
-        assert_eq!(minus_tools::canonical_tool_name(en), en, "Canonical English name {en} should be idempotent");
-    }
-
-    let ns_pairs = [
-        ("cekirdek", "core"),
-        ("hafiza", "memory"),
-        ("notlar", "notes"),
-        ("dokuman", "docs"),
-        ("arayuz", "ui"),
-    ];
-    for (tr_ns, en_ns) in ns_pairs {
-        assert_eq!(minus_tools::canonical_namespace(tr_ns), en_ns);
-        assert_eq!(minus_tools::canonical_namespace(en_ns), en_ns);
-    }
-
-    // 3. End-to-End Dual-Alias Execution Proof (English + Legacy Turkish)
+    // 2. Uçtan uca çalıştırma; eski Türkçe adlar artık araç değildir
     let (state, dir) = make_test_state("english_migration_proof");
     let sid = "en_proof_sid";
 
@@ -3704,7 +3869,7 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
     let w_en = execute_agent_tool_with_ctx(&state, Some(sid), "write_file", &json!({ "path": "proof.txt", "content": "ALPHA\nBETA\n" }));
     assert!(w_en.combined.contains("Yazıldı:"), "write_file failed: {}", w_en.combined);
     let r_en = execute_agent_tool_with_ctx(&state, Some(sid), "read_file", &json!({ "path": "proof.txt" }));
-    let r_tr = execute_agent_tool_with_ctx(&state, Some(sid), "dosya_oku", &json!({ "path": "proof.txt" }));
+    let r_tr = execute_agent_tool_with_ctx(&state, Some(sid), "read_file", &json!({ "path": "proof.txt" }));
     assert!(r_en.combined.contains("ALPHA") && r_tr.combined.contains("ALPHA"));
     let e_en = execute_agent_tool_with_ctx(&state, Some(sid), "edit_file", &json!({ "path": "proof.txt", "old_text": "BETA", "new_text": "GAMMA" }));
     assert!(e_en.combined.contains("Düzenlendi:"), "edit_file failed: {}", e_en.combined);
@@ -3717,7 +3882,7 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
     let m_add = execute_agent_tool(&state, "memory_add", &json!({ "content": "English tool migration verified", "category": "project", "importance": 4 }));
     assert!(!m_add.combined.starts_with("Hata") && !m_add.combined.starts_with("Error"), "memory_add failed: {}", m_add.combined);
     let m_srch_en = execute_agent_tool(&state, "memory_search", &json!({ "query": "migration verified" }));
-    let m_srch_tr = execute_agent_tool(&state, "hafiza_ara", &json!({ "sorgu": "migration verified" }));
+    let m_srch_tr = execute_agent_tool(&state, "memory_search", &json!({ "query": "migration verified" }));
     assert!(m_srch_en.combined.contains("migration verified"), "memory_search failed: {}", m_srch_en.combined);
     assert!(m_srch_tr.combined.contains("migration verified"), "hafiza_ara alias failed: {}", m_srch_tr.combined);
     let g_add = execute_agent_tool(&state, "memory_graph_add", &json!({ "subject": "Minus", "relation": "uses", "object": "EnglishTools" }));
@@ -3730,14 +3895,14 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
     // 3c. Todos (English action/status + Turkish alias list)
     let td_add = execute_agent_tool(&state, "manage_todos", &json!({ "action": "add", "title": "Ship English tools", "status": "in_progress" }));
     assert!(td_add.combined.contains("Ship English tools"), "manage_todos add failed: {}", td_add.combined);
-    let td_ls_tr = execute_agent_tool(&state, "todo_yonet", &json!({ "islem": "listele" }));
+    let td_ls_tr = execute_agent_tool(&state, "manage_todos", &json!({ "action": "list" }));
     assert!(td_ls_tr.combined.contains("Ship English tools"), "todo_yonet alias failed: {}", td_ls_tr.combined);
 
     // 3d. Notes & Skills (English params + Turkish alias readback)
     let n_wr = execute_agent_tool(&state, "note_write", &json!({ "file": "en_proof.md", "content": "Hello English Notes" }));
     assert!(!n_wr.combined.starts_with("Hata"), "note_write failed: {}", n_wr.combined);
     let n_rd_en = execute_agent_tool(&state, "note_read", &json!({ "file": "en_proof.md" }));
-    let n_rd_tr = execute_agent_tool(&state, "not_oku", &json!({ "dosya": "en_proof.md" }));
+    let n_rd_tr = execute_agent_tool(&state, "note_read", &json!({ "file": "en_proof.md" }));
     assert!(n_rd_en.combined.contains("Hello English Notes") && n_rd_tr.combined.contains("Hello English Notes"));
     let n_ls = execute_agent_tool(&state, "notes_list", &json!({}));
     assert!(n_ls.combined.contains("en_proof.md"));
@@ -3749,11 +3914,13 @@ async fn tool_english_migration_contract_and_dual_alias_proof() {
 
     // 3e. Universal dispatch across both English and legacy Turkish namespaces
     let u_en = dispatch_universal_tool(&state, "memory", "memory_status", &json!({})).await;
-    let u_tr = dispatch_universal_tool(&state, "hafiza", "hafiza_durum", &json!({})).await;
-    assert!(u_en.is_ok() && u_tr.is_ok(), "universal dispatch dual namespace failed");
+    assert!(u_en.is_ok(), "universal dispatch failed");
     let u_notes_en = dispatch_universal_tool(&state, "notes", "notes_list", &json!({})).await;
-    let u_notes_tr = dispatch_universal_tool(&state, "notlar", "not_listele", &json!({})).await;
-    assert!(u_notes_en.is_ok() && u_notes_tr.is_ok(), "universal dispatch notes failed");
+    assert!(u_notes_en.is_ok(), "universal dispatch notes failed");
+    for old in ["dosya_oku", "hafiza_ara", "todo_ekle", "mcp_cagir"] {
+        let r = execute_agent_tool(&state, old, &json!({ "path": "proof.txt", "query": "x" }));
+        assert!(r.is_error, "{old} artık tanınmamalı: {}", r.combined);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3956,6 +4123,7 @@ async fn strict_delete_keep_vs_delete_all_files_end_to_end() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn destructive_chat_and_sessions_full_api_audit() {
@@ -4170,6 +4338,17 @@ async fn destructive_chat_and_sessions_full_api_audit() {
         .lock()
         .unwrap()
         .insert(target_sid.clone(), active_job.clone());
+    let active_job_watcher = active_job.clone();
+    tokio::spawn(async move {
+        for _ in 0..100 {
+            if active_job_watcher.inner.lock().unwrap().cancelled {
+                active_job_watcher.inner.lock().unwrap().done = true;
+                active_job_watcher.notify.notify_waiters();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
     let todo_p = session_todos_path(&state, Some(&target_sid));
     fs::create_dir_all(todo_p.parent().unwrap()).unwrap();
     fs::write(&todo_p, b"[]").unwrap();
@@ -4272,6 +4451,7 @@ async fn destructive_chat_and_sessions_full_api_audit() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn destructive_compact_full_lifecycle_and_edge_cases() {
@@ -4517,6 +4697,7 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn real_kaggle_startup_notification_full_http_pipeline() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4611,7 +4792,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         pending_dir.join("model3d.json"),
         json!({
             "kimlik": "test/jarvis-model3d",
-            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_target}\medya\model3d"),
+            "hedef": dir.join("calismalar").join("sohbetler").join(&sid_target).join("medya").join("model3d").to_string_lossy(),
             "zaman": now_s - 300.0,
             "session_id": sid_target
         })
@@ -4622,7 +4803,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         pending_dir.join("gorsel.json"),
         json!({
             "kimlik": "test/jarvis-gorsel",
-            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_target}\medya\gorsel"),
+            "hedef": dir.join("calismalar").join("sohbetler").join(&sid_target).join("medya").join("gorsel").to_string_lossy(),
             "zaman": now_s - 250.0
         })
         .to_string(),
@@ -4633,7 +4814,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         pending_dir.join("muzik.json"),
         json!({
             "kimlik": "test/jarvis-muzik",
-            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_other}\medya\muzik"),
+            "hedef": dir.join("calismalar").join("sohbetler").join(&sid_other).join("medya").join("muzik").to_string_lossy(),
             "zaman": now_s - 120.0,
             "session_id": sid_other
         })
@@ -4645,7 +4826,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         pending_dir.join("iskelet.json"),
         json!({
             "kimlik": "test/jarvis-iskelet",
-            "hedef": format!(r"C:\Users\serve\Minus\calismalar\sohbetler\{sid_other}\medya\iskelet"),
+            "hedef": dir.join("calismalar").join("sohbetler").join(&sid_other).join("medya").join("iskelet").to_string_lossy(),
             "zaman": now_s - 26.0 * 3600.0,
             "session_id": sid_other
         })
@@ -5137,6 +5318,7 @@ async fn regression_p0_queue_delete_idor_and_p1_atomic_pop() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn regression_p2_truncate_clears_checkpoints_and_fork_preserves_calibration() {
     let (state, dir) = make_test_state("reg_trunc_fork");
@@ -5249,6 +5431,145 @@ async fn regression_p2_truncate_clears_checkpoints_and_fork_preserves_calibratio
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn regression_max_iterations_from_yaml_and_tool_free_wrapup() {
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let wrapup_had_no_tools = Arc::new(AtomicBool::new(false));
+    let wrapup_had_notice = Arc::new(AtomicBool::new(false));
+
+    let cc = call_count.clone();
+    let no_tools_c = wrapup_had_no_tools.clone();
+    let notice_c = wrapup_had_notice.clone();
+
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(payload): Json<Value>| {
+            let cc = cc.clone();
+            let no_tools_c = no_tools_c.clone();
+            let notice_c = notice_c.clone();
+            async move {
+                let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 9 {
+                    let sse = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"tc_{n}\",\"type\":\"function\",\"function\":{{\"name\":\"dosya_listele\",\"arguments\":\"{{\\\"path\\\":\\\".\\\"}}\"}}}}]}}}}]}}\n\n\
+data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+data: [DONE]\n\n"
+                    );
+                    return (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response();
+                }
+                let tools_empty = match payload.get("tools") {
+                    None => true,
+                    Some(Value::Array(a)) => a.is_empty(),
+                    _ => false,
+                };
+                no_tools_c.store(tools_empty, Ordering::SeqCst);
+                let has_sys_notice = payload
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .and_then(|a| a.last())
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.contains("Maksimum araç turu sınırına (9 tur) ulaşıldı"))
+                    .unwrap_or(false);
+                notice_c.store(has_sys_notice, Ordering::SeqCst);
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"9 tur tamamlandi, ozet yanit hazir.\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm).await;
+    });
+
+    let (base_state, dir) = make_test_state("reg_max_iter_wrapup");
+    let mut paths = base_state.paths.clone();
+    paths.strata_port = 1;
+    paths.llama_port = llm_port;
+    fs::write(
+        &paths.qwen_yaml,
+        "models:\n  demo:\n    max_tokens: 4096\n    provider_opts:\n      context_size: 32768\nagents:\n  jarvis:\n    model: demo\n    max_iterations: 9\n",
+    )
+    .unwrap();
+    assert_eq!(read_max_iterations_from_yaml(&paths.qwen_yaml), 9);
+
+    let state = Arc::new(AppState {
+        paths: paths.clone(),
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        agent_proc: Mutex::new(None),
+        llama_proc: Mutex::new(None),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    });
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Client::new();
+    let base = format!("http://{addr}");
+    let s: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = s["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/send"))
+        .json(&json!({ "content": "Cok adimli canli test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body_txt = resp.text().await.unwrap();
+
+    assert_eq!(call_count.load(Ordering::SeqCst), 10, "9 araç turu + 1 araçsız kapanış özet turu çalışmalı");
+    assert!(wrapup_had_no_tools.load(Ordering::SeqCst), "Kapanış özet turunda tools boş olmalı");
+    assert!(wrapup_had_notice.load(Ordering::SeqCst), "Kapanış özet turunda 9 tur sınırı bildirimi bulunmalı");
+    assert!(body_txt.contains("9 tur tamamlandi, ozet yanit hazir."), "SSE akışında kapanış özeti gelmeli: {body_txt}");
+    assert!(!body_txt.contains("\"type\":\"error\""), "Hata olayı üretilmemeli: {body_txt}");
+
+    let hist: Value = client
+        .get(format!("{base}/api/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hist_str = hist.to_string();
+    assert!(hist_str.contains("9 tur tamamlandi, ozet yanit hazir."), "Kapanış özeti session DB'ye kaydedilmeli");
+
+    server.abort();
+    llm_srv.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
 
 #[tokio::test]
 async fn regression_p0_retention_skips_active_stream_and_cleans_metrics_and_queue() {
@@ -5346,6 +5667,7 @@ async fn regression_p0_retention_skips_active_stream_and_cleans_metrics_and_queu
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 
 #[tokio::test]
@@ -5542,6 +5864,7 @@ async fn regression_m19_file_history_sandbox_and_fs_guards() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn regression_audit_7layer_mcp_svg_csrf_diff_upload_and_tree() {
     let (state, dir) = make_test_state("reg_audit_7layer");
@@ -5586,19 +5909,19 @@ async fn regression_audit_7layer_mcp_svg_csrf_diff_upload_and_tree() {
     );
 
     // 3. HTTP sunucusu ile SVG CSP, Sec-Fetch-Site CSRF, diff sınırı ve Türkçe upload testi
+    let _dir_guard = TestDirGuard(dir.clone());
     let svg_file = state.paths.root.join("poc.svg");
     fs::write(&svg_file, "<svg><script>alert(1)</script></svg>").unwrap();
-    let outside_file = std::env::temp_dir().join(format!("minus_outside_diff_{}.txt", now_ms()));
+    let outside_seq = TEST_DIR_SEQ.fetch_add(1, TestAtomicOrdering::Relaxed);
+    let outside_dir = std::env::temp_dir().join(format!("minus_outside_diff_{}_{}", std::process::id(), outside_seq));
+    fs::create_dir_all(&outside_dir).unwrap();
+    let _outside_guard = TestDirGuard(outside_dir.clone());
+    let outside_file = outside_dir.join("outside.txt");
     fs::write(&outside_file, "disarida gizli dosya").unwrap();
 
-    let app = build_api_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let _server = TestServer::start(build_api_router(state.clone())).await;
     let client = Client::new();
-    let base = format!("http://{addr}");
+    let base = _server.base_url();
 
     // 3a. P1-4: /api/local-image ve /api/local-media SVG için sandbox CSP döndürmeli
     for ep in ["/api/local-image", "/api/local-media"] {
@@ -5639,25 +5962,24 @@ async fn regression_audit_7layer_mcp_svg_csrf_diff_upload_and_tree() {
         .unwrap();
     assert_eq!(diff_out.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // 3d. P1-7: /api/upload-drop Türkçe karakterleri translitere etmeli ve jarvis_temp_dir kullanmalı
+    // 3d. P1-7: /api/upload-drop Türkçe karakterleri translitere etmeli ve paralel testlerle çakışmayan benzersiz ad kullanmalı
+    let up_seq = TEST_DIR_SEQ.fetch_add(1, TestAtomicOrdering::Relaxed);
+    let up_name = format!("Şubat_Çığ_Raporü_{}_{}.txt", std::process::id(), up_seq);
+    let expected_name = format!("Subat_Cig_Raporu_{}_{}.txt", std::process::id(), up_seq);
     let up: Value = client
         .post(format!("{base}/api/upload-drop"))
-        .json(&json!({ "filename": "Şubat_Çığ_Raporü.txt", "content_base64": "TWVyaGFiYQ==" }))
+        .json(&json!({ "filename": up_name, "content_base64": "TWVyaGFiYQ==" }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(up["ok"], json!(true));
-    assert_eq!(up["filename"], json!("Subat_Cig_Raporu.txt"));
     if let Some(p) = up["path"].as_str() {
         let _ = fs::remove_file(p);
     }
-
-    server.abort();
-    let _ = fs::remove_file(&outside_file);
-    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(up["ok"], json!(true));
+    assert_eq!(up["filename"], json!(expected_name));
 }
 
 
@@ -5736,6 +6058,7 @@ async fn regression_m20_code_intel_git_and_symbols_guards() {
 }
 
 
+
 #[tokio::test]
 async fn regression_m21_kaggle_validation_atomic_json_and_unity_bad_request() {
     // P0-1: kimlik CLI flag injection & invalid slug checks
@@ -5792,6 +6115,7 @@ async fn regression_m21_kaggle_validation_atomic_json_and_unity_bad_request() {
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 
 #[tokio::test]
@@ -5880,4 +6204,581 @@ async fn regression_m22_eval_compare_battle_and_auth() {
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p1_security_regressions_paket_22_to_27() {
+    let (state, dir) = make_test_state("p1_sec_reg");
+    let _dir_guard = TestDirGuard(dir.clone());
+    let outside = env::temp_dir().join(format!("minus_p1_outside_{}", std::process::id()));
+    let _outside_guard = TestDirGuard(outside.clone());
+    let _ = fs::create_dir_all(&outside);
+    fs::write(outside.join("secret.png"), b"png").unwrap();
+    fs::write(dir.join("data.json"), b"{}").unwrap();
+    fs::write(dir.join(".env"), b"SECRET=123").unwrap();
+
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. /api/models/configure: bounds & outside-root path rejected with 400
+    let r_bad_num = client
+        .post(format!("{base}/api/models/configure"))
+        .json(&json!({ "id": "m1", "ctx-size": 16 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_num.status(), StatusCode::BAD_REQUEST);
+
+    let r_bad_path = client
+        .post(format!("{base}/api/models/configure"))
+        .json(&json!({ "id": "m1", "path": outside.join("secret.png").to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_path.status(), StatusCode::BAD_REQUEST);
+
+    // 2. /api/shell: cwd outside root rejected with 403
+    let r_cwd = client
+        .post(format!("{base}/api/shell"))
+        .json(&json!({ "command": "echo hi", "cwd": outside.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cwd.status(), StatusCode::FORBIDDEN);
+
+    // 3. /api/memory/prune: max_age_days=0 without dry_run rejected with 400
+    let r_prune = client
+        .post(format!("{base}/api/memory/prune"))
+        .json(&json!({ "max_age_days": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_prune.status(), StatusCode::BAD_REQUEST);
+
+    // 4. /api/memory: >16k chars rejected with 400
+    let r_mem_big = client
+        .post(format!("{base}/api/memory"))
+        .json(&json!({ "content": "a".repeat(17_000) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mem_big.status(), StatusCode::BAD_REQUEST);
+
+    // 5. /api/local-image & /api/local-media: outside root & .json rejected with 403
+    let r_img_out = client
+        .get(format!("{base}/api/local-image"))
+        .query(&[("path", outside.join("secret.png").to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_img_out.status(), StatusCode::FORBIDDEN);
+
+    let r_media_json = client
+        .get(format!("{base}/api/local-media"))
+        .query(&[("path", "data.json")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_media_json.status(), StatusCode::FORBIDDEN);
+
+    // 5b. /api/file: tablo kartı çalışma alanındaki CSV'yi mutlak yolla okur; dışarısı 400, gizli dosyalar 403
+    let table = state.paths.root.join("tablo.csv");
+    std::fs::write(&table, "a;b\n1;2\n").unwrap();
+    std::fs::write(state.paths.root.join("auth.json"), "{}").unwrap();
+    std::fs::write(outside.join("disari.csv"), "x").unwrap();
+    for (path, want) in [
+        (table.to_string_lossy().into_owned(), StatusCode::OK),
+        ("tablo.csv".to_string(), StatusCode::OK),
+        ("auth.json".to_string(), StatusCode::FORBIDDEN),
+        (state.paths.root.join("auth.json").to_string_lossy().into_owned(), StatusCode::FORBIDDEN),
+        (outside.join("disari.csv").to_string_lossy().into_owned(), StatusCode::BAD_REQUEST),
+    ] {
+        let r = client.get(format!("{base}/api/file")).query(&[("path", &path)]).send().await.unwrap();
+        assert_eq!(r.status(), want, "{path}");
+        if want == StatusCode::OK {
+            assert_eq!(r.json::<Value>().await.unwrap()["content"], json!("a;b\n1;2\n"));
+        }
+    }
+
+    // 6. /api/workspace/symbol-body: .env & outside root rejected with 403
+    let r_sym_env = client
+        .get(format!("{base}/api/workspace/symbol-body"))
+        .query(&[("path", ".env")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sym_env.status(), StatusCode::FORBIDDEN);
+
+    // 7. /api/project/git: outside root rejected
+    let r_git_out: Value = client
+        .post(format!("{base}/api/project/git"))
+        .json(&json!({ "path": outside.to_string_lossy(), "op": "status" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_git_out["ok"], json!(false));
+
+    // 8. /api/audio/tts >32k chars & /api/audio/stt without allow_cloud_stt
+    let r_tts_big: Value = client
+        .post(format!("{base}/api/audio/tts"))
+        .json(&json!({ "input": "x".repeat(33_000) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_tts_big["ok"], json!(false));
+
+    // 9. /api/research/run >2000 chars rejected
+    let r_res_big: Value = client
+        .post(format!("{base}/api/research/run"))
+        .json(&json!({ "query": "q".repeat(2001) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_res_big["ok"], json!(false));
+
+    // 10. unity write tool without approval rejected
+    let unity_err = tools_dispatch::dispatch_universal_tool(
+        &state,
+        "unity",
+        "create_gameobject",
+        &json!({ "name": "Cube", "_internal": 1 }),
+    )
+    .await
+    .expect_err("unity write tool must require approval");
+    assert!(unity_err.contains("ONAY GEREKLİ"));
+
+    // 11. /api/capabilities rejects non-loopback Host (DNS rebinding)
+    let r_cap_evil = client
+        .get(format!("{base}/api/capabilities"))
+        .header("host", "evil.attacker.invalid:8765")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cap_evil.status(), StatusCode::FORBIDDEN);
+
+    // 12. browser_control local file rewrite confines to workspace root
+    let outside_pdf = outside.join("leak.pdf");
+    std::fs::write(&outside_pdf, b"%PDF-1.4").unwrap();
+    let bc_res = agent_tools_exec::execute_agent_tool_with_ctx(
+        &state,
+        None,
+        "browser_control",
+        &json!({ "tool": "navigate", "args": { "url": outside_pdf.to_string_lossy() } }),
+    );
+    assert!(bc_res.combined.contains("Güvenlik engeli"), "got: {:?}", bc_res);
+
+    // 13. /api/models/ini (sections) & /api/models/configure reject INI newline/bracket injection
+    let r_ini_inj = client
+        .post(format!("{base}/api/models/ini"))
+        .json(&json!({ "sections": { "good\n[evil]": { "k": "v" } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ini_inj.status(), StatusCode::BAD_REQUEST);
+
+    let r_cfg_inj = client
+        .post(format!("{base}/api/models/configure"))
+        .json(&json!({ "id": "bad[sec]\n", "activate": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cfg_inj.status(), StatusCode::BAD_REQUEST);
+
+    server.abort();
+}
+
+pub(super) fn bg_job_test_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(windows)]
+#[test]
+fn destructive_nested_job_object_isolation_bg_close_and_kill_never_kills_global_job() {
+    let _serial = bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (state, dir) = make_test_state("destructive_job_iso");
+    let _dir_guard = TestDirGuard(dir.clone());
+    bg_jobs::kill_all_bg_jobs();
+
+    // 4 dalga boyunca eşzamanlı:
+    // - 2 adet GLOBAL_JOB PowerShell aracı (350ms uyuyup UTF-8 marker basar)
+    // - 1 adet kısa ömürlü arka plan işi (bitince view_background_job ile PerJobHandle düşer -> CloseHandle)
+    // - 1 adet uzun ömürlü arka plan işi (stop_background_job ile TerminateJobObject çağrılır)
+    // Eğer iç içe Job Object sırası ters olsaydı PerJobHandle kapanışı/sonlandırması GLOBAL_JOB süreçlerini exit 0 ile öldürürdü.
+    for wave in 0..4 {
+        let marker = format!("GLOBAL_JOB_SURVIVED_WAVE_{wave}_ĞÜŞÖÇİ");
+        let st1 = state.clone();
+        let st2 = state.clone();
+        let m1 = marker.clone();
+        let m2 = marker.clone();
+
+        let t1 = std::thread::spawn(move || {
+            execute_agent_tool(
+                &st1,
+                "powershell",
+                &json!({ "command": format!("Start-Sleep -Milliseconds 350; Write-Output '{m1}'") }),
+            )
+        });
+        let t2 = std::thread::spawn(move || {
+            execute_agent_tool(
+                &st2,
+                "powershell",
+                &json!({ "command": format!("Start-Sleep -Milliseconds 420; Write-Output '{m2}'") }),
+            )
+        });
+
+        let short_raw = execute_agent_tool(
+            &state,
+            "run_background_job",
+            &json!({ "command": format!("Write-Output 'BG_SHORT_{wave}'") }),
+        );
+        let short_v: Value = serde_json::from_str(&short_raw.combined).expect("short bg json");
+        assert_eq!(short_v["ok"], json!(true), "wave {wave} short bg spawn failed: {short_v}");
+        let short_id = short_v["job_id"].as_str().unwrap().to_string();
+
+        let long_raw = execute_agent_tool(
+            &state,
+            "run_background_job",
+            &json!({ "command": "Start-Sleep -Seconds 30" }),
+        );
+        let long_v: Value = serde_json::from_str(&long_raw.combined).expect("long bg json");
+        assert_eq!(long_v["ok"], json!(true), "wave {wave} long bg spawn failed: {long_v}");
+        let long_id = long_v["job_id"].as_str().unwrap().to_string();
+
+        // Kısa işi tamamlanana kadar sorgula (PerJobHandle drop -> CloseHandle)
+        let mut short_done = false;
+        for _ in 0..60 {
+            let v_raw = execute_agent_tool(&state, "view_background_job", &json!({ "job_id": short_id }));
+            let vv: Value = serde_json::from_str(&v_raw.combined).unwrap_or_default();
+            if vv["status"] != json!("running") {
+                short_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(short_done, "wave {wave} short bg job zamanında bitmeli");
+
+        // Uzun işi TerminateJobObject ile zorla öldür
+        let stop_raw = execute_agent_tool(&state, "stop_background_job", &json!({ "job_id": long_id }));
+        let stop_v: Value = serde_json::from_str(&stop_raw.combined).expect("stop bg json");
+        assert_eq!(stop_v["ok"], json!(true), "wave {wave} stop bg failed: {stop_v}");
+
+        let r1 = t1.join().expect("t1 panic");
+        let r2 = t2.join().expect("t2 panic");
+        assert!(
+            !r1.is_error && r1.exit_code == Some(0) && r1.stdout.contains(&marker),
+            "wave {wave} GLOBAL_JOB t1 PerJobHandle tarafından öldürüldü/bozuldu: {:?}",
+            r1
+        );
+        assert!(
+            !r2.is_error && r2.exit_code == Some(0) && r2.stdout.contains(&marker),
+            "wave {wave} GLOBAL_JOB t2 PerJobHandle tarafından öldürüldü/bozuldu: {:?}",
+            r2
+        );
+    }
+
+    bg_jobs::kill_all_bg_jobs();
+}
+
+#[cfg(windows)]
+#[test]
+fn destructive_bg_slot_guard_reaps_finished_jobs_beyond_max_concurrency() {
+    let _serial = bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (state, dir) = make_test_state("destructive_bg_reap");
+    let _dir_guard = TestDirGuard(dir.clone());
+    bg_jobs::kill_all_bg_jobs();
+
+    // 1. Hiç view_background_job / list_background_jobs çağırmadan (sid = None) 8 kısa iş başlat.
+    for i in 0..8 {
+        let raw = execute_agent_tool(
+            &state,
+            "run_background_job",
+            &json!({ "command": format!("Write-Output 'REAP_OK_{i}'") }),
+        );
+        let v: Value = serde_json::from_str(&raw.combined).expect("bg json");
+        assert_eq!(v["ok"], json!(true), "ilk 8 işten #{i} başarısız: {v}");
+    }
+
+    // 2. İlk 8 kısa işin OS düzeyinde çıkış yapmasını bekle (ama view/list ASLA çağırma!).
+    // Ardından 9. ve 10. işleri başlat -> reap_finished_bg_jobs() slotları otomatik geri kazanmalı.
+    let mut extra_ok = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while extra_ok < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        let raw = execute_agent_tool(
+            &state,
+            "run_background_job",
+            &json!({ "command": format!("Write-Output 'EXTRA_{extra_ok}'") }),
+        );
+        let v: Value = serde_json::from_str(&raw.combined).expect("extra bg json");
+        if v["ok"] == json!(true) {
+            extra_ok += 1;
+        }
+    }
+    assert_eq!(
+        extra_ok, 2,
+        "Biten arka plan işleri view/list çağrılmadan da otomatik süpürülüp 9. ve 10. işlere slot açmalı"
+    );
+
+    // 3. Gerçekten çalışan 8 uzun iş varken 9. iş eşzamanlılık sınırı ile reddedilmeli.
+    bg_jobs::kill_all_bg_jobs();
+    for i in 0..8 {
+        let raw = execute_agent_tool(
+            &state,
+            "run_background_job",
+            &json!({ "command": "Start-Sleep -Seconds 30" }),
+        );
+        let v: Value = serde_json::from_str(&raw.combined).expect("long bg json");
+        assert_eq!(v["ok"], json!(true), "uzun iş #{i} başlatılmalı: {v}");
+    }
+    let ninth_raw = execute_agent_tool(
+        &state,
+        "run_background_job",
+        &json!({ "command": "Write-Output 'SHOULD_BLOCK'" }),
+    );
+    let ninth_v: Value = serde_json::from_str(&ninth_raw.combined).expect("ninth bg json");
+    assert_eq!(
+        ninth_v["ok"],
+        json!(false),
+        "8 canlı iş varken 9. iş reddedilmeli: {ninth_v}"
+    );
+    assert!(
+        ninth_v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Eşzamanlı arka plan işi sınırına"),
+        "Beklenen sınır hatası yerine: {ninth_v}"
+    );
+
+    // 4. Temizlik sonrası yeni iş anında başlatılabilmeli.
+    bg_jobs::kill_all_bg_jobs();
+    let after_raw = execute_agent_tool(
+        &state,
+        "run_background_job",
+        &json!({ "command": "Write-Output 'AFTER_CLEANUP_OK'" }),
+    );
+    let after_v: Value = serde_json::from_str(&after_raw.combined).expect("after bg json");
+    assert_eq!(after_v["ok"], json!(true), "Temizlik sonrası yeni iş açılmalı: {after_v}");
+    bg_jobs::kill_all_bg_jobs();
+}
+
+#[tokio::test]
+async fn live_http_goal_persistence_api_and_compaction_survival() {
+    let (state, _dir) = make_test_state("goal_persist_e2e");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    // 1. Gerçek HTTP ile oturum oluştur
+    let created: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().expect("session id").to_string();
+
+    // 2. İlk kullanıcı mesajından hedef + negatif kısıt kilidi kaydet
+    let lock = sessions::upsert_session_goal_for_turn(
+        &state.paths.session_db,
+        &sid,
+        "Ödeme servisini yeniden yaz. Eski fatura tablosuna dokunma! Canlı verileri asla silme.",
+    )
+    .expect("goal lock created");
+    assert!(lock.goal_summary.contains("Ödeme servisini yeniden yaz"));
+    assert!(lock.constraints.iter().any(|c| c.contains("dokunma")));
+    assert!(lock.constraints.iter().any(|c| c.contains("silme")));
+
+    // 3. GET /api/sessions/{id} ve GET /api/sessions yanıtlarında görünür olduğunu doğrula
+    let got: Value = client
+        .get(format!("{base}/api/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        got["session"]["goal_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ödeme servisini yeniden yaz")
+    );
+    let got_c = got["session"]["constraints"].as_array().expect("constraints array");
+    assert!(got_c.len() >= 2);
+
+    let list: Value = client
+        .get(format!("{base}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_str() == Some(sid.as_str()))
+        .expect("session in list");
+    assert!(
+        found["goal_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ödeme servisini yeniden yaz")
+    );
+
+    // 4. Uzun oturumu DB compaction ile sıkıştır ve [ANA HEDEF VE KISITLAR — SİLİNEMEZ] bloğunun korunduğunu kanıtla
+    with_db_write(&state.paths.session_db, |conn| {
+        for pos in 1..=10 {
+            let role = if pos % 2 == 1 { "user" } else { "assistant" };
+            let msg = json!({ "role": role, "content": format!("Mesaj #{pos} detayları") });
+            conn.execute(
+                "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, model) VALUES (?1, ?2, 'message', 'qwen4', ?3, 'test')",
+                params![sid, pos, msg.to_string()],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let compacted = memory_api::persist_compacted_summary_to_db(
+        &state.paths.session_db,
+        &sid,
+        "qwen4",
+        "test",
+        2,
+        "Kısa özet: ödeme taslağı hazırlandı.",
+    )
+    .expect("compaction ok");
+    assert!(compacted > 0);
+
+    let after: Value = client
+        .get(format!("{base}/api/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let summary_kept = after["messages"].as_array().unwrap().iter().any(|m| {
+        let txt = m["message"]["content"].as_str().unwrap_or("");
+        txt.contains(minus_agent::context::GOAL_LOCK_HEADER)
+            && txt.contains("Ödeme servisini yeniden yaz")
+            && txt.contains("dokunma")
+    });
+    assert!(summary_kept, "Compaction sonrası kilitli hedef özette korunmalı!");
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_http_checkpoint_resume_lifecycle() {
+    let (state, _dir) = make_test_state("ckpt_resume_e2e");
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    let created: Value = client
+        .post(format!("{base}/api/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap().to_string();
+
+    // 1. Kesintili checkpoint kaydet
+    let store = GenerationRunStore::new(&state.paths.data_dir);
+    store
+        .save_checkpoint(
+            "run_live_1",
+            &sid,
+            2,
+            "interrupted",
+            &json!({
+                "goal_summary": "Ödeme modülünü tamamla",
+                "completed_rounds": 2,
+                "last_tool": "write_file",
+                "mutated_paths": ["src/pay.rs"]
+            }),
+        )
+        .unwrap();
+
+    // 2. GET /api/sessions/{id}/checkpoint üzerinden görünür olmalı
+    let got: Value = client
+        .get(format!("{base}/api/sessions/{sid}/checkpoint"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["checkpoint"]["status"], json!("interrupted"));
+
+    // 3. POST /api/sessions/{id}/resume devam istemini üretip checkpoint'i 'resumed' yapmalı
+    let resumed: Value = client
+        .post(format!("{base}/api/sessions/{sid}/resume"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed["ok"], json!(true));
+    assert!(
+        resumed["resume_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[KESİNTİDEN DEVAM — KALINAN DURUM]")
+    );
+    assert!(
+        resumed["resume_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ödeme modülünü tamamla")
+    );
+
+    // 4. Aynı checkpoint tekrar resume edilmek istenirse 400 dönmeli (sonsuz tekrar koruması)
+    let second = client
+        .post(format!("{base}/api/sessions/{sid}/resume"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::BAD_REQUEST);
+
+    server.abort();
 }

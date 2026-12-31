@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { Cpu, RefreshCw, Download, ChevronDown, ChevronUp, X, Trash2 } from "lucide-react";
 import { api } from "../../api.js";
+import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
 
 const STATUS_STYLE = {
   COMPLETE: "bg-[var(--success-soft)] text-[var(--success-text)] border-[var(--success-border)]",
@@ -30,28 +32,43 @@ export default function KaggleJobsWidget({ toast }) {
   const [checking, setChecking] = useState(false);
   const [resumingKind, setResumingKind] = useState(null);
   const [clearing, setClearing] = useState(false);
+  const [confirmKind, setConfirmKind] = useState(null);
+  const fetchAbortRef = useRef(null);
+  const mountedRef = useRef(true);
 
   const fetchPending = async (live = false) => {
     if (live) setChecking(true);
+    fetchAbortRef.current?.abort();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fetchAbortRef.current = ctrl;
     try {
-      const d = await api(`/api/kaggle/pending${live ? "?live=1" : ""}`);
-      if (d?.ok && Array.isArray(d.jobs)) {
+      const d = await api(
+        `/api/kaggle/pending${live ? "?live=1" : ""}`,
+        ctrl ? { signal: ctrl.signal } : {}
+      );
+      if (mountedRef.current && d?.ok && Array.isArray(d.jobs)) {
         setJobs(d.jobs);
       }
     } catch {
       /* sessiz */
     } finally {
-      if (live) setChecking(false);
+      if (fetchAbortRef.current === ctrl) fetchAbortRef.current = null;
+      if (live && mountedRef.current) setChecking(false);
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     fetchPending(false);
     const id = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       fetchPending(false);
     }, 20000);
-    return () => clearInterval(id);
+    return () => {
+      mountedRef.current = false;
+      clearInterval(id);
+      fetchAbortRef.current?.abort();
+    };
   }, []);
 
   if (!jobs.length) return null;
@@ -113,7 +130,7 @@ export default function KaggleJobsWidget({ toast }) {
   return (
     <div className="border-t border-[var(--border)] px-2.5 py-2 shrink-0">
       <div className="rounded-xl bg-[var(--bg-canvas)]/60 border border-[var(--border-subtle)] overflow-hidden">
-        <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5">
+        <div className="flex items-center justify-between gap-1.5 px-2 py-1.5">
           <button
             type="button"
             onClick={() => {
@@ -121,7 +138,7 @@ export default function KaggleJobsWidget({ toast }) {
               setOpen(next);
               if (next) fetchPending(true);
             }}
-            className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left px-1.5 py-1 rounded-lg hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             <Cpu className={`w-3.5 h-3.5 shrink-0 ${readyCount > 0 ? "text-[var(--success-text)]" : "text-[var(--accent-text)]"}`} />
             <span className="text-[11.5px] font-medium text-[var(--text-primary)] truncate">
@@ -169,15 +186,24 @@ export default function KaggleJobsWidget({ toast }) {
           </div>
         </div>
 
-        {open && (
-          <div className="px-2 pb-2 pt-1 space-y-1 max-h-48 overflow-y-auto border-t border-[var(--border-subtle)]">
+        <AnimatePresence initial={false}>
+          {open && (
+            <motion.div
+              key="kaggle-jobs-list"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+              className="overflow-hidden"
+            >
+              <div className="px-2 pb-2 pt-1.5 space-y-1 max-h-48 overflow-y-auto border-t border-[var(--border-subtle)]">
             {jobs.map((j) => {
               const stClass = STATUS_STYLE[j.status] || STATUS_STYLE.PENDING;
               const busy = resumingKind === j.kind;
               return (
                 <div
                   key={j.kind}
-                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-[var(--bg-surface)]/70 border border-[var(--border-subtle)] text-[11px]"
+                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-[var(--bg-surface)]/70 border border-[var(--border-subtle)] hover:border-[var(--border)] hover:bg-[var(--bg-elevated)]/80 transition-colors text-[11px]"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-[var(--text-primary)] truncate">
@@ -201,18 +227,34 @@ export default function KaggleJobsWidget({ toast }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleDismiss(j.kind)}
+                    onClick={() => {
+                      if (confirmKind === j.kind) {
+                        setConfirmKind(null);
+                        handleDismiss(j.kind);
+                      } else {
+                        setConfirmKind(j.kind);
+                      }
+                    }}
+                    onBlur={() => {
+                      if (confirmKind === j.kind) setConfirmKind(null);
+                    }}
                     disabled={busy || clearing}
-                    className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--bg-hover)] transition cursor-pointer shrink-0"
-                    title="Listeden kaldır"
+                    className={`p-1 rounded-md transition cursor-pointer shrink-0 ${
+                      confirmKind === j.kind
+                        ? "bg-[var(--danger-soft)] text-[var(--danger-text)] px-1.5 text-[9.5px] font-semibold"
+                        : "text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                    title={confirmKind === j.kind ? "Kaldırmak için tekrar tıkla" : "Listeden kaldır"}
                   >
-                    <X className="w-3 h-3" />
+                    {confirmKind === j.kind ? "Sil?" : <X className="w-3 h-3" />}
                   </button>
                 </div>
               );
             })}
-          </div>
-        )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </div>
   );

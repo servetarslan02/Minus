@@ -24,18 +24,18 @@ mod tests {
             "system": "Sen Jarvis'sin.",
             "max_tokens": 1024,
             "messages": [{ "role": "user", "content": "Merhaba" }],
-            "tools": [{ "name": "dosya_oku", "description": "oku", "input_schema": { "type": "object" } }]
+            "tools": [{ "name": "read_file", "description": "oku", "input_schema": { "type": "object" } }]
         });
         let oai = anthropic_to_openai_request(&req, "fallback");
         assert_eq!(oai["messages"][0]["role"], json!("system"));
-        assert_eq!(oai["tools"][0]["function"]["name"], json!("dosya_oku"));
+        assert_eq!(oai["tools"][0]["function"]["name"], json!("read_file"));
 
         let fake_oai_resp = json!({
             "choices": [{
                 "message": {
                     "reasoning_content": "düşünüyorum",
                     "content": "Tamam",
-                    "tool_calls": [{ "id": "c1", "function": { "name": "dosya_oku", "arguments": "{'path': 'a.rs',}" } }]
+                    "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{'path': 'a.rs',}" } }]
                 }
             }],
             "usage": { "prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": { "cached_tokens": 85 } }
@@ -52,7 +52,7 @@ mod tests {
             "model": "qwen4",
             "instructions": "Kod yaz",
             "input": [{ "type": "message", "role": "user", "content": "Cargo.toml oku" }],
-            "tools": [{ "type": "function", "name": "dosya_oku", "parameters": { "type": "object" } }]
+            "tools": [{ "type": "function", "name": "read_file", "parameters": { "type": "object" } }]
         });
         let chat = responses_to_chat_request(&req, "qwen4");
         assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
@@ -62,7 +62,7 @@ mod tests {
                 "message": {
                     "reasoning_content": "plan",
                     "content": "Okudum.",
-                    "tool_calls": [{ "id": "fc1", "function": { "name": "dosya_oku", "arguments": "{\"path\":\"Cargo.toml\",}" } }]
+                    "tool_calls": [{ "id": "fc1", "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\",}" } }]
                 }
             }],
             "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
@@ -166,9 +166,8 @@ mod tests {
         assert_eq!(cmsgs[1]["content"], json!("icerik A"));
         assert_eq!(chat["temperature"], json!(0.2));
 
-        // P1-3: launcher satır sonu enjeksiyonu temizlenmeli ve port 0 reddedilmeli
-        let prof = build_agent_launch_profile("codex", 8765, "qwen4\nRemove-Item C:\\", false).unwrap();
-        assert!(!prof.powershell_command.contains('\n'));
+        // P0-8: launcher satır sonu / komut enjeksiyonu ve port 0 reddedilmeli
+        assert!(build_agent_launch_profile("codex", 8765, "qwen4\nRemove-Item C:\\", false).is_err());
         assert!(build_agent_launch_profile("codex", 0, "qwen4", false).is_err());
 
         // P2-1: Anthropic tool_choice, is_error ve SSRF image URL filtresi

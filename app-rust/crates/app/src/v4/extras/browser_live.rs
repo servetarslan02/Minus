@@ -163,13 +163,17 @@ pub async fn api_browser_live_start(State(state): State<Arc<AppState>>) -> Json<
 }
 
 pub async fn api_browser_live_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let stopped = state.supervisor.stop_child("cdp-browser");
+    let sup = state.supervisor.clone();
+    let (stopped, running) = tokio::task::spawn_blocking(move || {
+        let s = sup.stop_child("cdp-browser");
+        let r = port_open(LIVE_CDP_PORT);
+        (s, r)
+    })
+    .await
+    .unwrap_or((false, false));
     if let Ok(mut vp) = last_browser_viewport_store().lock() {
         *vp = (0, 0);
     }
-    let running = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-        .await
-        .unwrap_or(false);
     Json(json!({ "ok": true, "running": running, "stopped": stopped }))
 }
 
@@ -253,7 +257,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
                     _ => format!("https://duckduckgo.com/?q={enc}"),
                 }
             };
-            if let Err(e) = is_safe_browser_navigation_url(&target) {
+            if let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&target, false).await {
                 return Json(json!({ "ok": false, "error": e }));
             }
             record_live_browser_action("native:navigate", &json!({ "url": target }));
@@ -264,17 +268,58 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
         "forward" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserForward),
         "reload" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserReload),
         "find" => {
+            let (active_id, tabs) = crate::window::native_browser_tabs_json();
+            let active_url = tabs
+                .iter()
+                .find(|t| t["id"].as_u64() == Some(active_id as u64))
+                .and_then(|t| t["url"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let expected_origin = reqwest::Url::parse(&active_url)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .map(|u| u.origin().ascii_serialization());
             let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
             let q_js = serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into());
             let js = format!("if({q_js}) window.find({q_js}, false, false, true);");
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval(js))
+            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
+                tab_id: (active_id != 0).then_some(active_id),
+                expected_origin,
+                script: js,
+            })
         }
         "zoom" => {
+            let (active_id, tabs) = crate::window::native_browser_tabs_json();
+            let active_url = tabs
+                .iter()
+                .find(|t| t["id"].as_u64() == Some(active_id as u64))
+                .and_then(|t| t["url"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let expected_origin = reqwest::Url::parse(&active_url)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .map(|u| u.origin().ascii_serialization());
             let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(100).clamp(50, 200);
             let js = format!("document.documentElement.style.zoom = '{pct}%';");
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval(js))
+            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
+                tab_id: (active_id != 0).then_some(active_id),
+                expected_origin,
+                script: js,
+            })
         }
         "reader_mode" => {
+            let (active_id, tabs) = crate::window::native_browser_tabs_json();
+            let active_url = tabs
+                .iter()
+                .find(|t| t["id"].as_u64() == Some(active_id as u64))
+                .and_then(|t| t["url"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let expected_origin = reqwest::Url::parse(&active_url)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .map(|u| u.origin().ascii_serialization());
             let js = r#"(() => {
               const id = '__jarvis-reader-overlay';
               const ex = document.getElementById(id);
@@ -300,7 +345,11 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
               ov.appendChild(inner);
               document.body.appendChild(ov);
             })();"#;
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval(js.to_string()))
+            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
+                tab_id: (active_id != 0).then_some(active_id),
+                expected_origin,
+                script: js.to_string(),
+            })
         }
         "new_tab" => {
             let url = body
@@ -310,7 +359,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(crate::window::DEFAULT_HOME_URL)
                 .to_string();
-            if let Err(e) = is_safe_browser_navigation_url(&url) {
+            if let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&url, false).await {
                 return Json(json!({ "ok": false, "error": e }));
             }
             crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url))
@@ -457,32 +506,63 @@ async fn resolve_and_validate_parallel_fetch_url_with_mode(
     Ok(Some((clean, resolved)))
 }
 
+pub const MAX_PARALLEL_FETCH_URLS: usize = 5;
+
+fn shared_no_redirect_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(12))
+                .build()
+                .map_err(|e| format!("HTTP istemcisi hatası: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
 /// Görsel tarayıcı sekmesini bozmadan en fazla 5 URL'yi DNS-pinning + hop-by-hop yönlendirme doğrulamasıyla paralel çekip temiz Markdown özeti döner.
-pub async fn parallel_fetch_pages(_http: &reqwest::Client, urls: &[String]) -> Vec<Value> {
+pub async fn parallel_fetch_pages(urls: &[String]) -> Vec<Value> {
     let mut join = tokio::task::JoinSet::new();
-    for raw in urls.iter().take(5) {
+    for raw in urls.iter().take(MAX_PARALLEL_FETCH_URLS) {
         let u = raw.trim().to_string();
         join.spawn(async move {
             let mut current = u.clone();
             let mut final_resp = None;
+            let mut cached_pinned: Option<(String, Vec<std::net::SocketAddr>, reqwest::Client)> = None;
             for _ in 0..=3 {
                 let pinned = match resolve_and_validate_parallel_fetch_url(&current).await {
                     Ok(p) => p,
                     Err(err) => return json!({ "url": u, "ok": false, "error": err }),
                 };
-                let mut builder = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(12));
-                if let Some((ref host, ref addrs)) = pinned
-                    && !addrs.is_empty()
-                {
-                    builder = builder.resolve_to_addrs(host, addrs);
-                }
-                let client = match builder.build() {
-                    Ok(c) => c,
-                    Err(e) => return json!({ "url": u, "ok": false, "error": format!("HTTP istemcisi hatası: {e}") }),
+                let client_ref: &reqwest::Client = if let Some((host, addrs)) = pinned {
+                    let reused = cached_pinned.take().filter(|(ch, ca, _)| ch == &host && ca == &addrs);
+                    let entry = if let Some(entry) = reused {
+                        entry
+                    } else {
+                        let mut builder = reqwest::Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .timeout(Duration::from_secs(12));
+                        if !addrs.is_empty() {
+                            builder = builder.resolve_to_addrs(&host, &addrs);
+                        }
+                        let built = match builder.build() {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return json!({ "url": u, "ok": false, "error": format!("HTTP istemcisi hatası: {e}") });
+                            }
+                        };
+                        (host, addrs, built)
+                    };
+                    &cached_pinned.insert(entry).2
+                } else {
+                    match shared_no_redirect_http_client() {
+                        Ok(c) => c,
+                        Err(e) => return json!({ "url": u, "ok": false, "error": e }),
+                    }
                 };
-                match client.get(&current).timeout(Duration::from_secs(12)).send().await {
+                match client_ref.get(&current).timeout(Duration::from_secs(12)).send().await {
                     Ok(resp) => {
                         if resp.status().is_redirection() {
                             let Some(loc) = resp
@@ -534,7 +614,7 @@ pub async fn parallel_fetch_pages(_http: &reqwest::Client, urls: &[String]) -> V
 }
 
 pub async fn api_browser_parallel_fetch(
-    State(state): State<Arc<AppState>>,
+    State(_state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let urls: Vec<String> = body
@@ -551,8 +631,22 @@ pub async fn api_browser_parallel_fetch(
     if urls.is_empty() {
         return Json(json!({ "ok": false, "error": "urls array is required" }));
     }
-    let pages = parallel_fetch_pages(&state.http, &urls).await;
-    Json(json!({ "ok": true, "count": pages.len(), "pages": pages }))
+    let truncated = urls.len() > MAX_PARALLEL_FETCH_URLS;
+    let skipped_urls: Vec<&str> = urls
+        .iter()
+        .skip(MAX_PARALLEL_FETCH_URLS)
+        .map(String::as_str)
+        .collect();
+    let pages = parallel_fetch_pages(&urls).await;
+    Json(json!({
+        "ok": true,
+        "count": pages.len(),
+        "max_urls": MAX_PARALLEL_FETCH_URLS,
+        "truncated": truncated,
+        "skipped_count": skipped_urls.len(),
+        "skipped_urls": skipped_urls,
+        "pages": pages
+    }))
 }
 
 pub async fn api_browser_native_rag_save(
@@ -579,10 +673,18 @@ pub async fn api_browser_native_rag_save(
     if text.trim().is_empty() {
         return Json(json!({ "ok": false, "error": "Kaydedilecek sayfa metni boş." }));
     }
+    const MAX_NATIVE_RAG_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_NATIVE_RAG_CHUNKS: usize = 500;
+    if text.len() > MAX_NATIVE_RAG_BYTES {
+        return Json(json!({ "ok": false, "error": "Sayfa metni 2 MB RAG kayıt sınırını aşıyor." }));
+    }
     let doc_path = if url.is_empty() { format!("web/{title}") } else { url.clone() };
     let raw_full = if title.is_empty() { text } else { format!("# {title}\nKaynak: {url}\n\n{text}") };
     let full_text = redact_sensitive_text(&raw_full);
-    let chunks = minus_rag::chunk_text_smart(&full_text, 750, 100);
+    let mut chunks = minus_rag::chunk_text_smart(&full_text, 750, 100);
+    if chunks.len() > MAX_NATIVE_RAG_CHUNKS {
+        chunks.truncate(MAX_NATIVE_RAG_CHUNKS);
+    }
     let (vecs, mode) = minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -760,6 +862,12 @@ pub async fn api_browser_live_action(
         .to_string();
     if ws_url.is_empty() {
         return Json(json!({ "ok": false, "error": "webSocketDebuggerUrl bulunamadı." }));
+    }
+    if matches!(action.as_str(), "navigate" | "new_tab")
+        && let Some(u) = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+        && let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(u, false).await
+    {
+        return Json(json!({ "ok": false, "error": e }));
     }
     let act_clone = action.clone();
     let body_clone = body.clone();

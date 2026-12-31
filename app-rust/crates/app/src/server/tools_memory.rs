@@ -1,36 +1,113 @@
 use super::*;
 
 pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
-    let name = minus_tools::canonical_tool_name(name);
     let out = match name {
         "memory_search" | "memory_context" => {
-            let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
-            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("");
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("");
             let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
             let rows = list_memories_scoped(&state.paths.memory_db, q, cat, ws, 20);
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "memory_status" => {
-            let (active_cnt, edge_cnt) = if state.paths.memory_db.exists() {
-                if let Ok(conn) = open_sqlite_ro(&state.paths.memory_db) {
-                    let mc: i64 = conn
-                        .query_row("SELECT COUNT(*) FROM memory_items WHERE status = 'active'", [], |r| r.get(0))
-                        .unwrap_or_else(|_| list_memories(&state.paths.memory_db, "", "", 500).len() as i64);
-                    let ec: i64 = conn
-                        .query_row("SELECT COUNT(*) FROM memory_edges WHERE status = 'active'", [], |r| r.get(0))
-                        .unwrap_or(0);
-                    (mc, ec)
-                } else {
-                    (0, 0)
-                }
+            if !state.paths.memory_db.exists() {
+                format!(
+                    "Aktif hafıza kaydı: 0, bilgi grafı kenarı: 0 (DB henüz oluşturulmadı: {})",
+                    state.paths.memory_db.display()
+                )
             } else {
-                (0, 0)
-            };
-            format!("Aktif hafıza kaydı: {active_cnt}, bilgi grafı kenarı: {edge_cnt} (DB: {})", state.paths.memory_db.display())
+                match open_sqlite_ro(&state.paths.memory_db) {
+                    Ok(conn) => {
+                        let has_items = conn
+                            .query_row(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_items' LIMIT 1",
+                                [],
+                                |_| Ok(true),
+                            )
+                            .unwrap_or(false);
+                        let active_cnt: Result<i64, String> = if has_items {
+                            conn.query_row(
+                                "SELECT COUNT(*) FROM memory_items WHERE status = 'active'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| e.to_string())
+                        } else {
+                            Ok(0)
+                        };
+                        let has_edges = conn
+                            .query_row(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_edges' LIMIT 1",
+                                [],
+                                |_| Ok(true),
+                            )
+                            .unwrap_or(false);
+                        let edge_cnt: Result<i64, String> = if has_edges {
+                            conn.query_row(
+                                "SELECT COUNT(*) FROM memory_edges WHERE status = 'active'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| e.to_string())
+                        } else {
+                            Ok(0)
+                        };
+                        match (active_cnt, edge_cnt) {
+                            (Ok(mc), Ok(ec)) => format!(
+                                "Aktif hafıza kaydı: {mc}, bilgi grafı kenarı: {ec} (DB: {})",
+                                state.paths.memory_db.display()
+                            ),
+                            (Err(e), _) | (_, Err(e)) => format!(
+                                "Error: memory status query failed ({}): {e}",
+                                state.paths.memory_db.display()
+                            ),
+                        }
+                    }
+                    Err(e) => format!(
+                        "Error: memory database not readable ({}): {e}",
+                        state.paths.memory_db.display()
+                    ),
+                }
+            }
         }
         "memory_consolidate" => {
-            let pruned = prune_old_memories(&state.paths.memory_db, 90, 0.35);
-            format!("Hafıza konsolide edildi: {pruned} eski/düşük önem kayıt budandı.")
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_age_days = args
+                .get("max_age_days")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(90)
+                .clamp(1, 3650);
+            let raw_imp = args.get("max_importance").and_then(|v| v.as_f64()).unwrap_or(0.35);
+            let max_importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.35 };
+            if dry_run {
+                if !state.paths.memory_db.exists() {
+                    format!(
+                        "Önizleme (dry_run): 0 eski/düşük önem kayıt budanacak (max_age_days={max_age_days}, max_importance={max_importance:.2})."
+                    )
+                } else {
+                    match open_sqlite_ro(&state.paths.memory_db) {
+                        Ok(conn) => {
+                            let would_delete: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(*) FROM memory_items WHERE status = 'active' AND importance <= ?1 AND datetime(COALESCE(updated_at, created_at)) <= datetime('now', ?2)",
+                                    params![max_importance, format!("-{max_age_days} days")],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            format!(
+                                "Önizleme (dry_run): {would_delete} eski/düşük önem kayıt budanacak (max_age_days={max_age_days}, max_importance={max_importance:.2})."
+                            )
+                        }
+                        Err(e) => format!(
+                            "Hafıza konsolidasyon önizleme hatası ({}): {e}",
+                            state.paths.memory_db.display()
+                        ),
+                    }
+                }
+            } else {
+                let pruned = prune_old_memories(&state.paths.memory_db, max_age_days, max_importance);
+                format!("Hafıza konsolide edildi: {pruned} eski/düşük önem kayıt budandı.")
+            }
         }
         "memory_archive" => {
             let backup_dir = state
@@ -41,15 +118,15 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 .join("yedekler");
             match backup_memory_db(&state.paths.memory_db, &backup_dir) {
                 Ok(p) => format!("Hafıza yedeklendi: {p}"),
-                Err(e) => format!("Hafıza yedekleme hatası: {e}"),
+                Err(e) => format!("Error: memory backup failed: {e}"),
             }
         }
         "memory_add" => {
-            let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("genel");
-            let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("");
+            let icerik = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
+            let kw = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
             let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
-            let raw_imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.7);
+            let raw_imp = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.7);
             let imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.7 };
             if icerik.is_empty() {
                 return Some("Error: content is empty".to_string());
@@ -65,34 +142,52 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     );
                     format!("Memory saved (id={id}, category={cat}).")
                 }
-                Err(e) => format!("Memory error: {e}"),
+                Err(e) => format!("Error: {e}"),
             }
         }
         "memory_add_temp" => {
-            let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).unwrap_or("temp");
-            let kw = args.get("keywords").or_else(|| args.get("anahtar_kelimeler")).and_then(|v| v.as_str()).unwrap_or("temp");
+            let icerik = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("temp");
+            let kw = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("temp");
             let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
-            let raw_imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64()).unwrap_or(0.25);
+            let raw_imp = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.25);
             let imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 0.34) } else { 0.25 };
             if icerik.is_empty() {
                 return Some("Error: content is empty".to_string());
             }
             match add_memory_scoped(&state.paths.memory_db, icerik, cat, kw, imp, ws) {
-                Ok(id) => format!("Temporary memory saved (id={id}, category={cat})."),
-                Err(e) => format!("Memory error: {e}"),
+                Ok(id) => {
+                    format!("Temporary memory saved (id={id}, category={cat}).")
+                }
+                Err(e) => format!("Error: {e}"),
             }
         }
         "memory_update" => {
             let Some(old_id) = args.get("id").and_then(|v| v.as_i64()) else {
                 return Some("Error: id is required".to_string());
             };
-            let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let icerik = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
             if icerik.is_empty() {
                 return Some("Error: content is empty".to_string());
             }
-            let cat = args.get("category").or_else(|| args.get("kategori")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-            let imp = args.get("importance").or_else(|| args.get("onem")).and_then(|v| v.as_f64());
+            let ws = args.get("workspace").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if !ws.is_empty() && state.paths.memory_db.exists()
+                && let Ok(conn) = open_sqlite_ro(&state.paths.memory_db)
+                && let Ok(row_ws) = conn.query_row(
+                    "SELECT COALESCE(workspace, '') FROM memory_items WHERE id = ?1",
+                    params![old_id],
+                    |r| r.get::<_, String>(0),
+                )
+                && !row_ws.is_empty()
+                && !row_ws.eq_ignore_ascii_case(ws)
+            {
+                return Some("Error: memory item belongs to a different workspace".to_string());
+            }
+            let cat = args.get("category").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let imp = args
+                .get("importance")
+                .and_then(|v| v.as_f64())
+                .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.7 });
             match supersede_memory(&state.paths.memory_db, old_id, icerik, cat, imp) {
                 Ok(new_id) => {
                     crate::v4::extras::spawn_memory_embedding_for_id(
@@ -104,35 +199,34 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     );
                     format!("Memory updated non-destructively: old id={old_id} (superseded) -> new id={new_id}.")
                 }
-                Err(e) => format!("Memory update error: {e}"),
+                Err(e) => format!("Error: {e}"),
             }
         }
         "memory_graph_add" => {
-            let ozne = args.get("subject").or_else(|| args.get("ozne")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let ozne = args.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
             let iliski = args
                 .get("relation")
                 .or_else(|| args.get("predicate"))
-                .or_else(|| args.get("iliski"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let nesne = args.get("object").or_else(|| args.get("nesne")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            let guven = args.get("confidence").or_else(|| args.get("guven")).and_then(|v| v.as_f64()).unwrap_or(0.85);
+            let nesne = args.get("object").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw_guven = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85);
+            let guven = if raw_guven.is_finite() { raw_guven.clamp(0.0, 1.0) } else { 0.85 };
             match upsert_memory_edge(&state.paths.memory_db, ozne, iliski, nesne, guven) {
                 Ok((id, superseded)) => {
-                    invalidate_memory_tool_caches(state);
                     if superseded > 0 {
                         format!("Knowledge graph updated (id={id}): '{ozne} --[{iliski}]--> {nesne}' ({superseded} conflicting records superseded).")
                     } else {
                         format!("Added to knowledge graph (id={id}): '{ozne} --[{iliski}]--> {nesne}'.")
                     }
                 }
-                Err(e) => format!("Knowledge graph error: {e}"),
+                Err(e) => format!("Error: {e}"),
             }
         }
         "memory_graph_query" => {
-            let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
-            let hist = args.get("include_history").or_else(|| args.get("gecmis_dahil")).and_then(|v| v.as_bool()).unwrap_or(false);
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let hist = args.get("include_history").and_then(|v| v.as_bool()).unwrap_or(false);
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
             let rows = if raw_lim == 0 {
                 Vec::new()
@@ -142,14 +236,19 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "read_skill" => {
-            let ad = args.get("name").or_else(|| args.get("ad")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let ad = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             if !minus_memory::is_valid_skill_name(ad) {
                 return Some(format!("Error: invalid skill name ({ad})"));
             }
             let Some(skill_dir) = safe_resolve_under(&state.paths.skills_dir, ad) else {
                 return Some(format!("Error: invalid skill name ({ad})"));
             };
-            let dosya = args.get("file").or_else(|| args.get("dosya")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if let Ok(meta) = fs::symlink_metadata(&skill_dir)
+                && meta.file_type().is_symlink()
+            {
+                return Some(format!("Error: symlink skill directory blocked ({ad})"));
+            }
+            let dosya = args.get("file").and_then(|v| v.as_str()).unwrap_or("").trim();
             if !dosya.is_empty() {
                 let Some(sub_path) = safe_resolve_under(&skill_dir, dosya) else {
                     return Some(format!("Error: invalid sub-file path ({dosya})"));
@@ -161,12 +260,12 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     Ok(meta) if meta.len() as usize > minus_memory::MAX_SKILL_BYTES => {
                         return Some(format!("Error: sub-file exceeds {} KB limit ({dosya})", minus_memory::MAX_SKILL_BYTES / 1024));
                     }
-                    Err(e) => return Some(format!("Read error ({}): {e}", sub_path.display())),
+                    Err(e) => return Some(format!("Error: read failed ({}): {e}", sub_path.display())),
                     _ => {}
                 }
                 return match fs::read_to_string(&sub_path) {
                     Ok(txt) => Some(truncate_utf8_chars(&txt, 16000)),
-                    Err(e) => Some(format!("Read error ({}): {e}", sub_path.display())),
+                    Err(e) => Some(format!("Error: read failed ({}): {e}", sub_path.display())),
                 };
             }
             let skill_md = skill_dir.join("SKILL.md");
@@ -177,19 +276,27 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 Ok(meta) if meta.len() as usize > minus_memory::MAX_SKILL_BYTES => {
                     return Some(format!("Error: skill exceeds {} KB limit ({ad})", minus_memory::MAX_SKILL_BYTES / 1024));
                 }
-                Err(e) => return Some(format!("Skill read error ({ad}): {e}")),
+                Err(e) => return Some(format!("Error: skill not readable ({ad}): {e}")),
                 _ => {}
             }
             let mut body = match fs::read_to_string(&skill_md) {
                 Ok(txt) => truncate_utf8_chars(&txt, 16000),
-                Err(e) => return Some(format!("Skill read error ({ad}): {e}")),
+                Err(e) => return Some(format!("Error: skill not readable ({ad}): {e}")),
             };
             let mut sub_files: Vec<String> = Vec::new();
             for sub in ["references", "scripts"] {
                 let d = skill_dir.join(sub);
+                if let Ok(d_meta) = fs::symlink_metadata(&d)
+                    && d_meta.file_type().is_symlink()
+                {
+                    continue;
+                }
                 if let Ok(entries) = fs::read_dir(&d) {
                     for e in entries.flatten() {
-                        if e.path().is_file() {
+                        if let Ok(ft) = e.file_type()
+                            && !ft.is_symlink()
+                            && ft.is_file()
+                        {
                             sub_files.push(format!("{sub}/{}", e.file_name().to_string_lossy()));
                         }
                     }
@@ -209,26 +316,24 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             truncate_utf8_chars(&serde_json::to_string_pretty(&notes).unwrap_or_default(), 8000)
         }
         "note_read" => {
-            let ad = args.get("name").or_else(|| args.get("file")).or_else(|| args.get("ad")).or_else(|| args.get("dosya")).and_then(|v| v.as_str()).unwrap_or("");
+            let ad = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("");
             match read_note(&state.paths.notes_dir, ad) {
                 Ok(txt) => truncate_utf8_chars(&txt, 12000),
-                Err(e) => format!("Note read error: {e}"),
+                Err(e) => format!("Error: {e}"),
             }
         }
         "note_write" => {
-            let ad = args.get("name").or_else(|| args.get("file")).or_else(|| args.get("ad")).or_else(|| args.get("dosya")).and_then(|v| v.as_str()).unwrap_or("");
-            let icerik = args.get("content").or_else(|| args.get("icerik")).and_then(|v| v.as_str()).unwrap_or("");
+            let ad = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("");
+            let icerik = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match save_note(&state.paths.notes_dir, ad, icerik) {
                 Ok(saved) => {
-                    let cache_db = tool_cache_db_path(state);
-                    let _ = tool_cache::invalidate_ns(&cache_db, "api_notes");
-                    format!("Note saved: {saved}")
+                    format!("Note saved: {}", state.paths.notes_dir.join(saved).display())
                 }
-                Err(e) => format!("Note write error: {e}"),
+                Err(e) => format!("Error: {e}"),
             }
         }
         "note_search" => {
-            let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
             let hits = if raw_lim == 0 {
                 Vec::new()
@@ -238,7 +343,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 8000)
         }
         "session_search" => {
-            let q = args.get("query").or_else(|| args.get("sorgu")).and_then(|v| v.as_str()).unwrap_or("");
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
             let hits = if raw_lim == 0 {
                 Vec::new()
@@ -287,89 +392,89 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         "manage_todos" => {
             let islem = args
                 .get("action")
-                .or_else(|| args.get("islem"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("list")
                 .trim()
                 .to_ascii_lowercase();
             let todos_path = session_todos_path(
                 state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
+                args.get("_session_id").and_then(|v| v.as_str()),
             );
             match islem.as_str() {
-                "ekle" | "olustur" | "add" => {
+                "add" => {
                     let aciklama = args
                         .get("title")
                         .or_else(|| args.get("description"))
                         .or_else(|| args.get("text"))
-                        .or_else(|| args.get("aciklama"))
-                        .or_else(|| args.get("baslik"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .trim();
                     if aciklama.is_empty() {
                         return Some("Error: title/description is required".to_string());
                     }
-                    match todos::add_todo(&todos_path, aciklama) {
-                        Ok(item) => format!("Görev eklendi: {item}"),
-                        Err(e) => format!("Todo hatası: {e}"),
+                    let deps: Vec<String> = args
+                        .get("depends_on")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let add_res = if deps.is_empty() {
+                        todos::add_todo(&todos_path, aciklama)
+                    } else {
+                        todos::add_todo_with_deps(&todos_path, aciklama, &deps)
+                    };
+                    match add_res {
+                        Ok(item) => format!("Görev eklendi: {}", todos::render_for_model(&[item])),
+                        Err(e) => format!("Error: {e}"),
                     }
                 }
-                "batch_create" | "toplu_olustur" | "create" | "set" => {
-                    let replace = args.get("replace").or_else(|| args.get("degistir")).and_then(|v| v.as_bool()).unwrap_or(false);
-                    let list_val = args.get("tasks").or_else(|| args.get("todos")).or_else(|| args.get("items")).or_else(|| args.get("gorevler")).and_then(|v| v.as_array());
+                "batch_create" => {
+                    let replace = args.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let list_val = args.get("tasks").or_else(|| args.get("todos")).or_else(|| args.get("items")).and_then(|v| v.as_array());
                     let mut entries: Vec<(String, String)> = Vec::new();
                     if let Some(arr) = list_val {
                         for it in arr {
                             if let Some(s) = it.as_str() {
                                 entries.push((s.to_string(), "bekliyor".to_string()));
                             } else if let Some(obj) = it.as_object() {
-                                let desc = obj.get("title").or_else(|| obj.get("description")).or_else(|| obj.get("text")).or_else(|| obj.get("aciklama")).or_else(|| obj.get("baslik")).and_then(|v| v.as_str()).unwrap_or("");
-                                let st = obj.get("status").or_else(|| obj.get("durum")).and_then(|v| v.as_str()).unwrap_or("bekliyor");
+                                let desc = obj.get("title").or_else(|| obj.get("description")).or_else(|| obj.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+                                let st = obj.get("status").and_then(|v| v.as_str()).unwrap_or("bekliyor");
                                 entries.push((desc.to_string(), st.to_string()));
                             }
                         }
                     }
                     if entries.is_empty() {
-                        return Some("Hata: gorevler listesi boş".to_string());
+                        return Some("Hata: tasks listesi boş".to_string());
                     }
                     match todos::create_todos_batch(&todos_path, &entries, replace) {
-                        Ok(items) => truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000),
-                        Err(e) => format!("Todo hatası: {e}"),
+                        Ok(items) => todos::render_for_model(&items),
+                        Err(e) => format!("Error: {e}"),
                     }
                 }
-                "guncelle" | "update" => {
+                "update" => {
                     let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let durum = args.get("durum").or_else(|| args.get("status")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let durum = args.get("status").and_then(|v| v.as_str()).unwrap_or("").trim();
                     if id.is_empty() || durum.is_empty() {
-                        return Some("Hata: id ve durum gerekli".to_string());
+                        return Some("Hata: id ve status gerekli".to_string());
                     }
-                    match todos::update_todo_status(&todos_path, id, durum) {
+                    let err_msg = args.get("error").and_then(|v| v.as_str());
+                    match todos::update_todo_status_with_error(&todos_path, id, durum, err_msg) {
                         Ok(true) => {
                             let items = todos::load_todos(&todos_path);
-                            let open: Vec<String> = items
-                                .iter()
-                                .filter(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti")
-                                .map(|it| format!(
-                                    "[{}] ({}) {}",
-                                    it.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
-                                    it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor"),
-                                    it.get("aciklama").and_then(|v| v.as_str()).unwrap_or("")
-                                ))
+                            let open: Vec<Value> = items
+                                .into_iter()
+                                .filter(|it| it.get("durum").and_then(|v| v.as_str()) != Some("bitti"))
                                 .collect();
                             if open.is_empty() {
-                                format!("Görev güncellendi: {id} -> {} (Tüm plan tamamlandı; gerekirse action='clear' ile temizle.)", todos::normalize_status(durum))
+                                format!("Görev güncellendi: {id}. Tüm plan tamamlandı.")
                             } else {
-                                format!("Görev güncellendi: {id} -> {}\nKalan adımlar:\n{}", todos::normalize_status(durum), open.join("\n"))
+                                format!("Görev güncellendi: {id}. Kalan adımlar:\n{}", todos::render_for_model(&open))
                             }
                         }
                         Ok(false) => format!("Görev bulunamadı: {id}"),
-                        Err(e) => format!("Todo hatası: {e}"),
+                        Err(e) => format!("Error: {e}"),
                     }
                 }
-                "sil" | "delete" => {
+                "delete" => {
                     let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
                     if id.is_empty() {
                         return Some("Hata: id gerekli".to_string());
@@ -377,20 +482,18 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     match todos::delete_todo(&todos_path, id) {
                         Ok(true) => format!("Görev silindi: {id} (kalan: {})", todos::load_todos(&todos_path).len()),
                         Ok(false) => format!("Görev bulunamadı: {id}"),
-                        Err(e) => format!("Todo hatası: {e}"),
+                        Err(e) => format!("Error: {e}"),
                     }
                 }
-                "clear" | "temizle" => {
+                "clear" => {
                     let clear_all = args
                         .get("all")
-                        .or_else(|| args.get("hepsi"))
                         .and_then(|v| v.as_bool());
                     let only_done = if clear_all == Some(true) {
                         false
                     } else {
                         args.get("only_done")
                             .or_else(|| args.get("only_completed"))
-                            .or_else(|| args.get("sadece_bitenler"))
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false)
                     };
@@ -403,141 +506,14 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                                 format!("{n} görev temizlendi (kalan: {rem}).")
                             }
                         }
-                        Err(e) => format!("Todo hatası: {e}"),
+                        Err(e) => format!("Error: {e}"),
                     }
                 }
-                _ => {
+                "list" => {
                     let items = todos::load_todos(&todos_path);
-                    truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000)
+                    if items.is_empty() { "Plan boş.".to_string() } else { todos::render_for_model(&items) }
                 }
-            }
-        }
-        "create_todos" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let mut entries: Vec<(String, String)> = Vec::new();
-            if let Some(arr) = args.get("todos").or_else(|| args.get("gorevler")).and_then(|v| v.as_array()) {
-                for it in arr {
-                    if let Some(s) = it.as_str() {
-                        entries.push((s.to_string(), "bekliyor".to_string()));
-                    } else if let Some(obj) = it.as_object() {
-                        let desc = obj.get("description").or_else(|| obj.get("aciklama")).or_else(|| obj.get("text")).and_then(|v| v.as_str()).unwrap_or("");
-                        let st = obj.get("status").or_else(|| obj.get("durum")).and_then(|v| v.as_str()).unwrap_or("bekliyor");
-                        entries.push((desc.to_string(), st.to_string()));
-                    }
-                }
-            }
-            if entries.is_empty() {
-                return Some("Hata: todos listesi boş".to_string());
-            }
-            match todos::create_todos_batch(&todos_path, &entries, true) {
-                Ok(items) => truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000),
-                Err(e) => format!("Todo hatası: {e}"),
-            }
-        }
-        "update_todos" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let mut updated = 0usize;
-            if let Some(arr) = args.get("todos").or_else(|| args.get("updates")).and_then(|v| v.as_array()) {
-                for it in arr {
-                    let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let st = it.get("status").or_else(|| it.get("durum")).and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if !id.is_empty() && !st.is_empty()
-                        && todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
-                            updated += 1;
-                        }
-                }
-            } else if let (Some(id), Some(st)) = (
-                args.get("id").and_then(|v| v.as_str()),
-                args.get("status").or_else(|| args.get("durum")).and_then(|v| v.as_str()),
-            )
-                && todos::update_todo_status(&todos_path, id, st).unwrap_or(false) {
-                    updated += 1;
-                }
-            let items = todos::load_todos(&todos_path);
-            format!("{updated} görev güncellendi.\n{}", truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 6000))
-        }
-        "list_todos" | "todo_listele" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let items = todos::load_todos(&todos_path);
-            truncate_utf8_chars(&serde_json::to_string_pretty(&items).unwrap_or_default(), 8000)
-        }
-        "todo_ekle" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let aciklama = args.get("aciklama").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if aciklama.is_empty() {
-                return Some("Hata: aciklama boş".to_string());
-            }
-            match todos::add_todo(&todos_path, aciklama) {
-                Ok(item) => format!("Görev eklendi: {}", item),
-                Err(e) => format!("Todo hatası: {e}"),
-            }
-        }
-        "todo_guncelle" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let durum = args.get("durum").or_else(|| args.get("status")).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if id.is_empty() || durum.is_empty() {
-                return Some("Hata: id ve durum gerekli".to_string());
-            }
-            match todos::update_todo_status(&todos_path, id, durum) {
-                Ok(true) => format!("Görev güncellendi: {id} -> {}", todos::normalize_status(durum)),
-                Ok(false) => format!("Görev bulunamadı: {id}"),
-                Err(e) => format!("Todo hatası: {e}"),
-            }
-        }
-        "todo_sil" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if id.is_empty() {
-                return Some("Hata: id gerekli".to_string());
-            }
-            match todos::delete_todo(&todos_path, id) {
-                Ok(true) => format!("Görev silindi: {id}"),
-                Ok(false) => format!("Görev bulunamadı: {id}"),
-                Err(e) => format!("Todo hatası: {e}"),
-            }
-        }
-        "todo_temizle" => {
-            let todos_path = session_todos_path(
-                state,
-                args.get("_session_id")
-                    .or_else(|| args.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            );
-            let only_done = args.get("sadece_bitenler").and_then(|v| v.as_bool()).unwrap_or(true);
-            match todos::clear_todos(&todos_path, only_done) {
-                Ok(n) => format!("{n} görev temizlendi."),
-                Err(e) => format!("Todo hatası: {e}"),
+                other => format!("Hata: geçersiz action '{other}' (list, add, batch_create, update, delete, clear)."),
             }
         }
         _ => return None,

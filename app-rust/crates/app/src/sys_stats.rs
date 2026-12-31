@@ -3,9 +3,46 @@
 use serde_json::{json, Value};
 use std::{
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
+
+const MAX_EMI_CHANNELS: usize = 128;
+
+static TELEMETRY_STOP: AtomicBool = AtomicBool::new(false);
+static LAST_TELEMETRY_READ_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mark_telemetry_active() {
+    LAST_TELEMETRY_READ_EPOCH_SECS.store(now_epoch_secs(), Ordering::Relaxed);
+}
+
+pub fn stop_hw_telemetry() {
+    TELEMETRY_STOP.store(true, Ordering::SeqCst);
+}
+
+fn validate_emi_channel_count(ch_count: usize) -> Option<usize> {
+    if (1..=MAX_EMI_CHANNELS).contains(&ch_count) {
+        Some(ch_count)
+    } else {
+        None
+    }
+}
+
+fn emi_expected_bytes(channel_count: usize, elem_size: usize) -> Option<u32> {
+    let valid_count = validate_emi_channel_count(channel_count)?;
+    let total = valid_count.checked_mul(elem_size)?;
+    u32::try_from(total).ok()
+}
 
 #[derive(Clone, Default)]
 struct LiveHwSnapshot {
@@ -54,9 +91,17 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
     let mut power_wmi_backoff_until: u64 = 0;
     let mut tick: u64 = 0;
 
-    loop {
+    while !TELEMETRY_STOP.load(Ordering::Relaxed) {
         if tick > 0 {
-            std::thread::sleep(Duration::from_secs(1));
+            let last_read = LAST_TELEMETRY_READ_EPOCH_SECS.load(Ordering::Relaxed);
+            let idle_secs = now_epoch_secs().saturating_sub(last_read);
+            let sleep_secs = if last_read > 0 && idle_secs > 30 { 5 } else { 1 };
+            for _ in 0..(sleep_secs * 5) {
+                if TELEMETRY_STOP.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
         tick = tick.wrapping_add(1);
 
@@ -137,6 +182,7 @@ fn run_hw_telemetry_loop(shared: Arc<Mutex<LiveHwSnapshot>>) {
 }
 
 pub fn query_system_ram() -> Option<Value> {
+    mark_telemetry_active();
     hw_snapshot_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -146,6 +192,7 @@ pub fn query_system_ram() -> Option<Value> {
 }
 
 pub fn query_cpu_stats() -> Option<Value> {
+    mark_telemetry_active();
     hw_snapshot_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -154,6 +201,7 @@ pub fn query_cpu_stats() -> Option<Value> {
 }
 
 pub fn query_disk_stats() -> Option<Value> {
+    mark_telemetry_active();
     hw_snapshot_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -163,6 +211,7 @@ pub fn query_disk_stats() -> Option<Value> {
 }
 
 pub fn query_gpu_stats_cached() -> Option<Value> {
+    mark_telemetry_active();
     hw_snapshot_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -567,7 +616,11 @@ impl EmiCpuPowerMeter {
                     && meta_buf.len() >= std::mem::size_of::<EMI_METADATA_V2>()
                 {
                     let meta_ptr = meta_buf.as_ptr() as *const EMI_METADATA_V2;
-                    let ch_count = std::ptr::read_unaligned(std::ptr::addr_of!((*meta_ptr).ChannelCount)) as usize;
+                    let raw_ch_count = std::ptr::read_unaligned(std::ptr::addr_of!((*meta_ptr).ChannelCount)) as usize;
+                    let Some(ch_count) = validate_emi_channel_count(raw_ch_count) else {
+                        let _ = CloseHandle(handle);
+                        continue;
+                    };
                     let mut offset = std::mem::offset_of!(EMI_METADATA_V2, Channels);
                     let mut picked: Option<(i32, usize, String)> = None;
                     for ch_idx in 0..ch_count {
@@ -659,12 +712,13 @@ impl EmiCpuPowerMeter {
             EMI_CHANNEL_MEASUREMENT_DATA, IOCTL_EMI_GET_MEASUREMENT,
         };
 
-        if self.channel_count == 0 || self.target_channel >= self.channel_count {
+        let ch_count = validate_emi_channel_count(self.channel_count)?;
+        if self.target_channel >= ch_count {
             return None;
         }
-        let mut data = vec![EMI_CHANNEL_MEASUREMENT_DATA::default(); self.channel_count];
+        let mut data = vec![EMI_CHANNEL_MEASUREMENT_DATA::default(); ch_count];
         let mut bytes_ret = 0u32;
-        let expected_bytes = (data.len() * std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>()) as u32;
+        let expected_bytes = emi_expected_bytes(data.len(), std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>())?;
         let ok = unsafe {
             DeviceIoControl(
                 self.handle,
@@ -760,7 +814,6 @@ fn query_cpu_temp_celsius() -> Option<f64> {
 }
 
 #[cfg(all(windows, test))]
-#[allow(dead_code)]
 fn query_cpu_stats_live_once() -> Option<Value> {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -789,9 +842,20 @@ fn query_cpu_stats_live_once() -> Option<Value> {
     Some(obj)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn query_cpu_stats_live_once() -> Option<Value> {
     None
+}
+
+#[cfg(windows)]
+fn extract_windows_drive_letter(path_str: &str) -> Option<char> {
+    let s = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some((b[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -804,14 +868,9 @@ fn query_disk_stats_live() -> Option<Value> {
             lp_total_number_of_free_bytes: *mut u64,
         ) -> i32;
     }
-    let drive_letter = minus_core::AppPaths::from_env()
-        .root
-        .to_string_lossy()
-        .chars()
-        .next()
-        .filter(|c| c.is_ascii_alphabetic())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or('C');
+    let root_path = minus_core::AppPaths::from_env().root;
+    let resolved = std::fs::canonicalize(&root_path).unwrap_or(root_path);
+    let drive_letter = extract_windows_drive_letter(&resolved.to_string_lossy()).unwrap_or('C');
     let root: [u16; 4] = [drive_letter as u16, b':' as u16, b'\\' as u16, 0];
     let mut free_avail: u64 = 0;
     let mut total_bytes: u64 = 0;
@@ -914,11 +973,24 @@ fn query_gpu_stats_nvml() -> Option<Value> {
                 let p = GetProcAddress(h, name.as_ptr() as *const u8);
                 if p.is_null() { None } else { Some(p) }
             };
+            struct NvmlInitGuard(Option<unsafe extern "C" fn() -> i32>);
+            impl Drop for NvmlInitGuard {
+                fn drop(&mut self) {
+                    if let Some(shutdown) = self.0 {
+                        unsafe {
+                            let _ = shutdown();
+                        }
+                    }
+                }
+            }
             let init: NvmlInitV2 =
                 std::mem::transmute::<*mut c_void, NvmlInitV2>(sym(c"nvmlInit_v2")?);
+            let shutdown_fn = sym(c"nvmlShutdown")
+                .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(p));
             if init() != 0 {
                 return None;
             }
+            let mut init_guard = NvmlInitGuard(shutdown_fn);
             let get_handle: NvmlDeviceGetHandleByIndexV2 =
                 std::mem::transmute::<*mut c_void, NvmlDeviceGetHandleByIndexV2>(sym(c"nvmlDeviceGetHandleByIndex_v2")?);
             let mut dev: *mut c_void = std::ptr::null_mut();
@@ -942,6 +1014,7 @@ fn query_gpu_stats_nvml() -> Option<Value> {
                     .map(|p| std::mem::transmute::<*mut c_void, NvmlDeviceGetClockInfo>(p)),
             };
             // Başarılı başlatma sonrası kütüphane süreç ömrünce bellekte kalır.
+            init_guard.0 = None;
             std::mem::forget(guard);
             Some(out)
         })
@@ -986,15 +1059,21 @@ fn query_gpu_stats_nvml() -> Option<Value> {
     let overall_gpu_util = if nvml_util > 0.0 {
         nvml_util
     } else {
-        // Ağır WMI GPUEngine sorgusunu en fazla 5 saniyede bir çalıştır
-        static LAST_WMI_GPU: OnceLock<Mutex<(std::time::Instant, f64)>> = OnceLock::new();
+        // Ağır WMI GPUEngine sorgusunu en fazla 5 saniyede bir, başarısızsa geri çekilmeyle çalıştır
+        static LAST_WMI_GPU: OnceLock<Mutex<(Instant, f64, u64)>> = OnceLock::new();
         let cell = LAST_WMI_GPU.get_or_init(|| {
-            Mutex::new((std::time::Instant::now() - Duration::from_secs(10), 0.0))
+            Mutex::new((Instant::now() - Duration::from_secs(60), 0.0, 5))
         });
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0.elapsed() >= Duration::from_secs(5) {
-            g.1 = query_wmi_gpu_engine_util().unwrap_or(0.0);
-            g.0 = std::time::Instant::now();
+        if !TELEMETRY_STOP.load(Ordering::Relaxed) && g.0.elapsed() >= Duration::from_secs(g.2) {
+            if let Some(v) = query_wmi_gpu_engine_util() {
+                g.1 = v;
+                g.2 = if v > 0.0 { 5 } else { 15 };
+            } else {
+                g.1 = 0.0;
+                g.2 = (g.2.saturating_mul(2)).min(60);
+            }
+            g.0 = Instant::now();
         }
         g.1.max(nvml_util)
     };
@@ -1043,25 +1122,58 @@ fn query_gpu_stats_live() -> Option<Value> {
 
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=name,memory.used,memory.total,utilization.gpu,utilization.memory,temperature.gpu,power.draw,clocks.sm",
         "--format=csv,noheader,nounits",
     ]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let out = match cmd.output() {
-        Ok(o) => o,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             NVIDIA_SMI_MISSING.store(true, Ordering::Relaxed);
             return None;
         }
         Err(_) => return None,
     };
-    if !out.status.success() {
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(512);
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout_bytes = reader.join().unwrap_or_default();
+    if !status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout);
+    let s = String::from_utf8_lossy(&stdout_bytes);
     let line = s.lines().find(|l| !l.trim().is_empty())?;
     let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
     if parts.len() < 8 {
@@ -1112,5 +1224,29 @@ mod tests {
         assert!(cpu.is_some());
         assert!(ram.is_some());
         assert!(disk.is_some());
+    }
+
+    #[test]
+    fn emi_channel_count_and_expected_bytes_reject_overflow_and_bounds() {
+        assert_eq!(validate_emi_channel_count(0), None);
+        assert_eq!(validate_emi_channel_count(1), Some(1));
+        assert_eq!(validate_emi_channel_count(128), Some(128));
+        assert_eq!(validate_emi_channel_count(129), None);
+        assert_eq!(validate_emi_channel_count(usize::MAX), None);
+
+        assert_eq!(emi_expected_bytes(0, 16), None);
+        assert_eq!(emi_expected_bytes(129, 16), None);
+        assert_eq!(emi_expected_bytes(4, 16), Some(64));
+        assert_eq!(emi_expected_bytes(16, usize::MAX), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extract_windows_drive_letter_handles_relative_verbatim_and_unc() {
+        assert_eq!(extract_windows_drive_letter(r"C:\Users\serve\Minus"), Some('C'));
+        assert_eq!(extract_windows_drive_letter(r"\\?\d:\Projects"), Some('D'));
+        assert_eq!(extract_windows_drive_letter(r"Minus\data"), None);
+        assert_eq!(extract_windows_drive_letter(r"\\server\share\path"), None);
+        assert_eq!(extract_windows_drive_letter(""), None);
     }
 }

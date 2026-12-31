@@ -1,8 +1,12 @@
 pub mod tool_cache {
     use crate::bridge;
     use rusqlite::{params, Connection, OpenFlags};
-    use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Tek bir önbellek değeri için maksimum boyut (512 KB; üstü diski şişirmemek için önbelleğe alınmaz).
@@ -11,11 +15,46 @@ pub mod tool_cache {
     pub const MAX_CACHE_ENTRIES: i64 = 1000;
     /// `onbellek_istatistik` tablosunda tutulacak azami satır sayısı (süresiz büyümeyi önler).
     pub const MAX_STAT_ROWS: i64 = 10_000;
+    /// Bellek içi istatistik tamponu eşiği (her okumada RW bağlantı açmayı ve yazma büyütmesini engeller).
+    pub const STAT_FLUSH_BATCH_SIZE: usize = 32;
+
+    type PendingStatEntry = (f64, String, String);
 
     static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static PENDING_STATS: OnceLock<Mutex<HashMap<PathBuf, Vec<PendingStatEntry>>>> = OnceLock::new();
+    static STAT_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn cache_lock() -> &'static Mutex<()> {
         CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn pending_stats_map() -> &'static Mutex<HashMap<PathBuf, Vec<PendingStatEntry>>> {
+        PENDING_STATS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_stat_count(db_path: &Path) -> usize {
+        pending_stats_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(db_path)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+
+    fn drain_pending_stats(db_path: &Path) -> Vec<PendingStatEntry> {
+        pending_stats_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(db_path)
+            .unwrap_or_default()
+    }
+
+    fn discard_pending_stats(db_path: &Path) {
+        pending_stats_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(db_path);
     }
 
     fn now_secs() -> f64 {
@@ -25,11 +64,28 @@ pub mod tool_cache {
             .unwrap_or(0.0)
     }
 
-    fn ensure_schema_locked(conn: &Connection) -> Result<(), String> {
+    static INITIALIZED_CACHE_DBS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        OnceLock::new();
+
+    fn init_cache_set() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+        INITIALIZED_CACHE_DBS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn ensure_schema_locked(conn: &Connection, db_path: &Path) -> Result<(), String> {
+        // busy_timeout MUTLAKA WAL ve DDL öncesinde ayarlanmalı
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(|e| e.to_string())?;
+        let need_init = {
+            let set = init_cache_set().lock().unwrap_or_else(|e| e.into_inner());
+            let file_empty = std::fs::metadata(db_path).map(|m| m.len() == 0).unwrap_or(true);
+            file_empty || !set.contains(db_path)
+        };
+        if !need_init {
+            return Ok(());
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS tool_onbellek (
                  anahtar TEXT PRIMARY KEY,
                  tool TEXT NOT NULL DEFAULT '',
@@ -38,6 +94,7 @@ pub mod tool_cache {
                  sorgu TEXT NOT NULL DEFAULT '',
                  ns TEXT NOT NULL DEFAULT ''
              );
+             CREATE INDEX IF NOT EXISTS idx_tool_onbellek_zaman ON tool_onbellek(zaman DESC);
              CREATE INDEX IF NOT EXISTS idx_tool_onbellek_tool_zaman ON tool_onbellek(tool, zaman DESC);
              CREATE INDEX IF NOT EXISTS idx_tool_onbellek_ns ON tool_onbellek(ns);
              CREATE TABLE IF NOT EXISTS onbellek_istatistik (
@@ -48,7 +105,44 @@ pub mod tool_cache {
              );
              CREATE INDEX IF NOT EXISTS idx_onbellek_istatistik_zaman ON onbellek_istatistik(zaman);",
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let mut set = init_cache_set().lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(db_path.to_path_buf());
+        Ok(())
+    }
+
+    fn contains_private_key_block(s: &str) -> bool {
+        s.contains("BEGIN PRIVATE KEY")
+            || s.contains("BEGIN RSA PRIVATE KEY")
+            || s.contains("BEGIN OPENSSH PRIVATE KEY")
+            || s.contains("BEGIN EC PRIVATE KEY")
+    }
+
+    fn redact_cache_secrets(input: &str) -> String {
+        let mut out = input.to_string();
+        for prefix in ["sk-", "AIza", "ghp_", "jvs_", "AKIA", "Bearer "] {
+            let mut search_from = 0usize;
+            while let Some(rel) = out[search_from..].find(prefix) {
+                let start = search_from + rel;
+                let after = start + prefix.len();
+                let mut end = after;
+                for ch in out[after..].chars() {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+                        end += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if end > after + 3 {
+                    let replacement = "[REDACTED]";
+                    out.replace_range(start..end, replacement);
+                    search_from = start + replacement.len();
+                } else {
+                    search_from = after;
+                }
+            }
+        }
+        out
     }
 
     /// Tüm yazma işlemlerini tek `CACHE_WRITE_LOCK` altında seri ve `SQLITE_BUSY`-güvenli yürütür.
@@ -57,11 +151,13 @@ pub mod tool_cache {
         F: FnOnce(&Connection) -> Result<T, String>,
     {
         let _g = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-        ensure_schema_locked(&conn)?;
+        ensure_schema_locked(&conn, db_path)?;
         f(&conn)
     }
 
@@ -84,26 +180,61 @@ pub mod tool_cache {
         Some(conn)
     }
 
-    // Eski kilitsiz bağlantı açıcı yerine dahili `with_cache_write` / `open_cache_ro` kullanılır.
-    fn record_stat_locked(conn: &Connection, tool: &str, event: &str) {
-        let now = now_secs();
+    /// İndeks dostu istatistik tavan budaması (`NOT IN` tam tarama yerine PK eşik silmesi).
+    fn prune_stat_rows_locked(conn: &Connection) {
         let _ = conn.execute(
-            "INSERT INTO onbellek_istatistik(zaman, tool, olay) VALUES (?1, ?2, ?3)",
-            params![now, tool, event],
+            "DELETE FROM onbellek_istatistik
+             WHERE id <= COALESCE(
+                 (SELECT id FROM onbellek_istatistik ORDER BY id DESC LIMIT 1 OFFSET ?1),
+                 -1
+             )",
+            params![MAX_STAT_ROWS],
         );
-        // Periyodik istatistik tavan budaması (her 64 kayıtta bir)
-        static STAT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if STAT_SEQ
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .is_multiple_of(64)
-        {
-            let _ = conn.execute(
-                "DELETE FROM onbellek_istatistik WHERE id NOT IN (
-                    SELECT id FROM onbellek_istatistik ORDER BY id DESC LIMIT ?1
-                )",
-                params![MAX_STAT_ROWS],
-            );
+    }
+
+    /// İndeks dostu önbellek tavan budaması (`idx_tool_onbellek_zaman` + `rowid` ile tam sınır).
+    fn prune_cache_entries_locked(conn: &Connection) {
+        let _ = conn.execute(
+            "DELETE FROM tool_onbellek
+             WHERE rowid IN (
+                 SELECT rowid FROM tool_onbellek
+                 ORDER BY zaman DESC, rowid DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_CACHE_ENTRIES],
+        );
+    }
+
+    fn insert_stat_batch_locked(
+        conn: &Connection,
+        batch: &[PendingStatEntry],
+    ) -> Result<usize, String> {
+        if batch.is_empty() {
+            return Ok(0);
         }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO onbellek_istatistik(zaman, tool, olay) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|e| e.to_string())?;
+            for (ts, tool, event) in batch {
+                stmt.execute(params![ts, tool, event])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let prev = STAT_SEQ.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        if prev / 64 != (prev + batch.len() as u64) / 64 || batch.len() >= STAT_FLUSH_BATCH_SIZE {
+            prune_stat_rows_locked(&tx);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(batch.len())
+    }
+
+    fn record_stat_locked(conn: &Connection, tool: &str, event: &str) {
+        let entry = [(now_secs(), tool.to_string(), event.to_string())];
+        let _ = insert_stat_batch_locked(conn, &entry);
     }
 
     pub fn record_stat(conn: &Connection, tool: &str, event: &str) {
@@ -111,11 +242,34 @@ pub mod tool_cache {
         record_stat_locked(conn, tool, event);
     }
 
+    /// Bellek içi tamponda biriken istatistikleri tek işlemde SQLite'a yazar.
+    pub fn flush_stats(db_path: &Path) -> Result<usize, String> {
+        let batch = drain_pending_stats(db_path);
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        with_cache_write(db_path, |conn| insert_stat_batch_locked(conn, &batch))
+    }
+
     fn record_stat_path(db_path: &Path, tool: &str, event: &str) {
-        let _ = with_cache_write(db_path, |conn| {
-            record_stat_locked(conn, tool, event);
-            Ok(())
-        });
+        let maybe_batch = {
+            let mut map = pending_stats_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_flush = {
+                let buf = map.entry(db_path.to_path_buf()).or_default();
+                buf.push((now_secs(), tool.to_string(), event.to_string()));
+                buf.len() >= STAT_FLUSH_BATCH_SIZE
+            };
+            if should_flush {
+                map.remove(db_path)
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = maybe_batch {
+            let _ = with_cache_write(db_path, |conn| insert_stat_batch_locked(conn, &batch));
+        }
     }
 
     pub fn put_cached(
@@ -126,28 +280,37 @@ pub mod tool_cache {
         query: &str,
         result: &str,
     ) -> Result<(), String> {
-        if key.trim().is_empty() || result.len() > MAX_CACHE_VALUE_BYTES {
+        if key.trim().is_empty() {
             return Ok(());
         }
+        if result.len() > MAX_CACHE_VALUE_BYTES {
+            eprintln!(
+                "[minus-tool-cache] oversize çıktı atlandı (tool={tool}, {} > {} bayt)",
+                result.len(),
+                MAX_CACHE_VALUE_BYTES
+            );
+            return Ok(());
+        }
+        if contains_private_key_block(result) {
+            return Ok(());
+        }
+        let sanitized = redact_cache_secrets(result);
+        let mut stat_batch = drain_pending_stats(db_path);
+        stat_batch.push((now_secs(), tool.to_string(), "yaz".to_string()));
         with_cache_write(db_path, |conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO tool_onbellek(anahtar, tool, sonuc, zaman, sorgu, ns)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![key, tool, result, now_secs(), query, ns],
+                params![key, tool, sanitized, now_secs(), query, ns],
             )
             .map_err(|e| e.to_string())?;
             let count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM tool_onbellek", [], |r| r.get(0))
                 .unwrap_or(0);
             if count > MAX_CACHE_ENTRIES {
-                let _ = conn.execute(
-                    "DELETE FROM tool_onbellek WHERE anahtar NOT IN (
-                        SELECT anahtar FROM tool_onbellek ORDER BY zaman DESC LIMIT ?1
-                    )",
-                    params![MAX_CACHE_ENTRIES],
-                );
+                prune_cache_entries_locked(conn);
             }
-            record_stat_locked(conn, tool, "yaz");
+            let _ = insert_stat_batch_locked(conn, &stat_batch);
             Ok(())
         })
     }
@@ -166,6 +329,8 @@ pub mod tool_cache {
         .ok()
     }
 
+    const SEMANTIC_SCAN_LIMIT: i64 = 200;
+
     fn get_semantic_ro(
         db_path: &Path,
         tool: &str,
@@ -178,48 +343,26 @@ pub mod tool_cache {
         }
         let conn = open_cache_ro(db_path)?;
         let min_time = now_secs() - ttl_secs;
+        let ns = ns_filter.filter(|s| !s.is_empty());
+        let mut stmt = conn
+            .prepare(
+                "SELECT sorgu, sonuc FROM tool_onbellek
+                 WHERE tool = ?1 AND (?2 IS NULL OR ns = ?2) AND zaman > ?3
+                 ORDER BY zaman DESC LIMIT ?4",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![tool, ns, min_time, SEMANTIC_SCAN_LIMIT], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .ok()?;
         let mut best: Option<(f64, String)> = None;
-        if let Some(ns) = ns_filter.filter(|s| !s.is_empty()) {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT sorgu, sonuc FROM tool_onbellek
-                     WHERE tool = ?1 AND ns = ?2 AND zaman > ?3
-                     ORDER BY zaman DESC LIMIT 50",
-                )
-                .ok()?;
-            let rows = stmt
-                .query_map(params![tool, ns, min_time], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()?;
-            for row in rows.flatten() {
-                let sim = bridge::semantic_token_similarity(query, &row.0);
-                if sim >= bridge::SEMANTIC_CACHE_THRESHOLD
-                    && best.as_ref().map(|b| sim > b.0).unwrap_or(true)
-                {
-                    best = Some((sim, row.1));
-                }
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT sorgu, sonuc FROM tool_onbellek
-                     WHERE tool = ?1 AND zaman > ?2
-                     ORDER BY zaman DESC LIMIT 50",
-                )
-                .ok()?;
-            let rows = stmt
-                .query_map(params![tool, min_time], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()?;
-            for row in rows.flatten() {
-                let sim = bridge::semantic_token_similarity(query, &row.0);
-                if sim >= bridge::SEMANTIC_CACHE_THRESHOLD
-                    && best.as_ref().map(|b| sim > b.0).unwrap_or(true)
-                {
-                    best = Some((sim, row.1));
-                }
+        for row in rows.flatten() {
+            let sim = bridge::semantic_token_similarity(query, &row.0);
+            if sim >= bridge::SEMANTIC_CACHE_THRESHOLD
+                && best.as_ref().map(|b| sim > b.0).unwrap_or(true)
+            {
+                best = Some((sim, row.1));
             }
         }
         best.map(|b| b.1)
@@ -330,8 +473,23 @@ pub mod tool_cache {
             "git reset",
             "git add",
             "git rm",
-            // Hassas sır/kimlik dosyaları önbellek DB'sine plaintext kaydedilmesin
+            // Hassas sır/kimlik dosyaları ve git yazma/config bayrakları önbelleğe alınmasın
             ".env",
+            ".pem",
+            ".key",
+            ".pfx",
+            ".p12",
+            ".aws",
+            ".kube",
+            ".npmrc",
+            "auth.json",
+            "embed-config.json",
+            "--output",
+            "-o ",
+            "-c ",
+            "--config",
+            "--ext-diff",
+            "--textconv",
             "secret",
             "token",
             "credential",
@@ -393,10 +551,19 @@ pub mod tool_cache {
                 "by_tool": []
             })
         };
+        if db_path.exists() {
+            let _ = flush_stats(db_path);
+        }
         let Some(conn) = open_cache_ro(db_path) else {
             return empty();
         };
-        let db_size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        let file_len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let db_size_bytes =
+            file_len(db_path) + file_len(Path::new(&wal_os)) + file_len(Path::new(&shm_os));
         let entries: i64 = conn
             .query_row("SELECT COUNT(*) FROM tool_onbellek", [], |r| r.get(0))
             .unwrap_or(0);
@@ -465,7 +632,7 @@ pub mod tool_cache {
     }
 
     pub fn prune_expired(db_path: &Path, max_age_secs: f64) -> Result<usize, String> {
-        if !db_path.exists() || !max_age_secs.is_finite() {
+        if !db_path.exists() || !max_age_secs.is_finite() || max_age_secs < 0.0 {
             return Ok(0);
         }
         with_cache_write(db_path, |conn| {
@@ -484,6 +651,7 @@ pub mod tool_cache {
     }
 
     pub fn clear_all(db_path: &Path) -> Result<usize, String> {
+        discard_pending_stats(db_path);
         if !db_path.exists() {
             return Ok(0);
         }
@@ -492,6 +660,7 @@ pub mod tool_cache {
                 .execute("DELETE FROM tool_onbellek", [])
                 .map_err(|e| e.to_string())?;
             let _ = conn.execute("DELETE FROM onbellek_istatistik", []);
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             Ok(removed)
         })
     }

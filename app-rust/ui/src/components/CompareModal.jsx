@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { Columns2, Loader2, Play, Sparkles, X } from "lucide-react";
 import { api } from "../api.js";
 import MarkdownBlock from "./MarkdownBlock.jsx";
+import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
 export default function CompareModal({ open, onClose, activeModel, theme = "dark" }) {
   const [prompt, setPrompt] = useState("");
@@ -57,13 +59,16 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        onClose();
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [open, onClose]);
 
-  if (!open) return null;
 
   const options = [
     { value: "local", label: `Yerel: ${activeModel || "Strata"}`, kind: "local", model: activeModel || "strata", provider_id: "" },
@@ -125,14 +130,30 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[90] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
-      data-testid="compare-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="glass-panel w-full max-w-[1040px] max-h-[88vh] rounded-3xl border border-[var(--border)] bg-[var(--bg-canvas)] flex flex-col overflow-hidden">
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="compare-modal-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.16 }}
+          className="fixed inset-0 z-[90] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
+          data-testid="compare-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onClose();
+          }}
+        >
+          <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Model Karşılaştırma"
+            initial={{ opacity: 0, scale: 0.96, y: 10 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.975, y: 6 }}
+            transition={SPRING_SNAPPY}
+            className="glass-panel w-full max-w-[1040px] max-h-[88vh] rounded-3xl border border-[var(--border)] bg-[var(--bg-canvas)] flex flex-col overflow-hidden"
+          >
         {/* Başlık — sol ikon (32px) ve sağ kapatma butonu (32px) tam simetrik, 20px yatay hiza */}
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -270,7 +291,9 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
             ))
           )}
         </div>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

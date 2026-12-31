@@ -72,15 +72,21 @@ mod tests {
 
     #[test]
     fn kv_slot_filename_sanitizes_path_traversal() {
-        assert_eq!(kv_slot_filename("../bad/id:1"), "slot____bad_id_1.bin");
+        let f = kv_slot_filename("../bad/id:1");
+        assert!(f.starts_with("slot____bad_id_1_") && f.ends_with(".bin"));
+        // Farklı session_id'ler aynı temizlenmiş öneke düşse bile hash sayesinde çakışmamalı
+        assert_ne!(kv_slot_filename("a/b"), kv_slot_filename("a:b"));
+        let long_a = format!("{}A", "x".repeat(64));
+        let long_b = format!("{}B", "x".repeat(64));
+        assert_ne!(kv_slot_filename(&long_a), kv_slot_filename(&long_b));
     }
 
     #[tokio::test]
     async fn admission_controller_signals_preemption() {
         let ac = AdmissionController::new(1);
-        let low = ac.acquire_low().await;
+        let low = ac.acquire_low().await.unwrap();
         let ac2 = ac.clone();
-        let h = tokio::spawn(async move { ac2.acquire_high().await });
+        let h = tokio::spawn(async move { ac2.acquire_high().await.unwrap() });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(ac.should_preempt_low());
         drop(low);
@@ -91,9 +97,9 @@ mod tests {
     #[tokio::test]
     async fn admission_controller_clears_preemption_when_high_waiter_is_cancelled() {
         let ac = AdmissionController::new(1);
-        let _low = ac.acquire_low().await;
+        let _low = ac.acquire_low().await.unwrap();
         let ac2 = ac.clone();
-        let h = tokio::spawn(async move { ac2.acquire_high().await });
+        let h = tokio::spawn(async move { ac2.acquire_high().await.unwrap() });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(ac.should_preempt_low());
         h.abort();
@@ -130,6 +136,7 @@ mod tests {
         assert_eq!(kv_slot_filename(""), "slot_default.bin");
         assert_eq!(kv_slot_filename("   "), "slot_default.bin");
         assert_eq!(kv_slot_filename("...///"), "slot_default.bin");
-        assert_eq!(kv_slot_filename("sess-1"), "slot_sess-1.bin");
+        let s1 = kv_slot_filename("sess-1");
+        assert!(s1.starts_with("slot_sess-1_") && s1.ends_with(".bin"));
     }
 }

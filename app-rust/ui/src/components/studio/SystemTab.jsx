@@ -1,3 +1,4 @@
+import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -24,7 +25,7 @@ const QUICK_CMDS = [
   },
   {
     label: "Minus Portları",
-    cmd: "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 18080,18081,18082,18083,18084,18090,47831 } | Select-Object LocalPort, OwningProcess",
+    cmd: "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 18080,18081,18082,18083,18084,18090,18500,47831 } | Select-Object LocalPort, OwningProcess",
   },
   {
     label: "Disk Durumu",
@@ -69,10 +70,19 @@ export default function SystemTab({
     try {
       const r = await api("/api/tools/cache/stats");
       setCacheStats(r);
-    } catch {}
+    } catch (e) {
+      setHistMsg(`Önbellek istatistikleri yüklenemedi: ${e?.message || "Ağ hatası"}`);
+    }
   };
 
   const clearToolCache = async () => {
+    const ok = await confirmAction({
+      title: "Önbelleği Temizle",
+      description: "Tüm araç önbelleğini temizlemek istediğinize emin misiniz?",
+      confirmText: "Temizle",
+      tone: "danger",
+    });
+    if (!ok) return;
     try {
       const r = await api("/api/tools/cache/clear", { method: "POST", body: "{}" });
       setHistMsg(r.ok ? `Araç önbelleği temizlendi (${r.removed ?? 0} kayıt silindi).` : r.error || "Hata");
@@ -87,7 +97,9 @@ export default function SystemTab({
       const r = await api("/api/file-history");
       setFileHist(r.items || []);
       setSnapshotCount(r.snapshot_count ?? 0);
-    } catch {}
+    } catch (e) {
+      setHistMsg(`Dosya geçmişi yüklenemedi: ${e?.message || "Ağ hatası"}`);
+    }
   };
 
   useEffect(() => {
@@ -97,6 +109,13 @@ export default function SystemTab({
   }, [sysSub]);
 
   const undoFile = async (path) => {
+    const ok = await confirmAction({
+      title: "Dosyayı Geri Al",
+      description: `'${path}' dosyasını önceki anlık görüntüye geri almak istediğinize emin misiniz?`,
+      confirmText: "Geri Al",
+      tone: "danger",
+    });
+    if (!ok) return;
     try {
       const r = await api("/api/file-history/undo", {
         method: "POST",

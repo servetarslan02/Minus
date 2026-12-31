@@ -33,17 +33,23 @@ pub(super) async fn api_hooks_check_shell(Json(body): Json<Value>) -> Json<Value
 }
 
 pub(super) async fn api_logs_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut logs = Vec::new();
-    if let Ok(entries) = fs::read_dir(&state.paths.logs_dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_file() {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                logs.push(json!({ "name": name, "size": size }));
+    let logs_dir = state.paths.logs_dir.clone();
+    let logs = tokio::task::spawn_blocking(move || {
+        let mut logs = Vec::new();
+        if let Ok(entries) = fs::read_dir(&logs_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    logs.push(json!({ "name": name, "size": size }));
+                }
             }
         }
-    }
+        logs
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "logs": logs }))
 }
 
@@ -61,45 +67,71 @@ pub(super) async fn api_logs_get(
         .unwrap_or(250)
         .clamp(1, 5000);
     let filter = q.get("q").cloned().unwrap_or_default().to_lowercase();
-    let body_text = tokio::task::spawn_blocking(move || {
+    let read_res = tokio::task::spawn_blocking(move || -> Result<String, std::io::ErrorKind> {
         use std::io::{Read, Seek, SeekFrom};
         const MAX_LOG_TAIL_BYTES: u64 = 4 * 1024 * 1024;
-        let content = match fs::File::open(&p) {
-            Ok(mut f) => {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if len > MAX_LOG_TAIL_BYTES {
-                    let _ = f.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)));
-                }
-                let mut buf = Vec::with_capacity((len.min(MAX_LOG_TAIL_BYTES)) as usize);
-                let _ = f.read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).into_owned()
+        let mut f = fs::File::open(&p).map_err(|e| e.kind())?;
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let seeked = len > MAX_LOG_TAIL_BYTES;
+        if seeked {
+            let _ = f.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)));
+        }
+        let mut buf = Vec::with_capacity((len.min(MAX_LOG_TAIL_BYTES)) as usize);
+        let _ = f.read_to_end(&mut buf);
+        let slice = if seeked {
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                &buf[nl + 1..]
+            } else {
+                &buf[..]
             }
-            Err(_) => String::new(),
+        } else {
+            &buf[..]
         };
+        let content = String::from_utf8_lossy(slice);
         let lines: Vec<&str> = content
             .lines()
             .filter(|l| filter.is_empty() || l.to_lowercase().contains(&filter))
             .collect();
         let start = lines.len().saturating_sub(max_lines);
-        lines[start..].join("\n")
+        Ok(lines[start..].join("\n"))
     })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "name": name, "content": body_text })).into_response()
+    .await;
+    match read_res {
+        Ok(Ok(body_text)) => Json(json!({ "name": name, "content": body_text })).into_response(),
+        Ok(Err(std::io::ErrorKind::NotFound)) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "Log dosyası bulunamadı" }))).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Log okunamadı: {e:?}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Log okuma görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn api_hooks_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut hooks = Vec::new();
-    if let Ok(entries) = fs::read_dir(&state.paths.hooks_dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_file() {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                hooks.push(json!({ "name": name, "size": size }));
+    let hooks_dir = state.paths.hooks_dir.clone();
+    let hooks = tokio::task::spawn_blocking(move || {
+        let mut hooks = Vec::new();
+        if let Ok(entries) = fs::read_dir(&hooks_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    hooks.push(json!({ "name": name, "size": size }));
+                }
             }
         }
-    }
+        hooks
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "hooks": hooks }))
 }
 
@@ -110,7 +142,22 @@ pub(super) async fn api_hooks_get(
     let Some(p) = safe_resolve_under(&state.paths.hooks_dir, &name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçersiz hook" }))).into_response();
     };
-    Json(json!({ "name": name, "content": fs::read_to_string(&p).unwrap_or_default() })).into_response()
+    match tokio::task::spawn_blocking(move || fs::read_to_string(&p)).await {
+        Ok(Ok(content)) => Json(json!({ "name": name, "content": content })).into_response(),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "Hook dosyası bulunamadı" }))).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Hook okunamadı: {e}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Hook okuma görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 fn b64_encode(input: &[u8]) -> String {
@@ -138,6 +185,7 @@ fn b64_encode(input: &[u8]) -> String {
 }
 
 const WARM_PS_DEFAULT_TIMEOUT_SECS: u64 = 60;
+const MAX_PS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 struct WarmPsWorker {
     child: std::process::Child,
@@ -162,9 +210,25 @@ impl WarmPsWorker {
         }
         let mut child = ps_cmd.spawn().map_err(|e| format!("Warm PS başlatma hatası: {e}"))?;
         let _ = minus_core::assign_child_to_global_job(&child);
-        let mut stdin = child.stdin.take().ok_or_else(|| "Warm PS stdin yok".to_string())?;
-        let stdout_pipe = child.stdout.take().ok_or_else(|| "Warm PS stdout yok".to_string())?;
-        let (tx, stdout_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let kill_child = |c: &mut std::process::Child| {
+            let _ = c.kill();
+            let _ = c.wait();
+        };
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                kill_child(&mut child);
+                return Err("Warm PS stdin yok".to_string());
+            }
+        };
+        let stdout_pipe = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                kill_child(&mut child);
+                return Err("Warm PS stdout yok".to_string());
+            }
+        };
+        let (tx, stdout_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(256);
         std::thread::spawn(move || {
             use std::io::BufRead;
             let mut reader = std::io::BufReader::new(stdout_pipe);
@@ -189,12 +253,19 @@ impl WarmPsWorker {
         });
         {
             use std::io::Write;
-            writeln!(
+            if let Err(e) = writeln!(
                 stdin,
                 "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'"
-            )
-            .map_err(|e| format!("Warm PS init yazma hatası: {e}"))?;
-            stdin.flush().map_err(|e| format!("Warm PS init flush hatası: {e}"))?;
+            ) {
+                drop(stdin);
+                kill_child(&mut child);
+                return Err(format!("Warm PS init yazma hatası: {e}"));
+            }
+            if let Err(e) = stdin.flush() {
+                drop(stdin);
+                kill_child(&mut child);
+                return Err(format!("Warm PS init flush hatası: {e}"));
+            }
         }
         Ok(Self { child, stdin, stdout_rx, seq: 0 })
     }
@@ -205,10 +276,13 @@ impl WarmPsWorker {
             return Err(format!("Warm PS kapandı: {status}"));
         }
         self.seq = self.seq.wrapping_add(1);
-        let nonce = (now_ms() as u64)
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(std::process::id() as u64 ^ self.seq);
-        let marker = format!("__MINUS_PS_DONE_{}_{:016x}__:", self.seq, nonce);
+        let nonce_hex = minus_auth::generate_ephemeral_secret().unwrap_or_else(|_| {
+            let fallback = (now_ms() as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(std::process::id() as u64 ^ self.seq);
+            format!("{fallback:016x}")
+        });
+        let marker = format!("__MINUS_PS_DONE_{}_{}__:", self.seq, nonce_hex);
         let cmd_b64 = b64_encode(cmd.as_bytes());
         let cwd_b64 = b64_encode(cwd.to_string_lossy().as_bytes());
         let script = format!(
@@ -219,6 +293,7 @@ impl WarmPsWorker {
 
         let deadline = std::time::Instant::now() + timeout;
         let mut extra_out = String::new();
+        let mut extra_truncated = false;
         loop {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {
@@ -233,16 +308,32 @@ impl WarmPsWorker {
             if let Some(json_str) = trimmed.strip_prefix(&marker) {
                 let v: Value = serde_json::from_str(json_str)
                     .map_err(|e| format!("Warm PS JSON hatası: {e}"))?;
-                let rc = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                let rc_raw = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0);
+                let rc = i32::try_from(rc_raw).unwrap_or(if rc_raw < 0 { i32::MIN } else { i32::MAX });
                 let mut out = v.get("out").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 if !extra_out.is_empty() {
+                    if extra_truncated {
+                        extra_out.push_str("\n[çıktı 4 MB sınırını aştı]\n");
+                    }
                     extra_out.push_str(&out);
                     out = extra_out;
                 }
                 let err = v.get("err").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 return Ok((rc == 0, rc, out, err));
+            } else if extra_out.len() < MAX_PS_OUTPUT_BYTES {
+                let remaining = MAX_PS_OUTPUT_BYTES - extra_out.len();
+                if line.len() <= remaining {
+                    extra_out.push_str(&line);
+                } else {
+                    let mut end = remaining;
+                    while end > 0 && !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    extra_out.push_str(&line[..end]);
+                    extra_truncated = true;
+                }
             } else {
-                extra_out.push_str(&line);
+                extra_truncated = true;
             }
         }
     }
@@ -265,42 +356,119 @@ pub(super) fn shutdown_warm_ps() {
         }
 }
 
-fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String, bool), String> {
-    let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
-    if let Ok(mut slot) = global_warm_ps().lock() {
-        if slot.is_none()
-            && let Ok(w) = WarmPsWorker::spawn_new() {
-                *slot = Some(w);
-            }
-        if let Some(worker) = slot.as_mut() {
-            match worker.exec(cmd, cwd, timeout) {
-                Ok((ok, rc, out, err)) => return Ok((ok, rc, out, err, true)),
-                Err(err_msg) => {
-                    worker.kill_quiet();
-                    *slot = None;
-                    if err_msg.contains("zaman aşımı") {
-                        return Err(err_msg);
+fn read_pipe_bounded<R: std::io::Read + Send + 'static>(mut pipe: R, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            match pipe.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let take = (cap - buf.len()).min(n);
+                        buf.extend_from_slice(&tmp[..take]);
                     }
                 }
             }
         }
+        buf
+    })
+}
+
+fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String, bool), String> {
+    let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
+    let taken_worker = global_warm_ps().lock().ok().and_then(|mut slot| slot.take());
+    let worker_opt = match taken_worker {
+        Some(w) => Some(w),
+        None => WarmPsWorker::spawn_new().ok(),
+    };
+    if let Some(mut worker) = worker_opt {
+        match worker.exec(cmd, cwd, timeout) {
+            Ok((ok, rc, out, err)) => {
+                if let Ok(mut slot) = global_warm_ps().lock() {
+                    if slot.is_none() {
+                        *slot = Some(worker);
+                    } else {
+                        worker.kill_quiet();
+                    }
+                } else {
+                    worker.kill_quiet();
+                }
+                return Ok((ok, rc, out, err, true));
+            }
+            Err(err_msg) => {
+                worker.kill_quiet();
+                if err_msg.contains("zaman aşımı") {
+                    return Err(err_msg);
+                }
+            }
+        }
     }
-    // Güvenli soğuk yedek (sıfır hata garantisi)
+    // Güvenli soğuk yedek (Job Object + zaman aşımı + sınırlı pipe okuma)
     let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
     let mut ps_cmd = Command::new("powershell.exe");
     ps_cmd
         .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full])
         .env("JARVIS_TEMP_DIR", minus_core::jarvis_temp_dir())
-        .current_dir(cwd);
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         ps_cmd.creation_flags(0x0800_0000);
     }
-    let o = ps_cmd.output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
-    Ok((o.status.success(), o.status.code().unwrap_or(-1), stdout, stderr, false))
+    let mut child = ps_cmd.spawn().map_err(|e| e.to_string())?;
+    let _ = minus_core::assign_child_to_global_job(&child);
+    let stdout_handle = child.stdout.take().map(|p| read_pipe_bounded(p, MAX_PS_OUTPUT_BYTES));
+    let stderr_handle = child.stderr.take().map(|p| read_pipe_bounded(p, MAX_PS_OUTPUT_BYTES));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Soğuk PS zaman aşımı ({} sn)", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    Ok((status.success(), status.code().unwrap_or(-1), stdout, stderr, false))
+}
+
+fn validate_shell_cwd(raw_cwd: Option<&str>, root: &Path) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(canon_root);
+    };
+    let cand = Path::new(raw);
+    let target = if cand.is_absolute() {
+        cand.to_path_buf()
+    } else {
+        canon_root.join(cand)
+    };
+    let canon = fs::canonicalize(&target)
+        .map_err(|e| format!("Geçersiz cwd ({raw}): {e}"))?;
+    if !canon.is_dir() {
+        return Err("cwd bir klasör olmalıdır.".to_string());
+    }
+    if !canon.starts_with(&canon_root) {
+        return Err("Güvenlik engeli: cwd çalışma alanı kökünün dışında.".to_string());
+    }
+    Ok(canon)
 }
 
 pub(super) async fn api_shell(
@@ -325,12 +493,10 @@ pub(super) async fn api_shell(
     if let Err(reason) = state.supervisor.check_shell_command(cmd) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": reason, "posix_hint": hint }))).into_response();
     }
-    let cwd = body
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| state.paths.root.clone());
+    let cwd = match validate_shell_cwd(body.get("cwd").and_then(|v| v.as_str()), &state.paths.root) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))).into_response(),
+    };
     let t0 = now_ms();
     let cmd_owned = cmd.to_string();
     let cwd_bg = cwd.clone();
@@ -391,5 +557,25 @@ pub(super) async fn serve_static(
         .header(header::CACHE_CONTROL, cache)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::validate_shell_cwd;
+
+    #[test]
+    fn validate_shell_cwd_blocks_escape_and_files() {
+        let dir = std::env::temp_dir().join(format!("minus_ops_cwd_test_{}", std::process::id()));
+        let sub = dir.join("sub");
+        let _ = std::fs::create_dir_all(&sub);
+        let file = dir.join("f.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(validate_shell_cwd(None, &dir).is_ok());
+        assert!(validate_shell_cwd(Some("sub"), &dir).is_ok());
+        assert!(validate_shell_cwd(Some("f.txt"), &dir).is_err());
+        assert!(validate_shell_cwd(Some(".."), &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

@@ -14,13 +14,71 @@ fn is_builtin_cloud_provider(provider_or_id: &str) -> bool {
 
 #[cfg(test)]
 fn validate_cloud_base_url(raw: &str, provider_or_id: &str) -> Result<(), String> {
-    validate_cloud_base_url_inner(raw, is_builtin_cloud_provider(provider_or_id))
+    validate_cloud_base_url_inner(raw, is_builtin_cloud_provider(provider_or_id)).map(|_| ())
 }
 
-fn validate_cloud_base_url_inner(raw: &str, is_builtin: bool) -> Result<(), String> {
+fn check_cloud_ip(ip: std::net::IpAddr, is_builtin: bool) -> Result<(), String> {
+    let check_v4 = |v4: std::net::Ipv4Addr| -> Result<(), String> {
+        let oct = v4.octets();
+        let is_cgnat_or_meta = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+        if v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || is_cgnat_or_meta
+        {
+            return Err("Güvenlik engeli: link-local / metadata IP adreslerine izin verilmez.".into());
+        }
+        if is_builtin && (v4.is_loopback() || v4.is_private()) {
+            return Err("Yerleşik bulut sağlayıcıları yerel/özel IP adresine yönlendirilemez.".into());
+        }
+        Ok(())
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => check_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                check_v4(v4)
+            } else {
+                let seg0 = v6.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                if is_link_local || v6.is_unspecified() || v6.is_multicast() {
+                    return Err("Güvenlik engeli: link-local / geçersiz IPv6 adresine izin verilmez.".into());
+                }
+                if is_builtin && (v6.is_loopback() || is_ula) {
+                    return Err("Yerleşik bulut sağlayıcıları yerel IPv6 adresine yönlendirilemez.".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn resolve_host_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<Vec<std::net::SocketAddr>, String> {
+    let host_owned = host.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = std::net::ToSocketAddrs::to_socket_addrs(&(host_owned.as_str(), port))
+            .map(|iter| iter.collect::<Vec<_>>())
+            .map_err(|e| format!("DNS çözümlenemedi: {e}"));
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) => Err("DNS çözümlemesi boş adres döndürdü.".to_string()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("DNS çözümlemesi zaman aşımına uğradı (2s).".to_string()),
+    }
+}
+
+fn validate_cloud_base_url_inner(
+    raw: &str,
+    is_builtin: bool,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     // Cloudflare `{account_id}` şablonunu erken çıkışla atlamak yerine güvenli yer tutucuyla tam URL doğrulamasından geçir.
     let normalized = if trimmed.contains("{account_id}") {
@@ -44,45 +102,14 @@ fn validate_cloud_base_url_inner(raw: &str, is_builtin: bool) -> Result<(), Stri
         return Err("Yerleşik bulut sağlayıcıları yalnızca https:// kullanabilir.".into());
     }
     let host_trimmed = host_raw.trim_matches(|c| c == '[' || c == ']');
-    let check_v4 = |ip: std::net::Ipv4Addr| -> Result<(), String> {
-        let oct = ip.octets();
-        let is_cgnat_or_meta = oct[0] == 100 && (oct[1] & 0xc0) == 64;
-        if ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || is_cgnat_or_meta
-        {
-            return Err("Güvenlik engeli: link-local / metadata IP adreslerine izin verilmez.".into());
-        }
-        if is_builtin && (ip.is_loopback() || ip.is_private()) {
-            return Err("Yerleşik bulut sağlayıcıları yerel/özel IP adresine yönlendirilemez.".into());
-        }
-        Ok(())
-    };
-    let check_ip = |ip: std::net::IpAddr| -> Result<(), String> {
-        match ip {
-            std::net::IpAddr::V4(v4) => check_v4(v4),
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    check_v4(v4)
-                } else {
-                    let seg0 = v6.segments()[0];
-                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                    if is_link_local || v6.is_unspecified() || v6.is_multicast() {
-                        return Err("Güvenlik engeli: link-local / geçersiz IPv6 adresine izin verilmez.".into());
-                    }
-                    if is_builtin && (v6.is_loopback() || is_ula) {
-                        return Err("Yerleşik bulut sağlayıcıları yerel IPv6 adresine yönlendirilemez.".into());
-                    }
-                    Ok(())
-                }
-            }
-        }
-    };
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
     match host_trimmed.parse::<std::net::IpAddr>() {
-        Ok(ip) => check_ip(ip)?,
+        Ok(ip) => {
+            check_cloud_ip(ip, is_builtin)?;
+            Ok(Some((host_trimmed.to_string(), vec![std::net::SocketAddr::new(ip, port)])))
+        }
         Err(_) => {
             let dl = host_trimmed.to_ascii_lowercase();
             if dl == "metadata.google.internal"
@@ -94,17 +121,13 @@ fn validate_cloud_base_url_inner(raw: &str, is_builtin: bool) -> Result<(), Stri
             if is_builtin && (dl == "localhost" || dl.ends_with(".localhost")) {
                 return Err("Yerleşik bulut sağlayıcıları localhost'a yönlendirilemez.".into());
             }
-            if is_builtin {
-                let port = parsed.port_or_known_default().unwrap_or(443);
-                if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host_trimmed, port)) {
-                    for sa in addrs {
-                        check_ip(sa.ip())?;
-                    }
-                }
+            let addrs = resolve_host_with_timeout(host_trimmed, port, Duration::from_secs(2))?;
+            for sa in &addrs {
+                check_cloud_ip(sa.ip(), is_builtin)?;
             }
+            Ok(Some((host_trimmed.to_string(), addrs)))
         }
     }
-    Ok(())
 }
 
 fn build_public_providers_resp(data_dir: &Path) -> Value {
@@ -348,6 +371,43 @@ pub(super) async fn api_cloud_providers_test(
     let Some(cfg) = cfg_opt else {
         return Json(json!({ "ok": false, "error": "Sağlayıcı bulunamadı" }));
     };
+    let is_builtin = is_builtin_cloud_provider(&cfg.id) || is_builtin_cloud_provider(&cfg.provider);
+    let url_to_check = if cfg.base_url.trim().is_empty() {
+        default_base_url(&cfg.provider, &cfg.account_id)
+    } else if cfg.provider.eq_ignore_ascii_case("cloudflare") && !cfg.account_id.trim().is_empty() {
+        cfg.base_url.replace("{account_id}", cfg.account_id.trim())
+    } else {
+        cfg.base_url.clone()
+    };
+    let resolved_res = tokio::task::spawn_blocking(move || validate_cloud_base_url_inner(&url_to_check, is_builtin))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let pinned_host_addrs = match resolved_res {
+        Ok(v) => v,
+        Err(e) => {
+            return Json(json!({
+                "ok": false,
+                "id": cfg.id,
+                "error": format!("Güvenlik doğrulaması başarısız: {e}")
+            }));
+        }
+    };
+    let mut client_builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30));
+    if let Some((ref host, ref addrs)) = pinned_host_addrs {
+        client_builder = client_builder.resolve_to_addrs(host, addrs);
+    }
+    let pinned_http = match client_builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return Json(json!({
+                "ok": false,
+                "id": cfg.id,
+                "error": format!("HTTP istemcisi oluşturulamadı: {e}")
+            }));
+        }
+    };
     let model = cfg.resolved_model();
     let ping_payload = json!({
         "model": model,
@@ -356,7 +416,7 @@ pub(super) async fn api_cloud_providers_test(
         "messages": [{ "role": "user", "content": "Reply with OK only." }]
     });
     let t0 = std::time::Instant::now();
-    match send_cloud_chat_once(&state.http, &cfg, &ping_payload).await {
+    match send_cloud_chat_once(&pinned_http, &cfg, &ping_payload).await {
         Ok(val) => {
             let reply = val
                 .pointer("/choices/0/message/content")
@@ -443,5 +503,10 @@ mod cloud_url_tests {
         assert!(validate_cloud_base_url(&cf_meta_bypass, "custom").is_err());
         assert!(validate_cloud_base_url(&cf_local_bypass, "openai").is_err());
         assert!(validate_cloud_base_url(&cf_http_bypass, "cloudflare").is_err());
+
+        // Custom sağlayıcılarda da metadata/link-local/CGNAT ve çözümlenemeyen DNS engellenmeli
+        assert!(validate_cloud_base_url("http://100.64.0.1/v1", "custom").is_err());
+        assert!(validate_cloud_base_url("http://[fe80::1]/v1", "custom").is_err());
+        assert!(validate_cloud_base_url("http://nonexistent.invalid.example.test/v1", "custom").is_err());
     }
 }

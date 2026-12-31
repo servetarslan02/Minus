@@ -2,8 +2,12 @@
 //! gerçek zamanlı `<think>` akış ayırıcı (`ThinkingStreamSplitter`) ve
 //! tekrar/sonsuz döngü koruması (`RepetitionGuard`).
 
+pub mod error_advisor;
+pub mod progress;
 mod stream;
-pub use stream::{extract_healed_tool_calls, RepetitionGuard, ThinkingStreamSplitter};
+pub use error_advisor::{classify_tool_error, format_recovery_hint, ToolErrorAdvice, ToolErrorKind};
+pub use progress::{ProgressGuard, ProgressVerdict, ToolObservation};
+pub use stream::{extract_healed_tool_calls, split_text_tool_calls, RepetitionGuard, ThinkingStreamSplitter, ToolTagHold};
 
 use serde_json::{json, Value};
 
@@ -79,7 +83,7 @@ pub fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
             }
         }
 
-        // Satır içi çoklu/tekli backtick (`...`, ``...``, ```...```)
+        // Satır içi çoklu/tekli backtick (`...`, ``...``, ```...``` — en fazla 4096 bayt çok satırlı)
         if bytes[i] == b'`' {
             let start = i;
             let mut ticks = 0usize;
@@ -87,11 +91,9 @@ pub fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
                 ticks += 1;
             }
             let mut j = i + ticks;
+            let scan_limit = (j + 4096).min(len);
             let mut closed = None;
-            while j < len {
-                if bytes[j] == b'\n' {
-                    break;
-                }
+            while j < scan_limit {
                 if bytes[j] == b'`' {
                     let mut close_ticks = 0usize;
                     while j + close_ticks < len && bytes[j + close_ticks] == b'`' {
@@ -145,10 +147,18 @@ pub fn find_think_spans(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let body_start = start + open_tag.len();
-        let end = if let Some(rel_end) = lower[body_start..].find(close_tag) {
-            body_start + rel_end + close_tag.len()
-        } else {
-            text.len()
+        let mut close_search = body_start;
+        let end = loop {
+            if let Some(rel_end) = lower[close_search..].find(close_tag) {
+                let close_pos = close_search + rel_end;
+                if in_any_span(close_pos, &code_spans) {
+                    close_search = close_pos + close_tag.len();
+                    continue;
+                }
+                break close_pos + close_tag.len();
+            } else {
+                break text.len();
+            }
         };
         spans.push((start, end));
         search_from = end;
@@ -166,15 +176,19 @@ pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
     if s.is_empty() {
         return None;
     }
-    if s.starts_with("```") {
-        if let Some(nl) = s.find('\n') {
-            s = s[nl + 1..].trim().to_string();
-        } else {
-            s = s.trim_start_matches('`').trim().to_string();
+    if let Some(fence_ch) = s.chars().next().filter(|&c| c == '`' || c == '~') {
+        let fence_len = s.chars().take_while(|&c| c == fence_ch).count();
+        if fence_len >= 3 {
+            if let Some(nl) = s.find('\n') {
+                s = s[nl + 1..].trim().to_string();
+            } else {
+                s = s.trim_start_matches(fence_ch).trim().to_string();
+            }
+            let trimmed_end = s.trim_end_matches(fence_ch);
+            if s.len() - trimmed_end.len() >= fence_len {
+                s = trimmed_end.trim().to_string();
+            }
         }
-    }
-    if let Some(rest) = s.strip_suffix("```") {
-        s = rest.trim().to_string();
     }
 
     if let Ok(v) = serde_json::from_str::<Value>(&s) {
@@ -214,6 +228,7 @@ pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
 fn escape_raw_control_chars_in_strings(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
     let mut in_str = false;
+    let mut quote_char = '"';
     let mut escaped = false;
     for c in input.chars() {
         if in_str {
@@ -223,7 +238,7 @@ fn escape_raw_control_chars_in_strings(input: &str) -> String {
             } else if c == '\\' {
                 out.push(c);
                 escaped = true;
-            } else if c == '"' {
+            } else if c == quote_char {
                 out.push(c);
                 in_str = false;
             } else if c == '\n' {
@@ -232,12 +247,19 @@ fn escape_raw_control_chars_in_strings(input: &str) -> String {
                 out.push_str("\\r");
             } else if c == '\t' {
                 out.push_str("\\t");
+            } else if c == '\x08' {
+                out.push_str("\\b");
+            } else if c == '\x0c' {
+                out.push_str("\\f");
+            } else if (c as u32) < 0x20 {
+                out.push_str(&format!("\\u{:04x}", c as u32));
             } else {
                 out.push(c);
             }
         } else {
-            if c == '"' {
+            if c == '"' || c == '\'' {
                 in_str = true;
+                quote_char = c;
             }
             out.push(c);
         }
@@ -484,6 +506,14 @@ pub struct HealedToolCall {
 /// Native `delta.tool_calls` argüman dizesini onarır (boşsa `{}`, bozuksa `repair_relaxed_json`).
 /// Yalnızca JSON nesnesi (`Value::Object`) kabul edilir; primitif/dizi HTTP 400'e yol açacağı için reddedilir.
 pub fn heal_tool_arguments(raw: &str) -> Result<(Value, bool), String> {
+    const MAX_TOOL_ARGS_BYTES: usize = 2 * 1024 * 1024;
+    if raw.len() > MAX_TOOL_ARGS_BYTES {
+        return Err(format!(
+            "Araç argümanı boyut tavanını aştı ({} > {} bayt)",
+            raw.len(),
+            MAX_TOOL_ARGS_BYTES
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok((json!({}), false));

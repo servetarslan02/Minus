@@ -20,6 +20,7 @@ data/io_guard.json
 # === Tarayıcı Profilleri, Önbellekler ve Çalışma Veritabanları ===
 data/veri/cdp-profile/
 data/veri/webview2-profile/
+data/veri/webview2-browser-profile/
 data/veri/slot-kv/
 data/veri/tarayici/
 data/veri/arac-ciktilar/
@@ -28,6 +29,7 @@ data/veri/kaggle-tum-test/
 data/veri/uretim-bekleyen/
 __pycache__/
 *.pyc
+.ruff_cache/
 data/veri/*.db
 data/veri/*.db-wal
 data/veri/*.db-shm
@@ -49,6 +51,8 @@ Microsoft/
 araclar/
 calismalar/
 .serena/
+.playwright-mcp/
+Logo/
 
 # === Derleme Çıktıları ve Bağımlılıklar ===
 app-rust/target/

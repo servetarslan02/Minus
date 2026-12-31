@@ -1,116 +1,69 @@
 import React from "react";
-import { motion } from "framer-motion";
-import { Sparkles, ArrowRight } from "lucide-react";
-import { MinusLogo } from "../ui.jsx";
-import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
+import { ArrowUpRight } from "lucide-react";
+import { MinusLogo, StatusDot } from "../ui.jsx";
 import { QUICK_PROMPTS } from "./ChatWidgets.jsx";
 
 export default function ChatWelcome({ ctx }) {
-  const { greeting, sendMessage } = ctx;
-  return (
-    <>
-              <motion.div
-                initial={{ opacity: 0, y: 14 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.34, ease: EASE_OUT_EXPO }}
-                className="my-auto flex flex-col items-center text-center py-10 px-4 relative"
-              >
-                <div className="relative mb-5">
-                  <div
-                    style={{
-                      background:
-                        "radial-gradient(circle, var(--accent-soft) 0%, transparent 72%)",
-                    }}
-                    className="pointer-events-none absolute -inset-10 rounded-full blur-2xl"
-                  />
-                  <MinusLogo size={56} className="relative rounded-[16px] shadow-lg" />
-                </div>
-                <div className="glass-btn-accent inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium mb-3">
-                  <Sparkles className="w-3 h-3" />
-                  <span>{greeting}</span>
-                </div>
-                <motion.h1
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.28, delay: 0.05, ease: EASE_OUT_EXPO }}
-                  className="glass-heading text-[30px] sm:text-[34px] font-semibold tracking-[-0.025em] mb-7 leading-tight"
-                >
-                  Nasıl yardımcı olabilirim?
-                </motion.h1>
+  const { activeEngineLabel, activeModel, greeting, modelUp, sendMessage } = ctx;
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 w-full max-w-[680px] text-left">
-                  {QUICK_PROMPTS.map((q, qi) => {
-                    const Icon = q.icon;
-                    const toneMap = {
-                      accent: {
-                        bg: "var(--accent-soft)",
-                        border: "var(--accent-border)",
-                        color: "var(--accent-text)",
-                      },
-                      success: {
-                        bg: "var(--success-soft)",
-                        border: "var(--success-border)",
-                        color: "var(--success-text)",
-                      },
-                      warning: {
-                        bg: "var(--warning-soft)",
-                        border: "var(--warning-border)",
-                        color: "var(--warning-text)",
-                      },
-                      info: {
-                        bg: "var(--info-soft)",
-                        border: "var(--info-border)",
-                        color: "var(--info-text)",
-                      },
-                    };
-                    const st = toneMap[q.tone] || toneMap.accent;
-                    return (
-                      <motion.button
-                        key={q.cmd}
-                        type="button"
-                        initial={{ opacity: 0, y: 10 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        whileHover={{ y: -2 }}
-                        whileTap={{ scale: 0.985 }}
-                        transition={{
-                          duration: 0.22,
-                          delay: 0.12 + qi * 0.045,
-                          ease: EASE_OUT_EXPO,
-                        }}
-                        onClick={() => sendMessage(q.cmd)}
-                        className="group h-full p-4 rounded-2xl surface-card cursor-pointer flex items-start gap-3.5 text-left"
-                      >
-                        <div
-                          style={{
-                            background: st.bg,
-                            borderColor: st.border,
-                            color: st.color,
-                          }}
-                          className="w-9 h-9 rounded-xl border flex items-center justify-center shrink-0"
-                        >
-                          <Icon className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0 flex-1 text-left">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                              {q.title}
-                            </span>
-                            <ArrowRight className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 group-hover:text-[var(--accent-text)] transition shrink-0" />
-                          </div>
-                          <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 truncate">
-                            {q.desc}
-                          </div>
-                          <div className="mt-2.5">
-                            <span className="inline-block text-[10.5px] font-mono px-2 py-0.5 rounded-md bg-[var(--bg-canvas)]/70 border border-[var(--border)] text-[var(--text-secondary)] group-hover:border-[var(--accent-border)] group-hover:text-[var(--accent-text)] transition">
-                              {q.cmd}
-                            </span>
-                          </div>
-                        </div>
-                      </motion.button>
-                    );
-                  })}
+  return (
+    <div className="my-auto w-full max-w-[680px] mx-auto py-12 px-2 flex flex-col items-start text-left select-none">
+      {/* Sade, yüksek kaliteli başlık */}
+      <div className="flex items-center gap-3 mb-5">
+        <MinusLogo size={38} className="rounded-[11px] border border-[var(--border)]" />
+        <div className="flex flex-col">
+          <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+            <span>{greeting}</span>
+            <span className="opacity-40">·</span>
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+              <StatusDot state={modelUp ? "on" : "off"} className="w-1.5 h-1.5" />
+              <span className="truncate max-w-[220px]">{activeModel}</span>
+              {activeEngineLabel ? (
+                <span className="text-[var(--text-muted)]">({activeEngineLabel})</span>
+              ) : null}
+            </span>
+          </div>
+          <h1 className="text-[24px] sm:text-[26px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] leading-snug mt-0.5">
+            Bugün ne üzerinde çalışalım?
+          </h1>
+        </div>
+      </div>
+
+      {/* Minimal, şeffaf Antigravity tarzı hızlı eylem ızgarası */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full">
+        {QUICK_PROMPTS.map((q) => {
+          const Icon = q.icon;
+          return (
+            <button
+              key={q.cmd}
+              type="button"
+              onClick={() => sendMessage(q.cmd)}
+              className="group p-3.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/55 hover:bg-[var(--bg-surface)] hover:border-[var(--border-strong)] transition-colors cursor-pointer flex items-start gap-3 text-left"
+            >
+              <div className="w-8 h-8 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 flex items-center justify-center text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] transition-colors shrink-0 mt-0.5">
+                <Icon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
+                    {q.title}
+                  </span>
+                  <ArrowUpRight className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-hover:text-[var(--text-primary)] transition-opacity shrink-0" />
                 </div>
-              </motion.div>
-    </>
+                <div className="text-[12px] text-[var(--text-muted)] mt-0.5 leading-snug line-clamp-2">
+                  {q.desc}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-muted)]">
+        <span><code className="font-mono text-[var(--text-secondary)]">@dosya</code> ile bağlam ekle</span>
+        <span><code className="font-mono text-[var(--text-secondary)]">/komut</code> ile hızlı işlem</span>
+        <span><code className="font-mono text-[var(--text-secondary)]">Ctrl+K</code> Stüdyo</span>
+      </div>
+    </div>
   );
 }

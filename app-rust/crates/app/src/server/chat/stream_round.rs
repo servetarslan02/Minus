@@ -25,31 +25,70 @@ pub(super) struct StreamRoundOutcome {
     pub(super) text_loop_warning: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_stream_round(
-    state_bg: &Arc<AppState>,
-    job_bg: &Arc<StreamJob>,
-    backend_base: &str,
-    request_model: &str,
-    cloud_provider: Option<&minus_agent::cloud::CloudProviderConfig>,
-    messages: &[Value],
-    tools_schema: &Value,
-    reasoning_effort_bg: &str,
-    max_tokens: Option<u64>,
-    _round: usize,
-    round_prompt_tok: u64,
-    prev_cached_ctx: u64,
-    can_retry_overflow: bool,
-    full_text: &mut String,
-    full_reasoning: &mut String,
-    total_gen_tok: &mut u64,
-    sent_stopped: &mut bool,
-    rep_guard: &mut RepetitionGuard,
-    turn_telem: &mut UsageTelemetry,
-    sentence_buf: &mut minus_audio::SentenceStreamBuffer,
-    total_tool_healed: &mut u32,
-    total_tool_errors: &mut u32,
-) -> StreamRoundOutcome {
+struct LiveMetricsGuard<'a>(&'a Arc<AppState>);
+
+impl Drop for LiveMetricsGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut lm) = self.0.live_metrics.lock() {
+            lm.active = 0;
+            lm.phase = "idle".to_string();
+        }
+    }
+}
+
+const MAX_ACCUMULATED_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOOL_CALLS_PER_ROUND: usize = 64;
+const MAX_TOOL_ARGS_BYTES: usize = 512 * 1024;
+
+fn push_bounded_str(dst: &mut String, chunk: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes || chunk.is_empty() {
+        return;
+    }
+    let rem = max_bytes - dst.len();
+    if chunk.len() <= rem {
+        dst.push_str(chunk);
+    } else {
+        let mut end = rem;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        dst.push_str(&chunk[..end]);
+    }
+}
+
+/// Bir model turunun değişmeyen girdileri.
+pub(super) struct RoundRequest<'a> {
+    pub(super) state_bg: &'a Arc<AppState>,
+    pub(super) job_bg: &'a Arc<StreamJob>,
+    pub(super) backend_base: &'a str,
+    pub(super) request_model: &'a str,
+    pub(super) cloud_provider: Option<&'a minus_agent::cloud::CloudProviderConfig>,
+    pub(super) messages: &'a [Value],
+    pub(super) tools_schema: &'a Value,
+    pub(super) reasoning_effort_bg: &'a str,
+    pub(super) max_tokens: Option<u64>,
+    pub(super) round: usize,
+    pub(super) round_prompt_tok: u64,
+    pub(super) prev_cached_ctx: u64,
+    pub(super) can_retry_overflow: bool,
+}
+
+/// Sohbet turu boyunca biriken, her model turunun güncellediği durum.
+pub(super) struct TurnProgress<'a> {
+    pub(super) full_text: &'a mut String,
+    pub(super) full_reasoning: &'a mut String,
+    pub(super) total_gen_tok: &'a mut u64,
+    pub(super) sent_stopped: &'a mut bool,
+    pub(super) rep_guard: &'a mut RepetitionGuard,
+    pub(super) turn_telem: &'a mut UsageTelemetry,
+    pub(super) sentence_buf: &'a mut minus_audio::SentenceStreamBuffer,
+    pub(super) total_tool_healed: &'a mut u32,
+    pub(super) total_tool_errors: &'a mut u32,
+}
+
+pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> StreamRoundOutcome {
+    let RoundRequest { state_bg, job_bg, backend_base, request_model, cloud_provider, messages, tools_schema, reasoning_effort_bg, max_tokens, round, round_prompt_tok, prev_cached_ctx, can_retry_overflow } = request;
+    let TurnProgress { full_text, full_reasoning, total_gen_tok, sent_stopped, rep_guard, turn_telem, sentence_buf, total_tool_healed, total_tool_errors } = progress;
     let push = |b: Bytes| push_sse_event(job_bg, b);
     let mut should_break = false;
     let mut context_overflow = false;
@@ -131,11 +170,14 @@ pub(super) async fn run_stream_round(
                     lm.prompt_tokens = est_total_prompt_tok;
                     lm.output_tokens = 0;
                 }
+                let _live_metrics_guard = LiveMetricsGuard(state_bg);
 
                 let mut round_text = String::new();
+                let mut tag_hold = minus_agent::ToolTagHold::default();
                 let mut think_splitter = ThinkingStreamSplitter::new(None);
                 let mut tc_acc: std::collections::BTreeMap<usize, (String, String, String)> =
                     std::collections::BTreeMap::new();
+                let mut current_sse_event: Option<String> = None;
                 let mut round_error = false;
                 let mut round_error_text: Option<String> = None;
                 let mut saw_done_or_finish = false;
@@ -178,7 +220,7 @@ pub(super) async fn run_stream_round(
                                         let code = resp.status().as_u16();
                                         let txt = resp.text().await.unwrap_or_default();
                                         if is_model_loading_error(code, &txt)
-                                            && wait_start.elapsed() < Duration::from_secs(120)
+                                            && wait_start.elapsed() < Duration::from_secs(180)
                                         {
                                             if last_ka.elapsed() >= Duration::from_secs(4) {
                                                 push(Bytes::from_static(b": keepalive\n\n"));
@@ -191,7 +233,7 @@ pub(super) async fn run_stream_round(
                                     }
                                     Err(e) => {
                                         if is_local_model_booting(state_bg)
-                                            && wait_start.elapsed() < Duration::from_secs(120)
+                                            && wait_start.elapsed() < Duration::from_secs(180)
                                         {
                                             if last_ka.elapsed() >= Duration::from_secs(4) {
                                                 push(Bytes::from_static(b": keepalive\n\n"));
@@ -239,7 +281,42 @@ pub(super) async fn run_stream_round(
                             let item = match timed {
                                 Ok(Some(it)) => it,
                                 Ok(None) => {
+                                    if !raw_buf.is_empty() {
+                                        let tail_line = String::from_utf8_lossy(&raw_buf).trim().to_string();
+                                        raw_buf.clear();
+                                        if let Some(data_str) = tail_line.strip_prefix("data:") {
+                                            let trimmed = data_str.trim();
+                                            if trimmed == "[DONE]" {
+                                                saw_done_or_finish = true;
+                                            } else if current_sse_event.as_deref() == Some("error") {
+                                                let err_s = serde_json::from_str::<Value>(trimmed)
+                                                    .ok()
+                                                    .and_then(|v| {
+                                                        v.pointer("/error/message")
+                                                            .or_else(|| v.get("error"))
+                                                            .or_else(|| v.get("message"))
+                                                            .and_then(|x| x.as_str())
+                                                            .map(String::from)
+                                                    })
+                                                    .unwrap_or_else(|| trimmed.to_string());
+                                                let msg = json!({ "type": "error", "error": err_s });
+                                                push(Bytes::from(format!("data: {msg}\n\n")));
+                                                *sent_stopped = true;
+                                                round_error = true;
+                                                round_error_text = Some(err_s);
+                                            } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                                turn_telem.ingest_chunk(&v);
+                                                if v.pointer("/choices/0/finish_reason")
+                                                    .and_then(|x| x.as_str())
+                                                    .is_some_and(|s| !s.is_empty())
+                                                {
+                                                    saw_done_or_finish = true;
+                                                }
+                                            }
+                                        }
+                                    }
                                     if !saw_done_or_finish
+                                        && !round_error
                                         && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled
                                         && text_loop_warning.is_none()
                                     {
@@ -288,8 +365,34 @@ pub(super) async fn run_stream_round(
                                     while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                                         let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
                                         let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                                        if line.is_empty() {
+                                            current_sse_event = None;
+                                            continue;
+                                        }
+                                        if let Some(ev_name) = line.strip_prefix("event:") {
+                                            current_sse_event = Some(ev_name.trim().to_ascii_lowercase());
+                                            continue;
+                                        }
                                         if let Some(data_str) = line.strip_prefix("data:") {
                                             let trimmed = data_str.trim();
+                                            if current_sse_event.as_deref() == Some("error") {
+                                                let err_s = serde_json::from_str::<Value>(trimmed)
+                                                    .ok()
+                                                    .and_then(|v| {
+                                                        v.pointer("/error/message")
+                                                            .or_else(|| v.get("error"))
+                                                            .or_else(|| v.get("message"))
+                                                            .and_then(|x| x.as_str())
+                                                            .map(String::from)
+                                                    })
+                                                    .unwrap_or_else(|| trimmed.to_string());
+                                                let msg = json!({ "type": "error", "error": err_s });
+                                                push(Bytes::from(format!("data: {msg}\n\n")));
+                                                *sent_stopped = true;
+                                                round_error = true;
+                                                round_error_text = Some(err_s);
+                                                break;
+                                            }
                                             if trimmed == "[DONE]" {
                                                 saw_done_or_finish = true;
                                                 continue;
@@ -365,7 +468,7 @@ pub(super) async fn run_stream_round(
                                                     }
                                                 }
                                                 if let Some(rc) = rc_opt {
-                                                    full_reasoning.push_str(rc);
+                                                    push_bounded_str(full_reasoning, rc, MAX_ACCUMULATED_TEXT_BYTES);
                                                     let ev = json!({
                                                         "type": "agent_choice_reasoning",
                                                         "content": rc
@@ -375,16 +478,17 @@ pub(super) async fn run_stream_round(
                                                 if let Some(delta) = ct_opt {
                                                     let (th_delta, ans_delta) = think_splitter.push(delta);
                                                     if !th_delta.is_empty() {
-                                                        full_reasoning.push_str(&th_delta);
+                                                        push_bounded_str(full_reasoning, &th_delta, MAX_ACCUMULATED_TEXT_BYTES);
                                                         let ev = json!({
                                                             "type": "agent_choice_reasoning",
                                                             "content": th_delta
                                                         });
                                                         push(Bytes::from(format!("data: {ev}\n\n")));
                                                     }
+                                                    push_bounded_str(&mut round_text, &ans_delta, MAX_ACCUMULATED_TEXT_BYTES);
+                                                    let ans_delta = tag_hold.push(&ans_delta);
                                                     if !ans_delta.is_empty() {
-                                                        round_text.push_str(&ans_delta);
-                                                        full_text.push_str(&ans_delta);
+                                                        push_bounded_str(full_text, &ans_delta, MAX_ACCUMULATED_TEXT_BYTES);
                                                         let ev = json!({
                                                             "type": "agent_choice",
                                                             "content": ans_delta
@@ -408,23 +512,42 @@ pub(super) async fn run_stream_round(
                                                     }
                                                 }
                                                 if let Some(arr) = tc_arr {
-                                                    for item in arr {
-                                                        let idx = item.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                                    for (arr_pos, item) in arr.iter().enumerate() {
+                                                        let id_opt = item.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+                                                        let idx = match item.get("index").and_then(|x| x.as_u64()) {
+                                                            Some(i) => i as usize,
+                                                            None => {
+                                                                if let Some(id) = id_opt {
+                                                                    tc_acc
+                                                                        .iter()
+                                                                        .find(|(_, (eid, _, _))| eid == id)
+                                                                        .map(|(&k, _)| k)
+                                                                        .unwrap_or_else(|| tc_acc.len())
+                                                                } else {
+                                                                    tc_acc.keys().next_back().copied().unwrap_or(arr_pos)
+                                                                }
+                                                            }
+                                                        };
+                                                        if !tc_acc.contains_key(&idx) && tc_acc.len() >= MAX_TOOL_CALLS_PER_ROUND {
+                                                            continue;
+                                                        }
                                                         let entry = tc_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
-                                                        if let Some(id) = item.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                                        if let Some(id) = id_opt {
                                                             entry.0 = id.to_string();
                                                         }
                                                         let nm_delta = item.pointer("/function/name").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
-                                                        if let Some(nm) = nm_delta {
-                                                            entry.1.push_str(nm);
+                                                        if let Some(nm) = nm_delta
+                                                            && entry.1 != nm
+                                                        {
+                                                            push_bounded_str(&mut entry.1, nm, 256);
                                                         }
                                                         let ag_delta = item.pointer("/function/arguments").and_then(|x| x.as_str()).unwrap_or("");
                                                         if !ag_delta.is_empty() {
-                                                            entry.2.push_str(ag_delta);
+                                                            push_bounded_str(&mut entry.2, ag_delta, MAX_TOOL_ARGS_BYTES);
                                                         }
                                                         if nm_delta.is_some() || !ag_delta.is_empty() {
                                                             let partial_id = if entry.0.is_empty() {
-                                                                format!("call_{}_{}", _round, idx)
+                                                                format!("call_{}_{}", round, idx)
                                                             } else {
                                                                 entry.0.clone()
                                                             };
@@ -477,6 +600,16 @@ pub(super) async fn run_stream_round(
                     }
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
+                if text_loop_warning.is_some() || context_overflow || *sent_stopped || round_error {
+                    let (fl_r, fl_c) = think_splitter.flush();
+                    if !fl_r.is_empty() {
+                        push_bounded_str(full_reasoning, &fl_r, MAX_ACCUMULATED_TEXT_BYTES);
+                    }
+                    if !fl_c.is_empty() {
+                        push_bounded_str(&mut round_text, &fl_c, MAX_ACCUMULATED_TEXT_BYTES);
+                        push_bounded_str(full_text, &fl_c, MAX_ACCUMULATED_TEXT_BYTES);
+                    }
+                }
                 if let Some(warn) = text_loop_warning {
                     return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, stream_failed: false, error_text: None, finish_reason: last_finish_reason, text_loop_warning: Some(warn) };
                 }
@@ -491,22 +624,41 @@ pub(super) async fn run_stream_round(
                 // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
                 let (fl_r, fl_c) = think_splitter.flush();
                 if !fl_r.is_empty() {
-                    full_reasoning.push_str(&fl_r);
+                    push_bounded_str(full_reasoning, &fl_r, MAX_ACCUMULATED_TEXT_BYTES);
                     let ev = json!({
                         "type": "agent_choice_reasoning",
                         "content": fl_r
                     });
                     push(Bytes::from(format!("data: {ev}\n\n")));
                 }
-                if !fl_c.is_empty() {
-                    round_text.push_str(&fl_c);
-                    full_text.push_str(&fl_c);
+                push_bounded_str(&mut round_text, &fl_c, MAX_ACCUMULATED_TEXT_BYTES);
+                // Model aynı turda hem yapısal hem metin biçiminde çağrı verebilir; metin olanlar da çalışır.
+                let shown = round_text.len().saturating_sub(tag_hold.held_len() + fl_c.len());
+                let (text_calls, clean_text) = minus_agent::split_text_tool_calls(&round_text);
+                let head = round_text.get(..shown).unwrap_or_default();
+                let fl_c = clean_text.strip_prefix(head).map_or(fl_c, str::to_string);
+                round_text = clean_text;
+                if !fl_c.trim().is_empty() {
+                    push_bounded_str(full_text, &fl_c, MAX_ACCUMULATED_TEXT_BYTES);
                     let ev = json!({
                         "type": "agent_choice",
                         "content": fl_c
                     });
                     push(Bytes::from(format!("data: {ev}\n\n")));
                     for s in sentence_buf.push(&fl_c) {
+                        if let Err(loop_err) = rep_guard.check_text_loop(&s) {
+                            rep_guard.clear_text_lines();
+                            return StreamRoundOutcome {
+                                round_text,
+                                calls_to_run: Vec::new(),
+                                should_break: false,
+                                context_overflow: false,
+                                stream_failed: false,
+                                error_text: None,
+                                finish_reason: last_finish_reason,
+                                text_loop_warning: Some(loop_err),
+                            };
+                        }
                         let ev_s = json!({
                             "type": "tts_sentence",
                             "sentence": s
@@ -515,93 +667,67 @@ pub(super) async fn run_stream_round(
                     }
                 }
                 let mut calls_to_run: Vec<(String, String, Value, Option<String>)> = Vec::new();
-                if !tc_acc.is_empty() {
-                    for (idx, (id, nm, arg_str)) in tc_acc {
-                        let call_id = if id.is_empty() {
-                            format!("call_{}_{}", _round, idx)
-                        } else {
-                            id
-                        };
-                        match heal_tool_arguments(&arg_str) {
-                            Ok((v, healed)) => {
+                for (idx, (id, nm, arg_str)) in tc_acc {
+                    let call_id = if id.is_empty() {
+                        format!("call_{}_{}", round, idx)
+                    } else {
+                        id
+                    };
+                    match heal_tool_arguments(&arg_str) {
+                        Ok((v, healed)) => {
+                            if healed {
+                                *total_tool_healed += 1;
+                            }
+                            calls_to_run.push((call_id, nm, v, None));
+                        }
+                        Err(e) => {
+                            *total_tool_errors += 1;
+                            let err_msg = format!(
+                                "Hata: Araç argümanları geçerli JSON değil ({nm}): {e}. Ham veri: {}",
+                                truncate_utf8_chars(&arg_str, 400)
+                            );
+                            calls_to_run.push((call_id, nm, json!({}), Some(err_msg)));
+                        }
+                    }
+                }
+                let has_native = !calls_to_run.is_empty();
+                let mut from_text = Vec::new();
+                for (idx, tc) in text_calls.into_iter().enumerate() {
+                    // `call:ad{...}` düz yazıda da geçebilir; yapısal çağrı varken yalnızca etiketli biçim sayılır.
+                    let ambiguous = has_native && tc.format == "gemma_call";
+                    if ambiguous || calls_to_run.iter().any(|(_, n, a, _)| *n == tc.name && *a == tc.arguments) {
+                        continue;
+                    }
+                    if tc.healed {
+                        *total_tool_healed += 1;
+                    }
+                    from_text.push((format!("call_{round}_t{idx}"), tc.name, tc.arguments, None));
+                }
+                // Metin, yapısal çağrılardan önce üretilir; yürütme sırası da öyle.
+                calls_to_run.splice(0..0, from_text);
+                // KV-Cache-Safe call_expert_tool gateway unwrap
+                // Unwrap BEFORE repetition guard so distinct inner tools aren't conflated.
+                for entry in calls_to_run.iter_mut() {
+                    if entry.1 == "call_expert_tool" && entry.3.is_none() {
+                        match unwrap_expert_call(&entry.2) {
+                            Ok((name, args, healed)) => {
                                 if healed {
                                     *total_tool_healed += 1;
                                 }
-                                if let Err(loop_err) = rep_guard.check_tool_call(&nm, &v) {
-                                    *total_tool_errors += 1;
-                                    calls_to_run.push((call_id, nm, v, Some(loop_err)));
-                                } else {
-                                    calls_to_run.push((call_id, nm, v, None));
-                                }
+                                entry.1 = name;
+                                entry.2 = args;
                             }
                             Err(e) => {
                                 *total_tool_errors += 1;
-                                let err_msg = format!(
-                                    "Hata: Araç argümanları geçerli JSON değil ({nm}): {e}. Ham veri: {}",
-                                    truncate_utf8_chars(&arg_str, 400)
-                                );
-                                calls_to_run.push((call_id, nm, json!({}), Some(err_msg)));
+                                entry.3 = Some(e);
                             }
                         }
                     }
-                } else {
-                    for (idx, tc) in extract_healed_tool_calls(&round_text).into_iter().enumerate() {
-                        if tc.healed {
-                            *total_tool_healed += 1;
+                    if entry.3.is_none()
+                        && let Err(loop_err) = rep_guard.check_tool_call(&entry.1, &entry.2) {
+                            *total_tool_errors += 1;
+                            entry.3 = Some(loop_err);
                         }
-                        let loop_err = rep_guard.check_tool_call(&tc.name, &tc.arguments).err();
-                        calls_to_run.push((
-                            format!("call_{}_{}", _round, idx),
-                            tc.name,
-                            tc.arguments,
-                            loop_err,
-                        ));
-                    }
-                }
-                // KV-Cache-Safe call_expert_tool (legacy: uzman_arac_cagir) gateway unwrap
-                for entry in calls_to_run.iter_mut() {
-                    if matches!(entry.1.as_str(), "call_expert_tool" | "uzman_arac_cagir") && entry.3.is_none() {
-                        let inner_name = entry
-                            .2
-                            .get("tool")
-                            .or_else(|| entry.2.get("arac"))
-                            .or_else(|| entry.2.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if inner_name.is_empty() {
-                            entry.3 = Some("Error: call_expert_tool requires a 'tool' name.".to_string());
-                        } else {
-                            let mut inner_args = match entry.2.get("args") {
-                                Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim())
-                                    .unwrap_or_else(|_| json!({})),
-                                Some(v) if !v.is_null() => v.clone(),
-                                _ => {
-                                    // Recover if model passed parameters at top level instead of inside `args`
-                                    let mut map = serde_json::Map::new();
-                                    if let Some(obj) = entry.2.as_object() {
-                                        for (k, v) in obj {
-                                            if !matches!(k.as_str(), "arac" | "tool" | "name" | "args") {
-                                                map.insert(k.clone(), v.clone());
-                                            }
-                                        }
-                                    }
-                                    Value::Object(map)
-                                }
-                            };
-                            if !inner_args.is_object() {
-                                inner_args = json!({});
-                            }
-                            let resolved = minus_tools::canonical_tool_name(&inner_name);
-                            if resolved == "call_expert_tool" {
-                                entry.3 = Some("Error: call_expert_tool cannot recursively invoke itself.".to_string());
-                            } else {
-                                entry.1 = resolved.to_string();
-                                entry.2 = inner_args;
-                            }
-                        }
-                    }
                 }
     StreamRoundOutcome {
         round_text,
@@ -613,6 +739,48 @@ pub(super) async fn run_stream_round(
         finish_reason: last_finish_reason,
         text_loop_warning: None,
     }
+}
+
+/// `call_expert_tool` çağrısını gerçek araca açar: `server` verilmişse o MCP sunucusunun aracı (`call_mcp`),
+/// verilmemişse uzman araç. Üçüncü değer, argüman JSON'unun onarılıp onarılmadığıdır.
+fn unwrap_expert_call(call: &Value) -> Result<(String, Value, bool), String> {
+    let field = |k: &str| call.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let server = field("server");
+    let Some(tool) = field("tool") else {
+        return Err("Error: call_expert_tool requires 'tool'. MCP: call_expert_tool(server, tool, args); expert: call_expert_tool(tool, args).".to_string());
+    };
+    if tool == "call_expert_tool" {
+        return Err("Error: call_expert_tool cannot recursively invoke itself.".to_string());
+    }
+    let (args, healed) = match call.get("args") {
+        Some(Value::String(s)) => heal_tool_arguments(s.trim())
+            .map_err(|e| format!("Error: call_expert_tool 'args' is not valid JSON: {e}"))?,
+        Some(v) if v.is_object() => (v.clone(), false),
+        // Model parametreleri `args` yerine üst düzeye yazdıysa topla.
+        _ => {
+            let top = call.as_object().into_iter().flatten();
+            let rest = top.filter(|(k, _)| !matches!(k.as_str(), "tool" | "args" | "server"));
+            (Value::Object(rest.map(|(k, v)| (k.clone(), v.clone())).collect()), false)
+        }
+    };
+    let args = if args.is_object() { args } else { json!({}) };
+    Ok(match (server, tool) {
+        // Çekirdek denetim araçları da `tool` + `args` alır; model onları sunucu sanırsa doğrudan kendilerine gider.
+        (Some(core @ ("browser_control" | "desktop_control")), tool) => {
+            let (tool, args) = if tool == core {
+                (args.get("tool").cloned().unwrap_or(Value::Null), args.get("args").cloned().unwrap_or_else(|| json!({})))
+            } else {
+                (json!(tool), args)
+            };
+            (core.to_string(), json!({ "tool": tool, "args": args }), healed)
+        }
+        (Some(server), "list_mcp") => ("list_mcp".to_string(), json!({ "server": server }), healed),
+        (Some(_), "call_mcp") => {
+            return Err("Error: with 'server', set 'tool' to the MCP tool's own name: call_expert_tool(server=\"playwright\", tool=\"browser_navigate\", args={url: \"...\"}).".to_string());
+        }
+        (Some(server), tool) => ("call_mcp".to_string(), json!({ "server": server, "tool": tool, "args": args }), healed),
+        (None, tool) => (tool.to_string(), args, healed),
+    })
 }
 
 /// Yerel motor (llama-server / Strata) henüz ağırlıkları VRAM'e yüklerken dönen geçici 503/loading hatalarını tanır.
@@ -629,7 +797,24 @@ fn is_model_loading_error(code: u16, txt: &str) -> bool {
 
 #[cfg(test)]
 mod stream_round_tests {
-    use super::is_model_loading_error;
+    use super::{is_model_loading_error, unwrap_expert_call};
+    use serde_json::json;
+
+    #[test]
+    fn expert_gateway_routes_servers_and_experts_with_one_nesting_level() {
+        let ok = |v| unwrap_expert_call(&v).map(|(n, a, _)| (n, a)).unwrap();
+        let mcp = json!({"server": "playwright", "tool": "browser_navigate", "args": {"url": "http://x"}});
+        assert_eq!(ok(json!({"server": "playwright", "tool": "browser_navigate", "args": {"url": "http://x"}})), ("call_mcp".into(), mcp.clone()));
+        assert_eq!(ok(json!({"server": "playwright", "tool": "browser_navigate", "url": "http://x"})), ("call_mcp".into(), mcp));
+        assert_eq!(ok(json!({"tool": "note_read", "args": "{\"name\": \"a\"}"})), ("note_read".into(), json!({"name": "a"})));
+        assert_eq!(ok(json!({"server": "unity", "tool": "list_mcp"})), ("list_mcp".into(), json!({"server": "unity"})));
+        let nav = json!({"tool": "browser_navigate", "args": {"url": "http://x"}});
+        assert_eq!(ok(json!({"server": "browser_control", "tool": "browser_navigate", "args": {"url": "http://x"}})), ("browser_control".into(), nav.clone()));
+        assert_eq!(ok(json!({"server": "browser_control", "tool": "browser_control", "args": nav.clone()})), ("browser_control".into(), nav));
+        assert!(unwrap_expert_call(&json!({"args": {"url": "x"}})).is_err());
+        assert!(unwrap_expert_call(&json!({"server": "x", "tool": "call_mcp", "args": {}})).unwrap_err().contains("own name"));
+        assert!(unwrap_expert_call(&json!({"tool": "call_expert_tool"})).is_err());
+    }
 
     #[test]
     fn cloud_stream_error_preserves_typed_http_status_for_overflow_retry() {

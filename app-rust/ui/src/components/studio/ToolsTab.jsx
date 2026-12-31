@@ -8,6 +8,7 @@ import {
   Play,
   Wrench,
 } from "lucide-react";
+import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { EmptyState, SearchInput } from "./StudioPrimitives.jsx";
 
@@ -35,17 +36,37 @@ export default function ToolsTab({
   deleteMcp,
   bulkDeleteMcps,
   isBusy,
+  toast,
 }) {
   const [toolSub, setToolSub] = useState("catalog");
   const [mcpTransport, setMcpTransport] = useState("stdio");
   const [copiedOut, setCopiedOut] = useState(false);
+  const [healthByName, setHealthByName] = useState({});
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
+  useEffect(() => {
+    let alive = true;
+    api("/api/tools/health")
+      .then((r) => {
+        if (!alive || !Array.isArray(r?.items)) return;
+        const map = {};
+        r.items.forEach((it) => {
+          if (it?.tool_name) map[String(it.tool_name).toLowerCase()] = it;
+        });
+        setHealthByName(map);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [toolsData]);
+
   const argsValid = useMemo(() => {
     try {
-      if (toolArgsJson.trim()) JSON.parse(toolArgsJson);
-      return true;
+      if (!toolArgsJson.trim()) return true;
+      const parsed = JSON.parse(toolArgsJson);
+      return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
     } catch {
       return false;
     }
@@ -175,7 +196,33 @@ export default function ToolsTab({
                           <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
                         )}
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[12px] font-semibold truncate">{tName}</span>
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            {(() => {
+                              const hm = healthByName[String(tName).toLowerCase()];
+                              if (!hm) return null;
+                              const dotCls =
+                                hm.status === "degraded"
+                                  ? "bg-[#f85149]"
+                                  : hm.status === "warning"
+                                    ? "bg-[#f0b44c]"
+                                    : "bg-[#3fb950]";
+                              const pct = Math.round((Number(hm.success_rate) || 0) * 100);
+                              const tip = `${hm.total_calls} çağrı · %${pct} başarı · ort. ${Math.round(hm.avg_ms || 0)}ms${hm.last_error ? ` · Son hata: ${hm.last_error}` : ""}`;
+                              return (
+                                <span
+                                  data-testid="tool-health-pill"
+                                  title={tip}
+                                  className="inline-flex items-center gap-1 shrink-0"
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${dotCls}`} />
+                                  <span className="text-[10px] font-mono tabular text-[var(--text-muted)]">
+                                    %{pct} · {Math.round(hm.avg_ms || 0)}ms
+                                  </span>
+                                </span>
+                              );
+                            })()}
+                            <span className="font-mono text-[12px] font-semibold truncate">{tName}</span>
+                          </span>
                           {tNs && (
                             <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
                               {tNs}
@@ -319,6 +366,7 @@ export default function ToolsTab({
           mcpTransport={mcpTransport} setMcpTransport={setMcpTransport}
           saveMcp={saveMcp} toggleMcpEnabled={toggleMcpEnabled} deleteMcp={deleteMcp} bulkDeleteMcps={bulkDeleteMcps}
           isBusy={isBusy}
+          toast={toast}
         />
       )}
     </div>

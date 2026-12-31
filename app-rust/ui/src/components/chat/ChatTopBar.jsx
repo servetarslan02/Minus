@@ -1,14 +1,17 @@
-import React from "react";
+import React, { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { PanelLeft, Search, ChevronDown, ChevronRight, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen } from "lucide-react";
-import { fmtCtx, getAuthHeaders } from "../../api.js";
-import { Badge, StatusDot, Button } from "../ui.jsx";
+import { PanelLeft, PanelRight, Search, ChevronDown, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen } from "lucide-react";
+import { api } from "../../api.js";
+import { Badge, MinusLogo, StatusDot, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
-import ContextRing from "./ContextRing.jsx";
 
 export default function ChatTopBar({ ctx }) {
-  const { activateModel, activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, input, llamaUp, loadModels, messages, modelPopOpen, modelPopRef, modelsData, modelUp, openStudio, previewArtifact, quickSvc, recentDirs, sbOpen, selectWorkspaceDir, sessionId, setBrowserOpen, setCmdOpen, setDragOver, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, setWsDraft, setWsPopOpen, status, strataUp, streaming, svcPopOpen, svcPopRef, theme, toggleAutoSpeak, toggleStarSession, workDir, wsDraft, wsPopOpen, wsPopRef } = ctx;
-  const rightSplitOpen = Boolean(browserOpen || diffFile || previewArtifact);
+  const { activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, llamaUp, messages, modelUp, openStudio, overviewOpen, previewArtifact, quickSvc, reviewOpen, sbOpen, sessionId, setBrowserOpen, setCmdOpen, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, status, strataUp, streaming, svcPopOpen, svcPopRef, theme, toast, toggleAutoSpeak, toggleOverviewOpen, toggleStarSession, } = ctx;
+  const [busySvc, setBusySvc] = useState(null);
+  const apiPort = status?.ports?.api || 18090;
+  const strataPort = status?.ports?.strata || status?.strata_port || 47831;
+  const llamaPort = status?.ports?.llama || 18081;
+  const rightSplitOpen = Boolean(browserOpen || reviewOpen || diffFile || previewArtifact);
   return (
     <>
         <AnimatePresence>
@@ -19,7 +22,6 @@ export default function ChatTopBar({ ctx }) {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.14 }}
-              onDragLeave={() => setDragOver(false)}
               className="absolute inset-3 z-50 rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-canvas)]/90 backdrop-blur-sm flex flex-col items-center justify-center gap-2 pointer-events-none"
             >
               <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-text)]">
@@ -35,122 +37,38 @@ export default function ChatTopBar({ ctx }) {
           )}
         </AnimatePresence>
 
-        <header className="h-[52px] px-4 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-[var(--border-subtle)] glass-header">
-          <div className="flex items-center gap-2 min-w-0">
+        <header className={`h-[46px] ${sbOpen ? "px-4" : "pl-3 pr-4"} flex items-center justify-between gap-3 shrink-0 z-20 glass-header`}>
+          <div className="flex items-center gap-1.5 min-w-0">
             {!sbOpen && (
-              <button
-                type="button"
-                onClick={() => setSbOpen(true)}
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition shrink-0"
-                title="Kenar çubuğunu aç"
-              >
-                <PanelLeft className="w-4 h-4" />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => openStudio("models")}
+                  title="Minus · Ayarlar"
+                  className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-[var(--bg-hover)] transition cursor-pointer shrink-0"
+                >
+                  <MinusLogo size={22} />
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSbOpen(true)}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition shrink-0 mr-1.5"
+                  title="Kenar çubuğunu aç"
+                >
+                  <PanelLeft className="w-4 h-4" />
+                </button>
+              </>
             )}
 
-            <div ref={modelPopRef} className="relative min-w-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setModelPopOpen((v) => !v);
-                  setSvcPopOpen(false);
-                  setWsPopOpen(false);
-                  loadModels();
-                }}
-                className="inline-flex items-center gap-2 h-8 pl-2.5 pr-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] hover:border-[var(--border)] transition cursor-pointer max-w-full min-w-0"
-              >
-                <StatusDot state={modelUp ? "on" : "off"} className="w-1.5 h-1.5 shrink-0" />
-                <span className={`text-[12.5px] font-medium text-[var(--text-primary)] truncate ${rightSplitOpen ? "max-w-[110px]" : "max-w-[260px]"}`}>
-                  {activeModel}
-                </span>
-                {!rightSplitOpen && (
-                  <span className="hidden sm:inline-flex items-center gap-1 text-[10.5px] font-mono tabular text-[var(--text-muted)] px-1.5 py-0.5 rounded-md bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] leading-none shrink-0">
-                    {activeEngineLabel && <span className="text-[var(--accent-text)]">{activeEngineLabel}</span>}
-                    {activeEngineLabel && <span className="opacity-40">·</span>}
-                    <span>{fmtCtx(activeCtx)}</span>
-                  </span>
-                )}
-                {activeMissing && <AlertTriangle className="w-3.5 h-3.5 text-[var(--warning-text)] shrink-0" />}
-                <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
-              </button>
-
-              <AnimatePresence>
-                {modelPopOpen && (
-                  <motion.div
-                    key="model-pop"
-                    initial={{ opacity: 0, y: -6, scale: 0.97 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -4, scale: 0.97 }}
-                    transition={SPRING_SNAPPY}
-                    className="glass-panel absolute top-10 left-0 w-[340px] max-h-[420px] overflow-y-auto rounded-2xl p-1.5 z-50"
-                  >
-                    <div className="px-2.5 py-1.5 text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                      HuggingFace Hub LLM Modelleri
-                    </div>
-                    <div className="space-y-0.5">
-                      {(modelsData?.models || [])
-                        .filter((m) => m.kind !== "embedding")
-                        .map((m) => {
-                          const isActive =
-                            (m.in_ini && m.in_ini === activeModel) ||
-                            m.id === activeModel ||
-                            Boolean(m.active_strata);
-                          return (
-                            <button
-                              key={`${m.id}-${m.path}`}
-                              type="button"
-                              onClick={() => activateModel(m)}
-                              style={
-                                isActive
-                                  ? {
-                                      background: "var(--accent-soft)",
-                                      borderColor: "var(--accent-border)",
-                                    }
-                                  : undefined
-                              }
-                              className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer border ${
-                                isActive ? "" : "border-transparent hover:bg-[var(--bg-hover)]"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
-                                  {m.name}
-                                </div>
-                                <div className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-0.5">
-                                  {m.quant} · {m.size_gb} GB · parça {m.shards}
-                                </div>
-                              </div>
-                              {m.missing_on_disk ? (
-                                <Badge tone="warn">Diskte Yok</Badge>
-                              ) : !m.is_complete ? (
-                                <Badge tone="danger">Eksik</Badge>
-                              ) : isActive ? (
-                                <Badge tone="accent">Aktif</Badge>
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                    </div>
-                    <div className="border-t border-[var(--border)] mt-1.5 pt-1.5">
-                      <button
-                        type="button"
-                        onClick={() => openStudio("models")}
-                        className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between cursor-pointer"
-                      >
-                        <span>Model & context parametrelerini yönet</span>
-                        <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                      </button>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            {!rightSplitOpen && activeSession && (
-              <div className="hidden md:flex items-center gap-2 min-w-0 pl-2 ml-1 border-l border-[var(--border)]">
-                <span className="text-[12.5px] text-[var(--text-secondary)] truncate max-w-[240px]">
-                  {activeSession.title || "Yeni sohbet"}
-                </span>
+            {/* Temiz Antigravity Başlık */}
+            <div className="flex items-center gap-1.5 min-w-0 text-[13.5px] select-none">
+              <span className="text-[var(--text-muted)] font-medium shrink-0">Minus</span>
+              <span className="text-[var(--text-muted)]/50 shrink-0">/</span>
+              <span className="text-[var(--text-primary)] font-medium truncate max-w-[280px]">
+                {activeSession?.title || "Yeni Görüşme"}
+              </span>
+              {!rightSplitOpen && activeSession && (
                 <button
                   type="button"
                   onClick={() => toggleStarSession(activeSession)}
@@ -159,12 +77,12 @@ export default function ChatTopBar({ ctx }) {
                       ? "text-[var(--warning)] hover:bg-[var(--bg-hover)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   }`}
-                  title={activeSession.starred ? "Yıldızı kaldır" : "Sohbeti yıldızla"}
+                  title={activeSession.starred ? "Yıldızı kaldır" : "Görüşmeyi yıldızla"}
                 >
                   <Star className={`w-3.5 h-3.5 ${activeSession.starred ? "fill-current" : ""}`} />
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -176,28 +94,34 @@ export default function ChatTopBar({ ctx }) {
                   let target = "calismalar";
                   if (sessionId) {
                     try {
-                      const sb = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/sandbox`, {
-                        headers: getAuthHeaders(),
-                      }).then((r) => r.json());
+                      const sb = await api(`/api/sessions/${encodeURIComponent(sessionId)}/sandbox`);
                       if (sb?.exists && sb?.path) target = sb.path;
-                    } catch {}
+                    } catch (e) {
+                      toast?.(`Çalışma klasörü sorgulanamadı: ${e?.message || "bağlantı hatası"}`, "err");
+                    }
                   }
-                  fetch("/api/reveal-file", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-                    body: JSON.stringify({ path: target }),
-                  }).catch(() => {});
+                  try {
+                    const res = await api("/api/reveal-file", {
+                      method: "POST",
+                      body: JSON.stringify({ path: target }),
+                    });
+                    if (res?.ok === false) {
+                      toast?.(res?.error || "Klasör açılamadı.", "err");
+                    }
+                  } catch (e) {
+                    toast?.(`Klasör açılamadı: ${e?.message || "bağlantı hatası"}`, "err");
+                  }
                 }}
                 title="Aktif sohbetin çalışma (sandbox) klasörünü — yoksa tüm Çalışmalar klasörünü aç"
-                className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] hover:border-[var(--border)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+                className="hidden lg:inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
-                <FolderOpen className="w-3.5 h-3.5 text-[var(--warning-text)] shrink-0" />
+                <FolderOpen className="w-3.5 h-3.5 opacity-80 shrink-0" />
                 <span>Çalışmalar</span>
               </button>
             )}
 
-            {/* Birleşik Araç Grubu */}
-            <div className="inline-flex items-center gap-0.5 h-8 p-0.5 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/85">
+            {/* Birleşik Araç Grubu — Antigravity düz üst çubuk */}
+            <div className="inline-flex items-center gap-0.5 h-7">
               <button
                 type="button"
                 onClick={toggleAutoSpeak}
@@ -261,6 +185,22 @@ export default function ChatTopBar({ ctx }) {
                   <Download className="w-3.5 h-3.5" />
                 </button>
               )}
+
+              <span className="w-px h-3.5 bg-[var(--border)] mx-0.5" />
+
+              <button
+                type="button"
+                data-testid="overview-toggle-btn"
+                onClick={toggleOverviewOpen}
+                className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition ${
+                  overviewOpen && !rightSplitOpen
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                }`}
+                title={overviewOpen ? "Genel Bakış panelini gizle" : "Genel Bakış panelini aç"}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+              </button>
             </div>
 
             <div ref={svcPopRef} className="relative">
@@ -269,12 +209,11 @@ export default function ChatTopBar({ ctx }) {
                 onClick={() => {
                   setSvcPopOpen((v) => !v);
                   setModelPopOpen(false);
-                  setWsPopOpen(false);
                 }}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)] text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+                className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
                 <StatusDot
-                  state={!agentUp ? "off" : !modelUp ? "warn" : streaming ? "accent" : "on"}
+                  state={!agentUp ? "off" : !modelUp ? "warn" : "on"}
                   pulse={Boolean(agentUp && modelUp && streaming)}
                   className="w-1.5 h-1.5"
                 />
@@ -295,9 +234,9 @@ export default function ChatTopBar({ ctx }) {
                       Servis Kontrolleri
                     </div>
                     {[
-                      ["Ajan API", ":18090", agentUp, "agent", true],
-                      ["Strata Motoru", ":18500", strataUp, "strata", true],
-                      ["llama-server", ":18081", llamaUp, "llama", true],
+                      ["Ajan API", `:${apiPort}`, agentUp, "agent", true],
+                      ["Strata Motoru", `:${strataPort}`, strataUp, "strata", true],
+                      ["llama-server", `:${llamaPort}`, llamaUp, "llama", true],
                     ].map(([lbl, port, up, key, controllable]) => (
                       <div
                         key={key}
@@ -318,7 +257,16 @@ export default function ChatTopBar({ ctx }) {
                           <Button
                             size="xs"
                             variant={up ? "danger" : "accentSoft"}
-                            onClick={() => quickSvc(key, up ? "stop" : "start")}
+                            disabled={busySvc === key}
+                            onClick={async () => {
+                              if (busySvc === key) return;
+                              setBusySvc(key);
+                              try {
+                                await quickSvc(key, up ? "stop" : "start");
+                              } finally {
+                                setBusySvc(null);
+                              }
+                            }}
                             className="!h-7 !rounded-lg shrink-0"
                           >
                             {up ? (
@@ -340,45 +288,57 @@ export default function ChatTopBar({ ctx }) {
               </AnimatePresence>
             </div>
 
-            <Button
-              size="sm"
-              variant={browserOpen ? "primary" : "accentSoft"}
+            <button
+              type="button"
               onClick={() => setBrowserOpen((v) => !v)}
-              className="!h-8 !rounded-xl"
+              className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-[12px] font-medium transition cursor-pointer ${
+                browserOpen
+                  ? "bg-[var(--bg-active)] text-[var(--text-primary)] border border-[var(--border)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              }`}
               title="Canlı Ajan Tarayıcısı (sağ bölünmüş ekran)"
             >
               <Monitor className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Tarayıcı</span>
-            </Button>
+            </button>
           </div>
         </header>
 
-        {activeMissing && (
-          <div className="px-4 pt-3 shrink-0">
-            <div
-              style={{
-                background: "var(--warning-soft)",
-                borderColor: "var(--warning-border)",
-                color: "var(--warning-text)",
-              }}
-              className="max-w-[740px] mx-auto px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-3"
+        <AnimatePresence initial={false}>
+          {activeMissing && (
+            <motion.div
+              key="active-missing-banner"
+              initial={{ height: 0, opacity: 0, y: -6 }}
+              animate={{ height: "auto", opacity: 1, y: 0 }}
+              exit={{ height: 0, opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+              className="overflow-hidden px-4 pt-3 shrink-0"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span className="truncate">
-                  <strong>{activeModel}</strong> dosyası HF Hub diskinde bulunamadı.
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => openStudio("models")}
-                className="font-semibold underline underline-offset-2 shrink-0 cursor-pointer"
+              <div
+                style={{
+                  background: "var(--warning-soft)",
+                  borderColor: "var(--warning-border)",
+                  color: "var(--warning-text)",
+                }}
+                className="max-w-[740px] mx-auto px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-3"
               >
-                Model seç
-              </button>
-            </div>
-          </div>
-        )}
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    <strong>{activeModel}</strong> dosyası HF Hub diskinde bulunamadı.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openStudio("models")}
+                  className="px-3 py-1 rounded-full text-[11px] font-semibold border border-[var(--warning-border)] bg-[var(--bg-elevated)]/75 hover:bg-[var(--bg-elevated)] text-[var(--warning-text)] shadow-xs transition-all shrink-0 cursor-pointer"
+                >
+                  Model seç
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
     </>
   );

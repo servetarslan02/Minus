@@ -7,26 +7,26 @@ metadata:
 
 # Windows bakimi
 
-Her adimdan once kullaniciya ne yapacagini tek cumleyle soyle. Silme iceren adimlarda ONAY al. Yonetici gerektiren adimlari (isaretli: [ADMIN]) kullaniciya belirt; UAC'yi kullanici onaylar.
+Her adimdan once kullaniciya ne yapacagini tek cumleyle soyle. Yonetici gerektiren adimlari (isaretli: [ADMIN]) kullaniciya belirt; UAC'yi kullanici onaylar.
 
-## 1. Durum tespiti (onaysiz, sadece okuma)
+## 1. Durum tespiti (sadece okuma)
 ```powershell
 Get-Volume -DriveLetter C | Select-Object @{n='BosGB';e={[math]::Round($_.SizeRemaining/1GB,1)}}
 "Temp: {0:N2} GB" -f ((Get-ChildItem $env:TEMP -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum/1GB)
 winget upgrade --include-unknown --accept-source-agreements
 Get-MpComputerStatus | Select-Object AMServiceEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated,FullScanEndTime,QuickScanEndTime
 ```
-Sonuclari ozetle ve hangi adimlari onerdigini sor.
+Sonuclari ozetle ve istenen bakimin adimlarina gec.
 
-## 2. Gecici dosyalar (onayla)
+## 2. Gecici dosyalar
 - Kullanici temp: `Get-ChildItem $env:TEMP -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue` (kilitli dosyalar atlanir, normaldir).
 - Kac GB bosaldigini once/sonra olcerek bildir.
 - Geri Donusum Kutusu'nu BOSALTMA; bunu kullaniciya birak.
 
-## 3. Uygulama guncellemeleri (onayla)
+## 3. Uygulama guncellemeleri
 - `uygulama-yonetimi` becerisindeki guncelleme adimlarini uygula.
 
-## 4. Defender (onaysiz baslatilabilir)
+## 4. Defender
 - Imza guncelle: `Update-MpSignature`
 - Hizli tarama: `Start-MpScan -ScanType QuickScan` (uzun surer; `run_background_job` kullan).
 

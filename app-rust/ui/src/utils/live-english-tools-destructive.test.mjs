@@ -4,9 +4,13 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
-const DEBUG_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\debug\\Minus.exe";
+const REPO_ROOT = process.env.MINUS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const RELEASE_EXE = process.env.MINUS_EXE || path.join(REPO_ROOT, "app-rust", "target", "release", "Minus.exe");
+const ROOT_EXE = path.join(REPO_ROOT, "Minus.exe");
+const MINUS_EXE = fs.existsSync(RELEASE_EXE) ? RELEASE_EXE : ROOT_EXE;
 const PORT = 18801;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
@@ -73,10 +77,10 @@ async function callTool(payload) {
 }
 
 test.before(async () => {
-  assert.ok(fs.existsSync(DEBUG_EXE), `Debug Minus.exe bulunamadı: ${DEBUG_EXE}`);
+  assert.ok(fs.existsSync(MINUS_EXE), `Minus.exe bulunamadı: ${MINUS_EXE}`);
   initIsolatedSessionDb(TMP_SESSION_DB);
-  child = spawn(DEBUG_EXE, ["serve"], {
-    cwd: "C:\\Users\\serve\\Minus",
+  child = spawn(MINUS_EXE, ["serve"], {
+    cwd: REPO_ROOT,
     env: {
       ...process.env,
       JARVIS_WEB_PORT: String(PORT),
@@ -122,46 +126,22 @@ test("LIVE-EN-1: Canlı Minus sunucusu ayakta, gömülü İngilizce UI bundle se
   );
 });
 
-test("LIVE-EN-2: Canlı /api/tools/call üzerinde İngilizce + eski Türkçe takma ad paritesi", async () => {
-  // 1. analyze_project vs proje_analiz
-  const paEn = await callTool({ name: "analyze_project", args: { path: "C:\\Users\\serve\\Minus\\app-rust\\ui" } });
-  const paTr = await callTool({ name: "proje_analiz", args: { path: "C:\\Users\\serve\\Minus\\app-rust\\ui" } });
-  assert.equal(paEn.status, 200);
-  assert.equal(paTr.status, 200);
-  assert.equal(paEn.json?.ok, true, `analyze_project failed: ${paEn.text}`);
-  assert.equal(paTr.json?.ok, true, `proje_analiz failed: ${paTr.text}`);
-
-  // 2. find_tool vs arac_bul
-  const ftEn = await callTool({ name: "find_tool", args: { query: "file" } });
-  const ftTr = await callTool({ name: "arac_bul", args: { sorgu: "file" } });
-  assert.equal(ftEn.status, 200);
-  assert.equal(ftTr.status, 200);
-  assert.equal(ftEn.json?.ok, true, `find_tool failed: ${ftEn.text}`);
-  assert.equal(ftTr.json?.ok, true, `arac_bul failed: ${ftTr.text}`);
-
-  // 3. memory_status (memory ns) vs hafiza_durum (hafiza ns)
-  const msEn = await callTool({ ns: "memory", name: "memory_status", args: {} });
-  const msTr = await callTool({ ns: "hafiza", name: "hafiza_durum", args: {} });
-  assert.equal(msEn.status, 200);
-  assert.equal(msTr.status, 200);
-  assert.equal(msEn.json?.ok, true, `memory_status failed: ${msEn.text}`);
-  assert.equal(msTr.json?.ok, true, `hafiza_durum failed: ${msTr.text}`);
-
-  // 4. notes_list (notes ns) vs not_listele (notlar ns)
-  const nlEn = await callTool({ ns: "notes", name: "notes_list", args: {} });
-  const nlTr = await callTool({ ns: "notlar", name: "not_listele", args: {} });
-  assert.equal(nlEn.status, 200);
-  assert.equal(nlTr.status, 200);
-  assert.equal(nlEn.json?.ok, true, `notes_list failed: ${nlEn.text}`);
-  assert.equal(nlTr.json?.ok, true, `not_listele failed: ${nlTr.text}`);
-
-  // 5. list_tools vs arac_listele
-  const ltEn = await callTool({ name: "list_tools", args: {} });
-  const ltTr = await callTool({ name: "arac_listele", args: {} });
-  assert.equal(ltEn.status, 200);
-  assert.equal(ltTr.status, 200);
-  assert.equal(ltEn.json?.ok, true);
-  assert.equal(ltTr.json?.ok, true);
+test("LIVE-EN-2: İngilizce adlar çalışır, eski Türkçe adlar artık araç değildir", async () => {
+  for (const call of [
+    { name: "analyze_project", args: { path: path.join(REPO_ROOT, "app-rust", "ui") } },
+    { name: "find_tool", args: { query: "file" } },
+    { ns: "memory", name: "memory_status", args: {} },
+    { ns: "notes", name: "notes_list", args: {} },
+    { name: "search_skills", args: { query: "rust" } },
+  ]) {
+    const r = await callTool(call);
+    assert.equal(r.status, 200);
+    assert.equal(r.json?.ok, true, `${call.name} failed: ${r.text}`);
+  }
+  for (const name of ["proje_analiz", "arac_bul", "dosya_oku"]) {
+    const r = await callTool({ name, args: { path: "x", query: "x" } });
+    assert.notEqual(r.json?.ok, true, `${name} artık tanınmamalı`);
+  }
 });
 
 test("LIVE-EN-3: Yıkıcı ve düşmanca girdiler (path traversal, bozuk JSON, boş parametre, C:\\Windows engeli)", async () => {
@@ -178,7 +158,10 @@ test("LIVE-EN-3: Yıkıcı ve düşmanca girdiler (path traversal, bozuk JSON, b
 
   // 3b. Path traversal saldırısı (note_read)
   const trav = await callTool({ ns: "notes", name: "note_read", args: { name: "..\\..\\..\\Windows\\win.ini" } });
-  assert.ok(trav.status === 200 || trav.status === 400 || trav.status === 500);
+  assert.ok(trav.status === 200 || trav.status === 400, `note_read traversal 500 dönmemeli: ${trav.status}`);
+  if (trav.status === 200) {
+    assert.equal(trav.json?.ok, false, "note_read traversal ok:false dönmeli");
+  }
   assert.ok(!trav.text.includes("[extensions]"), "Path traversal win.ini içeriğini sızdırmamalı");
 
   // 3c. Boş name / bilinmeyen araç / bozuk JSON gövdesi
@@ -194,24 +177,30 @@ test("LIVE-EN-3: Yıkıcı ve düşmanca girdiler (path traversal, bozuk JSON, b
 
   // 3d. Eksik parametre ile call_sculta ve manage_todos
   const scBad = await callTool({ name: "call_sculta", args: { tool: "" } });
-  assert.ok(scBad.status === 200 || scBad.status === 400 || scBad.status === 500);
+  assert.ok(scBad.status === 200 || scBad.status === 400, `call_sculta boş parametre 500 dönmemeli: ${scBad.status}`);
+  if (scBad.status === 200) {
+    assert.equal(scBad.json?.ok, false, "call_sculta boş parametre ok:false dönmeli");
+  }
 
   const tdBad = await callTool({ ns: "core", name: "manage_todos", args: { action: "add", title: "" } });
-  assert.ok(tdBad.status === 200 || tdBad.status === 400 || tdBad.status === 500);
+  assert.ok(tdBad.status === 200 || tdBad.status === 400, `manage_todos boş başlık 500 dönmemeli: ${tdBad.status}`);
+  if (tdBad.status === 200) {
+    assert.equal(tdBad.json?.ok, false, "manage_todos boş başlık ok:false dönmeli");
+  }
 
   // Sunucu tüm yıkıcı saldırılardan sonra hâlâ 200 OK ayakta olmalı
   const alive = await fetch(`${BASE_URL}/api/ping`);
   assert.equal(alive.status, 200);
 });
 
-test("LIVE-EN-4: Eşzamanlı 25 paralel stres fırtınası (İngilizce + Türkçe karışık canlı yük)", async () => {
+test("LIVE-EN-4: Eşzamanlı 25 paralel stres fırtınası (karışık canlı yük)", async () => {
   const batch = [];
   for (let i = 0; i < 5; i++) {
     batch.push(callTool({ name: "analyze_project", args: { path: "C:\\Users\\serve\\Minus\\app-rust\\ui" } }));
-    batch.push(callTool({ name: "proje_analiz", args: { path: "C:\\Users\\serve\\Minus\\app-rust\\ui" } }));
+    batch.push(callTool({ name: "ast_search", args: { pattern: "fetch($A)", lang: "js", path: "C:\\Users\\serve\\Minus\\app-rust\\ui" } }));
     batch.push(callTool({ name: "find_tool", args: { query: "memory" } }));
     batch.push(callTool({ ns: "memory", name: "memory_status", args: {} }));
-    batch.push(callTool({ ns: "notlar", name: "not_listele", args: {} }));
+    batch.push(callTool({ ns: "notes", name: "notes_list", args: {} }));
   }
   const results = await Promise.all(batch);
   assert.equal(results.length, 25);

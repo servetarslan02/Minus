@@ -206,6 +206,9 @@ export default function CommandPalette({
         >
           <motion.div
             key="cmdp-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Komut Paleti"
             initial={{ opacity: 0, scale: 0.96, y: -10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: -6 }}

@@ -24,16 +24,23 @@ lm = LLMHandler(); lm.initialize(checkpoint_dir=ck, lm_model_path="acestep-5Hz-l
 os.makedirs("/kaggle/working/cikti", exist_ok=True); rapor = []
 for i in s["istekler"]:
     t = time.time()
-    p = GenerationParams(caption=i["tarif"], instrumental=True, duration=i.get("sure", 60), shift=3.0)
-    c = GenerationConfig(batch_size=i.get("adet", 1), audio_format="mp3")
-    r = generate_music(dit, lm, p, c, save_dir="/tmp/out")
-    if not r.success: rapor.append({"ad": i["ad"], "hata": str(r.error)[:500]}); continue
-    dosyalar = []
-    for n, a in enumerate(r.audios, 1):
-        hedef = f"/kaggle/working/cikti/{i['ad']}-{n}.mp3"; shutil.copy(a["path"], hedef); dosyalar.append(os.path.basename(hedef))
-    rapor.append({"ad": i["ad"], "tarif": i["tarif"], "dosyalar": dosyalar})
-    print(i["ad"], "uretildi", int(time.time() - t), "sn", flush=True)
-json.dump(rapor, open("/kaggle/working/cikti/rapor.json", "w"), ensure_ascii=False, indent=1)
+    try:
+        p = GenerationParams(caption=i["tarif"], instrumental=True, duration=i.get("sure", 60), shift=3.0)
+        c = GenerationConfig(batch_size=i.get("adet", 1), audio_format="mp3")
+        r = generate_music(dit, lm, p, c, save_dir="/tmp/out")
+        if not r.success:
+            rapor.append({"ad": i["ad"], "hata": str(r.error)[:500]})
+            continue
+        dosyalar = []
+        for n, a in enumerate(r.audios, 1):
+            hedef = f"/kaggle/working/cikti/{i['ad']}-{n}.mp3"; shutil.copy(a["path"], hedef); dosyalar.append(os.path.basename(hedef))
+        rapor.append({"ad": i["ad"], "tarif": i["tarif"], "dosyalar": dosyalar})
+        print(i["ad"], "uretildi", int(time.time() - t), "sn", flush=True)
+    except Exception as e:
+        rapor.append({"ad": i["ad"], "hata": repr(e)[:500]})
+        print(i["ad"], "HATA", repr(e)[:200], flush=True)
+with open("/kaggle/working/cikti/rapor.json", "w") as _rf:
+    json.dump(rapor, _rf, ensure_ascii=False, indent=1)
 ''')
 calis("uv", "run", "python", "uret_ic.py", cwd="/tmp/ace")
 print("toplam", int(time.time() - t0), "sn")

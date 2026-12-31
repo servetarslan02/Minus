@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useEffectEvent, useMemo, useState } from "react";
 import {
-  Activity,
+
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl, StatusDot } from "../ui.jsx";
+import ModelBrandIcon from "../ModelBrandIcon.jsx";
 import { EmptyState } from "./StudioPrimitives.jsx";
 import CloudProvidersCard from "./CloudProvidersCard.jsx";
 
@@ -218,14 +219,17 @@ function PillGroup({ value, onChange, options, mono = false }) {
   );
 }
 
-function ToggleSwitch({ checked, onChange, labelOn = "Açık", labelOff = "Kapalı" }) {
+function ToggleSwitch({ checked, onChange, disabled = false, labelOn = "Açık", labelOff = "Kapalı" }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={Boolean(checked)}
-      onClick={() => onChange(!checked)}
-      className="inline-flex items-center gap-2.5 cursor-pointer group"
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className="inline-flex items-center gap-2.5 cursor-pointer group disabled:opacity-50 disabled:cursor-not-allowed"
     >
       <span className="text-[12px] font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
         {checked ? labelOn : labelOff}
@@ -363,14 +367,15 @@ export default function ModelsTab({
     }
   };
 
+  const refreshStatusNow = useEffectEvent(() => onRefreshStatus?.());
   useEffect(() => {
     refreshIoGuard(true);
-    onRefreshStatus?.();
+    refreshStatusNow();
     const ioId = setInterval(() => {
       if (!document.hidden) refreshIoGuard(false);
     }, 500);
     const stId = setInterval(() => {
-      if (!document.hidden) onRefreshStatus?.();
+      if (!document.hidden) refreshStatusNow();
     }, 1000);
     return () => {
       clearInterval(ioId);
@@ -446,6 +451,7 @@ export default function ModelsTab({
     try {
       const res = await api("/api/strata/update", {
         method: "POST",
+        timeoutMs: 210000,
         body: JSON.stringify({ action: "rollback" }),
       });
       if (res?.ok) {
@@ -651,32 +657,55 @@ export default function ModelsTab({
     .trim()
     .toLowerCase();
 
+  const activeConfiguredModelId = String(
+    status?.active?.model || modelsData?.active?.model || ""
+  )
+    .trim()
+    .toLowerCase();
+
+  const matchesActiveModelId = (m, targetId) => {
+    if (!m || !targetId) return false;
+    const mn = String(m.strata_config?.model_name || "").trim().toLowerCase();
+    const mid = String(m.id || "").trim().toLowerCase();
+    return (
+      (mn && mn === targetId) ||
+      mid === targetId ||
+      mid === `strata-${targetId}` ||
+      (mn && `strata-${mn}` === targetId)
+    );
+  };
+
   const matchesLiveStrata = (m) => {
     if (!m) return false;
     const cfgPath = normCfgPath(m.strata_config?.config_path);
-    const mn = String(m.strata_config?.model_name || "").trim().toLowerCase();
-    const mid = String(m.id || "").trim().toLowerCase();
-    if (activeStrataCfgPath && cfgPath) return cfgPath === activeStrataCfgPath;
-    if (activeStrataModelId) {
-      return (
-        (mn && mn === activeStrataModelId) ||
-        mid === activeStrataModelId ||
-        mid === `strata-${activeStrataModelId}`
-      );
-    }
+    if (activeStrataCfgPath && cfgPath && cfgPath === activeStrataCfgPath) return true;
+    if (activeStrataModelId && matchesActiveModelId(m, activeStrataModelId)) return true;
     return false;
   };
 
   const isModelRunning = (m) => {
     if (!m || !strataUp) return false;
-    if (activeStrataCfgPath || activeStrataModelId) return matchesLiveStrata(m);
-    return Boolean(m.active_strata);
+    if (activeStrataCfgPath || activeStrataModelId) {
+      if (matchesLiveStrata(m)) return true;
+    }
+    if (m.active_strata) return true;
+    // Fallback: Strata çalışıyor ama status.services.strata.active_* boşsa seçili/aktif model id ile eşleştir
+    if (!activeStrataCfgPath && !activeStrataModelId && activeConfiguredModelId) {
+      return matchesActiveModelId(m, activeConfiguredModelId);
+    }
+    return false;
   };
 
   const isModelStarting = (m) => {
     if (!m || strataUp || !strataStarting) return false;
-    if (activeStrataCfgPath || activeStrataModelId) return matchesLiveStrata(m);
-    return Boolean(m.starting_strata);
+    if (activeStrataCfgPath || activeStrataModelId) {
+      if (matchesLiveStrata(m)) return true;
+    }
+    if (m.starting_strata) return true;
+    if (!activeStrataCfgPath && !activeStrataModelId && activeConfiguredModelId) {
+      return matchesActiveModelId(m, activeConfiguredModelId);
+    }
+    return false;
   };
 
   // Sabit ve deterministik sıralama: model başlatıldığında veya kaydedildiğinde kartlar yer değiştirmez.
@@ -785,7 +814,7 @@ export default function ModelsTab({
       String(modelForm.strata_penalty_last_n ?? "64") !== String(samp.penalty_last_n ?? "64") ||
       String(modelForm.strata_seed ?? "") !== String(samp.seed ?? "")
     );
-  }, [modelForm, sc, yc]);
+  }, [activeStrataModel?.ini_config?.max_tokens, modelForm, sc, yc]);
 
   const tempVal = Math.min(2, Math.max(0, Number(modelForm.temp ?? 0.8) || 0));
   const topPVal = Math.min(1, Math.max(0.05, Number(modelForm["top-p"] ?? 0.95) || 0.95));
@@ -846,16 +875,16 @@ export default function ModelsTab({
   }, [modelForm, strataPort, sc]);
 
   const filteredStrataModels = useMemo(() => {
-    const q = modelSearch.trim().toLowerCase();
+    const q = modelSearch.trim().toLocaleLowerCase("tr-TR");
     if (!q) return strataModels;
     return strataModels.filter((m) => {
-      const hay = `${m.name || ""} ${m.id || ""} ${m.quant || ""} ${m.strata_config?.shape_title || ""} ${m.strata_config?.model_name || ""}`.toLowerCase();
+      const hay = `${m.name || ""} ${m.id || ""} ${m.quant || ""} ${m.strata_config?.shape_title || ""} ${m.strata_config?.model_name || ""}`.toLocaleLowerCase("tr-TR");
       return hay.includes(q);
     });
   }, [strataModels, modelSearch]);
 
   return (
-    <div className="flex flex-col gap-3 pb-2">
+    <div className="flex flex-col gap-3 pb-6 shrink-0">
       {/* 1. Birleşik Motor & Sistem Durum Paneli */}
       <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden shrink-0 divide-y divide-[var(--border-subtle)]">
         {/* Satır 1: Motor Seçici + Canlı Durum + Servis & Sürüm Kontrolleri */}
@@ -1523,11 +1552,13 @@ export default function ModelsTab({
                         title={fullTip}
                         onClick={() => selectModelForEdit(m)}
                         className={`group text-left rounded-xl border px-3 py-2 transition cursor-pointer flex flex-col gap-1 min-w-0 ${
-                          isSel
-                            ? "bg-[var(--accent-soft)]/35 border-[var(--accent-border)] ring-1 ring-[var(--accent)]/40"
-                            : isRunning
-                              ? "bg-[var(--success-soft)]/25 border-[var(--success-border)]/75 hover:border-[var(--success-border)]"
-                              : "bg-[var(--bg-canvas)]/55 border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]/70 hover:border-[var(--text-muted)]/35"
+                          isSel && isRunning
+                            ? "bg-[var(--success-soft)]/30 border-[var(--success-border)] ring-1 ring-[var(--success)]/45"
+                            : isSel
+                              ? "bg-[var(--accent-soft)]/35 border-[var(--accent-border)] ring-1 ring-[var(--accent)]/40"
+                              : isRunning
+                                ? "bg-[var(--success-soft)]/25 border-[var(--success-border)]/75 hover:border-[var(--success-border)]"
+                                : "bg-[var(--bg-canvas)]/55 border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]/70 hover:border-[var(--text-muted)]/35"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1.5 min-w-0">
@@ -1537,6 +1568,7 @@ export default function ModelsTab({
                               pulse={isRunning || isStarting}
                               className="w-2 h-2 shrink-0"
                             />
+                            <ModelBrandIcon name={cleanName || m.id} size={15} />
                             <span className="text-[12.5px] font-semibold truncate text-[var(--text-primary)]">{cleanName}</span>
                           </div>
                           {isRunning ? (
@@ -1582,7 +1614,7 @@ export default function ModelsTab({
           {activeStrataModel && (
             <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] flex flex-col">
               {/* Ayar Alt Sekmeleri */}
-              <div className="sticky top-0 z-10 px-4 h-12 rounded-t-2xl border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md flex items-center justify-between gap-3">
+              <div className="sticky -top-4 z-20 px-4 min-h-[48px] py-1.5 rounded-t-2xl border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
                 <div className="flex items-center gap-1 shrink-0">
                   {[
                     { id: "general", label: "Genel & Yanıtlar", icon: Gauge },
@@ -2474,8 +2506,8 @@ export default function ModelsTab({
                 )}
               </div>
 
-              {/* Alt Aksiyon Çubuğu (Değişiklik Takibi) */}
-              <div className="px-5 h-14 rounded-b-2xl border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 flex items-center justify-between gap-3 shrink-0">
+              {/* Alt Aksiyon Çubuğu (Değişiklik Takibi) — Ekranın altında sabit */}
+              <div className="sticky -bottom-4 z-20 px-5 min-h-[56px] py-2.5 rounded-b-2xl border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/95 backdrop-blur-md shadow-[0_-8px_24px_rgba(0,0,0,0.32)] flex flex-wrap items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   {isDirty ? (
                     <>

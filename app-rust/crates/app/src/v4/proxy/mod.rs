@@ -36,15 +36,24 @@ pub fn global_api_monitor() -> &'static Arc<ApiMonitor> {
 pub(super) async fn active_backend_base_async(state: &Arc<AppState>) -> (String, String, Option<String>) {
     let paths = state.paths.clone();
     let fallback = ("llama.cpp".to_string(), state.paths.llama_base(), None);
+    let paths_init = paths.clone();
+    let Ok(router) = tokio::task::spawn_blocking(move || {
+        let (active_model, _, _) = read_active_model_from_yaml(&paths_init.qwen_yaml);
+        EngineRouter::from_paths(&paths_init, active_model, get_strata_api_key())
+    })
+    .await
+    else {
+        return fallback;
+    };
+    if let Some(ep) = router.select_active_endpoint(&paths).await {
+        return (ep.name, ep.base_url, ep.api_key);
+    }
+    let paths_fb = paths.clone();
     tokio::task::spawn_blocking(move || {
-        let (active_model, _, _) = read_active_model_from_yaml(&paths.qwen_yaml);
-        let router = EngineRouter::from_paths(&paths, active_model, get_strata_api_key());
-        if let Some(ep) = router.select_active_endpoint(&paths) {
-            (ep.name, ep.base_url, ep.api_key)
-        } else if port_open(paths.strata_port) {
-            ("strata".into(), paths.strata_base(), get_strata_api_key())
+        if port_open(paths_fb.strata_port) {
+            ("strata".into(), paths_fb.strata_base(), get_strata_api_key())
         } else {
-            ("llama.cpp".into(), paths.llama_base(), None)
+            ("llama.cpp".into(), paths_fb.llama_base(), None)
         }
     })
     .await
@@ -147,12 +156,17 @@ async fn v1_chat_completions_inner(
     let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
         .await
         .unwrap_or_else(|_| (String::new(), String::new(), 0));
-    let model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&active_model)
-        .to_string();
+    let explicit_model = body.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    if let Some(m) = explicit_model
+        && let Err(msg) = validate_proxy_model_name(m)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": msg, "type": "invalid_request_error" } })),
+        )
+            .into_response();
+    }
+    let model = explicit_model.unwrap_or(&active_model).to_string();
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let client_name = headers
         .get("user-agent")
@@ -160,7 +174,7 @@ async fn v1_chat_completions_inner(
         .unwrap_or("openai-client")
         .to_string();
 
-    if body.get("model").and_then(|v| v.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if explicit_model.is_none() {
         body["model"] = json!(model);
     }
     if lean {
@@ -190,6 +204,7 @@ async fn v1_chat_completions_inner(
                 let mut raw_buf: Vec<u8> = Vec::new();
                 let mut telem = UsageTelemetry::default();
                 let mut stream_err: Option<String> = None;
+                let mut client_disconnected = false;
                 const MAX_SSE_LINE_BUF: usize = 2 * 1024 * 1024;
                 while let Some(item) = stream.next().await {
                     let chunk = match item {
@@ -214,6 +229,7 @@ async fn v1_chat_completions_inner(
                                 }
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
+                        client_disconnected = true;
                         break;
                     }
                 }
@@ -246,6 +262,13 @@ async fn v1_chat_completions_inner(
                     }
                 })
                 .await;
+                let sse_status = if stream_err.is_some() {
+                    502
+                } else if client_disconnected {
+                    499
+                } else {
+                    200
+                };
                 global_api_monitor().record(ApiTraceEntry {
                     id: ApiMonitor::next_id("sse"),
                     ts_ms: now_ms(),
@@ -253,7 +276,7 @@ async fn v1_chat_completions_inner(
                     endpoint: ep_label.into(),
                     client: client_name,
                     model,
-                    status: if stream_err.is_some() { 502 } else { 200 },
+                    status: sse_status,
                     prompt_tokens: telem.prompt_tokens,
                     cached_tokens: telem.cached_tokens,
                     completion_tokens: telem.completion_tokens,
@@ -261,15 +284,15 @@ async fn v1_chat_completions_inner(
                     ttft_ms: telem.ttft_ms,
                     duration_ms: t0.elapsed().as_millis() as u64,
                     healed_tools: 0,
-                    error: stream_err,
-                    replay_payload: Some(body),
+                    error: stream_err.or_else(|| client_disconnected.then(|| "client_disconnected".to_string())),
+                    replay_payload: Some(redact_proxy_value(&body)),
                 });
             });
             sse_response(rx)
         }
         Ok(resp) => {
             let status = resp.status();
-            let raw = resp.text().await.unwrap_or_default();
+            let raw = read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
             let mut telem = UsageTelemetry::default();
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 telem.ingest_chunk(&v);
@@ -312,7 +335,7 @@ async fn v1_chat_completions_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: 0,
                 error: if status.is_success() { None } else { Some(raw.chars().take(200).collect()) },
-                replay_payload: Some(body),
+                replay_payload: Some(redact_proxy_value(&body)),
             });
             (status, [(header::CONTENT_TYPE, "application/json")], raw).into_response()
         }
@@ -334,7 +357,7 @@ async fn v1_chat_completions_inner(
                 duration_ms: t0.elapsed().as_millis() as u64,
                 healed_tools: 0,
                 error: Some(err_str.chars().take(200).collect()),
-                replay_payload: Some(body),
+                replay_payload: Some(redact_proxy_value(&body)),
             });
             (
                 StatusCode::BAD_GATEWAY,
@@ -343,6 +366,42 @@ async fn v1_chat_completions_inner(
                 .into_response()
         }
     }
+}
+
+fn redact_proxy_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(minus_browser::redact_sensitive_text(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_proxy_value).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                let kl = k.to_ascii_lowercase();
+                if matches!(kl.as_str(), "api_key" | "apikey" | "authorization" | "token" | "secret" | "password") {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(k.clone(), redact_proxy_value(val));
+                }
+            }
+            Value::Object(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+async fn read_proxy_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub async fn api_monitor(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
@@ -387,10 +446,30 @@ pub async fn api_agent_launch_profile(
     }
 }
 
+pub(super) fn validate_proxy_model_name(model: &str) -> Result<(), &'static str> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Geçersiz model adı: 1-256 karakter olmalıdır.");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Geçersiz model adı: kontrol karakteri içeremez.");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::apply_lean_proxy_optimization;
+    use super::{apply_lean_proxy_optimization, validate_proxy_model_name};
     use serde_json::json;
+
+    #[test]
+    fn validate_proxy_model_name_rejects_control_chars_and_oversized() {
+        assert!(validate_proxy_model_name("qwen3-32b").is_ok());
+        assert!(validate_proxy_model_name("org/model:latest").is_ok());
+        assert!(validate_proxy_model_name("").is_err());
+        assert!(validate_proxy_model_name("bad\nmodel").is_err());
+        assert!(validate_proxy_model_name(&"a".repeat(257)).is_err());
+    }
 
     #[test]
     fn lean_proxy_caps_max_tokens_and_clips_old_tool_outputs() {

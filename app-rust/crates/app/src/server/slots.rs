@@ -573,7 +573,16 @@ pub(super) async fn api_slots(
     };
     let log_metrics = parse_tail_llama_out_log(&state.paths.logs_dir);
 
-    let first_slot = slots.as_array().and_then(|a| a.first());
+    let first_slot = slots.as_array().and_then(|arr| {
+        arr.iter()
+            .find(|s| s.get("is_processing").and_then(|v| v.as_bool()).unwrap_or(false))
+            .or_else(|| {
+                arr.iter().max_by_key(|s| {
+                    s.get("n_past").and_then(|v| v.as_u64()).unwrap_or(0)
+                })
+            })
+            .or_else(|| arr.first())
+    });
     let is_processing = first_slot
         .and_then(|s| s.get("is_processing"))
         .and_then(|v| v.as_bool())
@@ -644,7 +653,8 @@ pub(super) async fn api_slots(
                 ] {
                     if metric_name == key
                         && let Some(val_str) = line.split_whitespace().last()
-                            && let Ok(v) = val_str.parse::<f64>() {
+                            && let Ok(v) = val_str.parse::<f64>()
+                            && v.is_finite() {
                                 let short = key.strip_prefix("llamacpp:").unwrap_or(key);
                                 *metrics_totals.entry(short).or_insert(0.0) += v;
                             }

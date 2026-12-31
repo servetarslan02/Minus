@@ -8,7 +8,7 @@ export default function ChatMessageList({ ctx }) {
     <>
       {messages.map((m, idx) => (
         <div
-          key={m.role === "user" ? `u-${idx}` : `a-${idx}`}
+          key={m.id || `${m.role}-${m.ts || m.created_at || idx}`}
           data-chat-turn={idx}
           className="scroll-mt-6 transition-shadow duration-300"
         >

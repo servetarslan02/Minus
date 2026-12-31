@@ -1,11 +1,11 @@
 import { TAB_GROUPS, ALL_TABS } from "./studio/studioTabsConfig.js";
 import { useStudioCore } from "../hooks/useStudioCore.js";
 import { useStudioKnowledge } from "../hooks/useStudioKnowledge.js";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { EASE_OUT_EXPO, SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 import { X, RefreshCw, Columns2 } from "lucide-react";
 import { MinusLogo, StatusDot, Button } from "./ui.jsx";
+import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 import V4HubPanel from "./v4/V4HubPanel.jsx";
 import ModelsTab from "./studio/ModelsTab.jsx";
 import AgentTab from "./studio/AgentTab.jsx";
@@ -18,6 +18,7 @@ import SystemTab from "./studio/SystemTab.jsx";
 
 export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, onOpenCompare, onEffortChange, status }) {
   const [tab, setTab] = useState(initialTab || "models");
+  const [hoveredTab, setHoveredTab] = useState(null);
   const [busyMap, setBusyMap] = useState({});
   const [v4RefreshKey, setV4RefreshKey] = useState(0);
 
@@ -44,7 +45,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     selectedMems, setSelectedMems, newMem, setNewMem,
     notes, noteName, setNoteName, noteContent, setNoteContent,
     todosData, newTodoText, setNewTodoText,
-    psCmd, setPsCmd, psOut, setPsOut,
+    psCmd, setPsCmd, psOut,
     logs, logName, logQ, setLogQ, logContent,
     hooks, hookName, hookContent,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
@@ -52,7 +53,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, loadHooks, openHook, runPs, runQuickAction,
   } = kn;
-  const prefetchedRef = useRef(false);
+  const loadedTabsRef = useRef(new Set());
   const lastToolsFilterRef = useRef("|");
   const lastMemFilterRef = useRef("|");
 
@@ -60,24 +61,29 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     if (open && initialTab) setTab(initialTab);
   }, [open, initialTab]);
 
-  // Stüdyo ilk açıldığında tüm hafif sekmeleri paralel ön-yükle (anlık geçiş & sayaçlar)
+  const loadTab = useEffectEvent((name) => {
+    if (name === "models") loadModels();
+    else if (name === "agent") loadConfig();
+    else if (name === "tools") loadTools();
+    else if (name === "skills") loadSkills();
+    else if (name === "memory") loadMemory();
+    else if (name === "notes") {
+      loadNotes();
+      loadTodos();
+    } else if (name === "system") {
+      loadLogs();
+      loadHooks();
+    }
+  });
+  const refreshStatusNow = useEffectEvent(() => onRefreshStatus?.());
+
+  // GPU/CPU dostu tembel sekme yükleme: yalnızca açılan aktif sekmenin verisini çeker (9 eşzamanlı API fırtınası yok)
   useEffect(() => {
     if (!open) return;
-    if (!prefetchedRef.current) {
-      prefetchedRef.current = true;
-      Promise.allSettled([
-        loadModels(),
-        loadConfig(),
-        loadTools(),
-        loadSkills(),
-        loadMemory(),
-        loadNotes(),
-        loadTodos(),
-        loadLogs(),
-        loadHooks(),
-      ]);
-    }
-  }, [open]);
+    if (loadedTabsRef.current.has(tab)) return;
+    loadedTabsRef.current.add(tab);
+    loadTab(tab);
+  }, [open, tab]);
 
   // Arama/filtre değişince kısa debounce ile yenile (ilk açılışta çift istek atma, ilk filtreyi kaçırma)
   useEffect(() => {
@@ -85,7 +91,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     const key = `${toolsNs}|${toolsQ}`;
     if (lastToolsFilterRef.current === key) return;
     lastToolsFilterRef.current = key;
-    const t = setTimeout(() => loadTools(), 150);
+    const t = setTimeout(() => loadTab("tools"), 150);
     return () => clearTimeout(t);
   }, [open, tab, toolsNs, toolsQ]);
 
@@ -94,13 +100,13 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     const key = `${memCat}|${memQ}`;
     if (lastMemFilterRef.current === key) return;
     lastMemFilterRef.current = key;
-    const t = setTimeout(() => loadMemory(), 150);
+    const t = setTimeout(() => loadTab("memory"), 150);
     return () => clearTimeout(t);
   }, [open, tab, memQ, memCat]);
 
   useEffect(() => {
     if (!open || tab !== "models") return;
-    onRefreshStatus?.();
+    refreshStatusNow();
   }, [open, tab]);
 
   useEffect(() => {
@@ -128,120 +134,139 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
 
   return (
     <AnimatePresence>
-      {open ? (
+      {open && (
         <motion.div
-          key="studio-backdrop"
+          key="studio-modal-backdrop"
+          data-testid="studio-modal"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+          transition={{ duration: 0.16 }}
           onClick={onClose}
-          className="fixed inset-0 z-[80] bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-2.5 sm:p-4"
+          className="fixed inset-0 z-[80] bg-black/65 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4"
         >
           <motion.div
-            key="studio-card"
-            initial={{ opacity: 0, scale: 0.96, y: 12 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Minus Stüdyo Ayarları"
+            initial={{ opacity: 0, scale: 0.965, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 8 }}
+            exit={{ opacity: 0, scale: 0.975, y: 6 }}
             transition={SPRING_SNAPPY}
             onClick={(e) => e.stopPropagation()}
-            className="glass-modal studio-glass-scope w-full max-w-[1240px] h-[92vh] max-h-[880px] rounded-2xl text-[var(--text-primary)] flex overflow-hidden"
+            className="glass-modal w-full max-w-[1220px] h-[91vh] max-h-[860px] rounded-[14px] text-[var(--text-primary)] flex overflow-hidden"
           >
-            {/* LEFT NAV SIDEBAR */}
-            <aside className="w-[232px] shrink-0 glass-sidebar border-r border-[var(--border)] flex flex-col">
-              <div className="h-[56px] px-4 flex items-center gap-3 border-b border-[var(--border-subtle)] shrink-0">
-                <MinusLogo size={28} className="rounded-[9px] shrink-0" />
-                <div className="min-w-0">
-                  <div className="glass-heading text-[14.5px] font-bold leading-snug truncate">
-                    Minus Stüdyo
-                  </div>
-                  <div className="text-[11px] font-medium text-[var(--text-muted)] leading-tight truncate">
-                    Kontrol & Yönetim
-                  </div>
-                </div>
+        {/* LEFT NAV SIDEBAR — Saf Antigravity Obsidian */}
+        <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col select-none">
+          <div className="h-[52px] px-4 flex items-center gap-2.5 border-b border-[var(--border-subtle)] shrink-0">
+            <MinusLogo size={24} className="rounded-[7px] shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-semibold leading-snug truncate text-[var(--text-primary)]">
+                Ayarlar
               </div>
+              <div className="text-[11px] text-[var(--text-muted)] leading-tight truncate">
+                Minus Stüdyo
+              </div>
+            </div>
+          </div>
 
-              <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-4">
-                {TAB_GROUPS.map((group) => (
-                  <div key={group.title} className="space-y-0.5">
-                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
-                      {group.title}
-                    </div>
-                    {group.items.map((t) => {
-                      const Icon = t.icon;
-                      const active = tab === t.id;
-                      const cnt = tabCounts[t.id];
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => setTab(t.id)}
-                          className={`relative w-full flex items-center gap-2.5 px-2 py-2 rounded-xl text-[12.5px] font-medium transition cursor-pointer ${
-                            active
-                              ? "text-[var(--text-primary)]"
-                              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                          }`}
-                        >
-                          {active && (
-                            <motion.span
-                              layoutId="studio-tab-active"
-                              transition={SPRING_SNAPPY}
-                              className="glass-btn-accent absolute inset-0 rounded-xl"
-                            />
-                          )}
-                          <Icon
-                            className={`relative w-4 h-4 shrink-0 ${
-                              active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"
-                            }`}
-                          />
-                          <span className="relative flex-1 text-left truncate">{t.label}</span>
-                          {cnt !== undefined && (
-                            <span className="relative text-[10px] font-mono tabular px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
-                              {cnt}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
-              </nav>
-
-              {/* Live Service Status Footer */}
-              <div className="px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 space-y-1.5 text-[11.5px] shrink-0">
-                {[
-                  { label: "Ajan", up: agentUp },
-                  { label: "Model", up: llamaUp },
-                  { label: "Strata", up: strataUp },
-                ].map((svc) => (
-                  <div key={svc.label} className="flex items-center justify-between text-[var(--text-secondary)]">
-                    <span className="flex items-center gap-2">
-                      <StatusDot state={svc.up ? "on" : "off"} className="w-1.5 h-1.5" />
-                      {svc.label}
-                    </span>
-                    <span
-                      className={`font-mono text-[10.5px] ${
-                        svc.up ? "text-[var(--success-text)]" : "text-[var(--text-muted)]"
+          <nav
+            className="flex-1 overflow-y-auto px-2 py-3 space-y-4"
+            onMouseLeave={() => setHoveredTab(null)}
+          >
+            {TAB_GROUPS.map((group) => (
+              <div key={group.title} className="space-y-0.5">
+                <div className="px-2.5 pb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                  {group.title}
+                </div>
+                {group.items.map((t) => {
+                  const Icon = t.icon;
+                  const active = tab === t.id;
+                  const isHovered = hoveredTab === t.id;
+                  const showPill = hoveredTab ? isHovered : active;
+                  const cnt = tabCounts[t.id];
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setTab(t.id)}
+                      onMouseEnter={() => setHoveredTab(t.id)}
+                      className={`relative w-full flex items-center gap-2.5 px-2.5 py-[7px] rounded-[9px] text-[13px] font-medium transition-colors cursor-pointer ${
+                        active || isHovered
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)]"
                       }`}
                     >
-                      {svc.up ? "Açık" : "Kapalı"}
-                    </span>
-                  </div>
-                ))}
+                      {showPill && (
+                        <motion.span
+                          layoutId="studio-nav-pill"
+                          transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.65 }}
+                          className={`absolute inset-0 rounded-[9px] border pointer-events-none ${
+                            active && !isHovered
+                              ? "bg-[var(--bg-elevated)] border-[var(--border)] shadow-[0_2px_8px_rgba(0,0,0,0.14),inset_0_1px_0_rgba(255,255,255,0.08)]"
+                              : "bg-[var(--bg-elevated)]/85 border-[var(--border-subtle)] shadow-[0_2px_10px_rgba(0,0,0,0.16),inset_0_1px_0_rgba(255,255,255,0.07)]"
+                          }`}
+                        />
+                      )}
+                      <Icon
+                        className={`relative z-10 w-4 h-4 shrink-0 transition-colors ${
+                          active || isHovered ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+                        }`}
+                      />
+                      <span className="relative z-10 flex-1 text-left truncate">{t.label}</span>
+                      {cnt !== undefined && (
+                        <span
+                          className={`relative z-10 text-[10.5px] font-mono tabular px-1.5 py-0.5 rounded-full transition-colors ${
+                            active
+                              ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                              : "bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {cnt}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
-            </aside>
+            ))}
+          </nav>
 
-            {/* MAIN CONTENT */}
-            <div className="flex-1 min-w-0 flex flex-col bg-transparent">
-              <header className="h-[56px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0 z-10 glass-header">
-                <div className="min-w-0">
-                  <h2 className="glass-heading text-[15px] font-bold truncate leading-tight">
-                    {activeTabMeta?.label}
-                  </h2>
-                  <p className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 leading-tight">
-                    {activeTabMeta?.desc}
-                  </p>
-                </div>
+          {/* Live Service Status Footer */}
+          <div className="px-4 py-3 border-t border-[var(--border-subtle)] space-y-1.5 text-[11.5px] shrink-0">
+            {[
+              { label: "Ajan", up: agentUp },
+              { label: "Model", up: llamaUp },
+              { label: "Strata", up: strataUp },
+            ].map((svc) => (
+              <div key={svc.label} className="flex items-center justify-between text-[var(--text-secondary)]">
+                <span className="flex items-center gap-2">
+                  <StatusDot state={svc.up ? "on" : "off"} className="w-1.5 h-1.5" />
+                  {svc.label}
+                </span>
+                <span
+                  className={`font-mono text-[10.5px] ${
+                    svc.up ? "text-[#3fb950]" : "text-[var(--text-muted)]"
+                  }`}
+                >
+                  {svc.up ? "Açık" : "Kapalı"}
+                </span>
+              </div>
+            ))}
+          </div>
+        </aside>
+
+        {/* MAIN CONTENT */}
+        <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg-canvas)]">
+          <header className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0 bg-[var(--bg-sidebar)]">
+            <div className="min-w-0">
+              <h2 className="text-[14px] font-semibold truncate leading-tight text-[var(--text-primary)]">
+                {activeTabMeta?.label}
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 leading-tight">
+                {activeTabMeta?.desc}
+              </p>
+            </div>
                 <div className="flex items-center gap-2 shrink-0">
                   {tab === "models" && onOpenCompare && (
                     <Button
@@ -320,7 +345,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
 
                   {tab === "v4hub" && (
                     <div className="flex-1 min-h-0 flex flex-col">
-                      <V4HubPanel toast={toast} status={status} refreshKey={v4RefreshKey} />
+                      <V4HubPanel toast={toast} refreshKey={v4RefreshKey} />
                     </div>
                   )}
 
@@ -362,6 +387,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       deleteMcp={deleteMcp}
                       bulkDeleteMcps={bulkDeleteMcps}
                       isBusy={isBusy}
+                      toast={toast}
                     />
                   )}
 
@@ -405,6 +431,8 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       bulkDeleteMems={bulkDeleteMems}
                       backupMemory={backupMemory}
                       pruneMemory={pruneMemory}
+                      onReloadMemory={loadMemory}
+                      toast={toast}
                       isBusy={isBusy}
                     />
                   )}
@@ -452,7 +480,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
             </div>
           </motion.div>
         </motion.div>
-      ) : null}
+      )}
     </AnimatePresence>
   );
 }

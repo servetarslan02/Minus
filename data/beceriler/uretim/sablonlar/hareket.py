@@ -6,9 +6,10 @@ t0 = time.time()
 def calis(*k, **kw):
     print("$", " ".join(k), flush=True); subprocess.run(k, check=True, **kw)
 calis(sys.executable, "-m", "pip", "install", "-q", "uv")
-# Kaggle imajinda git-lfs yok: resmi surum ikilisini indir.
-calis("bash", "-c", "cd /tmp && curl -sL https://github.com/git-lfs/git-lfs/releases/download/v3.6.1/git-lfs-linux-amd64-v3.6.1.tar.gz | tar xz"
-      " && cp /tmp/git-lfs-3.6.1/git-lfs /usr/local/bin/ && git lfs install --skip-repo")
+# Kaggle imajinda git-lfs yok: resmi surum ikilisini SHA-256 dogrulamasiyla indir.
+calis("bash", "-c", "cd /tmp && curl -fsSL -o git-lfs.tar.gz https://github.com/git-lfs/git-lfs/releases/download/v3.6.1/git-lfs-linux-amd64-v3.6.1.tar.gz"
+      " && echo '2138d2e405a12f1a088272e06790b76699b79cb90d0317b77aafaf35de908d76  git-lfs.tar.gz' | sha256sum -c -"
+      " && tar xzf git-lfs.tar.gz && cp /tmp/git-lfs-3.6.1/git-lfs /usr/local/bin/ && git lfs install --skip-repo")
 calis("git", "clone", "-q", "https://github.com/Tencent-Hunyuan/HY-Motion-1.0", "/tmp/hm")
 calis("git", "-C", "/tmp/hm", "checkout", "-q", KOMIT)
 calis("git", "-C", "/tmp/hm", "lfs", "pull")
@@ -69,7 +70,10 @@ for i in s["istekler"]:
                     break
             if i.get("ayakta", True) and p["boy_ilk"] < 1.1:
                 p["uyari"] = "ilk karede ayakta degil (boy %.2f m)" % p["boy_ilk"]
-            kaynak = [f for f in fbx if f.endswith(".fbx")][0]
+            fbx_list = [f for f in fbx if f.endswith(".fbx")]
+            if not fbx_list:
+                raise RuntimeError(f"FBX ciktisi uretilemedi: {i['ad']}-{n}")
+            kaynak = fbx_list[0]
             ad = f"{i['ad']}-{n}.fbx"; shutil.copy(kaynak, "/kaggle/working/cikti/" + ad); dosyalar.append(ad)
             poz[ad] = p
             torch.cuda.empty_cache()

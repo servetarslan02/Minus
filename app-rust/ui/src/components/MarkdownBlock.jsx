@@ -3,8 +3,9 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Highlight, themes } from "prism-react-renderer";
 import { Check, Code2, Copy, ExternalLink, Eye, FileAudio, FileText, FileVideo, Table2, Terminal } from "lucide-react";
-import { getAuthHeaders } from "../api.js";
-import { detectMediaKind, basenameOf } from "./MediaViewerPage.jsx";
+import { api } from "../api.js";
+import { injectSrcDocCsp, markdownUrlTransform } from "../utils/safeHtml.js";
+import { detectMediaKind, basenameOf, localMediaUrl } from "./MediaViewerPage.jsx";
 import DataTableCard from "./DataTableCard.jsx";
 
 const Model3DViewer = lazy(() => import("./Model3DViewer.jsx"));
@@ -96,9 +97,11 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
   }
 
   const inlineSrcDoc = isInlineWeb
-    ? rawLang === "svg"
-      ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#0b1020;overflow:auto;padding:12px;">${text}</body></html>`
-      : text
+    ? injectSrcDocCsp(
+        rawLang === "svg"
+          ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#0b1020;overflow:auto;padding:12px;">${text}</body></html>`
+          : text
+      )
     : "";
 
   const copy = async () => {
@@ -215,21 +218,23 @@ const CodeBlock = React.memo(function CodeBlock({ inline, className, children, t
         </div>
       ) : isDiff ? (
         <div className="w-full overflow-x-auto p-3 font-mono text-[12px] leading-relaxed" data-testid="code-diff-view">
-          {text.split("\n").map((line, i) => {
-            const cls =
-              line.startsWith("+") && !line.startsWith("+++")
-                ? "bg-[var(--success-soft)] text-[var(--success-text)] px-2 rounded"
-                : line.startsWith("-") && !line.startsWith("---")
-                ? "bg-[var(--danger-soft)] text-[var(--danger-text)] px-2 rounded"
-                : line.startsWith("@@")
-                ? "text-[var(--accent-text)] px-2"
-                : "text-[var(--text-secondary)] px-2";
-            return (
-              <div key={i} className={`whitespace-pre ${cls}`}>
-                {line || " "}
-              </div>
-            );
-          })}
+          <div className="min-w-full w-max">
+            {text.split("\n").map((line, i) => {
+              const cls =
+                line.startsWith("+") && !line.startsWith("+++")
+                  ? "bg-[var(--success-soft)] text-[var(--success-text)] px-2 rounded"
+                  : line.startsWith("-") && !line.startsWith("---")
+                  ? "bg-[var(--danger-soft)] text-[var(--danger-text)] px-2 rounded"
+                  : line.startsWith("@@")
+                  ? "text-[var(--accent-text)] px-2"
+                  : "text-[var(--text-secondary)] px-2";
+              return (
+                <div key={i} className={`min-w-full whitespace-pre ${cls}`}>
+                  {line || " "}
+                </div>
+              );
+            })}
+          </div>
         </div>
       ) : (
         <div className={`w-full overflow-x-auto ${isLight ? "bg-[#ffffff]" : "bg-[#1e1e1e]"}`}>
@@ -285,42 +290,23 @@ function decodeSafe(raw) {
   }
 }
 
-function markdownUrlTransform(url, key) {
-  const s = String(url || "").trim();
-  if (!s) return "";
-  if (key === "src" || key === "href") {
-    if (/^(https?:|blob:|\/|#)/i.test(s)) return s;
-    if (key === "src" && /^data:image\//i.test(s)) return s;
-    if (/^(file:|[a-zA-Z]:(?:[\\/]|%5c|%2f))/i.test(s)) return s;
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return s;
-    if (/^(mailto|tel):/i.test(s)) return s;
-    return "";
-  }
-  if (/^(javascript|vbscript|data):/i.test(s)) return "";
-  return s;
-}
-
-function resolveLocalMediaUrl(rawSrc, kind) {
-  const src = String(rawSrc || "").trim();
-  if (!src) return "";
-  if (/^(https?:|data:|blob:|\/)/i.test(src)) return src;
-  const decoded = decodeSafe(src);
-  if (kind === "image") {
-    return `/api/local-image?path=${encodeURIComponent(decoded)}`;
-  }
-  return `/api/local-media?path=${encodeURIComponent(decoded)}`;
-}
-
 function openMediaInRightBrowser(rawSrc) {
   const decoded = decodeSafe(rawSrc);
   if (!decoded) return;
   const viewerUrl = `${window.location.origin}/?media_viewer=${encodeURIComponent(decoded)}`;
   window.dispatchEvent(new CustomEvent("minus:open-browser", { detail: { url: viewerUrl } }));
-  fetch("/api/browser/native/action", {
+  api("/api/browser/native/action", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getAuthHeaders() },
     body: JSON.stringify({ action: "navigate", url: viewerUrl }),
   }).catch(() => {});
+}
+
+function resolveLocalMediaUrl(rawSrc, kind = "image") {
+  const s = decodeSafe(rawSrc);
+  if (!s) return "";
+  if (/^(https?:|data:|blob:|\/api\/)/i.test(s)) return s;
+  const cleaned = s.replace(/^file:\/+/i, "");
+  return localMediaUrl(cleaned, kind);
 }
 
 const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
@@ -422,7 +408,8 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
     );
   }
 
-  if (kind === "pdf" && resolved) {
+  const isExternalHttp = /^https?:\/\//i.test(String(resolved || ""));
+  if (!isExternalHttp && kind === "pdf" && resolved) {
     return (
       <div
         className="my-3 w-full max-w-[720px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-canvas)]/90 overflow-hidden shadow-md"
@@ -442,7 +429,13 @@ const InlineMedia = React.memo(function InlineMedia({ src, alt }) {
             <ExternalLink className="w-3 h-3" /> Tarayıcı
           </button>
         </div>
-        <iframe src={resolved} title={fileName} referrerPolicy="no-referrer" className="w-full h-[440px] border-0 bg-white" />
+        <iframe
+          src={resolved}
+          title={fileName}
+          sandbox="allow-same-origin"
+          referrerPolicy="no-referrer"
+          className="w-full h-[440px] border-0 bg-white"
+        />
       </div>
     );
   }
@@ -494,26 +487,17 @@ function MarkdownBlock({ content, theme = "dark", onPreview }) {
     () => ({
       code: (props) => <CodeBlock {...props} theme={theme} onPreview={onPreview} />,
       img: ({ src, alt }) => <InlineMedia src={src} alt={alt} />,
-      a: ({ href, children, ...props }) => {
-        const decodedHref = decodeSafe(href);
-        const isExternalHttp = /^https?:\/\//i.test(String(href || "").trim());
-        const { kind } = detectMediaKind(decodedHref);
-        if (!isExternalHttp && ["3d", "audio", "video", "pdf", "table"].includes(kind)) {
-          const label = typeof children === "string" ? children : basenameOf(decodedHref);
-          return <InlineMedia src={href} alt={label} />;
-        }
-        return (
-          <a
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-[var(--accent-text)] underline underline-offset-2 hover:opacity-80 transition"
-            {...props}
-          >
-            {children}
-          </a>
-        );
-      },
+      a: ({ href, children, ...props }) => (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[var(--accent-text)] underline underline-offset-2 hover:opacity-80 transition"
+          {...props}
+        >
+          {children}
+        </a>
+      ),
     }),
     [theme, onPreview]
   );

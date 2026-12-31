@@ -1,7 +1,7 @@
 //! Yerel GGUF Embedding Sunucusu (`llama-server.exe --embedding --port 18084 -ngl 0`).
 //! CPU'da çalışarak GPU VRAM'inden 0 MB harcar; `ProcessSupervisor` (Job Object) altında yönetilir.
 
-use minus_core::{port_open, AppPaths, ProcessSupervisor};
+use minus_core::{assign_child_to_global_job, invalidate_port_cache, port_open, AppPaths, ProcessSupervisor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -120,17 +120,55 @@ pub fn discover_cloudflare_creds(cfg: &EmbedConfig) -> Option<(String, String)> 
 
 pub fn load_embed_config(data_dir: &Path) -> EmbedConfig {
     let p = data_dir.join("embed-config.json");
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<EmbedConfig>(&s).ok())
-        .unwrap_or_default()
+    match fs::read_to_string(&p) {
+        Ok(s) => match serde_json::from_str::<EmbedConfig>(&s) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                // Bozuk yapılandırmada fail-closed: bulut/yerel gömme kapalı
+                EmbedConfig {
+                    provider: "disabled".to_string(),
+                    ..Default::default()
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EmbedConfig::default(),
+        Err(_) => EmbedConfig {
+            provider: "disabled".to_string(),
+            ..Default::default()
+        },
+    }
 }
 
 pub fn save_embed_config(data_dir: &Path, cfg: &EmbedConfig) -> Result<(), String> {
-    let _ = fs::create_dir_all(data_dir);
+    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let p = data_dir.join("embed-config.json");
     let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(&p, raw).map_err(|e| e.to_string())
+    let tmp = data_dir.join(format!(
+        "embed-config.json.tmp.{}.{}",
+        std::process::id(),
+        minus_core::now_ms()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, raw.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &p).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 #[cfg(windows)]
@@ -157,48 +195,55 @@ pub fn find_local_embedding_gguf() -> Option<PathBuf> {
                 return cached.clone();
             }
 
-    let hub = env::var("HF_HUB_CACHE")
+    let hub_opt = env::var("HF_HUB_CACHE")
         .map(PathBuf::from)
         .ok()
         .filter(|p| p.is_dir())
         .or_else(|| {
+            env::var("HF_HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join("hub"))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| {
             env::var("USERPROFILE")
+                .or_else(|_| env::var("HOME"))
                 .ok()
                 .map(|u| PathBuf::from(u).join(".cache").join("huggingface").join("hub"))
                 .filter(|p| p.is_dir())
-        })
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\serve\.cache\huggingface\hub"));
+        });
 
-    let found = if !hub.is_dir() {
-        None
-    } else {
-        let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&hub) {
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                if !dir.is_dir() {
-                    continue;
+    let found = match hub_opt {
+        None => None,
+        Some(hub) => {
+            let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&hub) {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if !dir.is_dir() {
+                        continue;
+                    }
+                    let name = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !(name.contains("bge-") || name.contains("embed") || name.contains("nomic")) {
+                        continue;
+                    }
+                    let prio: u8 = if name.contains("bge-m3") {
+                        0
+                    } else if name.contains("gguf") {
+                        1
+                    } else {
+                        2
+                    };
+                    collect_ggufs(&dir, prio, &mut candidates);
                 }
-                let name = dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !(name.contains("bge-") || name.contains("embed") || name.contains("nomic")) {
-                    continue;
-                }
-                let prio: u8 = if name.contains("bge-m3") {
-                    0
-                } else if name.contains("gguf") {
-                    1
-                } else {
-                    2
-                };
-                collect_ggufs(&dir, prio, &mut candidates);
             }
+            candidates.sort_by_key(|(prio, p)| (*prio, p.to_string_lossy().to_string()));
+            candidates.into_iter().next().map(|(_, p)| p)
         }
-        candidates.sort_by_key(|(prio, p)| (*prio, p.to_string_lossy().to_string()));
-        candidates.into_iter().next().map(|(_, p)| p)
     };
 
     if let Ok(mut guard) = cache.lock() {
@@ -207,13 +252,28 @@ pub fn find_local_embedding_gguf() -> Option<PathBuf> {
     found
 }
 
+const MAX_GGUF_SCAN_DEPTH: usize = 8;
+
 fn collect_ggufs(dir: &Path, prio: u8, out: &mut Vec<(u8, PathBuf)>) {
+    collect_ggufs_inner(dir, prio, 0, out);
+}
+
+fn collect_ggufs_inner(dir: &Path, prio: u8, depth: usize, out: &mut Vec<(u8, PathBuf)>) {
+    if depth > MAX_GGUF_SCAN_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            collect_ggufs(&p, prio, out);
-        } else if p.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_ggufs_inner(&p, prio, depth + 1, out);
+        } else if meta.is_file() {
             let low = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -228,6 +288,14 @@ fn collect_ggufs(dir: &Path, prio: u8, out: &mut Vec<(u8, PathBuf)>) {
 
 /// Yerel embedding GGUF modelini CPU'da (`-ngl 0`, 0 MB VRAM) `llama-server --embedding` olarak başlatır.
 pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervisor>) -> Value {
+    use std::sync::{Mutex, OnceLock};
+    static EMBED_START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = EMBED_START_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    invalidate_port_cache(DEFAULT_EMBED_PORT);
     if port_open(DEFAULT_EMBED_PORT) {
         return json!({ "ok": true, "already_running": true, "port": DEFAULT_EMBED_PORT });
     }
@@ -277,10 +345,19 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
     }
 
     match cmd.spawn() {
-        Ok(child) => {
-            let pid = supervisor.register_child("embed-server", child, true);
+        Ok(mut child) => {
+            let _ = assign_child_to_global_job(&child);
             for _ in 0..25 {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return json!({
+                        "ok": false,
+                        "port": DEFAULT_EMBED_PORT,
+                        "error": format!("embed-server erken kapandı ({status}); logs\\embed-server.log kontrol et.")
+                    });
+                }
+                invalidate_port_cache(DEFAULT_EMBED_PORT);
                 if port_open(DEFAULT_EMBED_PORT) {
+                    let pid = supervisor.register_child("embed-server", child, true);
                     return json!({
                         "ok": true,
                         "started": true,
@@ -291,13 +368,49 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            let _ = child.kill();
+            let _ = child.wait();
             json!({
                 "ok": false,
-                "pid": pid,
                 "port": DEFAULT_EMBED_PORT,
-                "error": "embed-server portu zaman aşımına uğradı; logs\\embed-server.log kontrol et."
+                "error": "embed-server portu zaman aşımına uğradı; süreç sonlandırıldı."
             })
         }
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_embed_config_fails_closed_and_save_is_atomic() {
+        let tmp = env::temp_dir().join(format!("minus_embed_cfg_{}", minus_core::now_ms()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Eksik dosya -> varsayılan (auto)
+        assert_eq!(load_embed_config(&tmp).provider, "auto");
+
+        // Bozuk JSON -> fail-closed ("disabled")
+        fs::write(tmp.join("embed-config.json"), b"{not valid json").unwrap();
+        assert_eq!(load_embed_config(&tmp).provider, "disabled");
+
+        // Atomik yazım -> geçerli JSON geri okunmalı ve .tmp artığı kalmamalı
+        let cfg = EmbedConfig {
+            provider: "cloud".to_string(),
+            ..Default::default()
+        };
+        save_embed_config(&tmp, &cfg).unwrap();
+        assert_eq!(load_embed_config(&tmp).provider, "cloud");
+        let leftovers = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

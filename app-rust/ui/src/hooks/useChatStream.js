@@ -6,18 +6,19 @@ import { createApplyEventBatch } from "../utils/sseEventBatch.js";
 import { BUILTIN_SLASH_COMMANDS } from "../utils/appConstants.js";
 
 export function useChatStream({
-  status, flavor,
+  status,
   input, setInput, attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
   streaming, setStreaming, sessionId, setSessionId, setSessions,
   messages, setMessages, setTokenMeta, setSessionCtxById, setQueuedItems,
   setBrowserOpen, setBrowserRefreshTick, setSlashOpen, setAtOpen,
-  setTodos, setTodoOpen,
-  webEnabled, effort, workDir,
+  setTodos,
+  effort,
   abortRef, streamingRef, activeSessionRef, atBottomRef, autoSpeakRef, turnRef, inputRef, sendMessageRef,
   compactingRef, modelLoadingRef, enqueuePromptRef,
   resetTurnMetrics, loadSessions, toast, runBuiltinSlashCommand,
 }) {
   const pendingSteerRef = useRef(null);
+  const streamGenRef = useRef(0);
 
   const sendMessage = async (overrideText, baseMessages, reattachOpts = null) => {
     const isSteer = Boolean(reattachOpts?.steer);
@@ -45,6 +46,7 @@ export function useChatStream({
       return;
     }
 
+    const myGen = ++streamGenRef.current;
     if (streamingRef) streamingRef.current = true;
     const currentSid = activeSessionRef ? activeSessionRef.current : sessionId;
     let sid = isReattach ? reattachOpts.sid || currentSid : currentSid;
@@ -52,8 +54,14 @@ export function useChatStream({
       try {
         const s = await api("/api/sessions", {
           method: "POST",
-          body: JSON.stringify({ working_dir: workDir }),
         });
+        if (
+          streamGenRef.current !== myGen ||
+          (activeSessionRef && activeSessionRef.current !== currentSid)
+        ) {
+          if (streamGenRef.current === myGen && streamingRef) streamingRef.current = false;
+          return;
+        }
         sid = s.id;
         activeSessionRef.current = sid;
         setSessionId(sid);
@@ -64,7 +72,7 @@ export function useChatStream({
         loadSessions();
         setTimeout(() => loadSessions(), 450);
       } catch (e) {
-        if (streamingRef) streamingRef.current = false;
+        if (streamGenRef.current === myGen && streamingRef) streamingRef.current = false;
         toast(`Oturum açılamadı: ${e.message}`, "err");
         return;
       }
@@ -133,62 +141,10 @@ export function useChatStream({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     let reattachNoStream = false;
+    let applyEventBatch = null;
 
-    try {
-      const resp = isReattach
-        ? await fetch(`/api/sessions/${encodeURIComponent(sid)}/stream`, {
-            method: "GET",
-            headers: getAuthHeaders(),
-            signal: ctrl.signal,
-          })
-        : await fetch(`/api/sessions/${encodeURIComponent(sid)}/send`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-            signal: ctrl.signal,
-            body: JSON.stringify({
-              content: prompt,
-              image_data_url: img || undefined,
-              flavor: flavor || undefined,
-              working_dir: workDir || undefined,
-              reasoning_effort: effort,
-              web_enabled: webEnabled,
-            }),
-          });
-      if (isReattach && resp.status === 204) {
-        reattachNoStream = true;
-        return;
-      }
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-      if (!resp.body) {
-        throw new Error("Akış gövdesi alınamadı");
-      }
-      const reader = resp.body.getReader();
-      const applyEventBatch = createApplyEventBatch({
-        sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
-        setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos, setTodoOpen,
-      });
-      await readSseStream(reader, applyEventBatch);
-    } catch (e) {
-      if (e.name === "AbortError") {
-        turnMeta.status = "İptal";
-      } else if (activeSessionRef.current === sid) {
-        setMessages((prev) => {
-          if (!prev.length) return prev;
-          const copy = [...prev];
-          const last = { ...copy[copy.length - 1] };
-          last.blocks = appendBlock(
-            last.blocks || [],
-            "text",
-            `\n\n**Bağlantı hatası:** ${e.message}`
-          );
-          copy[copy.length - 1] = last;
-          return copy;
-        });
-      }
-    } finally {
+    const finishTurn = async () => {
+      applyEventBatch?.dispose?.();
       const endNow = Date.now();
       const tNow = turnRef.current;
       if (!turnMeta.durMs && turnMeta.startTs) {
@@ -219,13 +175,11 @@ export function useChatStream({
       // Yalnızca token_usage ile Strata hızı gelmediyse /api/slots?fresh=1 yedeğine bak.
       const isSteeringNow = Boolean(pendingSteerRef.current && pendingSteerRef.current.sid === sid);
       const isCancelledNow = turnMeta.status === "İptal";
-      if (!isSteeringNow && !isCancelledNow && (!turnMeta.readFromStrata || !turnMeta.writeFromStrata)) {
+      if (!reattachNoStream && !isSteeringNow && !isCancelledNow && (!turnMeta.readFromStrata || !turnMeta.writeFromStrata)) {
         try {
           let sd = null;
           for (let attempt = 0; attempt < 6; attempt++) {
-            const sr = await fetch("/api/slots?fresh=1", { headers: getAuthHeaders() });
-            if (!sr.ok) break;
-            sd = await sr.json();
+            sd = await api("/api/slots?fresh=1");
             const newId = sd?.strata_last?.id ?? null;
             const idChanged = startStrataLastId === null || (newId !== null && newId !== startStrataLastId);
             if (!sd?.is_processing && idChanged) break;
@@ -249,13 +203,14 @@ export function useChatStream({
           /* yoksay */
         }
       }
-      if (!reattachNoStream && activeSessionRef.current === sid && (turnMeta.durMs > 0 || turnMeta.contextLen > 0 || turnMeta.inputTokens > 0)) {
+      const isCurrentGen = activeSessionRef.current === sid && streamGenRef.current === myGen;
+      if (!reattachNoStream && isCurrentGen && (turnMeta.durMs > 0 || turnMeta.contextLen > 0 || turnMeta.inputTokens > 0)) {
         api(`/api/sessions/${encodeURIComponent(sid)}/metrics`, {
           method: "POST",
           body: JSON.stringify({ turn_index: assistantTurnIndex, meta: turnMeta }),
         }).catch(() => {});
       }
-      if (activeSessionRef.current === sid) {
+      if (isCurrentGen) {
         setMessages((prev) => {
           const copy = [...prev];
           if (reattachNoStream) {
@@ -269,7 +224,7 @@ export function useChatStream({
             const last = {
               ...copy[copy.length - 1],
               live: false,
-              meta: { ...(copy[copy.length - 1].meta || {}), ...turnMeta },
+              meta: { ...copy[copy.length - 1].meta, ...turnMeta },
             };
             // Yarım kalan tool varsa işaretle
             if (last.blocks) {
@@ -287,7 +242,7 @@ export function useChatStream({
           abortRef.current = null;
           toast("Mesaj hemen yönlendiriliyor…");
           const dispatchSteer = () => {
-            if (activeSessionRef.current === sid) {
+            if (activeSessionRef.current === sid && streamGenRef.current === myGen) {
               if (streamingRef) streamingRef.current = false;
               sendMessageRef?.current?.(nextSteer.content, undefined, { steer: true });
             } else {
@@ -305,10 +260,10 @@ export function useChatStream({
         if (streamingRef) streamingRef.current = false;
         setStreaming(false);
         abortRef.current = null;
-        if (turnMeta.status !== "İptal") {
+        if (!reattachNoStream && turnMeta.status !== "İptal") {
           api(`/api/queue/${encodeURIComponent(sid)}/pop`, { method: "POST" })
             .then((qRes) => {
-              if (activeSessionRef.current !== sid) return;
+              if (activeSessionRef.current !== sid || streamGenRef.current !== myGen) return;
               const nextContent = qRes?.item?.content;
               if (nextContent) {
                 setQueuedItems((prev) => prev.filter((it) => it.id !== qRes.item.id));
@@ -324,26 +279,88 @@ export function useChatStream({
             })
             .catch(() => {});
         }
+      } else if (abortRef.current === ctrl) {
+        // Akış devam ederken oturum değiştirildiyse streamingRef kalıcı kilitli kalmamalı (P0-19)
+        abortRef.current = null;
+        if (streamingRef) streamingRef.current = false;
+        setStreaming(false);
       }
       loadSessions();
+    };
+
+    try {
+      const resp = isReattach
+        ? await fetch(`/api/sessions/${encodeURIComponent(sid)}/stream`, {
+            method: "GET",
+            headers: getAuthHeaders(),
+            signal: ctrl.signal,
+          })
+        : await fetch(`/api/sessions/${encodeURIComponent(sid)}/send`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+            signal: ctrl.signal,
+            body: JSON.stringify({
+              content: prompt,
+              image_data_url: img || undefined,
+              reasoning_effort: effort,
+            }),
+          });
+      if (isReattach && resp.status === 204) {
+        reattachNoStream = true;
+        return;
+      }
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      if (!resp.body) {
+        throw new Error("Akış gövdesi alınamadı");
+      }
+      const reader = resp.body.getReader();
+      applyEventBatch = createApplyEventBatch({
+        sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
+        setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos,
+        activeSessionRef, streamGenRef, expectedGen: myGen,
+      });
+      await readSseStream(reader, applyEventBatch);
+    } catch (e) {
+      if (e.name === "AbortError") {
+        turnMeta.status = "İptal";
+      } else if (activeSessionRef.current === sid && streamGenRef.current === myGen) {
+        setMessages((prev) => {
+          if (!prev.length) return prev;
+          const copy = [...prev];
+          const last = { ...copy[copy.length - 1] };
+          last.blocks = appendBlock(
+            last.blocks || [],
+            "text",
+            `\n\n**Bağlantı hatası:** ${e.message}`
+          );
+          copy[copy.length - 1] = last;
+          return copy;
+        });
+      }
+    } finally {
+      await finishTurn();
     }
   };
 
   const stopStream = ({ keepStreamingVisual = false } = {}) => {
     const sid = activeSessionRef.current || sessionId;
-    if (sid) {
-      api(`/api/sessions/${encodeURIComponent(sid)}/stop`, {
-        method: "POST",
-      }).catch(() => {});
-    }
+    const stopPromise = sid
+      ? api(`/api/sessions/${encodeURIComponent(sid)}/stop`, {
+          method: "POST",
+        }).catch(() => {})
+      : Promise.resolve();
     abortRef.current?.abort();
     if (!keepStreamingVisual) {
       if (streamingRef) streamingRef.current = false;
       setStreaming(false);
     }
+    return stopPromise;
   };
 
-  const steerMessage = (text, queuedItemId = null) => {
+  const steerMessage = async (text, queuedItemId = null) => {
     const clean = String(text ?? "").trim();
     if (!clean) return;
     const sid = activeSessionRef.current || sessionId;
@@ -372,7 +389,7 @@ export function useChatStream({
       pendingSteerRef.current = { sid, content: clean };
       if (alreadyPending) return;
     }
-    stopStream({ keepStreamingVisual: true });
+    await stopStream({ keepStreamingVisual: true });
   };
 
   return { sendMessage, stopStream, steerMessage };

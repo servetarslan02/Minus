@@ -1,34 +1,27 @@
 ---
 name: tarayici-otomasyon
-description: Vercel agent-browser CLI (birincil, hafif @e1 snapshot agaci) ile Playwright ve Chrome DevTools MCP kullanarak web sayfalarinda gezinme, form doldurma, ekran goruntusu alma ve uc-uca UI testi.
+description: Yerlesik browser_control araci ile web sayfalarinda gezinme, form doldurma, ekran goruntusu alma ve uctan uca arayuz testi.
 metadata:
-  version: "2.0"
+  version: "3.0"
 ---
 
-# Tarayici Otomasyonu (agent-browser CLI + Playwright + Chrome DevTools)
+# Tarayici Otomasyonu
 
-## 1. Dogru Araci Sec
-- **Hizli gezinme, form doldurma, tiklama, E2E test (Birincil — en dusuk token maliyeti):** Minus icindeki tasinabilir `agent-browser` CLI'sini kullan:
-  - Komut yolu: `C:\Users\serve\Minus\tools\agent-browser\agent-browser.cmd`
-  - Gerekirse tam kullanim rehberi icin: `C:\Users\serve\Minus\tools\agent-browser\agent-browser.cmd skills get core`
-- **Konsol hatalari, ag istekleri, performans ve derin DOM/CSS inceleme:** `chrome-devtools` MCP sunucusunu (veya `agent-browser console` / `agent-browser errors`) kullan.
-- **MCP tabanli cok adimli tarayici oturumu gerektiginde:** `playwright` MCP sunucusunu kullan.
-- **Sadece metin/dokuman okuma:** Tarayici acmak yerine once `web_search` veya `web_fetch_content` tercih et.
+## 1. Dogru araci sec
+- **Yalnizca metin okunacaksa** tarayici acma: `web_search` ya da `web_fetch_content` yeter.
+- **Gezinme, tiklama, form, ekran goruntusu, arayuz testi:** `browser_control`. Tarayici acik kalir, oturum turlar arasinda korunur.
+- **Performans izi ve derin ag incelemesi:** `chrome-devtools` MCP sunucusu (`find_tool` cagri bicimini verir).
 
-## 2. agent-browser Calisma Akisi (Ac -> Snapshot -> Etkiles -> Dogrula -> Kapat)
-1. Sayfayi ac:
-   `C:\Users\serve\Minus\tools\agent-browser\agent-browser.cmd open <url>`
-2. Yalnizca etkilesimli ogelerin kompakt referans agacini (`@e1`, `@e2`, ...) al:
-   `C:\Users\serve\Minus\tools\agent-browser\agent-browser.cmd snapshot -i`
-3. Piksel koordinati tahmin etmek yerine snapshot icindeki `ref` kimlikleriyle islem yap:
-   - Tikla: `... click @e1`
-   - Form doldur: `... fill @e2 "metin"`
-   - Bekle: `... wait --load networkidle`
-   - Bilgi/Ekran goruntusu al: `... get title` / `... get url` / `... screenshot yol.png`
-4. Sayfa gecisi veya DOM degisikliginden sonra **yeni `snapshot -i`** al; eski `@eN` referanslarini tekrar kullanma.
-5. Isin bitince tarayici oturumunu mutlaka kapat:
-   `C:\Users\serve\Minus\tools\agent-browser\agent-browser.cmd close`
+## 2. Akis
+1. `browser_control(tool="browser_navigate", args={"url": "..."})`
+2. `browser_control(tool="browser_snapshot")`: ogeler `[ref=e12]` kimligiyle gelir.
+3. Kimlikle islem yap, piksel tahmin etme:
+   - Tikla: `browser_click`, `{"target": "e12"}`
+   - Yaz: `browser_type`, `{"target": "e5", "text": "...", "submit": true}`
+   - Birden cok alan: tek `browser_fill_form` cagrisi
+   - Bekle: `browser_wait_for`, `{"text": "..."}`; sabit sure bekleme
+4. Sayfa degistiyse yeni snapshot al; eski kimlikler gecersizdir.
+5. Dogrula: `browser_console_messages` `{"level": "error"}`, gorunum onemliyse `browser_take_screenshot`.
+6. Is bitince `browser_close`.
 
-## 3. Guvenlik Sinirlari
-- Odeme, hesap silme, sifre degisikligi veya geri alinamaz form gonderimleri oncesinde kullanicidan acik onay al.
-- Parola veya gizli anahtarlari loglara ya da sohbet ozetine yazma.
+Ayni sayfada art arda snapshot alma; aradigin metin belliyse `browser_find` daha ucuzdur.

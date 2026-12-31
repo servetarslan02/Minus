@@ -1,8 +1,8 @@
+import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useRef, useState } from "react";
 import {
   Users,
   BookMarked,
-  Code2,
   Plus,
   Copy,
   Check,
@@ -25,12 +25,13 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
   const [copiedTpl, setCopiedTpl] = useState(null);
   const copyTimerRef = useRef(null);
   const reloadTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const streamAbortRef = useRef(null);
 
-  const [canvasHtml, setCanvasHtml] = useState(
-    `<div style="font-family:system-ui;padding:20px;color:#e5e7eb;background:#111827;min-height:100vh">\n  <h2 style="margin:0 0 8px;color:#38bdf8">Minus Canlı Canvas</h2>\n  <p style="opacity:.8">HTML & CSS çıktısını burada izole olarak önizleyebilirsin.</p>\n</div>`
-  );
   const [busy, setBusy] = useState({});
+  const loadSeqRef = useRef(0);
   useEffect(() => {
+    mountedRef.current = true;
     const onBargeIn = () => {
       try {
         window.speechSynthesis?.cancel();
@@ -38,6 +39,8 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
     };
     window.addEventListener("minus:tts-barge-in", onBargeIn);
     return () => {
+      mountedRef.current = false;
+      streamAbortRef.current?.abort();
       window.removeEventListener("minus:tts-barge-in", onBargeIn);
       clearTimeout(copyTimerRef.current);
       clearTimeout(reloadTimerRef.current);
@@ -48,12 +51,14 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
   }, []);
 
   const loadAll = async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const [aR, cR, tR] = await Promise.all([
         api("/api/audio/status").catch(() => null),
         api("/api/characters").catch(() => ({ characters: [] })),
         api("/api/library/templates").catch(() => ({ templates: [] })),
       ]);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       if (aR) setAudioStatus(aR);
       setCharacters(cR.characters || []);
       setTemplates(tR.templates || []);
@@ -114,13 +119,18 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
   };
 
   const runSentenceStream = async () => {
-    if (!ttsText.trim()) return;
+    if (!ttsText.trim() || busy.streamTts) return;
+    streamAbortRef.current?.abort();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    streamAbortRef.current = ctrl;
     setBusy((b) => ({ ...b, streamTts: true }));
     try {
       const r = await api("/api/audio/tts/stream-sentences", {
         method: "POST",
+        signal: ctrl?.signal,
         body: JSON.stringify({ text: ttsText.trim(), send_to_tts: !!audioStatus.tts_running }),
       });
+      if (!mountedRef.current || ctrl?.signal.aborted) return;
       const list = r.sentences || [];
       setStreamSentences(list);
       toast?.(`${list.length} cümleye ayrıldı.`);
@@ -133,9 +143,10 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
         }
       }
     } catch (e) {
-      toast?.(e.message, "err");
+      if (e?.name !== "AbortError" && mountedRef.current) toast?.(e.message, "err");
     } finally {
-      setBusy((b) => ({ ...b, streamTts: false }));
+      if (streamAbortRef.current === ctrl) streamAbortRef.current = null;
+      if (mountedRef.current) setBusy((b) => ({ ...b, streamTts: false }));
     }
   };
 
@@ -186,24 +197,48 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
   };
 
   const deleteCharacter = async (id) => {
-    if (!id) return;
+    const key = `del_char_${id}`;
+    if (!id || busy[key]) return;
+    const ok = await confirmAction({
+      title: "Karakteri Sil",
+      description: "Bu karakteri silmek istediğinize emin misiniz?",
+      confirmText: "Sil",
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusy((b) => ({ ...b, [key]: true }));
     try {
       await api(`/api/characters/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!mountedRef.current) return;
       toast?.("Karakter silindi.");
       loadAll();
     } catch (e) {
-      toast?.(e.message, "err");
+      if (mountedRef.current) toast?.(e.message, "err");
+    } finally {
+      if (mountedRef.current) setBusy((b) => ({ ...b, [key]: false }));
     }
   };
 
   const deleteTemplate = async (id) => {
-    if (!id) return;
+    const key = `del_tpl_${id}`;
+    if (!id || busy[key]) return;
+    const ok = await confirmAction({
+      title: "Şablonu Sil",
+      description: "Bu şablonu silmek istediğinize emin misiniz?",
+      confirmText: "Sil",
+      tone: "danger",
+    });
+    if (!ok) return;
+    setBusy((b) => ({ ...b, [key]: true }));
     try {
       await api(`/api/library/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!mountedRef.current) return;
       toast?.("Şablon silindi.");
       loadAll();
     } catch (e) {
-      toast?.(e.message, "err");
+      if (mountedRef.current) toast?.(e.message, "err");
+    } finally {
+      if (mountedRef.current) setBusy((b) => ({ ...b, [key]: false }));
     }
   };
 
@@ -435,34 +470,6 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
           </div>
         </Panel>
       </div>
-
-      {/* Row 3: Live Sandboxed Canvas */}
-      <Panel className="p-4 space-y-3.5">
-        <div className="flex items-center justify-between gap-2 min-h-[32px]">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-              <Code2 className="w-4 h-4 text-[var(--accent-text)]" />
-            </span>
-            <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-              Canlı Sayfa Önizleme
-            </h3>
-          </div>
-          <Badge tone="neutral" className="shrink-0">Güvenli Alan</Badge>
-        </div>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <textarea
-            value={canvasHtml}
-            onChange={(e) => setCanvasHtml(e.target.value)}
-            className="w-full h-[200px] font-mono text-[11px] bg-[var(--bg-code)] border border-[var(--border)] rounded-xl p-3.5 outline-none focus:border-[var(--accent-border)] resize-none"
-          />
-          <iframe
-            title="Minus Canlı Canvas"
-            sandbox="allow-scripts"
-            srcDoc={canvasHtml}
-            className="w-full h-[200px] rounded-xl border border-[var(--border)] bg-[var(--bg-code)]"
-          />
-        </div>
-      </Panel>
     </div>
   );
 }

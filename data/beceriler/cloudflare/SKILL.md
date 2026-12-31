@@ -17,7 +17,7 @@ Tum Cloudflare islemlerini `cloudflare` MCP sunucusu uzerinden yap (kimlik bilgi
 - **Tum Diger Cloudflare API Uclari:** `cf_api_request` (`{account_id}` yer tutucusu otomatik dolar; cache temizleme, WAF, SSL, route, custom domain, Workers AI vb.)
 
 ## 2. Statik Site Klasoru Yayinlama (Cloudflare Pages)
-- Cok dosyalı statik derleme klasoru (`dist/` veya `build/`) yayinlanacaksa once `cf_pages_list_projects` ile proje adini dogrula; gerekirse `npx wrangler pages deploy <dist_dir> --project-name <proje>` komutu ile yukle (ortam degiskenlerindeki `CLOUDFLARE_API_TOKEN` ve `CLOUDFLARE_ACCOUNT_ID` otomatik kullanilir).
+- Cok dosyalı statik derleme klasoru (`dist/` veya `build/`) yayinlanacaksa once `cf_pages_list_projects` ile proje adini dogrula; gerekirse `npx wrangler@4.177.0 pages deploy <dist_dir> --project-name <proje>` komutu ile yukle (ortam degiskenlerindeki `CLOUDFLARE_API_TOKEN` ve `CLOUDFLARE_ACCOUNT_ID` otomatik kullanilir).
 
 ## 3. Guvenlik Kurallari
 - Silme (`cf_worker_delete`, `cf_dns_delete`, `cf_kv_delete`) veya canli uretim DNS/Worker degisikliklerinden once mevcut durumu listele ve kullanicinin hedefini netlestir.

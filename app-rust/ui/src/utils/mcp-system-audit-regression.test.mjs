@@ -13,7 +13,7 @@ test("ToolsMcpSubTab guards pool polling with AbortController, r.ok, and mounted
   assert.match(src, /poolAbortRef\s*=\s*useRef\(null\)/, "poolAbortRef tanımlı olmalı");
   assert.match(src, /new AbortController\(\)/, "pool fetch için AbortController oluşturulmalı");
   assert.match(src, /signal:\s*ctrl\.signal/, "pool fetch çağrısına AbortSignal verilmeli");
-  assert.match(src, /if\s*\(!r\.ok\)\s*return;/, "HTTP hata durumunda r.json() denenmemeli");
+  assert.match(src, /api\("\/api\/mcps\/pool",\s*\{\s*signal:\s*ctrl\.signal\s*\}\)/, "pool isteği merkezi api() ile AbortSignal geçerek yapılmalı");
   assert.match(
     src,
     /mountedRef\.current\s*=\s*false;[\s\S]{0,200}poolAbortRef\.current\.abort\(\)/,

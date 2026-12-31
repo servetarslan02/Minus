@@ -1,4 +1,126 @@
 use super::*;
+
+pub(super) fn ensure_session_goal_columns(conn: &rusqlite::Connection) {
+    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN goal_summary TEXT DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN constraints_json TEXT DEFAULT '[]'", []);
+}
+
+pub(super) fn load_session_goal(
+    conn: &rusqlite::Connection,
+    sid: &str,
+) -> Option<minus_agent::context::SessionGoalLock> {
+    let row: (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT goal_summary, constraints_json FROM sessions WHERE id = ?1",
+            params![sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let goal_summary = row.0.unwrap_or_default().trim().to_string();
+    let constraints: Vec<String> = row
+        .1
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
+    let lock = minus_agent::context::SessionGoalLock {
+        goal_summary,
+        constraints,
+    };
+    if lock.is_empty() { None } else { Some(lock) }
+}
+
+pub(super) fn upsert_session_goal_for_turn(
+    db_path: &Path,
+    sid: &str,
+    user_text: &str,
+) -> Option<minus_agent::context::SessionGoalLock> {
+    if !db_path.exists() || sid.trim().is_empty() {
+        return None;
+    }
+    with_db_write(db_path, |conn| {
+        ensure_session_goal_columns(conn);
+        let mut goal = load_session_goal(conn, sid).unwrap_or_default();
+        if minus_agent::context::merge_goal_constraints(&mut goal, user_text) {
+            let constraints_json =
+                serde_json::to_string(&goal.constraints).unwrap_or_else(|_| "[]".to_string());
+            let _ = conn.execute(
+                "UPDATE sessions SET goal_summary = ?1, constraints_json = ?2 WHERE id = ?3",
+                params![goal.goal_summary, constraints_json, sid],
+            );
+        }
+        Ok(if goal.is_empty() { None } else { Some(goal) })
+    })
+    .ok()
+    .flatten()
+}
+
+/// Oturumun kayıtlı bağlam token uzunluğunu `web-metrics.json` -> `turns` -> `usage_json` sırasıyla çözer.
+pub(super) fn resolve_metrics_context_len(
+    metrics_entry: Option<&Value>,
+    last_usage_raw: Option<&str>,
+) -> i64 {
+    let mut ctx_len = metrics_entry
+        .and_then(|v| v.get("context_len"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if ctx_len <= 0
+        && let Some(turns) = metrics_entry
+            .and_then(|v| v.get("turns"))
+            .and_then(|v| v.as_array())
+    {
+        for t in turns.iter().rev() {
+            let tc = t
+                .get("contextLen")
+                .or_else(|| t.get("inputTokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if tc > 0 {
+                ctx_len = tc;
+                break;
+            }
+        }
+    }
+    if ctx_len <= 0
+        && let Some(raw) = last_usage_raw
+        && let Ok(lu) = serde_json::from_str::<Value>(raw)
+    {
+        ctx_len = lu
+            .get("context_length")
+            .or_else(|| lu.get("input_tokens"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+    }
+    ctx_len.max(0)
+}
+
+fn estimate_loaded_items_context_len(items: &[Value]) -> i64 {
+    let mut total: i64 = 0;
+    for it in items {
+        let Some(m) = it.get("message") else {
+            continue;
+        };
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(4);
+        if let Some(c) = m.get("content").and_then(|v| v.as_str()) {
+            total = total.saturating_add(((c.chars().count() as i64) + 2) / 3);
+        }
+        if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+            total = total.saturating_add(((rc.chars().count() as i64) + 2) / 3);
+        }
+        if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                if let Ok(s) = serde_json::to_string(tc) {
+                    total = total.saturating_add(((s.chars().count() as i64) + 2) / 3);
+                }
+            }
+        }
+    }
+    total
+}
+
 pub(super) async fn api_list_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -31,11 +153,7 @@ pub(super) async fn api_list_sessions(
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
             let fetch_limit = (limit.saturating_mul(4)).max(250);
-            let sql = if query.is_empty() {
-                "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s ORDER BY s.starred DESC, s.created_at DESC LIMIT ?1"
-            } else {
-                "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s WHERE s.title LIKE ?1 OR s.working_dir LIKE ?1 OR s.id LIKE ?1 ORDER BY s.starred DESC, s.created_at DESC LIMIT ?2"
-            };
+            let sql = "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s ORDER BY s.starred DESC, s.created_at DESC LIMIT ?1";
             if let Ok(mut stmt) = conn.prepare(sql) {
                 let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
                     let id: String = r.get(0)?;
@@ -52,26 +170,22 @@ pub(super) async fn api_list_sessions(
                     let last_usage_raw: Option<String> = r.get(11)?;
                     let created_at_ms: i64 = r.get::<_, Option<i64>>(12)?.unwrap_or(0);
 
-                    let mut ctx_len = metrics_map
-                        .get(&id)
-                        .and_then(|v| v.get("context_len"))
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
+                    let mut ctx_len = resolve_metrics_context_len(
+                        metrics_map.get(&id),
+                        last_usage_raw.as_deref(),
+                    );
                     let mut usage_updated_ms: i64 = 0;
                     if let Some(raw) = last_usage_raw
-                        && let Ok(lu) = serde_json::from_str::<Value>(&raw) {
-                            if ctx_len == 0 {
-                                ctx_len = lu
-                                    .get("context_length")
-                                    .or_else(|| lu.get("input_tokens"))
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(0);
-                            }
-                            usage_updated_ms = lu
-                                .get("updated_at_ms")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                        }
+                        && let Ok(lu) = serde_json::from_str::<Value>(&raw)
+                    {
+                        usage_updated_ms = lu
+                            .get("updated_at_ms")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                    }
+                    if item_count == 0 && ctx_len < 0 {
+                        ctx_len = 0;
+                    }
 
                     let metrics_updated_ms = metrics_map
                         .get(&id)
@@ -94,6 +208,7 @@ pub(super) async fn api_list_sessions(
                     let effective_ms = if updated_at_ms > 0 { updated_at_ms } else { created_at_ms };
 
                     let is_running = running_ids.contains(&id);
+                    let goal_lock = load_session_goal(&conn, &id);
                     Ok(json!({
                         "id": id,
                         "title": title,
@@ -108,7 +223,9 @@ pub(super) async fn api_list_sessions(
                         "origin": origin,
                         "item_count": item_count,
                         "context_len": ctx_len,
-                        "running": is_running
+                        "running": is_running,
+                        "goal_summary": goal_lock.as_ref().map(|g| g.goal_summary.as_str()).unwrap_or(""),
+                        "constraints": goal_lock.as_ref().map(|g| g.constraints.clone()).unwrap_or_default()
                     }))
                 };
                 if query.is_empty() {
@@ -118,10 +235,17 @@ pub(super) async fn api_list_sessions(
                         }
                     }
                 } else {
-                    let like = format!("%{query}%");
-                    if let Ok(rows) = stmt.query_map(params![like, fetch_limit], mapper) {
+                    let q_fold = minus_core::fold_tr_lower(&query);
+                    if let Ok(rows) = stmt.query_map(params![fetch_limit], mapper) {
                         for row in rows.flatten() {
-                            out.push(row);
+                            let hit = ["title", "working_dir", "id"].iter().any(|k| {
+                                row.get(*k)
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| minus_core::fold_tr_lower(s).contains(&q_fold))
+                            });
+                            if hit {
+                                out.push(row);
+                            }
                         }
                     }
                 }
@@ -150,53 +274,65 @@ pub(super) async fn api_list_sessions(
     Json(res)
 }
 
+/// Sohbetin çalışma klasörü kendi sandbox'ıdır: komutlar ve göreli yollar orada çözülür. Oturumsuz çağrılarda Minus kökü.
+pub(super) fn session_workspace(state: &AppState, sid: Option<&str>) -> PathBuf {
+    sid.and_then(|s| session_sandbox_dir(&state.paths.root, s)).unwrap_or_else(|| state.paths.root.clone())
+}
+
 pub(super) async fn api_create_session(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
 ) -> Response {
-    let wd = body
-        .get("working_dir")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| state.paths.root.to_string_lossy().to_string());
     static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sid = format!("{:x}-{:x}-{:x}", now_ms(), std::process::id(), seq);
-    if let Some(parent) = state.paths.session_db.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    match with_db_write(&state.paths.session_db, |conn| {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                created_at TEXT,
-                title TEXT,
-                working_dir TEXT,
-                input_tokens INTEGER DEFAULT 0,
-                output_tokens INTEGER DEFAULT 0,
-                cost REAL DEFAULT 0.0,
-                starred INTEGER DEFAULT 0,
-                safety_policy TEXT DEFAULT 'default',
-                origin TEXT DEFAULT 'web'
-            );
-            CREATE TABLE IF NOT EXISTS session_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT,
-                position INTEGER,
-                item_type TEXT,
-                agent_name TEXT,
-                message_json TEXT,
-                summary_text TEXT,
-                model TEXT,
-                usage_json TEXT
-            );",
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '', ?2)",
-            params![sid, wd],
-        )?;
-        Ok(())
-    }) {
+    let db_path = state.paths.session_db.clone();
+    let sid_db = sid.clone();
+    let wd = session_workspace(&state, Some(&sid)).to_string_lossy().to_string();
+    let wd_db = wd.clone();
+    let db_res = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        with_db_write(&db_path, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT,
+                    title TEXT,
+                    working_dir TEXT,
+                    input_tokens INTEGER DEFAULT 0,
+                    output_tokens INTEGER DEFAULT 0,
+                    cost REAL DEFAULT 0.0,
+                    starred INTEGER DEFAULT 0,
+                    safety_policy TEXT DEFAULT 'default',
+                    origin TEXT DEFAULT 'web',
+                    goal_summary TEXT DEFAULT '',
+                    constraints_json TEXT DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS session_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT,
+                    position INTEGER,
+                    item_type TEXT,
+                    agent_name TEXT,
+                    message_json TEXT,
+                    summary_text TEXT,
+                    model TEXT,
+                    usage_json TEXT
+                );",
+            )?;
+            ensure_session_goal_columns(conn);
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '', ?2)",
+                params![sid_db, wd_db],
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Oturum oluşturma görevi başarısız: {e}"))
+    .and_then(|r| r);
+    match db_res {
         Ok(()) => {
             // Sandbox klasörü dosya yazıldığında tembel (lazy) olarak oluşturulur;
             // boş oturumların calismalar/sohbetler altında yetim klasör biriktirmesini önler.
@@ -283,6 +419,7 @@ pub(super) async fn api_get_session(
             load_web_metrics(&state.paths.web_metrics_json)
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
+            let goal_lock = load_session_goal(&conn, &sid);
             let sess = conn
                 .query_row(
                     "SELECT id, title, created_at, input_tokens, output_tokens, cost, working_dir, starred FROM sessions WHERE id = ?1",
@@ -296,7 +433,9 @@ pub(super) async fn api_get_session(
                             "output_tokens": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                             "cost": r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
                             "working_dir": r.get::<_, Option<String>>(6)?,
-                            "starred": r.get::<_, Option<i64>>(7)?.unwrap_or(0)
+                            "starred": r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                            "goal_summary": goal_lock.as_ref().map(|g| g.goal_summary.as_str()).unwrap_or(""),
+                            "constraints": goal_lock.as_ref().map(|g| g.constraints.clone()).unwrap_or_default()
                         }))
                     },
                 )
@@ -311,6 +450,7 @@ pub(super) async fn api_get_session(
                         let msg_raw: Option<String> = r.get(4)?;
                         let usage_raw: Option<String> = r.get(7)?;
                         let mut msg = msg_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+                        minus_tools::legacy::upgrade_stored_message(&mut msg);
                         strip_heavy_base64_for_ui(&mut msg);
                         let usage = usage_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
                         let item_id = match r.get_ref(0) {
@@ -339,10 +479,17 @@ pub(super) async fn api_get_session(
                     .and_then(|v| v.get("turns"))
                     .cloned()
                     .unwrap_or(json!([]));
-                let ctx_len = m_entry
-                    .and_then(|v| v.get("context_len"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                let last_usage_raw = conn
+                    .query_row(
+                        "SELECT usage_json FROM session_items WHERE session_id = ?1 AND usage_json IS NOT NULL AND usage_json != '' ORDER BY position DESC LIMIT 1",
+                        params![sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+                let mut ctx_len = resolve_metrics_context_len(m_entry, last_usage_raw.as_deref());
+                if ctx_len <= 0 && !items.is_empty() {
+                    ctx_len = estimate_loaded_items_context_len(&items);
+                }
                 payload["session"] = s;
                 payload["messages"] = Value::Array(items);
                 payload["turn_metrics"] = turns;
@@ -387,6 +534,50 @@ pub(super) async fn api_session_checkpoint(
     }))
 }
 
+pub(super) async fn api_resume_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath(sid): AxumPath<String>,
+) -> Response {
+    let data_dir = state.paths.data_dir.clone();
+    let sid_c = sid.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let store = GenerationRunStore::new(&data_dir);
+        let Some(ckpt) = store.load_latest_checkpoint(&sid_c) else {
+            return Err("Bu oturum için kayıtlı checkpoint bulunamadı.".to_string());
+        };
+        let Some(resume_prompt) = GenerationRunStore::build_resume_prompt_from_checkpoint(&ckpt) else {
+            return Err("Devam edilecek kesintili checkpoint bulunamadı.".to_string());
+        };
+        let run_id = ckpt
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !run_id.is_empty() {
+            let _ = store.mark_checkpoint_resumed(&run_id);
+        }
+        Ok(json!({
+            "ok": true,
+            "session_id": sid_c,
+            "run_id": run_id,
+            "resume_prompt": resume_prompt,
+            "checkpoint": ckpt
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) fn session_sandbox_dir(root: &Path, sid: &str) -> Option<PathBuf> {
     let clean = sid.trim();
     if clean.is_empty()
@@ -406,11 +597,15 @@ fn dir_stats_recursive(dir: &Path) -> (usize, u64) {
         let Ok(entries) = fs::read_dir(&d) else { continue };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if meta.is_file() {
                 files += 1;
-                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                bytes += meta.len();
             }
         }
     }
@@ -495,10 +690,13 @@ pub(super) fn remove_session_sandbox_dir(root: &Path, sid: &str) -> Result<bool,
         return Err("Oturum yolu bir klasör değil.".to_string());
     }
     let parent = root.join("calismalar").join("sohbetler");
-    if let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(&parent), fs::canonicalize(&dir))
-        && (!canon_dir.starts_with(&canon_parent) || canon_dir == canon_parent) {
-            return Err("Oturum klasörü sandbox dışına işaret ediyor; silme engellendi.".to_string());
-        }
+    let canon_parent = fs::canonicalize(&parent)
+        .map_err(|e| format!("Sandbox üst klasörü doğrulanamadı: {e}"))?;
+    let canon_dir = fs::canonicalize(&dir)
+        .map_err(|e| format!("Oturum klasörü doğrulanamadı: {e}"))?;
+    if !canon_dir.starts_with(&canon_parent) || canon_dir == canon_parent {
+        return Err("Oturum klasörü sandbox dışına işaret ediyor; silme engellendi.".to_string());
+    }
     clear_readonly_recursive(&dir);
     fs::remove_dir_all(&dir).map_err(|e| format!("Oturum klasörü silinemedi: {e}"))?;
     if dir.exists() {
@@ -556,7 +754,7 @@ pub(super) async fn api_delete_session(
     if let Some(job) = active_job {
         job.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         job.notify.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+        let wait_res = tokio::time::timeout(Duration::from_millis(2500), async {
             loop {
                 let notified = job.notify.notified();
                 tokio::pin!(notified);
@@ -568,21 +766,36 @@ pub(super) async fn api_delete_session(
             }
         })
         .await;
+        if wait_res.is_err() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "Aktif akış durdurulurken zaman aşımı oluştu; birkaç saniye sonra tekrar deneyin." })),
+            )
+                .into_response();
+        }
     }
     let delete_files = q
         .get("delete_files")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    // Önce DB'den sil, sonra metrics/prefix/recall temizle (yarış halinde oturum dirilmesini engeller).
+    // Önce DB'den transaction ile sil; DB hatasında dosya/metrik silme (hayalet oturum önlemi).
     if state.paths.session_db.exists() {
-        let _ = with_db_write(&state.paths.session_db, |conn| {
-            conn.execute("DELETE FROM session_items WHERE session_id = ?1", params![sid])?;
-            conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
-            Ok(())
-        });
+        let db_path = state.paths.session_db.clone();
+        let sid_db = sid.clone();
+        let db_res = tokio::task::spawn_blocking(move || delete_session_from_db(&db_path, &sid_db))
+            .await
+            .map_err(|e| format!("Veritabanı silme görevi başarısız: {e}"))
+            .and_then(|r| r);
+        if let Err(err) = db_res {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
     }
     chat::invalidate_session_prefix_cache(&sid);
-    let _ = crate::server::bg_jobs::take_pending_bg_recalls(&sid);
+    crate::server::bg_jobs::clear_pending_bg_recalls(&sid);
     {
         let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = load_web_metrics(&state.paths.web_metrics_json);
@@ -635,6 +848,16 @@ pub(super) async fn api_delete_session(
         payload["delete_files_error"] = Value::String(err);
     }
     Json(payload).into_response()
+}
+
+fn delete_session_from_db(db_path: &Path, sid: &str) -> Result<(), String> {
+    with_db_write(db_path, |conn| {
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM session_items WHERE session_id = ?1", params![sid])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 fn row_role_and_user_visible(mjson: Option<&str>) -> (String, bool) {
@@ -952,6 +1175,39 @@ mod tests {
     }
 
     #[test]
+    fn each_chat_works_in_its_own_folder_and_leaves_it_only_by_explicit_path() {
+        let (state, root) = crate::server::tests::make_test_state("workspace");
+        fs::write(root.join("a.txt"), "KOK").unwrap();
+        let own = session_workspace(&state, Some("s1"));
+        assert_eq!(own, root.join("calismalar").join("sohbetler").join("s1"));
+        assert_eq!(session_workspace(&state, None), root);
+        let run = |tool: &str, args: Value| execute_agent_tool_with_ctx(&state, Some("s1"), tool, &args).combined;
+
+        // Boş sohbette arama Minus köküne kaymaz; klasör ilk komutta oluşur.
+        for tool in ["find_files", "search_files"] {
+            let out = run(tool, json!({ "pattern": "a.txt", "query": "KOK" }));
+            assert!(out.contains("own folder") && !out.contains("a.txt\t"), "{tool}: {out}");
+        }
+        assert!(run("powershell", json!({ "command": "(Get-Location).Path" })).contains("s1") && own.is_dir());
+        assert!(!run("read_file", json!({ "path": "a.txt" })).contains("KOK"));
+
+        // Kabuğun köke yazdığı dosya okunur ve yerinde güncellenir, alt klasörde kopyası oluşmaz.
+        run("powershell", json!({ "command": "Set-Content b.txt BIR" }));
+        assert!(run("read_file", json!({ "path": "b.txt" })).contains("BIR"));
+        run("write_file", json!({ "path": "b.txt", "content": "IKI" }));
+        assert_eq!(fs::read_to_string(own.join("b.txt")).unwrap(), "IKI");
+        assert!(!own.join("belgeler").exists());
+        let found = run("find_files", json!({ "pattern": "*.txt" }));
+        assert!(found.lines().any(|l| l.starts_with("b.txt")) && !found.contains("a.txt"), "{found}");
+
+        // Yolu açıkça verilen başka yer serbest.
+        assert!(run("read_file", json!({ "path": root.join("a.txt") })).contains("KOK"));
+        assert!(resolve_command_cwd(&state, Some("s1"), &json!({ "cwd": root })).is_ok());
+        assert!(resolve_command_cwd(&state, Some("s1"), &json!({ "cwd": root.join("yok") })).unwrap_err().contains("does not exist"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn session_sandbox_dir_rejects_traversal_and_invalid_ids() {
         let root = Path::new("C:\\dummy\\root");
         assert!(session_sandbox_dir(root, "").is_none());
@@ -1026,6 +1282,7 @@ mod tests {
                 "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES ('r1', 'victim-1', 1, 'running', '{}', 100)",
                 [],
             )?;
+            ensure_session_goal_columns(conn);
             conn.execute(
                 "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES ('r2', 'keep-2', 1, 'running', '{}', 100)",
                 [],
@@ -1072,7 +1329,9 @@ mod tests {
                     cost REAL DEFAULT 0.0,
                     starred INTEGER DEFAULT 0,
                     safety_policy TEXT DEFAULT 'default',
-                    origin TEXT DEFAULT 'web'
+                    origin TEXT DEFAULT 'web',
+                    goal_summary TEXT DEFAULT '',
+                    constraints_json TEXT DEFAULT '[]'
                 );
                 CREATE TABLE session_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1086,6 +1345,7 @@ mod tests {
                     usage_json TEXT
                 );",
             )?;
+            ensure_session_goal_columns(conn);
             conn.execute(
                 "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin) VALUES ('src-1', '2026-12-27T00:00:00Z', 'Ana Sohbet', 'C:\\proj', 'strict', 'web')",
                 [],
@@ -1207,6 +1467,28 @@ mod tests {
         assert_eq!(wd, "C:\\proj");
         assert_eq!(policy, "strict");
         assert_eq!(origin, "web");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_session_from_db_removes_items_and_session_in_tx_and_fails_on_missing_schema() {
+        let root = unique_tmp_root("del_tx");
+        let db_path = setup_fork_db(&root);
+        delete_session_from_db(&db_path, "src-1").expect("delete should succeed");
+
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let cnt_s: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE id = 'src-1'", [], |r| r.get(0))
+            .unwrap();
+        let cnt_i: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_items WHERE session_id = 'src-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt_s, 0);
+        assert_eq!(cnt_i, 0);
+
+        let empty_db = root.join("missing_tables.db");
+        let _ = rusqlite::Connection::open(&empty_db).unwrap();
+        assert!(delete_session_from_db(&empty_db, "src-1").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

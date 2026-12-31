@@ -26,7 +26,7 @@ test("useVoiceMic aborts in-flight STT on restart/unmount and guards stale compl
   );
   assert.match(
     src,
-    /mountedRef\.current = false;[\s\S]{0,220}sttAbortRef\.current\.abort\(\)/,
+    /releaseMic = useEffectEvent\([\s\S]{0,160}sttAbortRef\.current\?\.abort\(\)[\s\S]*mountedRef\.current = false;\s*releaseMic\(\)/,
     "unmount sırasında aktif STT isteği iptal edilmeli"
   );
 });

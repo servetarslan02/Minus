@@ -60,9 +60,19 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             } else {
                 raw.to_string()
             };
+            crate::is_safe_browser_navigation_url(&url)?;
             crate::WebAccessPolicy::for_public_web().check_url(&url)?;
             let nav_res = cdp_dispatch_action(ws_url, "navigate", &json!({ "url": url }))?;
             let _ = eval_js("window.__minusWaitIdle ? window.__minusWaitIdle(240, 2000) : true");
+            if let Ok(Value::String(final_url)) = eval_js("location.href")
+                && !final_url.is_empty()
+                && !final_url.eq_ignore_ascii_case("about:blank")
+                && (crate::is_safe_browser_navigation_url(&final_url).is_err()
+                    || crate::WebAccessPolicy::for_public_web().check_url(&final_url).is_err())
+            {
+                let _ = cdp_dispatch_action(ws_url, "navigate", &json!({ "url": "about:blank" }));
+                return Err(format!("Yönlendirme sonrası URL güvenlik politikasını ihlal etti: {final_url}"));
+            }
             Ok(nav_res)
         }
         "browser_snapshot" | "snapshot" | "read" => {
@@ -70,7 +80,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 if (window.__minusWaitIdle) { try { await window.__minusWaitIdle(180, 1400); } catch {} }
                 const text = (document.body?.innerText || '').replace(/\s+\n/g, '\n').trim().slice(0, 5500);
                 const selection = (window.getSelection?.()?.toString() || '').trim().slice(0, 1800);
-                const q = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"]';
+                const q = 'a[href], button, input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="button"], [role="link"]';
                 const allNodes = [];
                 const walk = (root) => {
                   try {
@@ -83,6 +93,11 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 const elements = [];
                 const seen = new Set();
                 const sigCounts = new Map();
+                const isSensitiveField = (el) => {
+                  const t = String(el.type || '').toLowerCase();
+                  const ac = String(el.getAttribute?.('autocomplete') || '').toLowerCase();
+                  return t === 'password' || ac.split(/\s+/).some(tok => tok.startsWith('cc-'));
+                };
                 for (const el of allNodes) {
                   if (seen.has(el)) continue;
                   seen.add(el);
@@ -91,10 +106,12 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                   const st = getComputedStyle(el);
                   if (st.visibility === 'hidden' || st.display === 'none') continue;
                   const tag = el.tagName.toLowerCase();
-                  const label = (
-                    el.innerText || el.value || el.placeholder ||
+                  const sensitive = isSensitiveField(el);
+                  const rawLabel = (
+                    el.innerText || (sensitive ? '[MASKED]' : el.value) || el.placeholder ||
                     el.getAttribute('aria-label') || el.title || el.name || el.id || ''
                   ).replace(/\s+/g, ' ').trim().slice(0, 72);
+                  const label = sensitive && el.value ? '[MASKED]' : rawLabel;
                   if (!label && tag === 'a') continue;
                   const sig = `${tag}:${String(el.className || '').slice(0, 32)}`;
                   const sc = (sigCounts.get(sig) || 0) + 1;
@@ -106,7 +123,11 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                   if (label) item.text = label;
                   if (tag === 'input' || tag === 'textarea' || tag === 'select') {
                     item.type = el.type || tag;
-                    if (el.value) item.value = String(el.value).slice(0, 40);
+                    if (sensitive) {
+                      item.value = '[MASKED]';
+                    } else if (el.value) {
+                      item.value = String(el.value).slice(0, 40);
+                    }
                   }
                   if (tag === 'a' && el.href) item.href = el.href.slice(0, 120);
                   elements.push(item);
@@ -116,7 +137,8 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 const netErrs = (window.__jarvisNetLog || []).slice(-12);
                 return { url: location.href, title: document.title, text, selection, console_errors: consoleErrs, net_errors: netErrs, elements };
             })()"#;
-            eval_js(js)
+            let raw_snap = eval_js(js)?;
+            Ok(crate::redact_json_value(&raw_snap))
         }
         "browser_click" | "click" => {
             if let (Some(x), Some(y)) = (
@@ -143,7 +165,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 r#"(() => {{
                     const refId = {ref_js};
                     const sel = {sel_js};
-                    const txt = {txt_js}.toLowerCase();
+                    const txt = {txt_js}.toLocaleLowerCase('tr-TR');
                     const findRefDeep = (root, id) => {{
                       let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
                       if (hit) return hit;
@@ -156,7 +178,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     if (!el && sel) {{ try {{ el = document.querySelector(sel); }} catch {{}} }}
                     if (!el && txt) {{
                         const cand = Array.from(document.querySelectorAll('a, button, input[type="submit"], [role="button"], [role="link"]'));
-                        el = cand.find(c => c.offsetParent !== null && (c.innerText || c.value || c.getAttribute('aria-label') || '').toLowerCase().includes(txt));
+                        el = cand.find(c => c.offsetParent !== null && (c.innerText || c.value || c.getAttribute('aria-label') || '').toLocaleLowerCase('tr-TR').includes(txt));
                     }}
                     if (!el) return {{ ok: false, error: 'Öğe bulunamadı (önce browser_snapshot ile ref alabilirsin)' }};
                     el.scrollIntoView({{ block: 'center' }});
@@ -178,10 +200,12 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             if !ref_id.is_empty() || !sel.is_empty() {
                 let ref_js = serde_json::to_string(&ref_id).unwrap_or_else(|_| "\"\"".into());
                 let sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
+                let text_js = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
                 let focus_js = format!(
                     r#"(() => {{
                         const refId = {ref_js};
                         const sel = {sel_js};
+                        const valText = {text_js};
                         const findRefDeep = (root, id) => {{
                       let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
                       if (hit) return hit;
@@ -192,26 +216,43 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     }};
                     let el = refId ? findRefDeep(document, refId) : null;
                         if (!el && sel) {{ try {{ el = document.querySelector(sel); }} catch {{}} }}
-                        if (!el) return false;
+                        if (!el) return 'missing';
                         el.scrollIntoView({{ block: 'center' }});
                         el.focus();
+                        if (el.tagName === 'SELECT') {{
+                          const opt = Array.from(el.options || []).find(o => o.value === valText || o.text === valText);
+                          if (!opt) return 'missing';
+                          el.value = opt.value;
+                          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                          return 'selected';
+                        }}
+                        if (el.isContentEditable) {{
+                          el.innerText = '';
+                          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                          return 'ready';
+                        }}
                         const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
                         if (setter) setter.call(el, '');
                         else if ('value' in el) el.value = '';
                         el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                         el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        return true;
+                        return 'ready';
                     }})()"#
                 );
-                if eval_js(&focus_js)?.as_bool() != Some(true) {
-                    return Err("Hedef giriş öğesi bulunamadı (önce browser_snapshot ile ref alabilirsin)".into());
+                match eval_js(&focus_js)?.as_str() {
+                    Some("selected") => return Ok(json!({ "ok": true, "selected": text })),
+                    Some("ready") => {}
+                    _ => {
+                        return Err("Hedef giriş öğesi bulunamadı (önce browser_snapshot ile ref alabilirsin)".into());
+                    }
                 }
             } else {
                 let _ = eval_js(
                     r#"(() => {
-                        if (document.activeElement && ['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) return true;
-                        const el = document.querySelector('input[type="search"], input[name="q"], input[type="text"], textarea');
+                        if (document.activeElement && (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName) || document.activeElement.isContentEditable)) return true;
+                        const el = document.querySelector('input[type="search"], input[name="q"], input[type="text"], textarea, [contenteditable="true"]');
                         if (el) { el.focus(); return true; }
                         return false;
                     })()"#,
@@ -239,7 +280,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 r#"(() => {{
                     const refId = {ref_js};
                     const sel = {sel_js};
-                    const target = {val_js}.toLowerCase();
+                    const target = {val_js}.toLocaleLowerCase('tr-TR');
                     const findRefDeep = (root, id) => {{
                       let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
                       if (hit) return hit;
@@ -251,7 +292,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     let el = refId ? findRefDeep(document, refId) : null;
                     if (!el && sel) {{ try {{ el = document.querySelector(sel); }} catch {{}} }}
                     if (!el || el.tagName !== 'SELECT') return {{ ok: false, error: 'Select öğesi bulunamadı' }};
-                    const opt = Array.from(el.options).find(o => o.value.toLowerCase() === target || (o.text || '').trim().toLowerCase().includes(target));
+                    const opt = Array.from(el.options).find(o => o.value.toLocaleLowerCase('tr-TR') === target || (o.text || '').trim().toLocaleLowerCase('tr-TR').includes(target));
                     if (!opt) return {{ ok: false, error: 'Seçenek bulunamadı' }};
                     el.value = opt.value;
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
@@ -273,13 +314,13 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             let sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
             let js = format!(
                 r#"(async () => {{
-                    const wantTxt = {txt_js}.toLowerCase();
+                    const wantTxt = {txt_js}.toLocaleLowerCase('tr-TR');
                     const wantSel = {sel_js};
                     const deadline = Date.now() + {timeout_ms};
                     while (Date.now() < deadline) {{
                         let selOk = !wantSel;
                         if (wantSel) {{ try {{ selOk = Boolean(document.querySelector(wantSel)); }} catch {{ return {{ ok: false, error: 'Geçersiz CSS seçicisi' }}; }} }}
-                        const txtOk = !wantTxt || (document.body?.innerText || '').toLowerCase().includes(wantTxt);
+                        const txtOk = !wantTxt || (document.body?.innerText || '').toLocaleLowerCase('tr-TR').includes(wantTxt);
                         if (selOk && txtOk) return {{ ok: true, url: location.href }};
                         await new Promise(r => setTimeout(r, 150));
                     }}
@@ -289,10 +330,12 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             eval_js_timeout(&js, Duration::from_millis(timeout_ms.saturating_add(3000)))
         }
         "browser_console" | "console" | "console_messages" => {
-            eval_js("(() => ({ items: (window.__jarvisConsoleLog || []).slice(-30) }))()")
+            let raw = eval_js("(() => ({ items: (window.__jarvisConsoleLog || []).slice(-30) }))()")?;
+            Ok(redact_and_cap_tool_json(&raw, MAX_AGENT_TOOL_JSON_BYTES))
         }
         "browser_network" | "network" | "network_requests" => {
-            eval_js("(() => ({ items: (window.__jarvisNetLog || []).slice(-30) }))()")
+            let raw = eval_js("(() => ({ items: (window.__jarvisNetLog || []).slice(-30) }))()")?;
+            Ok(redact_and_cap_tool_json(&raw, MAX_AGENT_TOOL_JSON_BYTES))
         }
         "browser_screenshot" | "screenshot" => {
             let badges = args.get("badges").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -347,12 +390,22 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
         "browser_eval" | "browser_evaluate" | "eval" => {
             let confirmed = args
                 .get("confirm")
+                .or_else(|| args.get("confirmed"))
                 .or_else(|| args.get("onay"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !confirmed {
                 return Err(
                     "Güvenlik engeli: 'browser_eval' keyfi JavaScript çalıştırır. Yalnızca açık kullanıcı onayıyla 'confirm: true' parametresi verilerek kullanılabilir."
+                        .into(),
+                );
+            }
+            let server_allowed = std::env::var("MINUS_ALLOW_BROWSER_EVAL")
+                .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !server_allowed {
+                return Err(
+                    "Güvenlik engeli: 'browser_eval' sunucu politikası tarafından devre dışı (istemci 'confirm'/'confirmed' argümanı sunucu onayını atlayamaz)."
                         .into(),
                 );
             }
@@ -365,7 +418,36 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             if code.trim().is_empty() {
                 return Err("code/expression gerekli".into());
             }
-            eval_js(code)
+            // İzole dünya (Page.createIsolatedWorld) üzerinden değerlendir
+            let eval_params = if let Ok(ft) = cdp_ws_command_with_timeout(
+                ws_url,
+                "Page.getFrameTree",
+                json!({}),
+                Duration::from_secs(4),
+            ) && let Some(fid) = ft.pointer("/frameTree/frame/id").and_then(|v| v.as_str())
+                && let Ok(iw) = cdp_ws_command_with_timeout(
+                    ws_url,
+                    "Page.createIsolatedWorld",
+                    json!({ "frameId": fid, "worldName": "minus_isolated" }),
+                    Duration::from_secs(4),
+                )
+                && let Some(ctx_id) = iw.get("executionContextId").and_then(|v| v.as_i64())
+            {
+                json!({ "expression": code, "returnByValue": true, "awaitPromise": true, "contextId": ctx_id })
+            } else {
+                json!({ "expression": code, "returnByValue": true, "awaitPromise": true })
+            };
+            let res = cdp_ws_command_with_timeout(
+                ws_url,
+                "Runtime.evaluate",
+                eval_params,
+                Duration::from_secs(12),
+            )?;
+            if let Some(exc) = res.pointer("/exceptionDetails/text").and_then(|v| v.as_str()) {
+                return Err(format!("JS hatası: {exc}"));
+            }
+            let val = res.pointer("/result/value").cloned().unwrap_or(json!(null));
+            Ok(redact_and_cap_tool_json(&val, MAX_AGENT_TOOL_JSON_BYTES))
         }
         "browser_press_key" | "key" => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
@@ -373,6 +455,23 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
         }
         other => Err(format!("Desteklenmeyen tarayıcı aracı: {other}. Kullanılabilir: browser_navigate, browser_snapshot, browser_click, browser_type, browser_select, browser_wait_for, browser_console, browser_network, browser_screenshot, browser_scroll, browser_back, browser_forward, browser_reload, browser_press_key, browser_eval")),
     }
+}
+
+const MAX_AGENT_TOOL_JSON_BYTES: usize = 64 * 1024;
+
+pub(crate) fn redact_and_cap_tool_json(v: &Value, max_bytes: usize) -> Value {
+    let redacted = crate::redact_json_value(v);
+    let serialized = serde_json::to_string(&redacted).unwrap_or_default();
+    if serialized.len() <= max_bytes {
+        return redacted;
+    }
+    let preview: String = serialized.chars().take(max_bytes.min(4096)).collect();
+    json!({
+        "truncated": true,
+        "original_bytes": serialized.len(),
+        "max_bytes": max_bytes,
+        "preview": preview
+    })
 }
 
 #[cfg(test)]
@@ -398,6 +497,43 @@ mod tests {
         assert!(ref_err.contains("Geçersiz ref"), "ref_err={ref_err}");
         assert_eq!(parse_numeric_ref_id(&json!({ "ref": "e42" })).unwrap(), "42");
         assert_eq!(parse_numeric_ref_id(&json!({ "ref": 7 })).unwrap(), "7");
+
+        // Destructive: confirm/confirmed argümanı sunucu politikasını atlayamamalı
+        let bypass_err = cdp_run_agent_tool(
+            "ws://127.0.0.1:9222/devtools/page/1",
+            "browser_eval",
+            &json!({ "confirm": true, "confirmed": true, "code": "1+1" }),
+        )
+        .unwrap_err();
+        assert!(bypass_err.contains("sunucu politikası"), "bypass_err={bypass_err}");
+    }
+
+    #[test]
+    fn p16_redact_and_cap_tool_json_redacts_secrets_and_caps_oversized_payload() {
+        let sk_dummy = concat!("sk-", "browserLeak999");
+        let frag_url = format!("{}://docs.rs/cb#access_token=fragSecret77", "https");
+        let input = json!({
+            "logs": [
+                format!("token={sk_dummy}"),
+                "ŞİFRE=cokGizli123",
+                "normal satır"
+            ],
+            "url": frag_url
+        });
+        let small = redact_and_cap_tool_json(&input, MAX_AGENT_TOOL_JSON_BYTES);
+        let small_s = serde_json::to_string(&small).unwrap();
+        assert!(!small_s.contains(sk_dummy), "secret sızmamalı: {small_s}");
+        assert!(!small_s.contains("cokGizli123"), "Türkçe şifre sızmamalı: {small_s}");
+        assert!(!small_s.contains("fragSecret77"), "fragment token sızmamalı: {small_s}");
+        assert!(small_s.contains("normal satır"));
+
+        // Yıkıcı: 64 KiB üstü yük kırpılmalı ve meta alanları dönmeli
+        let huge = json!({ "blob": "A".repeat(MAX_AGENT_TOOL_JSON_BYTES + 2048) });
+        let capped = redact_and_cap_tool_json(&huge, MAX_AGENT_TOOL_JSON_BYTES);
+        assert_eq!(capped["truncated"], json!(true));
+        assert!(capped["original_bytes"].as_u64().unwrap() > MAX_AGENT_TOOL_JSON_BYTES as u64);
+        assert_eq!(capped["max_bytes"], json!(MAX_AGENT_TOOL_JSON_BYTES));
+        assert!(capped["preview"].as_str().unwrap().len() <= 4096);
     }
 }
 

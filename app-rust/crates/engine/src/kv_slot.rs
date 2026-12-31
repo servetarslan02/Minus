@@ -4,9 +4,18 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 pub fn kv_slot_filename(session_id: &str) -> String {
-    let clean: String = session_id
-        .trim()
+    let raw = session_id.trim();
+    let clean: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .take(64)
@@ -15,7 +24,8 @@ pub fn kv_slot_filename(session_id: &str) -> String {
     if trimmed.is_empty() {
         "slot_default.bin".to_string()
     } else {
-        format!("slot_{clean}.bin")
+        let hash = fnv1a_64(raw.as_bytes());
+        format!("slot_{clean}_{hash:08x}.bin")
     }
 }
 

@@ -104,8 +104,8 @@ pub fn list_skills(skills_dir: &Path) -> Vec<Value> {
         }
     }
     skills.sort_by(|a, b| {
-        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let na = crate::normalize_tr_lower(a.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+        let nb = crate::normalize_tr_lower(b.get("name").and_then(|v| v.as_str()).unwrap_or(""));
         na.cmp(&nb)
     });
     skills
@@ -137,19 +137,8 @@ pub fn save_skill(skills_dir: &Path, name: &str, content: &str) -> Result<(), St
     {
         return Err("Symlink SKILL.md üzerine yazılamaz".to_string());
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = dir.join(format!(".SKILL.md.{}.{}.tmp", std::process::id(), nanos));
-    fs::write(&tmp_path, content).map_err(|e| format!("Beceri geçici dosyaya yazılamadı: {e}"))?;
-    if let Err(first_err) = fs::rename(&tmp_path, &skill_md) {
-        let _ = fs::remove_file(&skill_md);
-        if let Err(second_err) = fs::rename(&tmp_path, &skill_md) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Beceri atomik kaydedilemedi: {first_err} / {second_err}"));
-        }
-    }
+    crate::atomic_write_file(&skill_md, content.as_bytes())
+        .map_err(|e| format!("Beceri atomik kaydedilemedi: {e}"))?;
     Ok(())
 }
 
@@ -240,13 +229,49 @@ pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
 
 fn is_valid_single_segment_note_name(name: &str) -> bool {
     let t = name.trim();
-    !t.is_empty()
-        && !t.contains('/')
-        && !t.contains('\\')
-        && !t.contains('\0')
-        && t != "."
-        && t != ".."
-        && !t.starts_with('.')
+    if t.is_empty()
+        || t.contains('/')
+        || t.contains('\\')
+        || t.contains('\0')
+        || t == "."
+        || t == ".."
+        || t.starts_with('.')
+        || t.ends_with('.')
+        || t.ends_with(' ')
+    {
+        return false;
+    }
+    if t.chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = t.split('.').next().unwrap_or(t).to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub fn list_notes(notes_dir: &Path) -> Vec<Value> {
@@ -254,7 +279,10 @@ pub fn list_notes(notes_dir: &Path) -> Vec<Value> {
     if let Ok(entries) = fs::read_dir(notes_dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if !p.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             let name = p
@@ -266,13 +294,13 @@ pub fn list_notes(notes_dir: &Path) -> Vec<Value> {
             if name.starts_with('.') || !(low.ends_with(".md") || low.ends_with(".txt")) {
                 continue;
             }
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let size = meta.len();
             notes.push(json!({ "name": name, "size": size }));
         }
     }
     notes.sort_by(|a, b| {
-        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let na = crate::normalize_tr_lower(a.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+        let nb = crate::normalize_tr_lower(b.get("name").and_then(|v| v.as_str()).unwrap_or(""));
         na.cmp(&nb)
     });
     notes
@@ -282,23 +310,34 @@ pub fn read_note(notes_dir: &Path, name: &str) -> Result<String, &'static str> {
     if !is_valid_single_segment_note_name(name) {
         return Err("Geçersiz not");
     }
-    let p = safe_resolve_under(notes_dir, name.trim()).ok_or("Geçersiz not")?;
-    if p.is_file() {
-        if fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > MAX_NOTE_BYTES as u64 {
-            return Err("Not boyutu 2 MB sınırını aşıyor");
-        }
-        return Ok(fs::read_to_string(&p).unwrap_or_default());
-    }
     let trimmed = name.trim();
-    if !trimmed.ends_with(".md") && !trimmed.ends_with(".txt") {
+    let p = safe_resolve_under(notes_dir, trimmed).ok_or("Geçersiz not")?;
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() {
+            return Err("Geçersiz not");
+        }
+        if meta.is_file() {
+            if meta.len() > MAX_NOTE_BYTES as u64 {
+                return Err("Not boyutu 2 MB sınırını aşıyor");
+            }
+            return fs::read_to_string(&p).map_err(|_| "Not okunamadı");
+        }
+    }
+    let low_trimmed = trimmed.to_ascii_lowercase();
+    if !low_trimmed.ends_with(".md") && !low_trimmed.ends_with(".txt") {
         for ext in [".md", ".txt"] {
             if let Some(alt) = safe_resolve_under(notes_dir, &format!("{trimmed}{ext}"))
-                && alt.is_file()
+                && let Ok(meta) = fs::symlink_metadata(&alt)
             {
-                if fs::metadata(&alt).map(|m| m.len()).unwrap_or(0) > MAX_NOTE_BYTES as u64 {
-                    return Err("Not boyutu 2 MB sınırını aşıyor");
+                if meta.file_type().is_symlink() {
+                    return Err("Geçersiz not");
                 }
-                return Ok(fs::read_to_string(&alt).unwrap_or_default());
+                if meta.is_file() {
+                    if meta.len() > MAX_NOTE_BYTES as u64 {
+                        return Err("Not boyutu 2 MB sınırını aşıyor");
+                    }
+                    return fs::read_to_string(&alt).map_err(|_| "Not okunamadı");
+                }
             }
         }
     }
@@ -316,22 +355,19 @@ pub fn save_note(notes_dir: &Path, raw_name: &str, content: &str) -> Result<Stri
     if content.len() > MAX_NOTE_BYTES {
         return Err(format!("Not içeriği {} MB sınırını aşıyor", MAX_NOTE_BYTES / (1024 * 1024)));
     }
-    if !name.ends_with(".md") && !name.ends_with(".txt") {
+    let low = name.to_ascii_lowercase();
+    if !low.ends_with(".md") && !low.ends_with(".txt") {
         name.push_str(".md");
     }
     let p = safe_resolve_under(notes_dir, &name).ok_or_else(|| "Geçersiz dosya adı".to_string())?;
-    fs::create_dir_all(notes_dir).map_err(|e| format!("Not klasörü oluşturulamadı: {e}"))?;
-    // Atomik yazma: önce geçici dosyaya yaz, sonra hedefe taşı (yarım yazım/bozulmayı önler).
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = notes_dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    fs::write(&tmp_path, content).map_err(|e| format!("Not geçici dosyaya yazılamadı: {e}"))?;
-    if let Err(e) = fs::rename(&tmp_path, &p) {
-        // Windows'ta hedef dosya mevcutken rename başarısız olursa güvenli fallback
-        let write_res = fs::write(&p, content);
-        let _ = fs::remove_file(&tmp_path);
-        write_res.map_err(|we| format!("Not kaydedilemedi ({e} / {we})"))?;
+    if let Ok(meta) = fs::symlink_metadata(&p)
+        && meta.file_type().is_symlink()
+    {
+        return Err("Symlink not üzerine yazılamaz".to_string());
     }
+    fs::create_dir_all(notes_dir).map_err(|e| format!("Not klasörü oluşturulamadı: {e}"))?;
+    crate::atomic_write_file(&p, content.as_bytes())
+        .map_err(|e| format!("Not atomik kaydedilemedi: {e}"))?;
     Ok(name)
 }
 
@@ -342,17 +378,28 @@ pub fn delete_note(notes_dir: &Path, raw_name: &str) -> Result<bool, &'static st
     }
     let trimmed = raw_name.trim();
     let p = safe_resolve_under(notes_dir, trimmed).ok_or("Geçersiz not")?;
-    if p.is_file() {
-        fs::remove_file(&p).map_err(|_| "Not silinemedi")?;
-        return Ok(true);
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() {
+            return Err("Geçersiz not");
+        }
+        if meta.is_file() {
+            fs::remove_file(&p).map_err(|_| "Not silinemedi")?;
+            return Ok(true);
+        }
     }
-    if !trimmed.ends_with(".md") && !trimmed.ends_with(".txt") {
+    let low_trimmed = trimmed.to_ascii_lowercase();
+    if !low_trimmed.ends_with(".md") && !low_trimmed.ends_with(".txt") {
         for ext in [".md", ".txt"] {
             if let Some(alt) = safe_resolve_under(notes_dir, &format!("{trimmed}{ext}"))
-                && alt.is_file()
+                && let Ok(meta) = fs::symlink_metadata(&alt)
             {
-                fs::remove_file(&alt).map_err(|_| "Not silinemedi")?;
-                return Ok(true);
+                if meta.file_type().is_symlink() {
+                    return Err("Geçersiz not");
+                }
+                if meta.is_file() {
+                    fs::remove_file(&alt).map_err(|_| "Not silinemedi")?;
+                    return Ok(true);
+                }
             }
         }
     }
@@ -378,7 +425,10 @@ pub fn search_notes(notes_dir: &Path, query: &str, limit: usize) -> Vec<Value> {
     if let Ok(entries) = fs::read_dir(notes_dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if !p.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             let name = p
@@ -391,7 +441,7 @@ pub fn search_notes(notes_dir: &Path, query: &str, limit: usize) -> Vec<Value> {
                 continue;
             }
             // 2 MB üstü ham dosyaları belleğe yükleyip arama gecikmesi / OOM yaratma
-            if e.metadata().map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            if meta.len() > MAX_NOTE_BYTES as u64 {
                 continue;
             }
             let Ok(text) = fs::read_to_string(&p) else {
@@ -578,6 +628,29 @@ mod tests {
     }
 
     #[test]
+    fn p13_notes_skills_turkish_sort_and_invalid_utf8_read_error() {
+        let tmp = std::env::temp_dir().join(format!("minus_p13_ns_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ndir = tmp.join("notlar");
+        fs::create_dir_all(&ndir).unwrap();
+
+        fs::write(ndir.join("İzmir.md"), "ege").unwrap();
+        fs::write(ndir.join("ankara.md"), "baskent").unwrap();
+        fs::write(ndir.join("bozuk.md"), [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
+
+        let listed = list_notes(&ndir);
+        let names: Vec<&str> = listed.iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(names, vec!["ankara.md", "bozuk.md", "İzmir.md"], "Türkçe normalize_tr_lower sıralaması korunmalı");
+
+        // Geçersiz UTF-8 notu sessizce Ok("") yerine Err dönmeli
+        let err = read_note(&ndir, "bozuk.md").expect_err("Bozuk UTF-8 notu Err dönmeli");
+        assert_eq!(err, "Not okunamadı");
+        assert_eq!(read_note(&ndir, "ankara.md").unwrap(), "baskent");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn two_hop_graph_embedding_migration_and_delete_edge() {
         let tmp = std::env::temp_dir().join(format!("jarvis_mem_2hop_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -759,5 +832,26 @@ mod tests {
         assert!(Path::new(&snap_path).is_file(), "hafıza yedeği korunmalı");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p1_notes_skills_windows_reserved_case_insensitive_md_and_forbidden_chars() {
+        let dir = std::env::temp_dir().join(format!("jarvis_notes_p1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for bad in ["CON", "con.md", "PRN", "AUX", "NUL", "COM1", "LPT9.txt", "a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b", "trail."] {
+            assert!(save_note(&dir, bad, "x").is_err(), "Yasaklı not adı reddedilmeli: {bad}");
+        }
+
+        // Case-insensitive .MD uzantısı çift .MD.md olmamalı
+        let saved = save_note(&dir, "Notum.MD", "Büyük harf uzantı testi").unwrap();
+        assert_eq!(saved, "Notum.MD");
+        assert!(dir.join("Notum.MD").is_file());
+        assert!(!dir.join("Notum.MD.md").exists());
+        assert_eq!(read_note(&dir, "Notum.MD").unwrap(), "Büyük harf uzantı testi");
+        assert!(delete_note(&dir, "Notum.MD").unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

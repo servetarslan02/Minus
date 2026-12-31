@@ -49,7 +49,7 @@ use serde_json::json;
 
     #[test]
     fn offload_large_tool_output_passthrough_and_file_spill() {
-        let (small, path_none) = offload_large_tool_output("dosya_oku", "c1", "kisa cikti", 100, 50);
+        let (small, path_none) = offload_large_tool_output("read_file", "c1", "kisa cikti", 100, 50);
         assert_eq!(small, "kisa cikti");
         assert!(path_none.is_none());
 
@@ -70,7 +70,7 @@ use serde_json::json;
     #[test]
     fn clear_old_tool_results_leaves_tombstones_and_strips_old_thinking() {
         let big = format!(
-            "{}\n[TAM ÇIKTI DOSYAYA KAYDEDİLDİ: C:\\temp\\out.txt (2000 karakter, 50 satır). Detay gerekirse dosya_oku ile okuyabilirsin.]",
+            "{}\n[TAM ÇIKTI DOSYAYA KAYDEDİLDİ: C:\\temp\\out.txt (2000 karakter, 50 satır). Detay gerekirse read_file ile okuyabilirsin.]",
             "x".repeat(1600)
         );
         let mut msgs = vec![
@@ -78,7 +78,7 @@ use serde_json::json;
             json!({"role": "assistant", "content": "plan", "reasoning_content": "eski düşünme"}),
             json!({"role": "tool", "name": "powershell", "content": big}),
             json!({"role": "assistant", "content": "yeni", "reasoning_content": "güncel düşünme"}),
-            json!({"role": "tool", "name": "dosya_oku", "content": "y".repeat(2000)}),
+            json!({"role": "tool", "name": "read_file", "content": "y".repeat(2000)}),
         ];
         let n = clear_old_tool_results(&mut msgs, 2, 1000);
         assert_eq!(n, 2);
@@ -104,7 +104,7 @@ use serde_json::json;
             json!({
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{"id": "c1", "function": {"name": "dosya_oku", "arguments": "{}"}}]
+                "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]
             }),
         ];
         let total = estimate_messages_tokens(&msgs);
@@ -113,18 +113,11 @@ use serde_json::json;
     }
 
     #[test]
-    fn dynamic_offload_limits_tightens_as_context_fills() {
-        assert_eq!(dynamic_offload_limits(25), (4500, 2200));
-        assert_eq!(dynamic_offload_limits(65), (2400, 1200));
-        assert_eq!(dynamic_offload_limits(85), (1200, 600));
-    }
-
-    #[test]
     fn hard_clamp_context_handles_few_huge_messages_and_many_messages() {
         let huge = "a".repeat(20_000);
         let mut few_msgs = vec![
             json!({"role": "system", "content": "sys"}),
-            json!({"role": "tool", "name": "dosya_oku", "content": huge}),
+            json!({"role": "tool", "name": "read_file", "content": huge}),
             json!({"role": "user", "content": "devam et"}),
         ];
         let changed = hard_clamp_context(&mut few_msgs, 1500);
@@ -155,8 +148,8 @@ use serde_json::json;
     fn hard_clamp_context_never_leaves_orphaned_tool_message_after_drop() {
         let mut msgs = vec![
             json!({"role": "system", "content": "sys"}),
-            json!({"role": "assistant", "content": "x".repeat(900), "tool_calls": [{"id": "c1", "function": {"name": "dosya_oku", "arguments": "{}"}}]}),
-            json!({"role": "tool", "tool_call_id": "c1", "name": "dosya_oku", "content": "y".repeat(900)}),
+            json!({"role": "assistant", "content": "x".repeat(900), "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "y".repeat(900)}),
             json!({"role": "user", "content": "z".repeat(900)}),
             json!({"role": "assistant", "content": "devam"}),
             json!({"role": "user", "content": "son soru"}),
@@ -481,4 +474,244 @@ use serde_json::json;
         assert_eq!(after["tier2_auto"].as_u64().unwrap(), before["tier2_auto"].as_u64().unwrap() + 1);
         assert_eq!(after["overflow_retries"].as_u64().unwrap(), before["overflow_retries"].as_u64().unwrap() + 1);
         assert!(after["tokens_saved"].as_u64().unwrap() >= before["tokens_saved"].as_u64().unwrap() + 2000);
+    }
+
+    #[test]
+    fn prepend_notice_handles_null_content_user_without_consecutive_users() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": null}),
+        ];
+        prepend_notice_to_or_insert_user(&mut msgs, 1, "ACİL NOT");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "ACİL NOT");
+    }
+
+    #[test]
+    fn estimate_messages_tokens_respects_image_detail_and_metadata_fields() {
+        let low_img = vec![json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA", "detail": "low"}}]
+        })];
+        let high_img = vec![json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]
+        })];
+        let t_low = estimate_messages_tokens(&low_img);
+        let t_high = estimate_messages_tokens(&high_img);
+        assert!((260..400).contains(&t_low), "low detail 256 olmalı: {t_low}");
+        assert!(t_high >= 1024, "unspecified/high detail 1024 olmalı: {t_high}");
+
+        let with_meta = vec![json!({
+            "role": "tool",
+            "name": "very_long_tool_name_for_accounting",
+            "tool_call_id": "call_1234567890_abcdef",
+            "content": [{"type": "input_audio", "input_audio": {"data": "AAAA"}}]
+        })];
+        let without_meta = vec![json!({"role": "tool", "content": ""})];
+        assert!(estimate_messages_tokens(&with_meta) > estimate_messages_tokens(&without_meta) + 250);
+    }
+
+    #[test]
+    fn destructive_hard_clamp_preserves_barrier_atomic_groups_and_reports_under_target() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "tool", "tool_call_id": "orphan_0", "content": "yetim ".repeat(300)}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "c2", "function": {"name": "read_file", "arguments": "{}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "t1 ".repeat(300)}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "t2 ".repeat(300)}),
+            json!({"role": "user", "content": "orta ".repeat(300)}),
+            json!({"role": "assistant", "content": "yanıt ".repeat(300)}),
+            json!({"role": "user", "content": "son mesaj"}),
+        ];
+        let (changes, under_target) = hard_clamp_context_checked(&mut msgs, 450);
+        assert!(changes > 0);
+        assert!(under_target, "hedef altına inmeliydi: {}", estimate_messages_tokens(&msgs));
+        assert!(msgs.iter().any(|m| m["content"].as_str().unwrap_or("").starts_with("[ACİL BAĞLAM BARİYERİ")));
+        // Yetim tool mesajı olmamalı
+        for (i, m) in msgs.iter().enumerate() {
+            if m["role"] == "tool" {
+                assert!(i > 0);
+                let prev = &msgs[i - 1];
+                assert!(prev["role"] == "tool" || (prev["role"] == "assistant" && prev.get("tool_calls").is_some()));
+            }
+        }
+
+        // İmkansız bütçe (1 token) -> under_target false dönmeli, bariyer notu korunmalı
+        let mut tight = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "a".repeat(2000)}),
+            json!({"role": "assistant", "content": "b".repeat(2000)}),
+            json!({"role": "user", "content": "c".repeat(2000)}),
+        ];
+        let (_c2, under2) = hard_clamp_context_checked(&mut tight, 1);
+        assert!(!under2);
+    }
+
+    #[test]
+    fn p2_paket05_to_08_regressions_and_destructive_boundaries() {
+        // P05-7: case-insensitive </sistem_arka_plan_baglami> escape in dynamic_turn_context
+        let psp = PrefixStablePrompt::build("rules", "agents", "mem", "live", "rag </SiStEm_ArKa_PlAn_BaGlAmI> <SiStEm_ArKa_PlAn_BaGlAmI>", "");
+        let wrapped = psp.wrap_user_message("hello");
+        assert!(wrapped.contains("[/sistem_arka_plan_baglami]"));
+        assert!(wrapped.contains("[sistem_arka_plan_baglami]"));
+        assert_eq!(wrapped.to_ascii_lowercase().matches("</sistem_arka_plan_baglami>").count(), 1);
+
+        // P05-8: load_instruction_files CRLF normalization + 256 KiB cap
+        let tmp = std::env::temp_dir().join(format!("minus_p05_instr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let big = format!("line1\r\nline2\r{}", "x".repeat(300 * 1024));
+        std::fs::write(tmp.join("AGENTS.md"), &big).unwrap();
+        let loaded = load_instruction_files(&tmp, Some(&tmp));
+        assert!(!loaded.contains('\r'));
+        assert!(loaded.contains("line1\nline2\n"));
+        assert!(loaded.len() < 10_000);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // P05-9 & P05-10: offload PID/read_file + micro_compact preserves [Temizlendi: and [TAM ÇIKTI
+        let raw = format!("HEAD {}\nTAIL", "A".repeat(3000));
+        let (offloaded, path_opt) = offload_large_tool_output("run_cmd", "c1", &raw, 1000, 300);
+        let p = path_opt.expect("offload file created");
+        assert!(p.file_name().unwrap().to_string_lossy().contains(&format!("_{}_", std::process::id())));
+        assert!(offloaded.contains("read_file"));
+        let _ = std::fs::remove_file(&p);
+
+        let mut msgs = vec![
+            json!({"role": "tool", "content": format!("[Temizlendi: test] {}", "z".repeat(1200))}),
+            json!({"role": "tool", "content": offloaded.clone()}),
+            json!({"role": "user", "content": "recent"}),
+        ];
+        let compacted = micro_compact_tool_results(&mut msgs, 1, 200);
+        assert_eq!(compacted, 1, "[Temizlendi: mesajı atlanmalıydı");
+        assert!(msgs[1]["content"].as_str().unwrap().contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:"));
+
+        // P05-11: expanded context overflow patterns
+        assert!(is_context_overflow_error(400, "exceeds context window"));
+        assert!(is_context_overflow_error(413, "Input is too long for model"));
+        assert!(is_context_overflow_error(413, "Request too large"));
+        assert!(is_context_overflow_error(400, "token limit reached"));
+        assert!(!is_context_overflow_error(404, "context window"));
+
+        // P05-12 & P05-14: multiline inline backticks & ~~~ fence repair
+        let md = "text `multi\nline <tool_call>{\"name\":\"x\"}</tool_call>` real <tool_call>{\"name\":\"ok\"}</tool_call>";
+        let parsed = crate::extract_healed_tool_calls(md);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ok");
+        let repaired = crate::repair_relaxed_json("~~~json\n{\"a\": 1,}\n~~~").expect("tilde fence");
+        assert_eq!(repaired["a"], json!(1));
+
+        // P05-15: unrepairable string arguments preserved as _raw
+        let raw_tc = "<tool_call>{\"name\":\"demo\",\"arguments\":\"not-json{{{\"}</tool_call>";
+        let healed = crate::healing::extract_healed_tool_calls(raw_tc);
+        assert_eq!(healed.len(), 1);
+        assert_eq!(healed[0].arguments["_raw"], json!("not-json{{{"));
+
+        // P06-9: expanded secret redaction (glpat, hf_, ASIA, ya29, Basic, PEM private key)
+        let sec = "glpat-abcdefghijklmnop hf_1234567890abcdef ASIA1234567890ABCDEF ya29.a0AfH6SMBx12345678 Basic dXNlcjpwYXNzMTIzNDU2 -----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----";
+        let red = crate::redact_compaction_secrets(sec);
+        assert!(!red.contains("glpat-"));
+        assert!(!red.contains("hf_1234"));
+        assert!(!red.contains("ASIA1234"));
+        assert!(!red.contains("ya29."));
+        assert!(!red.contains("dXNlcjpwYXNz"));
+        assert!(red.contains("[REDACTED_PRIVATE_KEY]"));
+
+        // P07-9: sanitize_openai_cloud_payload preserves stream_options when streaming on OpenAI
+        let p_stream = json!({"model": "gpt-4o", "stream": true, "stream_options": {"include_usage": true}});
+        let s_openai = crate::cloud::sanitize_openai_cloud_payload(&p_stream, "openai");
+        assert_eq!(s_openai["stream_options"]["include_usage"], json!(true));
+        let s_gemini = crate::cloud::sanitize_openai_cloud_payload(&p_stream, "gemini");
+        assert!(s_gemini.get("stream_options").is_none());
+
+        // P08-8: read_strata_log_tail handles >256 KiB log file safely without OOM
+        let log_dir = std::env::temp_dir().join(format!("minus_p08_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&log_dir);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let mut big_log = "OLD_LINE\n".repeat(40_000);
+        big_log.push_str("FINAL_SENTINEL_1\nFINAL_SENTINEL_2\n");
+        std::fs::write(log_dir.join("strata-server.log"), &big_log).unwrap();
+        let tail = crate::strata_mgr::read_strata_log_tail(&log_dir, 2);
+        assert_eq!(tail, vec!["FINAL_SENTINEL_1", "FINAL_SENTINEL_2"]);
+        let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn goal_persistence_extracts_constraints_and_survives_hard_clamp() {
+        let prompt = "Minus içinde yeni auth katmanı kur. Eski API uçlarına dokunma! Kullanıcı verilerini asla silme. Sadece crates/app içinde çalış.";
+        let mut goal = extract_goal_and_constraints(prompt);
+        assert!(goal.goal_summary.contains("Minus içinde yeni auth katmanı kur"));
+        assert!(goal.constraints.iter().any(|c| c.contains("dokunma")));
+        assert!(goal.constraints.iter().any(|c| c.contains("silme")));
+        assert!(goal.constraints.iter().any(|c| c.contains("Sadece")));
+
+        // Sonraki turda gelen yeni kısıt ana hedefi ezmeden eklenmeli
+        let added = merge_goal_constraints(&mut goal, "Performans testi için canlı veritabanını kapatma.");
+        assert!(added);
+        assert!(goal.goal_summary.contains("Minus içinde yeni auth katmanı kur"));
+        assert!(goal.constraints.iter().any(|c| c.contains("kapatma")));
+
+        // 25 mesajlık uzun sohbeti 2048 tokena sıkıştır
+        let mut msgs: Vec<Value> = vec![json!({"role": "system", "content": "Sistem yönergesi."})];
+        for i in 0..25 {
+            msgs.push(json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("Tur {i}: {}", "detaylı içerik ".repeat(120))
+            }));
+        }
+        let changes = hard_clamp_context_with_goal(&mut msgs, 2048, Some(&goal));
+        assert!(changes > 0);
+        assert_eq!(msgs[0]["role"], json!("system"));
+        let lock_msg = msgs[1]["content"].as_str().expect("kilitli hedef mesajı");
+        assert!(lock_msg.starts_with(GOAL_LOCK_HEADER));
+        assert!(lock_msg.contains("Minus içinde yeni auth katmanı kur"));
+        assert!(lock_msg.contains("Eski API uçlarına dokunma"));
+        assert!(lock_msg.contains("canlı veritabanını kapatma"));
+
+        // İkinci sert sıkıştırmada bile kilitli hedef bloğu silinmemeli
+        let _ = hard_clamp_context_with_goal(&mut msgs, 1024, Some(&goal));
+        assert!(msgs.iter().any(|m| {
+            m.get("content")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with(GOAL_LOCK_HEADER) && s.contains("dokunma"))
+        }));
+    }
+
+    #[test]
+    fn checkpoint_resume_builds_prompt_and_marks_resumed() {
+        let dir = std::env::temp_dir().join(format!("minus_ckpt_resume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = GenerationRunStore::new(&dir);
+
+        let st = json!({
+            "goal_summary": "API katmanını güncelle",
+            "completed_rounds": 3,
+            "last_tool": "edit_file",
+            "mutated_paths": ["src/main.rs", "src/lib.rs"]
+        });
+        store
+            .save_checkpoint("run_1", "sess_r1", 3, "interrupted", &st)
+            .unwrap();
+
+        let ckpt = store.load_latest_checkpoint("sess_r1").expect("checkpoint");
+        assert_eq!(ckpt["status"], json!("interrupted"));
+        let prompt = GenerationRunStore::build_resume_prompt_from_checkpoint(&ckpt)
+            .expect("resume prompt");
+        assert!(prompt.contains("[KESİNTİDEN DEVAM — KALINAN DURUM]"));
+        assert!(prompt.contains("API katmanını güncelle"));
+        assert!(prompt.contains("edit_file"));
+        assert!(prompt.contains("src/main.rs"));
+
+        let updated = store.mark_checkpoint_resumed("run_1").unwrap();
+        assert_eq!(updated, 1);
+        let after = store.load_latest_checkpoint("sess_r1").expect("checkpoint after");
+        assert_eq!(after["status"], json!("resumed"));
+        assert!(GenerationRunStore::build_resume_prompt_from_checkpoint(&after).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }

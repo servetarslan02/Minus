@@ -1,52 +1,21 @@
-export const FILE_MUTATION_TOOLS = new Set(["dosya_duzenle", "dosya_yaz", "edit_file", "write_file"]);
+const FILE_MUTATION_TOOLS = new Set([
+  "edit_file",
+  "write_file",
+]);
 
-/**
- * Yüzen pencere koordinatını ebeveyn alan içinde tutar, bozuk (NaN/Infinity) değerleri temizler
- * ve sol/sağ kenara 22px yaklaşınca 16px simetrik kenar boşluğuna mıknatıslar.
- */
-export function clampFloatingPos({
-  x,
-  y,
-  parentW,
-  parentH,
-  elW = 216,
-  elH = 140,
-  minX = 12,
-  minY = 60,
-  snapMargin = 12,
-  snapThreshold = 22,
-  snapEdge = true,
-}) {
-  const pw = Number.isFinite(parentW) && parentW > 0 ? parentW : 1280;
-  const ph = Number.isFinite(parentH) && parentH > 0 ? parentH : 720;
-  const ew = Number.isFinite(elW) && elW > 0 ? elW : 216;
-  const eh = Number.isFinite(elH) && elH > 0 ? elH : 140;
+function normalizeToolName(raw) {
+  return String(raw || "").trim().replace(/^core\./, "");
+}
 
-  const maxX = Math.max(minX, pw - ew - minX);
-  const maxY = Math.max(minY, ph - eh - 16);
-
-  const safeX = Number.isFinite(x) ? x : maxX;
-  const safeY = Number.isFinite(y) ? y : minY;
-
-  let nx = Math.min(Math.max(safeX, minX), maxX);
-  const ny = Math.min(Math.max(safeY, minY), maxY);
-
-  if (snapEdge && maxX > minX + snapThreshold * 2) {
-    if (nx - minX <= snapThreshold) {
-      nx = Math.min(maxX, Math.max(minX, snapMargin));
-    } else if (maxX - nx <= snapThreshold) {
-      nx = Math.max(minX, pw - ew - snapMargin);
-    }
-  }
-
-  return { x: Math.round(nx), y: Math.round(ny) };
+function isAbsolutePath(p) {
+  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/") || p.startsWith("\\\\");
 }
 
 /**
- * Sağ fark/dosya çekmecesinin (DiffDrawer) genişliğini güvenli sınırda tutar.
+ * Sağ değişiklik inceleme panelinin (ReviewPanel) genişliğini güvenli sınırda tutar.
  * Varsayılan 440px, alt sınır 320px, üst sınır görünümün %78'i.
  */
-export function clampDiffDrawerWidth(width, viewportW = 1440) {
+export function clampReviewPanelWidth(width, viewportW = 1440) {
   const vw = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 1440;
   const minW = 320;
   const maxW = Math.max(minW, Math.round(vw * 0.78));
@@ -63,7 +32,9 @@ export function extractSessionFileChanges(messages, skipMutations = 0) {
   (Array.isArray(messages) ? messages : []).forEach((m, idx) => {
     if (m?.role !== "assistant") return;
     for (const b of m.blocks || []) {
-      if (b?.type !== "tool" || !FILE_MUTATION_TOOLS.has(b.name)) continue;
+      const toolName = normalizeToolName(b?.name);
+      if (b?.type !== "tool" || !FILE_MUTATION_TOOLS.has(toolName)) continue;
+      if (b.isError === true) continue;
       let p = "";
       let parsedArgs = null;
       if (b.args) {
@@ -72,9 +43,14 @@ export function extractSessionFileChanges(messages, skipMutations = 0) {
           p = String(parsedArgs?.dosya || parsedArgs?.path || parsedArgs?.file_path || "").trim();
         } catch {}
       }
-      if (!p && typeof b.result === "string") {
-        const match = b.result.match(/(?:Düzenlendi|Yazıldı):\s*([^\r\n(]+)/);
-        if (match) p = match[1].trim();
+      if (typeof b.result === "string") {
+        const match = b.result.match(/(?:Düzenlendi|Yazıldı|Yamalandı):\s*([^\r\n(]+)/);
+        if (match) {
+          const resultPath = match[1].trim();
+          if (!p || (!isAbsolutePath(p) && isAbsolutePath(resultPath))) {
+            p = resultPath;
+          }
+        }
       }
       if (!p) continue;
       totalMutations += 1;
@@ -95,7 +71,7 @@ export function extractSessionFileChanges(messages, skipMutations = 0) {
           else if (ln.startsWith("-") && !ln.startsWith("---")) removed += 1;
         }
       } else if (
-        (b.name === "dosya_yaz" || b.name === "write_file") &&
+        toolName === "write_file" &&
         parsedArgs &&
         typeof parsedArgs.content === "string"
       ) {
@@ -104,7 +80,7 @@ export function extractSessionFileChanges(messages, skipMutations = 0) {
         added += lineCnt;
       }
       const prev = map.get(p);
-      const isWriteTool = b.name === "dosya_yaz" || b.name === "write_file";
+      const isWriteTool = toolName === "write_file";
       if (isWriteTool) {
         map.set(p, {
           path: p,
@@ -122,7 +98,7 @@ export function extractSessionFileChanges(messages, skipMutations = 0) {
           added: netAdded,
           removed: 0,
           createdInSession: true,
-          toolDiff: toolDiff || prev.toolDiff || "",
+          toolDiff: [prev.toolDiff, toolDiff].filter(Boolean).join("\n"),
         });
       } else {
         map.set(p, {
@@ -131,7 +107,7 @@ export function extractSessionFileChanges(messages, skipMutations = 0) {
           added: (prev?.added || 0) + added,
           removed: (prev?.removed || 0) + removed,
           createdInSession: false,
-          toolDiff: toolDiff || prev?.toolDiff || "",
+          toolDiff: [prev?.toolDiff, toolDiff].filter(Boolean).join("\n"),
         });
       }
     }

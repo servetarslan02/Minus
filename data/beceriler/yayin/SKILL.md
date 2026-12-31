@@ -7,7 +7,7 @@ metadata:
 
 # Yayın (build)
 
-Build uzun sürer ve diske yazar: önce kullanıcıya sor.
+Build uzun sürer ve diske yazar: yalnızca build istendiyse başlat.
 1. Sahneler build ayarında mı (`manage_build` ile listele); ana sahne 0. sırada olmalı.
 2. Hedef: Windows 64-bit, çıktı `projeler\<Proje>\Build\` (git'te ignore).
 3. `manage_build` ile build al, sonra `read_console` ve çıktı klasörünü `list_directory` ile kontrol et. `.exe` var mı?

@@ -2,13 +2,13 @@ use super::*;
 pub(super) async fn api_skills(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
     let compact = matches!(
         q.get("compact").or_else(|| q.get("meta_only")).map(String::as_str),
         Some("1" | "true" | "yes")
     );
     let dir = state.paths.skills_dir.clone();
-    let skills = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let mut list = list_skills(&dir);
         if compact {
             for item in &mut list {
@@ -20,8 +20,14 @@ pub(super) async fn api_skills(
         list
     })
     .await
-    .unwrap_or_default();
-    Json(json!({ "skills": skills }))
+    {
+        Ok(skills) => Json(json!({ "skills": skills })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Beceri listeleme görevi başarısız: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn api_save_skill(
@@ -36,7 +42,7 @@ pub(super) async fn api_save_skill(
         .to_string();
     let state_bg = state.clone();
     let name_bg = name.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         save_skill(&state_bg.paths.skills_dir, &name_bg, &content)?;
         let clean = name_bg.trim();
         let skill_md = state_bg.paths.skills_dir.join(clean).join("SKILL.md");
@@ -54,16 +60,20 @@ pub(super) async fn api_save_skill(
         };
         let cache_db = tool_cache_db_path(&state_bg);
         let _ = tool_cache::invalidate_ns(&cache_db, "api_skills");
+        let _ = tool_cache::invalidate_ns(&cache_db, "agent_tools");
         Ok::<bool, String>(index_synced)
     })
     .await
-    .unwrap_or_else(|e| Err(format!("Beceri kaydetme görevi başarısız: {e}")));
-
-    match res {
-        Ok(index_synced) => {
+    {
+        Ok(Ok(index_synced)) => {
             Json(json!({ "ok": true, "name": name.trim(), "index_synced": index_synced })).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Beceri kaydetme görevi başarısız: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -73,7 +83,7 @@ pub(super) async fn api_delete_skill(
 ) -> Response {
     let state_bg = state.clone();
     let name_bg = name.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let deleted = delete_skill(&state_bg.paths.skills_dir, &name_bg)
             .map_err(|e| e.to_string())?;
         if !deleted {
@@ -89,17 +99,21 @@ pub(super) async fn api_delete_skill(
         };
         let cache_db = tool_cache_db_path(&state_bg);
         let _ = tool_cache::invalidate_ns(&cache_db, "api_skills");
+        let _ = tool_cache::invalidate_ns(&cache_db, "agent_tools");
         Ok(Some(index_synced))
     })
     .await
-    .unwrap_or_else(|e| Err(format!("Beceri silme görevi başarısız: {e}")));
-
-    match res {
-        Ok(Some(index_synced)) => {
+    {
+        Ok(Ok(Some(index_synced))) => {
             Json(json!({ "ok": true, "deleted": name.trim(), "index_synced": index_synced })).into_response()
         }
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Bulunamadı" }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Ok(Ok(None)) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Bulunamadı" }))).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Beceri silme görevi başarısız: {e}") })),
+        )
+            .into_response(),
     }
 }
 

@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = process.env.MINUS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 import {
   detectPrismLang,
   getVsCodeChrome,
@@ -48,9 +52,8 @@ test("classifyTerminalLine handles errors, warnings, success, prompts, Turkish, 
 
 test("detectGenericOutputKind resists malformed JSON and huge >60KB JSON DoS", () => {
   assert.equal(detectGenericOutputKind("directory_tree", "src/\n  main.rs"), "tree");
-  assert.equal(detectGenericOutputKind("dizin_listele", "dir\tsrc\t0"), "tree");
   assert.equal(detectGenericOutputKind("list_directory", "file\ta.rs\t12"), "tree");
-  assert.equal(detectGenericOutputKind("dosya_ara", "a.rs:10: fn main()"), "search");
+  assert.equal(detectGenericOutputKind("search_files", "a.rs\n10: fn main()"), "search");
   assert.equal(detectGenericOutputKind("search_files_content", "a.rs:10: fn main()"), "search");
   assert.equal(detectGenericOutputKind("mcp_tool", '{"ok":true,"items":[1,2,3]}'), "json");
   assert.equal(detectGenericOutputKind("mcp_tool", '{"broken": [1, 2'), "plain");
@@ -66,13 +69,15 @@ test("detectGenericOutputKind resists malformed JSON and huge >60KB JSON DoS", (
 test("parseSearchLine handles Windows drive paths, relative paths, col numbers, and non-matches", () => {
   assert.deepEqual(
     parseSearchLine("C:\\Users\\serve\\Minus\\src\\main.rs:42: fn main() {"),
-    { file: "C:\\Users\\serve\\Minus\\src\\main.rs", lineNum: "42", content: "fn main() {" }
+    { file: "C:\\Users\\serve\\Minus\\src\\main.rs", lineNum: "42", content: "fn main() {", isMatch: true }
   );
   assert.deepEqual(
     parseSearchLine("src/app.jsx:108:15: const x = 1;"),
-    { file: "src/app.jsx", lineNum: "108", content: "const x = 1;" }
+    { file: "src/app.jsx", lineNum: "108", content: "const x = 1;", isMatch: true }
   );
   assert.equal(parseSearchLine("Eşleşme bulunamadı: foo"), null);
+  assert.deepEqual(parseSearchLine("12: let a = 1;"), { file: "", lineNum: "12", content: "let a = 1;", isMatch: true });
+  assert.equal(parseSearchLine("13- ctx").isMatch, false);
   assert.equal(parseSearchLine(null), null);
 });
 
@@ -118,7 +123,7 @@ test("parsePartialJsonFields stress test: 300KB streaming dosya_yaz with escapes
 test("ComposerPopups @ menüsü klavye kaydırma (scrollIntoView) ve sınır güvenliği", async () => {
   const fs = await import("node:fs");
   const popSrc = fs.readFileSync(
-    "C:\\Users\\serve\\Minus\\app-rust\\ui\\src\\components\\chat\\ComposerPopups.jsx",
+    path.join(REPO_ROOT, "app-rust", "ui", "src", "components", "chat", "ComposerPopups.jsx"),
     "utf8"
   );
   assert.match(popSrc, /ref=\{atPopRef\}[\s\S]*?key="at-file-menu"/, "@ menü konteynerinde atPopRef olmalı");

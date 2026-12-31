@@ -12,14 +12,27 @@ pub async fn api_research_run(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    const MAX_RESEARCH_QUERY_CHARS: usize = 2000;
+    const MAX_RESEARCH_URLS: usize = 10;
     let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let urls: Vec<String> = body
         .get("urls")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .take(MAX_RESEARCH_URLS)
+                .collect()
+        })
         .unwrap_or_default();
     if query.is_empty() {
         return Json(json!({ "ok": false, "error": "Araştırma sorgusu gerekli." }));
+    }
+    if query.chars().count() > MAX_RESEARCH_QUERY_CHARS {
+        return Json(json!({
+            "ok": false,
+            "error": format!("Araştırma sorgusu en fazla {MAX_RESEARCH_QUERY_CHARS} karakter olabilir.")
+        }));
     }
     let data_dir = state.paths.data_dir.clone();
     let store = match tokio::task::spawn_blocking(move || ResearchStore::new(&data_dir)).await {
@@ -228,20 +241,28 @@ pub async fn api_battle_compare(
                         "stream": false
                     }))
                     .timeout(Duration::from_secs(LOCAL_COMPARE_TIMEOUT_SECS));
-                if let Some(tk) = k {
+                if let Some(ref tk) = k {
                     req = req.bearer_auth(tk);
                 }
+                let secret_ref = k.as_deref().unwrap_or("");
                 let v = match req.send().await {
                     Ok(r) if r.status().is_success() => {
-                        r.json::<Value>().await.unwrap_or_else(|e| json!({ "error": e.to_string() }))
+                        match minus_browser::read_response_text_limited(r, 2 * 1024 * 1024).await {
+                            Ok(txt) => serde_json::from_str::<Value>(&txt)
+                                .unwrap_or_else(|e| json!({ "error": e.to_string() })),
+                            Err(e) => json!({ "error": minus_agent::cloud::redact_error_secrets(&e, secret_ref) }),
+                        }
                     }
                     Ok(r) => {
                         let code = r.status().as_u16();
-                        let txt = r.text().await.unwrap_or_default();
-                        let snippet: String = txt.chars().take(200).collect();
+                        let txt = minus_browser::read_response_text_limited(r, 32 * 1024)
+                            .await
+                            .unwrap_or_default();
+                        let safe = minus_agent::cloud::redact_error_secrets(&txt, secret_ref);
+                        let snippet: String = safe.chars().take(200).collect();
                         json!({ "error": format!("HTTP {code}: {snippet}") })
                     }
-                    Err(e) => json!({ "error": e.to_string() }),
+                    Err(e) => json!({ "error": minus_agent::cloud::redact_error_secrets(&e.to_string(), secret_ref) }),
                 };
                 (v, t0.elapsed().as_millis() as u64)
             }

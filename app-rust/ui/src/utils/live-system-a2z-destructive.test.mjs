@@ -5,17 +5,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { classifyTerminalLine, detectGenericOutputKind } from "./codeTheme.js";
 
-const RELEASE_EXE = "C:\\Users\\serve\\Minus\\app-rust\\target\\release\\Minus.exe";
-const ROOT_EXE = "C:\\Users\\serve\\Minus\\Minus.exe";
+const REPO_ROOT = process.env.MINUS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const RELEASE_EXE = process.env.MINUS_EXE || path.join(REPO_ROOT, "app-rust", "target", "release", "Minus.exe");
+const ROOT_EXE = path.join(REPO_ROOT, "Minus.exe");
 const MINUS_EXE = fs.existsSync(RELEASE_EXE) ? RELEASE_EXE : ROOT_EXE;
 const PORT = 18798;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "minus-a2z-destructive-"));
 const TMP_SESSION_DB = path.join(TMP_DIR, "a2z-session.db");
+// Medya ucu yalnız çalışma alanındaki medya uzantılarını sunar; test dosyaları bu yüzden depo içinde açılır.
+fs.mkdirSync(path.join(REPO_ROOT, "calismalar"), { recursive: true });
+const MEDIA_DIR = fs.mkdtempSync(path.join(REPO_ROOT, "calismalar", "_canli-test-"));
+
 
 function initIsolatedSessionDb(dbPath) {
   const db = new DatabaseSync(dbPath);
@@ -65,14 +71,14 @@ test.before(async () => {
   assert.ok(fs.existsSync(MINUS_EXE), `Minus.exe bulunamadı: ${MINUS_EXE}`);
   initIsolatedSessionDb(TMP_SESSION_DB);
   child = spawn(MINUS_EXE, ["serve"], {
-    cwd: "C:\\Users\\serve\\Minus",
+    cwd: REPO_ROOT,
     env: {
       ...process.env,
       JARVIS_WEB_PORT: String(PORT),
       JARVIS_AUTO_HIZ: "0",
       JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: "ignore",
   });
   await waitForServer(15000);
 });
@@ -83,6 +89,7 @@ test.after(async () => {
     await new Promise((r) => setTimeout(r, 300));
   }
   try {
+    fs.rmSync(MEDIA_DIR, { recursive: true, force: true });
     fs.rmSync(TMP_DIR, { recursive: true, force: true });
   } catch {}
 });
@@ -130,11 +137,10 @@ test("A2Z-A: Çekirdek uçlar, gömülü UI, CORS saldırı engeli ve statik pat
 test("A2Z-B: Oturumlar, 20 paralel SQLite yazma fırtınası, 10 KB başlık ve tam yaşam döngüsü", async () => {
   // 20 eşzamanlı oturum oluşturma (SQLite WAL kilit / SQLITE_BUSY stres testi)
   const createdList = await Promise.all(
-    Array.from({ length: 20 }, (_, i) =>
+    Array.from({ length: 20 }, () =>
       fetch(`${BASE_URL}/api/sessions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ working_dir: TMP_DIR, idx: i }),
       })
     )
   );
@@ -210,7 +216,7 @@ test("A2Z-B: Oturumlar, 20 paralel SQLite yazma fırtınası, 10 KB başlık ve 
 
 test("A2Z-C: Dosya sistemi, Diff, Semboller ve v4 Workspace dosya güvenliği", async () => {
   const relFile = "_minus_a2z_tmp_file.txt";
-  const absFile = path.join("C:\\Users\\serve\\Minus", relFile);
+  const absFile = path.join(REPO_ROOT, relFile);
   try {
     // 250 KB Türkçe dosya yaz + oku
     const content = "Satır Şğüöçıİ 0123456789 abcdefghijklmnopqrstuvwxyz\n".repeat(4500);
@@ -266,7 +272,7 @@ test("A2Z-D: Medya/Görsel güvenliği (file:// bypass engeli), 10 paralel akı�
   assert.equal(imgBypass.status, 403);
 
   // 4 MB dosya + 10 eşzamanlı akış + SHA-256
-  const mediaFile = path.join(TMP_DIR, "concurrent_4mb.json");
+  const mediaFile = path.join(MEDIA_DIR, "concurrent_4mb.wav");
   const chunk = Buffer.from('{"minus":"A2Z_STRESS_TEST_DATA_12345"}\n'.repeat(1024));
   const fd = fs.openSync(mediaFile, "w");
   for (let i = 0; i < 110; i++) fs.writeSync(fd, chunk);
@@ -372,11 +378,12 @@ test("A2Z-F: Evrensel araçlar, önbellek, MCP JSON-RPC, Notlar/Loglar traversal
   const qAdd = await fetch(`${BASE_URL}/api/queue/${qSid}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: "Yıkıcı kuyruk mesajı Şğüöç" }),
+    body: JSON.stringify({ content: "Yıkıcı kuyruk mesajı Şğüöç" }),
   });
   assert.equal(qAdd.status, 200);
   const qPop = await fetch(`${BASE_URL}/api/queue/${qSid}/pop`, { method: "POST" });
   assert.equal(qPop.status, 200);
+  assert.equal((await qPop.json()).item.content, "Yıkıcı kuyruk mesajı Şğüöç");
 });
 
 test("A2Z-G: Tüm v4 alt sistemleri (Proxy, Engine, RAG, Graph, Audio, Automation, Browser, Eval) & 60 paralel fırtına", async () => {
@@ -398,12 +405,13 @@ test("A2Z-G: Tüm v4 alt sistemleri (Proxy, Engine, RAG, Graph, Audio, Automatio
     "/api/memory/graph",
     "/api/memory/auto-extract/config",
     "/api/remote/config",
-    "/api/eval/run",
   ];
   const v4Res = await Promise.all(v4Gets.map((u) => fetch(`${BASE_URL}${u}`)));
   for (let i = 0; i < v4Gets.length; i++) {
     assert.equal(v4Res[i].status, 200, `v4 uç noktası 200 dönmeli: ${v4Gets[i]} -> ${v4Res[i].status}`);
   }
+  const evalRunRes = await fetch(`${BASE_URL}/api/eval/run`, { method: "POST" });
+  assert.equal(evalRunRes.status, 200, `v4 eval POST 200 dönmeli: ${evalRunRes.status}`);
 
   // RAG arama (boş + Türkçe)
   const ragEmpty = await fetch(`${BASE_URL}/api/rag/search`, {
@@ -543,7 +551,15 @@ test("A2Z-H: Kalan tüm uçlar — Upload-Drop, Undo/Revert, Git, Launch-Profile
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name: "../../evil_note.md", content: "test" }),
   });
-  assert.ok(noteWriteTrav.status < 500);
+  assert.ok(noteWriteTrav.status >= 200 && noteWriteTrav.status < 500, `Traversal 500 dönmemeli: ${noteWriteTrav.status}`);
+  if (noteWriteTrav.status === 200) {
+    const travJson = await noteWriteTrav.json().catch(() => null);
+    assert.equal(travJson?.ok, false, "Traversal yazma ok:false dönmeli");
+  }
+  assert.ok(
+    !fs.existsSync(path.join(REPO_ROOT, "evil_note.md")) && !fs.existsSync(path.join(REPO_ROOT, "data", "evil_note.md")),
+    "Traversal üst dizine evil_note.md yazmamalı"
+  );
 });
 
 test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tavanı, 10 KB upload adı, file:// SSRF ve Composer tek-buton sözleşmesi", async () => {
@@ -554,7 +570,7 @@ test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tav
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content: "   " }),
   });
-  assert.equal(emptyQ.status, 200);
+  assert.equal(emptyQ.status, 400);
   assert.equal((await emptyQ.json()).ok, false, "Boş kuyruk mesajı reddedilmeli");
 
   const msgs = Array.from({ length: 10 }, (_, i) => `Yönlendirme #${i + 1}: İstanbul şğüöç 🚀\nSatır 2`);
@@ -590,7 +606,7 @@ test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tav
   assert.equal(afterList.items.length, 0, "İptal sonrası kuyruk tamamen boşalmalı");
 
   // 2. 6 MB dosyada Range: bytes=0-1999999999 -> 4 MB tavanı (OOM engeli) + 416 sınır dışı
-  const big6 = path.join(TMP_DIR, "range_oom_6mb.json");
+  const big6 = path.join(MEDIA_DIR, "range_oom_6mb.wav");
   const blk = Buffer.from('{"r":"0123456789abcdef"}\n'.repeat(1024));
   const fd = fs.openSync(big6, "w");
   for (let i = 0; i < 260; i++) fs.writeSync(fd, blk);
@@ -643,10 +659,10 @@ test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tav
 
   // 5. ChatComposer tek-buton & enqueuePrompt sözleşme doğrulaması
   const composerSrc = fs.readFileSync(
-    "C:\\Users\\serve\\Minus\\app-rust\\ui\\src\\components\\chat\\ChatComposer.jsx",
+    path.join(REPO_ROOT, "app-rust", "ui", "src", "components", "chat", "ChatComposer.jsx"),
     "utf8"
   );
-  assert.match(composerSrc, /streaming && !input\.trim\(\) \?/, "Durdur butonu sadece kutu boşken görünmeli");
+  assert.match(composerSrc, /streaming && !input\.trim\(\) && !attachUrl && attachedDocs\.length === 0 \?[\s\S]{0,80}?key="stop-btn"/, "Durdur butonu sadece kutu boşken görünmeli");
   assert.match(composerSrc, /key="queue-send-btn"[\s\S]*?enqueuePrompt\(input\)/, "Akışta gönder ikonu enqueuePrompt(input) çağırmalı");
   assert.doesNotMatch(composerSrc, /<span>Gönder<\/span>/, "Fazladan Gönder metin butonu olmamalı");
 });
