@@ -1,7 +1,7 @@
 //! Yerel GGUF Embedding Sunucusu (`llama-server.exe --embedding --port 18084 -ngl 0`).
 //! CPU'da çalışarak GPU VRAM'inden 0 MB harcar; `ProcessSupervisor` (Job Object) altında yönetilir.
 
-use minus_core::{assign_child_to_global_job, invalidate_port_cache, port_open, AppPaths, ProcessSupervisor};
+use minus_core::{invalidate_port_cache, port_open, AppPaths, ProcessSupervisor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -67,7 +67,7 @@ fn read_nonempty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Yapılandırma + ortam değişkenlerinden (`JARVIS_GEMINI_KEY*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
+/// Yapılandırma + ortam değişkenlerinden (`MINUS_GEMINI_KEY*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
 /// benzersiz Gemini anahtarlarını sırayla döndürür.
 /// `cloud` (özel OpenAI/OpenRouter vb.) modunda `cfg.api_key` Google Gemini ucuna sızdırılmaz.
 pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
@@ -81,11 +81,11 @@ pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
     if matches!(cfg.provider.trim().to_ascii_lowercase().as_str(), "auto" | "gemini" | "") {
         push_unique(cfg.api_key.clone());
     }
-    if let Some(k) = read_nonempty_env("JARVIS_GEMINI_KEY") {
+    if let Some(k) = read_nonempty_env("MINUS_GEMINI_KEY") {
         push_unique(k);
     }
     for i in 2..=9 {
-        if let Some(k) = read_nonempty_env(&format!("JARVIS_GEMINI_KEY{i}")) {
+        if let Some(k) = read_nonempty_env(&format!("MINUS_GEMINI_KEY{i}")) {
             push_unique(k);
         }
     }
@@ -97,14 +97,13 @@ pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
     keys
 }
 
-/// Yapılandırma + ortam değişkenlerinden (`JARVIS_CF_HESAP`/`CLOUDFLARE_ACCOUNT_ID` ve
-/// `JARVIS_CF_TOKEN`/`CLOUDFLARE_API_TOKEN`) Cloudflare Workers AI kimlik bilgilerini bulur.
+/// Yapılandırma + ortam değişkenlerinden (`CLOUDFLARE_ACCOUNT_ID` ve
+/// `MINUS_CF_TOKEN`/`CLOUDFLARE_API_TOKEN`) Cloudflare Workers AI kimlik bilgilerini bulur.
 pub fn discover_cloudflare_creds(cfg: &EmbedConfig) -> Option<(String, String)> {
     let acc = if !cfg.cf_account_id.trim().is_empty() {
         cfg.cf_account_id.trim().to_string()
     } else {
-        read_nonempty_env("JARVIS_CF_HESAP")
-            .or_else(|| read_nonempty_env("CLOUDFLARE_ACCOUNT_ID"))?
+        read_nonempty_env("CLOUDFLARE_ACCOUNT_ID")?
     };
     if !is_valid_cf_account_id(&acc) {
         return None;
@@ -112,7 +111,7 @@ pub fn discover_cloudflare_creds(cfg: &EmbedConfig) -> Option<(String, String)> 
     let tok = if !cfg.cf_api_token.trim().is_empty() {
         cfg.cf_api_token.trim().to_string()
     } else {
-        read_nonempty_env("JARVIS_CF_TOKEN")
+        read_nonempty_env("MINUS_CF_TOKEN")
             .or_else(|| read_nonempty_env("CLOUDFLARE_API_TOKEN"))?
     };
     Some((acc, tok))
@@ -345,10 +344,10 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
     }
 
     match cmd.spawn() {
-        Ok(mut child) => {
-            let _ = assign_child_to_global_job(&child);
+        Ok(child) => {
+            let pid = supervisor.register_child("embed-server", child, true);
             for _ in 0..25 {
-                if let Ok(Some(status)) = child.try_wait() {
+                if let Some(status) = supervisor.exit_status("embed-server") {
                     return json!({
                         "ok": false,
                         "port": DEFAULT_EMBED_PORT,
@@ -357,7 +356,6 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
                 }
                 invalidate_port_cache(DEFAULT_EMBED_PORT);
                 if port_open(DEFAULT_EMBED_PORT) {
-                    let pid = supervisor.register_child("embed-server", child, true);
                     return json!({
                         "ok": true,
                         "started": true,
@@ -368,8 +366,7 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            supervisor.stop_child("embed-server");
             json!({
                 "ok": false,
                 "port": DEFAULT_EMBED_PORT,

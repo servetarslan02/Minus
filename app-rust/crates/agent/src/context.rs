@@ -320,7 +320,7 @@ pub fn offload_large_tool_output_with(
     let safe_output = crate::redact_compaction_secrets(raw_output);
     let safe_tool = sanitize_output_slug(tool_name);
     let safe_id = sanitize_output_slug(call_id);
-    let out_dir = minus_core::jarvis_temp_dir().join("tool-outputs");
+    let out_dir = minus_core::minus_temp_dir().join("tool-outputs");
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("[minus-context] offload dizini oluşturulamadı ({}): {e}", out_dir.display());
         return (preview_of(&safe_output), None);

@@ -211,9 +211,9 @@
             return None;
         }
         let title = if elapsed_secs >= 90.0 {
-            format!("Jarvis bitirdi ({:.1} dk)", elapsed_secs / 60.0)
+            format!("Minus bitirdi ({:.1} dk)", elapsed_secs / 60.0)
         } else {
-            format!("Jarvis bitirdi ({:.0} sn)", elapsed_secs)
+            format!("Minus bitirdi ({:.0} sn)", elapsed_secs)
         };
         let clean: String = response_text
             .chars()

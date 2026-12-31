@@ -137,7 +137,7 @@ pub fn save_skill(skills_dir: &Path, name: &str, content: &str) -> Result<(), St
     {
         return Err("Symlink SKILL.md üzerine yazılamaz".to_string());
     }
-    crate::atomic_write_file(&skill_md, content.as_bytes())
+    minus_core::write_atomic(&skill_md, content.as_bytes())
         .map_err(|e| format!("Beceri atomik kaydedilemedi: {e}"))?;
     Ok(())
 }
@@ -366,7 +366,7 @@ pub fn save_note(notes_dir: &Path, raw_name: &str, content: &str) -> Result<Stri
         return Err("Symlink not üzerine yazılamaz".to_string());
     }
     fs::create_dir_all(notes_dir).map_err(|e| format!("Not klasörü oluşturulamadı: {e}"))?;
-    crate::atomic_write_file(&p, content.as_bytes())
+    minus_core::write_atomic(&p, content.as_bytes())
         .map_err(|e| format!("Not atomik kaydedilemedi: {e}"))?;
     Ok(name)
 }
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn turkish_dotted_i_matches_in_memory_search_and_auto_context() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_tr_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_tr_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let db = tmp.join("minus-memory.db");
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn add_memory_deduplicates_and_auto_context_ignores_stopwords() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_dedup_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_dedup_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let db = tmp.join("minus-memory.db");
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn bitemporal_graph_supersedes_and_prompt_context_surfaces_active_edges() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_graph_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_graph_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let db = tmp.join("minus-memory.db");
@@ -613,7 +613,7 @@ mod tests {
         assert!(all.iter().any(|x| x["status"] == json!("superseded") && x["valid_until"].is_string()));
 
         let ctx = build_prompt_context(&db, "kullanıcı şehir bilgisi nedir?");
-        assert!(ctx.contains("[JARVIS BİLGİ GRAFI — AKTİF İLİŞKİLER]"));
+        assert!(ctx.contains("[MINUS BİLGİ GRAFI — AKTİF İLİŞKİLER]"));
         assert!(ctx.contains("Ankara"));
         assert!(!ctx.contains("İstanbul"));
 
@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn two_hop_graph_embedding_migration_and_delete_edge() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_2hop_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_2hop_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let db = tmp.join("minus-memory.db");
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn list_memories_filters_category_and_search_before_limit() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_lim_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_lim_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let db = tmp.join("minus-memory.db");
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn skill_guard_blocks_root_deletion_and_clean_old_images_handles_mimetype() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_guard_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_guard_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let skills = tmp.join("beceriler");
         fs::create_dir_all(skills.join("ornek")).unwrap();
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn backup_memory_db_rotates_and_retention_cleans_only_summarized_sessions() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mem_ret_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mem_ret_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn p1_notes_skills_windows_reserved_case_insensitive_md_and_forbidden_chars() {
-        let dir = std::env::temp_dir().join(format!("jarvis_notes_p1_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("minus_notes_p1_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

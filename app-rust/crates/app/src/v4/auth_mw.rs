@@ -246,7 +246,7 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/local-media"
             | "/api/local-image"
             | "/api/reveal-file"
-            | "/api/agent/control"
+            | "/api/health-report"
             | "/api/dialog/pick"
             | "/api/audio/control"
             | "/api/models/server"
@@ -261,7 +261,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/config"
             | "/api/skills"
             | "/api/logs"
-            | "/api/hooks"
             | "/api/notes"
             | "/api/todos"
             | "/api/memory/backup"
@@ -598,7 +597,6 @@ mod tests {
         assert!(is_tool_execution_path("/api/notes/gizli.md"));
         assert!(is_tool_execution_path("/api/todos/clear"));
         assert!(is_tool_execution_path("/api/tools/cache/clear"));
-        assert!(is_tool_execution_path("/api/hooks"));
         assert!(is_tool_execution_path("/api/sessions/s1/truncate"));
         assert!(is_tool_execution_path("/api/sessions/s1/compact"));
         assert!(is_tool_execution_path("/api/sessions/s1/fork"));

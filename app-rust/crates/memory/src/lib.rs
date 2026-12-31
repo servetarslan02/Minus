@@ -127,90 +127,11 @@ pub fn load_web_metrics(path: &Path) -> Map<String, Value> {
     map
 }
 
-#[cfg(windows)]
-pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    unsafe extern "system" {
-        fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
-    }
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    for attempt in 0..6u64 {
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            ) != 0
-        };
-        if ok {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        let code = err.raw_os_error().unwrap_or(0);
-        if (code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED) && attempt < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(5 + attempt * 5));
-            continue;
-        }
-        return Err(err);
-    }
-    Err(std::io::Error::last_os_error())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::rename(src, dst)
-}
-
-pub(crate) fn sync_file_path(path: &Path) -> std::io::Result<()> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?
-        .sync_all()
-}
-
-pub(crate) fn atomic_write_file(dst: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = dst.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = atomic_replace_file(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
 pub fn save_web_metrics(path: &Path, map: &Map<String, Value>) {
     let Ok(s) = serde_json::to_string(&Value::Object(map.clone())) else {
         return;
     };
-    if atomic_write_file(path, s.as_bytes()).is_err() {
+    if minus_core::write_atomic(path, s.as_bytes()).is_err() {
         return;
     }
     if let Ok(meta) = fs::metadata(path)
@@ -1414,7 +1335,7 @@ mod workspace_tests {
 
     #[test]
     fn p1_lib_schema_user_version_indexes_tx_delete_and_web_metrics_cache_safety() {
-        let base = std::env::temp_dir().join(format!("jarvis_p1_lib_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("minus_p1_lib_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let db = base.join("memory.db");

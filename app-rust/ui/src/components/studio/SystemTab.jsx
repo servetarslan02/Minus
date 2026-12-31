@@ -16,7 +16,6 @@ import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { EmptyState } from "./StudioPrimitives.jsx";
 import SystemHistorySubTab from "./SystemHistorySubTab.jsx";
-import SystemHooksSubTab from "./SystemHooksSubTab.jsx";
 
 const QUICK_CMDS = [
   {
@@ -51,10 +50,6 @@ export default function SystemTab({
   setLogQ,
   logContent,
   openLog,
-  hooks,
-  hookName,
-  hookContent,
-  openHook,
   isBusy,
 }) {
   const [sysSub, setSysSub] = useState("console");
@@ -206,7 +201,7 @@ export default function SystemTab({
   const countLines = (text) => (text ? text.split("\n").length : 0);
 
   const triggerQuickAction = (kind) => {
-    if (kind === "health" || kind === "rotate" || kind === "clean-images" || kind === "clean-screen") {
+    if (kind === "health" || kind === "rotate" || kind === "clean-images") {
       setSysSub("console");
     }
     runQuickAction(kind);
@@ -222,7 +217,6 @@ export default function SystemTab({
           options={[
             { value: "console", label: "Konsol & Bakım" },
             { value: "logs", label: `Sistem Logları (${logs.length})` },
-            { value: "hooks", label: `Hook İnceleyici (${hooks.length})` },
             { value: "history", label: `Dosya Geçmişi (${fileHist.length})` },
           ]}
         />
@@ -468,15 +462,6 @@ export default function SystemTab({
             </div>
           </div>
         </div>
-      )}
-
-      {/* View 3: Unified Framed Split-Pane Hook Inspector */}
-      {sysSub === "hooks" && (
-        <SystemHooksSubTab
-          hooks={hooks} hookName={hookName} hookContent={hookContent} openHook={openHook}
-          copyText={copyText} copiedKey={copiedKey} countLines={countLines}
-          formatSize={formatSize} isBusy={isBusy} triggerQuickAction={triggerQuickAction}
-        />
       )}
     </div>
   );

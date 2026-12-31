@@ -28,8 +28,8 @@ use minus_agent::{
     list_strata_native_configs, load_instruction_files, needs_compaction_at,
     pipe_job_response, recommended_compaction_transcript_chars,
     rollback_strata_engine,
-    scan_strata_model_path, send_llama_chat_stream, start_agent_api, start_llama_server,
-    start_strata_server, stop_agent_api, stop_llama_server, stop_strata_server, trim_head_tail,
+    scan_strata_model_path, send_llama_chat_stream, start_llama_server,
+    start_strata_server, stop_llama_server, stop_strata_server, trim_head_tail,
     update_io_guard_config, AppState, GenerationRunStore,
     LiveMetrics, PrefixStablePrompt, ProgressGuard, ProgressVerdict, RepetitionGuard, ToolObservation, StreamJob, StreamJobInner,
     ThinkingStreamSplitter,
@@ -42,10 +42,11 @@ use minus_rag::{
 use minus_scheduler::tick_due_tasks;
 use minus_mcp_server::McpRegistryStore;
 use minus_core::{
-    find_available_port, find_blocking_pid_windows, now_ms, parse_ini_sections, port_open,
+    now_ms, parse_ini_sections, port_open,
     read_active_model_from_yaml, read_compaction_threshold_from_yaml,
     read_max_iterations_from_yaml, read_max_tokens_from_yaml, read_reasoning_effort_from_yaml,
-    safe_resolve_under, write_ini_sections, AppPaths, PidLock, ProcessSupervisor,
+    kill_process_tree, safe_resolve_under, render_ini_sections, write_atomic, AppPaths, Job, ModelConfig,
+    ProcessSupervisor,
 };
 use minus_memory::{
     add_memory_scoped, backup_memory_db, build_prompt_context,
@@ -99,6 +100,7 @@ pub(crate) fn actual_bind_lan() -> bool {
 
 mod agent_mcp_bridge;
 mod agent_schema;
+mod background;
 mod agent_tools_exec;
 mod mcp_call;
 mod shell_host;
@@ -122,6 +124,7 @@ mod models_cfg;
 mod sessions;
 mod sessions_ops;
 mod slots;
+mod startup;
 mod status;
 mod tools_cache_api;
 mod tools_dispatch;
@@ -141,7 +144,7 @@ use tools_fs::*;
 use tools_memory::*;
 use workspace_api::*;
 pub use lifecycle::shutdown_all_processes;
-use lifecycle::{hiz_child_slot, pid_lock_slot, supervisor_slot};
+pub use startup::{start_backend, StartError};
 use memory_api::*;
 use models::*;
 use models_cfg::*;
@@ -299,460 +302,6 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         "compaction": compact_stats
     }))
     .into_response()
-}
-
-pub fn try_start_backend_thread() -> Result<String, String> {
-    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
-    std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .max_blocking_threads(24)
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(Err(format!("Tokio runtime başlatılamadı: {e}")));
-                return;
-            }
-        };
-        rt.block_on(async move {
-            let paths = AppPaths::from_env();
-            let http = match Client::builder()
-                .pool_max_idle_per_host(8)
-                .connect_timeout(Duration::from_secs(10))
-                .read_timeout(Duration::from_secs(300))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("HTTP istemcisi oluşturulamadı: {e}")));
-                    return;
-                }
-            };
-
-            let supervisor = ProcessSupervisor::new();
-            if let Ok(mut skg) = crate::v4::system::global_self_kill_guard().lock() {
-                for port in [paths.llama_port, paths.strata_port] {
-                    if port_open(port)
-                        && let Some(pid) = minus_core::find_blocking_pid_windows(port)
-                    {
-                        skg.protect_pid(pid);
-                    }
-                }
-            }
-            {
-                let mut slot = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
-                *slot = Some(supervisor.clone());
-            }
-            match PidLock::acquire(&paths.logs_dir.join("minus.pid")) {
-                Ok(lock) => {
-                    let mut pl = pid_lock_slot().lock().unwrap_or_else(|e| e.into_inner());
-                    *pl = Some(lock);
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(format!(
-                        "PID kilidi alınamadı (başka bir Minus örneği çalışıyor olabilir): {e}"
-                    )));
-                    return;
-                }
-            }
-
-            if paths.arac_index_db.exists() {
-                let _ = with_db_write(&paths.arac_index_db, |c| {
-                    let _ = c.execute("DELETE FROM araclar WHERE ns = 'ekran'", []);
-                    for (ad, baslik, aciklama) in [
-                        ("analyze_project", "Project Analysis", "Scans the workspace to detect tech stack, manifests, and file distribution."),
-                        ("ast_search", "AST Code Search", "Performs structural AST code search via ast-grep.exe (pattern, lang, path)."),
-                        ("create_skill", "Create Skill", "Creates or updates a versioned SKILL.md skill under data/beceriler."),
-                        ("desktop_control", "Desktop Control", "Controls Windows applications and UI elements via Terminator Rust MCP."),
-                        ("browser_control", "Live Browser Control", "Controls the side 60 FPS live WebView2 browser using numbered refs."),
-                    ] {
-                        let _ = c.execute(
-                            "INSERT OR IGNORE INTO araclar (ns, ad, baslik, aciklama, kategori) VALUES ('core', ?1, ?2, ?3, 'core')",
-                            rusqlite::params![ad, baslik, aciklama],
-                        );
-                    }
-                    Ok(())
-                });
-            }
-
-            let state = Arc::new(AppState {
-                paths: paths.clone(),
-                http,
-                metrics_lock: Mutex::new(()),
-                supervisor,
-                agent_proc: Mutex::new(None),
-                llama_proc: Mutex::new(None),
-                active_streams: Mutex::new(HashMap::new()),
-                live_metrics: Mutex::new(LiveMetrics::default()),
-            });
-
-            // docker-agent.exe (18090) artık varsayılan olarak otomatik başlatılmıyor; yalnızca JARVIS_WEB_AUTO_AGENT=1 ise açılır.
-            if env::var("JARVIS_WEB_AUTO_AGENT").unwrap_or_default() == "1" {
-                let st = state.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(250));
-                    let _ = start_agent_api(&st);
-                });
-            }
-
-            let hiz_paths = state.paths.clone();
-
-            // Yerel GGUF embedding sunucusu varsayılan olarak kapalıdır (CPU/RAM tasarrufu);
-            // yalnızca JARVIS_AUTO_EMBED=1 ile veya arayüzden manuel başlatıldığında açılır.
-            if env::var("JARVIS_AUTO_EMBED").unwrap_or_default() == "1" {
-                let st_emb = state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        start_embedding_server(&st_emb.paths, &st_emb.supervisor)
-                    })
-                    .await;
-                });
-            }
-
-            if env::var("JARVIS_WEB_NO_AUTO_LLAMA").unwrap_or_default() != "1" {
-                let st_auto = state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let (active_model, _, _) =
-                        read_active_model_from_yaml(&st_auto.paths.qwen_yaml);
-                    let active_low = active_model.to_ascii_lowercase();
-                    let yaml_raw = fs::read_to_string(&st_auto.paths.qwen_yaml).unwrap_or_default();
-                    let mut yaml_provider = String::new();
-                    {
-                        let mut in_models = false;
-                        let mut in_active = false;
-                        for line in yaml_raw.lines() {
-                            let trim = line.trim();
-                            if trim.is_empty() || trim.starts_with('#') {
-                                continue;
-                            }
-                            if !line.starts_with(' ') && !line.starts_with('\t') {
-                                in_models = trim.starts_with("models:");
-                                in_active = false;
-                                continue;
-                            }
-                            if !in_models {
-                                continue;
-                            }
-                            let indent = line.len() - line.trim_start().len();
-                            if indent == 2 && trim.ends_with(':') {
-                                let key = trim.trim_end_matches(':').trim().trim_matches('"').trim_matches('\'');
-                                in_active = key.eq_ignore_ascii_case(&active_model);
-                                continue;
-                            }
-                            if in_active && trim.starts_with("provider:") {
-                                yaml_provider = trim["provider:".len()..]
-                                    .trim()
-                                    .trim_matches('"')
-                                    .trim_matches('\'')
-                                    .to_ascii_lowercase();
-                                break;
-                            }
-                        }
-                    }
-                    let ini_raw = fs::read_to_string(&st_auto.paths.modeller_ini).unwrap_or_default();
-                    let ini_sections = parse_ini_sections(&ini_raw);
-                    let active_ini_model_path = ini_sections
-                        .iter()
-                        .find(|(sec, _)| sec.eq_ignore_ascii_case(&active_model))
-                        .and_then(|(_, kv)| kv.get("model"))
-                        .map(|s| s.to_ascii_lowercase().replace('/', "\\"))
-                        .unwrap_or_default();
-                    let ini_points_to_strata_dir = active_ini_model_path.contains("\\hub\\models\\")
-                        || active_ini_model_path.starts_with("http://127.0.0.1:18500")
-                        || active_ini_model_path.starts_with("http://127.0.0.1:47831");
-                    let is_llama_ini = !ini_points_to_strata_dir
-                        && ini_sections.iter().any(|(sec, _)| {
-                            sec != "*"
-                                && !sec.eq_ignore_ascii_case("strata")
-                                && !sec.eq_ignore_ascii_case("global")
-                                && sec.eq_ignore_ascii_case(&active_model)
-                        });
-                    let is_strata_model = yaml_provider == "strata"
-                        || ini_points_to_strata_dir
-                        || (!is_llama_ini
-                            && (active_low.contains("strata")
-                                || active_low.contains("gsq-rco")
-                                || active_low.contains("abliterated")
-                                || active_low.is_empty()));
-
-                    let log_dir = st_auto.paths.logs_dir.clone();
-                    let _ = fs::create_dir_all(&log_dir);
-                    let log_file = log_dir.join("strata-headless.log");
-                    let append_log = |msg: &str| {
-                        use std::io::Write;
-                        if let Ok(mut f) = fs::File::options().create(true).append(true).open(&log_file) {
-                            let _ = writeln!(f, "{}", msg);
-                        }
-                    };
-                    append_log(&format!(
-                        "[auto-start] active_model='{}' yaml_provider='{}' ini_strata_dir={} is_llama_ini={} is_strata_model={}",
-                        active_model, yaml_provider, ini_points_to_strata_dir, is_llama_ini, is_strata_model
-                    ));
-
-                    if is_strata_model {
-                        let s = st_auto.clone();
-                        let log_file_bg = log_file.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            use std::io::Write;
-                            let write_log = |msg: &str| {
-                                if let Ok(mut f) = fs::File::options()
-                                    .create(true)
-                                    .append(true)
-                                    .open(&log_file_bg)
-                                {
-                                    let _ = writeln!(f, "{}", msg);
-                                }
-                            };
-
-                            if port_open(s.paths.strata_port) {
-                                write_log(&format!(
-                                    "[strata] port {} acik, dogrudan baglaniliyor.",
-                                    s.paths.strata_port
-                                ));
-                            } else {
-                                write_log(&format!(
-                                    "[strata] port {} kapali; headless baslatma devre disi. Strata acildiginda dogrudan baglanilacak.",
-                                    s.paths.strata_port
-                                ));
-                            }
-                        })
-                        .await;
-                    } else {
-                        let _ = tokio::task::spawn_blocking({
-                            let s = st_auto.clone();
-                            move || start_llama_server(&s)
-                        })
-                        .await;
-                        if port_open(st_auto.paths.llama_port) && !active_model.is_empty() {
-                            let _ = st_auto
-                                .http
-                                .post(format!("{}/models/load", st_auto.paths.llama_base()))
-                                .json(&json!({ "model": active_model }))
-                                .timeout(Duration::from_secs(180))
-                                .send()
-                                .await;
-                        }
-                    }
-                });
-            }
-
-            // İlk açılışta biten Kaggle GPU işlerini başlatıldığı sohbette modele tek seferlik bildir
-            spawn_kaggle_startup_notifier(state.clone());
-
-            // Arka plan cron + otomatik disk/WAL/log/temp bakım döngüsü
-            {
-                let cron_paths = state.paths.clone();
-                let cron_data_dir = state.paths.data_dir.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                    let init_paths = cron_paths.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::v4::system::run_auto_maintenance(&init_paths)
-                    })
-                    .await;
-
-                    let mut interval = tokio::time::interval(Duration::from_secs(60));
-                    let mut tick_count: u64 = 0;
-                    interval.tick().await;
-                    loop {
-                        interval.tick().await;
-                        let adm = crate::v4::engine::global_admission().clone();
-                        if adm.should_preempt_low() {
-                            continue;
-                        }
-                        tick_count += 1;
-                        let _permit = adm.acquire_low().await;
-                        let dir = cron_data_dir.clone();
-                        let m_paths = cron_paths.clone();
-                        let run_maint = tick_count.is_multiple_of(360);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if run_maint {
-                                let _ = crate::v4::system::run_auto_maintenance(&m_paths);
-                            }
-                            tick_due_tasks(&dir, |task| {
-                                let payload = serde_json::from_str::<Value>(&task.payload_json)
-                                    .unwrap_or_else(|_| json!({}));
-                                match task.action_kind.as_str() {
-                                    "rag_sync" => {
-                                        let root = payload
-                                            .get("root")
-                                            .or_else(|| payload.get("prompt"))
-                                            .and_then(|r| r.as_str())
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(String::from)
-                                            .unwrap_or_else(|| {
-                                                dir.join("notlar").to_string_lossy().to_string()
-                                            });
-                                        if is_protected_windows_path(Path::new(&root)) {
-                                            return Err("Güvenlik engeli: korumalı dizinde cron rag_sync çalıştırılamaz.".into());
-                                        }
-                                        let rag = RagStore::new(&dir);
-                                        let res = rag.sync_folder(&PathBuf::from(root))?;
-                                        Ok(res.to_string())
-                                    }
-                                    "prompt" => {
-                                        let prompt = payload
-                                            .get("prompt")
-                                            .and_then(|v| v.as_str())
-                                            .map(str::trim)
-                                            .unwrap_or("");
-                                        if prompt.is_empty() {
-                                            return Err("Prompt içeriği boş.".to_string());
-                                        }
-                                        let qstore = minus_agent::GenerationRunStore::new(&dir);
-                                        let qid = qstore.enqueue_prompt("default", prompt)?;
-                                        Ok(format!("Kuyruğa eklendi (#{qid}): {prompt}"))
-                                    }
-                                    "health" => {
-                                        let dbs = [
-                                            ("session.db", m_paths.session_db.clone()),
-                                            ("memory.db", m_paths.memory_db.clone()),
-                                            ("rag.db", dir.join("veri").join("rag.db")),
-                                            (
-                                                "scheduled_tasks.db",
-                                                dir.join("veri").join("scheduled_tasks.db"),
-                                            ),
-                                        ];
-                                        let mut report = serde_json::Map::new();
-                                        for (label, p) in dbs {
-                                            let sz = std::fs::metadata(&p)
-                                                .map(|m| m.len())
-                                                .unwrap_or(0);
-                                            report.insert(
-                                                label.to_string(),
-                                                json!({ "exists": p.exists(), "bytes": sz }),
-                                            );
-                                        }
-                                        Ok(json!({ "ok": true, "dbs": report }).to_string())
-                                    }
-                                    other => {
-                                        Ok(format!("Tetiklendi: {} ({other})", task.name))
-                                    }
-                                }
-                            });
-                        })
-                        .await;
-                    }
-                });
-            }
-
-            let app = build_api_router(state);
-
-            let chosen_port = find_available_port(hiz_paths.web_port, 50).unwrap_or(0);
-            if chosen_port != hiz_paths.web_port {
-                let blocker = find_blocking_pid_windows(hiz_paths.web_port);
-                eprintln!(
-                    "[minus] tercih edilen port {} dolu (engelleyen PID: {:?}), yedek port {} kullaniliyor.",
-                    hiz_paths.web_port, blocker, chosen_port
-                );
-            }
-            let want_bind_lan = crate::v4::auth_mw::global_auth_config()
-                .read()
-                .map(|g| g.bind_lan)
-                .unwrap_or(false);
-            let bind_host = if want_bind_lan { "0.0.0.0" } else { "127.0.0.1" };
-            let bind_addr = format!("{bind_host}:{chosen_port}");
-            let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-                Ok(l) => l,
-                Err(_) => match tokio::net::TcpListener::bind(format!("{bind_host}:0"))
-                    .await
-                    .or_else(|_| {
-                        std::net::TcpListener::bind("127.0.0.1:0").and_then(|s| {
-                            s.set_nonblocking(true)?;
-                            tokio::net::TcpListener::from_std(s)
-                        })
-                    }) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        let _ = tx.send(Err(format!("Yerel port bağlanamadı: {e}")));
-                        return;
-                    }
-                },
-            };
-            let local_addr = match listener.local_addr() {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("Dinlenen port okunamadı: {e}")));
-                    return;
-                }
-            };
-            let port = local_addr.port();
-            record_actual_server_bind(port, local_addr.ip().is_unspecified());
-            if env::var("JARVIS_AUTO_HIZ").unwrap_or_default() == "1" {
-                let p_clone = hiz_paths.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if lifecycle::is_shutdown_requested() {
-                        return;
-                    }
-                    let hiz_exe = p_clone.root.join("qwen4-hiz-rust.exe");
-                    if hiz_exe.exists() {
-                        let log_file = p_clone.logs_dir.join("strata-server.log");
-                        let target_port = if port_open(p_clone.strata_port) {
-                            p_clone.strata_port
-                        } else {
-                            port
-                        };
-                        let parent_pid = std::process::id().to_string();
-                        let mut cmd = Command::new(&hiz_exe);
-                        cmd.args([
-                            "--port",
-                            &target_port.to_string(),
-                            "--parent-pid",
-                            &parent_pid,
-                            &log_file.to_string_lossy(),
-                        ])
-                        .current_dir(&p_clone.root);
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            cmd.creation_flags(0x0800_0000);
-                        }
-                        if let Ok(mut child) = cmd.spawn() {
-                            if lifecycle::is_shutdown_requested() {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return;
-                            }
-                            let mut pending = Some(child);
-                            {
-                                let guard = supervisor_slot().lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(sup) = guard.as_ref()
-                                    && let Some(c) = pending.take()
-                                {
-                                    sup.register_child("qwen4-hiz-rust", c, true);
-                                }
-                            }
-                            if let Some(mut c) = pending {
-                                if lifecycle::is_shutdown_requested() {
-                                    let _ = c.kill();
-                                    let _ = c.wait();
-                                    return;
-                                }
-                                let mut guard = hiz_child_slot().lock().unwrap_or_else(|e| e.into_inner());
-                                *guard = Some(c);
-                            }
-                        }
-                    }
-                });
-            }
-            let _ = tx.send(Ok(format!("http://127.0.0.1:{port}/")));
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(lifecycle::wait_for_shutdown())
-            .await;
-            shutdown_all_processes();
-        });
-    });
-    rx.recv()
-        .map_err(|e| format!("Arka uç başlatma kanalı beklenmedik şekilde kapandı: {e}"))?
 }
 
 #[cfg(test)]

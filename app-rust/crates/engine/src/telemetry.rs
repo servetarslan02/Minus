@@ -168,7 +168,7 @@ impl ProfileStatsStore {
                     tool_calls INTEGER NOT NULL DEFAULT 0,
                     tool_healed INTEGER NOT NULL DEFAULT 0,
                     tool_errors INTEGER NOT NULL DEFAULT 0,
-                    client TEXT NOT NULL DEFAULT 'jarvis-ui'
+                    client TEXT NOT NULL DEFAULT 'minus-ui'
                 );
                 CREATE INDEX IF NOT EXISTS idx_turn_stats_ts ON turn_stats(ts_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_turn_stats_model ON turn_stats(model);",

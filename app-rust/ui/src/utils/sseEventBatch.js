@@ -94,6 +94,8 @@ export function createApplyEventBatch({
         const st = isReattach ? startTs : Date.now();
         turnMeta.startTs = st;
         nextTokenMeta = "";
+      } else if (t === "engine_restarting") {
+        nextTokenMeta = "Model motoru yeniden başlatılıyor…";
       } else if (t === "mcp_init_started") {
         nextTokenMeta = "Araçlar yükleniyor…";
       } else if (t === "stream_stopped") {

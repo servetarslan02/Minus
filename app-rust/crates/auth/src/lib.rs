@@ -433,7 +433,6 @@ pub fn start_cloudflare_tunnel(
 
     match cmd.spawn() {
         Ok(mut child) => {
-            let _ = minus_core::assign_child_to_global_job(&child);
             let stderr = child.stderr.take();
             let pid = supervisor.register_child("cloudflared", child, true);
             let mut found_url: Option<String> = None;

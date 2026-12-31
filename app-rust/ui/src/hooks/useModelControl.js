@@ -3,7 +3,6 @@ import { api } from "../api.js";
 export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels, refreshStatus, toast }) {
   const quickSvc = async (type, action) => {
     const map = {
-      agent: "/api/agent/control",
       llama: "/api/models/server",
       strata: "/api/strata/server",
     };
@@ -35,7 +34,6 @@ export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels
           mmproj: m.ini_config?.mmproj || m.suggested_mmproj || "",
           strata_config_path: m.strata_config?.config_path || "",
           activate: true,
-          restart_agent: true,
         }),
       });
       if (r?.load_error) {

@@ -124,9 +124,9 @@ def bos_ad(hedef, dosya):
 
 
 def sira_kilidi(tur):
-    """Ayni turden isler ayni Kaggle defterini (jarvis-<tur>) kullanir; ust uste binmesinler diye sirayla calisir.
+    """Ayni turden isler ayni Kaggle defterini (minus-<tur>) kullanir; ust uste binmesinler diye sirayla calisir.
     Kilit surec bitince (cokse bile) isletim sistemince birakilir."""
-    f = open(os.path.join(tempfile.gettempdir(), f"jarvis-kaggle-{tur}.kilit"), "a+")
+    f = open(os.path.join(tempfile.gettempdir(), f"minus-kaggle-{tur}.kilit"), "a+")
     try:
         import msvcrt
         kilitle = lambda: msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
@@ -171,8 +171,8 @@ def _siparis_coz(s):
 
 
 def veri_seti_yukle(kul, tur, siparis):
-    """Siparisteki base64 alanlari dosyaya yazar, ozel veri setine (jarvis-girdi-<tur>) yeni surum olarak yukler."""
-    slug = f"jarvis-girdi-{tur}"
+    """Siparisteki base64 alanlari dosyaya yazar, ozel veri setine (minus-girdi-<tur>) yeni surum olarak yukler."""
+    slug = f"minus-girdi-{tur}"
     d = tempfile.mkdtemp(prefix="kg-girdi-")
     damga = time.strftime("%Y%m%d%H%M%S")
     for n, i in enumerate(siparis["istekler"]):
@@ -201,7 +201,7 @@ def veri_seti_yukle(kul, tur, siparis):
 def gonder_bekle(tur, siparis, hedef):
     kilit = sira_kilidi(tur)  # noqa: F841 (surec boyunca acik kalmali)
     kul = kullanici()
-    kimlik = f"{kul}/jarvis-{tur}"
+    kimlik = f"{kul}/minus-{tur}"
     is_dizin = tempfile.mkdtemp(prefix="kg-")
     with open(os.path.join(KLASOR, "sablonlar", TURLER[tur]["sablon"]), encoding="utf-8") as sf:
         sablon = sf.read()
@@ -215,7 +215,7 @@ def gonder_bekle(tur, siparis, hedef):
     with open(os.path.join(is_dizin, "is.py"), "w", encoding="utf-8") as kf:
         kf.write(kod)
     with open(os.path.join(is_dizin, "kernel-metadata.json"), "w", encoding="utf-8") as kmf:
-        json.dump({"id": kimlik, "title": f"jarvis-{tur}", "code_file": "is.py", "language": "python",
+        json.dump({"id": kimlik, "title": f"minus-{tur}", "code_file": "is.py", "language": "python",
                    "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
                    "machine_shape": "NvidiaTeslaT4", "dataset_sources": veri, "competition_sources": [], "kernel_sources": []}, kmf)
     t_sira = time.time()
@@ -244,7 +244,7 @@ def kayit_sil(tur):
 
 
 def bekle_indir(kimlik, tur, hedef):
-    """Kaggle isi bitene kadar bekler, ciktiyi hedefe indirir. Jarvis yeniden baslayip bekleyen surec olunce
+    """Kaggle isi bitene kadar bekler, ciktiyi hedefe indirir. Minus yeniden baslayip bekleyen surec olunce
     `devam` ayni isi yeniden gondermeden buradan surdurur (Kaggle'daki is calismaya devam eder)."""
     t0 = time.time()
     time.sleep(30)
@@ -310,7 +310,7 @@ def bekle_indir(kimlik, tur, hedef):
                 shutil.copy(kaynak_yol, hedef_yol)
                 adlar.append(ad)
                 print("indi:", os.path.join(hedef, ad))
-            f.write(f"- {', '.join(adlar)} (Jarvis uretimi, Kaggle) - tarif: {r.get('tarif', '')} - "
+            f.write(f"- {', '.join(adlar)} (Minus uretimi, Kaggle) - tarif: {r.get('tarif', '')} - "
                     f"model lisansi: {TURLER[tur]['lisans']} - uretildi {date.today()}\n")
     shutil.rmtree(cikis, ignore_errors=True)
     kayit_sil(tur)  # dosyalar hedefte; yarida kalirsa `devam` yeniden indirebilsin
@@ -324,7 +324,7 @@ _eleven_tukenen = set()
 def _ortam_degeri(ad):
     if os.environ.get(ad):
         return os.environ[ad]
-    try:  # Jarvis anahtar eklenmeden once acildiysa ortaminda yoktur
+    try:  # Minus anahtar eklenmeden once acildiysa ortaminda yoktur
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
             return winreg.QueryValueEx(k, ad)[0]
@@ -407,7 +407,7 @@ def kaynak_yaz(hedef, adlar, tarif, lisans=ELEVEN_LISANS):
     with open(os.path.join(hedef, "KAYNAKLAR.md"), "a", encoding="utf-8") as f:
         if yeni:
             f.write("# Kaynaklar ve lisanslar\n\n")
-        f.write(f"- {', '.join(adlar)} (Jarvis uretimi, ElevenLabs) - tarif: {tarif} - lisans: {lisans} - uretildi {date.today()}\n")
+        f.write(f"- {', '.join(adlar)} (Minus uretimi, ElevenLabs) - tarif: {tarif} - lisans: {lisans} - uretildi {date.today()}\n")
 
 
 def eleven_ses(ad, tarif, sure, adet, hedef, dongu=False):
@@ -565,7 +565,7 @@ def main():
         if not hedef:
             hata(f"bekleyen {a[1]} isi kaydi yok (cikti zaten indi ya da is hic gonderilmedi); --hedef ile zorla")
         kilit = sira_kilidi(a[1])  # noqa: F841
-        bekle_indir(kayit.get("kimlik") or f"{kullanici()}/jarvis-{a[1]}", a[1], hedef)
+        bekle_indir(kayit.get("kimlik") or f"{kullanici()}/minus-{a[1]}", a[1], hedef)
         return
     hedef = secenek(a, "--hedef") or hata("--hedef DIZIN gerekli")
     ad = dogrula_ad(secenek(a, "--ad") or hata("--ad gerekli (dosya adi on eki, ascii)"))

@@ -321,7 +321,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
                 .filter(|u| matches!(u.scheme(), "http" | "https"))
                 .map(|u| u.origin().ascii_serialization());
             let js = r#"(() => {
-              const id = '__jarvis-reader-overlay';
+              const id = '__minus-reader-overlay';
               const ex = document.getElementById(id);
               if (ex) { ex.remove(); return; }
               const txt = (document.querySelector('article, main')?.innerText || document.body?.innerText || '').trim();

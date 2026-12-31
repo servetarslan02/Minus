@@ -1,10 +1,10 @@
 pub mod runtime;
 pub use runtime::{
-    pipe_job_response, start_agent_api, start_llama_server, stop_agent_api, stop_llama_server,
+    pipe_job_response, start_llama_server, stop_llama_server,
 };
 pub mod io_guard;
 pub use io_guard::{
-    ensure_io_guard_for_state, ensure_io_guard_started, get_io_guard_status,
+    ensure_io_guard_for_state, get_io_guard_status,
     update_io_guard_config, IoGuardConfig, IoGuardTelemetry,
 };
 pub mod strata_mgr;
@@ -40,7 +40,6 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    process::Child,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -91,8 +90,6 @@ pub struct AppState {
     pub http: Client,
     pub metrics_lock: Mutex<()>,
     pub supervisor: Arc<ProcessSupervisor>,
-    pub agent_proc: Mutex<Option<Child>>,
-    pub llama_proc: Mutex<Option<Child>>,
     pub active_streams: Mutex<HashMap<String, Arc<StreamJob>>>,
     pub live_metrics: Mutex<LiveMetrics>,
 }

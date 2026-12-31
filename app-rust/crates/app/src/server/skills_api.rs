@@ -162,8 +162,6 @@ mod skills_api_live_e2e_tests {
             http: Client::new(),
             metrics_lock: Mutex::new(()),
             supervisor: ProcessSupervisor::new(),
-            agent_proc: Mutex::new(None),
-            llama_proc: Mutex::new(None),
             active_streams: Mutex::new(HashMap::new()),
             live_metrics: Mutex::new(LiveMetrics::default()),
         });

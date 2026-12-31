@@ -64,7 +64,7 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
         }
     };
 
-    // Yazma kapısı altında WAL checkpoint + atomik geçici dosyaya VACUUM INTO + sync_all + atomic_replace_file
+    // Yazma kapısı altında WAL checkpoint + atomik geçici dosyaya VACUUM INTO + diske indirme + yerine geçirme
     let vacuum_res = with_db_write(db_path, |conn| {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         let dest_sql = tmp_dest.to_string_lossy().replace('\'', "''");
@@ -72,8 +72,7 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
         Ok(())
     });
     if vacuum_res.is_ok() && tmp_dest.exists() {
-        let replace_res = crate::sync_file_path(&tmp_dest)
-            .and_then(|()| crate::atomic_replace_file(&tmp_dest, &dest));
+        let replace_res = minus_core::persist_file(&tmp_dest, &dest);
         if replace_res.is_ok() {
             prune_buckets();
             return Ok(dest.to_string_lossy().to_string());
@@ -95,8 +94,7 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
         }
         fs::copy(db_path, &tmp_fallback)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        crate::sync_file_path(&tmp_fallback)
-            .and_then(|()| crate::atomic_replace_file(&tmp_fallback, &fallback))
+        minus_core::persist_file(&tmp_fallback, &fallback)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         Ok(())
     });
@@ -475,8 +473,7 @@ pub fn retention_clean_sessions_excluding(
         })
         .is_ok()
             && tmp_backup.exists()
-            && crate::sync_file_path(&tmp_backup)
-                .and_then(|()| crate::atomic_replace_file(&tmp_backup, &backup_path))
+            && minus_core::persist_file(&tmp_backup, &backup_path)
                 .is_ok();
 
         if !vac_ok {
@@ -491,8 +488,7 @@ pub fn retention_clean_sessions_excluding(
                 }
                 fs::copy(session_db, &tmp_backup)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                crate::sync_file_path(&tmp_backup)
-                    .and_then(|()| crate::atomic_replace_file(&tmp_backup, &backup_path))
+                minus_core::persist_file(&tmp_backup, &backup_path)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
                 Ok(())
             });
@@ -977,7 +973,7 @@ mod tests {
 
     #[test]
     fn p1_maintenance_single_bucket_prune_min_age_and_fail_closed_retention() {
-        let dir = std::env::temp_dir().join(format!("jarvis_maint_p1_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("minus_maint_p1_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

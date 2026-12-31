@@ -81,7 +81,7 @@ fn http_health_ready(port: u16) -> bool {
 }
 
 fn verify_spawned_server(
-    mut child: Child,
+    child: Child,
     supervisor_name: &str,
     label: &str,
     port: u16,
@@ -89,12 +89,11 @@ fn verify_spawned_server(
     wait_ms: u64,
     supervisor: &Arc<ProcessSupervisor>,
 ) -> Value {
-    let _ = minus_core::assign_child_to_global_job(&child);
+    let pid = supervisor.register_child(supervisor_name, child, true);
     let deadline = Instant::now() + Duration::from_millis(wait_ms.max(8000));
     loop {
         minus_core::invalidate_port_cache(port);
         if http_health_ready(port) {
-            let pid = supervisor.register_child(supervisor_name, child, true);
             return json!({
                 "ok": true,
                 "started": true,
@@ -103,39 +102,24 @@ fn verify_spawned_server(
                 "port": port
             });
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let tail = read_log_tail(stderr_log, 400);
-                let detail = if tail.is_empty() {
-                    format!("süreç hemen kapandı (çıkış kodu {:?})", status.code())
-                } else {
-                    format!("çıkış kodu {:?}: {}", status.code(), tail)
-                };
-                return json!({
-                    "ok": false,
-                    "started": false,
-                    "port_ready": false,
-                    "exit_code": status.code(),
-                    "port": port,
-                    "error": format!("{label} başlatılamadı ({detail})")
-                });
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return json!({
-                    "ok": false,
-                    "started": false,
-                    "port_ready": false,
-                    "port": port,
-                    "error": format!("{label} durum kontrolü hatası: {e}")
-                });
-            }
+        if let Some(status) = supervisor.exit_status(supervisor_name) {
+            let tail = read_log_tail(stderr_log, 400);
+            let detail = if tail.is_empty() {
+                format!("süreç hemen kapandı ({status})")
+            } else {
+                format!("{status}: {tail}")
+            };
+            return json!({
+                "ok": false,
+                "started": false,
+                "port_ready": false,
+                "exit_code": status.code(),
+                "port": port,
+                "error": format!("{label} başlatılamadı ({detail})")
+            });
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            supervisor.stop_child(supervisor_name);
             let tail = read_log_tail(stderr_log, 400);
             let detail = if tail.is_empty() {
                 "sağlık kontrolü zaman aşımına uğradı".to_string()

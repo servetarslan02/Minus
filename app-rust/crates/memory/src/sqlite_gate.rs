@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn parallel_writes_via_gate_zero_busy_errors() {
         let tmp = std::env::temp_dir().join(format!(
-            "jarvis_sqlite_gate_test_{}.db",
+            "minus_sqlite_gate_test_{}.db",
             std::process::id()
         ));
         let _ = fs::remove_file(&tmp);
@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn wal_ready_recovers_after_delete_and_rollback_restore() {
         let tmp = std::env::temp_dir().join(format!(
-            "jarvis_sqlite_wal_stale_{}.db",
+            "minus_sqlite_wal_stale_{}.db",
             std::process::id()
         ));
         let _ = fs::remove_file(&tmp);
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn with_db_write_immediate_handles_contention_and_caches_stay_bounded() {
         let dir = std::env::temp_dir().join(format!(
-            "jarvis_gate_bound_{}",
+            "minus_gate_bound_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

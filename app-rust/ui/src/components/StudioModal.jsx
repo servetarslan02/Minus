@@ -47,11 +47,10 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     todosData, newTodoText, setNewTodoText,
     psCmd, setPsCmd, psOut,
     logs, logName, logQ, setLogQ, logContent,
-    hooks, hookName, hookContent,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
     loadMemory, addMemory, delMemory, bulkDeleteMems, backupMemory, pruneMemory,
     loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
-    loadLogs, openLog, loadHooks, openHook, runPs, runQuickAction,
+    loadLogs, openLog, runPs, runQuickAction,
   } = kn;
   const loadedTabsRef = useRef(new Set());
   const lastToolsFilterRef = useRef("|");
@@ -72,7 +71,6 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
       loadTodos();
     } else if (name === "system") {
       loadLogs();
-      loadHooks();
     }
   });
   const refreshStatusNow = useEffectEvent(() => onRefreshStatus?.());
@@ -128,8 +126,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
   };
 
   const activeTabMeta = ALL_TABS.find((t) => t.id === tab);
-  const agentUp = status?.services?.agent_api?.running;
-  const llamaUp = status?.services?.llama_server?.running;
+  const llamaUp = status?.services?.llama?.running;
   const strataUp = status?.services?.strata?.running;
 
   return (
@@ -235,8 +232,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
           {/* Live Service Status Footer */}
           <div className="px-4 py-3 border-t border-[var(--border-subtle)] space-y-1.5 text-[11.5px] shrink-0">
             {[
-              { label: "Ajan", up: agentUp },
-              { label: "Model", up: llamaUp },
+              { label: "llama-server", up: llamaUp },
               { label: "Strata", up: strataUp },
             ].map((svc) => (
               <div key={svc.label} className="flex items-center justify-between text-[var(--text-secondary)]">
@@ -299,7 +295,6 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                         loadTodos();
                       } else if (tab === "system") {
                         loadLogs(true);
-                        loadHooks(true);
                       }
                       onRefreshStatus?.();
                     }}
@@ -469,10 +464,6 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       setLogQ={setLogQ}
                       logContent={logContent}
                       openLog={openLog}
-                      hooks={hooks}
-                      hookName={hookName}
-                      hookContent={hookContent}
-                      openHook={openHook}
                       isBusy={isBusy}
                     />
                   )}

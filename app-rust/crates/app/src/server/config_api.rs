@@ -1,41 +1,5 @@
 use super::*;
-use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 static MCPS_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn atomic_write_bytes(target: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
-    }
-    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let tmp = target.with_file_name(format!("{name}.tmp.{pid}.{seq}"));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
-}
-
 pub(super) fn mcps_json_path(state: &AppState) -> PathBuf {
     state.paths.data_dir.join("mcps.json")
 }
@@ -101,10 +65,6 @@ pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
 }
 
 pub(super) fn save_mcps_unlocked(state: &AppState, items: &[Value]) -> Result<(), String> {
-    let p = mcps_json_path(state);
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let clean: Vec<Value> = items
         .iter()
         .filter(|it| it.get("source").and_then(|s| s.as_str()) != Some("registry_db"))
@@ -118,7 +78,7 @@ pub(super) fn save_mcps_unlocked(state: &AppState, items: &[Value]) -> Result<()
         })
         .collect();
     let s = serde_json::to_string_pretty(&Value::Array(clean)).map_err(|e| e.to_string())?;
-    atomic_write_bytes(&p, s.as_bytes())
+    write_atomic(&mcps_json_path(state), s.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub(super) async fn api_mcps_list(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -240,22 +200,12 @@ pub(super) async fn api_mcps_add(
     let pool_closed = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset)))
         .await
         .unwrap_or(0);
-    let mut restarted = false;
-    if body.get("restart_agent").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let st1 = state.clone();
-        let _ = tokio::task::spawn_blocking(move || stop_agent_api(&st1)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let st2 = state.clone();
-        let _ = tokio::task::spawn_blocking(move || start_agent_api(&st2)).await;
-        restarted = true;
-    }
     let merged = load_mcps(&state);
     Json(json!({
         "ok": true,
         "mcp": entry,
         "mcps": merged,
-        "pool_closed": pool_closed,
-        "agent_restarted": restarted
+        "pool_closed": pool_closed
     }))
     .into_response()
 }
@@ -320,180 +270,42 @@ pub(super) async fn api_mcps_delete(
     Json(json!({ "ok": true, "deleted": name, "mcps": items })).into_response()
 }
 
-pub(super) async fn api_agent_control(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("start");
-    match action {
-        "start" => {
-            let st = state.clone();
-            let res = tokio::task::spawn_blocking(move || start_agent_api(&st))
-                .await
-                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-            Json(res)
-        }
-        "stop" => {
-            let st = state.clone();
-            let res = tokio::task::spawn_blocking(move || stop_agent_api(&st))
-                .await
-                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-            Json(res)
-        }
-        "restart" => {
-            let st1 = state.clone();
-            let _ = tokio::task::spawn_blocking(move || stop_agent_api(&st1)).await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let st2 = state.clone();
-            let res = tokio::task::spawn_blocking(move || start_agent_api(&st2))
-                .await
-                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-            Json(res)
-        }
-        "health_check" => {
-            let p = &state.paths;
-            let (active_model, agent_name, ctx) = read_active_model_from_yaml(&p.qwen_yaml);
-            let lines = [
-                "=== Minus Sağlık Kontrolü ===".to_string(),
-                format!("Kök: {}", p.root.display()),
-                format!("Aktif Model: {} (ajan: {}, ctx: {})", active_model, agent_name, ctx),
-                format!("Strata ({}): {}", p.strata_port, if port_open(p.strata_port) { "AÇIK" } else { "KAPALI" }),
-                format!("llama-server ({}): {}", p.llama_port, if port_open(p.llama_port) { "AÇIK" } else { "KAPALI" }),
-                format!("docker-agent ({}): {}", p.agent_api_port, if port_open(p.agent_api_port) { "AÇIK" } else { "KAPALI (yerleşik Rust kullanılıyor)" }),
-                format!("session_db: {} ({})", p.session_db.exists(), p.session_db.display()),
-                format!("memory_db: {} ({})", p.memory_db.exists(), p.memory_db.display()),
-                format!("arac_index_db: {} ({})", p.arac_index_db.exists(), p.arac_index_db.display()),
-                format!("modeller_ini: {}", p.modeller_ini.exists()),
-                format!("kurallar_md: {}", p.kurallar_md.exists()),
-                format!("skills_dir: {}", p.skills_dir.is_dir()),
-                format!("notes_dir: {}", p.notes_dir.is_dir()),
-            ];
-            Json(json!({ "ok": true, "output": lines.join("\n") }))
-        }
-        _ => Json(json!({ "ok": false, "error": format!("Bilinmeyen action: {action}") })),
-    }
-}
-
-pub(super) fn parse_qwen_yaml_summary(raw: &str) -> Value {
-    let mut models = serde_json::Map::new();
-    let mut toolsets = serde_json::Map::new();
-    let mut runtime = serde_json::Map::new();
-    let mut agents = serde_json::Map::new();
-
-    let mut top_section = String::new();
-    let mut sub_section = String::new();
-    let mut in_use_toolsets = false;
-    let mut current_agent_toolsets: Vec<String> = Vec::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if indent == 0 {
-            if in_use_toolsets && !sub_section.is_empty() {
-                if let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
-                    a.insert("use_toolsets".into(), json!(current_agent_toolsets));
-                }
-                current_agent_toolsets.clear();
-                in_use_toolsets = false;
-            }
-            if let Some(key) = trimmed.strip_suffix(':') {
-                top_section = key.trim().to_string();
-                sub_section.clear();
-            }
-            continue;
-        }
-        if indent == 2 {
-            if in_use_toolsets && !sub_section.is_empty() {
-                if let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
-                    a.insert("use_toolsets".into(), json!(current_agent_toolsets));
-                }
-                current_agent_toolsets.clear();
-                in_use_toolsets = false;
-            }
-            match top_section.as_str() {
-                "models" => {
-                    if let Some(k) = trimmed.strip_suffix(':') {
-                        models.insert(k.trim().to_string(), json!({}));
-                    }
-                }
-                "toolsets" => {
-                    if let Some(k) = trimmed.strip_suffix(':') {
-                        toolsets.insert(k.trim().to_string(), json!({}));
-                    }
-                }
-                "runtime" => {
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        runtime.insert(k.trim().to_string(), json!(v.trim().trim_matches('\'')));
-                    }
-                }
-                "agents" => {
-                    if let Some(k) = trimmed.strip_suffix(':') {
-                        sub_section = k.trim().to_string();
-                        agents.entry(sub_section.clone()).or_insert_with(|| json!({}));
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if top_section == "agents" && !sub_section.is_empty() {
-            if indent == 4 {
-                if in_use_toolsets && !trimmed.starts_with('-') {
-                    if let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
-                        a.insert("use_toolsets".into(), json!(current_agent_toolsets));
-                    }
-                    current_agent_toolsets.clear();
-                    in_use_toolsets = false;
-                }
-                if trimmed == "use_toolsets:" {
-                    in_use_toolsets = true;
-                    continue;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let key = k.trim();
-                    let val = v.trim().trim_matches('\'').trim_matches('"');
-                    let parsed = match key {
-                        "max_iterations" | "max_consecutive_tool_calls" | "max_tool_result_tokens" => {
-                            val.parse::<i64>().map(|n| json!(n)).unwrap_or_else(|_| json!(val))
-                        }
-                        "skills" => json!(val == "true"),
-                        "model" => json!(val),
-                        _ => continue,
-                    };
-                    if let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
-                        a.insert(key.to_string(), parsed);
-                    }
-                }
-            } else if in_use_toolsets && trimmed.starts_with('-') {
-                let item = trimmed.trim_start_matches('-').trim().trim_matches('\'').to_string();
-                if !item.is_empty() {
-                    current_agent_toolsets.push(item);
-                }
-            }
-        }
-    }
-    if in_use_toolsets && !sub_section.is_empty()
-        && let Some(a) = agents.get_mut(&sub_section).and_then(|v| v.as_object_mut()) {
-            a.insert("use_toolsets".into(), json!(current_agent_toolsets));
-        }
-
-    json!({
-        "models": models,
-        "toolsets": toolsets,
-        "runtime": runtime,
-        "agents": agents
+pub(super) async fn api_health_report(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let report = tokio::task::spawn_blocking(move || {
+        let p = &state.paths;
+        let (model, agent, ctx) = read_active_model_from_yaml(&p.qwen_yaml);
+        let engine = |name: &str, port: u16| {
+            format!("{name} ({port}): {}", if port_open(port) { "AÇIK" } else { "KAPALI" })
+        };
+        let item = |name: &str, path: &Path| {
+            format!("{name}: {} ({})", if path.exists() { "VAR" } else { "YOK" }, path.display())
+        };
+        [
+            format!("Kök: {}", p.root.display()),
+            format!("Etkin model: {model} (ajan: {agent}, bağlam: {ctx})"),
+            engine("Strata", p.strata_port),
+            engine("llama-server", p.llama_port),
+            item("Sohbetler", &p.session_db),
+            item("Hafıza", &p.memory_db),
+            item("Araç indeksi", &p.arac_index_db),
+            item("modeller.ini", &p.modeller_ini),
+            item("kurallar.md", &p.kurallar_md),
+            item("Beceriler", &p.skills_dir),
+            item("Notlar", &p.notes_dir),
+        ]
+        .join("\n")
+    })
+    .await;
+    Json(match report {
+        Ok(output) => json!({ "ok": true, "output": output }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
     })
 }
 
 pub(super) async fn api_get_config(State(state): State<Arc<AppState>>) -> Json<Value> {
     let res = tokio::task::spawn_blocking(move || {
         let yaml_raw = fs::read_to_string(&state.paths.qwen_yaml).unwrap_or_default();
-        let yaml = parse_qwen_yaml_summary(&yaml_raw);
         json!({
-            "yaml": yaml,
             "yaml_raw": yaml_raw,
             "kurallar": fs::read_to_string(&state.paths.kurallar_md).unwrap_or_default(),
             "tarayici_ayar": fs::read_to_string(&state.paths.tarayici_json).unwrap_or_else(|_| "{}".into())
@@ -504,109 +316,49 @@ pub(super) async fn api_get_config(State(state): State<Arc<AppState>>) -> Json<V
     Json(res)
 }
 
-fn validate_qwen_yaml(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("YAML içeriği boş olamaz.".to_string());
-    }
-    let mut has_mapping = false;
-    let mut block_scalar_indent: Option<usize> = None;
-    for (idx, line) in raw.lines().enumerate() {
-        let leading: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-        let indent = leading.len();
-        let t = line.trim();
-        if let Some(b_indent) = block_scalar_indent {
-            if t.is_empty() || indent > b_indent {
-                continue;
-            }
-            block_scalar_indent = None;
-        }
-        if leading.contains('\t') {
-            return Err(format!("Satır {}: YAML girintilemesinde sekme (tab) kullanılamaz.", idx + 1));
-        }
-        if t.is_empty() || t.starts_with('#') || t.starts_with("---") || t == "..." {
-            continue;
-        }
-        if t.starts_with('-') {
-            continue;
-        }
-        if !t.contains(':') {
-            return Err(format!("Satır {}: geçerli YAML anahtar:değer sözdizimi bulunamadı.", idx + 1));
-        }
-        if let Some((_, val)) = t.split_once(':') {
-            let v = val.trim();
-            if matches!(v, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-                block_scalar_indent = Some(indent);
-            }
-        }
-        has_mapping = true;
-    }
-    if !has_mapping {
-        return Err("Geçerli bir YAML anahtar:değer tanımı bulunamadı.".to_string());
+async fn save_config_file(target: &Path, raw: &str) -> Result<(), Response> {
+    let (target, data) = (target.to_path_buf(), raw.to_string());
+    tokio::task::spawn_blocking(move || write_atomic(&target, data.as_bytes()).map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response())
+}
+
+/// Etkin ajanı veya modeli bulunmayan bir ayarla sohbet açılamaz.
+fn check_model_config(raw: &str) -> Result<(), String> {
+    let config = ModelConfig::parse(raw)?;
+    if config.models.is_empty() || config.agents.is_empty() {
+        return Err("`models` ve `agents` bölümleri dolu olmalı.".into());
     }
     Ok(())
 }
 
-pub(super) async fn api_post_config(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let mut playwright_reset = false;
-    if let Some(t_raw) = body.get("tarayici_ayar").and_then(|v| v.as_str()) {
-        if let Err(e) = serde_json::from_str::<Value>(t_raw) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Geçersiz JSON: {e}") }))).into_response();
+/// Gönderilen dosyaların hepsi önce doğrulanır; biri bozuksa hiçbiri yazılmaz.
+pub(super) async fn api_post_config(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let text = |key: &str| body.get(key).and_then(|v| v.as_str());
+    let (browser, yaml, rules) = (text("tarayici_ayar"), text("yaml_raw"), text("kurallar"));
+    let invalid = browser
+        .and_then(|raw| serde_json::from_str::<Value>(raw).err())
+        .map(|e| format!("Geçersiz JSON: {e}"))
+        .or_else(|| yaml.and_then(|raw| check_model_config(raw).err()).map(|e| format!("Geçersiz YAML: {e}")));
+    if let Some(error) = invalid {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+    }
+    let paths = &state.paths;
+    for (raw, target) in [(browser, &paths.tarayici_json), (yaml, &paths.qwen_yaml), (rules, &paths.kurallar_md)] {
+        if let Some(raw) = raw
+            && let Err(res) = save_config_file(target, raw).await
+        {
+            return res;
         }
-        let target = state.paths.tarayici_json.clone();
-        let data = t_raw.as_bytes().to_vec();
-        let write_res = tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &data))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = write_res {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
-        }
+    }
+    if browser.is_some() {
         let _ = tokio::task::spawn_blocking(|| mcp_client::pool_reset(Some("playwright"))).await;
-        playwright_reset = true;
     }
-    if let Some(y_raw) = body.get("yaml_raw").and_then(|v| v.as_str()) {
-        if let Err(e) = validate_qwen_yaml(y_raw) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Geçersiz YAML: {e}") }))).into_response();
-        }
-        let target = state.paths.qwen_yaml.clone();
-        let data = y_raw.as_bytes().to_vec();
-        let write_res = tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &data))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = write_res {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
-        }
-    }
-    if let Some(k_raw) = body.get("kurallar").and_then(|v| v.as_str()) {
-        let target = state.paths.kurallar_md.clone();
-        let data = k_raw.as_bytes().to_vec();
-        let write_res = tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &data))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = write_res {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
-        }
+    if rules.is_some() {
         crate::server::chat::clear_all_session_prefix_caches();
     }
-    let mut restarted = false;
-    if body.get("restart_agent").and_then(|v| v.as_bool()).unwrap_or(false)
-        && port_open(state.paths.agent_api_port)
-    {
-        let st1 = state.clone();
-        let _ = tokio::task::spawn_blocking(move || stop_agent_api(&st1)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let st2 = state.clone();
-        let _ = tokio::task::spawn_blocking(move || start_agent_api(&st2)).await;
-        restarted = true;
-    }
-    Json(json!({
-        "ok": true,
-        "agent_restarted": restarted,
-        "playwright_reset": playwright_reset
-    })).into_response()
+    Json(json!({ "ok": true, "playwright_reset": browser.is_some() })).into_response()
 }
 
 pub(super) async fn api_tools(

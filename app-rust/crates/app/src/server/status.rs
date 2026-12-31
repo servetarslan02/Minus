@@ -26,19 +26,11 @@ pub(super) async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value
                 })
             })
             .collect();
-        let ports_status = std::thread::scope(|s| {
-            let a = s.spawn(|| port_open(p.agent_api_port));
-            let l = s.spawn(|| port_open(p.llama_port));
-            let e = s.spawn(|| port_open(DEFAULT_EMBED_PORT));
-            let st = s.spawn(|| port_open(p.strata_port));
-            let g = s.spawn(|| port_open(p.gemini_port));
-            (
-                a.join().unwrap_or(false),
-                l.join().unwrap_or(false),
-                e.join().unwrap_or(false),
-                st.join().unwrap_or(false),
-                g.join().unwrap_or(false),
-            )
+        let [llama_open, embed_open, strata_open] = std::thread::scope(|s| {
+            let llama = s.spawn(|| port_open(p.llama_port));
+            let embed = s.spawn(|| port_open(DEFAULT_EMBED_PORT));
+            let strata = s.spawn(|| port_open(p.strata_port));
+            [llama, embed, strata].map(|t| t.join().unwrap_or(false))
         });
         json!({
             "ok": true,
@@ -55,13 +47,9 @@ pub(super) async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value
                 "runtime_llama_exe": p.llama_server_exe.exists(),
                 "whisper_server_exe": p.whisper_server_exe.exists(),
                 "audio_server_exe": p.audio_server_exe.exists(),
-                "docker_agent_exe": p.docker_agent_exe.exists(),
-                "job_object_active": state.supervisor.has_job_object(),
-                "agent_port_open": ports_status.0,
-                "llama_port_open": ports_status.1,
-                "embed_port_open": ports_status.2,
-                "strata_port_open": ports_status.3,
-                "gemini_port_open": ports_status.4,
+                "llama_port_open": llama_open,
+                "embed_port_open": embed_open,
+                "strata_port_open": strata_open,
             },
             "binaries": {
                 "llama_server": p.llama_server_exe.to_string_lossy(),
@@ -83,30 +71,19 @@ pub(super) async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value
 }
 
 pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let agent_port = state.paths.agent_api_port;
     let strata_port = state.paths.strata_port;
     let llama_port = state.paths.llama_port;
-    let gemini_port = state.paths.gemini_port;
     let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (agent_up, strata_up, llama_up, gem_up, (model, agent_name, ctx)) =
-        tokio::task::spawn_blocking(move || {
-            std::thread::scope(|s| {
-                let a = s.spawn(|| port_open(agent_port));
-                let st = s.spawn(|| port_open(strata_port));
-                let l = s.spawn(|| port_open(llama_port));
-                let g = s.spawn(|| port_open(gemini_port));
-                let y = read_active_model_from_yaml(&qwen_yaml);
-                (
-                    a.join().unwrap_or(false),
-                    st.join().unwrap_or(false),
-                    l.join().unwrap_or(false),
-                    g.join().unwrap_or(false),
-                    y,
-                )
-            })
+    let (strata_up, llama_up, (model, agent_name, ctx)) = tokio::task::spawn_blocking(move || {
+        std::thread::scope(|s| {
+            let strata = s.spawn(|| port_open(strata_port));
+            let llama = s.spawn(|| port_open(llama_port));
+            let active = read_active_model_from_yaml(&qwen_yaml);
+            (strata.join().unwrap_or(false), llama.join().unwrap_or(false), active)
         })
-        .await
-        .unwrap_or_else(|_| (false, false, false, false, (String::new(), String::new(), 0)));
+    })
+    .await
+    .unwrap_or_default();
     let models_url = if strata_up {
         Some(format!("{}/v1/models", state.paths.strata_base()))
     } else if llama_up {
@@ -254,7 +231,6 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
         },
         "services": {
             "model_loading": model_loading,
-            "agent_api": { "running": agent_up || model_up || active_cloud.is_some(), "direct_rust": true, "external_running": agent_up, "port": state.paths.agent_api_port },
             "strata": {
                 "running": strata_up,
                 "starting": strata_starting,
@@ -270,9 +246,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
                 "log_tail": strata_log_tail
             },
             "llama_server": { "running": model_up, "loading": model_loading, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
-            "llama": { "running": llama_up, "starting": llama_starting, "loading": llama_loading, "port": state.paths.llama_port },
-            "gemini_pool": { "running": gem_up, "port": state.paths.gemini_port },
-            "gemini": { "running": gem_up, "port": state.paths.gemini_port }
+            "llama": { "running": llama_up, "starting": llama_starting, "loading": llama_loading, "port": state.paths.llama_port }
         },
         "active": {
             "model": active_model_disp,
@@ -697,12 +671,7 @@ pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache:
         }
     }
     let global_key = minus_agent::get_strata_api_key().unwrap_or_default();
-    let configured_port = env::var("MINUS_STRATA_PORT")
-        .or_else(|_| env::var("JARVIS_STRATA_PORT"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p >= 1024)
-        .unwrap_or(47831);
+    let configured_port = minus_core::strata_port();
     let mut probe_ports: Vec<u16> = vec![configured_port];
     if let Some(ap) = minus_agent::strata_mgr::get_active_strata_port()
         && !probe_ports.contains(&ap)

@@ -44,7 +44,7 @@ class TestUretSecurity(unittest.TestCase):
             uret.kaggle = fake_kaggle
             try:
                 with self.assertRaises(ValueError):
-                    uret.bekle_indir("user/jarvis-gorsel", "gorsel", hedef)
+                    uret.bekle_indir("user/minus-gorsel", "gorsel", hedef)
             finally:
                 uret.kaggle = orig_kaggle
                 uret.time.sleep = orig_sleep

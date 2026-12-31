@@ -82,9 +82,8 @@ test.before(async () => {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
-      JARVIS_WEB_PORT: String(PORT),
-      JARVIS_AUTO_HIZ: "0",
-      JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
+      MINUS_WEB_PORT: String(PORT),
+      MINUS_WEB_SESSION_DB: TMP_SESSION_DB,
     },
     stdio: "ignore",
   });

@@ -238,8 +238,7 @@ fn check_node_js_syntax(path: &Path) -> Option<String> {
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    minus_core::kill_process_tree(&mut child);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(30));
@@ -281,8 +280,7 @@ fn check_python_syntax(path: &Path) -> Option<String> {
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    minus_core::kill_process_tree(&mut child);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(30));

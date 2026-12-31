@@ -88,14 +88,13 @@ export default function ChatSidebar({ ctx }) {
 
   const {
     activeEngineLabel,
-    agentUp,
+    modelReady,
     archivedCount = 0,
     archivedIds = [],
     cancelRenameSession,
     commitRenameSession,
     completedUnreadIds = [],
     deleteSession,
-    modelUp,
     newChat,
     openSession,
     openStudio,
@@ -722,10 +721,10 @@ export default function ChatSidebar({ ctx }) {
               }`}
             >
               <StatusDot
-                state={agentUp && modelUp ? "on" : agentUp ? "warn" : "off"}
+                state={modelReady ? "on" : "warn"}
                 className="w-1.5 h-1.5 shrink-0"
               />
-              <span className="truncate">{activeEngineLabel || (modelUp ? "Hazır" : "Bekliyor")}</span>
+              <span className="truncate">{activeEngineLabel || (modelReady ? "Hazır" : "Bekliyor")}</span>
             </span>
           </button>
         </div>

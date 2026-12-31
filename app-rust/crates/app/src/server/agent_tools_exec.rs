@@ -41,16 +41,6 @@ fn execute_agent_tool_impl(
         if let Some(redirect_msg) = check_prefer_native_file_tool(cmd_str) {
             return ToolExecResult::error_only(redirect_msg, started.elapsed().as_millis() as u64);
         }
-        if let Err(reason) = crate::v4::system::global_self_kill_guard()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check_shell_command(cmd_str)
-        {
-            return ToolExecResult::error_only(format!("Güvenlik engeli: {reason}"), started.elapsed().as_millis() as u64);
-        }
-        if let Err(reason) = state.supervisor.check_shell_command(cmd_str) {
-            return ToolExecResult::error_only(format!("Güvenlik engeli: {reason}"), started.elapsed().as_millis() as u64);
-        }
         let cwd = match resolve_command_cwd(state, sid, args) {
             Ok(p) => p,
             Err(reason) => return ToolExecResult::error_only(reason, started.elapsed().as_millis() as u64),
@@ -64,7 +54,7 @@ fn execute_agent_tool_impl(
         let started_ms = now_ms();
         return match cmd.spawn() {
             Ok(mut child) => {
-                let _ = minus_core::assign_child_to_global_job(&child);
+                let _ = minus_core::assign_shell_to_job(&child);
                 use std::io::Read;
                 let shared_out = Arc::new(Mutex::new(String::new()));
                 let stdout_buf = Arc::new(Mutex::new(String::new()));
@@ -792,8 +782,6 @@ mod create_skill_module13_tests {
             http: Client::new(),
             metrics_lock: Mutex::new(()),
             supervisor: ProcessSupervisor::new(),
-            agent_proc: Mutex::new(None),
-            llama_proc: Mutex::new(None),
             active_streams: Mutex::new(HashMap::new()),
             live_metrics: Mutex::new(LiveMetrics::default()),
         };

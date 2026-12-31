@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn imports_both_json_and_claude_cli_mcp_configs() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mcp_imp_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_imp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = McpRegistryStore::new(&tmp);
 
@@ -364,7 +364,7 @@ mod tests {
             }
         }
 
-        let tmp = std::env::temp_dir().join(format!("jarvis_p12_mcp_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_p12_mcp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = McpRegistryStore::new(&tmp);
 

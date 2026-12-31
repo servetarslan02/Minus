@@ -1,5 +1,5 @@
 //! Çok protokollü `/v1/*` proxy uçları (gerçek SSE streaming + non-streaming),
-//! canlı `ApiMonitor`, `profile_stats.db` ve `jarvis start`.
+//! canlı `ApiMonitor`, `profile_stats.db` ve `minus start`.
 
 mod compat;
 pub use compat::{v1_embeddings, v1_messages, v1_messages_lean, v1_responses, v1_responses_lean};

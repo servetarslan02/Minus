@@ -357,11 +357,8 @@ fn is_eligible_browser_page_target(t: &Value) -> bool {
         .map(|s| !s.is_empty())
         .unwrap_or(false);
     let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let web_port = std::env::var("MINUS_WEB_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(8765);
-    let is_jarvis_ui = if let Ok(parsed) = reqwest::Url::parse(url) {
+    let web_port = minus_core::web_port();
+    let is_minus_ui = if let Ok(parsed) = reqwest::Url::parse(url) {
         let host = parsed
             .host_str()
             .unwrap_or("")
@@ -384,7 +381,7 @@ fn is_eligible_browser_page_target(t: &Value) -> bool {
     } else {
         false
     };
-    is_page && has_ws && !is_jarvis_ui
+    is_page && has_ws && !is_minus_ui
 }
 
 fn select_page_target(tabs: &[Value], preferred_url: Option<&str>) -> Option<Value> {
@@ -411,7 +408,7 @@ fn select_page_target(tabs: &[Value], preferred_url: Option<&str>) -> Option<Val
     eligible.into_iter().next().cloned()
 }
 
-/// Çalışan CDP tarayıcıda aktif `page` sekmesini döner (Jarvis UI :8765 sekmesini ASLA seçmez!).
+/// Çalışan CDP tarayıcıda aktif `page` sekmesini döner (Minus UI :8765 sekmesini ASLA seçmez!).
 pub async fn cdp_ensure_page_target(http: &Client, cdp_port: u16) -> Result<Value, String> {
     cdp_ensure_page_target_for_url(http, cdp_port, None).await
 }
@@ -739,7 +736,7 @@ mod ws_tests {
         let picked = select_page_target(&tabs, Some(tab2_url)).unwrap();
         assert_eq!(picked["webSocketDebuggerUrl"], json!("ws://127.0.0.1:9222/t2"));
 
-        // [::1]:8765 Jarvis UI sekmesi de dışlanmalı, /browser-home izinli olmalı
+        // [::1]:8765 Minus UI sekmesi de dışlanmalı, /browser-home izinli olmalı
         let v6_ui = json!({ "type": "page", "url": "http://[::1]:8765/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/v6" });
         let v6_home = json!({ "type": "page", "url": "http://[::1]:8765/browser-home", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/v6h" });
         assert!(!is_eligible_browser_page_target(&v6_ui));

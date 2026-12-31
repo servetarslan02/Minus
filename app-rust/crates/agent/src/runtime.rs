@@ -20,7 +20,6 @@ use std::os::windows::process::CommandExt;
 use tokio::sync::mpsc;
 
 static LLAMA_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static AGENT_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn rotate_and_create_log(path: &Path) -> std::io::Result<fs::File> {
     if let Ok(meta) = fs::metadata(path)
@@ -111,16 +110,12 @@ pub fn start_llama_server(state: &AppState) -> Value {
     if !path_parts.is_empty() {
         let cur_path = env::var("PATH").unwrap_or_default();
         path_parts.push(cur_path);
-        #[cfg(windows)]
-        let sep = ";";
-        #[cfg(not(windows))]
-        let sep = ":";
-        cmd.env("PATH", path_parts.join(sep));
+        cmd.env("PATH", path_parts.join(";"));
     }
 
     match cmd.spawn() {
         Ok(child) => {
-            let keep_warm = env::var("JARVIS_KEEP_LLAMA_WARM").unwrap_or_default() == "1";
+            let keep_warm = env::var("MINUS_KEEP_LLAMA_WARM").unwrap_or_default() == "1";
             state
                 .supervisor
                 .register_child("llama-server", child, !keep_warm);
@@ -154,94 +149,7 @@ pub fn stop_llama_server(state: &AppState) -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _ = state.supervisor.stop_child("llama-server");
-    if let Some(mut c) = state.llama_proc.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
     let running = port_open(state.paths.llama_port);
-    json!({ "ok": !running, "running": running })
-}
-
-pub fn start_agent_api(state: &AppState) -> Value {
-    let _lifecycle_guard = AGENT_LIFECYCLE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if port_open(state.paths.agent_api_port) {
-        return json!({ "ok": true, "already_running": true });
-    }
-    if !state.paths.docker_agent_exe.exists() {
-        return json!({ "ok": false, "error": format!("Bulunamadı: {}", state.paths.docker_agent_exe.display()) });
-    }
-    let _ = fs::create_dir_all(&state.paths.logs_dir);
-    let (agent_out, agent_err) = match rotate_and_create_log(&state.paths.logs_dir.join("agent-api-web.log")) {
-        Ok(f) => {
-            let err = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
-            (Stdio::from(f), err)
-        }
-        Err(_) => (Stdio::null(), Stdio::null()),
-    };
-    let agent_cwd = state.paths.qwen_yaml.parent().unwrap_or(&state.paths.root);
-
-    let mut cmd = Command::new(&state.paths.docker_agent_exe);
-    cmd.args([
-        "serve",
-        "api",
-        &state.paths.qwen_yaml.to_string_lossy(),
-        "--listen",
-        &format!("127.0.0.1:{}", state.paths.agent_api_port),
-        "--session-db",
-        &state.paths.session_db.to_string_lossy(),
-    ])
-    .current_dir(agent_cwd)
-    .env("DOCKER_AGENT_CONFIG_DIR", state.paths.root.join("ajan-ayar"))
-    .env(
-        "DOCKER_AGENT_DATA_DIR",
-        state
-            .paths
-            .session_db
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| state.paths.root.join("data").join("sohbet")),
-    )
-    .env("DOCKER_AGENT_SKILLS_DIR", &state.paths.skills_dir)
-    .env("TELEMETRY_ENABLED", "false")
-    .env("ANONYMIZED_TELEMETRY", "false")
-    .env("DOCKER_AGENT_STREAM_IDLE_TIMEOUT", "30m")
-    .env("DOCKER_AGENT_TOOL_LIST_TIMEOUT", "60s")
-    .env("DOCKER_AGENT_TOOL_START_TIMEOUT", "120s")
-    .stdout(agent_out)
-    .stderr(agent_err);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-
-    match cmd.spawn() {
-        Ok(child) => {
-            state.supervisor.register_child("docker-agent", child, true);
-            for _ in 0..40 {
-                if port_open(state.paths.agent_api_port) {
-                    return json!({ "ok": true, "started": true });
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            let _ = state.supervisor.stop_child("docker-agent");
-            json!({ "ok": false, "error": "docker-agent portu zaman aşımına uğradı" })
-        }
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
-    }
-}
-
-pub fn stop_agent_api(state: &AppState) -> Value {
-    let _lifecycle_guard = AGENT_LIFECYCLE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let _ = state.supervisor.stop_child("docker-agent");
-    if let Some(mut c) = state.agent_proc.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    let running = port_open(state.paths.agent_api_port);
     json!({ "ok": !running, "running": running })
 }
 

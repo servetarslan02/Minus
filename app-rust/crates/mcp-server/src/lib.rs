@@ -1,4 +1,4 @@
-//! Jarvis MCP Sunucu Modu (`minus-mcp-server`) & Gelişmiş MCP İzin Matrisi:
+//! Minus MCP Sunucu Modu (`minus-mcp-server`) & Gelişmiş MCP İzin Matrisi:
 //! - JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) ile hafıza, RAG ve notları dış MCP istemcilerine açar
 //! - `${NAME}`, `${NAME:-default}`, `${env:NAME}` ortam değişkeni çözümleme
 //! - İzin Matrisi (`AskBeforeChanges` / `AlwaysAsk` / `AlwaysAllow`): yıkıcı ön ekler (`send_`, `create_`, `delete_`, `remove_`, `write_`) `readOnly` işaretini ezer!
@@ -279,14 +279,14 @@ pub fn handle_mcp_jsonrpc_full(
         }),
         "resources/list" => {
             let mut resources = vec![json!({
-                "uri": "jarvis://memory/summary",
-                "name": "Jarvis Çekirdek Hafıza Özeti",
+                "uri": "minus://memory/summary",
+                "name": "Minus Çekirdek Hafıza Özeti",
                 "mimeType": "text/markdown"
             })];
             for n in list_notes(notes_dir) {
                 if let Some(name) = n.get("name").and_then(|v| v.as_str()) {
                     resources.push(json!({
-                        "uri": format!("jarvis://notes/{name}"),
+                        "uri": format!("minus://notes/{name}"),
                         "name": format!("Not: {name}"),
                         "mimeType": "text/markdown"
                     }));
@@ -295,7 +295,7 @@ pub fn handle_mcp_jsonrpc_full(
             for s in list_skills(skills_dir) {
                 if let Some(name) = s.get("name").and_then(|v| v.as_str()) {
                     resources.push(json!({
-                        "uri": format!("jarvis://skills/{name}"),
+                        "uri": format!("minus://skills/{name}"),
                         "name": format!("Beceri: {name}"),
                         "mimeType": "text/markdown"
                     }));
@@ -309,11 +309,11 @@ pub fn handle_mcp_jsonrpc_full(
         }
         "resources/read" => {
             let uri = req.pointer("/params/uri").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let text_res = if uri == "jarvis://memory/summary" {
+            let text_res = if uri == "minus://memory/summary" {
                 Ok(build_session_start_context(memory_db))
-            } else if let Some(name) = uri.strip_prefix("jarvis://notes/") {
+            } else if let Some(name) = uri.strip_prefix("minus://notes/") {
                 read_note(notes_dir, name).map_err(|e| e.to_string())
-            } else if let Some(name) = uri.strip_prefix("jarvis://skills/") {
+            } else if let Some(name) = uri.strip_prefix("minus://skills/") {
                 match minus_core::safe_resolve_under(skills_dir, name) {
                     Some(dir) => read_skill_md_bounded(&dir),
                     None => Err("Geçersiz beceri URI".to_string()),
@@ -344,14 +344,14 @@ pub fn handle_mcp_jsonrpc_full(
                 let cat = tpl.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
                 prompts.push(json!({
                     "name": format!("template:{title}"),
-                    "description": format!("Jarvis şablonu ({cat})")
+                    "description": format!("Minus şablonu ({cat})")
                 }));
             }
             for s in list_skills(skills_dir) {
                 if let Some(name) = s.get("name").and_then(|v| v.as_str()) {
                     prompts.push(json!({
                         "name": format!("skill:{name}"),
-                        "description": format!("Jarvis becerisi: {name}")
+                        "description": format!("Minus becerisi: {name}")
                     }));
                 }
             }
@@ -403,7 +403,7 @@ pub fn handle_mcp_jsonrpc_full(
                 "tools": [
                     {
                         "name": "rag_search",
-                        "description": "Jarvis hibrit vektör + BM25 RAG deposunda arama yapar.",
+                        "description": "Minus hibrit vektör + BM25 RAG deposunda arama yapar.",
                         "annotations": { "readOnlyHint": true },
                         "inputSchema": {
                             "type": "object",
@@ -416,7 +416,7 @@ pub fn handle_mcp_jsonrpc_full(
                     },
                     {
                         "name": "memory_search",
-                        "description": "Jarvis SQLite hafızasında arama yapar.",
+                        "description": "Minus SQLite hafızasında arama yapar.",
                         "annotations": { "readOnlyHint": true },
                         "inputSchema": {
                             "type": "object",
@@ -425,7 +425,7 @@ pub fn handle_mcp_jsonrpc_full(
                     },
                     {
                         "name": "memory_add",
-                        "description": "Jarvis SQLite hafızasına tekilleştirilmiş kayıt ekler.",
+                        "description": "Minus SQLite hafızasına tekilleştirilmiş kayıt ekler.",
                         "annotations": { "readOnlyHint": false },
                         "inputSchema": {
                             "type": "object",
@@ -468,13 +468,13 @@ pub fn handle_mcp_jsonrpc_full(
                     },
                     {
                         "name": "notes_list",
-                        "description": "Jarvis notlarını listeler.",
+                        "description": "Minus notlarını listeler.",
                         "annotations": { "readOnlyHint": true },
                         "inputSchema": { "type": "object", "properties": {} }
                     },
                     {
                         "name": "note_read",
-                        "description": "Belirtilen Jarvis notunu okur.",
+                        "description": "Belirtilen Minus notunu okur.",
                         "annotations": { "readOnlyHint": true },
                         "inputSchema": {
                             "type": "object",
@@ -484,7 +484,7 @@ pub fn handle_mcp_jsonrpc_full(
                     },
                     {
                         "name": "note_search",
-                        "description": "Jarvis notları içinde Türkçe duyarlı tam metin araması yapar.",
+                        "description": "Minus notları içinde Türkçe duyarlı tam metin araması yapar.",
                         "annotations": { "readOnlyHint": true },
                         "inputSchema": {
                             "type": "object",

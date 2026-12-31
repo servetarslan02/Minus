@@ -7,17 +7,17 @@ metadata:
 
 # Üretim (Kaggle)
 
-Önce `varlik-bulma` ile hazır, telifsiz varlık ara; uygun yoksa üret. Komut (kabuk), hedef her zaman `C:/Users/serve/Jarvis/OyunStudyo/varliklar/<tür>`:
+Önce `varlik-bulma` ile hazır, telifsiz varlık ara; uygun yoksa üret. Komut (kabuk), hedef `varliklar/<tür>`: oyun projesi varsa proje klasöründe, yoksa bu sohbetin çalışma klasöründe (komutu orada çalıştır):
 ```
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py muzik "calm forest exploration, flute and strings, loopable" --ad orman --sure 60 --adet 2 --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/muzik
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py gorsel "stylized goblin warrior, full body, front view, plain white background" --ad goblin --adet 2 --seffaf --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/gorsel
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py ses "a sword hitting a metal shield, single impact" --ad kilic-kalkan --sure 2 --adet 3 --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/sesler
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py seslendirme --metin C:/Users/serve/Jarvis/OyunStudyo/varliklar/seslendirme/muhafiz.txt --ad muhafiz --ses Harry --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/seslendirme
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py seslendirme --metin C:/Users/serve/Jarvis/OyunStudyo/varliklar/seslendirme/koylu-2.txt --ad koylu-2 --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/seslendirme
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py model3d C:/Users/serve/Jarvis/OyunStudyo/varliklar/gorsel/goblin-1.png --ad goblin --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py iskelet C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller/goblin.glb --ad goblin --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py hareket "a person swings a sword from low to high, then steps back" --ad kilic-savurma --sure 3 --adet 2 --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/animasyon
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py video "slow camera push toward a ruined castle at dusk, fog" --ad acilis --sure 5 --hedef C:/Users/serve/Jarvis/OyunStudyo/varliklar/video
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py muzik "calm forest exploration, flute and strings, loopable" --ad orman --sure 60 --adet 2 --hedef varliklar/muzik
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py gorsel "stylized goblin warrior, full body, front view, plain white background" --ad goblin --adet 2 --seffaf --hedef varliklar/gorsel
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py ses "a sword hitting a metal shield, single impact" --ad kilic-kalkan --sure 2 --adet 3 --hedef varliklar/sesler
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py seslendirme --metin varliklar/seslendirme/muhafiz.txt --ad muhafiz --ses Harry --hedef varliklar/seslendirme
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py seslendirme --metin varliklar/seslendirme/koylu-2.txt --ad koylu-2 --hedef varliklar/seslendirme
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py model3d varliklar/gorsel/goblin-1.png --ad goblin --hedef varliklar/modeller
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py iskelet varliklar/modeller/goblin.glb --ad goblin --hedef varliklar/modeller
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py hareket "a person swings a sword from low to high, then steps back" --ad kilic-savurma --sure 3 --adet 2 --hedef varliklar/animasyon
+python C:/Users/serve/Minus/data/beceriler/uretim/uret.py video "slow camera push toward a ruined castle at dusk, fog" --ad acilis --sure 5 --hedef varliklar/video
 python C:/Users/serve/Minus/data/beceriler/uretim/uret.py kota
 ```
 
@@ -36,12 +36,12 @@ python C:/Users/serve/Minus/data/beceriler/uretim/uret.py kota
 
 ## Kurallar
 - Bir iş 5-30 dk sürür (video daha uzun; ElevenLabs'ın karşıladığı ses birkaç saniye). Komutu `run_background_job` ile başlat, bitince çıktısını oku.
-- Jarvis yeniden başlarsa bekleyen arka plan işi kapanır ama Kaggle'daki iş sürer. Çıktı inmediyse aynı işi yeniden gönderme: `uret.py devam <tür>` (arka planda) bekleyip aynı hedefe indirir. Yeniden başlatma betiği bunu sana hazır komutla yazar.
+- Minus yeniden başlarsa bekleyen arka plan işi kapanır ama Kaggle'daki iş sürer. Çıktı inmediyse aynı işi yeniden gönderme: `uret.py devam <tür>` (arka planda) bekleyip aynı hedefe indirir. Yeniden başlatma betiği bunu sana hazır komutla yazar.
 - Aynı anda en fazla 2 iş çalışır; fazlası sırada bekler (betik kendisi bekler). Haftalık ~30 GPU saati var: çok sayıda küçük iş yerine tek işte `--adet` kullan.
 - Tarifler İngilizce, somut olsun. Bilinen oyun/film karakteri, marka, gerçek kişi isteme (fan art yasak).
 - **Görseli her zaman kendin kontrol et:** `gorsel` (ve video ilk karesi) inince her dosyayı `read_file` ile aç ve bak. İstenen şart sağlanmış mı: tek nesne/karakter, düz arka plan, istenen poz (iskelet için T-poz: kollar yana yatay açık, eller boş, silah yok), kesik uzuv yok. Sağlanmıyorsa kullanıcıya göstermeden tarifi güçlendirip (şartı başa ve açıkça yaz) yeniden üret; 2 denemede olmazsa durumu söyle. Şartı sağlamayan görseli `model3d`/`iskelet`'e verme.
 - Sesi ve müziği dinleyemezsin; beğeni kararı (görsel dahil) kullanıcınındır: dosya yollarını ver, sor. Beğenmezse tarifi değiştirip yeniden üret.
 - Her çıktı `KAYNAKLAR.md`'ye model lisansıyla yazılır; silme. MMAudio ve ücretsiz ElevenLabs (ses) ticari olmayan lisanslıdır; oyun yayınlanacaksa değiştirilmeli (ElevenLabs ücretli planda üretilen ticari serbest).
 - `HATA` çıkarsa son satırları kullanıcıya aynen göster; aynı komutu körlemesine tekrarlama.
-- Her karakterin kendine ait sesi olur. Kayıt: `C:/Users/serve/Jarvis/OyunStudyo/varliklar/seslendirme/SESLER.md` tablosu (karakter | ses tarifi | ses dosyası ya da `eleven:<hazır ses>`). Yeni karakterde tabloya bak, diğerlerinden belirgin farklı (cinsiyet, yaş, tını, tavır) bir hazır ses seç; iki karakter aynı sesi paylaşmaz. Kullanıcı beğenince betiğin `YENI KARAKTER` satırındaki tablo satırını ekle (Kaggle'a düştüyse `<karakter>-ses.wav` ile).
+- Her karakterin kendine ait sesi olur. Kayıt: `varliklar/seslendirme/SESLER.md` tablosu (karakter | ses tarifi | ses dosyası ya da `eleven:<hazır ses>`). Yeni karakterde tabloya bak, diğerlerinden belirgin farklı (cinsiyet, yaş, tını, tavır) bir hazır ses seç; iki karakter aynı sesi paylaşmaz. Kullanıcı beğenince betiğin `YENI KARAKTER` satırındaki tablo satırını ekle (Kaggle'a düştüyse `<karakter>-ses.wav` ile).
 - Zincir örnekleri: gorsel (T-pose) → model3d → iskelet → hareket (karakter), gorsel → model3d (prop), gorsel → video (`--gorsel`), hareket → `animasyon` becerisi.

@@ -108,8 +108,6 @@ pub(super) fn make_test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -132,7 +130,7 @@ fn tools_fs_blocks_traversal_and_supports_read_write_edit() {
     let blocked = try_exec_fs_tool(
         &state,
         "write_file",
-        &json!({ "path": r"C:\Users\..\Windows\jarvis_should_not_write.txt", "content": "x" }),
+        &json!({ "path": r"C:\Users\..\Windows\minus_should_not_write.txt", "content": "x" }),
     )
     .expect("dosya_yaz sonuc donmeli");
     assert!(blocked.contains("Güvenlik engeli"), "Beklenmeyen sonuc: {blocked}");
@@ -246,7 +244,7 @@ fn extract_message_content_text_and_sqlite_roundtrip() {
     save_direct_turn_to_session_db(
         &state.paths.session_db,
         "sess_1",
-        "jarvis",
+        "minus",
         "qwen3",
         "İlk soru",
         &[],
@@ -438,8 +436,6 @@ async fn real_prod_db_clone_api_sessions_memory_and_compaction_survival() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -519,7 +515,7 @@ async fn real_prod_db_clone_api_sessions_memory_and_compaction_survival() {
         let compacted = persist_compacted_summary_to_db(
             &clone_sess_db,
             msid,
-            "jarvis",
+            "minus",
             "qwen3",
             4,
             "Gerçek üretim oturumu yıkıcı sıkıştırma özeti.",
@@ -635,8 +631,6 @@ async fn real_strata_native_instances_discovery_and_malformed_monitor_chaos() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -861,8 +855,6 @@ async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -891,7 +883,7 @@ async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
 
     let sse = client
         .post(format!("{base}/api/sessions/{sid}/send"))
-        .json(&json!({ "content": "Dosyayı yaz, kontrol et ve oku", "direct_llama": true }))
+        .json(&json!({ "content": "Dosyayı yaz, kontrol et ve oku" }))
         .send()
         .await
         .unwrap()
@@ -1007,8 +999,6 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -1035,7 +1025,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
     let sid1 = sid.clone();
     let primary_task = tokio::spawn(async move {
         c1.post(format!("{b1}/api/sessions/{sid1}/send"))
-            .json(&json!({ "content": "Yavaş uzun yanıt", "direct_llama": true }))
+            .json(&json!({ "content": "Yavaş uzun yanıt" }))
             .send()
             .await
             .unwrap()
@@ -1122,7 +1112,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
     let sid3 = sid.clone();
     let race_first = tokio::spawn(async move {
         c3.post(format!("{b3}/api/sessions/{sid3}/send"))
-            .json(&json!({ "content": "İlk yavaş istek", "direct_llama": true }))
+            .json(&json!({ "content": "İlk yavaş istek" }))
             .send()
             .await
             .unwrap()
@@ -1135,7 +1125,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
 
     let second_sse = client
         .post(format!("{base}/api/sessions/{sid}/send"))
-        .json(&json!({ "content": "IKINCI_HIZLI", "direct_llama": true }))
+        .json(&json!({ "content": "IKINCI_HIZLI" }))
         .send()
         .await
         .unwrap()
@@ -1193,7 +1183,7 @@ async fn real_sqlite_concurrent_session_writes_and_metrics_stress() {
                 save_direct_turn_to_session_db(
                     &st_c.paths.session_db,
                     &sid,
-                    "jarvis",
+                    "minus",
                     "qwen3",
                     &format!("Stres soru {i}-{turn}"),
                     &[],
@@ -1403,8 +1393,6 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -1431,7 +1419,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
 
     let sse = client
         .post(format!("{base}/api/sessions/{sid}/send"))
-        .json(&json!({ "content": "Test et", "direct_llama": true }))
+        .json(&json!({ "content": "Test et" }))
         .send()
         .await
         .unwrap()
@@ -1490,7 +1478,7 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
         save_direct_turn_to_session_db(
             &state_ref.paths.session_db,
             &sid,
-            "jarvis",
+            "minus",
             "qwen3",
             &format!("Kullanıcı turu {i}"),
             &[],
@@ -1544,7 +1532,7 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
         save_direct_turn_to_session_db(
             &state_ref.paths.session_db,
             &sid,
-            "jarvis",
+            "minus",
             "qwen3",
             &format!("Uzun soru {i}: {}", "icerik ".repeat(40)),
             &[],
@@ -1652,7 +1640,7 @@ async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_su
     save_direct_turn_to_session_db(
         &state_ref.paths.session_db,
         sid,
-        "jarvis",
+        "minus",
         "qwen4",
         "İLK_SİPARİŞ_999: Minus deposunu dosya dosya denetle ve 15-app.md yaz",
         &tool_hist,
@@ -1665,7 +1653,7 @@ async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_su
         save_direct_turn_to_session_db(
             &state_ref.paths.session_db,
             sid,
-            "jarvis",
+            "minus",
             "qwen4",
             &format!("Tur {i} devam et"),
             &[],
@@ -1697,7 +1685,7 @@ async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_su
         save_direct_turn_to_session_db(
             &state_ref.paths.session_db,
             sid,
-            "jarvis",
+            "minus",
             "qwen4",
             &format!("Sonraki tur {i}"),
             &[],
@@ -2531,8 +2519,6 @@ async fn cloud_providers_crud_masking_and_anthropic_full_tool_loop_parity() {
         http: state.http.clone(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -2786,7 +2772,7 @@ async fn real_security_origin_csp_and_workspace_traversal_hardening() {
         .unwrap();
     assert_eq!(non_img.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // 5. /api/logs ve /api/hooks traversal engeli
+    // 5. /api/logs traversal engeli
     let evil_log = client
         .get(format!("{base}/api/logs/..%2F..%2FWindows%2Fwin.ini"))
         .send()
@@ -2794,12 +2780,9 @@ async fn real_security_origin_csp_and_workspace_traversal_hardening() {
         .unwrap();
     assert_eq!(evil_log.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    let evil_hook = client
-        .get(format!("{base}/api/hooks/..%2F..%2FWindows%2Fwin.ini"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(evil_hook.status(), reqwest::StatusCode::BAD_REQUEST);
+    // 6. Olmayan uç, arayüz sayfasıyla "başarılı" görünmemeli
+    let unknown = client.get(format!("{base}/api/olmayan-uc")).send().await.unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -3488,7 +3471,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     save_direct_turn_to_session_db(
         &state_raw.paths.session_db,
         "sess_verify_44",
-        "jarvis",
+        "minus",
         "qwen3",
         "Oturum okuma testi sorusu",
         &[],
@@ -4743,8 +4726,6 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -4791,7 +4772,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
     fs::write(
         pending_dir.join("model3d.json"),
         json!({
-            "kimlik": "test/jarvis-model3d",
+            "kimlik": "test/minus-model3d",
             "hedef": dir.join("calismalar").join("sohbetler").join(&sid_target).join("medya").join("model3d").to_string_lossy(),
             "zaman": now_s - 300.0,
             "session_id": sid_target
@@ -4802,7 +4783,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
     fs::write(
         pending_dir.join("gorsel.json"),
         json!({
-            "kimlik": "test/jarvis-gorsel",
+            "kimlik": "test/minus-gorsel",
             "hedef": dir.join("calismalar").join("sohbetler").join(&sid_target).join("medya").join("gorsel").to_string_lossy(),
             "zaman": now_s - 250.0
         })
@@ -4813,7 +4794,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
     fs::write(
         pending_dir.join("muzik.json"),
         json!({
-            "kimlik": "test/jarvis-muzik",
+            "kimlik": "test/minus-muzik",
             "hedef": dir.join("calismalar").join("sohbetler").join(&sid_other).join("medya").join("muzik").to_string_lossy(),
             "zaman": now_s - 120.0,
             "session_id": sid_other
@@ -4825,7 +4806,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
     fs::write(
         pending_dir.join("iskelet.json"),
         json!({
-            "kimlik": "test/jarvis-iskelet",
+            "kimlik": "test/minus-iskelet",
             "hedef": dir.join("calismalar").join("sohbetler").join(&sid_other).join("medya").join("iskelet").to_string_lossy(),
             "zaman": now_s - 26.0 * 3600.0,
             "session_id": sid_other
@@ -4850,10 +4831,10 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         state.clone(),
         Duration::from_secs(2),
         |kimlik| match kimlik {
-            "test/jarvis-model3d" | "test/jarvis-gorsel" | "test/jarvis-iskelet" => {
+            "test/minus-model3d" | "test/minus-gorsel" | "test/minus-iskelet" => {
                 "COMPLETE".to_string()
             }
-            "test/jarvis-muzik" => "QUEUED".to_string(),
+            "test/minus-muzik" => "QUEUED".to_string(),
             _ => "UNKNOWN".to_string(),
         },
         |kind| (true, format!("{kind}.glb indirildi")),
@@ -4998,8 +4979,6 @@ async fn regression_send_waits_for_compaction_and_queued_messages_survive_compac
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -5162,8 +5141,6 @@ async fn regression_send_retries_503_model_loading_until_ready_and_status_expose
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -5505,7 +5482,7 @@ data: [DONE]\n\n"
     paths.llama_port = llm_port;
     fs::write(
         &paths.qwen_yaml,
-        "models:\n  demo:\n    max_tokens: 4096\n    provider_opts:\n      context_size: 32768\nagents:\n  jarvis:\n    model: demo\n    max_iterations: 9\n",
+        "models:\n  demo:\n    max_tokens: 4096\n    provider_opts:\n      context_size: 32768\nagents:\n  minus:\n    model: demo\n    max_iterations: 9\n",
     )
     .unwrap();
     assert_eq!(read_max_iterations_from_yaml(&paths.qwen_yaml), 9);
@@ -5515,8 +5492,6 @@ data: [DONE]\n\n"
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
@@ -6069,19 +6044,7 @@ async fn regression_m21_kaggle_validation_atomic_json_and_unity_bad_request() {
     assert!(!kaggle_api::is_valid_kaggle_kimlik("owner/slug/extra"));
     assert!(!kaggle_api::is_valid_kaggle_kimlik("owner/../evil"));
 
-    // P1-1: atomic_write_json creates valid JSON without leaving .tmp files
     let (state, dir) = make_test_state("reg_m21_kaggle_unity");
-    let job_path = dir.join("muzik.json");
-    assert!(kaggle_api::atomic_write_json(&job_path, r#"{"kimlik":"u/k","last_status":"COMPLETE"}"#));
-    let raw = fs::read_to_string(&job_path).unwrap();
-    let val: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(val["last_status"], json!("COMPLETE"));
-    let leftovers: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-        .collect();
-    assert!(leftovers.is_empty(), "Geçici .tmp dosya kalmamalı: {leftovers:?}");
 
     // P1-2: /api/unity/call C# denetim reddine 502 yerine 400 Bad Request dönmeli
     let app = build_api_router(state.clone());
@@ -6149,8 +6112,6 @@ async fn regression_m22_eval_compare_battle_and_auth() {
         http: Client::new(),
         metrics_lock: Mutex::new(()),
         supervisor: ProcessSupervisor::new(),
-        agent_proc: Mutex::new(None),
-        llama_proc: Mutex::new(None),
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });

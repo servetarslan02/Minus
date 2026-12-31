@@ -50,27 +50,6 @@ fn unity_http_client() -> &'static Client {
     })
 }
 
-fn is_protected_minus_port(port: u16) -> bool {
-    if matches!(port, 8765 | 18081 | 18082 | 18084 | 18085 | 18090 | 18500) {
-        return true;
-    }
-    [
-        "JARVIS_WEB_PORT",
-        "JARVIS_AGENT_API_PORT",
-        "JARVIS_LLAMA_PORT",
-        "JARVIS_STRATA_PORT",
-        "JARVIS_STRATA_ENGINE_PORT",
-        "JARVIS_GEMINI_PORT",
-    ]
-    .iter()
-    .any(|var| {
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .is_some_and(|p| p == port)
-    })
-}
-
 /// Yalnızca yerel `http://127.0.0.1:<port>` veya `http://localhost:<port>` biçimindeki,
 /// userinfo/query/fragment içermeyen ve Minus'un kendi korumalı portlarıyla çakışmayan Unity MCP URL'lerini kabul eder.
 pub fn parse_safe_unity_mcp_url(raw: &str) -> Option<String> {
@@ -90,7 +69,7 @@ pub fn parse_safe_unity_mcp_url(raw: &str) -> Option<String> {
         return None;
     }
     let port = parsed.port()?;
-    if is_protected_minus_port(port) {
+    if minus_core::is_minus_port(port) {
         return None;
     }
     Some(parsed.to_string())
@@ -292,8 +271,6 @@ mod tests {
         assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:18091/mcp?token=1")).is_none());
         assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:18091/mcp#frag")).is_none());
         assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:18081/mcp")).is_none());
-        assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:18085/mcp")).is_none());
-        assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:18090/mcp")).is_none());
         assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:18500/mcp")).is_none());
         assert!(parse_safe_unity_mcp_url(concat!("http", "://127.0.0.1:8765/mcp")).is_none());
         assert!(parse_safe_unity_mcp_url(concat!("https", "://127.0.0.1:18091/mcp")).is_none());

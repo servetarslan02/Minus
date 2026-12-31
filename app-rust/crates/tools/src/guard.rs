@@ -1,3 +1,5 @@
+    use minus_core::{normalize_shell, self_kill_guard};
+
     const BLOCKED_PATTERNS: &[&str] = &[
         "rm -rf /",
         "rm -rf /*",
@@ -19,18 +21,6 @@
         "rd /s /q c:\\",
     ];
 
-    const KILL_VERBS: &[&str] = &[
-        "stop-process",
-        "spps",
-        "taskkill",
-        "tskill",
-        "pskill",
-        "pkill",
-        "killall",
-        ".kill(",
-        "remove-ciminstance",
-    ];
-
     const DELETE_MOVE_VERBS: &[&str] = &[
         "remove-item",
         "ri ",
@@ -44,10 +34,6 @@
         "mv ",
         "move ",
     ];
-
-    const MODEL_PORT: &str = "18081";
-    const STRATA_PORT: &str = "47831";
-    const STRATA_ENGINE_PORT: &str = "18500";
 
     const POSIX_HINTS: &[(&str, &str)] = &[
         ("grep", "Select-String"),
@@ -85,77 +71,6 @@
             start = idx + wlen;
         }
         false
-    }
-
-    /// `koruma.py` karşılığı: kendi model sunucusunu (`strata` / `llama-server`, port `47831`/`18500`/`18081`) kapatan komutları reddeder.
-    fn strip_quoted_literals(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut prev_bs = false;
-        for ch in s.chars() {
-            if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                    out.push(' ');
-                }
-                continue;
-            }
-            if in_double {
-                if ch == '"' && !prev_bs {
-                    in_double = false;
-                    out.push(' ');
-                }
-                prev_bs = ch == '\\' && !prev_bs;
-                continue;
-            }
-            if ch == '\'' {
-                in_single = true;
-                out.push(' ');
-            } else if ch == '"' {
-                in_double = true;
-                prev_bs = false;
-                out.push(' ');
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
-
-    pub fn check_llama_protection(cmd: &str) -> Result<(), String> {
-        let low = normalize_obfuscation(cmd);
-        let unquoted = normalize_obfuscation(&strip_quoted_literals(cmd));
-        let has_kill = KILL_VERBS.iter().any(|k| low.contains(k))
-            || contains_word(&unquoted, "kill")
-            || contains_word(&unquoted, "terminate")
-            || (contains_word(&unquoted, "wmic") && contains_word(&unquoted, "delete"));
-        if !has_kill {
-            return Ok(());
-        }
-        if low.contains("llama")
-            || low.contains("strata")
-            || low.contains("minus")
-            || low.contains("qwen4-hiz-rust")
-            || low.contains("whisper-server")
-            || low.contains("audiocpp_server")
-            || low.contains("audiocpp-server")
-            || low.contains("docker-agent")
-            || low.contains("cloudflared")
-            || low.contains("embed-server")
-        {
-            return Err(
-                "ENGELLENDI: komut model sunucusunu veya Jarvis ana surecini kapatiyor. Kapatirsan sohbet kopar.".to_string(),
-            );
-        }
-        for port in [STRATA_PORT, STRATA_ENGINE_PORT, MODEL_PORT] {
-            if contains_word(&low, port) {
-                return Err(format!(
-                    "ENGELLENDI: komut model portunu ({port}) tutan sureci kapatiyor. Kapatirsan sohbet kopar."
-                ));
-            }
-        }
-        Ok(())
     }
 
     fn has_unity_assets_target(low_backslash: &str) -> bool {
@@ -235,69 +150,6 @@
         None
     }
 
-    fn fold_fullwidth_char(c: char) -> char {
-        match c {
-            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            '\u{3000}' => ' ',
-            _ => c,
-        }
-    }
-
-    fn normalize_obfuscation(cmd: &str) -> String {
-        // PowerShell backtick (`), cmd caret (^), Türkçe İ birleştirme noktası (\u{0307}),
-        // sıfır genişlikli Unicode (ZWSP/ZWNJ/ZWJ/WJ/BOM/SHY), tam genişlikli ASCII (FF01..FF5E),
-        // NUL baytı ve tırnaklı string birleştirmelerini ('task'+'kill', i""ex) temizle.
-        let folded: String = cmd
-            .chars()
-            .map(fold_fullwidth_char)
-            .flat_map(char::to_lowercase)
-            .filter(|&c| {
-                !matches!(
-                    c,
-                    '`' | '^'
-                        | '\u{0307}'
-                        | '\0'
-                        | '\u{200B}'
-                        | '\u{200C}'
-                        | '\u{200D}'
-                        | '\u{2060}'
-                        | '\u{FEFF}'
-                        | '\u{00AD}'
-                )
-            })
-            .collect();
-        let chars: Vec<char> = folded.chars().collect();
-        let mut unquoted = String::with_capacity(folded.len());
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-            if c == '\'' || c == '"' {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < chars.len() && chars[j] == '+' {
-                    j += 1;
-                    while j < chars.len() && chars[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < chars.len() && (chars[j] == '\'' || chars[j] == '"') {
-                        i = j + 1;
-                        continue;
-                    }
-                }
-                i += 1;
-                continue;
-            }
-            unquoted.push(c);
-            i += 1;
-        }
-        unquoted
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     fn has_encoded_command_flag(norm: &str) -> bool {
         let has_ps = contains_word(norm, "powershell") || contains_word(norm, "pwsh");
         for tok in norm.split_whitespace() {
@@ -331,7 +183,7 @@
 
     pub fn check_command(cmd: &str) -> Result<(), String> {
         let low = cmd.to_lowercase();
-        let norm = normalize_obfuscation(cmd);
+        let norm = normalize_shell(cmd);
         for pat in BLOCKED_PATTERNS {
             if low.contains(pat) || norm.contains(pat) {
                 return Err(format!("Güvenlik guard tarafından engellendi: '{pat}'"));
@@ -448,7 +300,7 @@
             && has_protected_delete_target(&norm) {
                 return Err("Güvenlik guard: kök/sistem/kullanıcı dizini özyinelemeli silme komutu engellendi.".to_string());
             }
-        check_llama_protection(cmd)?;
+        self_kill_guard().check_shell_command(cmd)?;
         check_unity_assets_violation(&norm)?;
         Ok(())
     }
@@ -643,14 +495,6 @@ mod guard_audit_tests {
         assert!(!contains_word("şkill komutu", "kill"));
         assert!(!contains_word("riş aracı", "ri"));
         assert!(contains_word("echo çrm; rm dosya.txt", "rm"));
-    }
-
-    #[test]
-    fn t2_10_p2_1_check_llama_protection_blocks_obfuscated_commands() {
-        assert!(check_llama_protection("ta`skkill /F /IM l\u{200B}lama-server.exe").is_err());
-        assert!(check_llama_protection("Stop-Process -Name st^rata -Force").is_err());
-        assert!(check_llama_protection("\u{FF4B}\u{FF49}\u{FF4C}\u{FF4C} 47831").is_err());
-        assert!(check_llama_protection("echo llama-server status").is_ok());
     }
 
     #[test]

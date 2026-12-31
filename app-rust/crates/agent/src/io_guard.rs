@@ -167,18 +167,6 @@ pub fn compute_throttle_step(
     }
 }
 
-pub fn ensure_io_guard_started(data_dir: &Path, supervisor: Arc<ProcessSupervisor>) {
-    let strata_port = std::env::var("MINUS_STRATA_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(18500);
-    let llama_port = std::env::var("MINUS_LLAMA_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(18081);
-    ensure_io_guard_started_with_ports(data_dir, supervisor, strata_port, llama_port);
-}
-
 pub fn ensure_io_guard_started_with_ports(
     data_dir: &Path,
     supervisor: Arc<ProcessSupervisor>,

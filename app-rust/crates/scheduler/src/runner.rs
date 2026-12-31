@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn tick_due_tasks_deduplicates_within_same_minute() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_sched_tick_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_sched_tick_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = ScheduledTaskStore::new(&tmp);
         let id = store
@@ -488,8 +488,8 @@ mod tests {
 
     #[test]
     fn in_flight_guard_prevents_concurrent_double_trigger_and_isolates_dirs() {
-        let d1 = std::env::temp_dir().join("jarvis_sched_dir_a");
-        let d2 = std::env::temp_dir().join("jarvis_sched_dir_b");
+        let d1 = std::env::temp_dir().join("minus_sched_dir_a");
+        let d2 = std::env::temp_dir().join("minus_sched_dir_b");
         let g1 = InFlightGuard::try_acquire(&d1, 999_001);
         assert!(g1.is_some(), "İlk in_flight kilidi alınabilmeli");
         assert!(
@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn tick_due_tasks_isolates_panics_and_runs_concurrently() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_sched_panic_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_sched_panic_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = ScheduledTaskStore::new(&tmp);
         let _id1 = store.create("Panikleyen", "* * * * *", "panic", &serde_json::json!({})).unwrap();

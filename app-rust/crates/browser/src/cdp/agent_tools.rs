@@ -22,7 +22,7 @@ fn parse_numeric_ref_id(args: &Value) -> Result<String, String> {
     Err("Geçersiz ref parametresi".into())
 }
 
-/// Saf-Rust CDP ajan tarayıcı aracı: Jarvis UI (:8765) sekmesine ASLA dokunmadan
+/// Saf-Rust CDP ajan tarayıcı aracı: Minus UI (:8765) sekmesine ASLA dokunmadan
 /// doğrudan sağdaki canlı WebView2 tarayıcı sekmesini kontrol eder (sıfır Node.js/Playwright kilidi).
 pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Value, String> {
     let eval_js_timeout = |expr: &str, timeout: Duration| -> Result<Value, String> {
@@ -84,7 +84,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 const allNodes = [];
                 const walk = (root) => {
                   try {
-                    root.querySelectorAll('[data-jarvis-ref]').forEach(el => el.removeAttribute('data-jarvis-ref'));
+                    root.querySelectorAll('[data-minus-ref]').forEach(el => el.removeAttribute('data-minus-ref'));
                     root.querySelectorAll(q).forEach(el => allNodes.push(el));
                     root.querySelectorAll('*').forEach(el => { if (el.shadowRoot) walk(el.shadowRoot); });
                   } catch {}
@@ -118,7 +118,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                   sigCounts.set(sig, sc);
                   if (sc > 12 && tag === 'a') continue;
                   const refId = elements.length + 1;
-                  el.setAttribute('data-jarvis-ref', String(refId));
+                  el.setAttribute('data-minus-ref', String(refId));
                   const item = { ref: refId, role: tag === 'a' ? 'link' : (el.getAttribute('role') || tag) };
                   if (label) item.text = label;
                   if (tag === 'input' || tag === 'textarea' || tag === 'select') {
@@ -133,8 +133,8 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                   elements.push(item);
                   if (elements.length >= 60) break;
                 }
-                const consoleErrs = (window.__jarvisConsoleLog || []).filter(x => x.level !== 'warn').slice(-12);
-                const netErrs = (window.__jarvisNetLog || []).slice(-12);
+                const consoleErrs = (window.__minusConsoleLog || []).filter(x => x.level !== 'warn').slice(-12);
+                const netErrs = (window.__minusNetLog || []).slice(-12);
                 return { url: location.href, title: document.title, text, selection, console_errors: consoleErrs, net_errors: netErrs, elements };
             })()"#;
             let raw_snap = eval_js(js)?;
@@ -167,7 +167,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     const sel = {sel_js};
                     const txt = {txt_js}.toLocaleLowerCase('tr-TR');
                     const findRefDeep = (root, id) => {{
-                      let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
+                      let hit = root.querySelector(`[data-minus-ref="${{id}}"]`);
                       if (hit) return hit;
                       for (const n of root.querySelectorAll('*')) {{
                         if (n.shadowRoot) {{ hit = findRefDeep(n.shadowRoot, id); if (hit) return hit; }}
@@ -207,7 +207,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                         const sel = {sel_js};
                         const valText = {text_js};
                         const findRefDeep = (root, id) => {{
-                      let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
+                      let hit = root.querySelector(`[data-minus-ref="${{id}}"]`);
                       if (hit) return hit;
                       for (const n of root.querySelectorAll('*')) {{
                         if (n.shadowRoot) {{ hit = findRefDeep(n.shadowRoot, id); if (hit) return hit; }}
@@ -282,7 +282,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                     const sel = {sel_js};
                     const target = {val_js}.toLocaleLowerCase('tr-TR');
                     const findRefDeep = (root, id) => {{
-                      let hit = root.querySelector(`[data-jarvis-ref="${{id}}"]`);
+                      let hit = root.querySelector(`[data-minus-ref="${{id}}"]`);
                       if (hit) return hit;
                       for (const n of root.querySelectorAll('*')) {{
                         if (n.shadowRoot) {{ hit = findRefDeep(n.shadowRoot, id); if (hit) return hit; }}
@@ -330,11 +330,11 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             eval_js_timeout(&js, Duration::from_millis(timeout_ms.saturating_add(3000)))
         }
         "browser_console" | "console" | "console_messages" => {
-            let raw = eval_js("(() => ({ items: (window.__jarvisConsoleLog || []).slice(-30) }))()")?;
+            let raw = eval_js("(() => ({ items: (window.__minusConsoleLog || []).slice(-30) }))()")?;
             Ok(redact_and_cap_tool_json(&raw, MAX_AGENT_TOOL_JSON_BYTES))
         }
         "browser_network" | "network" | "network_requests" => {
-            let raw = eval_js("(() => ({ items: (window.__jarvisNetLog || []).slice(-30) }))()")?;
+            let raw = eval_js("(() => ({ items: (window.__minusNetLog || []).slice(-30) }))()")?;
             Ok(redact_and_cap_tool_json(&raw, MAX_AGENT_TOOL_JSON_BYTES))
         }
         "browser_screenshot" | "screenshot" => {
@@ -342,13 +342,13 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
             if badges {
                 let _ = eval_js(
                     r#"(() => {
-                        document.querySelectorAll('.__jarvis-som-badge').forEach(e => e.remove());
-                        for (const el of document.querySelectorAll('[data-jarvis-ref]')) {
+                        document.querySelectorAll('.__minus-som-badge').forEach(e => e.remove());
+                        for (const el of document.querySelectorAll('[data-minus-ref]')) {
                             const r = el.getBoundingClientRect();
                             if (r.width < 2 || r.height < 2) continue;
                             const b = document.createElement('div');
-                            b.className = '__jarvis-som-badge';
-                            b.textContent = el.getAttribute('data-jarvis-ref');
+                            b.className = '__minus-som-badge';
+                            b.textContent = el.getAttribute('data-minus-ref');
                             b.style.cssText = `position:fixed;left:${Math.max(0,r.left)}px;top:${Math.max(0,r.top)}px;z-index:2147483647;background:#ef4444;color:#fff;font:700 11px/1 monospace;padding:2px 4px;border-radius:4px;pointer-events:none;box-shadow:0 1px 3px rgba(0,0,0,.6);`;
                             document.body.appendChild(b);
                         }
@@ -362,7 +362,7 @@ pub fn cdp_run_agent_tool(ws_url: &str, tool: &str, args: &Value) -> Result<Valu
                 json!({ "format": "jpeg", "quality": 65 }),
             );
             if badges {
-                let _ = eval_js("document.querySelectorAll('.__jarvis-som-badge').forEach(e => e.remove())");
+                let _ = eval_js("document.querySelectorAll('.__minus-som-badge').forEach(e => e.remove())");
             }
             let res = shot?;
             let b64 = res

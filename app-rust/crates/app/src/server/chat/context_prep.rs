@@ -565,7 +565,7 @@ mod tests {
         assert!(should_inject_auto_context("eski notlarımdaki arayüz raporunu bul", true));
         assert!(should_inject_auto_context("ESKİ SOHBET içinde ne demiştik?", true));
         assert!(should_inject_auto_context("KAYDETTİĞİM ayarları göster", true));
-        assert!(should_inject_auto_context("Jarvis Web Arayüzü tasarım raporunu incele", true));
+        assert!(should_inject_auto_context("Minus Web Arayüzü tasarım raporunu incele", true));
         // Kısa açık hatırlatma sorguları (<15 krk) artık engellenmemeli
         assert!(should_inject_auto_context("notlarımı aç", true));
         assert!(should_inject_auto_context("API key nerede", true));

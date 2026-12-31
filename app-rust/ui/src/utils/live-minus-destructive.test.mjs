@@ -80,9 +80,8 @@ test.before(async () => {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
-      JARVIS_WEB_PORT: String(PORT),
-      JARVIS_AUTO_HIZ: "0",
-      JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
+      MINUS_WEB_PORT: String(PORT),
+      MINUS_WEB_SESSION_DB: TMP_SESSION_DB,
     },
     stdio: "ignore",
   });
@@ -301,7 +300,7 @@ test("LIVE 4: /api/local-media & /api/local-image güvenlik, 206 Range, 0-bayt v
 
 test("LIVE 5: 40 eşzamanlı istek fırtınası + fuzzing + izole oturum tam yaşam döngüsü", async () => {
   // 5a. 40 paralel istek fırtınası
-  const endpoints = ["/api/status", "/api/tools", "/api/sessions", "/api/models", "/api/hooks", "/api/logs", "/api/ping", "/api/health"];
+  const endpoints = ["/api/status", "/api/tools", "/api/sessions", "/api/models", "/api/logs", "/api/ping", "/api/health"];
   const storm = Array.from({ length: 40 }, (_, i) => fetch(`${BASE_URL}${endpoints[i % endpoints.length]}`));
   const t0 = performance.now();
   const responses = await Promise.all(storm);

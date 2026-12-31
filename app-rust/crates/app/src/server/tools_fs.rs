@@ -177,31 +177,6 @@ pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
     }
 }
 
-fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_write: bool) -> PathBuf {
     let target = std::path::PathBuf::from(p_str);
     if target.is_absolute() {
@@ -520,7 +495,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             let Some(encoded) = encoding.encode(&updated) else {
                 return Some("Hata: Yeni metin dosyanın ANSI (Windows-1254) kodlamasında yazılamıyor; dosyayı UTF-8 olarak write_file ile yeniden yaz.".to_string());
             };
-            match minus_tools::atomic_write_bytes(&abs, &encoded) {
+            match write_atomic(&abs, &encoded) {
                 Ok(()) => {
                     let syntax_note = hooks::validate_file_syntax(p_str, &updated)
                         .map(|w| format!("\n[UYARI] {w}"))
@@ -629,7 +604,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             {
                 eprintln!("[tools_fs] write_file snapshot hatası ({}): {e}", shown(&abs));
             }
-            match atomic_write_text(&abs, content) {
+            match write_atomic(&abs, content.as_bytes()) {
                 Ok(()) => {
                     let syntax_note = hooks::validate_file_syntax(p_str, content)
                         .map(|w| format!("\n[UYARI] {w}"))
@@ -836,17 +811,6 @@ mod security_tests {
         assert!(is_protected_windows_path(Path::new(r"C:\proj\COM1")));
         assert!(is_protected_windows_path(Path::new("/etc/shadow")));
         assert!(!is_protected_windows_path(Path::new(r"C:\Users\serve\Minus\README.md")));
-    }
-
-    #[test]
-    fn atomic_write_text_replaces_existing_file() {
-        let dir = std::env::temp_dir().join(format!("minus_atomic_write_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join("note.txt");
-        super::atomic_write_text(&p, "first").unwrap();
-        super::atomic_write_text(&p, "second").unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "second");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

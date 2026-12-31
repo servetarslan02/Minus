@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 from datetime import date
 
-UA = {"User-Agent": "OyunStudyo-Jarvis/1.0"}
+UA = {"User-Agent": "OyunStudyo-Minus/1.0"}
 
 
 def anahtar(ad):

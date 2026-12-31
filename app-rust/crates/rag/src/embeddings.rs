@@ -522,7 +522,7 @@ pub async fn fetch_embeddings_smart(
 /// doğru kaynağı canlı test eder.
 pub async fn test_cloud_embeddings(http: &Client, data_dir: &Path) -> Value {
     let cfg = load_embed_config(data_dir);
-    let probe = vec!["Jarvis embedding bağlantısı testi".to_string()];
+    let probe = vec!["Minus embedding bağlantısı testi".to_string()];
 
     // Disabled modu: dış ağa çıkmadan FTS5/Hash aktif olarak bildir.
     if cfg.provider == "disabled" {

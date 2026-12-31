@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn profile_stats_store_records_and_summarizes() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_stats_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_stats_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = ProfileStatsStore::new(&tmp);
         store
@@ -63,7 +63,7 @@ mod tests {
                 tool_calls: 2,
                 tool_healed: 1,
                 tool_errors: 0,
-                client: "jarvis-ui".into(),
+                client: "minus-ui".into(),
             })
             .unwrap();
         assert_eq!(store.summary(10)["by_model"].as_array().unwrap().len(), 1);

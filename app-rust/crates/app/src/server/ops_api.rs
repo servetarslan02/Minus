@@ -1,10 +1,5 @@
 use super::*;
-pub(super) async fn api_hooks_clean_screen(Json(body): Json<Value>) -> Json<Value> {
-    let tool = body.get("tool").and_then(|v| v.as_str()).unwrap_or("ekran.Snapshot");
-    let args = body.get("args").cloned().unwrap_or(json!({}));
-    Json(json!({ "ok": true, "tool": tool, "cleaned": hooks::clean_screen_params(tool, &args) }))
-}
-
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 pub(super) async fn api_hooks_check_code(Json(body): Json<Value>) -> Json<Value> {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -19,13 +14,6 @@ pub(super) async fn api_hooks_check_code(Json(body): Json<Value>) -> Json<Value>
 pub(super) async fn api_hooks_check_shell(Json(body): Json<Value>) -> Json<Value> {
     let cmd = body.get("command").and_then(|v| v.as_str()).unwrap_or("");
     let hint = guard::posix_hint(cmd);
-    if let Err(reason) = crate::v4::system::global_self_kill_guard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .check_shell_command(cmd)
-    {
-        return Json(json!({ "ok": false, "allowed": false, "error": reason, "posix_hint": hint }));
-    }
     match guard::check_command(cmd) {
         Ok(()) => Json(json!({ "ok": true, "allowed": true, "posix_hint": hint })),
         Err(reason) => Json(json!({ "ok": false, "allowed": false, "error": reason, "posix_hint": hint })),
@@ -114,76 +102,6 @@ pub(super) async fn api_logs_get(
     }
 }
 
-pub(super) async fn api_hooks_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let hooks_dir = state.paths.hooks_dir.clone();
-    let hooks = tokio::task::spawn_blocking(move || {
-        let mut hooks = Vec::new();
-        if let Ok(entries) = fs::read_dir(&hooks_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_file() {
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    hooks.push(json!({ "name": name, "size": size }));
-                }
-            }
-        }
-        hooks
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "hooks": hooks }))
-}
-
-pub(super) async fn api_hooks_get(
-    State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    let Some(p) = safe_resolve_under(&state.paths.hooks_dir, &name) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçersiz hook" }))).into_response();
-    };
-    match tokio::task::spawn_blocking(move || fs::read_to_string(&p)).await {
-        Ok(Ok(content)) => Json(json!({ "name": name, "content": content })).into_response(),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            (StatusCode::NOT_FOUND, Json(json!({ "error": "Hook dosyası bulunamadı" }))).into_response()
-        }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Hook okunamadı: {e}") })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Hook okuma görevi başarısız: {e}") })),
-        )
-            .into_response(),
-    }
-}
-
-fn b64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 const WARM_PS_DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_PS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -199,7 +117,6 @@ impl WarmPsWorker {
         let mut ps_cmd = Command::new("powershell.exe");
         ps_cmd
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"])
-            .env("JARVIS_TEMP_DIR", minus_core::jarvis_temp_dir())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -209,22 +126,18 @@ impl WarmPsWorker {
             ps_cmd.creation_flags(0x0800_0000);
         }
         let mut child = ps_cmd.spawn().map_err(|e| format!("Warm PS başlatma hatası: {e}"))?;
-        let _ = minus_core::assign_child_to_global_job(&child);
-        let kill_child = |c: &mut std::process::Child| {
-            let _ = c.kill();
-            let _ = c.wait();
-        };
+        let _ = minus_core::assign_shell_to_job(&child);
         let mut stdin = match child.stdin.take() {
             Some(s) => s,
             None => {
-                kill_child(&mut child);
+                kill_process_tree(&mut child);
                 return Err("Warm PS stdin yok".to_string());
             }
         };
         let stdout_pipe = match child.stdout.take() {
             Some(s) => s,
             None => {
-                kill_child(&mut child);
+                kill_process_tree(&mut child);
                 return Err("Warm PS stdout yok".to_string());
             }
         };
@@ -258,12 +171,12 @@ impl WarmPsWorker {
                 "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'"
             ) {
                 drop(stdin);
-                kill_child(&mut child);
+                kill_process_tree(&mut child);
                 return Err(format!("Warm PS init yazma hatası: {e}"));
             }
             if let Err(e) = stdin.flush() {
                 drop(stdin);
-                kill_child(&mut child);
+                kill_process_tree(&mut child);
                 return Err(format!("Warm PS init flush hatası: {e}"));
             }
         }
@@ -283,8 +196,8 @@ impl WarmPsWorker {
             format!("{fallback:016x}")
         });
         let marker = format!("__MINUS_PS_DONE_{}_{}__:", self.seq, nonce_hex);
-        let cmd_b64 = b64_encode(cmd.as_bytes());
-        let cwd_b64 = b64_encode(cwd.to_string_lossy().as_bytes());
+        let cmd_b64 = BASE64.encode(cmd);
+        let cwd_b64 = BASE64.encode(cwd.to_string_lossy().as_bytes());
         let script = format!(
             "$global:LASTEXITCODE=0; $__out=@(); $__err=@(); $__exc=''; try {{ $__cwd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cwd_b64}')); $__cmd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}')); Set-Location -LiteralPath $__cwd -ErrorAction Stop; $__raw=& ([ScriptBlock]::Create($__cmd)) 2>&1; foreach($__it in $__raw){{ if($__it -is [System.Management.Automation.ErrorRecord]){{ $__err+=$__it }} else {{ $__out+=$__it }} }} }} catch {{ $__exc=$_.ToString() + \"`n\"; if($global:LASTEXITCODE -eq 0){{ $global:LASTEXITCODE=1 }} }}; $__rc=0; if($null -ne $global:LASTEXITCODE){{ $__rc=[int]$global:LASTEXITCODE }}; $__os=''; if($__out.Count -gt 0){{ $__os=($__out | Out-String) }}; $__es=''; if($__err.Count -gt 0){{ $__es=($__err | Out-String) }}; if($__exc -ne ''){{ $__es+=$__exc }}; $__j=@{{rc=$__rc;out=$__os;err=$__es}} | ConvertTo-Json -Compress -Depth 2; [Console]::Out.WriteLine('{marker}'+$__j); [Console]::Out.Flush()"
         );
@@ -339,8 +252,7 @@ impl WarmPsWorker {
     }
 
     fn kill_quiet(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_process_tree(&mut self.child);
     }
 }
 
@@ -409,7 +321,6 @@ fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String
     let mut ps_cmd = Command::new("powershell.exe");
     ps_cmd
         .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full])
-        .env("JARVIS_TEMP_DIR", minus_core::jarvis_temp_dir())
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -420,7 +331,7 @@ fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String
         ps_cmd.creation_flags(0x0800_0000);
     }
     let mut child = ps_cmd.spawn().map_err(|e| e.to_string())?;
-    let _ = minus_core::assign_child_to_global_job(&child);
+    let _ = minus_core::assign_shell_to_job(&child);
     let stdout_handle = child.stdout.take().map(|p| read_pipe_bounded(p, MAX_PS_OUTPUT_BYTES));
     let stderr_handle = child.stderr.take().map(|p| read_pipe_bounded(p, MAX_PS_OUTPUT_BYTES));
     let deadline = std::time::Instant::now() + timeout;
@@ -429,15 +340,13 @@ fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     return Err(format!("Soğuk PS zaman aşımı ({} sn)", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 return Err(e.to_string());
             }
         }
@@ -483,16 +392,6 @@ pub(super) async fn api_shell(
     if let Err(reason) = guard::check_command(cmd) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": reason, "posix_hint": hint }))).into_response();
     }
-    if let Err(reason) = crate::v4::system::global_self_kill_guard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .check_shell_command(cmd)
-    {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": reason, "posix_hint": hint }))).into_response();
-    }
-    if let Err(reason) = state.supervisor.check_shell_command(cmd) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": reason, "posix_hint": hint }))).into_response();
-    }
     let cwd = match validate_shell_cwd(body.get("cwd").and_then(|v| v.as_str()), &state.paths.root) {
         Ok(p) => p,
         Err(e) => return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -521,27 +420,15 @@ pub(super) async fn api_shell(
     }
 }
 
-pub(super) async fn serve_static(
-    State(_state): State<Arc<AppState>>,
-    _headers: HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    let raw_path = uri.path().trim_start_matches('/');
-    if raw_path.split('/').any(|seg| seg == "..") {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-
-    let (served_path, bytes) = if raw_path.is_empty() {
-        match get_embedded_asset("index.html") {
-            Some(b) => ("index.html", b),
-            None => return StatusCode::NOT_FOUND.into_response(),
-        }
-    } else if let Some(b) = get_embedded_asset(raw_path) {
-        (raw_path, b)
-    } else if let Some(b) = get_embedded_asset("index.html") {
-        ("index.html", b)
-    } else {
-        return StatusCode::NOT_FOUND.into_response();
+/// Gömülü arayüz dosyaları. Olmayan bir uç arayüz sayfasıyla "başarılı" görünmesin diye 404 alır.
+pub(super) async fn serve_static(uri: axum::http::Uri) -> Response {
+    let served_path = match uri.path().trim_start_matches('/') {
+        "" => "index.html",
+        path => path,
+    };
+    let Some(bytes) = get_embedded_asset(served_path) else {
+        let error = format!("Böyle bir adres yok: {}", uri.path());
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": error }))).into_response();
     };
 
     let mime = mime_guess::from_path(served_path).first_or_octet_stream();

@@ -14,15 +14,54 @@ async fn wait_job_cancelled(job: &StreamJob) {
     }
 }
 
+#[derive(Default)]
 pub(super) struct StreamRoundOutcome {
     pub(super) round_text: String,
     pub(super) calls_to_run: Vec<(String, String, Value, Option<String>)>,
     pub(super) should_break: bool,
     pub(super) context_overflow: bool,
-    pub(super) stream_failed: bool,
-    pub(super) error_text: Option<String>,
+    pub(super) error: Option<StreamError>,
     pub(super) finish_reason: Option<String>,
     pub(super) text_loop_warning: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) enum StreamError {
+    /// Motor yanıtın ortasında kapandı ya da bağlantı koptu; aynı istek yeniden denenebilir.
+    EngineLost(String),
+    Failed(String),
+}
+
+impl StreamError {
+    fn from_engine(message: String) -> Self {
+        if engine_is_down(&message) {
+            Self::EngineLost(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::EngineLost(detail) => {
+                format!("Model motoruna ulaşılamıyor. Ayrıntı: {}", truncate_utf8_chars(&detail, 300))
+            }
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+/// Akıştaki hata iletisi. OpenAI uyumlu sunucular `data: {"error": …}`, bazıları `event: error` gönderir.
+fn sse_error(event: Option<&str>, data: &str) -> Option<String> {
+    let parsed: Option<Value> = serde_json::from_str(data).ok();
+    let error = parsed.as_ref().and_then(|v| v.get("error")).filter(|e| !e.is_null());
+    if error.is_none() && event != Some("error") {
+        return None;
+    }
+    let message = error
+        .and_then(|e| e.get("message").unwrap_or(e).as_str())
+        .or_else(|| parsed.as_ref()?.get("message")?.as_str());
+    Some(message.unwrap_or(data).to_string())
 }
 
 struct LiveMetricsGuard<'a>(&'a Arc<AppState>);
@@ -57,6 +96,7 @@ fn push_bounded_str(dst: &mut String, chunk: &str, max_bytes: usize) {
 }
 
 /// Bir model turunun değişmeyen girdileri.
+#[derive(Clone, Copy)]
 pub(super) struct RoundRequest<'a> {
     pub(super) state_bg: &'a Arc<AppState>,
     pub(super) job_bg: &'a Arc<StreamJob>,
@@ -86,11 +126,74 @@ pub(super) struct TurnProgress<'a> {
     pub(super) total_tool_errors: &'a mut u32,
 }
 
-pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> StreamRoundOutcome {
+impl TurnProgress<'_> {
+    fn reborrow(&mut self) -> TurnProgress<'_> {
+        TurnProgress {
+            full_text: self.full_text,
+            full_reasoning: self.full_reasoning,
+            total_gen_tok: self.total_gen_tok,
+            sent_stopped: self.sent_stopped,
+            rep_guard: self.rep_guard,
+            turn_telem: self.turn_telem,
+            sentence_buf: self.sentence_buf,
+            total_tool_healed: self.total_tool_healed,
+            total_tool_errors: self.total_tool_errors,
+        }
+    }
+}
+
+const MAX_ENGINE_RECOVERIES: usize = 2;
+
+/// Modelden bir tur yanıt alır. Yerel motor yarıda kapanırsa yanıt kesildiği yerden sürdürülür;
+/// kullanıcı yalnızca kurtarma da başarısız olursa hata görür.
+pub(super) async fn run_stream_round(request: RoundRequest<'_>, mut progress: TurnProgress<'_>) -> StreamRoundOutcome {
+    let mut partial = String::new();
+    let mut resumed: Vec<Value> = Vec::new();
+    let mut recoveries = 0;
+    let reasoning_start = progress.full_reasoning.len();
+    loop {
+        let messages = if resumed.is_empty() { request.messages } else { &resumed };
+        let mut outcome = stream_once(RoundRequest { messages, ..request }, progress.reborrow()).await;
+        outcome.round_text.insert_str(0, &partial);
+        let Some(error) = outcome.error.take() else {
+            return outcome;
+        };
+        let recoverable = matches!(error, StreamError::EngineLost(_))
+            && request.cloud_provider.is_none()
+            && recoveries < MAX_ENGINE_RECOVERIES
+            && restart_engine(request.state_bg).await;
+        if recoverable {
+            recoveries += 1;
+            eprintln!("[minus-chat] motor yanıt sırasında kapandı, sürdürülüyor ({recoveries}/{MAX_ENGINE_RECOVERIES}): {error:?}");
+            push_sse_event(request.job_bg, Bytes::from_static(b"data: {\"type\":\"engine_restarting\"}\n\n"));
+            partial = outcome.round_text;
+            let reasoning = progress.full_reasoning.get(reasoning_start..).unwrap_or_default();
+            if !partial.is_empty() || !reasoning.is_empty() {
+                resumed = request.messages.to_vec();
+                resumed.push(json!({ "role": "assistant", "content": partial, "reasoning_content": reasoning }));
+            }
+            continue;
+        }
+        let event = json!({ "type": "error", "error": error.into_message() });
+        push_sse_event(request.job_bg, Bytes::from(format!("data: {event}\n\n")));
+        *progress.sent_stopped = true;
+        outcome.should_break = true;
+        outcome.error = event["error"].as_str().map(|m| StreamError::Failed(m.to_string()));
+        return outcome;
+    }
+}
+
+async fn restart_engine(state: &Arc<AppState>) -> bool {
+    // Bağlantı, süreç bitişinden bir an önce kopar.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || minus_agent::strata_mgr::restart_lost_engine(&state)).await.unwrap_or(false)
+}
+
+async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> StreamRoundOutcome {
     let RoundRequest { state_bg, job_bg, backend_base, request_model, cloud_provider, messages, tools_schema, reasoning_effort_bg, max_tokens, round, round_prompt_tok, prev_cached_ctx, can_retry_overflow } = request;
     let TurnProgress { full_text, full_reasoning, total_gen_tok, sent_stopped, rep_guard, turn_telem, sentence_buf, total_tool_healed, total_tool_errors } = progress;
     let push = |b: Bytes| push_sse_event(job_bg, b);
-    let mut should_break = false;
     let mut context_overflow = false;
     let chat_template_kwargs = if reasoning_effort_bg == "off" {
                     json!({
@@ -121,6 +224,11 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                     "reasoning_effort": top_level_effort,
                     "chat_template_kwargs": chat_template_kwargs
                 });
+                // Son mesaj yarım kalmış bir yanıtsa model yeni tura başlamaz, son harften sürdürür.
+                if cloud_provider.is_none() && messages.last().is_some_and(|m| m["role"] == "assistant") {
+                    llama_payload["continue_final_message"] = json!(true);
+                    llama_payload["add_generation_prompt"] = json!(false);
+                }
                 if let Some(mt) = max_tokens.filter(|&v| v > 0)
                     && let Some(obj) = llama_payload.as_object_mut()
                 {
@@ -178,8 +286,7 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                 let mut tc_acc: std::collections::BTreeMap<usize, (String, String, String)> =
                     std::collections::BTreeMap::new();
                 let mut current_sse_event: Option<String> = None;
-                let mut round_error = false;
-                let mut round_error_text: Option<String> = None;
+                let mut stream_error: Option<StreamError> = None;
                 let mut saw_done_or_finish = false;
                 let mut text_loop_warning: Option<String> = None;
                 let mut last_finish_reason: Option<String> = None;
@@ -196,8 +303,7 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                             calls_to_run: Vec::new(),
                             should_break: true,
                             context_overflow: false,
-                            stream_failed: false,
-                            error_text: None,
+                            error: None,
                             finish_reason: last_finish_reason,
                             text_loop_warning: None,
                         };
@@ -288,22 +394,8 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                             let trimmed = data_str.trim();
                                             if trimmed == "[DONE]" {
                                                 saw_done_or_finish = true;
-                                            } else if current_sse_event.as_deref() == Some("error") {
-                                                let err_s = serde_json::from_str::<Value>(trimmed)
-                                                    .ok()
-                                                    .and_then(|v| {
-                                                        v.pointer("/error/message")
-                                                            .or_else(|| v.get("error"))
-                                                            .or_else(|| v.get("message"))
-                                                            .and_then(|x| x.as_str())
-                                                            .map(String::from)
-                                                    })
-                                                    .unwrap_or_else(|| trimmed.to_string());
-                                                let msg = json!({ "type": "error", "error": err_s });
-                                                push(Bytes::from(format!("data: {msg}\n\n")));
-                                                *sent_stopped = true;
-                                                round_error = true;
-                                                round_error_text = Some(err_s);
+                                            } else if let Some(message) = sse_error(current_sse_event.as_deref(), trimmed) {
+                                                stream_error = Some(StreamError::from_engine(message));
                                             } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                                                 turn_telem.ingest_chunk(&v);
                                                 if v.pointer("/choices/0/finish_reason")
@@ -316,32 +408,18 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                         }
                                     }
                                     if !saw_done_or_finish
-                                        && !round_error
+                                        && stream_error.is_none()
                                         && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled
                                         && text_loop_warning.is_none()
                                     {
-                                        let err_s = "LLM akışı beklenmedik şekilde kesildi (EOF / motor bağlantısı koptu)".to_string();
-                                        let msg = json!({
-                                            "type": "error",
-                                            "error": err_s
-                                        });
-                                        push(Bytes::from(format!("data: {msg}\n\n")));
-                                        *sent_stopped = true;
-                                        round_error = true;
-                                        round_error_text = Some(err_s);
+                                        stream_error = Some(StreamError::EngineLost("akış bitiş işareti gelmeden kapandı".into()));
                                     }
                                     break;
                                 }
                                 Err(_) => {
-                                    let err_s = format!("LLM akışı {STREAM_CHUNK_IDLE_TIMEOUT_SECS} sn boyunca yanıt vermedi (idle timeout)");
-                                    let msg = json!({
-                                        "type": "error",
-                                        "error": err_s
-                                    });
-                                    push(Bytes::from(format!("data: {msg}\n\n")));
-                                    *sent_stopped = true;
-                                    round_error = true;
-                                    round_error_text = Some(err_s);
+                                    stream_error = Some(StreamError::Failed(format!(
+                                        "Model {STREAM_CHUNK_IDLE_TIMEOUT_SECS} sn boyunca yanıt vermedi."
+                                    )));
                                     break;
                                 }
                             };
@@ -351,15 +429,7 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                     raw_buf.extend_from_slice(&chunk);
                                     if raw_buf.len() > MAX_SSE_LINE_BYTES {
                                         raw_buf.clear();
-                                        let err_s = "LLM SSE satır tamponu 4 MB üst sınırını aştı".to_string();
-                                        let msg = json!({
-                                            "type": "error",
-                                            "error": err_s
-                                        });
-                                        push(Bytes::from(format!("data: {msg}\n\n")));
-                                        *sent_stopped = true;
-                                        round_error = true;
-                                        round_error_text = Some(err_s);
+                                        stream_error = Some(StreamError::Failed("Modelden gelen tek satır 4 MB sınırını aştı.".into()));
                                         break;
                                     }
                                     while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
@@ -375,22 +445,8 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                         }
                                         if let Some(data_str) = line.strip_prefix("data:") {
                                             let trimmed = data_str.trim();
-                                            if current_sse_event.as_deref() == Some("error") {
-                                                let err_s = serde_json::from_str::<Value>(trimmed)
-                                                    .ok()
-                                                    .and_then(|v| {
-                                                        v.pointer("/error/message")
-                                                            .or_else(|| v.get("error"))
-                                                            .or_else(|| v.get("message"))
-                                                            .and_then(|x| x.as_str())
-                                                            .map(String::from)
-                                                    })
-                                                    .unwrap_or_else(|| trimmed.to_string());
-                                                let msg = json!({ "type": "error", "error": err_s });
-                                                push(Bytes::from(format!("data: {msg}\n\n")));
-                                                *sent_stopped = true;
-                                                round_error = true;
-                                                round_error_text = Some(err_s);
+                                            if let Some(message) = sse_error(current_sse_event.as_deref(), trimmed) {
+                                                stream_error = Some(StreamError::from_engine(message));
                                                 break;
                                             }
                                             if trimmed == "[DONE]" {
@@ -506,7 +562,7 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                                             });
                                                             push(Bytes::from(format!("data: {ev_s}\n\n")));
                                                         }
-                                                        if round_error || text_loop_warning.is_some() {
+                                                        if text_loop_warning.is_some() {
                                                             break;
                                                         }
                                                     }
@@ -569,17 +625,12 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                             }
                                         }
                                     }
-                                    if text_loop_warning.is_some() {
+                                    if text_loop_warning.is_some() || stream_error.is_some() {
                                         break;
                                     }
                                 }
                                 Err(e) => {
-                                    let err_s = e.to_string();
-                                    let msg = json!({ "type": "error", "error": err_s });
-                                    push(Bytes::from(format!("data: {msg}\n\n")));
-                                    *sent_stopped = true;
-                                    round_error = true;
-                                    round_error_text = Some(err_s);
+                                    stream_error = Some(StreamError::EngineLost(e.to_string()));
                                     break;
                                 }
                             }
@@ -588,19 +639,16 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                     Err((code, txt)) => {
                         if code != 502 && can_retry_overflow && is_context_overflow_error(code, &txt) {
                             context_overflow = true;
-                            round_error = true;
                         } else {
-                            let err_text = if code == 502 { txt } else { format!("HTTP {code}: {txt}") };
-                            let msg = json!({ "type": "error", "error": err_text });
-                            push(Bytes::from(format!("data: {msg}\n\n")));
-                            *sent_stopped = true;
-                            round_error = true;
-                            round_error_text = Some(err_text);
+                            stream_error = Some(match code {
+                                502 => StreamError::EngineLost(txt),
+                                _ => StreamError::from_engine(format!("HTTP {code}: {txt}")),
+                            });
                         }
                     }
                 }
                 *total_gen_tok = total_gen_tok.saturating_add(last_gen_tok_est);
-                if text_loop_warning.is_some() || context_overflow || *sent_stopped || round_error {
+                if text_loop_warning.is_some() || context_overflow || *sent_stopped || stream_error.is_some() {
                     let (fl_r, fl_c) = think_splitter.flush();
                     if !fl_r.is_empty() {
                         push_bounded_str(full_reasoning, &fl_r, MAX_ACCUMULATED_TEXT_BYTES);
@@ -611,14 +659,21 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                     }
                 }
                 if let Some(warn) = text_loop_warning {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: false, stream_failed: false, error_text: None, finish_reason: last_finish_reason, text_loop_warning: Some(warn) };
+                    return StreamRoundOutcome { round_text, finish_reason: last_finish_reason, text_loop_warning: Some(warn), ..Default::default() };
                 }
                 if context_overflow {
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break: false, context_overflow: true, stream_failed: false, error_text: None, finish_reason: last_finish_reason, text_loop_warning: None };
+                    return StreamRoundOutcome { round_text, context_overflow: true, finish_reason: last_finish_reason, ..Default::default() };
                 }
-                if *sent_stopped || round_error {
-                    should_break = true;
-                    return StreamRoundOutcome { round_text, calls_to_run: Vec::new(), should_break, context_overflow: false, stream_failed: round_error, error_text: round_error_text, finish_reason: last_finish_reason, text_loop_warning: None };
+                if *sent_stopped || stream_error.is_some() {
+                    // Gösterilmemiş yarım araç çağrısı metni yanıtın parçası değildir.
+                    round_text.truncate(round_text.len().saturating_sub(tag_hold.held_len()));
+                    return StreamRoundOutcome {
+                        round_text,
+                        should_break: true,
+                        error: stream_error,
+                        finish_reason: last_finish_reason,
+                        ..Default::default()
+                    };
                 }
 
                 // Native delta.tool_calls (relaxed_json onarımıyla) veya span-izole çok formatlı fallback
@@ -653,8 +708,7 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
                                 calls_to_run: Vec::new(),
                                 should_break: false,
                                 context_overflow: false,
-                                stream_failed: false,
-                                error_text: None,
+                                error: None,
                                 finish_reason: last_finish_reason,
                                 text_loop_warning: Some(loop_err),
                             };
@@ -732,10 +786,9 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, progress: TurnPr
     StreamRoundOutcome {
         round_text,
         calls_to_run,
-        should_break,
+        should_break: false,
         context_overflow: false,
-        stream_failed: false,
-        error_text: None,
+        error: None,
         finish_reason: last_finish_reason,
         text_loop_warning: None,
     }
@@ -784,7 +837,28 @@ fn unwrap_expert_call(call: &Value) -> Result<(String, Value, bool), String> {
 }
 
 /// Yerel motor (llama-server / Strata) henüz ağırlıkları VRAM'e yüklerken dönen geçici 503/loading hatalarını tanır.
+/// Strata'nın "motor öldü" bildirimleri: akış içinde ya da 503 yanıtında gelir, beklemekle geçmez.
+fn engine_is_down(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    [
+        "engine stopped",
+        "engine ended",
+        "engine exited",
+        "engine restarted while",
+        "engine is not running",
+        "engine is unavailable",
+        "engine could not be started",
+        "engine did not start",
+        "gpu reported a fatal error",
+    ]
+    .iter()
+    .any(|phrase| low.contains(phrase))
+}
+
 fn is_model_loading_error(code: u16, txt: &str) -> bool {
+    if engine_is_down(txt) {
+        return false;
+    }
     if code == 503 {
         return true;
     }
@@ -797,7 +871,7 @@ fn is_model_loading_error(code: u16, txt: &str) -> bool {
 
 #[cfg(test)]
 mod stream_round_tests {
-    use super::{is_model_loading_error, unwrap_expert_call};
+    use super::{sse_error, StreamError, is_model_loading_error, unwrap_expert_call};
     use serde_json::json;
 
     #[test]
@@ -814,6 +888,18 @@ mod stream_round_tests {
         assert!(unwrap_expert_call(&json!({"args": {"url": "x"}})).is_err());
         assert!(unwrap_expert_call(&json!({"server": "x", "tool": "call_mcp", "args": {}})).unwrap_err().contains("own name"));
         assert!(unwrap_expert_call(&json!({"tool": "call_expert_tool"})).is_err());
+    }
+
+    #[test]
+    fn stream_errors_are_recognised_in_both_wire_formats() {
+        let died = r#"{"error":{"type":"server_error","message":"the engine stopped unexpectedly (process exited)"}}"#;
+        let message = sse_error(None, died).unwrap();
+        assert!(matches!(StreamError::from_engine(message), StreamError::EngineLost(_)));
+        assert_eq!(sse_error(None, r#"{"error":"kota doldu"}"#).as_deref(), Some("kota doldu"));
+        assert_eq!(sse_error(Some("error"), r#"{"message":"x"}"#).as_deref(), Some("x"));
+        assert_eq!(sse_error(Some("error"), "ham metin").as_deref(), Some("ham metin"));
+        assert_eq!(sse_error(None, r#"{"choices":[],"error":null}"#), None);
+        assert!(matches!(StreamError::from_engine("kota doldu".into()), StreamError::Failed(_)));
     }
 
     #[test]
@@ -838,5 +924,8 @@ mod stream_round_tests {
         assert!(is_model_loading_error(500, "Model is loading, please wait"));
         assert!(!is_model_loading_error(400, "context_length_exceeded"));
         assert!(!is_model_loading_error(401, "unauthorized"));
+        let gave_up = "The engine stopped 4 times in 10 minutes, so it is not started again for now";
+        assert!(!is_model_loading_error(503, gave_up));
+        assert!(matches!(StreamError::from_engine(gave_up.into()), StreamError::EngineLost(_)));
     }
 }

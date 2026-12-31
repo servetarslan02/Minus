@@ -694,8 +694,7 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    minus_core::kill_process_tree(&mut child);
                     let _ = out_t.join();
                     let _ = err_t.join();
                     return json!({ "ok": false, "error": "git komutu 20 sn zaman aşımına uğradı." });
@@ -703,8 +702,7 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                minus_core::kill_process_tree(&mut child);
                 let _ = out_t.join();
                 let _ = err_t.join();
                 return json!({ "ok": false, "error": e.to_string() });
@@ -773,7 +771,7 @@ mod tests {
 
     #[test]
     fn high_sandbox_blocks_writes_outside_working_dir() {
-        let root = std::env::temp_dir().join(format!("jarvis_sbx_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("minus_sbx_{}", std::process::id()));
         let _ = fs::create_dir_all(&root);
         let policy = SandboxPolicy {
             mode: SandboxMode::High,
@@ -868,7 +866,7 @@ mod tests {
 
     #[test]
     fn file_history_snapshots_and_restores_original() {
-        let p = std::env::temp_dir().join(format!("jarvis_hist_{}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("minus_hist_{}.txt", std::process::id()));
         let original = "eski icerik ".repeat(200);
         fs::write(&p, &original).unwrap();
         let hist = FileHistory::default();
@@ -888,7 +886,7 @@ mod tests {
 
     #[test]
     fn file_history_preserves_snapshot_on_failed_undo_and_supports_non_utf8() {
-        let dir = std::env::temp_dir().join(format!("jarvis_hist_rollback_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("minus_hist_rollback_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("binary.dat");

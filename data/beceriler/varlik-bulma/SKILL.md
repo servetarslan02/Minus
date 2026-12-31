@@ -7,19 +7,19 @@ metadata:
 
 # Varlık bulma (oyun)
 
-Komut (`powershell`). Hedef her zaman `C:/Users/serve/Jarvis/OyunStudyo/varliklar/<tür>`:
+Komut (`powershell`). Hedef `varliklar/<tür>`: oyun projesi varsa proje klasöründe, yoksa bu sohbetin çalışma klasöründe (komutu orada çalıştır):
 ```
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara polyhaven "crate" --tur models
-python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir polyhaven wooden_crate_01 C:/Users/serve/Jarvis/OyunStudyo/varliklar/modeller
+python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir polyhaven wooden_crate_01 varliklar/modeller
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara ambientcg "brick"
-python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir ambientcg Bricks051 C:/Users/serve/Jarvis/OyunStudyo/varliklar/dokular
+python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir ambientcg Bricks051 varliklar/dokular
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara freesound "sword hit"
-python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir freesound 12345 C:/Users/serve/Jarvis/OyunStudyo/varliklar/sesler
+python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir freesound 12345 varliklar/sesler
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara sketchfab "low poly tree"
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara opengameart "battle" --tur muzik
-python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir opengameart battle-theme-a C:/Users/serve/Jarvis/OyunStudyo/varliklar/muzik
+python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir opengameart battle-theme-a varliklar/muzik
 python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py ara itch "rigged character"
-python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir itch quaternius/universal-animation-library C:/Users/serve/Jarvis/OyunStudyo/varliklar/animasyon
+python C:/Users/serve/Minus/data/beceriler/varlik-bulma/varlik.py indir itch quaternius/universal-animation-library varliklar/animasyon
 ```
 
 ## Hangi kaynak

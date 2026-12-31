@@ -31,7 +31,7 @@ use serde_json::json;
 
     #[test]
     fn generation_run_store_queue_and_checkpoint_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_runs_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_runs_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let store = GenerationRunStore::new(&tmp);
         let id = store.enqueue_prompt("s1", "İlk görev").unwrap();

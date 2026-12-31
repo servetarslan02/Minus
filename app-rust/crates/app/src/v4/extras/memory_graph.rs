@@ -485,7 +485,6 @@ pub fn spawn_background_memory_extraction_scoped(
             const NOISE_PATTERNS: &[&str] = &[
                 "calismalar\\sohbetler\\",
                 "calismalar/sohbetler/",
-                "jarvis-qwen4",
                 "start-sleep",
                 "arka_plan_tamam",
                 "job_1",

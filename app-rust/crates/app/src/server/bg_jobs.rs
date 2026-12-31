@@ -35,76 +35,11 @@ impl Drop for BgSlotGuard {
     }
 }
 
-#[cfg(windows)]
-struct PerJobHandle(usize);
-
-#[cfg(windows)]
-impl PerJobHandle {
-    fn create_and_assign(child: &Child) -> Option<Self> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-        unsafe {
-            let job = CreateJobObjectW(None, None).ok()?;
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const std::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .is_err()
-            {
-                let _ = CloseHandle(job);
-                return None;
-            }
-            let proc_handle = HANDLE(child.as_raw_handle());
-            if AssignProcessToJobObject(job, proc_handle).is_err() {
-                let _ = CloseHandle(job);
-                return None;
-            }
-            Some(Self(job.0 as usize))
-        }
-    }
-
-    fn terminate(&self) {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::JobObjects::TerminateJobObject;
-        if self.0 != 0 {
-            unsafe {
-                let _ = TerminateJobObject(HANDLE(self.0 as *mut std::ffi::c_void), 1);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for PerJobHandle {
-    fn drop(&mut self) {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        if self.0 != 0 {
-            unsafe {
-                let _ = CloseHandle(HANDLE(self.0 as *mut std::ffi::c_void));
-            }
-            self.0 = 0;
-        }
-    }
-}
-
-#[cfg(not(windows))]
-struct PerJobHandle;
-
-#[cfg(not(windows))]
-impl PerJobHandle {
-    fn create_and_assign(_child: &Child) -> Option<Self> {
-        None
-    }
-    fn terminate(&self) {}
+/// Tek arka plan işinin süreçlerini birlikte durdurmak için.
+fn job_for(child: &Child) -> Option<Job> {
+    let job = Job::new().ok()?;
+    job.assign(child).ok()?;
+    Some(job)
 }
 
 struct BgJob {
@@ -120,7 +55,7 @@ struct BgJob {
     exit_code: Mutex<Option<i32>>,
     output: Arc<Mutex<String>>,
     child: Mutex<Option<Child>>,
-    job_handle: Mutex<Option<PerJobHandle>>,
+    job_handle: Mutex<Option<Job>>,
     slot_guard: Mutex<Option<BgSlotGuard>>,
 }
 
@@ -564,7 +499,7 @@ pub(super) fn promote_child_to_bg_job(
     started_ms: i64,
 ) -> (String, u32) {
     let pid = child.id();
-    let per_job = PerJobHandle::create_and_assign(&child);
+    let per_job = job_for(&child);
     let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let job_id = format!("job_{seq}");
     let job = Arc::new(BgJob {
@@ -629,16 +564,6 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
             if let Err(reason) = guard::check_command(cmd_str) {
                 return Some(json!({ "ok": false, "error": format!("Güvenlik engeli: {reason}") }).to_string());
             }
-            if let Err(reason) = crate::v4::system::global_self_kill_guard()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check_shell_command(cmd_str)
-            {
-                return Some(json!({ "ok": false, "error": format!("Güvenlik engeli: {reason}") }).to_string());
-            }
-            if let Err(reason) = state.supervisor.check_shell_command(cmd_str) {
-                return Some(json!({ "ok": false, "error": format!("Güvenlik engeli: {reason}") }).to_string());
-            }
             let slot_guard = match BgSlotGuard::try_acquire(MAX_CONCURRENT_BG_JOBS) {
                 Some(g) => g,
                 None => {
@@ -665,12 +590,10 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
 
             match cmd.spawn() {
                 Ok(mut child) => {
-                    // KRİTİK (Windows iç içe Job Object sırası): Önce süreç-geneli GLOBAL_JOB
-                    // atanmalı, ardından iş-başına PerJobHandle alt-job olarak bağlanmalıdır.
-                    // Tersi yapılırsa ilk işin PerJobHandle'ı GLOBAL_JOB'un üst-job'ı olur ve
-                    // o iş bittiğinde CloseHandle(PerJobHandle) tüm GLOBAL_JOB çocuklarını (exit 0) öldürür.
+                    // Sıra önemlidir: önce uygulamanın işi, sonra bu işin kendi alt işi. Ters sırada alt iş
+                    // uygulamanınkinin üstü olur ve kapatılınca bütün süreçleri götürür.
                     let _ = minus_core::assign_child_to_global_job(&child);
-                    let per_job = PerJobHandle::create_and_assign(&child);
+                    let per_job = job_for(&child);
                     let pid = child.id();
                     let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
                     let job_id = format!("job_{seq}");

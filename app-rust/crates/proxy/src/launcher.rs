@@ -1,4 +1,4 @@
-//! `jarvis start <ajan> [--lean]` oturum-bazlı başlatma profilleri.
+//! `minus start <ajan> [--lean]` oturum-bazlı başlatma profilleri.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,11 +15,11 @@ pub struct AgentLaunchProfile {
 
 pub fn build_agent_launch_profile(
     agent: &str,
-    jarvis_port: u16,
+    minus_port: u16,
     model: &str,
     lean: bool,
 ) -> Result<AgentLaunchProfile, String> {
-    if jarvis_port == 0 {
+    if minus_port == 0 {
         return Err("Geçersiz proxy portu: 0".into());
     }
     let model = model.trim();
@@ -39,7 +39,7 @@ pub fn build_agent_launch_profile(
     }) {
         return Err("Güvenlik engeli: model adı geçersiz karakter içeriyor.".into());
     }
-    let base_http = format!("http://127.0.0.1:{jarvis_port}");
+    let base_http = format!("http://127.0.0.1:{minus_port}");
     let base_http = if lean {
         format!("{base_http}/lean")
     } else {
@@ -50,12 +50,11 @@ pub fn build_agent_launch_profile(
     let (binary, args, notes) = match agent.to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => {
             env.insert("ANTHROPIC_BASE_URL".into(), base_http);
-            env.insert("ANTHROPIC_AUTH_TOKEN".into(), "jarvis-local".into());
+            env.insert("ANTHROPIC_AUTH_TOKEN".into(), "minus-local".into());
             env.insert("ANTHROPIC_MODEL".into(), model.into());
             env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
             let mut a = Vec::new();
             if lean {
-                env.insert("JARVIS_PROXY_LEAN".into(), "1".into());
                 env.insert("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), "4096".into());
                 a.extend(["--max-turns".into(), "25".into()]);
             }
@@ -71,10 +70,7 @@ pub fn build_agent_launch_profile(
         }
         "codex" => {
             env.insert("OPENAI_BASE_URL".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "jarvis-local".into());
-            if lean {
-                env.insert("JARVIS_PROXY_LEAN".into(), "1".into());
-            }
+            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
             (
                 "codex".into(),
                 vec!["--model".into(), model.into()],
@@ -87,10 +83,7 @@ pub fn build_agent_launch_profile(
         }
         "opencode" => {
             env.insert("OPENAI_BASE_URL".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "jarvis-local".into());
-            if lean {
-                env.insert("JARVIS_PROXY_LEAN".into(), "1".into());
-            }
+            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
             (
                 "opencode".into(),
                 vec!["--model".into(), model.into()],
@@ -103,18 +96,14 @@ pub fn build_agent_launch_profile(
         }
         "gemini" | "hermes" | "cursor" => {
             env.insert("OPENAI_BASE_URL".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "jarvis-local".into());
-            if lean {
-                env.insert("JARVIS_PROXY_LEAN".into(), "1".into());
-            }
+            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
             (agent.to_ascii_lowercase(), Vec::new(), format!("{agent} için yerel OpenAI uç noktası hazırlandı."))
         }
         "aider" => {
             env.insert("OPENAI_API_BASE".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "jarvis-local".into());
+            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
             let mut a = vec!["--model".into(), format!("openai/{model}")];
             if lean {
-                env.insert("JARVIS_PROXY_LEAN".into(), "1".into());
                 a.extend([
                     "--map-tokens".into(),
                     "512".into(),
@@ -138,10 +127,6 @@ pub fn build_agent_launch_profile(
             ));
         }
     };
-
-    if lean {
-        env.insert("JARVIS_LEAN_MODE".into(), "1".into());
-    }
 
     let ps_quote = |s: &str| -> Result<String, String> {
         if s.chars().any(|c| {

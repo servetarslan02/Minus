@@ -38,9 +38,9 @@ test.before(async () => {
     cwd: "C:\\Users\\serve\\Minus",
     env: {
       ...process.env,
-      JARVIS_WEB_PORT: String(PORT),
-      JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
-      JARVIS_MEMORY_DB: TMP_MEMORY_DB,
+      MINUS_WEB_PORT: String(PORT),
+      MINUS_WEB_SESSION_DB: TMP_SESSION_DB,
+      MINUS_MEMORY_DB: TMP_MEMORY_DB,
     },
     stdio: "ignore",
   });

@@ -117,33 +117,6 @@ fn is_loopback_or_local_host(host: &str) -> bool {
 }
 
 /// Dahili LLM motoru, Minus web/embed sunucusu ve CDP hata ayıklama portlarını tarayıcı gezintisinden korur.
-/// Sabit varsayılanlara ek olarak ortam değişkenleriyle yapılandırılmış portları da dinamik olarak korur.
-pub fn is_protected_local_port(port: u16) -> bool {
-    if matches!(
-        port,
-        8765 | 18081 | 18082 | 18083 | 18084 | 18500 | 47831 | 9222
-    ) {
-        return true;
-    }
-    [
-        "MINUS_WEB_PORT",
-        "JARVIS_WEB_PORT",
-        "JARVIS_AGENT_API_PORT",
-        "JARVIS_LLAMA_PORT",
-        "JARVIS_STRATA_PORT",
-        "JARVIS_STRATA_ENGINE_PORT",
-        "JARVIS_GEMINI_PORT",
-        "MINUS_CDP_PORT",
-    ]
-    .iter()
-    .any(|var| {
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .is_some_and(|p| p == port)
-    })
-}
-
 /// Gömülü WebView2 ve canlı CDP tarayıcı gezintisi için merkezi URL güvenlik politikası:
 /// - `about:blank` serbesttir.
 /// - Yalnızca `http://` ve `https://` şemalarına izin verir (`file:`, `javascript:`, `data:` yasak).
@@ -189,10 +162,7 @@ pub fn is_safe_browser_navigation_url(raw: &str) -> Result<(), String> {
     if is_loopback_or_local_host(host)
         && let Some(port) = parsed.port_or_known_default()
     {
-        let web_port = std::env::var("MINUS_WEB_PORT")
-            .ok()
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(8765);
+        let web_port = minus_core::web_port();
         if port == 8765 || port == web_port {
             let path = parsed.path();
             let low_path = path.to_ascii_lowercase();
@@ -205,7 +175,7 @@ pub fn is_safe_browser_navigation_url(raw: &str) -> Result<(), String> {
                         .to_string(),
                 );
             }
-        } else if is_protected_local_port(port) {
+        } else if minus_core::is_minus_port(port) {
             return Err(format!(
                 "Güvenlik koruması: yerel motor/CDP portuna ({port}) tarayıcı erişimi engellendi."
             ));
@@ -1012,7 +982,8 @@ pub fn launch_cdp_browser(
         cmd.creation_flags(0x0800_0000);
 
         match cmd.spawn() {
-            Ok(mut child) => {
+            Ok(child) => {
+                let pid = supervisor.register_child("cdp-browser", child, true);
                 let mut ready = false;
                 let mut exited_early: Option<String> = None;
                 for _ in 0..100 {
@@ -1020,22 +991,14 @@ pub fn launch_cdp_browser(
                         ready = true;
                         break;
                     }
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exited_early = Some(format!("exit {status}"));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            exited_early = Some(e.to_string());
-                            break;
-                        }
+                    if let Some(status) = supervisor.exit_status("cdp-browser") {
+                        exited_early = Some(format!("exit {status}"));
+                        break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 if ready {
                     minus_core::invalidate_port_cache(cdp_port);
-                    let pid = supervisor.register_child("cdp-browser", child, true);
                     return json!({
                         "ok": true,
                         "ready": true,
@@ -1045,8 +1008,7 @@ pub fn launch_cdp_browser(
                         "fallback_used": idx > 0
                     });
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                supervisor.stop_child("cdp-browser");
                 errors.push(format!(
                     "{}: {}",
                     exe.file_name().and_then(|n| n.to_str()).unwrap_or("browser"),
@@ -1319,7 +1281,6 @@ mod tests {
     #[test]
     fn browser_p1_regressions_ports_ssrf_hidden_html_and_redaction() {
         // 1. 18083 (AudioCpp TTS) korunmalı
-        assert!(is_protected_local_port(18083));
         assert!(is_safe_browser_navigation_url("http://127.0.0.1:18083/tts").is_err());
 
         // 2. Özel IP'ler, %2e path traversal ve percent-encoded host engellenmeli

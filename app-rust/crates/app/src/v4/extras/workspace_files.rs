@@ -373,7 +373,7 @@ pub async fn api_chat_extract_attachment(
             Ok(b) => b,
             Err(e) => return json!({ "ok": false, "error": e }),
         };
-        let tmp_dir = minus_core::jarvis_temp_dir().join("attach");
+        let tmp_dir = minus_core::minus_temp_dir().join("attach");
         if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
             return json!({ "ok": false, "error": format!("Geçici ek klasörü oluşturulamadı: {e}") });
         }

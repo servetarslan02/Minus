@@ -1,62 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod desktop;
 mod model_scan;
 mod server;
 mod sys_stats;
 mod v4;
 mod window;
 
-use minus_core::{port_open, read_active_model_from_yaml, AppPaths};
+use minus_core::{AppPaths, InstanceError, InstanceInfo, InstanceLock, ModelConfig};
 use minus_eval::run_core_eval_suite;
 use minus_mcp_server::run_mcp_stdio_loop_full;
 use minus_proxy::build_agent_launch_profile;
 use minus_rag::RagStore;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static SERVE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(all(windows, not(debug_assertions)))]
-fn attach_parent_console_if_needed() {
-    use std::ffi::c_void;
-    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const FILE_TYPE_UNKNOWN: u32 = 0;
-    unsafe extern "system" {
-        fn AttachConsole(dw_process_id: u32) -> i32;
-        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
-        fn GetFileType(h_file: *mut c_void) -> u32;
-    }
-    unsafe {
-        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
-        if h_out.is_null() || GetFileType(h_out) == FILE_TYPE_UNKNOWN {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
-    }
-}
-
-#[cfg(not(all(windows, not(debug_assertions))))]
-fn attach_parent_console_if_needed() {}
-
-#[cfg(windows)]
-fn install_serve_ctrl_handler() {
-    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-        SERVE_STOP_REQUESTED.store(true, Ordering::SeqCst);
-        1
-    }
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(
-            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
-            add: i32,
-        ) -> i32;
-    }
-    unsafe {
-        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-    }
-}
-
-#[cfg(not(windows))]
-fn install_serve_ctrl_handler() {}
+use std::process::{Command, ExitCode};
 
 fn parse_start_cli_args(args: &[String]) -> (String, bool, Vec<String>) {
     let mut agent: Option<String> = None;
@@ -85,126 +41,147 @@ fn parse_start_cli_args(args: &[String]) -> (String, bool, Vec<String>) {
     (agent.unwrap_or_else(|| "claude".to_string()), lean, passthrough)
 }
 
-fn print_cli_help() {
-    println!(
-        "Minus CLI kullanimi:\n\
-         \n\
-           Minus.exe                          Masaustu penceresini ve arka ucu baslatir\n\
-           Minus.exe serve                    Arayuzsuz (headless) backend sunucusunu baslatir\n\
-           Minus.exe bench | eval             Otomatik kalite kapisi benchmark paketini calistirir\n\
-           Minus.exe mcp-stdio                Standart girdi/cikti tabanli MCP sunucusunu baslatir\n\
-           Minus.exe start [ajan] [--lean]    Dis CLI ajanini (claude, codex, aider, ...) yerel proxy ile baslatir\n\
-           Minus.exe --help | -h              Bu yardim metnini gosterir"
-    );
-}
+const CLI_HELP: &str = "\
+Minus kullanımı:
 
-fn is_known_cli_subcommand(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--help" | "-h" | "help" | "bench" | "eval" | "serve" | "mcp-stdio" | "start"
-    )
-}
+  Minus.exe                        Pencereyi ve sunucuyu açar
+  Minus.exe serve                  Pencere açmadan yalnızca sunucuyu çalıştırır
+  Minus.exe bench | eval           Hızlı kalite denetimini çalıştırır
+  Minus.exe mcp-stdio              Minus'u başka uygulamalara MCP sunucusu olarak açar
+  Minus.exe start [ajan] [--lean]  Dış ajanı (claude, codex, aider...) yerel modele bağlı başlatır
+  Minus.exe --help | -h            Bu yardımı gösterir";
 
-fn main() -> wry::Result<()> {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
-        match args[1].as_str() {
-            "--help" | "-h" | "help" => {
-                attach_parent_console_if_needed();
-                print_cli_help();
-                std::process::exit(0);
-            }
-            "bench" | "eval" => {
-                attach_parent_console_if_needed();
-                let rep = run_core_eval_suite();
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-                std::process::exit(if rep.passed { 0 } else { 1 });
-            }
-            "serve" => {
-                attach_parent_console_if_needed();
-                install_serve_ctrl_handler();
-                let url = match server::try_start_backend_thread() {
-                    Ok(u) => u,
-                    Err(e) => {
-                        eprintln!("[minus serve] Başlatma hatası: {e}");
-                        std::process::exit(1);
-                    }
-                };
-                println!("{url}");
-                while !SERVE_STOP_REQUESTED.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                server::shutdown_all_processes();
-                std::process::exit(0);
-            }
-            "mcp-stdio" => {
-                let paths = AppPaths::from_env();
-                let rag = RagStore::new(&paths.data_dir);
-                run_mcp_stdio_loop_full(
-                    &paths.data_dir,
-                    &paths.memory_db,
-                    &paths.notes_dir,
-                    &paths.skills_dir,
-                    &rag,
-                );
-                std::process::exit(0);
-            }
-            "start" => {
-                attach_parent_console_if_needed();
-                let (agent, lean, extra_args) = parse_start_cli_args(&args);
-                let paths = AppPaths::from_env();
-                if !port_open(paths.web_port) {
-                    eprintln!(
-                        "[minus start] Uyarı: yerel Minus sunucusu 127.0.0.1:{} üzerinde dinlemiyor olabilir.",
-                        paths.web_port
-                    );
-                }
-                let (active_model, _, _) = read_active_model_from_yaml(&paths.qwen_yaml);
-                match build_agent_launch_profile(&agent, paths.web_port, &active_model, lean) {
-                    Ok(prof) => {
-                        println!("[minus start] {} -> {}", prof.agent, prof.notes);
-                        println!("[minus start] Komut: {}", prof.powershell_command);
-                        let mut cmd = Command::new(&prof.binary);
-                        cmd.args(&prof.args);
-                        cmd.args(&extra_args);
-                        for (k, v) in &prof.env {
-                            cmd.env(k, v);
-                        }
-                        match cmd.status() {
-                            Ok(st) => std::process::exit(st.code().unwrap_or(0)),
-                            Err(e) => {
-                                eprintln!("[minus start] '{}' çalıştırılamadı: {e}", prof.binary);
-                                std::process::exit(1);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[minus start] Hata: {e}");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            other => {
-                if !is_known_cli_subcommand(other) {
-                    attach_parent_console_if_needed();
-                    eprintln!("[minus] Bilinmeyen komut: {other}");
-                    print_cli_help();
-                    std::process::exit(2);
-                }
-            }
+    let Some(command) = args.get(1) else {
+        return open_app();
+    };
+    if command == "mcp-stdio" {
+        return serve_mcp_stdio();
+    }
+    desktop::attach_parent_console();
+    match command.as_str() {
+        "--help" | "-h" | "help" => {
+            println!("{CLI_HELP}");
+            ExitCode::SUCCESS
+        }
+        "bench" | "eval" => {
+            let report = run_core_eval_suite();
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            if report.passed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        "serve" => serve(),
+        "start" => start_agent(&args),
+        other => {
+            eprintln!("[minus] Bilinmeyen komut: {other}");
+            eprintln!("{CLI_HELP}");
+            ExitCode::from(2)
         }
     }
+}
 
-    // Rust 2024: env::set_var arka plan thread'i başlamadan önce tek thread'te çağrılmalı.
+fn open_app() -> ExitCode {
+    if let Err(e) = desktop::log_to_file(&AppPaths::from_env().logs_dir) {
+        desktop::show_error(&format!("Günlük dosyası açılamadı: {e}"));
+    }
+    // Ortam değişkeni yalnızca başka iş parçacığı yokken güvenle değiştirilebilir.
     window::apply_webview2_memory_flags();
-    let url = match server::try_start_backend_thread() {
-        Ok(u) => u,
+    let opened = match server::start_backend(false) {
+        Ok(url) => window::run_window(url).map_err(|e| format!("Pencere açılamadı: {e}")),
+        Err(server::StartError::AlreadyRunning(running)) => {
+            show_running_copy(running);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = opened {
+        eprintln!("[minus] {e}");
+        desktop::show_error(&e);
+        server::shutdown_all_processes();
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn show_running_copy(running: Option<InstanceInfo>) {
+    match running {
+        Some(copy) if copy.headless => desktop::show_info(&format!(
+            "Minus şu anda penceresiz çalışıyor.\nTarayıcıdan http://127.0.0.1:{}/ adresini açabilirsin.",
+            copy.port
+        )),
+        Some(copy) => {
+            desktop::focus_window_of(copy.pid);
+        }
+        // Öteki kopya hâlâ açılıyor; penceresi birazdan görünecek.
+        None => {}
+    }
+}
+
+fn serve() -> ExitCode {
+    let stopped = server::start_backend(true).map_err(|e| e.to_string()).and_then(|url| {
+        println!("{url}");
+        wait_for_console_stop().map_err(|e| format!("Kapanış sinyali dinlenemiyor: {e}"))
+    });
+    server::shutdown_all_processes();
+    match stopped {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("[minus] Başlatma hatası: {e}");
-            std::process::exit(1);
+            eprintln!("[minus serve] {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Ctrl+C, Ctrl+Break, konsolun kapatılması veya bilgisayarın kapanması.
+fn wait_for_console_stop() -> std::io::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let (mut c, mut brk, mut close, mut shutdown) = (ctrl_c()?, ctrl_break()?, ctrl_close()?, ctrl_shutdown()?);
+        tokio::select! {
+            _ = c.recv() => {}
+            _ = brk.recv() => {}
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+        Ok(())
+    })
+}
+
+fn serve_mcp_stdio() -> ExitCode {
+    let paths = AppPaths::from_env();
+    let rag = RagStore::new(&paths.data_dir);
+    run_mcp_stdio_loop_full(&paths.data_dir, &paths.memory_db, &paths.notes_dir, &paths.skills_dir, &rag);
+    ExitCode::SUCCESS
+}
+
+/// Dış CLI ajanını yerel modele bağlı olarak bu konsolda çalıştırır.
+fn start_agent(args: &[String]) -> ExitCode {
+    let (agent, lean, extra_args) = parse_start_cli_args(args);
+    let paths = AppPaths::from_env();
+    let port = match InstanceLock::acquire(&paths.logs_dir) {
+        Err(InstanceError::Running(Some(running))) => running.port,
+        _ => {
+            eprintln!("[minus start] Uyarı: Minus açık değil; ajan yerel modele bağlanamayacak.");
+            paths.web_port
         }
     };
-    window::run_window(url)
+    let config = ModelConfig::load(&paths.qwen_yaml);
+    let profile = match build_agent_launch_profile(&agent, port, config.active_model(), lean) {
+        Ok(profile) => profile,
+        Err(e) => {
+            eprintln!("[minus start] Hata: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    println!("[minus start] {} -> {}", profile.agent, profile.notes);
+    println!("[minus start] Komut: {}", profile.powershell_command);
+    match Command::new(&profile.binary).args(&profile.args).args(&extra_args).envs(&profile.env).status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("[minus start] '{}' çalıştırılamadı: {e}", profile.binary);
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -236,14 +213,5 @@ mod cli_tests {
         assert_eq!(agent2, "codex");
         assert!(lean2);
         assert_eq!(extra2, vec!["-p".to_string(), "selam".to_string()]);
-    }
-
-    #[test]
-    fn known_cli_subcommands_reject_unknown_args() {
-        assert!(super::is_known_cli_subcommand("serve"));
-        assert!(super::is_known_cli_subcommand("--help"));
-        assert!(super::is_known_cli_subcommand("mcp-stdio"));
-        assert!(!super::is_known_cli_subcommand("bilinmeyen-komut"));
-        assert!(!super::is_known_cli_subcommand("--unknown-flag"));
     }
 }

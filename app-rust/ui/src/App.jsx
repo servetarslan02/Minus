@@ -181,7 +181,6 @@ export default function App() {
         activate: false,
         restart_strata: false,
         load_vram: false,
-        restart_agent: false,
       }),
     }).catch(() => {});
   }, [modelsData, status]);
@@ -828,11 +827,11 @@ export default function App() {
     () => extractSessionFileChanges(messages, 0),
     [messages]
   );
-  const agentUp = Boolean(status?.services?.agent_api?.running);
-  const llamaUp = Boolean(status?.services?.llama_server?.running);
+  const llamaUp = Boolean(status?.services?.llama?.running);
   const strataUp = Boolean(status?.services?.strata?.running);
   const modelUp = llamaUp || strataUp;
   const cloudActive = Boolean(status?.active?.cloud_provider);
+  const modelReady = modelUp || cloudActive;
   const strataStarting = Boolean(status?.services?.strata?.starting);
   const strataNotReady = Boolean(status?.services?.strata?.running && status?.services?.strata?.ready === false);
   const modelLoading = Boolean(
@@ -997,7 +996,7 @@ export default function App() {
   });
   const ctx = useMemo(() => ({
     ...actions,
-    activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, archivedCount,
+    activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
     archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort, fileRef,
     filteredCommands, greeting, input, inputRef, listening, liveMetrics, llamaUp, messages, modelLoading,
@@ -1010,7 +1009,7 @@ export default function App() {
     svcPopOpen, svcPopRef, theme, tokenMeta, visibleSessions,
   }), [
     actions,
-    activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, agentUp, archivedCount,
+    activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
     archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort,
     filteredCommands, greeting, input, listening, liveMetrics, llamaUp, messages, modelLoading,

@@ -4,7 +4,7 @@ pub use tabs::{
     send_window_cmd, WindowCmd, DEFAULT_HOME_URL,
 };
 use tabs::{
-    is_main_jarvis_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
+    is_main_minus_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
     set_tab_loading_in_snapshot, short_title_from_url, sync_tabs_snapshot,
     update_tab_url_in_snapshot, window_proxy_store, NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
 };
@@ -73,7 +73,7 @@ pub(crate) fn can_eval_on_tab(
     let (Some(wanted_id), Some(exp)) = (req_tab_id, expected_origin) else {
         return false;
     };
-    if wanted_id != tab_id || is_main_jarvis_ui_url(tab_url) || !is_webview_url_allowed(tab_url) {
+    if wanted_id != tab_id || is_main_minus_ui_url(tab_url) || !is_webview_url_allowed(tab_url) {
         return false;
     }
     let Some(exp_key) = url_origin_key(exp) else {
@@ -87,15 +87,9 @@ pub(crate) fn can_eval_on_tab(
 
 const MAX_NATIVE_TABS: usize = 12;
 
-fn persistent_webview_profile_dir(subdir: &str) -> std::path::PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let dir = base.join("data").join("veri").join(subdir);
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+/// Pencerenin kalıcı dosyaları: WebView profilleri ve açık sekmeler.
+fn store_dir() -> std::path::PathBuf {
+    minus_core::AppPaths::from_env().data_dir.join("veri")
 }
 
 pub(crate) fn is_webview_url_allowed(raw: &str) -> bool {
@@ -208,7 +202,7 @@ fn bring_window_to_front(window: &tao::window::Window, webview: &wry::WebView) {
     let _ = webview.focus();
 }
 
-pub fn run_window(url: String) -> wry::Result<()> {
+pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = tao::event_loop::EventLoopBuilder::<WindowCmd>::with_user_event().build();
     if let Ok(mut g) = window_proxy_store().lock() {
         *g = Some(event_loop.create_proxy());
@@ -216,26 +210,19 @@ pub fn run_window(url: String) -> wry::Result<()> {
 
     let app_icon = tao::window::Icon::from_rgba(ICON_RGBA_48.to_vec(), 48, 48).ok();
 
-    let window = match tao::window::WindowBuilder::new()
-        .with_title("Minus")
+    let window = tao::window::WindowBuilder::new()
+        .with_title(crate::desktop::WINDOW_TITLE)
         .with_window_icon(app_icon)
         .with_inner_size(tao::dpi::LogicalSize::new(1240.0, 760.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 520.0))
         .with_maximized(true)
         .with_visible(false)
         .with_focused(true)
-        .build(&event_loop)
-    {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("[minus] ana pencere oluşturulamadı: {e}");
-            return Ok(());
-        }
-    };
+        .build(&event_loop)?;
 
-    let mut web_context = wry::WebContext::new(Some(persistent_webview_profile_dir("webview2-profile")));
+    let mut web_context = wry::WebContext::new(Some(store_dir().join("webview2-profile")));
     let mut browser_web_context =
-        wry::WebContext::new(Some(persistent_webview_profile_dir("webview2-browser-profile")));
+        wry::WebContext::new(Some(store_dir().join("webview2-browser-profile")));
     let initial_focus_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial_focus_flag = initial_focus_done.clone();
 
@@ -310,6 +297,8 @@ pub fn run_window(url: String) -> wry::Result<()> {
                 if let Ok(mut g) = window_proxy_store().lock() {
                     *g = None;
                 }
+                // Süreçler kapanırken donmuş bir pencere görünmesin.
+                window.set_visible(false);
                 crate::server::shutdown_all_processes();
                 *control_flow = tao::event_loop::ControlFlow::Exit;
             }
@@ -524,7 +513,7 @@ pub fn run_window(url: String) -> wry::Result<()> {
                 }
                 WindowCmd::TabNavigated { id, url } => {
                     let trimmed = url.trim();
-                    if !trimmed.is_empty() && !is_main_jarvis_ui_url(trimmed) {
+                    if !trimmed.is_empty() && !is_main_minus_ui_url(trimmed) {
                         if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == id) {
                             tab.url = trimmed.to_string();
                             tab.title = short_title_from_url(trimmed);

@@ -7,20 +7,37 @@
     const MCP_DEFAULT_INIT_TIMEOUT_SECS: u64 = 45;
     const MCP_DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
     const MCP_READER_CHANNEL_CAP: usize = 32;
+    /// MCP süreçlerine geçen değişkenler: resmî MCP SDK'larının Windows listesi ve `%ProgramData%` gibi
+    /// sistem yolları. Bunlar eksikken Windows bileşenleri çalışma klasöründe `%SystemDrive%` klasörü açar.
     const MCP_ENV_ALLOWLIST: &[&str] = &[
-        "PATH",
-        "SYSTEMROOT",
-        "TEMP",
-        "TMP",
+        "ALLUSERSPROFILE",
+        "APPDATA",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "ComSpec",
         "HOME",
-        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
         "LANG",
         "LC_ALL",
-        "NODE_ENV",
-        "APPDATA",
         "LOCALAPPDATA",
+        "NODE_ENV",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "PATH",
+        "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "ProgramData",
         "ProgramFiles",
-        "ComSpec",
+        "ProgramFiles(x86)",
+        "PUBLIC",
+        "SystemDrive",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "USERNAME",
+        "USERPROFILE",
+        "windir",
     ];
 
     type WriteRequest = (String, SyncSender<Result<(), String>>);
@@ -139,7 +156,8 @@
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("{ns} başlatılamadı: {e}"))?;
-            let _ = minus_core::assign_child_to_global_job(&child);
+            // Sunucunun kullanıcı için açtığı uygulamalar Minus kapanınca açık kalır.
+            let _ = minus_core::assign_shell_to_job(&child);
             let Some(mut stdin) = child.stdin.take() else {
                 minus_core::kill_process_tree(&mut child);
                 return Err(format!("{ns} stdin kanalı açılamadı"));
@@ -1134,6 +1152,9 @@
             assert!(McpClient::is_sensitive_env_key("DB_PASSWORD"));
             assert!(!McpClient::is_sensitive_env_key("PATH"));
             assert!(!McpClient::is_sensitive_env_key("SYSTEMROOT"));
+            for key in ["SystemDrive", "SYSTEMDRIVE", "ProgramData", "PATHEXT", "windir"] {
+                assert!(McpClient::is_allowlisted_env_key(key), "{key}");
+            }
             assert!(!McpClient::is_sensitive_env_key("USERPROFILE"));
             assert!(!McpClient::is_sensitive_env_key("TEMP"));
         }

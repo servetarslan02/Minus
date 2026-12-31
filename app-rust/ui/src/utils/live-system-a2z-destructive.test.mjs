@@ -74,9 +74,8 @@ test.before(async () => {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
-      JARVIS_WEB_PORT: String(PORT),
-      JARVIS_AUTO_HIZ: "0",
-      JARVIS_WEB_SESSION_DB: TMP_SESSION_DB,
+      MINUS_WEB_PORT: String(PORT),
+      MINUS_WEB_SESSION_DB: TMP_SESSION_DB,
     },
     stdio: "ignore",
   });
@@ -318,7 +317,7 @@ test("A2Z-E: Shell, güvenlik duvarı (403 engeli) ve Hook doğrulayıcıları",
   assert.equal(failJson.returncode, 7);
   assert.ok(classifyTerminalLine(failJson.stdout || "", false).startsWith("text-"));
 
-  // Hooks list & 150 KB kod denetimi
+  // 150 KB kod denetimi
   const bigJs = "const x = 1;\n".repeat(12000);
   const chk = await fetch(`${BASE_URL}/api/hooks/check-code`, {
     method: "POST",

@@ -1,11 +1,3 @@
-providers:
-  strata:
-    api_type: openai_chatcompletions
-    base_url: http://127.0.0.1:47831/v1
-  yerel:
-    api_type: openai_chatcompletions
-    base_url: http://127.0.0.1:18081/v1
-
 models:
   default-local:
     provider: strata
@@ -29,3 +21,8 @@ models:
           enable_thinking: true
           preserve_thinking: true
           reasoning_effort: high
+
+agents:
+  minus:
+    model: default-local
+    max_iterations: 150

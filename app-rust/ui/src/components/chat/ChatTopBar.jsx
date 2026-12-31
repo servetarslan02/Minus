@@ -2,15 +2,14 @@ import React, { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { PanelLeft, PanelRight, Search, ChevronDown, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen } from "lucide-react";
 import { api } from "../../api.js";
-import { Badge, MinusLogo, StatusDot, Button } from "../ui.jsx";
+import { MinusLogo, StatusDot, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ChatTopBar({ ctx }) {
-  const { activeMissing, activeModel, activeSession, agentUp, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, llamaUp, messages, modelUp, openStudio, overviewOpen, previewArtifact, quickSvc, reviewOpen, sbOpen, sessionId, setBrowserOpen, setCmdOpen, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, status, strataUp, streaming, svcPopOpen, svcPopRef, theme, toast, toggleAutoSpeak, toggleOverviewOpen, toggleStarSession, } = ctx;
+  const { activeMissing, activeModel, activeSession, autoSpeak, browserOpen, diffFile, dragOver, exportChatMarkdown, llamaUp, messages, modelReady, openStudio, overviewOpen, previewArtifact, quickSvc, reviewOpen, sbOpen, sessionId, setBrowserOpen, setCmdOpen, setModelPopOpen, setSbOpen, setSvcPopOpen, setTheme, status, strataUp, streaming, svcPopOpen, svcPopRef, theme, toast, toggleAutoSpeak, toggleOverviewOpen, toggleStarSession, } = ctx;
   const [busySvc, setBusySvc] = useState(null);
-  const apiPort = status?.ports?.api || 18090;
-  const strataPort = status?.ports?.strata || status?.strata_port || 47831;
-  const llamaPort = status?.ports?.llama || 18081;
+  const strataPort = status?.services?.strata?.port;
+  const llamaPort = status?.services?.llama?.port;
   const rightSplitOpen = Boolean(browserOpen || reviewOpen || diffFile || previewArtifact);
   return (
     <>
@@ -213,11 +212,11 @@ export default function ChatTopBar({ ctx }) {
                 className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
                 <StatusDot
-                  state={!agentUp ? "off" : !modelUp ? "warn" : "on"}
-                  pulse={Boolean(agentUp && modelUp && streaming)}
+                  state={!status ? "off" : modelReady ? "on" : "warn"}
+                  pulse={Boolean(modelReady && streaming)}
                   className="w-1.5 h-1.5"
                 />
-                <span>{!agentUp ? "Kapalı" : !modelUp ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}</span>
+                <span>{!status ? "Kapalı" : !modelReady ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}</span>
               </button>
 
               <AnimatePresence>
@@ -234,10 +233,9 @@ export default function ChatTopBar({ ctx }) {
                       Servis Kontrolleri
                     </div>
                     {[
-                      ["Ajan API", `:${apiPort}`, agentUp, "agent", true],
-                      ["Strata Motoru", `:${strataPort}`, strataUp, "strata", true],
-                      ["llama-server", `:${llamaPort}`, llamaUp, "llama", true],
-                    ].map(([lbl, port, up, key, controllable]) => (
+                      ["Strata Motoru", `:${strataPort}`, strataUp, "strata"],
+                      ["llama-server", `:${llamaPort}`, llamaUp, "llama"],
+                    ].map(([lbl, port, up, key]) => (
                       <div
                         key={key}
                         className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]"
@@ -253,34 +251,28 @@ export default function ChatTopBar({ ctx }) {
                             </div>
                           </div>
                         </div>
-                        {controllable ? (
-                          <Button
-                            size="xs"
-                            variant={up ? "danger" : "accentSoft"}
-                            disabled={busySvc === key}
-                            onClick={async () => {
-                              if (busySvc === key) return;
-                              setBusySvc(key);
-                              try {
-                                await quickSvc(key, up ? "stop" : "start");
-                              } finally {
-                                setBusySvc(null);
-                              }
-                            }}
-                            className="!h-7 !rounded-lg shrink-0"
-                          >
-                            {up ? (
-                              <Square className="w-2.5 h-2.5 fill-current" />
-                            ) : (
-                              <Play className="w-2.5 h-2.5 fill-current" />
-                            )}
-                            {up ? "Durdur" : "Başlat"}
-                          </Button>
-                        ) : (
-                          <Badge tone={up ? "success" : "neutral"}>
-                            {up ? "Aktif" : "Kapalı"}
-                          </Badge>
-                        )}
+                        <Button
+                          size="xs"
+                          variant={up ? "danger" : "accentSoft"}
+                          disabled={busySvc === key}
+                          onClick={async () => {
+                            if (busySvc === key) return;
+                            setBusySvc(key);
+                            try {
+                              await quickSvc(key, up ? "stop" : "start");
+                            } finally {
+                              setBusySvc(null);
+                            }
+                          }}
+                          className="!h-7 !rounded-lg shrink-0"
+                        >
+                          {up ? (
+                            <Square className="w-2.5 h-2.5 fill-current" />
+                          ) : (
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                          )}
+                          {up ? "Durdur" : "Başlat"}
+                        </Button>
                       </div>
                     ))}
                   </motion.div>

@@ -1,4 +1,3 @@
-use super::system::global_self_kill_guard;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -198,7 +197,7 @@ pub async fn api_mcp_server_endpoint(
     Json(res).into_response()
 }
 
-fn build_capabilities_payload(cfg: &RemoteAuthConfig, headers: &HeaderMap, skg_active: bool) -> Value {
+fn build_capabilities_payload(cfg: &RemoteAuthConfig, headers: &HeaderMap) -> Value {
     let remote_exposed = cfg.enabled || cfg.bind_lan;
     let authorized = if !remote_exposed {
         true
@@ -219,7 +218,6 @@ fn build_capabilities_payload(cfg: &RemoteAuthConfig, headers: &HeaderMap, skg_a
         "remote_auth_enabled": cfg.enabled,
         "bind_lan": cfg.bind_lan,
         "disable_tools_remote": cfg.disable_tools_remote,
-        "self_kill_guard_active": skg_active,
         "protocols": ["openai_chat", "openai_responses", "anthropic_messages", "mcp_2026_07_28"],
         "features": ["process_supervisor_job_object", "self_kill_guard", "sqlite_gate_wal", "prefix_stable_cache", "tool_healing", "text_loop_guard", "hybrid_rag_rrf", "eval_suite"]
     })
@@ -230,11 +228,7 @@ pub async fn api_capabilities(headers: HeaderMap) -> Response {
         .read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| RemoteAuthConfig::default());
-    let skg_active = global_self_kill_guard()
-        .lock()
-        .map(|g| g.is_protected_pid(std::process::id()))
-        .unwrap_or(false);
-    let payload = build_capabilities_payload(&cfg, &headers, skg_active);
+    let payload = build_capabilities_payload(&cfg, &headers);
     (
         StatusCode::OK,
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -347,7 +341,7 @@ mod tests {
         cfg.api_keys.insert("secret-key-123".to_string());
 
         let empty_headers = HeaderMap::new();
-        let unauth = build_capabilities_payload(&cfg, &empty_headers, true);
+        let unauth = build_capabilities_payload(&cfg, &empty_headers);
         assert_eq!(unauth["ok"], json!(true));
         assert_eq!(unauth["remote_auth_enabled"], json!(true));
         assert!(unauth.get("bind_lan").is_none());
@@ -356,7 +350,7 @@ mod tests {
 
         let mut authed_headers = HeaderMap::new();
         authed_headers.insert("x-api-key", "secret-key-123".parse().unwrap());
-        let authed = build_capabilities_payload(&cfg, &authed_headers, true);
+        let authed = build_capabilities_payload(&cfg, &authed_headers);
         assert_eq!(authed["bind_lan"], json!(true));
         assert!(authed.get("features").is_some());
     }

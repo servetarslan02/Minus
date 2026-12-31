@@ -36,7 +36,7 @@ fn is_under_allowed_workspace_roots(canon: &Path, root: &Path) -> bool {
     {
         return true;
     }
-    let drops = minus_core::jarvis_temp_dir().join("drops");
+    let drops = minus_core::minus_temp_dir().join("drops");
     if let Ok(canon_drops) = std::fs::canonicalize(&drops)
         && canon.starts_with(&canon_drops)
     {
@@ -53,7 +53,7 @@ fn split_allowed_path(raw: &str, root: &Path) -> Option<(PathBuf, String)> {
         return Some((root.to_path_buf(), cleaned.to_string()));
     }
     let canon = std::fs::canonicalize(cleaned).ok()?;
-    [root.to_path_buf(), minus_core::jarvis_temp_dir().join("drops")]
+    [root.to_path_buf(), minus_core::minus_temp_dir().join("drops")]
         .iter()
         .filter_map(|base| std::fs::canonicalize(base).ok())
         .find_map(|base| {
@@ -531,7 +531,7 @@ pub(super) async fn api_upload_drop(
         {
             sb.join(tools_fs::sandbox_category_for_file(&safe_name))
         } else {
-            minus_core::jarvis_temp_dir().join("drops")
+            minus_core::minus_temp_dir().join("drops")
         };
         std::fs::create_dir_all(&drop_dir)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

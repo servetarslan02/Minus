@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn env_placeholder_expansion_supports_defaults_and_blocks_sensitive_keys() {
         assert_eq!(
-            expand_env_placeholders("key=${__NONEXISTENT_JARVIS_VAR__:-varsayilan}"),
+            expand_env_placeholders("key=${__NONEXISTENT_MINUS_VAR__:-varsayilan}"),
             "key=varsayilan"
         );
         // Hassas env değişkenleri (API_KEY, SECRET, TOKEN) ve izin listesi dışı değişkenler açılmamalı
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn mcp_jsonrpc_rejects_non_object_and_invalid_version() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mcp_inv_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_inv_{}", std::process::id()));
         let rag = RagStore::new(&tmp);
         let mdb = tmp.join("m.db");
         let r1 = handle_mcp_jsonrpc(&json!([1, 2, 3]), &mdb, &tmp, &rag);
@@ -282,10 +282,10 @@ mod tests {
 
     #[test]
     fn mcp_jsonrpc_lists_and_calls_rag_search() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mcp_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let rag = RagStore::new(&tmp);
-        rag.ingest_text("a.md", "file", "Jarvis Rust MCP sunucusu çalışıyor.", 0, None)
+        rag.ingest_text("a.md", "file", "Minus Rust MCP sunucusu çalışıyor.", 0, None)
             .unwrap();
 
         let list_resp = handle_mcp_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), &tmp.join("m.db"), &tmp, &rag);
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn mcp_2026_resources_prompts_and_bitemporal_graph_work() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_mcp_full_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_full_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let notes = tmp.join("notlar");
         let skills = tmp.join("skills");
@@ -322,11 +322,11 @@ mod tests {
 
         let rlist = handle_mcp_jsonrpc_full(&json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}), &tmp, &mdb, &notes, &skills, &rag);
         let uris: Vec<&str> = rlist["result"]["resources"].as_array().unwrap().iter().filter_map(|x| x["uri"].as_str()).collect();
-        assert!(uris.contains(&"jarvis://memory/summary"));
-        assert!(uris.contains(&"jarvis://notes/plan.md"));
-        assert!(uris.contains(&"jarvis://skills/rust-uzman"));
+        assert!(uris.contains(&"minus://memory/summary"));
+        assert!(uris.contains(&"minus://notes/plan.md"));
+        assert!(uris.contains(&"minus://skills/rust-uzman"));
 
-        let rread = handle_mcp_jsonrpc_full(&json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"jarvis://notes/plan.md"}}), &tmp, &mdb, &notes, &skills, &rag);
+        let rread = handle_mcp_jsonrpc_full(&json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"minus://notes/plan.md"}}), &tmp, &mdb, &notes, &skills, &rag);
         assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("Adım 1"));
 
         let plist = handle_mcp_jsonrpc_full(&json!({"jsonrpc":"2.0","id":4,"method":"prompts/list"}), &tmp, &mdb, &notes, &skills, &rag);
@@ -336,13 +336,13 @@ mod tests {
         assert!(pget["result"]["messages"][0]["content"]["text"].as_str().unwrap().contains("Rust Uzmanı"));
 
         let gadd = handle_mcp_jsonrpc_full(
-            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"memory_graph_add","arguments":{"subject":"Jarvis","predicate":"motor","object":"llama.cpp"}}}),
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"memory_graph_add","arguments":{"subject":"Minus","predicate":"motor","object":"llama.cpp"}}}),
             &tmp, &mdb, &notes, &skills, &rag,
         );
         assert!(gadd["result"]["content"][0]["text"].as_str().unwrap().contains("\"ok\": true"));
 
         let gq = handle_mcp_jsonrpc_full(
-            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"memory_graph_query","arguments":{"query":"Jarvis motor"}}}),
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"memory_graph_query","arguments":{"query":"Minus motor"}}}),
             &tmp, &mdb, &notes, &skills, &rag,
         );
         assert!(gq["result"]["content"][0]["text"].as_str().unwrap().contains("llama.cpp"));

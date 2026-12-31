@@ -1,53 +1,15 @@
 use super::*;
-use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 static ENGINE_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn unique_tmp_path(target: &Path, suffix: &str) -> PathBuf {
-    let seq = CFG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    target.with_file_name(format!("{name}.{suffix}.{pid}.{seq}.tmp"))
-}
-
-fn atomic_write_with_bak(target: &Path, content: &[u8], make_bak: bool) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
+/// Önceki sürümü `modeller.ini.bak` olarak saklayıp yenisini yazar.
+fn replace_ini(ini: &Path, content: &[u8]) -> std::io::Result<()> {
+    match fs::read(ini) {
+        Ok(old) => write_atomic(&ini.with_extension("ini.bak"), &old)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    if make_bak && target.exists() {
-        let bak = target.with_extension(
-            target
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!("{e}.bak"))
-                .unwrap_or_else(|| "bak".to_string()),
-        );
-        let _ = fs::copy(target, &bak);
-    }
-    let tmp = unique_tmp_path(target, "cfg");
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Geçici dosya yazılamadı: {e}"));
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Atomik yeniden adlandırma başarısız: {e}"));
-    }
-    Ok(())
+    write_atomic(ini, content)
 }
 
 fn validate_raw_ini(raw: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
@@ -264,7 +226,7 @@ pub(super) async fn api_models_ini(
         let ini_path = state.paths.modeller_ini.clone();
         let raw_owned = raw.to_string();
         let write_res = tokio::task::spawn_blocking(move || {
-            atomic_write_with_bak(&ini_path, raw_owned.as_bytes(), true)
+            replace_ini(&ini_path, raw_owned.as_bytes()).map_err(|e| e.to_string())
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
@@ -305,11 +267,7 @@ pub(super) async fn api_models_ini(
         }
         let ini_path = state.paths.modeller_ini.clone();
         let write_res = tokio::task::spawn_blocking(move || {
-            if ini_path.exists() {
-                let bak = ini_path.with_extension("ini.bak");
-                let _ = fs::copy(&ini_path, &bak);
-            }
-            write_ini_sections(&ini_path, &sections)
+            replace_ini(&ini_path, render_ini_sections(&sections).as_bytes())
         })
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
@@ -554,7 +512,7 @@ pub(super) fn update_model_in_yaml(
         if raw.ends_with('\n') {
             out.push('\n');
         }
-        atomic_write_with_bak(yaml_path, out.as_bytes(), false)?;
+        write_atomic(yaml_path, out.as_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -677,7 +635,7 @@ pub(super) async fn api_models_configure(
                     entry.insert(k.to_string(), s);
                 }
         }
-        if let Err(e) = write_ini_sections(&state.paths.modeller_ini, &sections) {
+        if let Err(e) = replace_ini(&state.paths.modeller_ini, render_ini_sections(&sections).as_bytes()) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": format!("modeller.ini yazılamadı: {e}") })),
@@ -924,18 +882,6 @@ pub(super) async fn api_models_configure(
         }
     }
 
-    let mut agent_restarted = false;
-    if body.get("restart_agent").and_then(|v| v.as_bool()).unwrap_or(false) && load_error.is_none() {
-        let st1 = state.clone();
-        let _ = tokio::task::spawn_blocking(move || stop_agent_api(&st1)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let st2 = state.clone();
-        let res = tokio::task::spawn_blocking(move || start_agent_api(&st2))
-            .await
-            .unwrap_or_else(|_| json!({ "ok": false }));
-        agent_restarted = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    }
-
     Json(json!({
         "ok": load_error.is_none(),
         "id": id,
@@ -948,7 +894,6 @@ pub(super) async fn api_models_configure(
         "strata_running": port_open(state.paths.strata_port),
         "strata_managed": is_strata_managed_by_minus(&state),
         "strata_config": strata_cfg_updated,
-        "agent_restarted": agent_restarted,
         "note": strata_note.map(Value::String).unwrap_or(Value::Null),
         "error": load_error
     }))
@@ -1471,7 +1416,7 @@ fn scopeguard_uninit(active: bool, _uninit: unsafe fn()) -> ComUninitGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        atomic_write_with_bak, clean_release_notes, update_model_in_yaml,
+        clean_release_notes, replace_ini, update_model_in_yaml,
         validate_numeric_model_param, validate_raw_ini,
     };
 
@@ -1487,13 +1432,13 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_with_bak_creates_bak_and_replaces_target() {
+    fn replacing_the_ini_keeps_the_previous_version() {
         let dir = std::env::temp_dir().join(format!("minus_models_cfg_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let target = dir.join("modeller.ini");
-        std::fs::write(&target, "[a]\nmodel = old.gguf\n").unwrap();
-        atomic_write_with_bak(&target, b"[a]\nmodel = new.gguf\n", true).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "[a]\nmodel = new.gguf\n");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("modeller.ini");
+        replace_ini(&ini, b"[a]\nmodel = old.gguf\n").unwrap();
+        replace_ini(&ini, b"[a]\nmodel = new.gguf\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "[a]\nmodel = new.gguf\n");
         assert_eq!(std::fs::read_to_string(dir.join("modeller.ini.bak")).unwrap(), "[a]\nmodel = old.gguf\n");
         let _ = std::fs::remove_dir_all(&dir);
     }

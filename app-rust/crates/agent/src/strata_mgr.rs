@@ -3,7 +3,7 @@
 //! (→ `strata.exe` + `strata-vision.exe`) sürecini Minus alt süreci olarak başlatır, durdurur ve
 //! `%USERPROFILE%\.strata\data\native-instances\*.json` yapılandırmalarını güvenle okur/günceller.
 
-use crate::{stop_llama_server, AppState};
+use crate::{start_llama_server, stop_llama_server, AppState};
 use minus_core::port_open;
 use serde_json::{json, Value};
 use std::{
@@ -1550,6 +1550,25 @@ pub fn is_strata_managed_by_minus(state: &AppState) -> bool {
 }
 
 static STRATA_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Çöken yerel motoru aynı profille temiz baştan başlatır. Strata çöken motoru kendisi de açar, ama ikinci
+/// çöküşten sonra taslak ayarlarını kaldırır: yanıt yavaşlar, bu ayarı şart koşan modeller hiç açılmaz.
+/// Kullanıcının durdurduğu motor kayıtlı olmadığı için yeniden açılmaz.
+pub fn restart_lost_engine(state: &AppState) -> bool {
+    let registered = |name: &str| state.supervisor.snapshot().iter().any(|m| m.name == name);
+    let result = if registered("strata-server") {
+        let profile = ACTIVE_STRATA_CONFIG.get().and_then(|m| m.lock().ok()?.clone());
+        stop_strata_server(state);
+        start_strata_server(state, profile.as_deref().and_then(Path::to_str))
+    } else if registered("llama-server") {
+        stop_llama_server(state);
+        start_llama_server(state)
+    } else {
+        // Strata uygulamasının açtığı motoru Minus yönetmez; onu Strata toparlar.
+        return port_open(state.paths.strata_port);
+    };
+    result["ok"] == true
+}
 
 /// Strata profil JSON `env` bloğundan yalnızca güvenli LLM/GPU ortam değişkenlerine izin verir.
 pub fn is_allowed_strata_env_key(key: &str) -> bool {

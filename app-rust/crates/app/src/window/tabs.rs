@@ -13,12 +13,12 @@ pub fn default_home_url() -> String {
 /// Yerleşik otomatik çerez/GDPR/KVKK engelleyici + kozmetik reklam gizleyici + pasif konsol/ağ izleyici.
 pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
 (() => {
-  if (window.__jarvisCookieShield) return;
-  window.__jarvisCookieShield = true;
+  if (window.__minusCookieShield) return;
+  window.__minusCookieShield = true;
 
   // Pasif konsol & ağ hata tamponu + SPA/DOM sessizlik izleyicisi (0 ek süreç)
-  window.__jarvisConsoleLog = window.__jarvisConsoleLog || [];
-  window.__jarvisNetLog = window.__jarvisNetLog || [];
+  window.__minusConsoleLog = window.__minusConsoleLog || [];
+  window.__minusNetLog = window.__minusNetLog || [];
   window.__minusPendingNet = window.__minusPendingNet || 0;
   window.__minusLastMutTs = Date.now();
   if (!window.__minusMutObs && typeof MutationObserver === 'function') {
@@ -50,18 +50,18 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
   const origErr = console.error.bind(console);
   const origWarn = console.warn.bind(console);
   console.error = (...a) => {
-    pushLog(window.__jarvisConsoleLog, { level: 'error', ts: Date.now(), text: a.map(safeStr).join(' ').slice(0, 300) });
+    pushLog(window.__minusConsoleLog, { level: 'error', ts: Date.now(), text: a.map(safeStr).join(' ').slice(0, 300) });
     return origErr(...a);
   };
   console.warn = (...a) => {
-    pushLog(window.__jarvisConsoleLog, { level: 'warn', ts: Date.now(), text: a.map(safeStr).join(' ').slice(0, 300) });
+    pushLog(window.__minusConsoleLog, { level: 'warn', ts: Date.now(), text: a.map(safeStr).join(' ').slice(0, 300) });
     return origWarn(...a);
   };
   window.addEventListener('error', (e) => {
-    pushLog(window.__jarvisConsoleLog, { level: 'uncaught', ts: Date.now(), text: String(e.message || e.error || '').slice(0, 300) });
+    pushLog(window.__minusConsoleLog, { level: 'uncaught', ts: Date.now(), text: String(e.message || e.error || '').slice(0, 300) });
   });
   window.addEventListener('unhandledrejection', (e) => {
-    pushLog(window.__jarvisConsoleLog, { level: 'rejection', ts: Date.now(), text: String(e.reason?.message || e.reason || '').slice(0, 300) });
+    pushLog(window.__minusConsoleLog, { level: 'rejection', ts: Date.now(), text: String(e.reason?.message || e.reason || '').slice(0, 300) });
   });
   const safeLogUrl = (u) => String(u || '').split('?')[0].split('#')[0].slice(0, 220);
   if (typeof window.fetch === 'function') {
@@ -71,10 +71,10 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
       window.__minusPendingNet = (window.__minusPendingNet || 0) + 1;
       try {
         const res = await origFetch(...args);
-        if (res.status >= 400) pushLog(window.__jarvisNetLog, { kind: 'fetch', status: res.status, url: safeLogUrl(url), ts: Date.now() });
+        if (res.status >= 400) pushLog(window.__minusNetLog, { kind: 'fetch', status: res.status, url: safeLogUrl(url), ts: Date.now() });
         return res;
       } catch (err) {
-        pushLog(window.__jarvisNetLog, { kind: 'fetch_err', status: 0, url: safeLogUrl(url), error: String(err?.message || err).slice(0, 140), ts: Date.now() });
+        pushLog(window.__minusNetLog, { kind: 'fetch_err', status: 0, url: safeLogUrl(url), error: String(err?.message || err).slice(0, 140), ts: Date.now() });
         throw err;
       } finally {
         window.__minusPendingNet = Math.max(0, (window.__minusPendingNet || 1) - 1);
@@ -94,7 +94,7 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
       this.addEventListener('loadend', () => {
         window.__minusPendingNet = Math.max(0, (window.__minusPendingNet || 1) - 1);
         if (this.status >= 400 || this.status === 0) {
-          pushLog(window.__jarvisNetLog, { kind: 'xhr', status: this.status, url: this.__minusUrl || '', ts: Date.now() });
+          pushLog(window.__minusNetLog, { kind: 'xhr', status: this.status, url: this.__minusUrl || '', ts: Date.now() });
         }
       }, { once: true });
       return origSend.apply(this, args);
@@ -102,8 +102,8 @@ pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
   }
 
   // Alt link önizleme çubuğu (hover tooltip)
-  if (!window.__jarvisLinkPreviewInit) {
-    window.__jarvisLinkPreviewInit = true;
+  if (!window.__minusLinkPreviewInit) {
+    window.__minusLinkPreviewInit = true;
     let tip = null;
     const ensureTip = () => {
       if (tip) return tip;
@@ -237,14 +237,7 @@ struct TabSummary {
 }
 
 fn tabs_persist_path() -> std::path::PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let dir = base.join("data").join("veri");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join("browser_tabs.json")
+    super::store_dir().join("browser_tabs.json")
 }
 
 pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
@@ -276,8 +269,6 @@ pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
 }
 
 fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
-    use std::sync::atomic::AtomicU64;
-    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
     if list.is_empty() {
         return;
     }
@@ -285,15 +276,8 @@ fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
     let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
     let payload = json!({ "active_idx": active_idx, "urls": urls });
     let path = tabs_persist_path();
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, payload.to_string()) {
-        eprintln!("[minus-window] browser_tabs.json geçici yazım hatası: {e}");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        eprintln!("[minus-window] browser_tabs.json atomik rename hatası: {e}");
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = minus_core::write_atomic(&path, payload.to_string().as_bytes()) {
+        eprintln!("[minus-window] {} yazılamadı: {e}", path.display());
     }
 }
 
@@ -359,7 +343,7 @@ pub(super) fn short_title_from_url(url: &str) -> String {
     }
 }
 
-pub(super) fn is_main_jarvis_ui_url(url: &str) -> bool {
+pub(super) fn is_main_minus_ui_url(url: &str) -> bool {
     let trimmed = url.trim().to_ascii_lowercase();
     let port = crate::server::actual_web_port().unwrap_or(8765);
     let matches_origin = |prefix: &str| -> bool {
@@ -379,7 +363,7 @@ pub(super) fn is_main_jarvis_ui_url(url: &str) -> bool {
 
 pub(super) fn set_native_browser_url(url: &str) {
     let trimmed = url.trim();
-    if trimmed.is_empty() || is_main_jarvis_ui_url(trimmed) {
+    if trimmed.is_empty() || is_main_minus_ui_url(trimmed) {
         return;
     }
     if let Ok(mut g) = native_browser_url_store().lock() {
@@ -389,7 +373,7 @@ pub(super) fn set_native_browser_url(url: &str) {
 
 pub(super) fn update_tab_url_in_snapshot(tab_id: u32, url: &str) {
     let trimmed = url.trim();
-    if trimmed.is_empty() || is_main_jarvis_ui_url(trimmed) {
+    if trimmed.is_empty() || is_main_minus_ui_url(trimmed) {
         return;
     }
     let mut is_active = false;

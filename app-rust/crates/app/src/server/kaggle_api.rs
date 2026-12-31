@@ -124,38 +124,6 @@ fn run_cmd_with_timeout(
     })
 }
 
-pub(super) fn atomic_write_json(path: &Path, serialized: &str) -> bool {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static JSON_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = JSON_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("job.json");
-    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    let write_ok = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(serialized.as_bytes())?;
-            f.sync_all()
-        })
-        .is_ok();
-    if !write_ok {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    for attempt in 0..4u64 {
-        if fs::rename(&tmp, path).is_ok() {
-            return true;
-        }
-        if attempt < 3 {
-            std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    false
-}
-
 fn find_python_exe(root_dir: &Path) -> String {
     let venv_py = root_dir
         .join("tools")
@@ -298,10 +266,14 @@ fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str
             obj.insert("last_status_raw".to_string(), json!(status_raw));
         }
         obj.insert("last_checked_at".to_string(), json!(now_unix_secs()));
-        if let Ok(serialized) = serde_json::to_string(v) {
-            let _ = atomic_write_json(path, &serialized);
-        }
+        save_job(path, v);
     }
+}
+
+fn save_job(path: &Path, job: &Value) -> bool {
+    write_atomic(path, job.to_string().as_bytes())
+        .inspect_err(|e| eprintln!("[kaggle] {} yazılamadı: {e}", path.display()))
+        .is_ok()
 }
 
 static KAGGLE_LIVE_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -629,9 +601,7 @@ static KAGGLE_STARTUP_NOTIFIER_RAN: std::sync::atomic::AtomicBool =
 fn mark_job_notified(path: &Path, v: &mut Value) -> bool {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("notified_at".to_string(), json!(now_unix_secs()));
-        if let Ok(serialized) = serde_json::to_string(v) {
-            return atomic_write_json(path, &serialized);
-        }
+        return save_job(path, v);
     }
     false
 }
@@ -912,7 +882,6 @@ fn is_any_model_backend_ready(state: &AppState) -> bool {
     minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir).is_some()
         || port_open(state.paths.strata_port)
         || port_open(state.paths.llama_port)
-        || port_open(state.paths.agent_api_port)
 }
 
 async fn wait_for_any_model_ready(state: &AppState, max_wait: Duration) -> bool {
@@ -1036,9 +1005,7 @@ where
 /// Uygulama açıldığında ve bekleyen Kaggle GPU işi varken her 60 saniyede bir durumu kontrol eder.
 /// Son durumu diske kaydeder; biten iş varsa çıktıyı indirip başlatıldığı sohbette modele tek seferlik bildirir.
 pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
-    if env::var("MINUS_SKIP_KAGGLE_STARTUP_CHECK").unwrap_or_default() == "1"
-        || env::var("JARVIS_SKIP_KAGGLE_STARTUP_CHECK").unwrap_or_default() == "1"
-    {
+    if env::var("MINUS_SKIP_KAGGLE_STARTUP_CHECK").is_ok_and(|v| v == "1") {
         return;
     }
     if KAGGLE_STARTUP_NOTIFIER_RAN.swap(true, std::sync::atomic::Ordering::SeqCst) {

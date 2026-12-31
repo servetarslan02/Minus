@@ -265,12 +265,11 @@ pub(super) async fn api_list_sessions(
     });
     out.truncate(limit.max(0) as usize);
     json!({
-        "sessions": out,
-        "agent_running": port_open(state.paths.agent_api_port)
+        "sessions": out
     })
     })
     .await
-    .unwrap_or_else(|_| json!({ "sessions": [], "agent_running": false }));
+    .unwrap_or_else(|_| json!({ "sessions": [] }));
     Json(res)
 }
 
@@ -802,14 +801,6 @@ pub(super) async fn api_delete_session(
         if m.remove(&sid).is_some() {
             save_web_metrics(&state.paths.web_metrics_json, &m);
         }
-    }
-    if port_open(state.paths.agent_api_port) {
-        let _ = state
-            .http
-            .delete(format!("{}/api/sessions/{}", state.paths.agent_base(), sid))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
     }
     cleanup_session_generation_runs(&state.paths.data_dir, &sid);
     // Oturuma ait yapılacaklar dosyası varsa temizle (genel todos.json'a dokunma).

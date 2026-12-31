@@ -53,59 +53,35 @@ fn collect_files_recursive_bounded(
     }
 }
 
-fn read_strata_model_opts_from_yaml(yaml_path: &Path, folder_low: &str) -> Value {
-    let mut cfg = serde_json::Map::new();
-    cfg.insert("provider".into(), json!("strata"));
-    cfg.insert("ctx-size".into(), json!("262144"));
-    let Ok(raw) = fs::read_to_string(yaml_path) else {
-        return Value::Object(cfg);
+/// Strata klasörünün `qwen4.yaml` kaydı, arayüzün beklediği `modeller.ini` adlarıyla.
+fn strata_model_opts(config: &ModelConfig, folder: &str) -> Value {
+    let folder = folder.to_ascii_lowercase();
+    let find = |matches: &dyn Fn(&str) -> bool| {
+        config.models.iter().find(|(name, _)| matches(&name.to_ascii_lowercase())).map(|(_, entry)| entry)
     };
-    let mut exact_cfg = serde_json::Map::new();
-    let mut fuzzy_cfg = serde_json::Map::new();
-    let mut in_models = false;
-    let mut in_exact = false;
-    let mut in_fuzzy = false;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
+    let entry = find(&|name| name.strip_prefix("strata-").unwrap_or(name) == folder)
+        .or_else(|| find(&|name| !folder.is_empty() && name.contains(&folder)));
+    let mut opts = json!({ "provider": "strata", "ctx-size": "262144" });
+    for (field, key) in [
+        ("context_size", "ctx-size"),
+        ("temperature", "temp"),
+        ("top_p", "top-p"),
+        ("top_k", "top-k"),
+        ("reasoning_effort", "reasoning-effort"),
+        ("max_tokens", "max_tokens"),
+        ("compaction_threshold", "compaction_threshold"),
+    ] {
+        match entry.and_then(|e| minus_core::find_field(e, field)) {
+            Some(Value::String(text)) => opts[key] = json!(text),
+            Some(value) => opts[key] = json!(value.to_string()),
+            None => {}
         }
-        let indent = line.len() - line.trim_start().len();
-        if indent == 0 {
-            in_models = t == "models:";
-            in_exact = false;
-            in_fuzzy = false;
-            continue;
-        }
-        if in_models && indent == 2 && t.ends_with(':') {
-            let sec = t.trim_end_matches(':').trim().to_ascii_lowercase();
-            in_exact = sec == format!("strata-{folder_low}") || sec == folder_low;
-            in_fuzzy = !in_exact && !folder_low.is_empty() && sec.contains(folder_low);
-            continue;
-        }
-        if (in_exact || in_fuzzy)
-            && let Some((k, v)) = t.split_once(':') {
-                let val = v.split('#').next().unwrap_or(v).trim().trim_matches('"').trim_matches('\'');
-                let target = if in_exact { &mut exact_cfg } else { &mut fuzzy_cfg };
-                match k.trim() {
-                    "context_size" => { target.insert("ctx-size".into(), json!(val)); }
-                    "temperature" => { target.insert("temp".into(), json!(val)); }
-                    "top_p" => { target.insert("top-p".into(), json!(val)); }
-                    "top_k" => { target.insert("top-k".into(), json!(val)); }
-                    "reasoning_effort" => { target.insert("reasoning-effort".into(), json!(val)); }
-                    "max_tokens" => { target.insert("max_tokens".into(), json!(val)); }
-                    "compaction_threshold" => { target.insert("compaction_threshold".into(), json!(val)); }
-                    _ => {}
-                }
-            }
     }
-    let chosen = if !exact_cfg.is_empty() { exact_cfg } else { fuzzy_cfg };
-    for (k, v) in chosen {
-        cfg.insert(k, v);
-    }
-    Value::Object(cfg)
+    opts
 }
+
 pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let model_config = ModelConfig::load(&state.paths.qwen_yaml);
     // Harici Strata çalışıyorsa ve aktif config bilinmiyorsa canlı /v1/models kimliğini al
     let live_strata_model_id: String = if port_open(state.paths.strata_port) {
         let mut req = state
@@ -264,7 +240,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             let folder_low = folder_name.to_ascii_lowercase();
             let display_name = format!("Strata — {folder_name}");
             let id = format!("strata-{folder_name}");
-            let strata_yaml_cfg = read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &folder_low);
+            let strata_yaml_cfg = strata_model_opts(&model_config, &folder_name);
             let shard_cnt = main_ggufs.len().max(1);
             let mut shard_ok = !main_ggufs.is_empty();
             // Strata karışık önekli shard'ları (ör. GSQ-RCO-...-00001-of-00002 + UD-Q6_K_XL-...-00002-of-00002)
@@ -407,8 +383,8 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 "active_strata": active_match && strata_running && !llama_running,
                 "starting_strata": active_match && strata_starting,
                 "has_strata_config": true,
-                "ini_config": read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &mn_low),
-                "yaml_config": read_strata_model_opts_from_yaml(&state.paths.qwen_yaml, &mn_low),
+                "ini_config": strata_model_opts(&model_config, &mn_low),
+                "yaml_config": strata_model_opts(&model_config, &mn_low),
                 "strata_config": cfg
             }));
         }

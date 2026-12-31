@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn library_characters_and_skill_mentions_work() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_ext_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_ext_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let lib = LibraryStore::new(&tmp);
         lib.add_template("Kod İnceleme", "kod", "Kodu incele").unwrap();
@@ -738,7 +738,7 @@ mod tests {
 
     #[test]
     fn build_skill_catalog_sorts_extracts_frontmatter_and_caps_budget() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_skillcat_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_skillcat_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("zeta")).unwrap();
         fs::write(
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn notes_library_and_characters_audit_all_p0_p1_p2_regression() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_nlc_audit_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_nlc_audit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let notes_dir = tmp.join("notlar");
         fs::create_dir_all(&notes_dir).unwrap();

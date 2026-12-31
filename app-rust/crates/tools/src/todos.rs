@@ -34,7 +34,7 @@
     pub fn save_todos(path: &Path, items: &[Value]) -> Result<(), String> {
         let content = serde_json::to_string_pretty(&Value::Array(items.to_vec()))
             .map_err(|e| e.to_string())?;
-        crate::atomic_write_bytes(path, content.as_bytes())
+        minus_core::write_atomic(path, content.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn add_todo(path: &Path, aciklama: &str) -> Result<Value, String> {

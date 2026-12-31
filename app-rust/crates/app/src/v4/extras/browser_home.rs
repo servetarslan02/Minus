@@ -260,10 +260,10 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
   </div>
 <script nonce="__CSP_NONCE__">
 (() => {
-  const theme = localStorage.getItem('jarvis-theme') || 'dark';
+  const theme = localStorage.getItem('minus-theme') || 'dark';
   document.documentElement.setAttribute('data-theme', theme);
   window.addEventListener('storage', (e) => {
-    if (e.key === 'jarvis-theme' && e.newValue) {
+    if (e.key === 'minus-theme' && e.newValue) {
       document.documentElement.setAttribute('data-theme', e.newValue);
     }
   });
@@ -274,7 +274,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
     github: { label: 'GitHub', url: 'https://github.com/search?q=' },
     youtube: { label: 'YouTube', url: 'https://www.youtube.com/results?search_query=' }
   };
-  let eng = localStorage.getItem('minus-search-engine') || localStorage.getItem('jarvis-search-engine') || 'ddg';
+  let eng = localStorage.getItem('minus-search-engine') || 'ddg';
   if (!ENGINES[eng]) eng = 'ddg';
 
   const engWrap = document.getElementById('engines');

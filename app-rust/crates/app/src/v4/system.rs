@@ -8,23 +8,17 @@ use axum::{
 };
 use minus_agent::AppState;
 use minus_audio::{start_audio_tts_server_with_opts, start_whisper_server, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
-use minus_core::SelfKillGuard;
 use minus_scheduler::{ScheduledTaskStore, ToolTaskQueue};
 use minus_tools::sandbox::FileHistory;
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 pub fn global_tool_tasks() -> &'static Arc<ToolTaskQueue> {
     static Q: OnceLock<Arc<ToolTaskQueue>> = OnceLock::new();
     Q.get_or_init(ToolTaskQueue::new)
-}
-
-pub fn global_self_kill_guard() -> &'static Mutex<SelfKillGuard> {
-    static G: OnceLock<Mutex<SelfKillGuard>> = OnceLock::new();
-    G.get_or_init(|| Mutex::new(SelfKillGuard::new()))
 }
 
 pub async fn api_tool_tasks_cancel(AxumPath(id): AxumPath<String>) -> Json<Value> {
@@ -294,8 +288,8 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
 
     // 2. %TEMP%\minus (tool-outputs dahil) ve eski data/veri/tmp-attach içindeki 6 saatten eski geçici dosyaları temizle
     let max_temp_age = std::time::Duration::from_secs(6 * 3600);
-    let mut temp_files_removed = remove_old_files(&minus_core::jarvis_temp_dir(), max_temp_age);
-    let tool_outputs_dir = minus_core::jarvis_temp_dir().join("tool-outputs");
+    let mut temp_files_removed = remove_old_files(&minus_core::minus_temp_dir(), max_temp_age);
+    let tool_outputs_dir = minus_core::minus_temp_dir().join("tool-outputs");
     if tool_outputs_dir.is_dir() {
         temp_files_removed += remove_old_files(&tool_outputs_dir, max_temp_age);
     }
@@ -348,7 +342,7 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
             // Windows'ta açık alt-süreç log dosyalarını canlıyken kesme (sparse/kilit hatasını önler).
             if matches!(
                 name.as_str(),
-                "llama-server.log" | "llama-server.out.log" | "strata-server.log" | "strata-headless.log"
+                "llama-server.log" | "llama-server.out.log" | "strata-server.log"
             ) {
                 continue;
             }
@@ -451,7 +445,7 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
         "logs_archived": logs_archived,
         "memories_merged": memories_merged,
         "wal_checkpointed": wal_checkpointed,
-        "temp_dir": minus_core::jarvis_temp_dir().to_string_lossy()
+        "temp_dir": minus_core::minus_temp_dir().to_string_lossy()
     })
 }
 

@@ -21,7 +21,7 @@ mod tests {
     fn anthropic_roundtrip_translates_system_tools_and_heals_broken_json() {
         let req = json!({
             "model": "qwen4",
-            "system": "Sen Jarvis'sin.",
+            "system": "Sen Minus'sin.",
             "max_tokens": 1024,
             "messages": [{ "role": "user", "content": "Merhaba" }],
             "tools": [{ "name": "read_file", "description": "oku", "input_schema": { "type": "object" } }]
@@ -78,7 +78,6 @@ mod tests {
         let local_root = format!("{}:8765", concat!("http", "://127.0.0.1"));
         let claude_lean = build_agent_launch_profile("claude", 8765, "qwen4", true).unwrap();
         assert_eq!(claude_lean.env["ANTHROPIC_BASE_URL"], format!("{local_root}/lean"));
-        assert_eq!(claude_lean.env["JARVIS_LEAN_MODE"], "1");
         assert_eq!(claude_lean.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4096");
         assert!(claude_lean.args.contains(&"--max-turns".to_string()));
 

@@ -168,7 +168,6 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
           activate,
           restart_strata: Boolean(opts?.restartStrata),
           load_vram: shouldApplyLive,
-          restart_agent: shouldApplyLive,
         }),
       });
       if (r.load_error) {
@@ -218,7 +217,6 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
 
   const svcAction = async (type, action, model = "") => {
     const map = {
-      agent: "/api/agent/control",
       llama: "/api/models/server",
       strata: "/api/strata/server",
     };
@@ -264,8 +262,8 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
   const saveConfig = async (payload, label = "Ayar") => {
     setBusy("saveConfig", true);
     try {
-      const r = await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
-      toast(`${label} kaydedildi${r.agent_restarted ? " · ajan yenilendi" : ""}.`);
+      await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
+      toast(`${label} kaydedildi.`);
       await loadConfig();
       onRefreshStatus?.();
     } catch (e) {
@@ -366,8 +364,8 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     if (!name) return toast("MCP adı gerekli.", "err");
     const isHttp = Boolean((mcpForm.url || "").trim());
     const payload = isHttp
-      ? { name, command: "", args: "", url: mcpForm.url.trim(), enable: mcpForm.enable ?? true, restart_agent: true }
-      : { name, command: (mcpForm.command || "").trim(), args: (mcpForm.args || "").trim(), url: "", enable: mcpForm.enable ?? true, restart_agent: true };
+      ? { name, command: "", args: "", url: mcpForm.url.trim(), enable: mcpForm.enable ?? true }
+      : { name, command: (mcpForm.command || "").trim(), args: (mcpForm.args || "").trim(), url: "", enable: mcpForm.enable ?? true };
     setBusy("saveMcp", true);
     try {
       await api("/api/mcps", {
@@ -460,7 +458,6 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
           args: argsPayload,
           url: String(mcp?.url || ""),
           enable: nextEnabled,
-          restart_agent: true,
         }),
       });
       toast(`MCP '${name}' ${nextEnabled ? "etkinleştirildi" : "pasifleştirildi"}.`);

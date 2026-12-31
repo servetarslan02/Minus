@@ -1905,8 +1905,8 @@ mod desktop_bridge_tests {
             Some("Dosya Gezgini")
         );
         assert_eq!(
-            extract_window_title_hint(&json!({"selector": "role:Window|name:Jarvis"})).as_deref(),
-            Some("Jarvis")
+            extract_window_title_hint(&json!({"selector": "role:Window|name:Minus"})).as_deref(),
+            Some("Minus")
         );
     }
 

@@ -8,7 +8,7 @@ metadata:
 # Cloudflare Yonetimi ve Site Yayinlama
 
 ## 1. Birincil Arac: `cloudflare` MCP Sunucusu
-Tum Cloudflare islemlerini `cloudflare` MCP sunucusu uzerinden yap (kimlik bilgileri Windows ortam degiskenlerinden `CLOUDFLARE_API_TOKEN` / `JARVIS_CF_TOKEN` ve `CLOUDFLARE_ACCOUNT_ID` olarak otomatik okunur; anahtarlari asla sohbete yazma):
+Tum Cloudflare islemlerini `cloudflare` MCP sunucusu uzerinden yap (kimlik bilgileri Windows ortam degiskenlerinden `CLOUDFLARE_API_TOKEN` / `MINUS_CF_TOKEN` ve `CLOUDFLARE_ACCOUNT_ID` olarak otomatik okunur; anahtarlari asla sohbete yazma):
 - **Hesap / Token Dogrulama:** `cf_verify_token`, `cf_list_accounts`, `cf_list_zones`
 - **Workers Yayin & Yonetim:** `cf_workers_list`, `cf_worker_get`, `cf_worker_deploy` (ES Module `index.js`, `enable_subdomain: true` destekli), `cf_worker_delete`
 - **Pages Projeleri:** `cf_pages_list_projects`, `cf_pages_list_deployments`, `cf_pages_create_project`

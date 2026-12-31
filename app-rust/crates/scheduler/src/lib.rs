@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn scheduled_tasks_crud_and_run_history() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_sched_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_sched_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = ScheduledTaskStore::new(&tmp);
         assert!(
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn task_runs_prunes_history_to_cap_and_truncates_large_turkish_output() {
-        let tmp = std::env::temp_dir().join(format!("jarvis_sched_cap_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("minus_sched_cap_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = ScheduledTaskStore::new(&tmp);
         let id = store.create("Yoğun Görev", "* * * * *", "noop", &json!({})).unwrap();

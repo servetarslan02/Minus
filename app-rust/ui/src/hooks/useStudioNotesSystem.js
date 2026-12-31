@@ -4,7 +4,6 @@ import { api } from "../api.js";
 export function useStudioNotesSystem({ setBusy, toast }) {
   const noteReqRef = useRef(0);
   const logReqRef = useRef(0);
-  const hookReqRef = useRef(0);
   // NOTES & TODOS
   const [notes, setNotes] = useState([]);
   const [noteName, setNoteName] = useState("");
@@ -21,9 +20,6 @@ export function useStudioNotesSystem({ setBusy, toast }) {
   const [logName, setLogName] = useState("");
   const [logQ, setLogQ] = useState("");
   const [logContent, setLogContent] = useState("");
-  const [hooks, setHooks] = useState([]);
-  const [hookName, setHookName] = useState("");
-  const [hookContent, setHookContent] = useState("");
   const loadNotes = async (announce = false) => {
     setBusy("notes", true);
     try {
@@ -163,31 +159,6 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     }
   };
 
-  const loadHooks = async (announce = false) => {
-    setBusy("hooks", true);
-    try {
-      const d = await api("/api/hooks");
-      setHooks(d.hooks || []);
-      if (announce) toast(`${(d.hooks || []).length} hook tarandı.`);
-    } catch (e) {
-      toast(e.message, "err");
-    } finally {
-      setBusy("hooks", false);
-    }
-  };
-
-  const openHook = async (name) => {
-    const reqId = ++hookReqRef.current;
-    setHookName(name);
-    try {
-      const d = await api(`/api/hooks/${encodeURIComponent(name)}`);
-      if (hookReqRef.current !== reqId) return;
-      setHookContent(d.content || "");
-    } catch (e) {
-      if (hookReqRef.current === reqId) setHookContent(`HATA: ${e.message}`);
-    }
-  };
-
   const runPs = async () => {
     if (!psCmd.trim()) return;
     setBusy("ps", true);
@@ -210,10 +181,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     setBusy(`qa_${kind}`, true);
     try {
       if (kind === "health") {
-        const r = await api("/api/agent/control", {
-          method: "POST",
-          body: JSON.stringify({ action: "health_check" }),
-        });
+        const r = await api("/api/health-report");
         setPsOut(r.output || JSON.stringify(r, null, 2));
         toast("Sağlık kontrolü tamamlandı.");
       } else if (kind === "rotate") {
@@ -231,13 +199,6 @@ export function useStudioNotesSystem({ setBusy, toast }) {
         });
         setPsOut(JSON.stringify(r, null, 2));
         toast("Eski görseller temizlendi.");
-      } else if (kind === "clean-screen") {
-        const r = await api("/api/hooks/clean-screen", {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-        setPsOut(JSON.stringify(r, null, 2));
-        toast("Ekran temizlik hook'u çalıştırıldı.");
       }
     } catch (e) {
       setPsOut(`HATA: ${e.message}`);
@@ -252,8 +213,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     todosData, newTodoText, setNewTodoText,
     psCmd, setPsCmd, psOut, setPsOut,
     logs, logName, logQ, setLogQ, logContent,
-    hooks, hookName, hookContent,
     loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
-    loadLogs, openLog, loadHooks, openHook, runPs, runQuickAction,
+    loadLogs, openLog, runPs, runQuickAction,
   };
 }
