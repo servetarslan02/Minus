@@ -4,7 +4,7 @@ use super::*;
 use minus_agent::strata_mgr::restart_lost_engine;
 use std::{collections::VecDeque, time::Instant};
 
-const POLL: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(500);
 /// Her açılışından sonra yine çöken motor ekran kartını boşuna meşgul etmesin.
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(600);

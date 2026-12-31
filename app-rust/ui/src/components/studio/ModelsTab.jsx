@@ -303,6 +303,7 @@ export default function ModelsTab({
   toast,
   onRefreshStatus,
   onReloadModels,
+  strataUpdate,
 }) {
   const [engineTab, setEngineTab] = useState("strata");
   const [settingsTab, setSettingsTab] = useState("general");
@@ -313,9 +314,6 @@ export default function ModelsTab({
   const [scanResult, setScanResult] = useState(null);
   const [scanError, setScanError] = useState("");
   const [showManualRoles, setShowManualRoles] = useState(false);
-  const [rollbackBusy, setRollbackBusy] = useState(false);
-  const [rollbackConfirm, setRollbackConfirm] = useState(false);
-  const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
   const [editFilesOpen, setEditFilesOpen] = useState(false);
   const [filesBusy, setFilesBusy] = useState(false);
   const [deleteProfileBusy, setDeleteProfileBusy] = useState(false);
@@ -367,6 +365,8 @@ export default function ModelsTab({
   };
 
   const refreshStatusNow = useEffectEvent(() => onRefreshStatus?.());
+  const { checkIfStale } = strataUpdate;
+  useEffect(() => checkIfStale(), [checkIfStale]);
   useEffect(() => {
     refreshIoGuard(true);
     refreshStatusNow();
@@ -421,49 +421,6 @@ export default function ModelsTab({
       toast?.(e?.message || "Seçici pencere hatası.", "err");
     } finally {
       setPickingKey("");
-    }
-  };
-
-  const runCheckStrataUpdates = async () => {
-    if (updateCheckBusy) return;
-    setUpdateCheckBusy(true);
-    try {
-      const res = await api("/api/strata/updates");
-      if (res?.ok && res?.has_update) {
-        window.dispatchEvent(new CustomEvent("minus:strata-update-found", { detail: res }));
-        toast?.(res.summary || "Yeni Strata güncellemesi mevcut.");
-      } else if (res?.ok) {
-        toast?.("Strata bileşenleri güncel.");
-      } else {
-        toast?.(res?.error || "Güncelleme kontrolü başarısız.", "err");
-      }
-    } catch (e) {
-      toast?.(e?.message || "Güncelleme kontrol hatası.", "err");
-    } finally {
-      setUpdateCheckBusy(false);
-    }
-  };
-
-  const runRollbackStrata = async () => {
-    setRollbackConfirm(false);
-    setRollbackBusy(true);
-    try {
-      const res = await api("/api/strata/update", {
-        method: "POST",
-        timeoutMs: 210000,
-        body: JSON.stringify({ action: "rollback" }),
-      });
-      if (res?.ok) {
-        toast?.("Önceki Strata motor sürümüne dönüldü.");
-        onRefreshStatus?.();
-        runCheckStrataUpdates();
-      } else {
-        toast?.(res?.error || "Rollback başarısız oldu.", "err");
-      }
-    } catch (e) {
-      toast?.(e?.message || "Rollback hatası.", "err");
-    } finally {
-      setRollbackBusy(false);
     }
   };
 
@@ -760,7 +717,6 @@ export default function ModelsTab({
   useEffect(() => {
     setEditFilesOpen(false);
     setDeleteProfileConfirm(false);
-    setRollbackConfirm(false);
   }, [activeStrataModel?.id, sc?.config_path]);
 
   const isDirty = useMemo(() => {
@@ -990,46 +946,10 @@ export default function ModelsTab({
               )}
 
               <div className="flex items-center gap-1 pl-2 ml-0.5 border-l border-[var(--border-subtle)]">
-                <Button
-                  size="sm"
-                  variant={updateCheckBusy ? "secondary" : "ghost"}
-                  className="!h-8 !rounded-xl !px-2.5"
-                  data-tip="Resmi Strata güncelleme feed'ini kontrol et"
-                  disabled={updateCheckBusy}
-                  onClick={runCheckStrataUpdates}
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${updateCheckBusy ? "animate-spin text-[var(--accent-text)]" : ""}`} />
-                  {updateCheckBusy ? "Denetleniyor…" : "Güncelleme"}
-                </Button>
-                {rollbackConfirm ? (
-                  <div className="inline-flex items-center gap-1 rounded-full border border-[var(--warning-border)] bg-[var(--warning-soft)]/50 px-1 py-0.5">
-                    <button
-                      type="button"
-                      disabled={rollbackBusy}
-                      onClick={runRollbackStrata}
-                      className="h-6 px-2.5 rounded-full text-[11px] font-semibold bg-[var(--warning)] text-[#111318] hover:brightness-110 transition cursor-pointer disabled:opacity-50"
-                    >
-                      {rollbackBusy ? "Dönülüyor…" : "Geri Dön"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRollbackConfirm(false)}
-                      className="h-6 px-2 rounded-full text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
-                    >
-                      İptal
-                    </button>
-                  </div>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="!h-8 !rounded-xl !px-2.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    data-tip="Önceki Strata motor sürümüne dön"
-                    disabled={rollbackBusy || isBusy("svc_strata")}
-                    onClick={() => setRollbackConfirm(true)}
-                  >
-                    <Undo2 className="w-3.5 h-3.5" />
-                    Rollback
+                {(strataUpdate.hasUpdate || strataUpdate.active) && (
+                  <Button size="sm" variant="accentSoft" className="!h-8 !rounded-xl !px-2.5" onClick={strataUpdate.open}>
+                    <RefreshCw className={`w-3.5 h-3.5 ${strataUpdate.active ? "animate-spin" : ""}`} />
+                    {strataUpdate.active ? "Güncelleniyor…" : "Güncelleme var"}
                   </Button>
                 )}
               </div>

@@ -16,7 +16,7 @@ import NotesTab from "./studio/NotesTab.jsx";
 import SystemTab from "./studio/SystemTab.jsx";
 
 
-export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, onOpenCompare, onEffortChange, status }) {
+export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, onOpenCompare, onEffortChange, status, strataUpdate }) {
   const [tab, setTab] = useState(initialTab || "models");
   const [hoveredTab, setHoveredTab] = useState(null);
   const [busyMap, setBusyMap] = useState({});
@@ -335,6 +335,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       toast={toast}
                       onRefreshStatus={onRefreshStatus}
                       onReloadModels={loadModels}
+                      strataUpdate={strataUpdate}
                     />
                   )}
 

@@ -771,9 +771,11 @@ pub(super) async fn run_round_tools(
                             collect_markdown_image_paths(txt, &allowed_image_roots, &mut tool_image_paths);
                         }
                     db_tool_history.push(tm.clone());
+                    // `load_session_messages` aynı alanları yükler; fark olursa yeniden açılan sohbet önbellekten sürmez.
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tm.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                        "name": tm_name,
                         "content": tm.get("content").cloned().unwrap_or(json!(""))
                     }));
                 }

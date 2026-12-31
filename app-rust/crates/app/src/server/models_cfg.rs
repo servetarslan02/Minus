@@ -1,4 +1,5 @@
 use super::*;
+use minus_agent::strata_update;
 
 static ENGINE_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1025,192 +1026,102 @@ pub(super) async fn api_strata_profile_delete(
     }
 }
 
-fn clean_release_notes(body: &str, release_tag: &str) -> Vec<String> {
-    let mut in_comment = false;
-    let mut in_tag = false;
-    let mut out: Vec<String> = Vec::new();
-    let tag_lower = release_tag.trim().trim_start_matches('v').to_ascii_lowercase();
-    for raw_line in body.lines() {
-        let mut s = raw_line.trim();
-        if s.is_empty() {
-            continue;
-        }
-        // HTML yorum bloklarını atla
-        if in_comment {
-            if s.contains("-->") {
-                in_comment = false;
-            }
-            continue;
-        }
-        if s.contains("<!--") {
-            if !s.contains("-->") {
-                in_comment = true;
-            }
-            continue;
-        }
-        // HTML etiketlerini satırlar arası koruyarak temizle (<p align="center">, çok satırlı <img ...>, <picture>)
-        // Düz metindeki karşılaştırma operatörleri ("x < 5") etiket sanılarak sonraki metni yutmasın.
-        let mut stripped = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '<' if !in_tag => {
-                    let starts_html = chars
-                        .peek()
-                        .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!'));
-                    if starts_html {
-                        in_tag = true;
-                    } else {
-                        stripped.push(ch);
-                    }
-                }
-                '>' if in_tag => in_tag = false,
-                _ if !in_tag => stripped.push(ch),
-                _ => {}
-            }
-        }
-        s = stripped.trim();
-        if s.is_empty() {
-            continue;
-        }
-        // Ayraç satırlarını atla (---, ***, ___)
-        if s.len() >= 3 && s.chars().all(|c| c == '-' || c == '*' || c == '_' || c == ' ') {
-            continue;
-        }
-        // Markdown görsel / rozet satırlarını atla
-        if s.starts_with("![") || s.starts_with("[![") {
-            continue;
-        }
-        // Başlık/madde işaretlerini ve inline markdown'ı temizle
-        let clean = s
-            .trim_start_matches(['#', '-', '*', '>', ' '])
-            .replace("**", "")
-            .replace('`', "");
-        // [metin](url) -> metin
-        let mut plain = String::with_capacity(clean.len());
-        let mut chars = clean.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '[' {
-                let mut label = String::new();
-                let mut closed = false;
-                for nc in chars.by_ref() {
-                    if nc == ']' {
-                        closed = true;
-                        break;
-                    }
-                    label.push(nc);
-                }
-                if closed && chars.peek() == Some(&'(') {
-                    chars.next();
-                    let mut depth = 1;
-                    for nc in chars.by_ref() {
-                        if nc == '(' {
-                            depth += 1;
-                        } else if nc == ')' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    plain.push_str(&label);
-                } else {
-                    plain.push('[');
-                    plain.push_str(&label);
-                    if closed {
-                        plain.push(']');
-                    }
-                }
-            } else {
-                plain.push(c);
-            }
-        }
-        let plain = plain.trim();
-        if plain.is_empty() {
-            continue;
-        }
-        // Yalnızca URL olan satırları atla
-        if plain.starts_with("http://") || plain.starts_with("https://") {
-            continue;
-        }
-        // Etikette zaten yazan "Strata 0.2.45" gibi salt sürüm başlığını atla
-        let lower = plain.to_ascii_lowercase();
-        if !tag_lower.is_empty() && (lower == format!("strata {tag_lower}") || lower == format!("strata v{tag_lower}") || lower == tag_lower) {
-            continue;
-        }
-        let final_line = if plain.chars().count() > 140 {
-            format!("{}…", plain.chars().take(139).collect::<String>())
+/// Sürüm notlarının öne çıkan maddeleri: tanıtım yazısı ve alt maddeler atlanır, kurulu motorları anan maddeler öne geçer.
+fn release_highlights(body: &str, engines: &[String]) -> Vec<String> {
+    const MAX_ITEMS: usize = 4;
+    const MAX_CHARS: usize = 160;
+    let mut items: Vec<String> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")))
+        .filter_map(|item| {
+            // "**Başlık:** uzun açıklama" maddesinde başlık yeter.
+            let title = item.trim().strip_prefix("**").and_then(|rest| rest.split_once("**")).filter(|(title, rest)| {
+                title.ends_with([':', '.']) || rest.starts_with(':')
+            });
+            let text = plain_markdown(title.map_or(item, |(title, _)| title));
+            let text = text.trim().trim_end_matches([':', '.']);
+            (!text.is_empty() && !text.starts_with("http")).then(|| truncate_chars(text, MAX_CHARS))
+        })
+        .collect();
+    items.sort_by_key(|item| !engines.iter().any(|name| item.contains(name.as_str())));
+    items.truncate(MAX_ITEMS);
+    items
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// `[metin](adres)` bağlantılarından metni bırakır; kalın yazı ve kod işaretleri ile `(#123, #456)` kayıt numaralarını siler.
+fn plain_markdown(text: &str) -> String {
+    let text = text.replace("**", "").replace('`', "");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(['[', '(']) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        if let Some((label, end)) = from.strip_prefix('[').and_then(|s| s.split_once("](")).and_then(|(label, s)| Some((label, s.split_once(')')?.1))) {
+            out.push_str(label);
+            rest = end;
+        } else if let Some((_, end)) = from.strip_prefix("(#").and_then(|s| s.split_once(')')).filter(|(ids, _)| ids.chars().all(|c| c.is_ascii_digit() || "#, ".contains(c))) {
+            out.truncate(out.trim_end().len());
+            rest = end;
         } else {
-            plain.to_string()
-        };
-        out.push(final_line);
-        if out.len() >= 4 {
-            break;
+            out.push_str(&from[..1]);
+            rest = &from[1..];
         }
     }
-    out
+    out + rest
 }
 
 pub(super) async fn api_strata_updates(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut res = tokio::task::spawn_blocking(check_strata_updates)
-        .await
-        .unwrap_or_else(|e| json!({ "ok": false, "has_update": false, "error": e.to_string() }));
-
-    // Best-effort: GitHub releases/latest üzerinden kısa sürüm notlarını ekle (çevrimdışıysa sessizce geç)
-    if let Ok(resp) = state
-        .http
-        .get("https://api.github.com/repos/Niko1221/Strata/releases/latest")
-        .header("User-Agent", "Minus-App")
-        .header("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await
-        && resp.status().is_success()
-            && let Ok(rel) = resp.json::<Value>().await
-                && let Some(obj) = res.as_object_mut() {
-                    let tag_str = rel
-                        .get("tag_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !tag_str.is_empty() {
-                        obj.insert("release_tag".into(), json!(tag_str));
-                    }
-                    if let Some(url) = rel.get("html_url").and_then(|v| v.as_str()) {
-                        obj.insert("release_url".into(), json!(url));
-                    }
-                    if let Some(body) = rel.get("body").and_then(|v| v.as_str()) {
-                        let short = clean_release_notes(body, &tag_str);
-                        if !short.is_empty() {
-                            obj.insert("release_notes".into(), json!(short));
-                        }
-                    }
-                }
-    Json(res)
+    let release = async {
+        let sent = state
+            .http
+            .get("https://api.github.com/repos/Niko1221/Strata/releases/latest")
+            .header("User-Agent", "Minus-App")
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(4))
+            .send();
+        sent.await.ok()?.error_for_status().ok()?.json::<Value>().await.ok()
+    };
+    let (report, release) = tokio::join!(tokio::task::spawn_blocking(strata_update::check), release);
+    let mut report = report.unwrap_or_else(|e| json!({ "ok": false, "has_update": false, "error": e.to_string() }));
+    // Notlar süstür: GitHub'a ulaşılamazsa güncelleme yine gösterilir.
+    if let (true, Some(release)) = (report["ok"] == true, release) {
+        let titles = report["items"].as_array().into_iter().flatten();
+        let engines: Vec<String> = titles.filter_map(|i| i["title"].as_str().map(String::from)).collect();
+        report["release_tag"] = release["tag_name"].clone();
+        report["release_url"] = release["html_url"].clone();
+        report["release_notes"] = json!(release_highlights(release["body"].as_str().unwrap_or(""), &engines));
+    }
+    Json(report)
 }
 
 pub(super) async fn api_strata_update_progress() -> Json<Value> {
-    Json(get_strata_update_progress())
+    Json(strata_update::progress())
 }
 
-pub(super) async fn api_strata_update(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let action = body
-        .get("action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("update")
-        .to_string();
-    let st = state.clone();
-    let res = tokio::task::spawn_blocking(move || match action.as_str() {
-        "rollback" => rollback_strata_engine(&st),
-        "update" => apply_strata_update(&st),
-        other => json!({ "ok": false, "error": format!("Bilinmeyen Strata update action: {other}") }),
+/// `update` ve `cancel` işlemleri. İş arka planda yürür; gidişatı `/api/strata/update/progress` bildirir.
+pub(super) async fn api_strata_update(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
+    match body["action"].as_str() {
+        Some("update") => {}
+        Some("cancel") => return Json(json!({ "ok": strata_update::cancel() })),
+        _ => return Json(json!({ "ok": false, "error": "Bilinmeyen Strata işlemi." })),
+    }
+    // Güncelleme modeli kapatır; süren yanıtı yarıda kesmesin.
+    let turn = chat::local_backend_turn_lock(&format!("http://127.0.0.1:{}", state.paths.strata_port));
+    if turn.try_lock().is_err() {
+        return Json(json!({ "ok": false, "error": "Model şu anda yanıt yazıyor; yanıt bitince yeniden dene." }));
+    }
+    let started = strata_update::start(state.clone());
+    Json(match started {
+        Ok(()) => json!({ "ok": true, "progress": strata_update::progress() }),
+        Err(error) => json!({ "ok": false, "error": error, "progress": strata_update::progress() }),
     })
-    .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-    Json(res)
 }
 
 pub(super) async fn api_io_guard_get(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1430,7 +1341,7 @@ fn scopeguard_uninit(active: bool, _uninit: unsafe fn()) -> ComUninitGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_release_notes, replace_ini, update_model_in_yaml,
+        release_highlights, replace_ini, update_model_in_yaml,
         validate_numeric_model_param, validate_raw_ini,
     };
 
@@ -1498,46 +1409,17 @@ mod tests {
     }
 
     #[test]
-    fn clean_release_notes_strips_html_badges_comments_and_title() {
-        let body = r#"
-# Strata 0.2.45
-<!--
-  hidden comment line
-  another hidden line
--->
-<p align="center">
-<picture>
-<img
-  src="https://example.com/banner.png"
-  alt="Strata banner"
-/>
-</picture>
-</p>
----
-[![Build](https://img.shields.io/badge/build-ok-green)](https://example.com)
-https://example.com/bare-link
-- **Faster** KV cache eviction on [RTX 4090](https://example.com/gpu)
-* Fixed `strata update` progress reporting
-- Third real note line
-- Fourth real note line
-- Fifth line should be dropped
-"#;
-        let out = clean_release_notes(body, "v0.2.45");
-        assert_eq!(out.len(), 4);
-        assert_eq!(out[0], "Faster KV cache eviction on RTX 4090");
-        assert_eq!(out[1], "Fixed strata update progress reporting");
-        assert_eq!(out[2], "Third real note line");
-        assert_eq!(out[3], "Fourth real note line");
-    }
-
-    #[test]
-    fn clean_release_notes_handles_only_html_and_long_lines() {
-        assert!(clean_release_notes("<p align=\"center\"><img src=\"x\"></p>", "0.2.45").is_empty());
-        let long = "a".repeat(200);
-        let out = clean_release_notes(&long, "0.2.45");
-        assert_eq!(out.len(), 1);
-        assert!(out[0].ends_with('…'));
-        assert_eq!(out[0].chars().count(), 140);
+    fn release_highlights_keep_the_items_that_matter() {
+        let body = "# Strata 0.2.48\n<h3 align=\"center\">Run powerful AI on your own computer.</h3>\n\nStrata **0.2.48** is a massive release\n\
+            ## What's New\n- **Native Apple GPU Vision (`26x`) (`#12663`, `#11388`):**\n  - alt madde\n\
+            * Fixed `strata update` on [Windows](https://example.com/w)\n- https://example.com/bare\n\
+            - **Tool-call grammar:** uzun açıklama\n- **Faster** cache\n- **Speedup for Qwen4-35B-A3B:** x\n- son madde\n";
+        let out = release_highlights(body, &["Qwen4-35B-A3B".to_string()]);
+        assert_eq!(out, ["Speedup for Qwen4-35B-A3B", "Native Apple GPU Vision (26x)", "Fixed strata update on Windows", "Tool-call grammar"]);
+        assert_eq!(release_highlights(body, &[])[3], "Faster cache");
+        assert!(release_highlights("<p align=\"center\"><img src=\"x\"></p>\ndüz yazı", &[]).is_empty());
+        let long = release_highlights(&format!("- {}", "ş".repeat(200)), &[]);
+        assert_eq!(long[0].chars().count(), 161);
     }
 
     #[test]

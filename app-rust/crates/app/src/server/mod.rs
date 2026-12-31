@@ -15,8 +15,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use minus_agent::{
-    adopt_strata_model_profile, apply_strata_update, check_strata_updates,
-    get_strata_update_progress,
+    adopt_strata_model_profile,
     delete_strata_profile,
     context::{clear_tool_result, PRUNE_MIN_CHARS},
     estimate_messages_tokens, estimate_tokens,
@@ -28,7 +27,6 @@ use minus_agent::{
     is_strata_managed_by_minus, is_strata_url,
     list_strata_native_configs, load_instruction_files,
     pipe_job_response,
-    rollback_strata_engine,
     scan_strata_model_path, send_llama_chat_stream, start_llama_server,
     start_strata_server, stop_llama_server, stop_strata_server, trim_head_tail,
     update_io_guard_config, AppState, GenerationRunStore,

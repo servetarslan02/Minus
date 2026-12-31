@@ -226,13 +226,29 @@ async fn take_exam(state: &Arc<AppState>, model: &str) -> [Exam; 2] {
     [first, Exam { block: done.block, before, after, source: done.source }]
 }
 
+fn with_ports(base: &AppState, strata_port: u16, llama_port: u16) -> Arc<AppState> {
+    let mut paths = base.paths.clone();
+    (paths.strata_port, paths.llama_port) = (strata_port, llama_port);
+    Arc::new(AppState {
+        paths,
+        http: Client::new(),
+        metrics_lock: Mutex::new(()),
+        supervisor: ProcessSupervisor::new(),
+        active_streams: Mutex::new(HashMap::new()),
+        live_metrics: Mutex::new(LiveMetrics::default()),
+    })
+}
+
 /// Açık motorla sınar ve kaybolanları basar. Geçme notu yoktur: sonuç modele ve özet yönergesine göre değişir.
 /// Motor bu sırada başka sohbet yürütmemelidir.
 #[tokio::test]
 #[ignore = "açık bir Strata ya da llama-server ister"]
 async fn summary_exam_with_the_real_model() {
-    let (state, dir) = crate::server::tests::make_test_state("summary_exam");
-    let model = read_active_model_from_yaml(&AppPaths::from_env().qwen_yaml).0;
+    // Kayıtlar geçici klasöre gider; motor ise gerçek Minus'un portlarında aranır.
+    let real = AppPaths::from_env();
+    let (base, dir) = crate::server::tests::make_test_state("summary_exam");
+    let state = with_ports(&base, real.strata_port, real.llama_port);
+    let model = read_active_model_from_yaml(&real.qwen_yaml).0;
     assert!(port_open(state.paths.strata_port) || port_open(state.paths.llama_port), "önce Minus'tan modeli aç");
     let started = std::time::Instant::now();
     let [first, second] = take_exam(&state, &model).await;
@@ -266,16 +282,7 @@ async fn exam_finds_exactly_what_the_summary_left_out() {
         let _ = axum::serve(listener, Router::new().route("/v1/chat/completions", post(chat))).await;
     });
     let (base, dir) = crate::server::tests::make_test_state("exam_check");
-    let mut paths = base.paths.clone();
-    (paths.strata_port, paths.llama_port) = (port, 1);
-    let state = Arc::new(AppState {
-        paths,
-        http: Client::new(),
-        metrics_lock: Mutex::new(()),
-        supervisor: ProcessSupervisor::new(),
-        active_streams: Mutex::new(HashMap::new()),
-        live_metrics: Mutex::new(LiveMetrics::default()),
-    });
+    let state = with_ports(&base, port, 1);
     let [first, second] = take_exam(&state, "strata").await;
     assert!(first.before.iter().all(|ok| *ok), "özetten önce her bilgi bağlamdadır");
     let kept: Vec<&str> = FIRST_PART.iter().zip(&first.after).filter(|(_, ok)| **ok).map(|(f, _)| f.answer).collect();

@@ -7,14 +7,14 @@ pub use io_guard::{
     ensure_io_guard_for_state, get_io_guard_status,
     update_io_guard_config, IoGuardConfig, IoGuardTelemetry,
 };
+pub mod strata_update;
 pub mod strata_mgr;
 pub use strata_mgr::{
-    adopt_strata_model_profile, apply_strata_update, check_strata_updates, delete_strata_profile,
-    get_strata_update_progress,
+    adopt_strata_model_profile, delete_strata_profile,
     delete_strata_profile_in_dirs, find_strata_config_for_folder, find_strata_config_for_model,
     find_strata_runtime, get_active_strata_api_key, get_active_strata_info,
-    is_strata_managed_by_minus, list_strata_native_configs, normalize_strata_update_report,
-    parse_strata_native_config_summary, read_strata_log_tail, rollback_strata_engine,
+    is_strata_managed_by_minus, list_strata_native_configs,
+    parse_strata_native_config_summary, read_strata_log_tail,
     scan_strata_model_path, start_strata_server, stop_strata_server, update_strata_native_config,
 };
 pub mod cloud;

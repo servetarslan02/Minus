@@ -1576,10 +1576,38 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
 }
 
 
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+/// Her sohbet isteğine sıradaki yanıtı veren sahte motor: `content` ya da `tool_calls` taşıyan bir `delta`.
+/// Yanıtlar bitince sonuncusu yinelenir.
+async fn scripted_engine(ctx: u64, answers: Vec<Value>) -> (u16, Requests, tokio::task::JoinHandle<()>) {
+    let requests = Requests::default();
+    let seen = requests.clone();
+    let models = move || async move { Json(json!({ "data": [{ "id": "m", "meta": { "n_ctx": ctx } }] })) };
+    let chat = move |Json(body): Json<Value>| {
+        let mut seen = seen.lock().unwrap();
+        let delta = answers[seen.len().min(answers.len() - 1)].clone();
+        seen.push(body);
+        let body = format!("data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": delta }] }));
+        std::future::ready(([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body))
+    };
+    let app = Router::new().route("/v1/chat/completions", post(chat)).route("/v1/models", get(models));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, requests, server)
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> Value {
+    json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": { "name": name, "arguments": args.to_string() } }] })
+}
+
 /// Bağlam 32K; özet isteğine sabit bir özet, sohbet isteğine kısa bir yanıt döner. `overflow` doğruyken ilk sohbet
 /// isteği "bağlam taştı" hatası alır.
-async fn compaction_engine(overflow: bool, summary_delay: Duration) -> (u16, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
-    let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+async fn compaction_engine(overflow: bool, summary_delay: Duration) -> (u16, Requests, tokio::task::JoinHandle<()>) {
+    let requests = Requests::default();
     let seen = requests.clone();
     let models = || async { Json(json!({ "data": [{ "id": "m", "meta": { "n_ctx": 32768 } }] })) };
     let chat = move |Json(body): Json<Value>| {
@@ -1616,14 +1644,17 @@ struct LongChat {
     client: Client,
     url: String,
     sid: String,
-    requests: Arc<Mutex<Vec<Value>>>,
+    requests: Requests,
     servers: [tokio::task::JoinHandle<()>; 2],
 }
 
 impl LongChat {
     /// `turns` turluk hazır bir sohbet; motor sahte, bağlamı 32K.
     async fn open(tag: &str, turns: usize, overflow: bool, summary_delay: Duration) -> Self {
-        let (port, requests, engine) = compaction_engine(overflow, summary_delay).await;
+        Self::with_engine(tag, turns, compaction_engine(overflow, summary_delay).await).await
+    }
+
+    async fn with_engine(tag: &str, turns: usize, (port, requests, engine): (u16, Requests, tokio::task::JoinHandle<()>)) -> Self {
         let (base_state, dir) = make_test_state(tag);
         let mut paths = base_state.paths.clone();
         paths.strata_port = port;
@@ -1711,6 +1742,36 @@ fn assert_compacted(events: &str, requests: &[Value], history: &[Value], reason:
 async fn full_context_is_summarized_by_the_model_and_survives_reload() {
     let (events, requests, history) = send_into_long_chat("compact_auto", 24, false).await;
     assert_compacted(&events, &requests, &history, "auto");
+}
+
+/// Motorun diske yazdığı sohbet, yeniden açılan Minus aynı metni gönderirse işe yarar; ilk farklı karakterden
+/// sonrası yeniden okunur.
+#[tokio::test]
+async fn restarted_app_sends_the_same_text_the_engine_kept() {
+    let answers = vec![
+        json!({ "content": "Bakıyorum.", "tool_calls": tool_call("c1", "list_directory", json!({ "path": "." }))["tool_calls"] }),
+        tool_call("c2", "read_file", json!({ "path": "yok.txt" })),
+        json!({ "content": "İlk iş bitti." }),
+        json!({ "content": "İkinci iş bitti." }),
+        json!({ "content": "Üçüncü iş bitti." }),
+    ];
+    let chat = LongChat::with_engine("restart_prefix", 0, scripted_engine(32_768, answers).await).await;
+    chat.send("Klasöre bak").await;
+    chat.send("Şimdi ikinci iş").await;
+    chat::invalidate_session_prefix_cache(&chat.sid);
+    chat.send("Yeniden açıldın, üçüncü iş").await;
+
+    let requests = chat.requests();
+    assert_eq!(requests.len(), 5);
+    let text = |i: usize| requests[i]["messages"].as_array().unwrap().clone();
+    let (before, after) = (text(3), text(4));
+    assert_eq!(before.iter().filter(|m| m["role"] == "tool").count(), 2);
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(after[before.len()], json!({ "role": "assistant", "content": "İkinci iş bitti." }));
+    assert_eq!(after.len(), before.len() + 2);
+    for key in ["tools", "reasoning_effort", "chat_template_kwargs"] {
+        assert_eq!(requests[3][key], requests[4][key], "{key}");
+    }
 }
 
 #[tokio::test]

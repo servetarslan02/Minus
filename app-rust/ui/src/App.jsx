@@ -43,6 +43,7 @@ const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
 const ArtifactDrawer = lazy(() => import("./components/ArtifactDrawer.jsx"));
 const AgentBrowserDrawer = lazy(() => import("./components/AgentBrowserDrawer.jsx"));
 import { ConfirmDialog, ToastStack } from "./components/Notifications.jsx";
+import { useStrataUpdate } from "./hooks/useStrataUpdate.js";
 import StrataUpdateToast from "./components/StrataUpdateToast.jsx";
 
 
@@ -225,141 +226,6 @@ export default function App() {
   const [queuedItems, setQueuedItems] = useState([]);
   const [compacting, setCompacting] = useState(false);
   const [modelSwitching, setModelSwitching] = useState(false);
-  const [strataUpdate, setStrataUpdate] = useState(null);
-  const [strataUpdateVisible, setStrataUpdateVisible] = useState(false);
-  const [strataUpdateBusy, setStrataUpdateBusy] = useState(false);
-  const strataUpdateBusyRef = useRef(false);
-  const strataPollTimerRef = useRef(null);
-  const appMountedRef = useRef(true);
-  const [strataUpdateProgress, setStrataUpdateProgress] = useState(null);
-
-  const checkStrataUpdatesNow = async (silent = false) => {
-    try {
-      const res = await api("/api/strata/updates");
-      setStrataUpdate(res);
-      if (res?.ok && res?.has_update) {
-        setStrataUpdateVisible(true);
-        if (!silent) toast(res.summary || "Yeni Strata güncellemesi mevcut.");
-      } else if (!silent) {
-        if (res?.ok) toast("Strata bileşenleri güncel.");
-        else toast(res?.error || "Strata güncelleme kontrolü başarısız.", "err");
-      }
-      return res;
-    } catch (e) {
-      if (!silent) toast(e?.message || "Güncelleme kontrol hatası.", "err");
-      return null;
-    }
-  };
-
-  const runStrataUpdateAction = async (action = "update") => {
-    if (strataUpdateBusyRef.current || strataUpdateBusy) return null;
-    strataUpdateBusyRef.current = true;
-    setStrataUpdateBusy(true);
-    setStrataUpdateProgress(action === "update" ? { active: true, phase: "preparing", message: "Güncelleme başlatılıyor…", done_bytes: 0, total_bytes: 0, percent: 0, bytes_per_second: 0 } : null);
-    let pollInFlight = false;
-    if (strataPollTimerRef.current) {
-      clearInterval(strataPollTimerRef.current);
-      strataPollTimerRef.current = null;
-    }
-    if (action === "update") {
-      strataPollTimerRef.current = setInterval(async () => {
-        if (!appMountedRef.current || pollInFlight) return;
-        pollInFlight = true;
-        try {
-          const p = await api("/api/strata/update/progress");
-          if (appMountedRef.current && p) setStrataUpdateProgress(p);
-        } catch {
-        } finally {
-          pollInFlight = false;
-        }
-      }, 400);
-    }
-    try {
-      const res = await api("/api/strata/update", {
-        method: "POST",
-        timeoutMs: action === "rollback" ? 210000 : 630000,
-        body: JSON.stringify({ action }),
-      });
-      if (res?.ok) {
-        toast(action === "rollback" ? "Önceki Strata motor sürümüne dönüldü." : "Strata güncellemesi tamamlandı.");
-        setStrataUpdateVisible(false);
-        await checkStrataUpdatesNow(true);
-      } else if (res?.in_progress) {
-        // Arka planda zaten süren güncellemeye canlı ilerleme takibiyle bağlan
-        if (pollTimer) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-        if (res.progress) setStrataUpdateProgress(res.progress);
-        toast("Devam eden Strata güncellemesi takip ediliyor…");
-        const deadline = Date.now() + 630000;
-        let finalProg = res.progress || null;
-        while (appMountedRef.current && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 800));
-          if (!appMountedRef.current) break;
-          try {
-            const p = await api("/api/strata/update/progress");
-            if (appMountedRef.current && p) {
-              setStrataUpdateProgress(p);
-              finalProg = p;
-              if (p.active === false) break;
-            }
-          } catch {
-            break;
-          }
-        }
-        if (finalProg?.ok) {
-          toast("Strata güncellemesi tamamlandı.");
-          setStrataUpdateVisible(false);
-          await checkStrataUpdatesNow(true);
-        } else if (finalProg?.error) {
-          toast(finalProg.error, "err");
-        }
-      } else {
-        toast(res?.error || "Strata güncelleme işlemi başarısız.", "err");
-      }
-      return res;
-    } catch (e) {
-      toast(e?.message || "Güncelleme hatası.", "err");
-      return null;
-    } finally {
-      if (strataPollTimerRef.current) {
-        clearInterval(strataPollTimerRef.current);
-        strataPollTimerRef.current = null;
-      }
-      strataUpdateBusyRef.current = false;
-      if (appMountedRef.current) {
-        setStrataUpdateBusy(false);
-        setStrataUpdateProgress(null);
-      }
-    }
-  };
-
-  const checkStrataUpdates = useEffectEvent(checkStrataUpdatesNow);
-  useEffect(() => {
-    appMountedRef.current = true;
-    const timer = setTimeout(() => { checkStrataUpdates(true); }, 2500);
-    const onManualCheck = () => { checkStrataUpdates(false); };
-    const onUpdateFound = (ev) => {
-      if (ev?.detail) {
-        setStrataUpdate(ev.detail);
-        if (ev.detail.has_update) setStrataUpdateVisible(true);
-      }
-    };
-    window.addEventListener("minus:check-strata-updates", onManualCheck);
-    window.addEventListener("minus:strata-update-found", onUpdateFound);
-    return () => {
-      appMountedRef.current = false;
-      clearTimeout(timer);
-      if (strataPollTimerRef.current) {
-        clearInterval(strataPollTimerRef.current);
-        strataPollTimerRef.current = null;
-      }
-      window.removeEventListener("minus:check-strata-updates", onManualCheck);
-      window.removeEventListener("minus:strata-update-found", onUpdateFound);
-    };
-  }, []);
-
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserRefreshTick, setBrowserRefreshTick] = useState(0);
   useEffect(() => {
@@ -695,6 +561,14 @@ export default function App() {
     slashNavByKeyRef,
     inputRef, setPreviewArtifact, setRenamingId,
     slashIdx, streaming, turnRef,
+  });
+
+  const strataUpdate = useStrataUpdate({
+    toast,
+    onChanged: () => {
+      refreshStatus();
+      loadModels();
+    },
   });
 
   const {
@@ -1185,6 +1059,7 @@ export default function App() {
             onOpenCompare={() => setCompareOpen(true)}
             onEffortChange={(next) => setEffort(next, false)}
             status={status}
+            strataUpdate={strataUpdate}
           />
         )}
       </Suspense>
@@ -1289,13 +1164,9 @@ export default function App() {
 
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
       <StrataUpdateToast
-        updateInfo={strataUpdate}
-        visible={strataUpdateVisible && (strataUpdateBusy || !studioOpen)}
-        rightOffset={layout.chatVisible ? layout.paneWidth : 0}
-        busy={strataUpdateBusy}
-        progress={strataUpdateProgress}
-        onUpdate={() => runStrataUpdateAction("update")}
-        onDismiss={() => setStrataUpdateVisible(false)}
+        strata={strataUpdate}
+        visible={studioOpen ? strataUpdate.opened : strataUpdate.wanted || strataUpdate.opened}
+        rightOffset={layout.chatVisible && !studioOpen ? layout.paneWidth : 0}
       />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <ConfirmDialog dialog={confirmDialog} onResolve={resolveConfirm} />
