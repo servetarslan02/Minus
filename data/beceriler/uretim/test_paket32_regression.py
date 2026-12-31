@@ -11,14 +11,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 class TestPaket32Regression(unittest.TestCase):
     def test_p2_32_1_no_hardcoded_personal_windows_path(self):
         targets = [
-            REPO_ROOT / "data" / "beceriler" / "tarayici-otomasyon" / "SKILL.md",
-            REPO_ROOT / "data" / "kurallar.md",
+            *(REPO_ROOT / "data" / "beceriler").rglob("*.md"),
+            *(REPO_ROOT / "data").glob("kurallar*.md"),
         ]
         for p in targets:
             text = p.read_text(encoding="utf-8")
             self.assertNotRegex(
                 text,
-                r"C:\\Users\\serve",
+                r"(?i)[a-z]:[\\/]+Users[\\/]+\w",
                 f"Hardcoded personal path found in {p}",
             )
 

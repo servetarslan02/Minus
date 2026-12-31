@@ -211,7 +211,7 @@ pub(crate) fn read_skill_md_bounded(dir: &Path) -> Result<String, String> {
     if smeta.len() > MAX_SKILL_MD_BYTES {
         return Err("SKILL.md 2 MB sınırını aşıyor".to_string());
     }
-    std::fs::read_to_string(&canon_file).map_err(|e| e.to_string())
+    std::fs::read_to_string(&canon_file).map(|text| minus_memory::resolve_skill_dir(&text, dir)).map_err(|e| e.to_string())
 }
 
 /// MCP 2026-07-28 tam özellikli JSON-RPC 2.0 işleyici (`tools`, `resources`, `prompts`, bi-temporal graph).

@@ -46,6 +46,12 @@ pub fn is_valid_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Beceri metnindeki `${CLAUDE_SKILL_DIR}` yerine becerinin gerçek klasörünü yazar. Sohbetler kendi klasöründe
+/// çalıştığı için becerideki betiklere ancak tam yolla ulaşılır; yol dosyada değil, okunurken belirlenir.
+pub fn resolve_skill_dir(text: &str, skill_dir: &Path) -> String {
+    text.replace("${CLAUDE_SKILL_DIR}", &skill_dir.to_string_lossy().replace('\\', "/"))
+}
+
 /// Beceri klasörü ve `SKILL.md` dosyası için symlink/junction kaçışı, dosya türü ve `MAX_SKILL_BYTES` doğrulaması yapar.
 /// Geçerliyse dosya boyutunu (bayt) döndürür.
 pub(crate) fn validate_skill_entry(

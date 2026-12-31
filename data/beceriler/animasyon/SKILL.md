@@ -10,7 +10,7 @@ metadata:
 ## 0. Karakterin iskeleti yoksa
 `uretim` ile üretilen (model3d) ya da iskeletsiz indirilen karakter hareket edemez. Önce iskelet ekle:
 ```
-python data/beceriler/uretim/uret.py iskelet <proje_dizini>/varliklar/modeller/goblin.glb --ad goblin --hedef <proje_dizini>/varliklar/modeller
+python ${CLAUDE_SKILL_DIR}/../uretim/uret.py iskelet <proje_dizini>/varliklar/modeller/goblin.glb --ad goblin --hedef <proje_dizini>/varliklar/modeller
 ```
 - Çıktı `goblin-iskeletli.fbx` (Unity için), `.glb` ve `goblin-iskeletli-doku.png`. İnsansı karakterde kemikler VRoid adlı (`J_Bip_C_Hips`...), Humanoid otomatik eşlenir. Hayvan/canavar/nesne için `--genel` (Generic kalır, insan hareketleri uymaz).
 - İyi sonuç için kaynak görsel T-pozunda, kollar yana açık, tek karakter, düz arka plan olsun (`gorsel` tarifine "T-pose, arms spread, full body, front view" ekle).

@@ -269,7 +269,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     _ => {}
                 }
                 return match fs::read_to_string(&sub_path) {
-                    Ok(txt) => Some(truncate_utf8_chars(&txt, 16000)),
+                    Ok(txt) => Some(truncate_utf8_chars(&minus_memory::resolve_skill_dir(&txt, &skill_dir), 16000)),
                     Err(e) => Some(format!("Error: read failed ({}): {e}", sub_path.display())),
                 };
             }
@@ -285,7 +285,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 _ => {}
             }
             let mut body = match fs::read_to_string(&skill_md) {
-                Ok(txt) => truncate_utf8_chars(&txt, 16000),
+                Ok(txt) => truncate_utf8_chars(&minus_memory::resolve_skill_dir(&txt, &skill_dir), 16000),
                 Err(e) => return Some(format!("Error: skill not readable ({ad}): {e}")),
             };
             let mut sub_files: Vec<String> = Vec::new();

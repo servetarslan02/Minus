@@ -384,7 +384,7 @@ pub use maintenance::{
 pub use notes_skills::{
     delete_note, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
     list_notes, list_skills, load_global_summary, read_note, save_global_summary, save_note, save_skill, search_notes,
-    upsert_skill_index, MAX_SKILL_BYTES,
+    resolve_skill_dir, upsert_skill_index, MAX_SKILL_BYTES,
 };
 
 /// Testlerin kısa yazımı: genel alan, vektörsüz.

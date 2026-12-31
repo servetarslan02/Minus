@@ -9,16 +9,16 @@ metadata:
 
 Önce `varlik-bulma` ile hazır, telifsiz varlık ara; uygun yoksa üret. Komut (kabuk), hedef `varliklar/<tür>`: oyun projesi varsa proje klasöründe, yoksa bu sohbetin çalışma klasöründe (komutu orada çalıştır):
 ```
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py muzik "calm forest exploration, flute and strings, loopable" --ad orman --sure 60 --adet 2 --hedef varliklar/muzik
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py gorsel "stylized goblin warrior, full body, front view, plain white background" --ad goblin --adet 2 --seffaf --hedef varliklar/gorsel
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py ses "a sword hitting a metal shield, single impact" --ad kilic-kalkan --sure 2 --adet 3 --hedef varliklar/sesler
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py seslendirme --metin varliklar/seslendirme/muhafiz.txt --ad muhafiz --ses Harry --hedef varliklar/seslendirme
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py seslendirme --metin varliklar/seslendirme/koylu-2.txt --ad koylu-2 --hedef varliklar/seslendirme
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py model3d varliklar/gorsel/goblin-1.png --ad goblin --hedef varliklar/modeller
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py iskelet varliklar/modeller/goblin.glb --ad goblin --hedef varliklar/modeller
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py hareket "a person swings a sword from low to high, then steps back" --ad kilic-savurma --sure 3 --adet 2 --hedef varliklar/animasyon
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py video "slow camera push toward a ruined castle at dusk, fog" --ad acilis --sure 5 --hedef varliklar/video
-python C:/Users/serve/Minus/data/beceriler/uretim/uret.py kota
+python ${CLAUDE_SKILL_DIR}/uret.py muzik "calm forest exploration, flute and strings, loopable" --ad orman --sure 60 --adet 2 --hedef varliklar/muzik
+python ${CLAUDE_SKILL_DIR}/uret.py gorsel "stylized goblin warrior, full body, front view, plain white background" --ad goblin --adet 2 --seffaf --hedef varliklar/gorsel
+python ${CLAUDE_SKILL_DIR}/uret.py ses "a sword hitting a metal shield, single impact" --ad kilic-kalkan --sure 2 --adet 3 --hedef varliklar/sesler
+python ${CLAUDE_SKILL_DIR}/uret.py seslendirme --metin varliklar/seslendirme/muhafiz.txt --ad muhafiz --ses Harry --hedef varliklar/seslendirme
+python ${CLAUDE_SKILL_DIR}/uret.py seslendirme --metin varliklar/seslendirme/koylu-2.txt --ad koylu-2 --hedef varliklar/seslendirme
+python ${CLAUDE_SKILL_DIR}/uret.py model3d varliklar/gorsel/goblin-1.png --ad goblin --hedef varliklar/modeller
+python ${CLAUDE_SKILL_DIR}/uret.py iskelet varliklar/modeller/goblin.glb --ad goblin --hedef varliklar/modeller
+python ${CLAUDE_SKILL_DIR}/uret.py hareket "a person swings a sword from low to high, then steps back" --ad kilic-savurma --sure 3 --adet 2 --hedef varliklar/animasyon
+python ${CLAUDE_SKILL_DIR}/uret.py video "slow camera push toward a ruined castle at dusk, fog" --ad acilis --sure 5 --hedef varliklar/video
+python ${CLAUDE_SKILL_DIR}/uret.py kota
 ```
 
 ## Türler

@@ -414,8 +414,10 @@ mod tests {
         // P12-1: normal SKILL.md okunabilmeli
         let skill_dir = tmp.join("demo_skill");
         std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "# Demo\nİçerik").unwrap();
-        assert!(crate::read_skill_md_bounded(&skill_dir).unwrap().contains("Demo"));
+        std::fs::write(skill_dir.join("SKILL.md"), "# Demo\npython ${CLAUDE_SKILL_DIR}/is.py").unwrap();
+        let text = crate::read_skill_md_bounded(&skill_dir).unwrap();
+        let script = format!("{}/is.py", skill_dir.to_string_lossy().replace('\\', "/"));
+        assert!(text.contains(&script) && !text.contains("CLAUDE_SKILL_DIR"), "{text}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

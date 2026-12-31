@@ -360,6 +360,7 @@ pub fn resolve_skill_mentions(text: &str, skills_dir: &Path) -> Vec<(String, Str
                 && used_bytes.saturating_add(content.len()) <= MAX_BYTES
             {
                 used_bytes += content.len();
+                let content = crate::notes_skills::resolve_skill_dir(&content, &skill_dir);
                 loaded.push((name, content));
             }
         }
