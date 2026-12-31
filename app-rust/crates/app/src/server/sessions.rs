@@ -1056,6 +1056,11 @@ fn fork_session_in_db(
             }
         }
 
+        if let Some(before) = minus_memory::compactions::pruned_before(&tx, clean_sid)? {
+            let pruned = rows.iter().take(take_count).filter(|r| r.6 < before).count();
+            minus_memory::compactions::save_pruning(&tx, new_sid, pruned as i64)?;
+        }
+
         let mut copied = 0usize;
         for (pos, (itype, mjson, stxt, aname, mdl, ujson, _orig_pos)) in
             rows.into_iter().take(take_count).enumerate()

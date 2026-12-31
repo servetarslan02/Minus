@@ -1649,9 +1649,11 @@ impl LongChat {
             let id = format!("c{i}");
             let tools = [
                 json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": id, "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }),
-                json!({ "role": "tool", "tool_call_id": id, "name": "read_file", "content": format!("satır {i} ").repeat(600) }),
+                json!({ "role": "tool", "tool_call_id": id, "name": "read_file", "content": format!("satır {i}") }),
             ];
-            save_direct_turn_to_session_db(&state.paths.session_db, &sid, "minus", "m", &format!("İSTEK_{i} yap"), &tools, &format!("YANIT_{i}"), "", 1, 1);
+            // Yer kaplayan, modelin kendi sözleridir; budama işe yaramaz ve sıra özete gelir.
+            let answer = format!("YANIT_{i} {}", format!("satır {i} ").repeat(600));
+            save_direct_turn_to_session_db(&state.paths.session_db, &sid, "minus", "m", &format!("İSTEK_{i} yap"), &tools, &answer, "", 1, 1);
         }
         let url = format!("{base}/api/sessions/{sid}");
         Self { state, dir, client, url, sid, requests, servers: [server, engine] }
@@ -1709,6 +1711,33 @@ fn assert_compacted(events: &str, requests: &[Value], history: &[Value], reason:
 async fn full_context_is_summarized_by_the_model_and_survives_reload() {
     let (events, requests, history) = send_into_long_chat("compact_auto", 24, false).await;
     assert_compacted(&events, &requests, &history, "auto");
+}
+
+#[tokio::test]
+async fn old_tool_output_is_pruned_before_a_summary_and_stays_pruned_after_restart() {
+    let read = |i: usize| tool_call(&format!("c{i}"), "read_file", json!({ "path": format!("d{i}.txt") }));
+    let mut answers: Vec<Value> = (0..14).map(read).collect();
+    answers.push(json!({ "content": "Hepsini okudum." }));
+    let chat = LongChat::with_engine("prune", 0, scripted_engine(32_768, answers).await).await;
+    let folder = session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    for i in 0..14 {
+        fs::write(folder.join(format!("d{i}.txt")), format!("dosya {i} satırı\n").repeat(600)).unwrap();
+    }
+    let events = chat.send("On dört dosyayı oku").await;
+    assert!(events.contains("\"type\":\"context_pruned\"") && events.contains("\"persisted\":true"), "{events}");
+    assert!(!events.contains("context_compacted"), "budama yetince özet yazdırılmaz");
+    let requests = chat.requests();
+    assert!(requests.iter().all(|r| r["tool_choice"] == json!("auto")));
+    let sent = requests.last().unwrap()["messages"].as_array().unwrap().clone();
+    let tools: Vec<&str> = sent.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    assert_eq!(tools.len(), 14);
+    assert!(tools[0].starts_with("[Temizlendi: read_file") && tools[13].contains("dosya 13"), "{tools:?}");
+
+    let reloaded = chat::compaction::load_compacted_history(&chat.state.paths.session_db, &chat.sid);
+    assert_eq!(reloaded[..sent.len() - 1], sent[1..], "yeniden açılan sohbet aynı metni gönderir");
+    let rows = load_session_messages(&chat.state.paths.session_db, &chat.sid, None, HistoryRange::All);
+    assert!(rows.iter().all(|m| !m["content"].as_str().unwrap_or("").starts_with("[Temizlendi")), "kayıt değişmez");
 }
 
 #[tokio::test]

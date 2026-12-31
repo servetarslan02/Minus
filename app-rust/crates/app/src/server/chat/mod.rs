@@ -539,6 +539,27 @@ pub(super) async fn api_send_message(
                 let delta_cal = ((delta_raw as f64) * calibration_ratio).round().max(0.0) as u64;
                 round_prompt_tok = round_prompt_tok.max(last_real_prompt_tok.saturating_add(delta_cal));
             }
+            if force_compact.is_none()
+                && ctx_size > 0
+                && round_prompt_tok >= compaction_trigger
+                && let Some((pruned, split)) = compaction::prune(&messages, calibration_ratio, ctx_size)
+            {
+                let before_tok = round_prompt_tok;
+                let persisted = compaction::persist(&state_bg, &sid_bg, messages[split..].to_vec(), None).await;
+                messages = pruned;
+                round_prompt_tok = compaction::prompt_tokens(&messages, tools_tok, calibration_ratio);
+                // Ölçülen son istem uzunluğu budanmış metne ait değil.
+                turn_telem.prompt_tokens = 0;
+                turn_telem.completion_tokens = 0;
+                last_real_prompt_tok = 0;
+                last_raw_est_with_tools = 0;
+                last_persisted_ctx = round_prompt_tok;
+                progress.reset_seen();
+                rep_guard.reset_calls();
+                minus_agent::context::record_compaction_metric("auto", "prune", before_tok.saturating_sub(round_prompt_tok));
+                let event = json!({ "type": "context_pruned", "before_tokens": before_tok, "after_tokens": round_prompt_tok, "persisted": persisted });
+                push(Bytes::from(format!("data: {event}\n\n")));
+            }
             let compact_reason = force_compact.take().or((ctx_size > 0 && round_prompt_tok >= compaction_trigger).then_some("auto"));
             if let Some(reason) = compact_reason {
                 let forced = reason != "auto";
@@ -560,7 +581,7 @@ pub(super) async fn api_send_message(
                     };
                     // Özet yalnızca kullanıcı durdurunca boş döner; tur, geçmişe dokunmadan döngü başında kapanır.
                     let Some(done) = input.run(&messages, split).await else { continue };
-                    persisted = compaction::persist(&state_bg, &sid_bg, messages[done.split..].to_vec(), done.block).await;
+                    persisted = compaction::persist(&state_bg, &sid_bg, messages[done.split..].to_vec(), Some(done.block)).await;
                     messages = done.messages;
                     source = Some(done.source);
                     round_prompt_tok = compaction::prompt_tokens(&messages, tools_tok, calibration_ratio);

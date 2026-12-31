@@ -127,3 +127,93 @@ fn kept_position_counts_repeated_messages_from_the_end() -> rusqlite::Result<()>
     assert_eq!(position(&[])?, None);
     Ok(())
 }
+
+fn fill(messages: &mut Vec<Value>, rounds: usize, result_tokens: usize, reply_tokens: usize) {
+    let words = |tokens: usize| "dosya satırı ".repeat(tokens * 12 / estimate_tokens(&"dosya satırı ".repeat(12)));
+    for i in 0..rounds {
+        let id = i.to_string();
+        messages.extend([call(&id), tool(&id, &words(result_tokens)), assistant(&words(reply_tokens)), user("devam")]);
+    }
+}
+
+#[test]
+fn pruning_runs_only_where_it_is_cheaper_than_a_summary() {
+    let system = json!({ "role": "system", "content": "s" });
+    let mut reading = vec![system.clone(), user("dosyaları incele")];
+    fill(&mut reading, 30, 1500, 60);
+    let (pruned, split) = prune(&reading, 1.0, 50_000).unwrap();
+    assert_eq!(pruned.len(), reading.len());
+    assert_eq!(pruned[split..], reading[split..], "son bölüm aynen kalır");
+    for (old, new) in reading.iter().zip(&pruned) {
+        if role(old) == "tool" && old != new {
+            assert!(text(new).starts_with("[Temizlendi: read_file"), "{}", text(new));
+        } else {
+            assert_eq!(old, new, "kullanıcının ve modelin sözleri değişmez");
+        }
+    }
+    assert!(prune(&pruned, 1.0, 50_000).is_none(), "budanacak bir şey kalmayınca sıra özete gelir");
+
+    let mut talking = vec![system, user("sohbet edelim")];
+    fill(&mut talking, 30, 250, 1300);
+    assert!(prune(&talking, 1.0, 50_000).is_none(), "çıktılar azsa önbelleği bozmaya değmez");
+}
+
+/// Uzun bir araçlı işi iki yolla yürütür ve motorun yeniden okuduğu ile yazdığı belirteçleri sayar. Okunan iki uçla
+/// verilir: motor değişen ilk mesaja kadar önbellekten sürerse (en az) ve yalnızca ortak öneki tutarsa (en çok).
+/// Hızlar varsayımdır; gerçek motorda ölçülmemiştir.
+/// `cargo test -p minus-app pruning_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "ölçüm; tablo basar"]
+fn pruning_cost_compared_with_summary_only() {
+    const ROUNDS: usize = 600;
+    const PREFIX: u64 = 7900;
+    let words = |tokens: u64| "dosya satırı ".repeat((tokens as usize * 12 / estimate_tokens(&"dosya satırı ".repeat(12))).max(1));
+    let size = |m: &[Value]| estimate_messages_tokens(m);
+    let run = |ctx: u64, sizes: &[u64], reply: u64, with_prune: bool| {
+        let trigger = trigger_tokens(ctx, 95);
+        let summary = words(TYPICAL_SUMMARY_TOKENS);
+        let mut messages = vec![json!({ "role": "system", "content": "s" }), user("uzun iş")];
+        let (mut used, mut least, mut most, mut written, mut summaries, mut prunes) = (PREFIX, 0u64, 0u64, 0u64, 0u32, 0u32);
+        for round in 0..ROUNDS {
+            let id = round.to_string();
+            let mut step = vec![call(&id), tool(&id, &words(sizes[round % sizes.len()].min(ctx / 8)))];
+            if round % 6 == 5 {
+                step.extend([assistant(&words(reply)), user(&words(80))]);
+            }
+            used += size(&step);
+            messages.extend(step);
+            if used < trigger {
+                continue;
+            }
+            if with_prune && let Some((pruned, _)) = prune(&messages, 1.0, ctx) {
+                let first = messages.iter().zip(&pruned).position(|(a, b)| a != b).unwrap();
+                least += size(&pruned[first..]);
+                most += size(&pruned[1..]);
+                (used, prunes, messages) = (PREFIX + size(&pruned), prunes + 1, pruned);
+                continue;
+            }
+            let split = auto_split(&messages, 1.0, ctx).unwrap();
+            let block = build_block(&messages[1..split], &summary, "", true, ctx);
+            messages = assemble(&messages, split, &block);
+            let read = 300 + size(&messages[1..]);
+            (least, most, written, summaries) = (least + read, most + read, written + TYPICAL_SUMMARY_TOKENS, summaries + 1);
+            used = PREFIX + size(&messages);
+        }
+        (least, most, written, summaries, prunes)
+    };
+    println!("bağlam  iş     yol      okunan en az/en çok  yazılan özet budama | okuma/yazma hızına göre saniye (en çok okumayla)");
+    let works: [(&str, &[u64], u64); 3] =
+        [("okuma", &[300, 800, 2500, 6000, 1200, 9000, 400, 3000], 250), ("karma", &[150, 300, 1200, 200, 2500, 400], 500), ("sohbet", &[80, 120, 300, 100, 140, 200], 1200)];
+    for ctx in [32_768u64, 65_536, 131_072, 262_144] {
+        for (name, sizes, reply) in works {
+            for with_prune in [false, true] {
+                let (least, most, written, summaries, prunes) = run(ctx, sizes, reply, with_prune);
+                let secs = |r: f64, w: f64| most as f64 / r + written as f64 / w;
+                println!(
+                    "{ctx:<7} {name:<6} {:<6} {least:>10} {most:>10} {written:>8} {summaries:>4} {prunes:>6} | 500/15:{:>6.0}  1500/30:{:>6.0}  4000/80:{:>6.0}",
+                    if with_prune { "budama" } else { "özet" }, secs(500.0, 15.0), secs(1500.0, 30.0), secs(4000.0, 80.0)
+                );
+            }
+        }
+    }
+}

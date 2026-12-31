@@ -150,6 +150,10 @@ export function createApplyEventBatch({
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
         nextTokenMeta = "Bağlam özetlendi, yanıt sürüyor…";
+      } else if (t === "context_pruned") {
+        const after = Number(ev.after_tokens || 0);
+        if (after > 0) nextCtxLen = after;
+        nextTokenMeta = "Eski araç çıktıları bağlamdan kaldırıldı, yanıt sürüyor…";
       }
     }
     if (sawBrowserEvent) {

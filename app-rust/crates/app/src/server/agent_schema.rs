@@ -315,30 +315,40 @@ pub(super) fn extract_message_content_text(v: &Value) -> String {
 }
 
 pub(super) enum HistoryRange {
+    /// Bütün kayıt, budanmadan.
+    #[cfg(test)]
     All,
-    /// `position` değeri bundan küçük olmayanlar.
-    From(i64),
+    /// Modele gidecek bölüm: `position` değeri `from` ve sonrası, `pruned_before` öncesindeki araç çıktıları budanmış.
+    Model { from: i64, pruned_before: i64 },
     /// Son N kayıt.
     Last(i64),
 }
 
 /// Kayıtlı mesajları modele giden biçimiyle yükler. `summary` verilirse daha eski mesajların yerine en başa konur.
 pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Option<&str>, range: HistoryRange) -> Vec<Value> {
-    let (from, limit) = match range {
-        HistoryRange::All => (i64::MIN, -1),
-        HistoryRange::From(position) => (position, -1),
-        HistoryRange::Last(count) => (i64::MIN, count),
+    let (from, pruned_before, limit) = match range {
+        #[cfg(test)]
+        HistoryRange::All => (i64::MIN, i64::MIN, -1),
+        HistoryRange::Model { from, pruned_before } => (from, pruned_before, -1),
+        HistoryRange::Last(count) => (i64::MIN, i64::MIN, count),
     };
     let read = || -> rusqlite::Result<Vec<Value>> {
         let conn = open_sqlite_ro(session_db)?;
         let mut stmt = conn.prepare(
-            "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' AND position >= ?2 ORDER BY position DESC LIMIT ?3",
+            "SELECT message_json, position FROM session_items WHERE session_id = ?1 AND item_type = 'message' AND position >= ?2 ORDER BY position DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![sid, from, limit], |r| r.get::<_, Option<String>>(0))?;
-        Ok(rows.flatten().flatten().filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+        let rows = stmt.query_map(params![sid, from, limit], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))?;
+        let parse = |(raw, position): (Option<String>, i64)| {
+            let mut message = serde_json::from_str(&raw?).ok()?;
+            minus_tools::legacy::upgrade_stored_message(&mut message);
+            if position < pruned_before {
+                clear_tool_result(&mut message, PRUNE_MIN_CHARS);
+            }
+            Some(message)
+        };
+        Ok(rows.flatten().filter_map(parse).collect())
     };
     let mut raw_msgs = read().unwrap_or_default();
-    raw_msgs.iter_mut().for_each(minus_tools::legacy::upgrade_stored_message);
     raw_msgs.extend(summary.map(|text| json!({ "role": "user", "content": text })));
     raw_msgs.reverse();
 

@@ -49,6 +49,7 @@ export async function readSseStream(reader, applyEventBatch) {
         ev.type === "error" ||
         ev.type === "token_usage" ||
         ev.type === "context_compacting" ||
+        ev.type === "context_pruned" ||
         ev.type === "context_compacted"
       );
     } catch {

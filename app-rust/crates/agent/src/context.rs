@@ -167,50 +167,41 @@ fn clear_old_tool_results(
     let cutoff = messages.len().saturating_sub(keep_recent);
     let mut cleared = 0usize;
     for msg in messages.iter_mut().take(cutoff) {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if role == "assistant" {
-            if let Some(obj) = msg.as_object_mut()
-                && obj.remove("reasoning_content").is_some()
-            {
-                cleared += 1;
-            }
-            continue;
-        }
-        if role != "tool" {
-            continue;
-        }
-        let Some(content) = msg.get("content").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if content.starts_with("[Temizlendi:") {
-            continue;
-        }
-        let char_count = content.chars().count();
-        if char_count <= min_chars {
-            continue;
-        }
-        let tool_name = msg
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("arac");
-        let offloaded_line = content
-            .lines()
-            .rev()
-            .find(|l| l.contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:"));
-        // Hangi satırların okunduğu bilgisi kalsın ki model dosyayı baştan taramasın.
-        let range = content.lines().next().filter(|l| l.starts_with("[Satır ")).map(|l| format!(" {l}")).unwrap_or_default();
-        let mut tombstone = format!(
-            "[Temizlendi: {tool_name} çıktısı{range} ({char_count} krk) yer açmak için kaldırıldı; belirli bir ayrıntı gerekirse search_files ya da dar satır aralığıyla al]"
-        );
-        if let Some(line) = offloaded_line {
-            tombstone.push('\n');
-            tombstone.push_str(line);
-        }
-        msg["content"] = json!(tombstone);
-        cleared += 1;
+        let had_thinking = msg["role"] == "assistant" && msg.as_object_mut().is_some_and(|obj| obj.remove("reasoning_content").is_some());
+        cleared += usize::from(had_thinking || clear_tool_result(msg, min_chars));
     }
     cleared
+}
+
+/// Bundan kısa araç çıktısı budanmaz.
+pub const PRUNE_MIN_CHARS: usize = 600;
+
+/// `min_chars` karakterden uzun araç çıktısının yerine ne olduğunu söyleyen tek satır bırakır. Aynı girdi hep aynı
+/// metni verir; canlı sohbet ile kayıttan yüklenen sohbet bu sayede birebir aynı kalır.
+pub fn clear_tool_result(msg: &mut Value, min_chars: usize) -> bool {
+    if msg["role"] != "tool" {
+        return false;
+    }
+    let Some(content) = msg.get("content").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let char_count = content.chars().count();
+    if content.starts_with("[Temizlendi:") || char_count <= min_chars {
+        return false;
+    }
+    let tool_name = msg.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("arac");
+    let offloaded_line = content.lines().rev().find(|l| l.contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:"));
+    // Hangi satırların okunduğu bilgisi kalsın ki model dosyayı baştan taramasın.
+    let range = content.lines().next().filter(|l| l.starts_with("[Satır ")).map(|l| format!(" {l}")).unwrap_or_default();
+    let mut tombstone = format!(
+        "[Temizlendi: {tool_name} çıktısı{range} ({char_count} krk) yer açmak için kaldırıldı; belirli bir ayrıntı gerekirse search_files ya da dar satır aralığıyla al]"
+    );
+    if let Some(line) = offloaded_line {
+        tombstone.push('\n');
+        tombstone.push_str(line);
+    }
+    msg["content"] = json!(tombstone);
+    true
 }
 
 /// Kademe 1 Micro-Compaction: LLM çağrısı yapmadan, eski (son `keep_recent` mesajdan önceki)

@@ -2,6 +2,7 @@
 //!
 //! Sıkıştırma hiçbir mesajı silmez: `session_compactions` satırı, `first_kept_position` öncesindeki mesajların
 //! modele `block` metniyle anlatılacağını söyler. Kullanıcı sohbetin tamamını görmeye devam eder.
+//! `session_prunings` ise `before_position` öncesindeki uzun araç çıktılarının modele kısaltılmış gittiğini söyler.
 
 use crate::table_exists;
 use rusqlite::{params, Connection, OptionalExtension, Result};
@@ -16,6 +17,23 @@ pub struct Compaction {
 }
 
 const TABLE: &str = "session_compactions";
+const PRUNINGS: &str = "session_prunings";
+
+pub fn save_pruning(conn: &Connection, sid: &str, before_position: i64) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_prunings (session_id TEXT NOT NULL, before_position INTEGER NOT NULL, PRIMARY KEY (session_id, before_position));",
+    )?;
+    conn.execute("INSERT OR IGNORE INTO session_prunings (session_id, before_position) VALUES (?1, ?2)", params![sid, before_position])?;
+    Ok(())
+}
+
+/// Bu konumdan önceki uzun araç çıktıları budanmıştır.
+pub fn pruned_before(conn: &Connection, sid: &str) -> Result<Option<i64>> {
+    if !table_exists(conn, PRUNINGS) {
+        return Ok(None);
+    }
+    conn.query_row("SELECT MAX(before_position) FROM session_prunings WHERE session_id = ?1", params![sid], |r| r.get(0))
+}
 
 pub fn save_compaction(conn: &Connection, sid: &str, first_kept_position: i64, block: &str) -> Result<()> {
     conn.execute_batch(
@@ -57,8 +75,12 @@ pub fn latest_compaction(conn: &Connection, sid: &str) -> Result<Option<Compacti
     .optional()
 }
 
-/// `position` ve sonrası silindiğinde silinen mesajları anlatan özetleri de kaldırır; daha eski özet yeniden geçerli olur.
+/// `position` ve sonrası silindiğinde silinen mesajları anlatan özetleri ve budamaları da kaldırır; daha eskisi yeniden
+/// geçerli olur.
 pub fn drop_compactions_beyond(conn: &Connection, sid: &str, position: i64) -> Result<usize> {
+    if table_exists(conn, PRUNINGS) {
+        conn.execute("DELETE FROM session_prunings WHERE session_id = ?1 AND before_position > ?2", params![sid, position])?;
+    }
     if !table_exists(conn, TABLE) {
         return Ok(0);
     }
@@ -66,6 +88,9 @@ pub fn drop_compactions_beyond(conn: &Connection, sid: &str, position: i64) -> R
 }
 
 pub fn delete_compactions(conn: &Connection, sid: &str) -> Result<usize> {
+    if table_exists(conn, PRUNINGS) {
+        conn.execute("DELETE FROM session_prunings WHERE session_id = ?1", params![sid])?;
+    }
     if !table_exists(conn, TABLE) {
         return Ok(0);
     }
@@ -95,6 +120,24 @@ mod tests {
         delete_compactions(&conn, "s")?;
         assert_eq!(latest("s")?, None);
         assert_eq!(latest("baska")?.as_deref(), Some("x"));
+        Ok(())
+    }
+
+    #[test]
+    fn prunings_follow_truncate_and_delete() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        assert_eq!(pruned_before(&conn, "s")?, None);
+        assert_eq!(drop_compactions_beyond(&conn, "s", 0)?, 0);
+        for position in [10, 30, 30] {
+            save_pruning(&conn, "s", position)?;
+        }
+        save_pruning(&conn, "baska", 5)?;
+        assert_eq!(pruned_before(&conn, "s")?, Some(30));
+        drop_compactions_beyond(&conn, "s", 29)?;
+        assert_eq!(pruned_before(&conn, "s")?, Some(10));
+        delete_compactions(&conn, "s")?;
+        assert_eq!(pruned_before(&conn, "s")?, None);
+        assert_eq!(pruned_before(&conn, "baska")?, Some(5));
         Ok(())
     }
 }

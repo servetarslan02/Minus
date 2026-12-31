@@ -2,13 +2,15 @@
 //!
 //! Özet isteği sohbetin kendi istemiyle (aynı sistem istemi, araçlar ve düşünme düzeyi) yapılır; motor eski
 //! mesajları yeniden okumaz. Mesajlar veritabanından silinmez, bkz. `minus_memory::compactions`.
+//!
+//! Doluluğun çoğu eski araç çıktısıysa özet yerine önce onlar budanır, bkz. [`prune`].
 
 use super::context_prep::{live_effort, load_calibration, load_history, load_system_prompt, resolve_backend, resolve_ctx_size, Backend};
 use super::stream_round::{apply_model_sampling, chat_payload, sse_error, wait_job_cancelled};
 use super::*;
 use minus_agent::cloud::ChatByteStream;
 use minus_agent::{build_compaction_summary, own_user_text, split_thinking, SUMMARY_HEADER};
-use minus_memory::compactions::{latest_compaction, save_compaction};
+use minus_memory::compactions::{latest_compaction, pruned_before, save_compaction, save_pruning};
 
 const SUMMARY_MAX_TOKENS: u64 = 2000;
 /// Bulut modelleri düşünmeyi de bu sınırdan harcar.
@@ -105,6 +107,33 @@ pub(super) fn split_index(messages: &[Value], calibration: f64, keep: u64, min_r
 /// Otomatik sıkıştırma için ayrım noktası.
 pub(super) fn auto_split(messages: &[Value], calibration: f64, ctx_size: u64) -> Option<usize> {
     split_index(messages, calibration, (ctx_size * 15 / 100).min(24_000), ctx_size / 10)
+}
+
+/// Tipik bir özet kaç belirteç yazar; onunla birlikte gelen kullanıcı istekleri ve başlıklarla blok ne kadar tutar.
+const TYPICAL_SUMMARY_TOKENS: u64 = 1300;
+const TYPICAL_BLOCK_TOKENS: u64 = 2500;
+/// Bir belirteç yazmak, yaklaşık bu kadar belirteç okumak kadar sürer. Yerel motorlarda 25 ile 60 arasıdır;
+/// düşük tutulması kararı özetten yana çeker.
+const WRITE_COST: u64 = 30;
+
+/// Özetten önceki hafif yol: ayrım noktasından eski uzun araç çıktılarının yerine tek satır bırakır. Model hiçbir şey
+/// yazmaz, kullanıcının ve modelin kendi sözleri aynen kalır; ama motor budanan yerden sonrasını yeniden okur.
+/// Bu yüzden yalnızca açtığı yer başına özetten ucuzsa uygulanır; hesap, motorun ortak önekten sonraki her şeyi
+/// yeniden okuyacağını varsayar. Ölçüm: `pruning_cost_compared_with_summary_only`.
+pub(super) fn prune(messages: &[Value], calibration: f64, ctx_size: u64) -> Option<(Vec<Value>, usize)> {
+    let split = auto_split(messages, calibration, ctx_size)?;
+    let start = usize::from(messages.first().is_some_and(|m| role(m) == "system"));
+    let mut pruned = messages.to_vec();
+    pruned[start..split].iter_mut().for_each(|m| {
+        clear_tool_result(m, PRUNE_MIN_CHARS);
+    });
+    let size = |m: &[Value]| calibrated(estimate_messages_tokens(m), calibration);
+    let (before, after) = (size(&messages[start..]), size(&pruned[start..]));
+    let summarized = size(&messages[split..]) + TYPICAL_BLOCK_TOKENS;
+    let freed = before.saturating_sub(after);
+    let cheaper = after * before.saturating_sub(summarized) <= (summarized + TYPICAL_SUMMARY_TOKENS * WRITE_COST) * freed;
+    // Az yer açan budama birkaç tur sonra yine durmaya yol açar.
+    (freed >= ctx_size / 5 && cheaper).then_some((pruned, split))
 }
 
 /// Daha önceki sıkıştırmanın bıraktığı metin; ardından gelen kullanıcı mesajı onunla birleştirilmiştir.
@@ -449,8 +478,8 @@ fn kept_position(conn: &rusqlite::Connection, sid: &str, tail: &[Value]) -> rusq
     Ok(None)
 }
 
-/// Özeti sohbete kaydeder; sonraki yüklemeler eski mesajlar yerine onu kullanır.
-pub(super) async fn persist(state: &Arc<AppState>, sid: &str, tail: Vec<Value>, block: String) -> bool {
+/// Özeti (`block`) ya da budamayı (`None`) sohbete kaydeder; sonraki yüklemeler `tail` öncesini buna göre kurar.
+pub(super) async fn persist(state: &Arc<AppState>, sid: &str, tail: Vec<Value>, block: Option<String>) -> bool {
     let (db, memory_db, sid) = (state.paths.session_db.clone(), state.paths.memory_db.clone(), sid.to_string());
     let saved = tokio::task::spawn_blocking(move || {
         let saved = with_db_write(&db, |conn| {
@@ -458,12 +487,15 @@ pub(super) async fn persist(state: &Arc<AppState>, sid: &str, tail: Vec<Value>, 
             let Some(position) = kept_position(&tx, &sid, &tail)? else {
                 return Ok(false);
             };
-            save_compaction(&tx, &sid, position, &block)?;
+            match &block {
+                Some(block) => save_compaction(&tx, &sid, position, block)?,
+                None => save_pruning(&tx, &sid, position)?,
+            }
             tx.commit()?;
             Ok(true)
         });
-        if saved == Ok(true) {
-            record_episode(&db, &memory_db, &sid, &block);
+        if saved == Ok(true) && let Some(block) = &block {
+            record_episode(&db, &memory_db, &sid, block);
         }
         saved
     })
@@ -493,16 +525,16 @@ fn record_episode(session_db: &Path, memory_db: &Path, sid: &str, block: &str) {
     }
 }
 
-/// Kayıtlı sohbetin modele gidecek hâli: varsa son özet, ardından ondan sonraki mesajlar.
+/// Kayıtlı sohbetin modele gidecek hâli: varsa son özet, ardından ondan sonraki mesajlar (eskileri budanmış olabilir).
 pub(in crate::server) fn load_compacted_history(session_db: &Path, sid: &str) -> Vec<Value> {
-    let compaction = open_sqlite_ro(session_db).and_then(|conn| latest_compaction(&conn, sid)).unwrap_or_else(|e| {
+    let read = |conn: rusqlite::Connection| Ok((latest_compaction(&conn, sid)?, pruned_before(&conn, sid)?));
+    let (compaction, pruned) = open_sqlite_ro(session_db).and_then(read).unwrap_or_else(|e| {
         eprintln!("[minus-compaction] sohbet özeti okunamadı: {e}");
-        None
+        (None, None)
     });
-    match compaction {
-        Some(c) => load_session_messages(session_db, sid, Some(&c.block), HistoryRange::From(c.first_kept_position)),
-        None => load_session_messages(session_db, sid, None, HistoryRange::All),
-    }
+    let from = compaction.as_ref().map_or(i64::MIN, |c| c.first_kept_position);
+    let range = HistoryRange::Model { from, pruned_before: pruned.unwrap_or(i64::MIN) };
+    load_session_messages(session_db, sid, compaction.as_ref().map(|c| c.block.as_str()), range)
 }
 
 pub(in crate::server) struct ManualCompaction {
@@ -538,7 +570,7 @@ pub(in crate::server) async fn compact_now(state: &Arc<AppState>, sid: &str) -> 
     let Some(done) = input.run(&messages, split).await else {
         return Ok(None);
     };
-    if !persist(state, sid, messages[split..].to_vec(), done.block.clone()).await {
+    if !persist(state, sid, messages[split..].to_vec(), Some(done.block.clone())).await {
         return Err("Özet sohbete kaydedilemedi; mesajlar olduğu gibi duruyor.".into());
     }
     let context_len = prompt_tokens(&done.messages, input.tools_tokens(), calibration);

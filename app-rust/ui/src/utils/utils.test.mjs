@@ -779,6 +779,10 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
   assert.equal(ring.compacted, true);
   assert.ok(ring.tokUser === 0 && ring.tokAssistant < 50, "özetlenen mesajlar bağlamda sayılmamalı");
 
+  apply([{ type: "context_pruned", before_tokens: 25000, after_tokens: 12000 }]);
+  assert.equal(notes.at(-1), "Eski araç çıktıları bağlamdan kaldırıldı, yanıt sürüyor…");
+  assert.equal(messages[1].blocks.filter((b) => b.type === "compaction").length, 1, "budama özet ayracı eklemez");
+
   apply([{ type: "context_compacting" }, { type: "stream_stopped", reason: "user_cancelled" }]);
   assert.equal(messages[1].blocks.some((b) => b.pending), false, "iptal edilen özet ekranda kalmamalı");
 });
