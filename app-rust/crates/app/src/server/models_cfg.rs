@@ -2,6 +2,10 @@ use super::*;
 
 static ENGINE_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(super) fn lock_engine_lifecycle() -> std::sync::MutexGuard<'static, ()> {
+    ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Önceki sürümü `modeller.ini.bak` olarak saklayıp yenisini yazar.
 fn replace_ini(ini: &Path, content: &[u8]) -> std::io::Result<()> {
     match fs::read(ini) {
@@ -282,7 +286,7 @@ pub(super) async fn api_models_ini(
     if body.get("restart_llama").and_then(|v| v.as_bool()).unwrap_or(false) {
         let st = state.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = lock_engine_lifecycle();
             let _ = stop_llama_server(&st);
             std::thread::sleep(Duration::from_millis(800));
             start_llama_server(&st)
@@ -303,7 +307,7 @@ pub(super) async fn api_models_server(
         "start" => {
             let st = state.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 start_llama_server(&st)
             })
                 .await
@@ -313,7 +317,7 @@ pub(super) async fn api_models_server(
         "stop" => {
             let st = state.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 stop_llama_server(&st)
             })
                 .await
@@ -323,7 +327,7 @@ pub(super) async fn api_models_server(
         "restart" => {
             let st = state.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 let _ = stop_llama_server(&st);
                 std::thread::sleep(Duration::from_millis(800));
                 start_llama_server(&st)
@@ -338,7 +342,7 @@ pub(super) async fn api_models_server(
             if action == "load" && !port_open(state.paths.llama_port) {
                 let st = state.clone();
                 let start_res = tokio::task::spawn_blocking(move || {
-                    let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let _lock = lock_engine_lifecycle();
                     start_llama_server(&st)
                 })
                     .await
@@ -748,7 +752,7 @@ pub(super) async fn api_models_configure(
             if !strata_is_up {
                 let st_start = state.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let _lock = lock_engine_lifecycle();
                     let _ = stop_llama_server(&st_start);
                     start_strata_server(&st_start, cfg_str.as_deref())
                 })
@@ -774,7 +778,7 @@ pub(super) async fn api_models_configure(
             } else if (restart_strata || (activate && switching_profile)) && managed {
                 let st_re = state.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let _lock = lock_engine_lifecycle();
                     let _ = stop_llama_server(&st_re);
                     let _ = stop_strata_server(&st_re);
                     std::thread::sleep(Duration::from_millis(500));
@@ -798,7 +802,7 @@ pub(super) async fn api_models_configure(
             } else {
                 let st_stop = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let _lock = lock_engine_lifecycle();
                     stop_llama_server(&st_stop)
                 })
                 .await;
@@ -819,7 +823,7 @@ pub(super) async fn api_models_configure(
         if !port_open(state.paths.llama_port) {
             let st = state.clone();
             let start_res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 start_llama_server(&st)
             })
                 .await
@@ -851,7 +855,7 @@ pub(super) async fn api_models_configure(
                     // Tekli llama-server modunda /models/load başarısızsa sunucuyu yeni modeller.ini ile yeniden başlat
                     let st = state.clone();
                     let restart_res = tokio::task::spawn_blocking(move || {
-                        let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let _lock = lock_engine_lifecycle();
                         let _ = stop_llama_server(&st);
                         std::thread::sleep(Duration::from_millis(350));
                         start_llama_server(&st)
@@ -932,7 +936,7 @@ pub(super) async fn api_strata_server(
         "start" => {
             let st = state.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 start_strata_server(&st, config_path.as_deref())
             })
                 .await
@@ -943,7 +947,7 @@ pub(super) async fn api_strata_server(
         "stop" => {
             let st = state.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 stop_strata_server(&st)
             })
                 .await
@@ -953,7 +957,7 @@ pub(super) async fn api_strata_server(
         "restart" => {
             let st = state.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let _lock = ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = lock_engine_lifecycle();
                 let stop_res = stop_strata_server(&st);
                 if stop_res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                     return stop_res;

@@ -1555,12 +1555,11 @@ static STRATA_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// çöküşten sonra taslak ayarlarını kaldırır: yanıt yavaşlar, bu ayarı şart koşan modeller hiç açılmaz.
 /// Kullanıcının durdurduğu motor kayıtlı olmadığı için yeniden açılmaz.
 pub fn restart_lost_engine(state: &AppState) -> bool {
-    let registered = |name: &str| state.supervisor.snapshot().iter().any(|m| m.name == name);
-    let result = if registered("strata-server") {
+    let result = if state.supervisor.is_registered("strata-server") {
         let profile = ACTIVE_STRATA_CONFIG.get().and_then(|m| m.lock().ok()?.clone());
         stop_strata_server(state);
         start_strata_server(state, profile.as_deref().and_then(Path::to_str))
-    } else if registered("llama-server") {
+    } else if state.supervisor.is_registered("llama-server") {
         stop_llama_server(state);
         start_llama_server(state)
     } else {
@@ -1877,6 +1876,8 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
                     });
                 }
                 if !is_strata_managed_by_minus(state) {
+                    // Kaydı kalırsa sonraki mesaj, seçilen profil silindiği için başka bir modeli açardı.
+                    let _ = state.supervisor.stop_child("strata-server");
                     set_active_strata_config(None);
                     return json!({
                         "ok": false,

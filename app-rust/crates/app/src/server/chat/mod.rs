@@ -28,7 +28,7 @@ fn stream_event_bytes_map() -> &'static Mutex<HashMap<usize, usize>> {
     STREAM_EVENT_BYTES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn local_backend_turn_lock(backend_base: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(super) fn local_backend_turn_lock(backend_base: &str) -> Arc<tokio::sync::Mutex<()>> {
     let key = backend_base.trim().trim_end_matches('/').to_string();
     let mut g = LOCAL_BACKEND_TURN_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -211,7 +211,11 @@ pub(super) async fn api_send_message(
             .await
             .unwrap_or((false, false))
     };
-    let booting_local_model = !cloud_active && !strata_up && !llama_up && is_local_model_booting(&state);
+    // Çöken motorun iki portu da kapalıdır; mesajı geri çevirmek yerine motor açılıp beklenir.
+    let booting_local_model = !cloud_active && !strata_up && !llama_up && {
+        let st = state.clone();
+        is_local_model_booting(&state) || tokio::task::spawn_blocking(move || engine_watch::revive(&st)).await.unwrap_or(false)
+    };
     if !(cloud_active || strata_up || llama_up || booting_local_model) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

@@ -13,6 +13,7 @@ pub(super) fn spawn_all(state: &Arc<AppState>) {
     if !env_is_on("MINUS_WEB_NO_AUTO_LLAMA") {
         tokio::spawn(start_local_model(state.clone()));
     }
+    tokio::spawn(engine_watch::run(state.clone()));
     // İşlemciyi boşuna meşgul etmesin diye varsayılan olarak kapalıdır; arayüzden de açılabilir.
     if env_is_on("MINUS_AUTO_EMBED") {
         let st = state.clone();
@@ -27,18 +28,26 @@ pub(super) fn spawn_all(state: &Arc<AppState>) {
 /// Strata modelini kullanıcı açar; Minus açık Strata'ya kendiliğinden bağlanır.
 async fn start_local_model(state: Arc<AppState>) {
     let st = state.clone();
-    let model = tokio::task::spawn_blocking(move || {
-        let model = llama_model_to_start(&st.paths)?;
+    let started = tokio::task::spawn_blocking(move || {
+        if llama_model_to_start(&st.paths).is_none() {
+            return false;
+        }
         let res = start_llama_server(&st);
         if let Some(e) = res.get("error").and_then(|v| v.as_str()) {
             eprintln!("[minus] llama-server açılamadı: {e}");
         }
-        port_open(st.paths.llama_port).then_some(model)
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(model) = model else { return };
+        port_open(st.paths.llama_port)
+    });
+    if started.await.unwrap_or(false) {
+        load_active_llama_model(state).await;
+    }
+}
+
+/// Etkin modeli açık llama-server'a yükletir; ilk mesaj yüklemeyi beklemez.
+pub(super) async fn load_active_llama_model(state: Arc<AppState>) {
+    let st = state.clone();
+    let model = tokio::task::spawn_blocking(move || llama_model_to_start(&st.paths)).await;
+    let Some(model) = model.ok().flatten() else { return };
     let loaded = state
         .http
         .post(format!("{}/models/load", state.paths.llama_base()))

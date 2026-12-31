@@ -190,7 +190,7 @@ async fn restart_engine(state: &Arc<AppState>) -> bool {
     tokio::time::sleep(Duration::from_millis(500)).await;
     super::prefix_pin::forget();
     let state = state.clone();
-    tokio::task::spawn_blocking(move || minus_agent::strata_mgr::restart_lost_engine(&state)).await.unwrap_or(false)
+    tokio::task::spawn_blocking(move || engine_watch::restart(&state)).await.unwrap_or(false)
 }
 
 /// Sohbet isteğinin gövdesi. Önek ısıtması da aynı gövdeyi gönderir ki motor aynı metni görsün.

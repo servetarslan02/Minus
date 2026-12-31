@@ -22,6 +22,8 @@ pub struct ManagedProcessInfo {
     pub started_at_ms: i64,
     pub restarts: u32,
     pub alive: bool,
+    /// Açılışını tamamladığı görüldü mü?
+    pub ready: bool,
 }
 
 struct Tracked {
@@ -31,6 +33,7 @@ struct Tracked {
     started_at_ms: i64,
     restarts: u32,
     exited_at: Option<Instant>,
+    ready: bool,
 }
 
 impl Tracked {
@@ -87,6 +90,7 @@ impl ProcessSupervisor {
                     started_at_ms: crate::now_ms(),
                     restarts,
                     exited_at: None,
+                    ready: false,
                 },
             )
         };
@@ -102,6 +106,23 @@ impl ProcessSupervisor {
     /// Süreç kendiliğinden kapandıysa çıkış durumu.
     pub fn exit_status(&self, name: &str) -> Option<ExitStatus> {
         self.children().get_mut(name)?.child.try_wait().ok().flatten()
+    }
+
+    pub fn is_registered(&self, name: &str) -> bool {
+        self.children().contains_key(name)
+    }
+
+    pub fn mark_ready(&self, name: &str) {
+        if let Some(tracked) = self.children().get_mut(name) {
+            tracked.ready = true;
+        }
+    }
+
+    /// Çalışır haldeyken çöktü mü? Hiç açılamamış, durdurulmuş ya da sıfır koduyla kapanmış süreç çökmüş sayılmaz.
+    pub fn is_lost(&self, name: &str) -> bool {
+        self.children().get_mut(name).is_some_and(|t| {
+            t.ready && !t.poll_alive() && !matches!(t.child.try_wait(), Ok(Some(status)) if status.success())
+        })
     }
 
     /// Süreci alt süreçleriyle kapatır. Kayıtlı değilse `false`.
@@ -131,12 +152,15 @@ impl ProcessSupervisor {
         }
     }
 
-    /// Yönetilen süreçlerin durumu. Çıkanlar bir dakika daha listede kalır.
+    /// Yönetilen süreçlerin durumu. Çıkanlar bir dakika daha listelenir; kayıtları durdurulana dek silinmez.
     pub fn snapshot(&self) -> Vec<ManagedProcessInfo> {
         let mut children = self.children();
-        children.retain(|_, t| t.poll_alive() || t.exited_at.is_some_and(|at| at.elapsed() < EXITED_ENTRY_TTL));
         children
-            .iter()
+            .iter_mut()
+            .filter_map(|(name, t)| {
+                let listed = t.poll_alive() || t.exited_at.is_some_and(|at| at.elapsed() < EXITED_ENTRY_TTL);
+                listed.then_some((name, t))
+            })
             .map(|(name, t)| ManagedProcessInfo {
                 name: name.clone(),
                 pid: t.child.id(),
@@ -145,6 +169,7 @@ impl ProcessSupervisor {
                 started_at_ms: t.started_at_ms,
                 restarts: t.restarts,
                 alive: t.exited_at.is_none(),
+                ready: t.ready,
             })
             .collect()
     }
@@ -199,6 +224,37 @@ mod tests {
         });
         assert!(sup.exit_status("short").is_some_and(|s| s.success()));
         assert!(exited && may_kill(pid));
+    }
+
+    #[test]
+    fn only_a_working_process_that_crashed_is_lost() {
+        let sup = ProcessSupervisor::new();
+        let lost_after = |line: &str, ready: bool| {
+            sup.register_child("engine", cmd(line), true);
+            if ready {
+                sup.mark_ready("engine");
+            }
+            assert!((0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                sup.exit_status("engine").is_some()
+            }));
+            sup.is_lost("engine")
+        };
+        assert!(!sup.is_lost("engine"));
+        assert!(!lost_after("exit 3", false), "hiç açılamadı");
+        assert!(!lost_after("exit 0", true), "kendisi kapandı");
+        assert!(lost_after("exit 3", true));
+
+        // Durum ekranından düşen çökmüş süreç yine bilinir.
+        sup.children().get_mut("engine").unwrap().exited_at = Instant::now().checked_sub(EXITED_ENTRY_TTL * 2);
+        assert!(sup.snapshot().is_empty());
+        assert!(sup.is_lost("engine") && sup.is_registered("engine"));
+
+        sup.register_child("engine", long_running(), true);
+        sup.mark_ready("engine");
+        assert!(!sup.is_lost("engine"));
+        assert!(sup.stop_child("engine"));
+        assert!(!sup.is_lost("engine") && !sup.is_registered("engine"), "durdurulan motor çökmüş sayılmaz");
     }
 
     #[test]
