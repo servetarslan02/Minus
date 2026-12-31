@@ -253,7 +253,7 @@ fn extract_message_content_text_and_sqlite_roundtrip() {
         10,
         20,
     );
-    let loaded = load_recent_session_messages(&state.paths.session_db, "sess_1", 10);
+    let loaded = load_session_messages(&state.paths.session_db, "sess_1", None, HistoryRange::Last(10));
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0]["role"], "user");
     assert_eq!(loaded[0]["content"], "İlk soru");
@@ -291,7 +291,7 @@ fn extract_message_content_text_and_sqlite_roundtrip() {
         100,
         30,
     );
-    let full = load_recent_session_messages(&state.paths.session_db, "sess_tools", 10);
+    let full = load_session_messages(&state.paths.session_db, "sess_tools", None, HistoryRange::Last(10));
     assert_eq!(full.len(), 4);
     assert_eq!(full[0]["role"], "user");
     assert_eq!(full[1]["role"], "assistant");
@@ -304,7 +304,7 @@ fn extract_message_content_text_and_sqlite_roundtrip() {
     assert_eq!(full[3]["content"], "Dosya içeriği okundu.");
 
     // LIMIT=2 ile tool turunun ortasından kesilirse yetim tool atılmalı, final assistant kalmalı
-    let sliced = load_recent_session_messages(&state.paths.session_db, "sess_tools", 2);
+    let sliced = load_session_messages(&state.paths.session_db, "sess_tools", None, HistoryRange::Last(2));
     assert_eq!(sliced.len(), 1);
     assert_eq!(sliced[0]["role"], "assistant");
     assert_eq!(sliced[0]["content"], "Dosya içeriği okundu.");
@@ -509,38 +509,21 @@ async fn real_prod_db_clone_api_sessions_memory_and_compaction_survival() {
         .unwrap();
     assert!(mem_ctx.is_object());
 
-    // 3. Gerçek çok turlu bir oturum üzerinde Kademe 2 kalıcı sıkıştırma + SQLite bütünlük testi
-    if let Some(multi) = sessions.iter().find(|s| s["item_count"].as_i64().unwrap_or(0) >= 6) {
-        let msid = multi["id"].as_str().unwrap();
-        let compacted = persist_compacted_summary_to_db(
-            &clone_sess_db,
-            msid,
-            "minus",
-            "qwen3",
-            4,
-            "Gerçek üretim oturumu yıkıcı sıkıştırma özeti.",
-        )
-        .expect("Gerçek oturumda kalıcı sıkıştırma hata vermemeli");
-        assert!(compacted > 0);
-
-        let after_msgs = load_recent_session_messages(&clone_sess_db, msid, 20);
-        assert!(!after_msgs.is_empty());
-        // Sıkıştırma sınırında yetim `tool` mesajı kalmamalı
-        if after_msgs.len() > 1 {
-            assert_ne!(
-                after_msgs[1]["role"].as_str().unwrap_or(""),
-                "tool",
-                "Gerçek oturum sıkıştırması sonrası yetim tool mesajı kalmamalı"
-            );
-        }
+    // 3. En uzun gerçek sohbeti sıkıştır: hiçbir mesaj silinmez, geçmiş özetle başlar, yetim araç sonucu kalmaz
+    let rows_before = load_session_messages(&clone_sess_db, &big_sid, None, HistoryRange::All).len();
+    let compacted: Value = client.post(format!("{base}/api/sessions/{big_sid}/compact")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(compacted["ok"], json!(true), "{compacted}");
+    assert_eq!(load_session_messages(&clone_sess_db, &big_sid, None, HistoryRange::All).len(), rows_before);
+    if compacted["compacted"] == json!(true) {
+        let history = chat::compaction::load_compacted_history(&clone_sess_db, &big_sid);
+        assert!(history[0]["content"].as_str().unwrap().starts_with(minus_agent::SUMMARY_HEADER));
+        assert!(history.len() < rows_before);
+        assert_ne!(history.get(1).map(|m| m["role"].clone()), Some(json!("tool")));
     }
-
-    // SQLite bütünlük kontrolü (WAL / atomik transaction bozulmamış olmalı)
     let conn = open_sqlite_ro(&clone_sess_db).unwrap();
-    let integrity: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .unwrap();
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(integrity, "ok");
+    drop(conn);
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -921,7 +904,7 @@ async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
     );
 
     // SQLite'ta tüm araç geçmişi + final yanıt kalıcı olmalı
-    let msgs = load_recent_session_messages(&state_ref.paths.session_db, &sid, 20);
+    let msgs = load_session_messages(&state_ref.paths.session_db, &sid, None, HistoryRange::Last(20));
     assert!(msgs.len() >= 2);
     assert!(msgs.iter().any(|m| m["content"] == "3 turlu ajan döngüsü tamamlandı."));
 
@@ -1192,7 +1175,7 @@ async fn real_sqlite_concurrent_session_writes_and_metrics_stress() {
                     100 + i as i64,
                     50 + turn as i64,
                 );
-                persist_session_context_len(&st_c, &sid, 1000 + (i as u64) * 100 + turn as u64);
+                persist_session_context_len(&st_c, &sid, 1000 + (i as u64) * 100 + turn as u64, None);
             }
 
             let list_resp = cli.get(format!("{base_c}/api/sessions")).send().await.unwrap();
@@ -1544,14 +1527,45 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
     }
     let comp: Value = client
         .post(format!("{base}/api/sessions/{sid}/compact"))
-        .json(&json!({ "keep_recent": 4 }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(comp["ok"], json!(true), "Manuel /compact başarılı olmalı: {comp}");
+    assert_eq!(comp["compacted"], json!(true), "Manuel /compact başarılı olmalı: {comp}");
+    let detail = || async { client.get(format!("{base}/api/sessions/{sid}")).send().await.unwrap().json::<Value>().await.unwrap() };
+    let after = detail().await;
+    assert_eq!(after["messages"].as_array().unwrap().len(), 12, "sıkıştırma mesaj silmez");
+    assert_eq!(after["compactions"].as_array().unwrap().len(), 1);
+    assert_eq!(after["context_len"], comp["new_context_len"]);
+
+    // 4. Dal, özeti yalnızca özetlenen mesajların tamamını içeriyorsa taşır
+    for (turn, expected) in [(11, 1), (1, 0)] {
+        let fork: Value = client
+            .post(format!("{base}/api/sessions/{sid}/fork"))
+            .json(&json!({ "up_to_index": turn }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let fork_sid = fork["id"].as_str().unwrap_or_else(|| panic!("{fork}"));
+        let conn = open_sqlite_ro(&state_ref.paths.session_db).unwrap();
+        assert_eq!(minus_memory::compactions::list_compactions(&conn, fork_sid).unwrap().len(), expected, "tur {turn}");
+    }
+
+    // 5. Özetlenen mesajlara geri dönülürse özet kalkar, eski mesajlar yeniden modele gider
+    client
+        .post(format!("{base}/api/sessions/{sid}/truncate"))
+        .json(&json!({ "user_turn_index": 1, "include_user": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail().await["compactions"], json!([]));
+    let history = chat::compaction::load_compacted_history(&state_ref.paths.session_db, &sid);
+    assert!(history[0]["content"].as_str().unwrap().contains("Uzun soru 0"));
 
     let conn = open_sqlite_ro(&state_ref.paths.session_db).unwrap();
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
@@ -1562,160 +1576,165 @@ async fn real_session_truncate_regenerate_and_manual_compact_endpoints() {
 }
 
 
-#[tokio::test]
-async fn destructive_compaction_with_tools_llm_thinking_strip_and_long_reload_survival() {
-    use axum::{routing::post, Json as AxJson, Router};
-    use std::sync::{Arc, Mutex as StdMutex};
-
-    // 1. Mock LLM sunucusu: gelen payload'ı doğrula (enable_thinking=false, reasoning_effort=none, tool_calls içeriyor)
-    // ve <think>...</think> içeren bir özet dön.
-    let captured_req: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
-    let cap_clone = captured_req.clone();
-    let mock_app = Router::new().route(
-        "/v1/chat/completions",
-        post(move |AxJson(body): AxJson<Value>| {
-            let cap = cap_clone.clone();
-            async move {
-                *cap.lock().unwrap() = Some(body);
-                AxJson(json!({
-                    "choices": [{
-                        "message": {
-                            "content": "<think>ic dusunce</think>### 1. Ana Hedef ve İlk Kullanıcı İstekleri\nKÖK_GÖREV_42: Tüm crate denetimi.\n### 2. Tamamlanan İşler\n`read_file` ile `crates/app/src/main.rs` incelendi.\n### 4. Şu An Nerede Kalındı\nSırada `memory_api.rs` var."
-                        }
-                    }]
-                }))
+/// Bağlam 32K; özet isteğine sabit bir özet, sohbet isteğine kısa bir yanıt döner. `overflow` doğruyken ilk sohbet
+/// isteği "bağlam taştı" hatası alır.
+async fn compaction_engine(overflow: bool, summary_delay: Duration) -> (u16, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = requests.clone();
+    let models = || async { Json(json!({ "data": [{ "id": "m", "meta": { "n_ctx": 32768 } }] })) };
+    let chat = move |Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let is_summary = body["tool_choice"] == json!("none");
+            let first_chat = !is_summary && !seen.lock().unwrap().iter().any(|r| r["tool_choice"] == json!("auto"));
+            let first_summary = is_summary && !seen.lock().unwrap().iter().any(|r| r["tool_choice"] == json!("none"));
+            seen.lock().unwrap().push(body);
+            if is_summary {
+                tokio::time::sleep(summary_delay).await;
             }
-        }),
-    );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    let mock_srv = tokio::spawn(async move {
-        let _ = axum::serve(mock_listener, mock_app).await;
-    });
-
-    let client = Client::new();
-    let test_msgs = vec![
-        json!({"role": "user", "content": "KÖK_GÖREV_42: Tüm crate denetimi yap"}),
-        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "t1", "function": {"name": "read_file", "arguments": r#"{"path":"crates/app/src/main.rs"}"#}}]}),
-        json!({"role": "tool", "tool_call_id": "t1", "name": "read_file", "content": "fn main() {}"}),
-        json!({"role": "assistant", "content": "main.rs bitti, sırada memory_api.rs var."}),
-    ];
-    let (llm_sum, src) = generate_summary_via_llm_with_auth(
-        &client,
-        &format!("http://{mock_addr}"),
-        Some("sk-test-token"),
-        Some("qwen4-test"),
-        &test_msgs,
-        6000,
-    )
-    .await;
-    assert_eq!(src, "llm", "Mock LLM'den özet gelmeli");
-    assert!(!llm_sum.contains("<think>"), "thinking etiketi sızmamalı: {llm_sum}");
-    assert!(llm_sum.contains("KÖK_GÖREV_42") && llm_sum.contains("memory_api.rs"));
-
-    let req_body = captured_req.lock().unwrap().clone().expect("mock istek yakalanmalı");
-    assert_eq!(req_body["reasoning_effort"], json!("none"));
-    assert_eq!(req_body["chat_template_kwargs"]["enable_thinking"], json!(false));
-    assert!(req_body["max_tokens"].as_u64().unwrap_or(0) >= 900);
-    let sent_user = req_body["messages"][1]["content"].as_str().unwrap_or("");
-    assert!(sent_user.contains("read_file("), "LLM'e giden transkript tool_calls içermeli: {sent_user}");
-    mock_srv.abort();
-
-    // 2. Gerçek session.db + Axum /api/sessions/{id}/compact + LIMIT-ötesi özet koruma testi
-    let (state, dir) = make_test_state("destructive_compact_full");
-    let state_ref = state.clone();
-    let app = build_api_router(state.clone());
+            if overflow && (first_chat || first_summary) {
+                return (StatusCode::BAD_REQUEST, "request exceeds the available context size (32768 tokens)".to_string()).into_response();
+            }
+            let answer = if is_summary { "<think>iç ses</think>## Done\nMODEL_ÖZETİ hazır" } else { "Devam ediyorum." };
+            let chunk = json!({ "choices": [{ "delta": { "content": answer } }] });
+            let body = format!("data: {chunk}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(chat)).route("/v1/models", get(models));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let base = format!("http://{addr}");
-
-    let sid = "sess_destructive_compact_1";
-    let tool_hist = vec![
-        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c_init", "type": "function", "function": {"name": "write_file", "arguments": r#"{"path":"15-app.md"}"#}}]}),
-        json!({"role": "tool", "tool_call_id": "c_init", "name": "write_file", "content": "15-app.md başarıyla yazıldı"}),
-    ];
-    save_direct_turn_to_session_db(
-        &state_ref.paths.session_db,
-        sid,
-        "minus",
-        "qwen4",
-        "İLK_SİPARİŞ_999: Minus deposunu dosya dosya denetle ve 15-app.md yaz",
-        &tool_hist,
-        "15-app.md yazıldı, sırada 16-mimari.md var.",
-        "",
-        500,
-        200,
-    );
-    for i in 1..=10i64 {
-        save_direct_turn_to_session_db(
-            &state_ref.paths.session_db,
-            sid,
-            "minus",
-            "qwen4",
-            &format!("Tur {i} devam et"),
-            &[],
-            &format!("Tur {i} tamamlandı, KALINAN_ADIM_{i} hazır."),
-            "",
-            300,
-            150,
-        );
-    }
-
-    let comp: Value = client
-        .post(format!("{base}/api/sessions/{sid}/compact"))
-        .json(&json!({ "keep_recent": 4, "max_chars": 4000 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(comp["ok"], json!(true), "compact ok olmalı: {comp}");
-    assert_eq!(comp["compacted"], json!(true), "compact çalışmalı: {comp}");
-    let sum_str = comp["summary"].as_str().unwrap_or("");
-    assert!(sum_str.contains("İLK_SİPARİŞ_999"), "manuel compact ilk isteği kaybetti:\n{sum_str}");
-    assert!(sum_str.contains("15-app.md") || sum_str.contains("write_file"), "manuel compact tool çağrısını kaybetti:\n{sum_str}");
-
-    // 3. Compaction sonrası 12 yeni tur daha ekle ve `max_items = 6` (LIMIT < toplam) ile oku:
-    // özet pencere dışında kalsa bile başa otomatik eklenmeli!
-    for i in 11..=22i64 {
-        save_direct_turn_to_session_db(
-            &state_ref.paths.session_db,
-            sid,
-            "minus",
-            "qwen4",
-            &format!("Sonraki tur {i}"),
-            &[],
-            &format!("Sonraki yanıt {i}"),
-            "",
-            200,
-            100,
-        );
-    }
-    let reloaded = load_recent_session_messages(&state_ref.paths.session_db, sid, 6);
-    assert!(!reloaded.is_empty());
-    assert_eq!(
-        reloaded[0]["role"].as_str().unwrap_or(""),
-        "user",
-        "LLM'e giden sıkıştırılmış geçmiş katı Jinja şablonları için `user` rolüyle başlamalı"
-    );
-    let first_txt = reloaded[0]["content"].as_str().unwrap_or("");
-    assert!(
-        first_txt.contains("Bağlam Sıkıştırma Özeti") && first_txt.contains("İLK_SİPARİŞ_999"),
-        "LIMIT dışında kalan sıkıştırma özeti yeniden yüklemede başa eklenmeliydi: {first_txt}"
-    );
-
-    let conn = open_sqlite_ro(&state_ref.paths.session_db).unwrap();
-    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
-    assert_eq!(integrity, "ok");
-
-    server.abort();
-    let _ = fs::remove_dir_all(&dir);
+    (port, requests, server)
 }
 
+struct LongChat {
+    state: Arc<AppState>,
+    dir: PathBuf,
+    client: Client,
+    url: String,
+    sid: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+    servers: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl LongChat {
+    /// `turns` turluk hazır bir sohbet; motor sahte, bağlamı 32K.
+    async fn open(tag: &str, turns: usize, overflow: bool, summary_delay: Duration) -> Self {
+        let (port, requests, engine) = compaction_engine(overflow, summary_delay).await;
+        let (base_state, dir) = make_test_state(tag);
+        let mut paths = base_state.paths.clone();
+        paths.strata_port = port;
+        paths.llama_port = 1;
+        let state = Arc::new(AppState {
+            paths,
+            http: Client::new(),
+            metrics_lock: Mutex::new(()),
+            supervisor: ProcessSupervisor::new(),
+            active_streams: Mutex::new(HashMap::new()),
+            live_metrics: Mutex::new(LiveMetrics::default()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = build_api_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = Client::new();
+        let created: Value = client.post(format!("{base}/api/sessions")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+        let sid = created["id"].as_str().unwrap().to_string();
+        for i in 0..turns {
+            let id = format!("c{i}");
+            let tools = [
+                json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": id, "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }),
+                json!({ "role": "tool", "tool_call_id": id, "name": "read_file", "content": format!("satır {i} ").repeat(600) }),
+            ];
+            save_direct_turn_to_session_db(&state.paths.session_db, &sid, "minus", "m", &format!("İSTEK_{i} yap"), &tools, &format!("YANIT_{i}"), "", 1, 1);
+        }
+        let url = format!("{base}/api/sessions/{sid}");
+        Self { state, dir, client, url, sid, requests, servers: [server, engine] }
+    }
+
+    async fn send(&self, content: &str) -> String {
+        self.client.post(format!("{}/send", self.url)).json(&json!({ "content": content })).send().await.unwrap().text().await.unwrap()
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LongChat {
+    fn drop(&mut self) {
+        self.servers.iter().for_each(|s| s.abort());
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Uzun bir sohbeti sıkıştırtır; olayları, motora giden istekleri ve sonraki turda yüklenecek geçmişi döner.
+async fn send_into_long_chat(tag: &str, turns: usize, overflow: bool) -> (String, Vec<Value>, Vec<Value>) {
+    let chat = LongChat::open(tag, turns, overflow, Duration::ZERO).await;
+    let events = chat.send("SON_İSTEK").await;
+    let db = &chat.state.paths.session_db;
+    let rows = load_session_messages(db, &chat.sid, None, HistoryRange::All);
+    assert_eq!(rows.len(), turns * 4 + 2, "sıkıştırma mesaj silmez");
+    let history = chat::compaction::load_compacted_history(db, &chat.sid);
+    (events, chat.requests(), history)
+}
+
+fn assert_compacted(events: &str, requests: &[Value], history: &[Value], reason: &str) {
+    assert!(events.contains("\"type\":\"context_compacting\""), "{events}");
+    assert!(events.contains(&format!("\"reason\":\"{reason}\"")) && events.contains("\"persisted\":true"), "{events}");
+    assert!(events.contains("\"source\":\"llm\"") && events.contains("Devam ediyorum."), "{events}");
+    let summary = requests.iter().find(|r| r["tool_choice"] == json!("none")).unwrap();
+    let chat = requests.last().unwrap();
+    assert_eq!(chat["tool_choice"], json!("auto"));
+    // Özet isteği sohbetle aynı istemi taşır; motor önbelleğindeki metni yeniden kullanır.
+    for key in ["tools", "reasoning_effort", "chat_template_kwargs"] {
+        assert_eq!(summary[key], chat[key], "{key}");
+    }
+    assert_eq!(summary["messages"][0], chat["messages"][0]);
+    assert!(summary["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    let sent = chat["messages"][1]["content"].as_str().unwrap();
+    assert!(sent.starts_with(minus_agent::SUMMARY_HEADER) && sent.contains("MODEL_ÖZETİ") && sent.contains("İSTEK_0"), "{sent}");
+    assert!(!sent.contains("iç ses"));
+    // Uygulama yeniden açılınca da model aynı metni görür.
+    assert_eq!(history[0]["content"], chat["messages"][1]["content"]);
+    assert_eq!(history.last().unwrap()["content"], json!("Devam ediyorum."));
+}
+
+#[tokio::test]
+async fn full_context_is_summarized_by_the_model_and_survives_reload() {
+    let (events, requests, history) = send_into_long_chat("compact_auto", 24, false).await;
+    assert_compacted(&events, &requests, &history, "auto");
+}
+
+#[tokio::test]
+async fn stopping_during_the_summary_leaves_the_history_untouched() {
+    let chat = LongChat::open("compact_stop", 24, false, Duration::from_secs(20)).await;
+    let stop = async {
+        while !chat.requests().iter().any(|r| r["tool_choice"] == json!("none")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        chat.client.post(format!("{}/stop", chat.url)).send().await.unwrap();
+    };
+    let (events, ()) = tokio::join!(chat.send("DURDURULAN_İSTEK"), stop);
+    assert!(events.contains("user_cancelled") && !events.contains("\"type\":\"context_compacted\""), "{events}");
+    let detail: Value = chat.client.get(&chat.url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(detail["compactions"], json!([]));
+    let history = chat::context_prep::load_history(&chat.state, &chat.sid, "m").await;
+    assert!(history.len() >= 24 * 4, "{}", history.len());
+    assert!(history.iter().any(|m| m["content"].as_str().is_some_and(|t| t.contains("DURDURULAN_İSTEK"))));
+}
+
+#[tokio::test]
+async fn overflow_reported_by_the_engine_compacts_and_retries() {
+    let (events, requests, history) = send_into_long_chat("compact_overflow", 9, true).await;
+    assert_compacted(&events, &requests, &history, "overflow_retry");
+    assert!(!events.contains("\"type\":\"error\""), "{events}");
+}
 
 #[tokio::test]
 async fn real_file_api_traversal_attack_syntax_hooks_and_undo_snapshot() {
@@ -4402,8 +4421,7 @@ async fn destructive_chat_and_sessions_full_api_audit() {
 
     let r_cmp = client
         .post(format!("{base}/api/sessions/{fork_id}/compact"))
-        .json(&json!({ "keep_recent": 6 }))
-        .send()
+                .send()
         .await
         .unwrap();
     assert_eq!(r_cmp.status(), reqwest::StatusCode::OK);
@@ -4451,8 +4469,7 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
     // 1. Olmayan oturumda /compact -> ok: false, compacted: false
     let r_missing: Value = client
         .post(format!("{base}/api/sessions/olmayan-compact-sid/compact"))
-        .json(&json!({ "keep_recent": 6 }))
-        .send()
+                .send()
         .await
         .unwrap()
         .json()
@@ -4461,7 +4478,7 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
     assert_eq!(r_missing["ok"], false);
     assert_eq!(r_missing["compacted"], false);
 
-    // 2. Yeni oturum oluştur + keep_recent: 0 + kısa oturum kontrolü
+    // 2. Yeni oturum oluştur + boş oturum kontrolü
     let created: Value = client
         .post(format!("{base}/api/sessions"))
         .json(&json!({}))
@@ -4475,8 +4492,7 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
 
     let r_zero: Value = client
         .post(format!("{base}/api/sessions/{sid}/compact"))
-        .json(&json!({ "keep_recent": 0 }))
-        .send()
+                .send()
         .await
         .unwrap()
         .json()
@@ -4499,8 +4515,7 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
     state.active_streams.lock().unwrap().insert(sid.clone(), fake_job.clone());
     let r_busy: Value = client
         .post(format!("{base}/api/sessions/{sid}/compact"))
-        .json(&json!({ "keep_recent": 6 }))
-        .send()
+                .send()
         .await
         .unwrap()
         .json()
@@ -4515,7 +4530,7 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
         for t in 0..8i64 {
             let u_pos = t * 2;
             let a_pos = t * 2 + 1;
-            let u_msg = json!({ "role": "user", "content": format!("Kullanıcı tur {t} görevi: rapor_{t}.md analiz et.") });
+            let u_msg = json!({ "role": "user", "content": format!("Kullanıcı tur {t} görevi: rapor_{t}.md analiz et. {}", "ayrıntı ".repeat(60)) });
             let a_msg = json!({ "role": "assistant", "content": format!("Asistan tur {t} yanıtı tamamlandı.") });
             conn.execute(
                 "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, '')",
@@ -4561,24 +4576,14 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
         .json()
         .await
         .unwrap();
-    let msgs = after["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 7, "1 özet + 6 son öğe = 7 mesaj olmalı");
-    let first_txt = msgs[0]["message"]["content"].as_str().unwrap_or("");
-    assert!(first_txt.contains("[Bağlam Sıkıştırma Özeti]"), "İlk mesaj sıkıştırma özeti olmalı");
-    assert_eq!(msgs[1]["message"]["role"], "user", "Özetten hemen sonra korunmuş user mesajı gelmeli");
-
-    let turns = after["turn_metrics"].as_array().unwrap();
-    assert_eq!(turns.len(), 4, "1 özet (boş) + 3 kalan asistan turu = 4 metrik olmalı");
-    assert_eq!(turns[0], json!({}), "Özet mesajına eski silinen turun metriği yapışmamalı");
-    assert_eq!(turns[1]["durMs"], 600, "Kalan ilk tur (Tur 5) kendi 600ms metriğini korumalı");
-    assert_eq!(turns[2]["durMs"], 700, "Kalan ikinci tur (Tur 6) kendi 700ms metriğini korumalı");
-    assert_eq!(turns[3]["durMs"], 800, "Kalan son tur (Tur 7) kendi 800ms metriğini korumalı");
+    assert_eq!(after["messages"].as_array().unwrap().len(), 16, "sıkıştırma mesaj silmez");
+    assert_eq!(after["turn_metrics"].as_array().unwrap().len(), 8, "her tur kendi metriğini korur");
+    assert_eq!(after["compactions"].as_array().unwrap().len(), 1);
 
     // 7. İdempotans: aynı oturumda hemen 2. /compact -> compacted: false
     let r_second: Value = client
         .post(format!("{base}/api/sessions/{sid}/compact"))
-        .json(&json!({ "keep_recent": 6 }))
-        .send()
+                .send()
         .await
         .unwrap()
         .json()
@@ -4587,94 +4592,24 @@ async fn destructive_compact_full_lifecycle_and_edge_cases() {
     assert_eq!(r_second["ok"], true);
     assert_eq!(r_second["compacted"], false);
 
-    // 8. Tek kullanıcı + 10 araç döngüsü (PreserveUser) -> user[0] korunur, yetim tool olmaz
-    let c2: Value = client
-        .post(format!("{base}/api/sessions"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // 8. Tek istek + uzun araç zinciri: istek özetin içinde yaşar, kalan bölüm bir araç çağrısıyla başlar
+    let c2: Value = client.post(format!("{base}/api/sessions")).json(&json!({})).send().await.unwrap().json().await.unwrap();
     let sid2 = c2["id"].as_str().unwrap().to_string();
-    with_db_write(&state.paths.session_db, |conn| {
-        conn.execute(
-            "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, 0, 'message', ?2, '')",
-            params![sid2, json!({ "role": "user", "content": "Büyük projeyi baştan sona analiz et" }).to_string()],
-        )?;
-        let mut pos = 1i64;
-        for step in 0..8 {
-            let cid = format!("call_{step}");
-            conn.execute(
-                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, '')",
-                params![sid2, pos, json!({ "role": "assistant", "content": "", "tool_calls": [{"id": cid, "function": {"name": "read_file", "arguments": "{}"}}] }).to_string()],
-            )?;
-            pos += 1;
-            conn.execute(
-                "INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES (?1, ?2, 'message', ?3, '')",
-                params![sid2, pos, json!({ "role": "tool", "tool_call_id": format!("call_{step}"), "name": "read_file", "content": format!("içerik {step}") }).to_string()],
-            )?;
-            pos += 1;
-        }
-        Ok(())
-    })
-    .unwrap();
-    let r_pu: Value = client
-        .post(format!("{base}/api/sessions/{sid2}/compact"))
-        .json(&json!({ "keep_recent": 6 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r_pu["ok"], true);
-    assert_eq!(r_pu["compacted"], true);
-    let after2: Value = client
-        .get(format!("{base}/api/sessions/{sid2}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let msgs2 = after2["messages"].as_array().unwrap();
-    assert_eq!(msgs2[0]["message"]["role"], "user", "Tek aktif kullanıcı mesajı en başta korunmalı");
-    assert!(msgs2[1]["message"]["content"].as_str().unwrap_or("").contains("[Bağlam Sıkıştırma Özeti]"));
-    assert_ne!(msgs2[2]["message"]["role"], "tool", "Özetten hemen sonra yetim tool satırı olmamalı");
-
-    // 9. /api/sessions/compact-preview: boş liste, max_chars=0 ve dev max_chars
-    let p_empty: Value = client
-        .post(format!("{base}/api/sessions/compact-preview"))
-        .json(&json!({ "messages": [], "max_chars": 0 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(p_empty["ok"], true);
-    assert_eq!(p_empty["source"], "empty");
-    assert_eq!(p_empty["estimated_tokens"], 0);
-
-    let p_clamp: Value = client
-        .post(format!("{base}/api/sessions/compact-preview"))
-        .json(&json!({
-            "messages": [
-                { "role": "user", "content": "İstanbul Şğüöçİı 🚀 büyük bağlam testi" },
-                { "role": "assistant", "content": "Tüm modüller denetlendi ve düzeltildi." }
-            ],
-            "max_chars": 0
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(p_clamp["ok"], true);
-    assert!(!p_clamp["summary"].as_str().unwrap_or("").is_empty(), "max_chars=0 200'e sabitlenip boş olmayan özet dönmeli");
+    let steps: Vec<Value> = (0..8)
+        .flat_map(|i| {
+            let id = format!("call_{i}");
+            [
+                json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": id, "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }),
+                json!({ "role": "tool", "tool_call_id": id, "name": "read_file", "content": format!("içerik {i} ").repeat(80) }),
+            ]
+        })
+        .collect();
+    save_direct_turn_to_session_db(&state.paths.session_db, &sid2, "minus", "m", "Büyük projeyi baştan sona analiz et", &steps, "", "", 1, 1);
+    let r_pu: Value = client.post(format!("{base}/api/sessions/{sid2}/compact")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r_pu["compacted"], true, "{r_pu}");
+    let history = chat::compaction::load_compacted_history(&state.paths.session_db, &sid2);
+    assert!(history[0]["content"].as_str().unwrap().contains("Büyük projeyi baştan sona analiz et"));
+    assert!(history[1]["tool_calls"].is_array(), "yetim araç sonucu kalmamalı: {}", history[1]);
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -5049,8 +4984,7 @@ async fn regression_send_waits_for_compaction_and_queued_messages_survive_compac
 
     let comp_resp = client
         .post(format!("{base}/api/sessions/{sid}/compact"))
-        .json(&json!({ "keep_recent": 6 }))
-        .send()
+                .send()
         .await
         .unwrap();
     assert_eq!(comp_resp.status(), reqwest::StatusCode::OK);
@@ -5336,7 +5270,7 @@ async fn regression_p2_truncate_clears_checkpoints_and_fork_preserves_calibratio
     })
     .unwrap();
 
-    // web-metrics.json içine calibration_ratio + turns yaz
+    // web-metrics.json içine token_ratio + turns yaz
     {
         let _g = state.metrics_lock.lock().unwrap();
         let mut all = load_web_metrics(&state.paths.web_metrics_json);
@@ -5344,14 +5278,14 @@ async fn regression_p2_truncate_clears_checkpoints_and_fork_preserves_calibratio
             sid.clone(),
             json!({
                 "context_len": 1200,
-                "calibration_ratio": 1.35,
+                "token_ratio": 1.35,
                 "turns": [{ "contextLen": 1200 }]
             }),
         );
         save_web_metrics(&state.paths.web_metrics_json, &all);
     }
 
-    // 1. Fork -> calibration_ratio yeni dala taşınmalı
+    // 1. Fork -> token_ratio yeni dala taşınmalı
     let forked: Value = client
         .post(format!("{base}/api/sessions/{sid}/fork"))
         .json(&json!({ "up_to_index": 1 }))
@@ -5365,8 +5299,8 @@ async fn regression_p2_truncate_clears_checkpoints_and_fork_preserves_calibratio
     {
         let _g = state.metrics_lock.lock().unwrap();
         let all = load_web_metrics(&state.paths.web_metrics_json);
-        let cal = all.get(&new_sid).and_then(|v| v.get("calibration_ratio")).and_then(|v| v.as_f64());
-        assert_eq!(cal, Some(1.35), "Fork edilen oturum calibration_ratio değerini korumalı");
+        let cal = all.get(&new_sid).and_then(|v| v.get("token_ratio")).and_then(|v| v.as_f64());
+        assert_eq!(cal, Some(1.35), "Fork edilen oturum token_ratio değerini korumalı");
     }
 
     // 2. Checkpoint oluştur -> truncate sonrası bayat checkpoint temizlenmeli
@@ -5441,12 +5375,7 @@ data: [DONE]\n\n"
                     )
                         .into_response();
                 }
-                let tools_empty = match payload.get("tools") {
-                    None => true,
-                    Some(Value::Array(a)) => a.is_empty(),
-                    _ => false,
-                };
-                no_tools_c.store(tools_empty, Ordering::SeqCst);
+                no_tools_c.store(payload["tool_choice"] == json!("none"), Ordering::SeqCst);
                 let has_sys_notice = payload
                     .get("messages")
                     .and_then(|m| m.as_array())
@@ -5525,7 +5454,7 @@ data: [DONE]\n\n"
     let body_txt = resp.text().await.unwrap();
 
     assert_eq!(call_count.load(Ordering::SeqCst), 10, "9 araç turu + 1 araçsız kapanış özet turu çalışmalı");
-    assert!(wrapup_had_no_tools.load(Ordering::SeqCst), "Kapanış özet turunda tools boş olmalı");
+    assert!(wrapup_had_no_tools.load(Ordering::SeqCst), "Kapanış özet turunda araçlar kapalı olmalı");
     assert!(wrapup_had_notice.load(Ordering::SeqCst), "Kapanış özet turunda 9 tur sınırı bildirimi bulunmalı");
     assert!(body_txt.contains("9 tur tamamlandi, ozet yanit hazir."), "SSE akışında kapanış özeti gelmeli: {body_txt}");
     assert!(!body_txt.contains("\"type\":\"error\""), "Hata olayı üretilmemeli: {body_txt}");
@@ -6539,7 +6468,7 @@ fn destructive_bg_slot_guard_reaps_finished_jobs_beyond_max_concurrency() {
 }
 
 #[tokio::test]
-async fn live_http_goal_persistence_api_and_compaction_survival() {
+async fn live_http_goal_persistence_api() {
     let (state, _dir) = make_test_state("goal_persist_e2e");
     let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -6614,46 +6543,6 @@ async fn live_http_goal_persistence_api_and_compaction_survival() {
             .contains("Ödeme servisini yeniden yaz")
     );
 
-    // 4. Uzun oturumu DB compaction ile sıkıştır ve [ANA HEDEF VE KISITLAR — SİLİNEMEZ] bloğunun korunduğunu kanıtla
-    with_db_write(&state.paths.session_db, |conn| {
-        for pos in 1..=10 {
-            let role = if pos % 2 == 1 { "user" } else { "assistant" };
-            let msg = json!({ "role": role, "content": format!("Mesaj #{pos} detayları") });
-            conn.execute(
-                "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, model) VALUES (?1, ?2, 'message', 'qwen4', ?3, 'test')",
-                params![sid, pos, msg.to_string()],
-            )?;
-        }
-        Ok(())
-    })
-    .unwrap();
-
-    let compacted = memory_api::persist_compacted_summary_to_db(
-        &state.paths.session_db,
-        &sid,
-        "qwen4",
-        "test",
-        2,
-        "Kısa özet: ödeme taslağı hazırlandı.",
-    )
-    .expect("compaction ok");
-    assert!(compacted > 0);
-
-    let after: Value = client
-        .get(format!("{base}/api/sessions/{sid}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let summary_kept = after["messages"].as_array().unwrap().iter().any(|m| {
-        let txt = m["message"]["content"].as_str().unwrap_or("");
-        txt.contains(minus_agent::context::GOAL_LOCK_HEADER)
-            && txt.contains("Ödeme servisini yeniden yaz")
-            && txt.contains("dokunma")
-    });
-    assert!(summary_kept, "Compaction sonrası kilitli hedef özette korunmalı!");
     server.abort();
 }
 

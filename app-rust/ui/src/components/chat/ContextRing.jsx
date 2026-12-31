@@ -72,6 +72,7 @@ export default function ContextRing({
     remaining,
     isDanger,
     isWarn,
+    compacted = false,
   } = state;
   const statusColor = isDanger ? "var(--danger-text)" : isWarn ? "var(--warning-text)" : "var(--text-secondary)";
 
@@ -82,7 +83,7 @@ export default function ContextRing({
         { id: "answer", label: "Yanıt (Answer)", tokens: strataAnswer, color: "#f0b44c" },
       ]
     : [
-        { id: "sys", label: "Sistem & Araç Şeması", tokens: tokSystem, color: "#9b8afb" },
+        { id: "sys", label: compacted ? "Sistem, Araçlar & Özet" : "Sistem & Araç Şeması", tokens: tokSystem, color: "#9b8afb" },
         { id: "user", label: "Kullanıcı Mesajları", tokens: tokUser, color: "#56b4e9" },
         { id: "asst", label: "Asistan Yanıtları", tokens: tokAssistant, color: "#34d399" },
         { id: "think", label: "Düşünme (Reasoning)", tokens: tokThink, color: "#f0b44c" },
@@ -252,11 +253,10 @@ export default function ContextRing({
                   const res = await onCompact();
                   if (sessionIdRef.current !== clickedSid) return;
                   if (res?.ok && res.compacted) {
-                    const afterTok = Number(res.new_context_len || res.summary_tokens || 0);
-                    const prefix = res.token_source === "estimate" ? "~" : "";
+                    const afterTok = Number(res.new_context_len || 0);
                     setCompactFeedback({
                       tone: "ok",
-                      text: `✓ Sıkıştırıldı: ${res.removed_items} mesaj özetlendi (${fmtCtx(beforeTok)} → ${prefix}${fmtCtx(afterTok)}).`,
+                      text: `✓ Sıkıştırıldı: ${res.removed_items} mesaj özetlendi (${fmtCtx(beforeTok)} → ${fmtCtx(afterTok)}).`,
                     });
                   } else if (res?.ok) {
                     setCompactFeedback({
@@ -275,7 +275,7 @@ export default function ContextRing({
                     ? "glass-btn-accent"
                     : "glass-btn text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
-                title="Eski mesajları özetleyip veritabanında kalıcı sıkıştır"
+                title="Eski mesajları modele özet olarak gönderir, sohbet geçmişi silinmez"
               >
                 <Minimize2 className="w-3.5 h-3.5" />
                 {compacting

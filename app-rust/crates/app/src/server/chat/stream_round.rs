@@ -2,7 +2,7 @@ use super::*;
 
 const STREAM_CHUNK_IDLE_TIMEOUT_SECS: u64 = 90;
 
-async fn wait_job_cancelled(job: &StreamJob) {
+pub(super) async fn wait_job_cancelled(job: &StreamJob) {
     loop {
         let notified = job.notify.notified();
         tokio::pin!(notified);
@@ -52,7 +52,7 @@ impl StreamError {
 }
 
 /// Akıştaki hata iletisi. OpenAI uyumlu sunucular `data: {"error": …}`, bazıları `event: error` gönderir.
-fn sse_error(event: Option<&str>, data: &str) -> Option<String> {
+pub(super) fn sse_error(event: Option<&str>, data: &str) -> Option<String> {
     let parsed: Option<Value> = serde_json::from_str(data).ok();
     let error = parsed.as_ref().and_then(|v| v.get("error")).filter(|e| !e.is_null());
     if error.is_none() && event != Some("error") {
@@ -105,6 +105,8 @@ pub(super) struct RoundRequest<'a> {
     pub(super) cloud_provider: Option<&'a minus_agent::cloud::CloudProviderConfig>,
     pub(super) messages: &'a [Value],
     pub(super) tools_schema: &'a Value,
+    /// `false` ise araç tanımları istemde kalır (önbellek bozulmaz) ama model araç çağıramaz.
+    pub(super) allow_tools: bool,
     pub(super) reasoning_effort_bg: &'a str,
     pub(super) max_tokens: Option<u64>,
     pub(super) round: usize,
@@ -211,12 +213,31 @@ pub(super) fn chat_payload(model: &str, messages: &[Value], tools: &Value, effor
     })
 }
 
+/// Modelin Strata profilindeki örnekleme ayarlarını isteğe yazar.
+pub(super) fn apply_model_sampling(payload: &mut Value, model: &str) {
+    const KEYS: [&str; 9] = [
+        "temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "penalty_last_n", "seed",
+    ];
+    let config = minus_agent::find_strata_config_for_model(model);
+    let Some(sampling) = config.as_ref().and_then(|c| c["sampling"].as_object()) else {
+        return;
+    };
+    for key in KEYS {
+        if let Some(value) = sampling.get(key).filter(|v| key != "penalty_last_n" || v.as_u64() != Some(0)) {
+            payload[key] = value.clone();
+        }
+    }
+}
+
 async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> StreamRoundOutcome {
-    let RoundRequest { state_bg, job_bg, backend_base, request_model, cloud_provider, messages, tools_schema, reasoning_effort_bg, max_tokens, round, round_prompt_tok, prev_cached_ctx, can_retry_overflow } = request;
+    let RoundRequest { state_bg, job_bg, backend_base, request_model, cloud_provider, messages, tools_schema, allow_tools, reasoning_effort_bg, max_tokens, round, round_prompt_tok, prev_cached_ctx, can_retry_overflow } = request;
     let TurnProgress { full_text, full_reasoning, total_gen_tok, sent_stopped, rep_guard, turn_telem, sentence_buf, total_tool_healed, total_tool_errors } = progress;
     let push = |b: Bytes| push_sse_event(job_bg, b);
     let mut context_overflow = false;
                 let mut llama_payload = chat_payload(request_model, messages, tools_schema, reasoning_effort_bg);
+                if !allow_tools {
+                    llama_payload["tool_choice"] = json!("none");
+                }
                 let is_strata = cloud_provider.is_none() && is_strata_url(backend_base);
                 let pin = if is_strata { super::prefix_pin::request_pin(&mut llama_payload, tools_schema) } else { None };
                 let pin_requested = llama_payload.get("strata_prefix").is_some();
@@ -230,29 +251,8 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                 {
                     obj.insert("max_tokens".to_string(), json!(mt));
                 }
-                if is_strata
-                    && let Some(cfg) = minus_agent::find_strata_config_for_model(request_model)
-                    && let Some(samp) = cfg.get("sampling").and_then(|v| v.as_object())
-                    && let Some(obj) = llama_payload.as_object_mut()
-                {
-                    for key in [
-                        "temperature",
-                        "top_p",
-                        "top_k",
-                        "min_p",
-                        "repetition_penalty",
-                        "presence_penalty",
-                        "frequency_penalty",
-                        "penalty_last_n",
-                        "seed",
-                    ] {
-                        if let Some(val) = samp.get(key) {
-                            if key == "penalty_last_n" && val.as_u64() == Some(0) {
-                                continue;
-                            }
-                            obj.insert(key.to_string(), val.clone());
-                        }
-                    }
+                if is_strata {
+                    apply_model_sampling(&mut llama_payload, request_model);
                 }
                 let req_start = std::time::Instant::now();
                 let est_total_prompt_tok = round_prompt_tok.max(1);

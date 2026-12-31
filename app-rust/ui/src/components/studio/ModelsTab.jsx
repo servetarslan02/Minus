@@ -20,7 +20,6 @@ import {
   Search,
   Server,
   Sliders,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -757,9 +756,6 @@ export default function ModelsTab({
     const pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw);
     return Math.min(98, Math.max(50, pct));
   }, [modelForm.compaction_threshold, yc?.compaction_threshold]);
-  const tier1Pct = Math.max(50, compactionPct - 7);
-  const untouchedPct = Math.max(0, tier1Pct - 1);
-  const tier3Pct = Math.min(98, compactionPct + 3);
 
   useEffect(() => {
     setEditFilesOpen(false);
@@ -1791,31 +1787,14 @@ export default function ModelsTab({
                       />
                     </SettingRow>
 
-                    <div className="px-5 py-4 space-y-2">
-                      <div className="flex items-center justify-between text-[12.5px]">
-                        <span className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                          Sohbet Hafızası Koruma Aşamaları
-                        </span>
-                        <span className="text-[11.5px] font-mono text-[var(--text-muted)]">
-                          0–{untouchedPct}% Dokunulmaz
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono">
-                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--success-soft)] text-[var(--success-text)]">
-                          0–{untouchedPct}% Tam Önbellek
-                        </div>
-                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--info-soft)] text-[var(--info-text)]">
-                          %{tier1Pct} Eski Araç Temizliği
-                        </div>
-                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--warning-soft)] text-[var(--warning-text)]">
-                          %{compactionPct} Kalıcı Özet
-                        </div>
-                        <div className="px-2.5 py-1.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger-text)]">
-                          %{tier3Pct} Acil Bariyer
-                        </div>
-                      </div>
-                    </div>
+                    <SettingRow
+                      title="Bağlam Özetleme"
+                      desc="Bağlam dolduğunda model eski mesajları kendisi özetler ve kaldığı yerden sürer. Mesajlar silinmez. Küçük bağlamlarda yanıta yer kalması için daha erken başlar."
+                    >
+                      <span className="px-2.5 py-1 rounded-lg text-[11.5px] font-mono bg-[var(--surface-2)] text-[var(--text-muted)] border border-[var(--border)]">
+                        En geç %{compactionPct}
+                      </span>
+                    </SettingRow>
                   </>
                 )}
 

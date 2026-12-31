@@ -191,13 +191,18 @@ fn running_processes() -> Vec<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::process::{Command, Stdio};
 
     fn cmd(line: &str) -> Child {
+        cmd_with_stdout(line, Stdio::null())
+    }
+
+    fn cmd_with_stdout(line: &str, stdout: Stdio) -> Child {
         Command::new("cmd")
             .args(["/C", line])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()
             .unwrap()
@@ -251,15 +256,15 @@ mod tests {
         ] {
             let job = Job::with_limits(flags).unwrap();
             // Torun, atama yapıldıktan sonra doğsun diye kısa bir bekleme.
-            let mut shell = cmd("ping -n 2 127.0.0.1 >NUL & ping -n 60 127.0.0.1 >NUL");
+            let mut shell = cmd_with_stdout("ping -n 2 127.0.0.1 >NUL & ping -n 60 127.0.0.1", Stdio::piped());
             job.assign(&shell).unwrap();
-            let first = child_of(shell.id());
-            assert!(gone(first));
+            // Süreç listesinde görünen torun henüz kurulmamış olabilir; ilk çıktısı çalıştığını gösterir.
+            let mut stdout = shell.stdout.take().unwrap();
+            stdout.read_exact(&mut [0]).unwrap();
             let grandchild = child_of(shell.id());
             drop(job);
             assert!(wait_exit(&mut shell, Duration::from_secs(3)), "kabuk her durumda kapanır");
-            std::thread::sleep(Duration::from_millis(200));
-            assert_eq!(is_running(grandchild), survives);
+            assert_eq!(gone(grandchild), !survives);
             kill_process_tree(&mut shell);
             assert!(gone(grandchild));
         }

@@ -14,15 +14,15 @@ const MAX_CACHED_SESSIONS: usize = 16;
 const MAX_SESSION_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const RULES_MAX_CHARS: usize = 8000;
 const SKILL_CATALOG_MAX_CHARS: usize = 6000;
-const HISTORY_MAX_ITEMS: i64 = 400;
 
-const TOOL_GUIDE: &str = "Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. Old tool results are dropped from context as it fills: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and update each step's status. SESSION FOLDER: every chat works in its own folder; its path is given in <session_info>. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={url: 'C:\\path\\file.ext'}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.";
+const TOOL_GUIDE: &str = "Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. When the context fills up, older messages are replaced by a summary: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and update each step's status. SESSION FOLDER: every chat works in its own folder; its path is given in <session_info>. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={url: 'C:\\path\\file.ext'}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.";
 const WEB_DISABLED_NOTE: &str = "WEB_DISABLED: web/network tools (web_search, web_fetch_content, browser_control, open_browser, parallel_fetch) are turned off by the user for this message.";
 
 /// Son turun mesajları. Veritabanındaki geçmişten farkı, görselleri ve sıkıştırılmış hâli olduğu gibi tutmasıdır;
 /// sonraki tur motordaki önbellekle birebir aynı metni gönderir.
 struct LiveSession {
     model: String,
+    effort: String,
     messages: Vec<Value>,
     last_used_ms: i64,
 }
@@ -53,7 +53,7 @@ fn approx_messages_bytes(messages: &[Value]) -> usize {
     messages.iter().map(approx_value_bytes).sum()
 }
 
-pub(super) fn snapshot_session_live_messages(sid: &str, model: &str, messages: &[Value]) {
+pub(super) fn snapshot_session_live_messages(sid: &str, model: &str, effort: &str, messages: &[Value]) {
     if sid.is_empty() || messages.is_empty() {
         return;
     }
@@ -69,7 +69,7 @@ pub(super) fn snapshot_session_live_messages(sid: &str, model: &str, messages: &
     }
     map.insert(
         sid.to_string(),
-        LiveSession { model: model.to_string(), messages: messages.to_vec(), last_used_ms: now_ms() },
+        LiveSession { model: model.to_string(), effort: effort.to_string(), messages: messages.to_vec(), last_used_ms: now_ms() },
     );
 }
 
@@ -87,6 +87,20 @@ fn live_history(sid: &str, model: &str) -> Option<Vec<Value>> {
     let entry = map.get_mut(sid).filter(|e| e.model == model)?;
     entry.last_used_ms = now_ms();
     Some(entry.messages.iter().filter(|m| m["role"] != "system").cloned().collect())
+}
+
+/// Sohbetin son turundaki düşünme düzeyi; aynı düzey motorun önbelleğindeki metni korur.
+pub(super) fn live_effort(sid: &str) -> Option<String> {
+    live_sessions().get(sid).map(|s| s.effort.clone())
+}
+
+/// Sohbetin modele gidecek geçmişi (sistem istemi hariç).
+pub(in crate::server) async fn load_history(state: &Arc<AppState>, sid: &str, model: &str) -> Vec<Value> {
+    if let Some(messages) = live_history(sid, model) {
+        return messages;
+    }
+    let (session_db, sid) = (state.paths.session_db.clone(), sid.to_string());
+    tokio::task::spawn_blocking(move || super::compaction::load_compacted_history(&session_db, &sid)).await.unwrap_or_default()
 }
 
 /// Her sohbette aynı olan sistem istemi: kurallar, AGENTS.md, beceri kataloğu ve araç kullanım bilgisi.
@@ -240,14 +254,72 @@ async fn session_info(state: &Arc<AppState>, sid: &str, history: &[Value]) -> St
     .unwrap_or_default()
 }
 
+/// Sohbetin gideceği motor ya da bulut hizmeti.
+pub(super) struct Backend {
+    pub(super) cloud_provider: Option<minus_agent::cloud::CloudProviderConfig>,
+    pub(super) use_strata: bool,
+    pub(super) base: String,
+    pub(super) request_model: String,
+}
+
+pub(super) async fn resolve_backend(state: &Arc<AppState>, active_model: &str) -> Backend {
+    let paths = state.paths.clone();
+    let model = active_model.to_string();
+    let local = Backend { cloud_provider: None, use_strata: false, base: paths.llama_base(), request_model: model.clone() };
+    tokio::task::spawn_blocking(move || {
+        if let Some(cloud) = minus_agent::cloud::get_active_cloud_provider(&paths.data_dir) {
+            return Backend { base: cloud.resolved_base_url(), request_model: cloud.resolved_model(), use_strata: false, cloud_provider: Some(cloud) };
+        }
+        let prefer_strata = model.starts_with("strata-") || model.eq_ignore_ascii_case("strata") || !port_open(paths.llama_port);
+        if prefer_strata && port_open(paths.strata_port) {
+            return Backend { cloud_provider: None, use_strata: true, base: format!("http://127.0.0.1:{}", paths.strata_port), request_model: model };
+        }
+        let sections = parse_ini_sections(&fs::read_to_string(&paths.modeller_ini).unwrap_or_default());
+        let request_model = if model != "strata" && sections.contains_key(&model) {
+            model
+        } else {
+            sections.keys().find(|k| *k != "*" && *k != "strata").cloned().unwrap_or(model)
+        };
+        Backend { cloud_provider: None, use_strata: false, base: format!("http://127.0.0.1:{}", paths.llama_port), request_model }
+    })
+    .await
+    .unwrap_or(local)
+}
+
+/// Bağlam boyutu; Strata'da ayar dosyasındaki değil, motorun gerçekten açtığı boyut.
+pub(super) async fn resolve_ctx_size(state: &Arc<AppState>, backend: &Backend, configured: u64) -> u64 {
+    if let Some(cloud) = &backend.cloud_provider {
+        return cloud.context_size.max(8192);
+    }
+    if !backend.use_strata {
+        return configured;
+    }
+    let port = state.paths.strata_port;
+    let loaded = fetch_strata_loaded_ctx(&state.http, port).await;
+    let monitored = fetch_strata_monitor_json_fresh(&state.http, port, false).await.and_then(|m| m.pointer("/context/maxTokens")?.as_u64());
+    [loaded, monitored].into_iter().flatten().filter(|&v| v > 0).min().unwrap_or(configured)
+}
+
+/// Sohbetin son bağlam uzunluğu ve ölçülen gerçek/tahmini belirteç oranı.
+pub(super) async fn load_calibration(state: &Arc<AppState>, sid: &str) -> (u64, f64) {
+    let (state, sid) = (state.clone(), sid.to_string());
+    tokio::task::spawn_blocking(move || {
+        let _guard = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let metrics = load_web_metrics(&state.paths.web_metrics_json);
+        let entry = metrics.get(&sid);
+        let context_len = entry.and_then(|v| v["context_len"].as_u64()).unwrap_or(0);
+        let ratio = entry.and_then(|v| v["token_ratio"].as_f64()).filter(|r| r.is_finite() && *r > 0.2);
+        (context_len, ratio.map_or(1.0, |r| r.clamp(0.75, 2.20)))
+    })
+    .await
+    .unwrap_or((0, 1.0))
+}
+
 pub(super) struct PreparedChat {
     pub(super) messages: Vec<Value>,
     pub(super) llm_user_text: String,
     pub(super) est_tokens: u64,
-    pub(super) use_strata: bool,
-    pub(super) backend_base: String,
-    pub(super) request_model: String,
-    pub(super) cloud_provider: Option<minus_agent::cloud::CloudProviderConfig>,
+    pub(super) backend: Backend,
 }
 
 pub(super) async fn prepare_chat_context(
@@ -259,15 +331,7 @@ pub(super) async fn prepare_chat_context(
     web_enabled: bool,
 ) -> PreparedChat {
     let system = load_system_prompt(state).await;
-    let history = match live_history(sid, active_model) {
-        Some(messages) => messages,
-        None => {
-            let (session_db, sid) = (state.paths.session_db.clone(), sid.to_string());
-            tokio::task::spawn_blocking(move || load_recent_session_messages(&session_db, &sid, HISTORY_MAX_ITEMS))
-                .await
-                .unwrap_or_default()
-        }
-    };
+    let history = load_history(state, sid, active_model).await;
     let recall = should_inject_auto_context(content, !history.is_empty());
     let mut info = session_info(state, sid, &history).await;
     if !web_enabled {
@@ -284,53 +348,8 @@ pub(super) async fn prepare_chat_context(
     }
     let est_tokens = estimate_messages_tokens(&messages) as u64;
 
-    let data_dir_b = state.paths.data_dir.clone();
-    let modeller_ini_b = state.paths.modeller_ini.clone();
-    let lp = state.paths.llama_port;
-    let sp = state.paths.strata_port;
-    let active_model_b = active_model.to_string();
-    let (cloud_provider, use_strata, backend_base, request_model) = tokio::task::spawn_blocking(move || {
-        let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&data_dir_b);
-        let prefer_strata = active_model_b.starts_with("strata-")
-            || active_model_b.eq_ignore_ascii_case("strata")
-            || !port_open(lp);
-        let use_strata = cloud_provider.is_none() && prefer_strata && port_open(sp);
-        let backend_base = if let Some(ref cp) = cloud_provider {
-            cp.resolved_base_url()
-        } else if use_strata {
-            format!("http://127.0.0.1:{sp}")
-        } else {
-            format!("http://127.0.0.1:{lp}")
-        };
-        let request_model = if let Some(ref cp) = cloud_provider {
-            cp.resolved_model()
-        } else if use_strata {
-            active_model_b
-        } else {
-            let ini_raw = fs::read_to_string(&modeller_ini_b).unwrap_or_default();
-            let sections = parse_ini_sections(&ini_raw);
-            if sections.contains_key(&active_model_b) && active_model_b != "strata" {
-                active_model_b
-            } else {
-                sections
-                    .keys()
-                    .find(|k| *k != "*" && *k != "strata")
-                    .cloned()
-                    .unwrap_or(active_model_b)
-            }
-        };
-        (cloud_provider, use_strata, backend_base, request_model)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        (
-            None,
-            false,
-            state.paths.llama_base(),
-            active_model.to_string(),
-        )
-    });
-    PreparedChat { messages, llm_user_text, est_tokens, use_strata, backend_base, request_model, cloud_provider }
+    let backend = resolve_backend(state, active_model).await;
+    PreparedChat { messages, llm_user_text, est_tokens, backend }
 }
 
 /// Aktif bir sohbetteki kısa/zamirli takip mesajlarında (`bu tasarımına kaç puan verirsin`,
@@ -404,7 +423,8 @@ mod tests {
     fn live_history_survives_until_the_model_changes() {
         let sid = "test-live-history";
         let messages = [json!({ "role": "system", "content": "eski" }), json!({ "role": "user", "content": "Session folder: `C:\\x`" })];
-        snapshot_session_live_messages(sid, "m1", &messages);
+        snapshot_session_live_messages(sid, "m1", "high", &messages);
+        assert_eq!(live_effort(sid).as_deref(), Some("high"));
         let history = live_history(sid, "m1").unwrap();
         assert_eq!(history, messages[1..], "sistem istemi her turda yeniden kurulur");
         assert!(history_mentions(&history, "Session folder: `C:\\x`"));

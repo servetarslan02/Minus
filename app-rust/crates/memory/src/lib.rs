@@ -675,6 +675,7 @@ pub fn supersede_memory(
 }
 
 
+pub mod compactions;
 pub mod context;
 pub mod graph;
 pub mod maintenance;

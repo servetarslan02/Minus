@@ -634,7 +634,7 @@ test("LIVE-MEM-5: Çift supersede engeli, global baskınlıkta workspace önceli
   assert.ok(mcpQ3.result.some((e) => e.object === "JSON-RPC-2.0"), "MCP üzerinden eklenen kenar anında görünmeli");
 });
 
-test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, session_search ve FTS5/BM25 + access_count", async () => {
+test("LIVE-MEM-6: Otomatik bulut embedding, sıkıştırma, note_search, session_search ve FTS5/BM25 + access_count", async () => {
   // 1. Yeni hafıza ekle -> FTS5/BM25 + access_count artışı + arka plan bulut embedding doğrulaması
   const uniqToken = `KuvarsMotor${Date.now()}`;
   const addRes = await (
@@ -684,7 +684,7 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
     assert.equal(targetRow.has_embedding, true, `Bulut embedding API aktifken has_embedding=true olmalı: ${JSON.stringify(targetRow)}`);
   }
 
-  // 2. Pre-compact memory flush + episodes doğrulaması + session_search
+  // 2. Sıkıştırma sonrası session_search
   const sessRes = await (
     await fetch(`${BASE_URL}/api/sessions`, {
       method: "POST",
@@ -711,20 +711,10 @@ test("LIVE-MEM-6: Otomatik bulut embedding, pre-compact episodes, note_search, s
   const compactRes = await (
     await fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(sid)}/compact`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ keep_recent: 2 }),
     })
   ).json();
   assert.equal(compactRes.ok, true, `Compact başarılı olmalı: ${JSON.stringify(compactRes)}`);
   assert.equal(compactRes.compacted, true);
-  assert.ok(Number(compactRes.episode_id) > 0, `Compact sonrası episode_id > 0 olmalı: ${JSON.stringify(compactRes)}`);
-
-  const memWithEp = await (await fetch(`${BASE_URL}/api/memory?limit=5`)).json();
-  assert.ok(
-    (memWithEp.episodes || []).some((e) => Number(e.id) === Number(compactRes.episode_id)),
-    "Compact epizotu GET /api/memory episodes listesinde görünmeli"
-  );
-
   // session_search: REST + /api/tools/call
   const ssRest = await (await fetch(`${BASE_URL}/api/sessions/search?q=${encodeURIComponent(`iğdır ${uniqToken}`)}`)).json();
   assert.equal(ssRest.ok, true);
@@ -951,7 +941,7 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
     await fetch(`${BASE_URL}/api/notes/${encodeURIComponent(cacheNote)}`, { method: "DELETE" });
   }
 
-  // 5. 5 paralel compact yarışı -> yalnızca 1 episode oluşmalı + bozuk JSON & multi_content session_search + silinen oturum düşmeli
+  // 5. 5 paralel compact yarışı -> tek kazanan + bozuk JSON & multi_content session_search + silinen oturum düşmeli
   const raceSess = await (
     await fetch(`${BASE_URL}/api/sessions`, {
       method: "POST",
@@ -975,20 +965,15 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
   }
   sdb.close();
 
-  const epBefore = ((await (await fetch(`${BASE_URL}/api/memory?limit=5`)).json()).episodes || []).length;
   const raceResults = await Promise.all(
     Array.from({ length: 5 }, () =>
       fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(rsid)}/compact`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ keep_recent: 2 }),
       }).then((r) => r.json())
     )
   );
   const compactedWins = raceResults.filter((x) => x.compacted === true).length;
   assert.equal(compactedWins, 1, `5 paralel compact yarışında tam 1 kazanan olmalı: ${JSON.stringify(raceResults)}`);
-  const epAfter = ((await (await fetch(`${BASE_URL}/api/memory?limit=5`)).json()).episodes || []).length;
-  assert.equal(epAfter - epBefore, 1, `Paralel compact yarışında yalnızca 1 yeni episode eklenmeli (önce=${epBefore}, sonra=${epAfter})`);
 
   // limit=0 tutarlı şekilde boş liste dönmeli
   const zeroSearch = await (await fetch(`${BASE_URL}/api/sessions/search?q=${encodeURIComponent(multiTok)}&limit=0`)).json();

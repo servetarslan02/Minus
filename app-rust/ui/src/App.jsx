@@ -689,7 +689,6 @@ export default function App() {
     setTheme, setSessionCtxById,
     newChat, openSession, openStudio, loadSessions, exportChatMarkdown,
     toast,
-    activeModel: status?.active?.model || "",
     effort, messages, setEffort, streaming,
   });
 

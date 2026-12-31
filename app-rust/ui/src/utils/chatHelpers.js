@@ -11,6 +11,17 @@ export function appendBlock(blocks, type, chunk) {
   return next;
 }
 
+/** Sohbette "buradan öncesi özetlendi" ayracı. Özet sürerken `pending` kalır, bitince aynı blok güncellenir. */
+export function setCompactionBlock(blocks, patch) {
+  const next = dropPendingCompaction(blocks);
+  next.push({ type: "compaction", ...patch });
+  return next;
+}
+
+export function dropPendingCompaction(blocks) {
+  return (blocks || []).filter((b) => !(b.type === "compaction" && b.pending));
+}
+
 const DANGEROUS_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 // Yardımcı: Yarım (streaming) JSON içinden üst seviye string alanlarını güvenle çıkarır

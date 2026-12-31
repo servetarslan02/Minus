@@ -493,6 +493,11 @@ pub(super) async fn api_get_session(
                 payload["messages"] = Value::Array(items);
                 payload["turn_metrics"] = turns;
                 payload["context_len"] = json!(ctx_len);
+                payload["compactions"] = minus_memory::compactions::list_compactions(&conn, &sid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| json!({ "position": c.first_kept_position, "created_at": c.created_at }))
+                    .collect();
             }
         }
     }
@@ -846,6 +851,7 @@ fn delete_session_from_db(db_path: &Path, sid: &str) -> Result<(), String> {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM session_items WHERE session_id = ?1", params![sid])?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+        minus_memory::compactions::delete_compactions(&tx, sid)?;
         tx.commit()?;
         Ok(())
     })
@@ -1042,6 +1048,13 @@ fn fork_session_in_db(
 
         let take_count = compute_fork_cutoff(&rows, up_to_index, up_to_position);
         let assistant_turns = count_ui_assistant_turns(&rows[..take_count]);
+        for compaction in minus_memory::compactions::list_compactions(&tx, clean_sid)? {
+            let summarized = rows.iter().filter(|r| r.6 < compaction.first_kept_position).count();
+            // Dalın dışında kalan mesajları da anlatan özet kopyalanmaz.
+            if summarized <= take_count {
+                minus_memory::compactions::save_compaction(&tx, new_sid, summarized as i64, &compaction.block)?;
+            }
+        }
 
         let mut copied = 0usize;
         for (pos, (itype, mjson, stxt, aname, mdl, ujson, _orig_pos)) in
@@ -1113,11 +1126,11 @@ pub(super) async fn api_fork_session(
                     let mut forked = json!({
                         "updated_at_ms": now_ms(),
                     });
-                    if let Some(cal) = src_metrics.get("calibration_ratio").and_then(|v| v.as_f64())
+                    if let Some(cal) = src_metrics.get("token_ratio").and_then(|v| v.as_f64())
                         && cal.is_finite()
                         && cal > 0.2
                     {
-                        forked["calibration_ratio"] = json!(cal);
+                        forked["token_ratio"] = json!(cal);
                     }
                     if let Some(turns) = src_metrics.get("turns").and_then(|v| v.as_array()) {
                         let sliced: Vec<Value> = turns.iter().take(assistant_turns).cloned().collect();

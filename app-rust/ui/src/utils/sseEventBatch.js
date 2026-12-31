@@ -1,4 +1,4 @@
-import { appendBlock, upsertToolBlock } from "./chatHelpers.js";
+import { appendBlock, dropPendingCompaction, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
 
 export function createApplyEventBatch({
   sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
@@ -96,6 +96,8 @@ export function createApplyEventBatch({
         nextTokenMeta = "";
       } else if (t === "engine_restarting") {
         nextTokenMeta = "Model motoru yeniden başlatılıyor…";
+      } else if (t === "context_compacting") {
+        nextTokenMeta = "Bağlam özetleniyor…";
       } else if (t === "mcp_init_started") {
         nextTokenMeta = "Araçlar yükleniyor…";
       } else if (t === "stream_stopped") {
@@ -147,6 +149,7 @@ export function createApplyEventBatch({
       } else if (t === "context_compacted") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
+        nextTokenMeta = "Bağlam özetlendi, yanıt sürüyor…";
       }
     }
     if (sawBrowserEvent) {
@@ -232,6 +235,7 @@ export function createApplyEventBatch({
           meta.startTs = turnMetaSnapshot.startTs;
         } else if (t === "stream_stopped") {
           meta = { ...meta, ...turnMetaSnapshot };
+          blocks = dropPendingCompaction(blocks);
         } else if (t === "error") {
           blocks = appendBlock(
             blocks,
@@ -251,16 +255,15 @@ export function createApplyEventBatch({
               details: Array.isArray(ev.details) ? ev.details : [],
             },
           };
+        } else if (t === "context_compacting") {
+          blocks = setCompactionBlock(blocks, { pending: true });
         } else if (t === "context_compacted") {
-          const before = Number(ev.before_tokens || 0);
-          const after = Number(ev.after_tokens || 0);
-          const note =
-            ev.reason === "overflow_retry"
-              ? `\n\n> **Bağlam taşması önlendi:** ${before.toLocaleString()} → ${after.toLocaleString()} token (otomatik yeniden deneniyor)\n\n`
-              : ev.reason === "length_exhausted_retry"
-                ? `\n\n> **Çıktı uzunluk sınırına ulaşıldı:** ${before.toLocaleString()} → ${after.toLocaleString()} token (otomatik sıkıştırılıp yeniden deneniyor)\n\n`
-                : `\n\n> **Bağlam otomatik sıkıştırıldı (Kademe ${ev.tier || 2}):** ${before.toLocaleString()} → ${after.toLocaleString()} token${ev.persisted ? " · kalıcı kaydedildi" : ""}\n\n`;
-          blocks = appendBlock(blocks, "text", note);
+          blocks = setCompactionBlock(blocks, {
+            reason: ev.reason || "auto",
+            source: ev.source || "",
+            before: Number(ev.before_tokens || 0),
+            after: Number(ev.after_tokens || 0),
+          });
         }
       }
 

@@ -201,10 +201,6 @@ use serde_json::json;
         assert!(summary.contains("read_file(") || summary.contains("write_file("), "content:null tool_calls kayboldu:\n{summary}");
         assert!(summary.contains("16-mimari.md"), "kalınan yer kayboldu:\n{summary}");
 
-        let transcript = crate::build_compaction_transcript(&msgs, 24_000);
-        assert!(transcript.contains("[İLK KULLANICI İSTEĞİ #1]"), "transkript ilk isteği başa sabitlemeli");
-        assert!(transcript.contains("16-mimari.md"), "transkript son durumu korumalı");
-        assert!(transcript.contains("read_file("), "transkript tool_calls çağrılarını içermeli");
     }
 
     #[test]
@@ -253,7 +249,7 @@ use serde_json::json;
     }
 
     #[test]
-    fn destructive_anchored_iterative_merge_and_error_offload_preservation() {
+    fn local_summary_keeps_errors_and_offloaded_paths() {
         let msgs = vec![
             json!({"role": "assistant", "content": "[Bağlam Sıkıştırma Özeti]\n\n### 1. Ana Hedef\nİLK_ÇAPA_HEDEF_55"}),
             json!({"role": "user", "content": "Şimdi release derle ve kopyala"}),
@@ -261,11 +257,6 @@ use serde_json::json;
             json!({"role": "tool", "tool_call_id": "c_err", "name": "powershell", "content": "Hata: EBUSY resource busy or locked\n[TAM ÇIKTI DOSYAYA KAYDEDİLDİ: C:\\Users\\serve\\Minus\\tmp\\out_123.txt]"}),
             json!({"role": "assistant", "content": "Minus açık olduğu için EBUSY aldık, kapatılması bekleniyor."}),
         ];
-
-        let transcript = crate::build_compaction_transcript(&msgs, 24_000);
-        assert!(transcript.contains("<mevcut_ozet>"), "önceki özet varsa Anchored Iterative Merge (<mevcut_ozet>) kullanılmalı");
-        assert!(transcript.contains("<yeni_turlar>"), "<yeni_turlar> bloğu eksik");
-        assert!(transcript.contains("İLK_ÇAPA_HEDEF_55"), "çapa hedef kayboldu");
 
         let summary = crate::build_compaction_summary(&msgs, 3500);
         assert!(summary.contains("Hatalar ve Başarısız Denemeler"), "hata bölümü eksik:\n{summary}");
@@ -354,12 +345,8 @@ use serde_json::json;
     }
 
     #[test]
-    fn dynamic_transcript_budget_and_custom_compaction_threshold() {
-        assert_eq!(crate::recommended_compaction_transcript_chars(0), 24_000);
-        assert_eq!(crate::recommended_compaction_transcript_chars(16_384), 24_000);
-        assert_eq!(crate::recommended_compaction_transcript_chars(262_144), 120_000);
-        assert!(!crate::needs_compaction_at(84, 100, 85));
-        assert!(crate::needs_compaction_at(85, 100, 85));
+    fn compaction_summary_headers_are_recognised() {
+        assert!(crate::is_compaction_summary_text(&format!("{}\nx", crate::SUMMARY_HEADER)));
         assert!(crate::is_compaction_summary_text("[OTOMATIK COMPACTION OZETI]\nx"));
         assert!(crate::is_compaction_summary_text("[ACİL BAĞLAM BARİYERİ — 3 eski mesaj]"));
     }
@@ -467,13 +454,11 @@ use serde_json::json;
         assert!(on_disk.contains("Bearer [REDACTED_TOKEN]"));
         assert!(!preview.contains(concat!("sk-", "proj-9876543210")));
 
-        let before = compaction_metrics_snapshot();
-        record_compaction_metric("tier2", 1500);
-        record_compaction_metric("overflow_retry", 500);
+        record_compaction_metric("test_reason", "test_source", 1500);
+        record_compaction_metric("test_reason", "test_source", 500);
         let after = compaction_metrics_snapshot();
-        assert_eq!(after["tier2_auto"].as_u64().unwrap(), before["tier2_auto"].as_u64().unwrap() + 1);
-        assert_eq!(after["overflow_retries"].as_u64().unwrap(), before["overflow_retries"].as_u64().unwrap() + 1);
-        assert!(after["tokens_saved"].as_u64().unwrap() >= before["tokens_saved"].as_u64().unwrap() + 2000);
+        assert_eq!((&after["test_reason"], &after["test_source"]), (&json!(2), &json!(2)));
+        assert!(after["total"].as_u64() >= Some(2) && after["tokens_saved"].as_u64() >= Some(2000));
     }
 
     #[test]
@@ -640,7 +625,15 @@ use serde_json::json;
     }
 
     #[test]
-    fn goal_persistence_extracts_constraints_and_survives_hard_clamp() {
+    fn own_user_text_drops_every_injected_section() {
+        let first = wrap_user_message("Raporu yaz", "Session folder: `C:\\x`", "- eski kayıt");
+        let second = wrap_user_message("Bir de tablo ekle", "", "- başka kayıt");
+        assert_eq!(own_user_text(&format!("{first}\n\n{second}")), "Raporu yaz\n\nBir de tablo ekle");
+        assert_eq!(own_user_text("sade metin"), "sade metin");
+    }
+
+    #[test]
+    fn goal_persistence_extracts_and_merges_constraints() {
         let prompt = "Minus içinde yeni auth katmanı kur. Eski API uçlarına dokunma! Kullanıcı verilerini asla silme. Sadece crates/app içinde çalış.";
         let mut goal = extract_goal_and_constraints(prompt);
         assert!(goal.goal_summary.contains("Minus içinde yeni auth katmanı kur"));
@@ -653,31 +646,6 @@ use serde_json::json;
         assert!(added);
         assert!(goal.goal_summary.contains("Minus içinde yeni auth katmanı kur"));
         assert!(goal.constraints.iter().any(|c| c.contains("kapatma")));
-
-        // 25 mesajlık uzun sohbeti 2048 tokena sıkıştır
-        let mut msgs: Vec<Value> = vec![json!({"role": "system", "content": "Sistem yönergesi."})];
-        for i in 0..25 {
-            msgs.push(json!({
-                "role": if i % 2 == 0 { "user" } else { "assistant" },
-                "content": format!("Tur {i}: {}", "detaylı içerik ".repeat(120))
-            }));
-        }
-        let changes = hard_clamp_context_with_goal(&mut msgs, 2048, Some(&goal));
-        assert!(changes > 0);
-        assert_eq!(msgs[0]["role"], json!("system"));
-        let lock_msg = msgs[1]["content"].as_str().expect("kilitli hedef mesajı");
-        assert!(lock_msg.starts_with(GOAL_LOCK_HEADER));
-        assert!(lock_msg.contains("Minus içinde yeni auth katmanı kur"));
-        assert!(lock_msg.contains("Eski API uçlarına dokunma"));
-        assert!(lock_msg.contains("canlı veritabanını kapatma"));
-
-        // İkinci sert sıkıştırmada bile kilitli hedef bloğu silinmemeli
-        let _ = hard_clamp_context_with_goal(&mut msgs, 1024, Some(&goal));
-        assert!(msgs.iter().any(|m| {
-            m.get("content")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.starts_with(GOAL_LOCK_HEADER) && s.contains("dokunma"))
-        }));
     }
 
     #[test]

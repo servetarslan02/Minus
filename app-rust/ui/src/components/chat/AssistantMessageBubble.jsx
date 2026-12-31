@@ -53,6 +53,22 @@ function formatToolSummaryClean(rawName, rawArgs) {
   return { label, preview };
 }
 
+function CompactionDivider({ block }) {
+  const line = <span className="h-px flex-1 bg-[var(--border)]" />;
+  const sizes = block.before > 0 && block.after > 0 ? ` · ${block.before.toLocaleString()} → ${block.after.toLocaleString()} token` : "";
+  return (
+    <div
+      className="w-full flex items-center gap-2.5 py-1.5 text-[11.5px] text-[var(--text-muted)] select-none"
+      title="Model buradan önceki mesajları özet olarak görür. Sohbet geçmişin silinmez."
+    >
+      {line}
+      <Layers className={`w-3 h-3 shrink-0 ${block.pending ? "animate-pulse text-[var(--accent-text)]" : ""}`} />
+      <span>{block.pending ? "Bağlam özetleniyor…" : `Buradan öncesi model için özetlendi${sizes}`}</span>
+      {line}
+    </div>
+  );
+}
+
 /** Sıfır GPU/framer-motion yüküyle şeffaf, sohbete gömülü açılır satır */
 function EmbeddedCollapsible({ defaultOpen = false, forceOpen = false, className = "", headerClassName = "", style, renderHeader, children }) {
   const [userOpen, setUserOpen] = React.useState(defaultOpen);
@@ -1118,6 +1134,10 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
 
                           if (b.type === "tool") {
                             return renderToolCard(b, bi);
+                          }
+
+                          if (b.type === "compaction") {
+                            return <CompactionDivider key={`${msgKey}-c-${bi}`} block={b} />;
                           }
 
                           return (

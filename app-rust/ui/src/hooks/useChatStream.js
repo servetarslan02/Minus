@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { api, getAuthHeaders } from "../api.js";
-import { appendBlock } from "../utils/chatHelpers.js";
+import { appendBlock, dropPendingCompaction } from "../utils/chatHelpers.js";
 import { readSseStream } from "../utils/sseReader.js";
 import { createApplyEventBatch } from "../utils/sseEventBatch.js";
 import { BUILTIN_SLASH_COMMANDS } from "../utils/appConstants.js";
@@ -228,7 +228,7 @@ export function useChatStream({
             };
             // Yarım kalan tool varsa işaretle
             if (last.blocks) {
-              last.blocks = last.blocks.map((b) =>
+              last.blocks = dropPendingCompaction(last.blocks).map((b) =>
                 b.type === "tool" && b.partial ? { ...b, partial: false } : b
               );
             }

@@ -162,7 +162,7 @@ test("A2Z-B: Oturumlar, 20 paralel SQLite yazma fırtınası, 10 KB başlık ve 
   });
   assert.equal(ren.status, 200);
 
-  // Oku, yıldızla, forkla, truncate, checkpoint, sandbox, compact-preview
+  // Oku, yıldızla, forkla, truncate, checkpoint, sandbox, compact
   const [getR, starR, forkR, truncR, cpR, sbR, cmpR] = await Promise.all([
     fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(targetId)}`),
     fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(targetId)}/star`, {
@@ -182,10 +182,8 @@ test("A2Z-B: Oturumlar, 20 paralel SQLite yazma fırtınası, 10 KB başlık ve 
     }),
     fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(targetId)}/checkpoint`),
     fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(targetId)}/sandbox`),
-    fetch(`${BASE_URL}/api/sessions/compact-preview`, {
+    fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(targetId)}/compact`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: targetId }),
     }),
   ]);
   for (const [label, r] of [
@@ -195,7 +193,7 @@ test("A2Z-B: Oturumlar, 20 paralel SQLite yazma fırtınası, 10 KB başlık ve 
     ["truncate", truncR],
     ["checkpoint", cpR],
     ["sandbox", sbR],
-    ["compact-preview", cmpR],
+    ["compact", cmpR],
   ]) {
     assert.ok(r.status < 500, `Session ${label} 500 dönmemeli: ${r.status}`);
   }

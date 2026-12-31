@@ -17,16 +17,16 @@ use futures_util::StreamExt;
 use minus_agent::{
     adopt_strata_model_profile, apply_strata_update, check_strata_updates,
     get_strata_update_progress,
-    clear_old_tool_results, delete_strata_profile,
+    delete_strata_profile,
     estimate_messages_tokens, estimate_tokens,
     find_strata_config_for_folder, find_strata_config_for_model,
-    find_strata_runtime, generate_summary_via_llm_with_budget,
+    find_strata_runtime,
     get_active_strata_info, get_io_guard_status, get_strata_api_key,
-    heal_tool_arguments, build_compaction_summary,
+    hard_clamp_context, heal_tool_arguments,
     is_compaction_summary_text, is_context_overflow_error, is_read_only_tool,
     is_strata_managed_by_minus, is_strata_url,
-    list_strata_native_configs, load_instruction_files, needs_compaction_at,
-    pipe_job_response, recommended_compaction_transcript_chars,
+    list_strata_native_configs, load_instruction_files,
+    pipe_job_response,
     rollback_strata_engine,
     scan_strata_model_path, send_llama_chat_stream, start_llama_server,
     start_strata_server, stop_llama_server, stop_strata_server, trim_head_tail,
@@ -55,7 +55,7 @@ use minus_memory::{
     clean_old_images, delete_memory, delete_note, delete_skill,
     list_memories_scoped, list_notes, list_skills,
     load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
-    record_memory_episode, resolve_skill_mentions, save_global_summary, save_note, save_skill,
+    resolve_skill_mentions, save_global_summary, save_note, save_skill,
     save_web_metrics, search_notes, search_sessions_history, supersede_memory, touch_memory_access,
     upsert_memory_edge, with_db_write,
 };
@@ -203,8 +203,8 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             lm.output_tokens,
             active_streams,
             decode_tps,
-            compact_stats.get("total_compactions").and_then(|v| v.as_u64()).unwrap_or(0),
-            compact_stats.get("total_saved_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            compact_stats.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
+            compact_stats.get("tokens_saved").and_then(|v| v.as_u64()).unwrap_or(0),
         );
         if let Some(v) = cpu_s.as_ref().and_then(|c| c.get("util_pct")).and_then(|v| v.as_f64()) {
             body.push_str(&format!(
@@ -303,9 +303,6 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     }))
     .into_response()
 }
-
-#[cfg(test)]
-use minus_agent::generate_summary_via_llm_with_auth;
 
 #[cfg(test)]
 mod tests;

@@ -9,7 +9,6 @@ export default function SystemHistorySubTab({
   histMsg,
   cacheStats,
   scanRetention,
-  previewCompact,
   loadFileHist,
   runAutoClean,
   backupAll,
@@ -34,9 +33,6 @@ export default function SystemHistorySubTab({
         <div className="flex flex-wrap items-center gap-1.5">
           <Button size="xs" variant="secondary" onClick={scanRetention} className="!h-8 !rounded-xl">
             Eski Oturumları Tara (15g+)
-          </Button>
-          <Button size="xs" variant="secondary" onClick={previewCompact} className="!h-8 !rounded-xl">
-            Sıkıştırma Önizleme
           </Button>
           <Button size="xs" variant="secondary" onClick={loadFileHist} className="!h-8 !rounded-xl">
             <RotateCcw className="w-3.5 h-3.5" /> Yenile

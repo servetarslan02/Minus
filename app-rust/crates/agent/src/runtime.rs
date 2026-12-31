@@ -232,13 +232,10 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn estimate_tokens_and_compaction_threshold() {
+    fn estimate_tokens_counts_ascii_and_empty() {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
-        assert!(!needs_compaction(94, 100));
-        assert!(needs_compaction(95, 100));
-        assert!(!needs_compaction(10, 0));
     }
 
     #[test]
@@ -447,56 +444,6 @@ mod tests {
             std::str::from_utf8(&body).unwrap(),
             "data: first\n\ndata: second\n\n"
         );
-    }
-
-    #[tokio::test]
-    async fn generate_summary_via_llm_uses_http_and_falls_back_on_http_500() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            for req_idx in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let resp = if req_idx == 0 {
-                    let body = r#"{"choices":[{"message":{"content":"LLM özeti başarılı."}}]}"#;
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                } else {
-                    let body = r#"{"error":"boom"}"#;
-                    format!(
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                };
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let http = reqwest::Client::new();
-        let msgs = vec![json!({"role": "user", "content": "Rust agent test mesajı."})];
-        // Sonda `/` ile bile çift slash olmadan çalışmalı
-        let base = format!("http://{addr}/");
-
-        let (summary_ok, src_ok) =
-            generate_summary_via_llm(&http, &base, Some("qwen4"), &msgs, 200).await;
-        assert_eq!(src_ok, "llm");
-        assert_eq!(summary_ok, "LLM özeti başarılı.");
-
-        let (summary_fb, src_fb) =
-            generate_summary_via_llm(&http, &base, None, &msgs, 200).await;
-        assert_eq!(src_fb, "local_fallback");
-        assert!(summary_fb.contains("[OTOMATIK OZET]"));
-
-        server.await.unwrap();
     }
 
     #[test]

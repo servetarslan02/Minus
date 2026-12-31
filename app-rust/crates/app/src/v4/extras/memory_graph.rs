@@ -311,23 +311,6 @@ pub fn spawn_memory_embedding_for_id(
 
 /// Sohbet turu sonrası sıfır gecikmeli, PII-redaksiyonlu bulut API hafıza ve bilgi grafı çıkarımı.
 /// (4 Gemini API anahtarı rotasyonu -> Cloudflare Workers AI failover; yerel VRAM = 0!)
-pub fn spawn_background_memory_extraction(
-    http: reqwest::Client,
-    data_dir: PathBuf,
-    memory_db: PathBuf,
-    user_text: String,
-    assistant_text: String,
-) {
-    spawn_background_memory_extraction_scoped(
-        http,
-        data_dir,
-        memory_db,
-        user_text,
-        assistant_text,
-        String::new(),
-    );
-}
-
 pub fn spawn_background_memory_extraction_scoped(
     http: reqwest::Client,
     data_dir: PathBuf,

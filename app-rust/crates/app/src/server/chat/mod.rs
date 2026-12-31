@@ -1,12 +1,14 @@
 use super::*;
 
-mod context_prep;
+pub(super) mod compaction;
+pub(super) mod context_prep;
 pub(super) mod prefix_pin;
 mod stream_round;
 pub(super) mod tool_runner;
 
 pub(super) use context_prep::{clear_all_session_prefix_caches, invalidate_session_prefix_cache};
-use context_prep::{prepare_chat_context, snapshot_session_live_messages};
+use compaction::CompactionInput;
+use context_prep::{load_calibration, prepare_chat_context, resolve_ctx_size, snapshot_session_live_messages};
 use stream_round::{RoundRequest, TurnProgress, run_stream_round};
 use tool_runner::run_round_tools;
 
@@ -367,36 +369,15 @@ pub(super) async fn api_send_message(
         let mut messages = prep.messages;
         let llm_user_text_bg = prep.llm_user_text;
         let est_tokens = prep.est_tokens;
-        let use_strata = prep.use_strata;
-        let backend_base = prep.backend_base;
-        let request_model = prep.request_model;
-        let cloud_provider = prep.cloud_provider;
-        // Canlı Strata /v1/models (`meta.n_ctx`) veya monitor context.maxTokens değeri bulut dışında statik YAML limitine tercih edilir.
-        let ctx_size = if let Some(ref cp) = cloud_provider {
-            cp.context_size.max(8192)
-        } else if use_strata {
-            let model_ctx = fetch_strata_loaded_ctx(&state_bg.http, state_bg.paths.strata_port)
-                .await
-                .unwrap_or(0);
-            let mon_ctx = fetch_strata_monitor_json_fresh(&state_bg.http, state_bg.paths.strata_port, false)
-                .await
-                .and_then(|m| m.pointer("/context/maxTokens").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-            let best = if mon_ctx > 0 && model_ctx > 0 {
-                mon_ctx.min(model_ctx)
-            } else if mon_ctx > 0 {
-                mon_ctx
-            } else {
-                model_ctx
-            };
-            if best > 0 { best } else { ctx_size }
-        } else {
-            ctx_size
-        };
+        let backend = prep.backend;
+        let use_strata = backend.use_strata;
+        let backend_base = backend.base.clone();
+        let request_model = backend.request_model.clone();
+        let cloud_provider = backend.cloud_provider.clone();
+        let ctx_size = resolve_ctx_size(&state_bg, &backend, ctx_size).await;
         let compaction_pct = read_compaction_threshold_from_yaml(&state_bg.paths.qwen_yaml, &active_model);
         let max_tokens_cfg = read_max_tokens_from_yaml(&state_bg.paths.qwen_yaml, &active_model);
-        let tier1_pct = compaction_pct.saturating_sub(7).max(50);
-        let tier3_pct = compaction_pct.saturating_add(3).min(98);
+        let compaction_trigger = compaction::trigger_tokens(ctx_size, compaction_pct);
         let tools_schema = builtin_agent_tools_schema();
         let tools_tok: u64 = if tools_schema.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
             estimate_tokens(&tools_schema.to_string()) as u64
@@ -418,8 +399,6 @@ pub(super) async fn api_send_message(
             "estimated_tokens": est_total_initial,
             "ctx_size": ctx_size,
             "max_tokens": max_tokens_cfg,
-            "compaction_threshold_pct": compaction_pct,
-            "needs_compaction": needs_compaction_at(est_total_initial, ctx_size, compaction_pct),
             "tools_enabled": true,
             "web_enabled": web_enabled_bg
         });
@@ -477,28 +456,10 @@ pub(super) async fn api_send_message(
         let mut completed_rounds: u32 = 0;
         let mut consecutive_overflow_retries: u8 = 0;
         let mut text_loop_nudges: u8 = 0;
-        // (summary, db_tool_history_len_at_compact): tur sonunda yalnızca özetlenen eski aralığı silmek için.
-        let mut pending_db_compaction: Option<(String, usize)> = None;
+        // Motor bağlamın taştığını bildirdiyse sonraki tur, doluluğa bakmadan sıkıştırmayla başlar.
+        let mut force_compact: Option<&'static str> = None;
         let mut last_persisted_ctx: u64 = est_tokens;
-        let (mut prev_cached_ctx, mut calibration_ratio): (u64, f64) = {
-            let st_m = state_bg.clone();
-            let sid_m = sid_bg.clone();
-            tokio::task::spawn_blocking(move || {
-                let _g = st_m.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let m = load_web_metrics(&st_m.paths.web_metrics_json);
-                let entry = m.get(&sid_m);
-                let prev_ctx = entry.and_then(|v| v.get("context_len")).and_then(|v| v.as_u64()).unwrap_or(0);
-                let cal = entry
-                    .and_then(|v| v.get("calibration_ratio"))
-                    .and_then(|v| v.as_f64())
-                    .filter(|r| r.is_finite() && *r > 0.2)
-                    .map(|r| r.clamp(0.75, 2.20))
-                    .unwrap_or(1.0);
-                (prev_ctx, cal)
-            })
-            .await
-            .unwrap_or((0, 1.0))
-        };
+        let (mut prev_cached_ctx, mut calibration_ratio) = load_calibration(&state_bg, &sid_bg).await;
         let mut had_stream_error = false;
         let mut last_stream_error: Option<String> = None;
         let mut last_real_prompt_tok: u64 = 0;
@@ -523,7 +484,7 @@ pub(super) async fn api_send_message(
                             let st_p = state_bg.clone();
                             let sid_p = sid_bg.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                persist_session_context_len(&st_p, &sid_p, last_persisted_ctx);
+                                persist_session_context_len(&st_p, &sid_p, last_persisted_ctx, None);
                             })
                             .await;
                             push(Bytes::from_static(
@@ -545,8 +506,6 @@ pub(super) async fn api_send_message(
             }
         }
 
-        const TIER1_COOLDOWN_ROUNDS: usize = 6;
-        let mut tier1_last_cleared_round: Option<usize> = None;
         let max_agent_rounds = read_max_iterations_from_yaml(&state_bg.paths.qwen_yaml);
         // Doluysa araçlar kapatılır ve model bu gerekçeyle son özetini yazar.
         let mut forced_finish: Option<String> = None;
@@ -559,7 +518,7 @@ pub(super) async fn api_send_message(
                 let st_p = state_bg.clone();
                 let sid_p = sid_bg.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    persist_session_context_len(&st_p, &sid_p, last_persisted_ctx);
+                    persist_session_context_len(&st_p, &sid_p, last_persisted_ctx, None);
                 })
                 .await;
                 push(Bytes::from_static(
@@ -580,175 +539,60 @@ pub(super) async fn api_send_message(
                 let delta_cal = ((delta_raw as f64) * calibration_ratio).round().max(0.0) as u64;
                 round_prompt_tok = round_prompt_tok.max(last_real_prompt_tok.saturating_add(delta_cal));
             }
-            // Kademe 1 (KV-Cache Dostu — tier1_pct..compaction_pct): Yalnızca Kademe 2 eşiğinin altındayken eski büyük araç
-            // çıktılarını mezar taşına indirge; ≥ compaction_pct ise önce Kademe 2 LLM özetleyici gerçek araç çıktılarını görsün.
-            // Soğuma süresi (TIER1_COOLDOWN_ROUNDS) sayesinde her araç turunda ortadaki mesajları değiştirip KV-cache önekini bozmaz.
-            if ctx_size > 0
-                && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(tier1_pct)
-                && round_prompt_tok.saturating_mul(100) < ctx_size.saturating_mul(compaction_pct)
-                && tier1_last_cleared_round
-                    .is_none_or(|last| round.saturating_sub(last) >= TIER1_COOLDOWN_ROUNDS)
-            {
-                // Kaba toplu temizlik (son 6 tur korunur) ile eşik altına inerek sonraki turlarda KV-cache önekini koru.
-                if clear_old_tool_results(&mut messages, 12, 1200) > 0 {
-                    tier1_last_cleared_round = Some(round);
-                    let before_t1 = round_prompt_tok;
-                    last_real_prompt_tok = 0;
-                    last_raw_est_with_tools = 0;
-                    progress.reset_seen();
-                    rep_guard.reset_calls();
-                    let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
-                    round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
-                    minus_agent::context::record_compaction_metric(
-                        "tier1",
-                        before_t1.saturating_sub(round_prompt_tok),
-                    );
-                }
-            }
-            // Kademe 2 (≥ compaction_pct): Kalıcı otomatik LLM compaction (az mesajda %82'ye acil budama)
-            if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(compaction_pct) {
+            let compact_reason = force_compact.take().or((ctx_size > 0 && round_prompt_tok >= compaction_trigger).then_some("auto"));
+            if let Some(reason) = compact_reason {
+                let forced = reason != "auto";
+                let window = if ctx_size > 0 { ctx_size } else { round_prompt_tok.max(8192) };
                 let before_tok = round_prompt_tok;
-                let start_idx = usize::from(
-                    messages
-                        .first()
-                        .and_then(|m| m.get("role"))
-                        .and_then(|v| v.as_str())
-                        == Some("system"),
-                );
-                if let Some(split_at) = find_safe_auto_compact_split(&messages, 6) {
-                    let old_slice = messages[start_idx..split_at].to_vec();
-                    let cloud_key = cloud_provider.as_ref().map(|c| c.api_key.as_str());
-                    let transcript_budget = recommended_compaction_transcript_chars(ctx_size);
-                    let (summary, summary_src) = generate_summary_via_llm_with_budget(
-                        &state_bg.http,
-                        &backend_base,
-                        cloud_key,
-                        Some(&request_model),
-                        &old_slice,
-                        6000,
-                        transcript_budget,
-                    )
-                    .await;
-                    let summary = if let Some(ref g) = session_goal {
-                        let lock_blk = minus_agent::context::format_goal_lock_block(g);
-                        if !lock_blk.is_empty() && !summary.contains(minus_agent::context::GOAL_LOCK_HEADER) {
-                            format!("{lock_blk}\n\n{summary}")
-                        } else {
-                            summary
-                        }
-                    } else {
-                        summary
+                let (mut source, mut persisted) = (None, false);
+                if let Some(split) = compaction::auto_split(&messages, calibration_ratio, window) {
+                    let event = json!({ "type": "context_compacting", "before_tokens": before_tok });
+                    push(Bytes::from(format!("data: {event}\n\n")));
+                    let input = CompactionInput {
+                        state: &state_bg,
+                        backend: &backend,
+                        tools: &tools_schema,
+                        effort: &effective_effort,
+                        ctx_size: window,
+                        calibration: calibration_ratio,
+                        sid: &sid_bg,
+                        job: Some(&*job_bg),
                     };
-                    let summary_block = format!("[OTOMATIK COMPACTION OZETI]\n{summary}");
-                    messages = rebuild_messages_with_compaction_summary(
-                        &messages,
-                        start_idx,
-                        split_at,
-                        &summary_block,
-                    );
-                    // Bellek/DB sınır kaymasını önlemek için: tur içi araç/kullanıcı geçmişi henüz DB'ye yazılmadıysa
-                    // kalıcı DB sıkıştırmasını tur sonuna (`save_direct_turn_to_session_db_with_llm_user` sonrasına) ertele.
-                    let persisted = if round == 0 && db_tool_history.is_empty() {
-                        let st_c = state_bg.clone();
-                        let sid_c = sid_bg.clone();
-                        let ag_c = agent_name.clone();
-                        let mod_c = active_model.clone();
-                        let sum_c = summary.clone();
-                        tokio::task::spawn_blocking(move || {
-                            persist_compacted_summary_with_state(
-                                &st_c,
-                                &sid_c,
-                                &ag_c,
-                                &mod_c,
-                                6,
-                                &sum_c,
-                                false,
-                            )
-                            .map(|n| n > 0)
-                            .unwrap_or(false)
-                        })
-                        .await
-                        .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if !persisted {
-                        pending_db_compaction = Some((summary.clone(), db_tool_history.len()));
-                    }
-                    tier1_last_cleared_round = None;
-                    turn_telem.prompt_tokens = 0;
-                    last_real_prompt_tok = 0;
-                    last_raw_est_with_tools = 0;
-                    progress.reset_seen();
-                    rep_guard.reset_calls();
-                    let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
-                    round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
-                    minus_agent::context::record_compaction_metric(
-                        "tier2",
-                        before_tok.saturating_sub(round_prompt_tok),
-                    );
-                    let ev_c = json!({
-                        "type": "context_compacted",
-                        "tier": 2,
-                        "source": summary_src,
-                        "before_tokens": before_tok,
-                        "after_tokens": round_prompt_tok,
-                        "persisted": persisted,
-                        "goal_preserved": session_goal.is_some()
-                    });
-                    push(Bytes::from(format!("data: {ev_c}\n\n")));
-                } else {
-                    let target_82 = ctx_size.saturating_mul(82) / 100;
-                    let target_raw = ((target_82 as f64) / calibration_ratio.max(0.75)).round().max(0.0) as u64;
-                    let target_msgs = target_raw.saturating_sub(tools_tok).max(2048);
-                    if minus_agent::context::hard_clamp_context_with_goal(&mut messages, target_msgs, session_goal.as_ref()) > 0 {
-                        tier1_last_cleared_round = None;
-                        turn_telem.prompt_tokens = 0;
-                        last_real_prompt_tok = 0;
-                        last_raw_est_with_tools = 0;
-                        progress.reset_seen();
-                        rep_guard.reset_calls();
-                        let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
-                        round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
-                        let ev_c = json!({
-                            "type": "context_compacted",
-                            "tier": 2,
-                            "before_tokens": before_tok,
-                            "after_tokens": round_prompt_tok,
-                            "persisted": false,
-                            "goal_preserved": session_goal.is_some()
-                        });
-                        push(Bytes::from(format!("data: {ev_c}\n\n")));
+                    // Özet yalnızca kullanıcı durdurunca boş döner; tur, geçmişe dokunmadan döngü başında kapanır.
+                    let Some(done) = input.run(&messages, split).await else { continue };
+                    persisted = compaction::persist(&state_bg, &sid_bg, messages[done.split..].to_vec(), done.block).await;
+                    messages = done.messages;
+                    source = Some(done.source);
+                    round_prompt_tok = compaction::prompt_tokens(&messages, tools_tok, calibration_ratio);
+                }
+                // Özet yetmediyse ya da özetlenecek eski mesaj yoksa en büyük parçalar kesilir.
+                let (limit_pct, target_pct) = if forced { (70, 70) } else { (95, 80) };
+                if round_prompt_tok.saturating_mul(100) >= window.saturating_mul(limit_pct) {
+                    let target = ((window * target_pct / 100) as f64 / calibration_ratio) as u64;
+                    if hard_clamp_context(&mut messages, target.saturating_sub(tools_tok).max(2048)) > 0 {
+                        source = source.or(Some("clamp"));
+                        round_prompt_tok = compaction::prompt_tokens(&messages, tools_tok, calibration_ratio);
                     }
                 }
-            }
-            // Kademe 3: Acil Taşma Bariyeri (bağlam hâlâ ≥ tier3_pct ise deterministik tavan → %85)
-            if ctx_size > 0 && round_prompt_tok.saturating_mul(100) >= ctx_size.saturating_mul(tier3_pct) {
-                let before_tok = round_prompt_tok;
-                let target_85 = ctx_size.saturating_mul(85) / 100;
-                let target_raw = ((target_85 as f64) / calibration_ratio.max(0.75)).round().max(0.0) as u64;
-                let target_msgs = target_raw.saturating_sub(tools_tok).max(2048);
-                if minus_agent::context::hard_clamp_context_with_goal(&mut messages, target_msgs, session_goal.as_ref()) > 0 {
+                if let Some(source) = source {
                     turn_telem.prompt_tokens = 0;
+                    turn_telem.completion_tokens = 0;
                     last_real_prompt_tok = 0;
                     last_raw_est_with_tools = 0;
+                    last_persisted_ctx = round_prompt_tok;
+                    // Özetlenen sonuçlar artık görünmüyor; aynı dosyayı yeniden okumak tekrar sayılmaz.
                     progress.reset_seen();
                     rep_guard.reset_calls();
-                    let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
-                    round_prompt_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
-                    minus_agent::context::record_compaction_metric(
-                        "tier3",
-                        before_tok.saturating_sub(round_prompt_tok),
-                    );
-                    let ev_c = json!({
+                    minus_agent::context::record_compaction_metric(reason, source, before_tok.saturating_sub(round_prompt_tok));
+                    let event = json!({
                         "type": "context_compacted",
-                        "tier": 3,
+                        "source": source,
+                        "reason": reason,
                         "before_tokens": before_tok,
                         "after_tokens": round_prompt_tok,
-                        "persisted": false,
-                        "goal_preserved": session_goal.is_some()
+                        "persisted": persisted
                     });
-                    push(Bytes::from(format!("data: {ev_c}\n\n")));
+                    push(Bytes::from(format!("data: {event}\n\n")));
                 }
             }
             let round_raw_before_call = estimate_messages_tokens(&messages).saturating_add(tools_tok).max(1);
@@ -785,6 +629,7 @@ pub(super) async fn api_send_message(
                     cloud_provider: cloud_provider.as_ref(),
                     messages: &messages,
                     tools_schema: &tools_schema,
+                    allow_tools: true,
                     reasoning_effort_bg: &effective_effort,
                     max_tokens: max_tokens_cfg,
                     round,
@@ -836,73 +681,10 @@ pub(super) async fn api_send_message(
                 consecutive_overflow_retries = consecutive_overflow_retries.saturating_add(1);
                 // Gerçek token yoğunluğu tahminden yüksek olduğu için kalibrasyon katsayısını güvenlik payıyla büyüt.
                 calibration_ratio = (calibration_ratio * 1.25).clamp(1.15, 2.20);
-                let before_tok = round_prompt_tok.max(turn_telem.prompt_tokens);
-                let target_70 = if ctx_size > 0 {
-                    let raw_70 = ((ctx_size.saturating_mul(70) / 100) as f64 / calibration_ratio.max(0.75)).round().max(0.0) as u64;
-                    raw_70.saturating_sub(tools_tok)
-                } else {
-                    round_raw_before_call.saturating_sub(tools_tok).saturating_mul(65) / 100
-                };
-                let start_idx = usize::from(
-                    messages
-                        .first()
-                        .and_then(|m| m.get("role"))
-                        .and_then(|v| v.as_str())
-                        == Some("system"),
-                );
-                if let Some(split_at) = find_safe_auto_compact_split(&messages, 6) {
-                    let old_slice = messages[start_idx..split_at].to_vec();
-                    let raw_summary = build_compaction_summary(&old_slice, 4200);
-                    let summary = if let Some(ref g) = session_goal {
-                        let lock_blk = minus_agent::context::format_goal_lock_block(g);
-                        if !lock_blk.is_empty() && !raw_summary.contains(minus_agent::context::GOAL_LOCK_HEADER) {
-                            format!("{lock_blk}\n\n{raw_summary}")
-                        } else {
-                            raw_summary
-                        }
-                    } else {
-                        raw_summary
-                    };
-                    let summary_block = format!("[OTOMATIK COMPACTION OZETI]\n{summary}");
-                    messages = rebuild_messages_with_compaction_summary(
-                        &messages,
-                        start_idx,
-                        split_at,
-                        &summary_block,
-                    );
-                    pending_db_compaction = Some((summary, db_tool_history.len()));
-                }
-                let _ = minus_agent::context::hard_clamp_context_with_goal(
-                    &mut messages,
-                    target_70.max(2048),
-                    session_goal.as_ref(),
-                );
-                turn_telem.prompt_tokens = 0;
-                turn_telem.completion_tokens = 0;
                 if length_truncated_empty {
                     total_gen_tok = 0;
                 }
-                last_real_prompt_tok = 0;
-                last_raw_est_with_tools = 0;
-                progress.reset_seen();
-                rep_guard.reset_calls();
-                let after_raw = estimate_messages_tokens(&messages).saturating_add(tools_tok);
-                let after_tok = ((after_raw as f64) * calibration_ratio).round().max(1.0) as u64;
-                minus_agent::context::record_compaction_metric(
-                    "overflow_retry",
-                    before_tok.saturating_sub(after_tok),
-                );
-                let ev_c = json!({
-                    "type": "context_compacted",
-                    "tier": 3,
-                    "source": "local_fallback",
-                    "reason": if outcome.context_overflow { "overflow_retry" } else { "length_exhausted_retry" },
-                    "before_tokens": before_tok,
-                    "after_tokens": after_tok,
-                    "persisted": false,
-                    "goal_preserved": session_goal.is_some()
-                });
-                push(Bytes::from(format!("data: {ev_c}\n\n")));
+                force_compact = Some(if outcome.context_overflow { "overflow_retry" } else { "length_exhausted_retry" });
                 continue;
             }
             // Başarılı round tamamlandı; sonraki araç turlarında taşma olursa kurtarma yeniden çalışabilsin.
@@ -929,7 +711,7 @@ pub(super) async fn api_send_message(
                 let state_m = state_bg.clone();
                 let sid_m = sid_bg.clone();
                 tokio::task::spawn_blocking(move || {
-                    persist_session_context_len(&state_m, &sid_m, round_live_ctx);
+                    persist_session_context_len(&state_m, &sid_m, round_live_ctx, Some(calibration_ratio));
                 });
             }
             if outcome.should_break {
@@ -1117,8 +899,7 @@ pub(super) async fn api_send_message(
                 "[SİSTEM]: {finish_reason}. Yeni araç çağırmadan şu ana kadar yaptıklarını, bulgularını ve kaldıysa kalan adımları kullanıcıya net biçimde özetle."
             );
             append_user_message_merged(&mut messages, &wrap_prompt);
-            let empty_tools = json!([]);
-            let wrap_est = estimate_messages_tokens(&messages);
+            let wrap_est = compaction::prompt_tokens(&messages, tools_tok, calibration_ratio);
             let wrap_outcome = run_stream_round(
                 RoundRequest {
                     state_bg: &state_bg,
@@ -1127,7 +908,8 @@ pub(super) async fn api_send_message(
                     request_model: &request_model,
                     cloud_provider: cloud_provider.as_ref(),
                     messages: &messages,
-                    tools_schema: &empty_tools,
+                    tools_schema: &tools_schema,
+                    allow_tools: false,
                     reasoning_effort_bg: &effective_effort,
                     max_tokens: max_tokens_cfg,
                     round: max_agent_rounds,
@@ -1242,7 +1024,7 @@ pub(super) async fn api_send_message(
         let st_end = state_bg.clone();
         let sid_end = sid_bg.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            persist_session_context_len(&st_end, &sid_end, final_ctx_len);
+            persist_session_context_len(&st_end, &sid_end, final_ctx_len, None);
         })
         .await;
         if strata_write_tps > 0.0 {
@@ -1355,18 +1137,8 @@ pub(super) async fn api_send_message(
             let map = state_bg.active_streams.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&sid_bg).is_none_or(|cur| Arc::ptr_eq(cur, &job_bg))
         };
-        if had_stream_error
-            && turn_is_current {
-                invalidate_session_prefix_cache(&sid_bg);
-            }
+        let mut live_history_saved = false;
         if !deleted_mid_stream && (!full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty()) {
-            let deferred_keep_recent = pending_db_compaction.as_ref().map(|(_, hist_at_compact)| {
-                let added_after_compact = db_tool_history
-                    .len()
-                    .saturating_sub(*hist_at_compact)
-                    .saturating_add(usize::from(!assistant_to_save.is_empty()));
-                6usize.saturating_add(added_after_compact).min(100)
-            });
             let db_path = state_bg.paths.session_db.clone();
             let sid_save = sid_bg.clone();
             let agent_save = agent_name.clone();
@@ -1376,9 +1148,6 @@ pub(super) async fn api_send_message(
             let tools_save = db_tool_history.clone();
             let reasoning_save = full_reasoning.clone();
             let asst_save = assistant_to_save.clone();
-            let deferred_save = pending_db_compaction.as_ref().map(|(s, _)| s.clone());
-            let keep_recent_save = deferred_keep_recent.unwrap_or(6);
-            let state_save = state_bg.clone();
             let save_ok = tokio::task::spawn_blocking(move || {
                 if user_msg_persisted_in_db {
                     let _ = finalize_turn_assistant_message(
@@ -1406,22 +1175,12 @@ pub(super) async fn api_send_message(
                         actual_out as i64,
                     );
                 }
-                if let Some(ref deferred_summary) = deferred_save {
-                    let _ = persist_compacted_summary_with_state(
-                        &state_save,
-                        &sid_save,
-                        &agent_save,
-                        &model_save,
-                        keep_recent_save,
-                        deferred_summary,
-                        false,
-                    );
-                }
             })
             .await
             .is_ok();
             if save_ok && !had_stream_error && turn_is_current {
-                snapshot_session_live_messages(&sid_bg, &active_model, &messages);
+                snapshot_session_live_messages(&sid_bg, &active_model, &effective_effort, &messages);
+                live_history_saved = true;
             }
             if !was_cancelled {
                 crate::v4::extras::spawn_background_memory_extraction_scoped(
@@ -1433,28 +1192,10 @@ pub(super) async fn api_send_message(
                     state_bg.paths.root.to_string_lossy().to_string(),
                 );
             }
-        } else if !deleted_mid_stream
-            && let Some((ref deferred_summary, _)) = pending_db_compaction
-        {
-            // Overflow/retry sonrası yanıt üretilemese bile sıkıştırmayı DB'ye kalıcı işle
-            // ki sonraki tur aynı taşan geçmişle tekrar başarısız olmasın.
-            let state_save = state_bg.clone();
-            let sid_save = sid_bg.clone();
-            let agent_save = agent_name.clone();
-            let model_save = active_model.clone();
-            let sum_save = deferred_summary.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = persist_compacted_summary_with_state(
-                    &state_save,
-                    &sid_save,
-                    &agent_save,
-                    &model_save,
-                    6,
-                    &sum_save,
-                    true,
-                );
-            })
-            .await;
+        }
+        // Yanıt başlamadan durdurulan ya da hatayla biten turun istemi yalnızca veritabanındadır.
+        if turn_is_current && !live_history_saved {
+            invalidate_session_prefix_cache(&sid_bg);
         }
         let stat_rec = TurnStatRecord {
             session_id: sid_bg.clone(),
@@ -1573,46 +1314,6 @@ pub(super) async fn api_send_message(
     pipe_job_response(job)
 }
 
-/// Kademe 2 / overflow_retry sonrası özet bloğunu `messages` dizisinin başına güvenli biçimde yerleştirir:
-/// - `start_idx == 1` ise `system` mesajını korur; `0` ise sistem mesajı olmadan başlar.
-/// - `tail[0]` `user` ise (string veya multimodal array) ayrı bir `user` mesajı eklemeden birleştirir (ardışık `user/user` HTTP 400 önlenir).
-fn rebuild_messages_with_compaction_summary(
-    messages: &[Value],
-    start_idx: usize,
-    split_at: usize,
-    summary_block: &str,
-) -> Vec<Value> {
-    let mut compacted = Vec::with_capacity(messages.len().saturating_sub(split_at) + 2);
-    if start_idx == 1
-        && let Some(sys) = messages.first()
-    {
-        compacted.push(sys.clone());
-    }
-    let mut tail = messages[split_at..].to_vec();
-    if tail
-        .first()
-        .and_then(|m| m.get("role"))
-        .and_then(|v| v.as_str())
-        == Some("user")
-    {
-        if let Some(existing) = tail[0]
-            .get("content")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-        {
-            tail[0]["content"] = json!(format!("{summary_block}\n\n{existing}"));
-        } else if let Some(arr) = tail[0].get_mut("content").and_then(|v| v.as_array_mut()) {
-            arr.insert(0, json!({ "type": "text", "text": format!("{summary_block}\n\n") }));
-        } else {
-            tail[0]["content"] = json!(summary_block);
-        }
-    } else {
-        compacted.push(json!({ "role": "user", "content": summary_block }));
-    }
-    compacted.extend(tail);
-    compacted
-}
-
 /// `messages` sonundaki mesaj zaten `role: "user"` ise metni içine birleştirir (string veya multimodal dizi);
 /// aksi halde yeni bir `role: "user"` mesajı ekler (ardışık `user/user` HTTP 400 hatasını önler).
 fn append_user_message_merged(messages: &mut Vec<Value>, text: &str) {
@@ -1666,68 +1367,6 @@ fn append_user_multimodal_merged(messages: &mut Vec<Value>, text: &str, image_da
     }
     parts.push(json!({ "type": "image_url", "image_url": { "url": image_data_url } }));
     messages.push(json!({ "role": "user", "content": parts }));
-}
-
-/// Otomatik sıkıştırma (Kademe 2 & overflow_retry) için yetim `tool` mesajı oluşturmayan
-/// ve `assistant(tool_calls)` + eşleşen `tool_call_id` bloğunu atomik tutan güvenli bölme indeksini bulur.
-fn find_safe_auto_compact_split(messages: &[Value], keep_recent: usize) -> Option<usize> {
-    use std::collections::HashSet;
-    let start_idx = usize::from(
-        messages
-            .first()
-            .and_then(|m| m.get("role"))
-            .and_then(|v| v.as_str())
-            == Some("system"),
-    );
-    if messages.len() <= keep_recent.saturating_add(start_idx + 1) {
-        return None;
-    }
-    let is_tool = |idx: usize| -> bool {
-        messages
-            .get(idx)
-            .and_then(|m| m.get("role"))
-            .and_then(|v| v.as_str())
-            == Some("tool")
-    };
-    let is_atomic_boundary = |split: usize| -> bool {
-        if split <= start_idx || split >= messages.len() || is_tool(split) {
-            return false;
-        }
-        let mut prefix_tc_ids: HashSet<&str> = HashSet::new();
-        for m in &messages[start_idx..split] {
-            if m.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                && let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array())
-            {
-                for tc in tcs {
-                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        prefix_tc_ids.insert(id);
-                    }
-                }
-            }
-        }
-        if prefix_tc_ids.is_empty() {
-            return true;
-        }
-        for m in &messages[split..] {
-            if m.get("role").and_then(|v| v.as_str()) == Some("tool")
-                && let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str())
-                && prefix_tc_ids.contains(id)
-            {
-                return false;
-            }
-        }
-        true
-    };
-    let target = messages.len().saturating_sub(keep_recent);
-    if target <= start_idx {
-        return None;
-    }
-    for forward in target..messages.len() {
-        if is_atomic_boundary(forward) {
-            return Some(forward);
-        }
-    }
-    (start_idx + 1..=target).rev().find(|&back| is_atomic_boundary(back))
 }
 
 pub(super) fn select_adaptive_effort(prompt: &str, open_todos: usize) -> &'static str {
@@ -1789,121 +1428,7 @@ pub(super) fn escalate_effort(cur: &str) -> String {
 }
 
 #[cfg(test)]
-mod auto_compact_split_tests {
-    use super::{find_safe_auto_compact_split, rebuild_messages_with_compaction_summary};
-    use serde_json::{json, Value};
-
-    fn msg(role: &str) -> Value {
-        json!({ "role": role, "content": "x" })
-    }
-
-    #[test]
-    fn auto_compact_split_backs_up_to_owning_assistant_on_all_tool_tail() {
-        // system + user + asst + tool + asst(tc) + 6x tool = 11 mesaj
-        let mut msgs = vec![msg("system"), msg("user"), msg("assistant"), msg("tool"), msg("assistant")];
-        for _ in 0..6 {
-            msgs.push(msg("tool"));
-        }
-        let split = find_safe_auto_compact_split(&msgs, 6).expect("owning assistant bulunmalı");
-        assert_eq!(split, 4, "tüm 6 tool mesajının sahibi olan assistant(idx=4) korunmalı");
-        assert_eq!(msgs[split]["role"], "assistant");
-    }
-
-    #[test]
-    fn auto_compact_split_returns_none_when_no_safe_boundary_exists() {
-        // system + assistant(idx=1) + 7x tool = 9 mesaj -> index 1'i bölmeden yetimsiz sınır yok
-        let mut msgs = vec![msg("system"), msg("assistant")];
-        for _ in 0..7 {
-            msgs.push(msg("tool"));
-        }
-        assert_eq!(find_safe_auto_compact_split(&msgs, 6), None);
-    }
-
-    #[test]
-    fn auto_compact_split_skips_mid_tool_block_forward_when_non_tool_follows() {
-        let msgs = vec![
-            msg("system"),
-            msg("user"),
-            msg("assistant"),
-            msg("tool"),
-            msg("tool"),
-            msg("user"),
-            msg("assistant"),
-            msg("user"),
-            msg("assistant"),
-            msg("user"),
-        ];
-        // len=10, target=4 (tool) -> forward=5 (user)
-        let split = find_safe_auto_compact_split(&msgs, 6).expect("ileri kullanıcı sınırı");
-        assert_eq!(split, 5);
-        assert_eq!(msgs[split]["role"], "user");
-    }
-
-    #[test]
-    fn rebuild_messages_with_compaction_summary_handles_multimodal_user_and_systemless() {
-        let msgs = vec![
-            msg("system"),
-            msg("user"),
-            msg("assistant"),
-            json!({
-                "role": "user",
-                "content": [
-                    { "type": "text", "text": "görseli yorumla" },
-                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
-                ]
-            }),
-            msg("assistant"),
-        ];
-        let rebuilt = rebuild_messages_with_compaction_summary(
-            &msgs,
-            1,
-            3,
-            "[OTOMATIK COMPACTION OZETI]\nÖzet içeriği",
-        );
-        assert_eq!(rebuilt.len(), 3, "system + birleştirilmiş multimodal user + assistant = 3 olmalı");
-        assert_eq!(rebuilt[0]["role"], "system");
-        assert_eq!(rebuilt[1]["role"], "user");
-        let arr = rebuilt[1]["content"].as_array().expect("multimodal array korunmalı");
-        assert_eq!(arr.len(), 3);
-        assert!(arr[0]["text"].as_str().unwrap().contains("[OTOMATIK COMPACTION OZETI]"));
-        for w in rebuilt.windows(2) {
-            assert!(!(w[0]["role"] == "user" && w[1]["role"] == "user"));
-        }
-
-        // Sistem mesajı olmayan (start_idx = 0) akışta da ilk mesaj düşmeden doğru bölünmeli
-        let no_sys = vec![
-            msg("user"),
-            msg("assistant"),
-            msg("user"),
-            msg("assistant"),
-            msg("user"),
-            msg("assistant"),
-            msg("user"),
-            msg("assistant"),
-            msg("user"),
-        ];
-        let split = find_safe_auto_compact_split(&no_sys, 6).expect("system-siz split bulunmalı");
-        assert_eq!(split, 3);
-        let rebuilt_no_sys = rebuild_messages_with_compaction_summary(&no_sys, 0, split, "[OTOMATIK COMPACTION OZETI]\nX");
-        assert_eq!(rebuilt_no_sys[0]["role"], "user");
-
-        // content: null olan user mesajında da ardışık user/user oluşmamalı
-        let null_user = vec![
-            msg("system"),
-            msg("user"),
-            msg("assistant"),
-            json!({ "role": "user", "content": Value::Null }),
-            msg("assistant"),
-        ];
-        let rebuilt_null = rebuild_messages_with_compaction_summary(&null_user, 1, 3, "[OZET]");
-        assert_eq!(rebuilt_null.len(), 3);
-        assert_eq!(rebuilt_null[1]["role"], "user");
-        assert_eq!(rebuilt_null[1]["content"], "[OZET]");
-        for w in rebuilt_null.windows(2) {
-            assert!(!(w[0]["role"] == "user" && w[1]["role"] == "user"));
-        }
-    }
-
+mod tests {
     #[test]
     fn validate_image_data_url_and_cap_stream_events_and_epoch_work() {
         use super::{

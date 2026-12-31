@@ -314,47 +314,33 @@ pub(super) fn extract_message_content_text(v: &Value) -> String {
     String::new()
 }
 
-pub(super) fn load_recent_session_messages(
-    session_db: &std::path::Path,
-    sid: &str,
-    max_items: i64,
-) -> Vec<Value> {
-    let mut raw_msgs: Vec<(i64, Value)> = Vec::new();
-    let Ok(conn) = open_sqlite_ro(session_db) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT position, message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' ORDER BY position DESC LIMIT ?2",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(params![sid, max_items], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-    }) else {
-        return Vec::new();
-    };
-    for (pos, raw_opt) in rows.flatten() {
-        if let Some(row) = raw_opt
-            && let Ok(mut v) = serde_json::from_str::<Value>(&row) {
-                minus_tools::legacy::upgrade_stored_message(&mut v);
-                raw_msgs.push((pos, v));
-            }
-    }
-    raw_msgs.reverse();
+pub(super) enum HistoryRange {
+    All,
+    /// `position` değeri bundan küçük olmayanlar.
+    From(i64),
+    /// Son N kayıt.
+    Last(i64),
+}
 
-    // Oturum `max_items` sınırını aştıysa, pencere dışında kalan en güncel sıkıştırma özetini
-    // (varsa) başa ekleyerek önceki sıkıştırma bağlamının kaybolmasını önle.
-    if let Some((oldest_loaded_pos, _)) = raw_msgs.first()
-        && let Ok(older_sum_json) = conn.query_row(
-            "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' AND position < ?2 AND summary_text IS NOT NULL AND summary_text != '' ORDER BY position DESC LIMIT 1",
-            params![sid, oldest_loaded_pos],
-            |r| r.get::<_, Option<String>>(0),
-        )
-            && let Some(raw_sum) = older_sum_json
-                && let Ok(sum_val) = serde_json::from_str::<Value>(&raw_sum) {
-                    raw_msgs.insert(0, (*oldest_loaded_pos - 1, sum_val));
-                }
-    let raw_msgs: Vec<Value> = raw_msgs.into_iter().map(|(_, v)| v).collect();
+/// Kayıtlı mesajları modele giden biçimiyle yükler. `summary` verilirse daha eski mesajların yerine en başa konur.
+pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Option<&str>, range: HistoryRange) -> Vec<Value> {
+    let (from, limit) = match range {
+        HistoryRange::All => (i64::MIN, -1),
+        HistoryRange::From(position) => (position, -1),
+        HistoryRange::Last(count) => (i64::MIN, count),
+    };
+    let read = || -> rusqlite::Result<Vec<Value>> {
+        let conn = open_sqlite_ro(session_db)?;
+        let mut stmt = conn.prepare(
+            "SELECT message_json FROM session_items WHERE session_id = ?1 AND item_type = 'message' AND position >= ?2 ORDER BY position DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![sid, from, limit], |r| r.get::<_, Option<String>>(0))?;
+        Ok(rows.flatten().flatten().filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+    };
+    let mut raw_msgs = read().unwrap_or_default();
+    raw_msgs.iter_mut().for_each(minus_tools::legacy::upgrade_stored_message);
+    raw_msgs.extend(summary.map(|text| json!({ "role": "user", "content": text })));
+    raw_msgs.reverse();
 
     // Tam bağlam + KV prefix cache koruması: user, assistant, assistant(tool_calls) ve tool sonuçlarını
     // tool_runner.rs'nin canlı turda gönderdiği birebir formatta koru; yetim tool veya karşılıksız tool_calls'u temizle.

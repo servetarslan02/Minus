@@ -211,6 +211,7 @@ pub(super) async fn api_truncate_session(
             let deleted = if tpos == i64::MAX {
                 0
             } else {
+                minus_memory::compactions::drop_compactions_beyond(&tx, &sid, tpos)?;
                 tx.execute(
                     "DELETE FROM session_items WHERE session_id = ?1 AND position >= ?2",
                     params![sid, tpos],
@@ -415,18 +416,14 @@ pub(super) async fn api_session_metrics(
 }
 
 /// Ajan turu ortasında, iptalde veya kapanmada güncel `context_len` değerini kalıcı olarak kaydeder.
-pub(super) fn persist_session_context_len(state: &Arc<AppState>, sid: &str, ctx_len: u64) {
+pub(super) fn persist_session_context_len(state: &Arc<AppState>, sid: &str, ctx_len: u64, calibration: Option<f64>) {
     if sid.is_empty() || ctx_len == 0 {
         return;
     }
     let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_web_metrics(&state.paths.web_metrics_json);
-    let unchanged = all
-        .get(sid)
-        .and_then(|v| v.get("context_len"))
-        .and_then(|v| v.as_i64())
-        == Some(ctx_len as i64);
-    if unchanged {
+    let saved = all.get(sid).unwrap_or(&Value::Null);
+    if saved["context_len"].as_u64() == Some(ctx_len) && calibration.is_none_or(|c| saved["token_ratio"].as_f64() == Some(c)) {
         return;
     }
     let entry = all
@@ -434,6 +431,9 @@ pub(super) fn persist_session_context_len(state: &Arc<AppState>, sid: &str, ctx_
         .or_insert_with(|| json!({ "context_len": 0, "turns": [] }));
     if let Some(obj) = entry.as_object_mut() {
         obj.insert("context_len".into(), json!(ctx_len as i64));
+        if let Some(ratio) = calibration {
+            obj.insert("token_ratio".into(), json!(ratio));
+        }
         obj.insert("updated_at_ms".into(), json!(now_ms()));
     }
     save_web_metrics(&state.paths.web_metrics_json, &all);

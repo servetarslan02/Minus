@@ -164,26 +164,6 @@ export default function SystemTab({
     }
   };
 
-  const previewCompact = async () => {
-    setHistMsg("Sıkıştırma önizlemesi hesaplanıyor…");
-    try {
-      const r = await api("/api/sessions/compact-preview", {
-        method: "POST",
-        body: JSON.stringify({
-          messages: [{ role: "user", content: "Örnek sohbet bağlam sıkıştırma önizleme kontrolü." }],
-          max_chars: 400,
-        }),
-      });
-      setHistMsg(
-        r.ok
-          ? `Önizleme (${r.source}, ~${r.estimated_tokens} tok): ${r.summary || ""}`
-          : r.error || JSON.stringify(r)
-      );
-    } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
-    }
-  };
-
   const sortedLogs = useMemo(
     () => [...logs].sort((a, b) => (b.size || 0) - (a.size || 0)),
     [logs]
@@ -273,7 +253,6 @@ export default function SystemTab({
           histMsg={histMsg}
           cacheStats={cacheStats}
           scanRetention={scanRetention}
-          previewCompact={previewCompact}
           loadFileHist={loadFileHist}
           runAutoClean={runAutoClean}
           backupAll={backupAll}

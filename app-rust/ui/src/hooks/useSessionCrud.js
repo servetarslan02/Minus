@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { api } from "../api.js";
-import { appendBlock, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
+import { appendBlock, setCompactionBlock, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
 
 export function useSessionCrud({
   sessionId, setSessionId, sessions,
@@ -100,15 +100,22 @@ export function useSessionCrud({
         }
       }
       let assistantIdx = 0;
+      const boundaries = (Array.isArray(d.compactions) ? d.compactions : []).map((c) => Number(c.position));
+      let pendingDivider = false;
 
       for (const item of d.messages || []) {
         const u = item.usage;
-        if (u && typeof u === "object") {
-          const ctxVal = u.context_length || u.input_tokens || 0;
-          if (ctxVal > lastCtx) lastCtx = ctxVal;
-        }
         const m = item.message;
         if (!m) continue;
+        while (boundaries.length && item.position >= boundaries[0]) {
+          boundaries.shift();
+          pendingDivider = true;
+        }
+        const before = parsed[parsed.length - 1];
+        if (pendingDivider && before?.role === "assistant") {
+          before.blocks = setCompactionBlock(before.blocks, {});
+          pendingDivider = false;
+        }
 
         if (m.role === "user") {
           let t = m.content || "";
@@ -120,6 +127,10 @@ export function useSessionCrud({
           const prevMsg = parsed.length > 0 ? parsed[parsed.length - 1] : null;
           const mergeIntoPrev = prevMsg && prevMsg.role === "assistant";
           let blocks = mergeIntoPrev ? [...(prevMsg.blocks || [])] : [];
+          if (pendingDivider) {
+            blocks = setCompactionBlock(blocks, {});
+            pendingDivider = false;
+          }
           if (m.reasoning_content) {
             blocks = appendBlock(blocks, "reasoning", m.reasoning_content);
           }

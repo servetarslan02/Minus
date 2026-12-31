@@ -91,6 +91,18 @@ pub fn strip_wrapped_context(text: &str) -> &str {
     end.map_or(text, |i| &text[..i])
 }
 
+/// Kullanıcının kendi yazdıkları: birleştirilmiş mesajlarda da araya eklenen bilgi bölümlerinin tamamı çıkarılır.
+pub fn own_user_text(text: &str) -> String {
+    let mut out = text.to_string();
+    for (open, close) in [(TURN_INFO_OPEN, "</session_info>"), (BACKGROUND_OPEN, "</sistem_arka_plan_baglami>")] {
+        while let Some(start) = out.find(open) {
+            let end = out[start..].find(close).map_or(out.len(), |i| start + i + close.len());
+            out.replace_range(start..end, "");
+        }
+    }
+    out.trim().to_string()
+}
+
 fn replace_ascii_case_insensitive(input: &str, needle_lower: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut search_from = 0usize;
@@ -148,7 +160,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
 /// Eski (son `keep_recent` mesajdan önceki) büyük araç çıktılarını tek satırlık mezar taşına indirger,
 /// varsa `[TAM ÇIKTI DOSYAYA KAYDEDİLDİ: ...]` referansını korur ve eski `assistant` mesajlarındaki
 /// `reasoning_content` alanını temizler.
-pub fn clear_old_tool_results(
+fn clear_old_tool_results(
     messages: &mut [Value],
     keep_recent: usize,
     min_chars: usize,
@@ -204,7 +216,7 @@ pub fn clear_old_tool_results(
 
 /// Kademe 1 Micro-Compaction: LLM çağrısı yapmadan, eski (son `keep_recent` mesajdan önceki)
 /// büyük `tool` sonuçlarını baş+son korumalı kırpar. Önek (system) bozulmaz.
-pub fn micro_compact_tool_results(
+fn micro_compact_tool_results(
     messages: &mut [Value],
     keep_recent: usize,
     max_old_tool_chars: usize,
@@ -455,7 +467,7 @@ pub fn prepend_notice_to_or_insert_user(messages: &mut Vec<Value>, idx: usize, n
     messages.insert(pos, json!({ "role": "user", "content": notice }));
 }
 
-pub const GOAL_LOCK_HEADER: &str = "[ANA HEDEF VE KISITLAR — SİLİNEMEZ]";
+
 
 /// Oturum boyunca compaction sonrası bile korunacak ana hedef ve negatif kısıt kilidi.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -569,26 +581,8 @@ pub fn merge_goal_constraints(existing: &mut SessionGoalLock, user_text: &str) -
     changed
 }
 
-/// Compaction özeti veya acil bariyer başına sabitlenecek kilitli hedef bloğunu üretir.
-pub fn format_goal_lock_block(goal: &SessionGoalLock) -> String {
-    if goal.is_empty() {
-        return String::new();
-    }
-    let mut lines = vec![GOAL_LOCK_HEADER.to_string()];
-    if !goal.goal_summary.trim().is_empty() {
-        lines.push(format!("Ana Hedef: {}", goal.goal_summary.trim()));
-    }
-    if !goal.constraints.is_empty() {
-        lines.push("Kısıtlar:".to_string());
-        for c in &goal.constraints {
-            lines.push(format!("- {c}"));
-        }
-    }
-    lines.join("\n")
-}
-
 fn is_barrier_notice_msg(m: &Value) -> bool {
-    let check = |s: &str| s.starts_with("[ACİL BAĞLAM BARİYERİ") || s.starts_with(GOAL_LOCK_HEADER);
+    let check = |s: &str| s.starts_with("[ACİL BAĞLAM BARİYERİ") || s.starts_with(crate::SUMMARY_HEADER);
     match m.get("content") {
         Some(Value::String(s)) => check(s),
         Some(Value::Array(arr)) => arr
@@ -825,52 +819,6 @@ pub fn hard_clamp_context_checked(messages: &mut Vec<Value>, target_tokens: u64)
 /// Kademe 3 — Acil Taşma Bariyeri (Hard Context Clamp).
 pub fn hard_clamp_context(messages: &mut Vec<Value>, target_tokens: u64) -> usize {
     hard_clamp_context_checked(messages, target_tokens).0
-}
-
-/// Kademe 3 — Acil Taşma Bariyeri + Goal Persistence 2.0:
-/// Bağlam `target_tokens` altına indirilirken `[ANA HEDEF VE KISITLAR — SİLİNEMEZ]` bloğu
-/// her koşulda sistem mesajının hemen ardından korunur.
-pub fn hard_clamp_context_with_goal(
-    messages: &mut Vec<Value>,
-    target_tokens: u64,
-    goal: Option<&SessionGoalLock>,
-) -> usize {
-    let mut changes = hard_clamp_context(messages, target_tokens);
-    let Some(g) = goal.filter(|g| !g.is_empty()) else {
-        return changes;
-    };
-    let start_idx = usize::from(
-        messages
-            .first()
-            .and_then(|m| m.get("role"))
-            .and_then(|v| v.as_str())
-            == Some("system"),
-    );
-    let block = format_goal_lock_block(g);
-    let exact_at_top = messages
-        .get(start_idx)
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.starts_with(GOAL_LOCK_HEADER) && s.contains(g.goal_summary.trim()));
-    if !exact_at_top {
-        // Eski veya bariyer altına gömülmüş kopya varsa tekrarı önlemek için kaldır
-        let mut idx = start_idx;
-        while idx < messages.len() {
-            let is_pure_goal = messages[idx]
-                .get("content")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.trim_start().starts_with(GOAL_LOCK_HEADER));
-            if is_pure_goal {
-                messages.remove(idx);
-            } else {
-                idx += 1;
-            }
-        }
-        let pos = start_idx.min(messages.len());
-        messages.insert(pos, json!({ "role": "user", "content": block }));
-        changes += 1;
-    }
-    changes
 }
 
 /// Strata / llama.cpp / OpenAI uyumlu backend'den dönen HTTP hatasının bağlam taşması olup olmadığını tespit eder.
@@ -1171,59 +1119,19 @@ impl GenerationRunStore {
     }
 }
 
-/// Sıfır-kilitli (atomic) sıkıştırma gözlemlenebilirlik sayaçları (`/metrics` ucunda raporlanır).
-static METRIC_TIER1_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_TIER2_AUTO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_TIER3_CLAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_OVERFLOW_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_MANUAL_COMPACTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_LLM_SUMMARIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_FALLBACK_SUMMARIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static METRIC_TOKENS_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bağlam sıkıştırma sayaçları (`/metrics`).
+static COMPACTION_COUNTS: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-pub fn record_compaction_metric(kind: &str, tokens_saved: u64) {
-    use std::sync::atomic::Ordering;
-    match kind {
-        "tier1" => {
-            METRIC_TIER1_CLEARS.fetch_add(1, Ordering::Relaxed);
-        }
-        "tier2" => {
-            METRIC_TIER2_AUTO.fetch_add(1, Ordering::Relaxed);
-        }
-        "tier3" => {
-            METRIC_TIER3_CLAMP.fetch_add(1, Ordering::Relaxed);
-        }
-        "overflow_retry" => {
-            METRIC_OVERFLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
-        }
-        "manual" => {
-            METRIC_MANUAL_COMPACTS.fetch_add(1, Ordering::Relaxed);
-        }
-        "llm_summary" => {
-            METRIC_LLM_SUMMARIES.fetch_add(1, Ordering::Relaxed);
-        }
-        "fallback_summary" => {
-            METRIC_FALLBACK_SUMMARIES.fetch_add(1, Ordering::Relaxed);
-        }
-        _ => {}
-    }
-    if tokens_saved > 0 {
-        METRIC_TOKENS_SAVED.fetch_add(tokens_saved, Ordering::Relaxed);
+/// `reason`: `auto`, `manual`, `overflow_retry` ya da `length_exhausted_retry`; `source`: özeti kimin yazdığı.
+pub fn record_compaction_metric(reason: &'static str, source: &'static str, tokens_saved: u64) {
+    let mut counts = COMPACTION_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, amount) in [("total", 1), (reason, 1), (source, 1), ("tokens_saved", tokens_saved)] {
+        *counts.entry(key).or_default() += amount;
     }
 }
 
 pub fn compaction_metrics_snapshot() -> Value {
-    use std::sync::atomic::Ordering;
-    json!({
-        "tier1_clears": METRIC_TIER1_CLEARS.load(Ordering::Relaxed),
-        "tier2_auto": METRIC_TIER2_AUTO.load(Ordering::Relaxed),
-        "tier3_clamp": METRIC_TIER3_CLAMP.load(Ordering::Relaxed),
-        "overflow_retries": METRIC_OVERFLOW_RETRIES.load(Ordering::Relaxed),
-        "manual_compacts": METRIC_MANUAL_COMPACTS.load(Ordering::Relaxed),
-        "llm_summaries": METRIC_LLM_SUMMARIES.load(Ordering::Relaxed),
-        "fallback_summaries": METRIC_FALLBACK_SUMMARIES.load(Ordering::Relaxed),
-        "tokens_saved": METRIC_TOKENS_SAVED.load(Ordering::Relaxed),
-    })
+    json!(*COMPACTION_COUNTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]

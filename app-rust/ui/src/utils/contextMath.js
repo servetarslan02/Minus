@@ -1,23 +1,27 @@
-// BPE-duyarlı token tahmini (ASCII ~4 krk/tok, kod/JSON ~2.4 krk/tok, Türkçe/UTF-8 ~1.9 krk/tok)
+// Belirteç tahmini; ağırlıkların kaynağı `minus_agent::estimate_tokens`.
 export function estimateTextTokens(text) {
-  if (!text) return 0;
   let units = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code > 127) {
-      units += 52;
-    } else if (
-      (code >= 48 && code <= 57) ||
-      (code >= 65 && code <= 90) ||
-      (code >= 97 && code <= 122) ||
-      code === 32
-    ) {
-      units += 25;
-    } else {
-      units += 42;
-    }
+  for (const ch of text || "") {
+    if (/[a-zA-Z]/.test(ch)) units += 25;
+    else if (/[0-9]/.test(ch)) units += 130;
+    else if (ch === "\n") units += 110;
+    else if (ch > "\x7f") units += 95;
+    else if (/\s/.test(ch)) units += 3;
+    else units += 55;
   }
   return Math.ceil(units / 100);
+}
+
+/** Modelin olduğu gibi gördüğü kısım: son özet ayracından sonrası. */
+function sinceLastCompaction(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const blocks = messages[i].blocks || [];
+    const at = blocks.findLastIndex((b) => b.type === "compaction" && !b.pending);
+    if (at >= 0) {
+      return { compacted: true, messages: [{ ...messages[i], content: "", blocks: blocks.slice(at + 1) }, ...messages.slice(i + 1)] };
+    }
+  }
+  return { compacted: false, messages };
 }
 
 export function computeContextRingState({
@@ -121,7 +125,8 @@ export function computeContextRingState({
   let estAssistant = 0;
   let estThink = 0;
   let estTool = 0;
-  for (const m of messages) {
+  const { messages: activeMessages, compacted } = sinceLastCompaction(messages);
+  for (const m of activeMessages) {
     if (m.role === "user") {
       estUser += 4 + estimateTextTokens(m.content || "") + (m.image ? 256 : 0);
     } else if (m.role === "assistant") {
@@ -202,6 +207,7 @@ export function computeContextRingState({
     totalUsed,
     pct,
     remaining,
+    compacted,
     isDanger: pct >= 85,
     isWarn: pct >= 65 && pct < 85,
   };

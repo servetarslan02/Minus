@@ -153,14 +153,12 @@ test("createApplyEventBatch handles context_compacted and updates sessionCtxById
   });
 
   applyBatch([
-    { type: "context_compacted", tier: 2, before_tokens: 120000, after_tokens: 34000, persisted: true },
-    { type: "context_compacted", tier: 3, reason: "length_exhausted_retry", before_tokens: 128000, after_tokens: 41000 },
+    { type: "context_compacted", before_tokens: 120000, after_tokens: 34000, persisted: true },
+    { type: "context_compacted", reason: "length_exhausted_retry", before_tokens: 128000, after_tokens: 41000 },
   ]);
 
   assert.equal(ctxMap.s1, 41000);
-  assert.equal(messages[0].blocks.length, 1);
-  assert.match(messages[0].blocks[0].text, /Bağlam otomatik sıkıştırıldı/);
-  assert.match(messages[0].blocks[0].text, /Çıktı uzunluk sınırına ulaşıldı/);
+  assert.deepEqual(messages[0].blocks.map((b) => [b.type, b.reason, b.after]), [["compaction", "auto", 34000], ["compaction", "length_exhausted_retry", 41000]]);
 });
 
 import { computeContextRingState, estimateTextTokens, mergeSessionContextsFromServer } from "./contextMath.js";
@@ -225,8 +223,8 @@ test("real UI pipeline: sseEventBatch offloadedPath feeds ContextRing without bl
   assert.equal(ring.activeLimit, 262144);
   // 2) n_past üzerine n_decoded tekrar eklenmemeli
   assert.equal(ring.currentCtx, 4620);
-  // 3) Offload edilen 9600 karakterlik çıktı 2400 karaktere kırpıldığı ve stdout ile çift sayılmadığı için estTool < 1500 olmalı
-  assert.ok(ring.tokTool < 1500, `Offload kırpması çalışmalı, bulunan tokTool=${ring.tokTool}`);
+  // 3) Offload edilen 9600 karakterlik çıktı 2400 karaktere kırpıldığı ve stdout ile çift sayılmadığı için estTool < 2500 olmalı
+  assert.ok(ring.tokTool < 2500, `Offload kırpması çalışmalı, bulunan tokTool=${ring.tokTool}`);
   // 4) Sistem & Araç şeması payı sıfırlanmamalı
   assert.ok(ring.tokSystem > 2000, `Sistem payı korunmalı, bulunan tokSystem=${ring.tokSystem}`);
   assert.equal(ring.cacheHitPct, 66);
@@ -746,4 +744,41 @@ test("cold-start context persistence: Strata used=0 during stream start never ze
   assert.equal(Boolean(coldStreamRing.isStrataExact), false);
   assert.equal(coldStreamRing.totalUsed, 124873);
   assert.equal(coldStreamRing.pct, 48);
+});
+
+test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçtan sonrasını sayar", async () => {
+  let messages = [
+    { role: "user", content: "eski istek ".repeat(500) },
+    { role: "assistant", live: true, blocks: [{ type: "text", text: "eski yanıt ".repeat(500) }], meta: {} },
+  ];
+  const notes = [];
+  const apply = createApplyEventBatch({
+    sid: "s1",
+    startTs: 1,
+    turnMeta: {},
+    turnRef: { current: { decoded: 0, reasonTokens: 0 } },
+    autoSpeakRef: { current: false },
+    setMessages: (updater) => { messages = updater(messages); },
+    setTokenMeta: (note) => notes.push(note),
+    setSessionCtxById: () => {},
+    setBrowserOpen: () => {},
+    setBrowserRefreshTick: () => {},
+  });
+  apply([{ type: "context_compacting", before_tokens: 25000 }]);
+  assert.deepEqual(messages[1].blocks.at(-1), { type: "compaction", pending: true });
+  assert.equal(notes.at(-1), "Bağlam özetleniyor…");
+  apply([
+    { type: "context_compacted", reason: "auto", source: "llm", before_tokens: 25000, after_tokens: 9000 },
+    { type: "agent_choice", content: "yeni yanıt" },
+  ]);
+  const dividers = messages[1].blocks.filter((b) => b.type === "compaction");
+  assert.equal(dividers.length, 1);
+  assert.equal(dividers[0].after, 9000);
+
+  const ring = computeContextRingState({ streaming: false, slots: { n_ctx: 32768 }, sessionCtx: 9000, maxCtx: 32768, messages, cachedTokens: 0 });
+  assert.equal(ring.compacted, true);
+  assert.ok(ring.tokUser === 0 && ring.tokAssistant < 50, "özetlenen mesajlar bağlamda sayılmamalı");
+
+  apply([{ type: "context_compacting" }, { type: "stream_stopped", reason: "user_cancelled" }]);
+  assert.equal(messages[1].blocks.some((b) => b.pending), false, "iptal edilen özet ekranda kalmamalı");
 });

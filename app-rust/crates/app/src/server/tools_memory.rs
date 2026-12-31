@@ -386,7 +386,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             if sid.is_empty() {
                 return Some("Kayıtlı oturum bulunamadı.".to_string());
             }
-            let msgs = load_recent_session_messages(&state.paths.session_db, &sid, 24);
+            let msgs = load_session_messages(&state.paths.session_db, &sid, None, HistoryRange::Last(24));
             truncate_utf8_chars(&serde_json::to_string_pretty(&json!({ "session_id": sid, "messages": msgs })).unwrap_or_default(), 10000)
         }
         "manage_todos" => {

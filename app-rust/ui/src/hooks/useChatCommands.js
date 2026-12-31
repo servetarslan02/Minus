@@ -5,7 +5,7 @@ export function useChatCommands({
   setTheme, setSessionCtxById,
   newChat, openSession, openStudio, loadSessions, exportChatMarkdown,
   toast,
-  activeModel, effort, messages, setEffort, streaming,
+  effort, messages, setEffort, streaming,
 }) {
   const runCompactSession = async () => {
     if (compacting) return;
@@ -18,24 +18,19 @@ export function useChatCommands({
       return;
     }
     setCompacting(true);
-    toast("Bağlam sıkıştırılıyor…", "info");
+    toast("Bağlam özetleniyor…", "info");
     const targetSid = sessionId;
     try {
-      const payload = { keep_recent: 6, max_chars: 6000 };
-      if (activeModel && typeof activeModel === "string" && activeModel.trim() && !activeModel.includes("yükleniyor")) {
-        payload.model = activeModel.trim();
-      }
-      const res = await api(`/api/sessions/${encodeURIComponent(targetSid)}/compact`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
+      const res = await api(`/api/sessions/${encodeURIComponent(targetSid)}/compact`, { method: "POST" });
       if (res?.ok && res.compacted) {
-        const nextCtx = Number(res.new_context_len || res.summary_tokens || 0);
+        const nextCtx = Number(res.new_context_len || 0);
         if (nextCtx > 0) {
           setSessionCtxById?.((prev) => ({ ...prev, [targetSid]: nextCtx }));
         }
         toast(
-          `Sıkıştırıldı: ${res.removed_items} öğe → ~${res.summary_tokens || 0} token (${res.source}).`,
+          res.source === "llm"
+            ? `${res.removed_items} eski mesaj özetlendi. Sohbet geçmişin yerinde duruyor.`
+            : `${res.removed_items} eski mesaj model yanıt vermediği için kısa listeyle özetlendi.`,
           "ok"
         );
         if (!activeSessionRef || activeSessionRef.current === targetSid) {
