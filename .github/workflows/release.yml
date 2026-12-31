@@ -32,7 +32,7 @@ jobs:
           cache-dependency-path: app-rust/ui/package-lock.json
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 

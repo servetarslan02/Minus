@@ -288,7 +288,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             let this_cfg_norm = strata_native_cfg
                 .as_ref()
                 .and_then(|c| c.get("config_path").and_then(|v| v.as_str()))
-                .map(&norm_path)
+                .map(norm_path)
                 .unwrap_or_default();
             let this_mn_low = strata_native_cfg
                 .as_ref()
