@@ -798,7 +798,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "manage_todos",
-                "description": "Manages this session's live on-screen task checklist (Ajan Planı). For multi-step work, create steps with batch_create or add, mark the active step 'in_progress', mark each finished step 'done' immediately, and use action='clear' (clears all tasks by default; set only_done=true to clear only completed tasks) when done.",
+                "description": "Manages this session's live on-screen task checklist (Ajan Planı). For work with 3+ real steps, create all steps once with batch_create; the first step starts by itself. When a step is finished, mark it 'done' in the same turn as the next step's first call; the next step then starts by itself, so do not send 'in_progress'. A fully finished plan needs no 'clear'; use action='clear' only to drop a plan that is no longer valid (only_done=true removes only completed tasks).",
                 "parameters": {
                     "type": "object",
                     "properties": {

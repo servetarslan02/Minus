@@ -3551,6 +3551,8 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     // B) 21 ÇEKİRDEK TOOL — HER BİRİNDE GERÇEK SONUÇ DOĞRULAMASI
     // =========================================================================
     // 1. powershell
+    let r_dir = execute_agent_tool(&state, "powershell", &json!({ "command": "Get-ChildItem $env:SystemRoot -Filter explorer.exe" }));
+    assert!(!r_dir.is_error && r_dir.combined.contains("explorer.exe") && r_dir.combined.contains("[Hint: find_files"), "{r_dir:?}");
     let r_ps = execute_agent_tool(&state, "powershell", &json!({ "command": "Write-Output 'CORE_PS_OK_İÖÜ'" }));
     assert!(!r_ps.is_error && r_ps.stdout.contains("CORE_PS_OK_"), "powershell gerçek çıktı vermeli: {:?}", r_ps);
 

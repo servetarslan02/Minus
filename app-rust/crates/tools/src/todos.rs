@@ -172,6 +172,18 @@
         Ok(item)
     }
 
+    /// Süren adım yoksa sıradaki kilitsiz adımı başlatır; model bunun için ayrıca çağrı yapmaz.
+    fn start_next(items: &mut [Value]) {
+        if items.iter().any(|it| it["durum"] == "devam" || it["durum"] == "hatali") {
+            return;
+        }
+        let done: Vec<Value> = items.iter().filter(|it| it["durum"] == "bitti").map(|it| it["id"].clone()).collect();
+        let unlocked = |it: &Value| it["depends_on"].as_array().is_none_or(|deps| deps.iter().all(|d| done.contains(d)));
+        if let Some(next) = items.iter_mut().find(|it| it["durum"] == "bekliyor" && unlocked(it)) {
+            next["durum"] = json!("devam");
+        }
+    }
+
     pub fn update_todo_status_with_error(
         path: &Path,
         id: &str,
@@ -198,6 +210,9 @@
             }
         }
         if found {
+            if norm == "bitti" {
+                start_next(&mut items);
+            }
             save_todos(path, &items)?;
         }
         Ok(found)
@@ -272,6 +287,7 @@
                 "durum": normalize_status(durum)
             }));
         }
+        start_next(&mut items);
         save_todos(path, &items)?;
         Ok(items)
     }
@@ -329,7 +345,7 @@
             ""
         };
         format!(
-            "[AKTİF AJAN PLANI]\n{}{replan_note}\nKURAL: Bir adımı tamamladığında hemen `manage_todos(action='update', id='...', status='done')` ile işaretle (başarısızsa `status='failed', error='...'`) ve sıradaki kilitsiz adımı `in_progress` yap. Plan tamamen bittiyse veya geçersizse `manage_todos(action='clear')` çağır.",
+            "[AKTİF AJAN PLANI]\n{}{replan_note}\nKURAL: Bir adımı tamamladığında hemen `manage_todos(action='update', id='...', status='done')` ile işaretle (başarısızsa `status='failed', error='...'`); sıradaki adım kendiliğinden başlar, bu çağrıyı sıradaki adımın ilk çağrısıyla aynı turda yap. Plan tamamen bittiyse veya geçersizse `manage_todos(action='clear')` çağır.",
             lines.join("\n")
         )
     }
@@ -345,6 +361,7 @@
             create_todos_batch(&p, &plan, true).unwrap();
             update_todo_status_with_error(&p, "todo_1", "done", None).unwrap();
             assert!(!just_finished(&p, &plan));
+            assert_eq!(load_todos(&p)[1]["durum"], "devam", "sıradaki adım kendiliğinden başlar");
             update_todo_status_with_error(&p, "todo_2", "done", None).unwrap();
             assert!(just_finished(&p, &plan));
             assert!(!just_finished(&p, &plan[..1]));

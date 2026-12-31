@@ -38,9 +38,6 @@ fn execute_agent_tool_impl(
         if let Err(reason) = guard::check_command(cmd_str) {
             return ToolExecResult::error_only(format!("Güvenlik engeli: {reason}"), started.elapsed().as_millis() as u64);
         }
-        if let Some(redirect_msg) = check_prefer_native_file_tool(cmd_str) {
-            return ToolExecResult::error_only(redirect_msg, started.elapsed().as_millis() as u64);
-        }
         let cwd = match resolve_command_cwd(state, sid, args) {
             Ok(p) => p,
             Err(reason) => return ToolExecResult::error_only(reason, started.elapsed().as_millis() as u64),
@@ -192,6 +189,11 @@ fn execute_agent_tool_impl(
                     if combined.is_empty() {
                         combined = format!("(exit code: {})", exit_code.unwrap_or(-1));
                     }
+                    let mut combined = trim_head_tail(&combined, 400_000);
+                    if let Some(hint) = native_file_tool_hint(cmd_str) {
+                        combined.push_str("\n\n");
+                        combined.push_str(hint);
+                    }
                     ToolExecResult {
                         stdout: trim_head_tail(&stdout_raw, 12000),
                         stderr: trim_head_tail(&stderr_raw, 6000),
@@ -199,7 +201,7 @@ fn execute_agent_tool_impl(
                         is_error,
                         duration_ms,
                         // Tam metin dosyaya taşınıp modele bütçeli özet verilir (bkz. minus_agent::tool_output).
-                        combined: trim_head_tail(&combined, 400_000),
+                        combined,
                         cached: false,
                     }
                 } else {
@@ -498,7 +500,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
     }
 }
 
-pub(crate) fn check_prefer_native_file_tool(cmd_str: &str) -> Option<String> {
+/// Yalnızca dosya okuyan, arayan veya listeleyen komut için daha hızlı aracı önerir; komut yine de çalışır.
+fn native_file_tool_hint(cmd_str: &str) -> Option<&'static str> {
     const LEGIT_SHELL_HEADS: &[&str] = &[
         "cargo", "rustc", "rustup", "npm", "npx", "node", "pnpm", "yarn", "git",
         "python", "python3", "py", "pip", "pytest", "cmake", "msbuild", "dotnet",
@@ -548,22 +551,13 @@ pub(crate) fn check_prefer_native_file_tool(cmd_str: &str) -> Option<String> {
     }
 
     if heads.iter().any(|h| matches!(h.as_str(), "select-string" | "sls" | "grep")) {
-        return Some(
-            "ENGEL: Dosya içi arama için powershell (Select-String/grep) yasaktır. Bunun yerine doğrudan search_files aracını kullan (birden fazla aramayı tek turda paralel çağırabilirsin)."
-                .to_string(),
-        );
+        return Some("[Hint: search_files does this faster; several searches can run in one turn.]");
     }
     if heads.iter().any(|h| matches!(h.as_str(), "get-content" | "gc" | "cat" | "type")) {
-        return Some(
-            "ENGEL: Dosya okumak için powershell (Get-Content/cat) yasaktır. Bunun yerine doğrudan read_file aracını kullan (start_line/end_line ile satır aralığı verebilir, birden fazla dosyayı tek turda paralel okuyabilirsin)."
-                .to_string(),
-        );
+        return Some("[Hint: read_file does this faster; it takes start_line/end_line and several files can be read in one turn.]");
     }
     if heads.iter().any(|h| matches!(h.as_str(), "get-childitem" | "gci" | "ls" | "dir")) {
-        return Some(
-            "ENGEL: Dizin listelemek için powershell (Get-ChildItem/ls/dir) yasaktır. Ada göre dosya bulmak için find_files (ör. pattern: \"*.rs\"), klasör içeriği için list_directory kullan."
-                .to_string(),
-        );
+        return Some("[Hint: find_files (by name) and list_directory (folder contents) do this faster.]");
     }
     None
 }
@@ -872,24 +866,24 @@ mod create_skill_module13_tests {
     }
 
     #[test]
-    fn prefer_native_file_tool_blocks_file_cmdlets_and_allows_real_shell_pipelines() {
-        assert!(check_prefer_native_file_tool(r#"Get-Content "app-rust\crates\app\src\server\status.rs""#).is_some());
-        assert!(check_prefer_native_file_tool(r#"Select-String -Path "app-rust\crates\app\src\server" -Pattern "foo""#).is_some());
-        assert!(check_prefer_native_file_tool(r#"$f="$env:TEMP\minus\denetim_raporu.txt"; Get-Content $f | Select-Object -First 20"#).is_some());
-        assert!(check_prefer_native_file_tool(r#"$f="a.txt"; $m=Select-String -Path $f -Pattern "x""#).is_some());
-        assert!(check_prefer_native_file_tool(r#"Get-ChildItem app-rust\crates"#).is_some());
-        assert!(check_prefer_native_file_tool(r#"cat src\main.rs"#).is_some());
-        assert!(check_prefer_native_file_tool(r#"grep -n "foo" src\main.rs"#).is_some());
+    fn file_cmdlets_get_a_hint_and_real_shell_pipelines_do_not() {
+        assert!(native_file_tool_hint(r#"Get-Content "app-rust\crates\app\src\server\status.rs""#).is_some());
+        assert!(native_file_tool_hint(r#"Select-String -Path "app-rust\crates\app\src\server" -Pattern "foo""#).is_some());
+        assert!(native_file_tool_hint(r#"$f="$env:TEMP\minus\denetim_raporu.txt"; Get-Content $f | Select-Object -First 20"#).is_some());
+        assert!(native_file_tool_hint(r#"$f="a.txt"; $m=Select-String -Path $f -Pattern "x""#).is_some());
+        assert!(native_file_tool_hint(r#"Get-ChildItem app-rust\crates"#).is_some());
+        assert!(native_file_tool_hint(r#"cat src\main.rs"#).is_some());
+        assert!(native_file_tool_hint(r#"grep -n "foo" src\main.rs"#).is_some());
 
-        // Gerçek derleme/test/git/sistem komutları izinli kalmalı
-        assert!(check_prefer_native_file_tool(r#"cargo test 2>&1 | Select-String "FAILED""#).is_none());
-        assert!(check_prefer_native_file_tool(r#"git status"#).is_none());
-        assert!(check_prefer_native_file_tool(r#"Write-Output 'CORE_PS_OK_İÖÜ'"#).is_none());
-        assert!(check_prefer_native_file_tool(r#"netstat -ano | Select-String "LISTENING""#).is_none());
-        assert!(check_prefer_native_file_tool(r#"npm run build"#).is_none());
-        assert!(check_prefer_native_file_tool("Get-ChildItem Env:").is_none());
-        assert!(check_prefer_native_file_tool("Get-ChildItem src -Recurse | Measure-Object -Sum Length").is_none());
-        assert!(check_prefer_native_file_tool("Write-Output 'x'; Get-Content a.txt").is_some());
+        // Gerçek derleme/test/git/sistem komutlarına öneri eklenmez
+        assert!(native_file_tool_hint(r#"cargo test 2>&1 | Select-String "FAILED""#).is_none());
+        assert!(native_file_tool_hint(r#"git status"#).is_none());
+        assert!(native_file_tool_hint(r#"Write-Output 'CORE_PS_OK_İÖÜ'"#).is_none());
+        assert!(native_file_tool_hint(r#"netstat -ano | Select-String "LISTENING""#).is_none());
+        assert!(native_file_tool_hint(r#"npm run build"#).is_none());
+        assert!(native_file_tool_hint("Get-ChildItem Env:").is_none());
+        assert!(native_file_tool_hint("Get-ChildItem src -Recurse | Measure-Object -Sum Length").is_none());
+        assert!(native_file_tool_hint("Write-Output 'x'; Get-Content a.txt").is_some());
     }
 }
 
