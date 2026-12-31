@@ -165,7 +165,7 @@ fn local_summary_keeps_what_the_user_said_across_two_compactions() {
     const CTX: u64 = 32_768;
     let compact = |messages: &[Value]| {
         let split = closing_split(messages);
-        let block = build_block(&messages[1..split], &local_summary(&messages[1..split], (CTX / 8) as usize), "", false, CTX);
+        let block = build_block(&messages[1..split], &local_summary(&messages[1..split], (CTX / 8) as usize), "", "", false, CTX);
         (assemble(messages, split, &block), block)
     };
     let (once, block) = compact(&with_system(&[first_part(), closing()]));

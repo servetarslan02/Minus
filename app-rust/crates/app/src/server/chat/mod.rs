@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) mod compaction;
 pub(super) mod context_prep;
+mod open_files;
 pub(super) mod prefix_pin;
 mod stream_round;
 pub(super) mod tool_runner;

@@ -30,6 +30,10 @@ Write in the user's language. Copy paths, commands, names, numbers, decisions an
 Start directly with the first heading, stay under 900 words and leave out headings that have nothing to say:\n\
 ## Goal and constraints\n## Done (files, commands, results)\n## Findings and decisions\n## Errors and failed attempts\n## Current state\n## Next steps";
 
+/// Geri yüklenen dosyalar bağlamın en çok bu kadarda birini (belirteç başına 3 karakter) kaplar.
+const FILES_SHARE: u64 = 10;
+const FILES_MAX_CHARS: u64 = 30_000;
+
 /// Uygulamanın tur içinde kullanıcı rolüyle eklediği bildirimler; kullanıcı isteği sayılmazlar.
 const APP_NOTICES: [&str; 5] = ["[Arka Plan İşi", "[TEKRAR UYARISI]", "[DOĞRULAMA BAŞARISIZ", "[SİSTEM]", "[Sistem:"];
 
@@ -158,6 +162,7 @@ impl<'a> OldBlock<'a> {
         }
         const END: &str = "\n</summary>";
         let end = text.find(END)? + END.len();
+        let end = end + open_files::section_end(&text[end..]);
         let (raw, rest) = text.split_at(end);
         let requests = section(raw, "user_requests").unwrap_or("");
         Some(Self {
@@ -241,7 +246,7 @@ fn session_info(old: &[Value]) -> Option<String> {
     })
 }
 
-fn build_block(old: &[Value], summary: &str, plan: &str, unfinished: bool, ctx_size: u64) -> String {
+fn build_block(old: &[Value], summary: &str, plan: &str, files: &str, unfinished: bool, ctx_size: u64) -> String {
     let mut parts = vec![format!(
         "{SUMMARY_HEADER}\nThe older part of this chat no longer fits in your context; these notes replace it. Continue from here and do not repeat finished steps. Files you read earlier can be read again if a detail is missing."
     )];
@@ -253,6 +258,7 @@ fn build_block(old: &[Value], summary: &str, plan: &str, unfinished: bool, ctx_s
         parts.push(format!("<current_plan>\n{}\n</current_plan>", escape_tags(plan)));
     }
     parts.push(format!("<summary>\n{}\n</summary>", escape_tags(summary.trim())));
+    parts.push(files.to_string());
     parts.retain(|p| !p.is_empty());
     parts.join("\n\n")
 }
@@ -330,7 +336,7 @@ impl CompactionInput<'_> {
         }
         let keep = limit.saturating_sub(calibrated(self.tools_tokens() + estimate_messages_tokens(&short[..1]), self.calibration) + 4000);
         let split = split_index(&short, self.calibration, keep, 0)?;
-        let block = build_block(&short[..split], &local_summary(&short[..split], 6000), "", false, self.ctx_size);
+        let block = build_block(&short[..split], &local_summary(&short[..split], 6000), "", "", false, self.ctx_size);
         let trimmed = assemble(&short, split, &block);
         self.fits(&trimmed, limit).then_some(trimmed)
     }
@@ -403,7 +409,12 @@ impl CompactionInput<'_> {
         // İstek hâlâ sürüyorsa kullanıcı mesajı özetin içinde kalmıştır; görev listesi de onunla birlikte gelir.
         let unfinished = self.job.is_some() && !messages[split..].iter().any(is_user_request);
         let plan = if unfinished { todos::format_plan_context(&todos::load_todos(&session_todos_path(self.state, Some(self.sid)))) } else { String::new() };
-        let block = build_block(old, &summary, &plan, unfinished, self.ctx_size);
+        // Elle sıkıştırmada iş bitmiştir; sonraki istek başka bir konu olabilir.
+        let files = match self.job {
+            Some(_) => open_files::reopen(self.state, self.sid, old, &messages[split..], (self.ctx_size / FILES_SHARE * 3).min(FILES_MAX_CHARS) as usize).await,
+            None => String::new(),
+        };
+        let block = build_block(old, &summary, &plan, &files, unfinished, self.ctx_size);
         let mut compacted = assemble(messages, split, &block);
         // Son turun çıktıları tek başına bağlamı dolduruyorsa bir sonraki turda yeniden sıkıştırmaya düşülmesin.
         let limit = self.ctx_size * 65 / 100;

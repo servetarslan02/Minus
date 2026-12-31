@@ -1741,6 +1741,28 @@ async fn old_tool_output_is_pruned_before_a_summary_and_stays_pruned_after_resta
 }
 
 #[tokio::test]
+async fn files_in_use_come_back_with_the_summary_when_the_work_is_unfinished() {
+    // Konuşma ağırlıklı uzun iş: budama yetmez, tur ortasında özet gerekir. Dosya özetlenen bölümde kalır.
+    let read = json!({ "content": "Önce dosyaya bakıyorum.", "tool_calls": tool_call("c0", "read_file", json!({ "path": "ayar.toml" }))["tool_calls"] });
+    let step = |i: usize| json!({ "content": format!("{i}. bulgu ").repeat(900), "tool_calls": tool_call(&format!("c{i}"), "list_directory", json!({ "path": format!("k{i}") }))["tool_calls"] });
+    let mut answers = vec![read];
+    answers.extend((1..12).map(step));
+    answers.push(json!({ "content": "Bitti." }));
+    let chat = LongChat::with_engine("reopen", 0, scripted_engine(32_768, answers).await).await;
+    let folder = session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("ayar.toml"), "port = 8431\n").unwrap();
+    let events = chat.send("Ayarları incele").await;
+    assert!(events.contains("context_compacted"), "{events}");
+    let requests = chat.requests();
+    let after = requests.iter().position(|r| r["tool_choice"] == json!("none")).unwrap() + 1;
+    let block = requests[after]["messages"][1]["content"].as_str().unwrap();
+    assert!(block.contains("<file path=\"ayar.toml\">") && block.contains("port = 8431"), "{block}");
+    let history = chat::compaction::load_compacted_history(&chat.state.paths.session_db, &chat.sid);
+    assert_eq!(history[0]["content"], requests.last().unwrap()["messages"][1]["content"], "yeniden açılınca aynı metin");
+}
+
+#[tokio::test]
 async fn stopping_during_the_summary_leaves_the_history_untouched() {
     let chat = LongChat::open("compact_stop", 24, false, Duration::from_secs(20)).await;
     let stop = async {
