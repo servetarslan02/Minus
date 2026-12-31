@@ -19,8 +19,8 @@ pub use model_config::{
 };
 pub use paths::AppPaths;
 pub use ports::{
-    find_available_port, invalidate_port_cache, is_browser_restricted_port, is_minus_port,
-    llama_port, pid_listening_on, port_open, port_open_uncached, strata_port, web_port,
+    find_available_port, is_browser_restricted_port, is_minus_port,
+    llama_port, pid_listening_on, port_open, strata_port, web_port,
 };
 pub use process::{assign_child_to_global_job, assign_shell_to_job, kill_process_tree, Job};
 pub use self_kill::{normalize_shell, self_kill_guard, SelfKillGuard};

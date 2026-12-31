@@ -1,6 +1,7 @@
 use super::*;
 
 mod context_prep;
+pub(super) mod prefix_pin;
 mod stream_round;
 pub(super) mod tool_runner;
 
@@ -33,6 +34,10 @@ fn local_backend_turn_lock(backend_base: &str) -> Arc<tokio::sync::Mutex<()>> {
     g.entry(key)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+fn default_reasoning_effort(state: &AppState, model: &str) -> String {
+    read_reasoning_effort_from_yaml(&state.paths.qwen_yaml, model).unwrap_or_else(|| "high".to_string())
 }
 
 fn next_session_turn_epoch(sid: &str) -> u64 {
@@ -187,8 +192,7 @@ pub(super) async fn api_send_message(
         Some("medium") => "medium".to_string(),
         Some("high") => "high".to_string(),
         Some("xhigh") => "xhigh".to_string(),
-        _ => read_reasoning_effort_from_yaml(&state.paths.qwen_yaml, &active_model)
-            .unwrap_or_else(|| "high".to_string()),
+        _ => default_reasoning_effort(&state, &active_model),
     };
     if content.is_empty() && image_data_url.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Mesaj boş" }))).into_response();
@@ -366,7 +370,6 @@ pub(super) async fn api_send_message(
         let use_strata = prep.use_strata;
         let backend_base = prep.backend_base;
         let request_model = prep.request_model;
-        let prefix_key = prep.prefix_key;
         let cloud_provider = prep.cloud_provider;
         // Canlı Strata /v1/models (`meta.n_ctx`) veya monitor context.maxTokens değeri bulut dışında statik YAML limitine tercih edilir.
         let ctx_size = if let Some(ref cp) = cloud_provider {
@@ -1185,7 +1188,7 @@ pub(super) async fn api_send_message(
                 if attempt > 0 {
                     tokio::time::sleep(Duration::from_millis(75)).await;
                 }
-                if let Some(sm) = fetch_strata_metrics_json_fresh(&state_bg.http, true).await {
+                if let Some(sm) = fetch_strata_metrics_json(&state_bg.http, state_bg.paths.strata_port, true).await {
                     let live_state = sm.pointer("/live/state").and_then(|v| v.as_str()).unwrap_or("");
                     if matches!(live_state, "reading" | "generating") && attempt < 3 {
                         continue;
@@ -1418,7 +1421,7 @@ pub(super) async fn api_send_message(
             .await
             .is_ok();
             if save_ok && !had_stream_error && turn_is_current {
-                snapshot_session_live_messages(&sid_bg, prefix_key, &messages);
+                snapshot_session_live_messages(&sid_bg, &active_model, &messages);
             }
             if !was_cancelled {
                 crate::v4::extras::spawn_background_memory_extraction_scoped(

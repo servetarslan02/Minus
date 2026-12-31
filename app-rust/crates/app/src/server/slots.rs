@@ -95,7 +95,7 @@ pub(super) async fn api_slots(
         // Her iki kaynağı paralel çek: 18500/metrics gerçek context_fill verir, 47831/api/monitor kabuk yedeğidir.
         let (mon_opt, metrics_opt) = tokio::join!(
             fetch_strata_monitor_json_fresh(&state.http, strata_port, fresh),
-            fetch_strata_metrics_json_fresh(&state.http, fresh),
+            fetch_strata_metrics_json(&state.http, strata_port, fresh),
         );
 
         // Gerçek Strata motoru (/metrics) yanıt verdiyse birebir Strata Monitor formülüyle dön.

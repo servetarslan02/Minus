@@ -1,65 +1,36 @@
+//! Bir sohbet turunun modele gidecek mesajlarını hazırlar.
+//!
+//! Sistem istemi her sohbette bayt bayt aynıdır (bkz. `prefix_pin`). Sohbete özel bilgi (klasör, oturum başı hafızası)
+//! ilk kullanıcı mesajına yazılır ve onunla birlikte saklanır; sonradan değişen hafıza geçmişi bozmaz.
+
 use super::*;
+use minus_agent::context::{system_prompt, wrap_user_message};
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicI64, AtomicU32, Ordering},
     OnceLock,
 };
 
 const MAX_CACHED_SESSIONS: usize = 16;
 const MAX_SESSION_PREFIX_BYTES: usize = 4 * 1024 * 1024;
-const SESSION_PREFIX_TTL_MS: i64 = 30 * 60 * 1000;
-const EMBED_CIRCUIT_COOLDOWN_MS: i64 = 60 * 1000;
+const RULES_MAX_CHARS: usize = 8000;
+const SKILL_CATALOG_MAX_CHARS: usize = 6000;
+const HISTORY_MAX_ITEMS: i64 = 400;
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct LivePrefixKey {
-    pub(super) active_model: String,
-    pub(super) workspace: String,
-    pub(super) rules_hash: u64,
-    pub(super) agents_hash: u64,
-    pub(super) skills_hash: u64,
-}
+const TOOL_GUIDE: &str = "Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. Old tool results are dropped from context as it fills: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and update each step's status. SESSION FOLDER: every chat works in its own folder; its path is given in <session_info>. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={url: 'C:\\path\\file.ext'}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.";
+const WEB_DISABLED_NOTE: &str = "WEB_DISABLED: web/network tools (web_search, web_fetch_content, browser_control, open_browser, parallel_fetch) are turned off by the user for this message.";
 
-struct LivePrefixEntry {
-    key: LivePrefixKey,
+/// Son turun mesajları. Veritabanındaki geçmişten farkı, görselleri ve sıkıştırılmış hâli olduğu gibi tutmasıdır;
+/// sonraki tur motordaki önbellekle birebir aynı metni gönderir.
+struct LiveSession {
+    model: String,
     messages: Vec<Value>,
     last_used_ms: i64,
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
+static LIVE_SESSIONS: OnceLock<Mutex<HashMap<String, LiveSession>>> = OnceLock::new();
 
-fn hash_skills_dir_meta(skills_dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(skills_dir) else {
-        return 0;
-    };
-    let mut items: Vec<String> = Vec::new();
-    for entry in entries.flatten().take(256) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        items.push(format!("{name}:{mtime}"));
-    }
-    items.sort();
-    fnv1a64(items.join("|").as_bytes())
-}
-
-static SESSION_LIVE_PREFIX: OnceLock<Mutex<HashMap<String, LivePrefixEntry>>> = OnceLock::new();
-static EMBED_COOLDOWN_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
-static EMBED_CONSECUTIVE_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const EMBED_FAIL_THRESHOLD: u32 = 3;
-
-fn live_prefix_map() -> &'static Mutex<HashMap<String, LivePrefixEntry>> {
-    SESSION_LIVE_PREFIX.get_or_init(|| Mutex::new(HashMap::new()))
+fn live_sessions() -> std::sync::MutexGuard<'static, HashMap<String, LiveSession>> {
+    LIVE_SESSIONS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn approx_value_bytes(v: &Value) -> usize {
@@ -82,65 +53,92 @@ fn approx_messages_bytes(messages: &[Value]) -> usize {
     messages.iter().map(approx_value_bytes).sum()
 }
 
-pub(super) fn snapshot_session_live_messages(sid: &str, key: LivePrefixKey, messages: &[Value]) {
+pub(super) fn snapshot_session_live_messages(sid: &str, model: &str, messages: &[Value]) {
     if sid.is_empty() || messages.is_empty() {
         return;
     }
-    let now = now_ms();
+    let mut map = live_sessions();
+    map.remove(sid);
     if approx_messages_bytes(messages) > MAX_SESSION_PREFIX_BYTES {
-        let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(sid);
         return;
     }
-    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, v| now.saturating_sub(v.last_used_ms) <= SESSION_PREFIX_TTL_MS);
-    if map.len() >= MAX_CACHED_SESSIONS && !map.contains_key(sid)
-        && let Some(lru_k) = map
-            .iter()
-            .min_by_key(|(_, v)| v.last_used_ms)
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&lru_k);
-        }
+    if map.len() >= MAX_CACHED_SESSIONS
+        && let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_used_ms).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
     map.insert(
         sid.to_string(),
-        LivePrefixEntry {
-            key,
-            messages: messages.to_vec(),
-            last_used_ms: now,
-        },
+        LiveSession { model: model.to_string(), messages: messages.to_vec(), last_used_ms: now_ms() },
     );
 }
 
 pub(crate) fn invalidate_session_prefix_cache(sid: &str) {
-    if sid.is_empty() {
-        return;
-    }
-    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.remove(sid);
+    live_sessions().remove(sid);
 }
 
 pub(crate) fn clear_all_session_prefix_caches() {
-    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.clear();
+    live_sessions().clear();
 }
 
-fn get_session_live_messages(sid: &str, expected_key: &LivePrefixKey) -> Option<Vec<Value>> {
-    if sid.is_empty() {
-        return None;
+/// Sohbetin canlı mesajları (sistem istemi hariç). Model değiştiyse kullanılmaz.
+fn live_history(sid: &str, model: &str) -> Option<Vec<Value>> {
+    let mut map = live_sessions();
+    let entry = map.get_mut(sid).filter(|e| e.model == model)?;
+    entry.last_used_ms = now_ms();
+    Some(entry.messages.iter().filter(|m| m["role"] != "system").cloned().collect())
+}
+
+/// Her sohbette aynı olan sistem istemi: kurallar, AGENTS.md, beceri kataloğu ve araç kullanım bilgisi.
+pub(super) async fn load_system_prompt(state: &Arc<AppState>) -> String {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let rules = fs::read_to_string(&paths.kurallar_md)
+            .map(|r| truncate_utf8_chars(r.trim(), RULES_MAX_CHARS))
+            .unwrap_or_default();
+        let agents = load_instruction_files(&paths.data_dir, Some(&paths.root));
+        let skills = build_skill_catalog(&paths.skills_dir, SKILL_CATALOG_MAX_CHARS);
+        let place = format!("Minus itself, the app you run in, lives in `{}`.", paths.root.display());
+        system_prompt(&[&rules, &agents, &skills, TOOL_GUIDE, &place])
+    })
+    .await
+    .unwrap_or_else(|e| {
+        eprintln!("[minus-chat] sistem istemi kurulamadı: {e}");
+        TOOL_GUIDE.to_string()
+    })
+}
+
+fn history_mentions(messages: &[Value], needle: &str) -> bool {
+    messages.iter().any(|m| match &m["content"] {
+        Value::String(text) => text.contains(needle),
+        Value::Array(parts) => parts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.contains(needle))),
+        _ => false,
+    })
+}
+
+/// Embedding sunucusu üst üste yanıt vermezse bir süre denenmez; sohbet onu beklemez.
+struct EmbedBreaker {
+    failures: AtomicU32,
+    closed_until_ms: AtomicI64,
+}
+
+static EMBED_BREAKER: EmbedBreaker = EmbedBreaker { failures: AtomicU32::new(0), closed_until_ms: AtomicI64::new(0) };
+
+impl EmbedBreaker {
+    const MAX_FAILURES: u32 = 3;
+    const COOLDOWN_MS: i64 = 60_000;
+
+    fn allows(&self) -> bool {
+        now_ms() >= self.closed_until_ms.load(Ordering::Relaxed)
     }
-    let now = now_ms();
-    let mut map = live_prefix_map().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.get_mut(sid)?;
-    if now.saturating_sub(entry.last_used_ms) > SESSION_PREFIX_TTL_MS || &entry.key != expected_key {
-        map.remove(sid);
-        return None;
-    }
-    entry.last_used_ms = now;
-    if entry.messages.is_empty() {
-        None
-    } else {
-        Some(entry.messages.clone())
+
+    fn record(&self, ok: bool) {
+        if ok {
+            self.failures.store(0, Ordering::Relaxed);
+        } else if self.failures.fetch_add(1, Ordering::Relaxed) + 1 >= Self::MAX_FAILURES {
+            self.failures.store(0, Ordering::Relaxed);
+            self.closed_until_ms.store(now_ms().saturating_add(Self::COOLDOWN_MS), Ordering::Relaxed);
+        }
     }
 }
 
@@ -151,10 +149,95 @@ fn memory_db_has_embeddings(memory_db: &Path) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM memory_items WHERE status = 'active' AND embedding IS NOT NULL LIMIT 1)",
         [],
-        |r| r.get::<_, i64>(0),
+        |r| r.get::<_, bool>(0),
     )
-    .unwrap_or(0)
-        != 0
+    .unwrap_or(false)
+}
+
+async fn embed_query(state: &Arc<AppState>, query: &str) -> Option<Vec<f32>> {
+    const TIMEOUT: Duration = Duration::from_millis(1200);
+    if !EMBED_BREAKER.allows() || query.trim().is_empty() {
+        return None;
+    }
+    let memory_db = state.paths.memory_db.clone();
+    if !tokio::task::spawn_blocking(move || memory_db_has_embeddings(&memory_db)).await.unwrap_or(false) {
+        return None;
+    }
+    let request = [truncate_utf8_chars(query, 2000)];
+    let vector = tokio::time::timeout(TIMEOUT, fetch_embeddings_smart(&state.http, &state.paths.data_dir, &request))
+        .await
+        .ok()
+        .and_then(|(vectors, _)| vectors?.pop());
+    EMBED_BREAKER.record(vector.is_some());
+    vector
+}
+
+fn rag_context(data_dir: &Path, query: &str) -> String {
+    let mut block = String::new();
+    for hit in RagStore::new(data_dir).search_fast_fts(query, 2).into_iter().filter(|h| h.score >= 1.5) {
+        let snippet = truncate_utf8_chars(hit.content.trim(), 400);
+        block.push_str(&format!("\n- [{}] {snippet}", hit.doc_path));
+    }
+    if block.is_empty() { block } else { format!("[MINUS RAG — İLGİLİ BELGELER]{block}") }
+}
+
+/// Mesaja göre değişen bağlam: çağrılan beceriler, açık görev listesi ve (`recall` ise) hafıza, belge ve benzer iş kayıtları.
+async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: bool) -> String {
+    let safe_query = minus_browser::redact_sensitive_text(content);
+    let vector = if recall { embed_query(state, &safe_query).await } else { None };
+    let todos_path = session_todos_path(state, Some(sid));
+    let paths = state.paths.clone();
+    let content = content.to_string();
+    tokio::task::spawn_blocking(move || {
+        let workspace = paths.root.to_string_lossy();
+        let mut parts: Vec<String> = Vec::new();
+        if recall {
+            let (memories, hit_ids) =
+                build_prompt_context_hybrid_with_hits(&paths.memory_db, &safe_query, &workspace, vector.as_deref(), false);
+            parts.push(memories);
+            if !hit_ids.is_empty() {
+                touch_memory_access(&paths.memory_db, &hit_ids);
+            }
+        }
+        let mentions = resolve_skill_mentions(&content, &paths.skills_dir);
+        if recall && mentions.is_empty() && let Some(skill) = suggest_matching_skill(&paths.skills_dir, &content) {
+            parts.push(format!("[ÖNERİLEN BECERİ: {skill} — read_skill ile aç]"));
+        }
+        parts.extend(mentions.into_iter().map(|(name, text)| format!("[YÜKLENEN @SKILL: {name}]\n{text}")));
+        if recall {
+            parts.push(rag_context(&paths.data_dir, &content));
+            parts.push(minus_memory::recall_similar_episodic_run(&paths.memory_db, &workspace, &content).unwrap_or_default());
+        }
+        parts.push(todos::format_plan_context(&todos::load_todos(&todos_path)));
+        parts.retain(|p| !p.is_empty());
+        parts.join("\n\n")
+    })
+    .await
+    .unwrap_or_else(|e| {
+        eprintln!("[minus-chat] tur bağlamı hazırlanamadı: {e}");
+        String::new()
+    })
+}
+
+/// Sohbetin klasörü ve oturum başı hafızası. Geçmişte zaten varsa yeniden yazılmaz; sıkıştırma onu özetlediyse geri gelir.
+async fn session_info(state: &Arc<AppState>, sid: &str, history: &[Value]) -> String {
+    let root = &state.paths.root;
+    let folder = session_sandbox_dir(root, sid).unwrap_or_else(|| root.join("calismalar").join("genel"));
+    let line = format!("Session folder: `{}`", folder.display());
+    let known = history_mentions(history, &line);
+    let (memory_db, workspace) = (state.paths.memory_db.clone(), root.to_string_lossy().to_string());
+    tokio::task::spawn_blocking(move || {
+        // Klasör ilk mesajda hazır olur; yoksa model boş klasör yerine başka sohbetlerinkine bakıyor.
+        if let Err(e) = fs::create_dir_all(&folder) {
+            eprintln!("[minus-chat] sohbet klasörü açılamadı ({}): {e}", folder.display());
+        }
+        if known {
+            return String::new();
+        }
+        format!("{line}\n{}", build_session_start_context_scoped(&memory_db, &workspace))
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(super) struct PreparedChat {
@@ -165,320 +248,89 @@ pub(super) struct PreparedChat {
     pub(super) backend_base: String,
     pub(super) request_model: String,
     pub(super) cloud_provider: Option<minus_agent::cloud::CloudProviderConfig>,
-    pub(super) prefix_key: LivePrefixKey,
 }
 
 pub(super) async fn prepare_chat_context(
-    state_bg: &Arc<AppState>,
-    sid_bg: &str,
-    content_bg: &str,
-    image_data_url_bg: &str,
+    state: &Arc<AppState>,
+    sid: &str,
+    content: &str,
+    image_data_url: &str,
     active_model: &str,
     web_enabled: bool,
 ) -> PreparedChat {
-            let active_workspace = state_bg.paths.root.to_string_lossy().to_string();
-            let (rules_txt_raw, agents_md_raw, skills_hash) = {
-                let kurallar_path = state_bg.paths.kurallar_md.clone();
-                let data_dir = state_bg.paths.data_dir.clone();
-                let root_dir = state_bg.paths.root.clone();
-                let skills_dir = state_bg.paths.skills_dir.clone();
-                tokio::task::spawn_blocking(move || {
-                    let rules_txt = fs::read_to_string(&kurallar_path)
-                        .map(|r| truncate_utf8_chars(r.trim(), 8000))
-                        .unwrap_or_default();
-                    let agents_md = load_instruction_files(&data_dir, Some(&root_dir));
-                    let skills_hash = hash_skills_dir_meta(&skills_dir);
-                    (rules_txt, agents_md, skills_hash)
-                })
+    let system = load_system_prompt(state).await;
+    let history = match live_history(sid, active_model) {
+        Some(messages) => messages,
+        None => {
+            let (session_db, sid) = (state.paths.session_db.clone(), sid.to_string());
+            tokio::task::spawn_blocking(move || load_recent_session_messages(&session_db, &sid, HISTORY_MAX_ITEMS))
                 .await
                 .unwrap_or_default()
-            };
-            let prefix_key = LivePrefixKey {
-                active_model: active_model.to_string(),
-                workspace: active_workspace.clone(),
-                rules_hash: fnv1a64(rules_txt_raw.as_bytes()),
-                agents_hash: fnv1a64(agents_md_raw.as_bytes()),
-                skills_hash,
-            };
-            let live_cached = get_session_live_messages(sid_bg, &prefix_key);
-            let has_live_cache = live_cached.is_some();
-            let mut messages: Vec<Value> = live_cached.unwrap_or_default();
-            let (rules_txt, agents_md, stable_start_ctx, history) = if has_live_cache {
-                (String::new(), String::new(), String::new(), Vec::new())
-            } else {
-                let mem_db = state_bg.paths.memory_db.clone();
-                let skills_dir = state_bg.paths.skills_dir.clone();
-                let sess_db = state_bg.paths.session_db.clone();
-                let sid_owned = sid_bg.to_string();
-                let ws_owned = active_workspace.clone();
-                let (start_ctx, skill_catalog, history) = tokio::task::spawn_blocking(move || {
-                    let start_ctx = build_session_start_context_scoped(&mem_db, &ws_owned);
-                    let skill_catalog = build_skill_catalog(&skills_dir, 6000);
-                    let history = load_recent_session_messages(&sess_db, &sid_owned, 400);
-                    (start_ctx, skill_catalog, history)
-                })
-                .await
-                .unwrap_or_default();
-                let stable_start_ctx = match (start_ctx.is_empty(), skill_catalog.is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => start_ctx,
-                    (true, false) => skill_catalog,
-                    (false, false) => format!("{start_ctx}\n\n{skill_catalog}"),
-                };
-                (rules_txt_raw, agents_md_raw, stable_start_ctx, history)
-            };
-            let auto_ctx_allowed = should_inject_auto_context(content_bg, has_live_cache || !history.is_empty());
-            let has_mem_emb = if auto_ctx_allowed
-                && now_ms() >= EMBED_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
-            {
-                let mem_db_check = state_bg.paths.memory_db.clone();
-                tokio::task::spawn_blocking(move || memory_db_has_embeddings(&mem_db_check))
-                    .await
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            // TTFT-güvenli (1200 ms zaman aşımı + <1ms EXISTS hızlı yolu + 60 sn hata devre kesicisi)
-            let q_mem_emb: Option<Vec<f32>> = if has_mem_emb {
-                let safe_query = truncate_utf8_chars(&minus_browser::redact_sensitive_text(content_bg), 2000);
-                if safe_query.trim().is_empty() {
-                    None
-                } else {
-                    match tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &[safe_query]),
-                    )
-                    .await
-                    {
-                        Ok((mut vecs, _)) => {
-                            let v = vecs.as_mut().and_then(|v| v.pop());
-                            if v.is_none() {
-                                let fails = EMBED_CONSECUTIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
-                                if fails >= EMBED_FAIL_THRESHOLD {
-                                    EMBED_COOLDOWN_UNTIL_MS.store(
-                                        now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
-                                        Ordering::Relaxed,
-                                    );
-                                    EMBED_CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
-                                }
-                            } else {
-                                EMBED_CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
-                            }
-                            v
-                        }
-                        Err(_) => {
-                            let fails = EMBED_CONSECUTIVE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
-                            if fails >= EMBED_FAIL_THRESHOLD {
-                                EMBED_COOLDOWN_UNTIL_MS.store(
-                                    now_ms().saturating_add(EMBED_CIRCUIT_COOLDOWN_MS),
-                                    Ordering::Relaxed,
-                                );
-                                EMBED_CONSECUTIVE_FAILS.store(0, Ordering::Relaxed);
-                            }
-                            None
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-            let prompt_ctx = if auto_ctx_allowed {
-                let mem_db = state_bg.paths.memory_db.clone();
-                let prompt_owned = minus_browser::redact_sensitive_text(content_bg);
-                let ws_owned = active_workspace.clone();
-                let (ctx, hit_ids) = tokio::task::spawn_blocking(move || {
-                    build_prompt_context_hybrid_with_hits(
-                        &mem_db,
-                        &prompt_owned,
-                        &ws_owned,
-                        q_mem_emb.as_deref(),
-                        false,
-                    )
-                })
-                .await
-                .unwrap_or_default();
-                if !hit_ids.is_empty() {
-                    let mem_db_touch = state_bg.paths.memory_db.clone();
-                    tokio::task::spawn_blocking(move || {
-                        touch_memory_access(&mem_db_touch, &hit_ids);
-                    });
-                }
-                ctx
-            } else {
-                String::new()
-            };
-            let (skill_mentions, skill_hint_opt, rag_ctx, active_todos_ctx, episodic_ctx) = {
-                let sdir = state_bg.paths.skills_dir.clone();
-                let data_dir = state_bg.paths.data_dir.clone();
-                let mem_db_ep = state_bg.paths.memory_db.clone();
-                let ws_ep = active_workspace.clone();
-                let todos_path = session_todos_path(state_bg, Some(sid_bg));
-                let c_owned = content_bg.to_string();
-                tokio::task::spawn_blocking(move || {
-                    let mentions = resolve_skill_mentions(&c_owned, &sdir);
-                    let hint = if auto_ctx_allowed && mentions.is_empty() {
-                        suggest_matching_skill(&sdir, &c_owned)
-                    } else {
-                        None
-                    };
-                    let rag_ctx = if auto_ctx_allowed {
-                        let rag = RagStore::new(&data_dir);
-                        let hits: Vec<_> = rag
-                            .search_fast_fts(&c_owned, 2)
-                            .into_iter()
-                            .filter(|h| h.score >= 1.5)
-                            .collect();
-                        if hits.is_empty() {
-                            String::new()
-                        } else {
-                            let mut block = String::from("[MINUS RAG — İLGİLİ BELGELER]");
-                            for h in hits {
-                                let snippet = truncate_utf8_chars(h.content.trim(), 400);
-                                let line = format!("\n- [{}] {snippet}", h.doc_path);
-                                if block.chars().count() + line.chars().count() > 900 {
-                                    break;
-                                }
-                                block.push_str(&line);
-                            }
-                            block
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let episodic_ctx = if auto_ctx_allowed {
-                        minus_memory::recall_similar_episodic_run(&mem_db_ep, &ws_ep, &c_owned)
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let items = todos::load_todos(&todos_path);
-                    let active_todos_ctx = todos::format_plan_context(&items);
-                    (mentions, hint, rag_ctx, active_todos_ctx, episodic_ctx)
-                })
-                .await
-                .unwrap_or_default()
-            };
-            let skill_ctx = if skill_mentions.is_empty() {
-                String::new()
-            } else {
-                skill_mentions
-                    .iter()
-                    .map(|(n, c)| format!("[YÜKLENEN @SKILL: {n}]\n{c}"))
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            };
-            let skill_hint = skill_hint_opt
-                .map(|s| format!("[ÖNERİLEN BECERİ: {s} — read_skill ile aç]"))
-                .unwrap_or_default();
-            let dynamic_snippets = [skill_ctx, skill_hint, rag_ctx, episodic_ctx, active_todos_ctx]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            // Çalışmalar klasör ağacını süreç başına 1 kez otomatik hazırla
-            static WORKSPACE_DIRS_READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            let calismalar_root = state_bg.paths.root.join("calismalar");
-            WORKSPACE_DIRS_READY.get_or_init(|| {
-                let _ = fs::create_dir_all(calismalar_root.join("sohbetler"));
-            });
-            let session_sandbox = session_sandbox_dir(&state_bg.paths.root, sid_bg)
-                .unwrap_or_else(|| calismalar_root.join("genel"));
-            // Sohbetin klasörü ilk mesajda hazır olur; yoksa model boş klasör yerine başka sohbetlerinkine bakıyor.
-            let _ = fs::create_dir_all(&session_sandbox);
-            let session_sandbox_str = session_sandbox.display().to_string();
-            let tool_inst = if has_live_cache {
-                String::new()
-            } else {
-                let web_note = if web_enabled {
-                    ""
-                } else {
-                    " WEB_DISABLED: Web/network tools (web_search, web_fetch_content, browser_control, open_browser, parallel_fetch) are disabled by the user for this turn."
-                };
-                let minus_root = state_bg.paths.root.display();
-                let place_rule = format!("SESSION FOLDER: this chat works in its own folder `{session_sandbox_str}`. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. Minus itself, the app you run in, lives in `{minus_root}`.");
-                format!("Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. Old tool results are dropped from context as it fills: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and update each step's status. {place_rule} Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={{url: 'C:\\path\\file.ext'}}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.{web_note}")
-            };
-            // Prefix-Stable Prompt Caching: canlı oturumda önceki byte-identical prefix korunur; aksi halde sabit önek + DB geçmişi yüklenir.
-            let prompt_bundle = PrefixStablePrompt::build(
-                &rules_txt,
-                &agents_md,
-                &stable_start_ctx,
-                &tool_inst,
-                &prompt_ctx,
-                &dynamic_snippets,
-            );
-            if !has_live_cache {
-                if !prompt_bundle.system_prefix.is_empty() {
-                    messages.push(json!({ "role": "system", "content": prompt_bundle.system_prefix }));
-                }
-                for hm in history {
-                    messages.push(hm);
-                }
-            }
-            let wrapped_user = prompt_bundle.wrap_user_message(content_bg);
-            if !image_data_url_bg.is_empty() {
-                super::append_user_multimodal_merged(&mut messages, &wrapped_user, image_data_url_bg);
-            } else {
-                super::append_user_message_merged(&mut messages, &wrapped_user);
-            }
-
-            let est_tokens = estimate_messages_tokens(&messages) as u64;
-            let data_dir_b = state_bg.paths.data_dir.clone();
-            let modeller_ini_b = state_bg.paths.modeller_ini.clone();
-            let lp = state_bg.paths.llama_port;
-            let sp = state_bg.paths.strata_port;
-            let active_model_b = active_model.to_string();
-            let (cloud_provider, use_strata, backend_base, request_model) = tokio::task::spawn_blocking(move || {
-                let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&data_dir_b);
-                let prefer_strata = active_model_b.starts_with("strata-")
-                    || active_model_b.eq_ignore_ascii_case("strata")
-                    || !port_open(lp);
-                let use_strata = cloud_provider.is_none() && prefer_strata && port_open(sp);
-                let backend_base = if let Some(ref cp) = cloud_provider {
-                    cp.resolved_base_url()
-                } else if use_strata {
-                    format!("http://127.0.0.1:{sp}")
-                } else {
-                    format!("http://127.0.0.1:{lp}")
-                };
-                let request_model = if let Some(ref cp) = cloud_provider {
-                    cp.resolved_model()
-                } else if use_strata {
-                    active_model_b
-                } else {
-                    let ini_raw = fs::read_to_string(&modeller_ini_b).unwrap_or_default();
-                    let sections = parse_ini_sections(&ini_raw);
-                    if sections.contains_key(&active_model_b) && active_model_b != "strata" {
-                        active_model_b
-                    } else {
-                        sections
-                            .keys()
-                            .find(|k| *k != "*" && *k != "strata")
-                            .cloned()
-                            .unwrap_or(active_model_b)
-                    }
-                };
-                (cloud_provider, use_strata, backend_base, request_model)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                (
-                    None,
-                    false,
-                    state_bg.paths.llama_base(),
-                    active_model.to_string(),
-                )
-            });
-    PreparedChat {
-        messages,
-        llm_user_text: wrapped_user,
-        est_tokens,
-        use_strata,
-        backend_base,
-        request_model,
-        cloud_provider,
-        prefix_key,
+        }
+    };
+    let recall = should_inject_auto_context(content, !history.is_empty());
+    let mut info = session_info(state, sid, &history).await;
+    if !web_enabled {
+        info = format!("{info}\n{WEB_DISABLED_NOTE}");
     }
+    let llm_user_text = wrap_user_message(content, &info, &turn_context(state, sid, content, recall).await);
+
+    let mut messages = vec![json!({ "role": "system", "content": system })];
+    messages.extend(history);
+    if image_data_url.is_empty() {
+        append_user_message_merged(&mut messages, &llm_user_text);
+    } else {
+        append_user_multimodal_merged(&mut messages, &llm_user_text, image_data_url);
+    }
+    let est_tokens = estimate_messages_tokens(&messages) as u64;
+
+    let data_dir_b = state.paths.data_dir.clone();
+    let modeller_ini_b = state.paths.modeller_ini.clone();
+    let lp = state.paths.llama_port;
+    let sp = state.paths.strata_port;
+    let active_model_b = active_model.to_string();
+    let (cloud_provider, use_strata, backend_base, request_model) = tokio::task::spawn_blocking(move || {
+        let cloud_provider = minus_agent::cloud::get_active_cloud_provider(&data_dir_b);
+        let prefer_strata = active_model_b.starts_with("strata-")
+            || active_model_b.eq_ignore_ascii_case("strata")
+            || !port_open(lp);
+        let use_strata = cloud_provider.is_none() && prefer_strata && port_open(sp);
+        let backend_base = if let Some(ref cp) = cloud_provider {
+            cp.resolved_base_url()
+        } else if use_strata {
+            format!("http://127.0.0.1:{sp}")
+        } else {
+            format!("http://127.0.0.1:{lp}")
+        };
+        let request_model = if let Some(ref cp) = cloud_provider {
+            cp.resolved_model()
+        } else if use_strata {
+            active_model_b
+        } else {
+            let ini_raw = fs::read_to_string(&modeller_ini_b).unwrap_or_default();
+            let sections = parse_ini_sections(&ini_raw);
+            if sections.contains_key(&active_model_b) && active_model_b != "strata" {
+                active_model_b
+            } else {
+                sections
+                    .keys()
+                    .find(|k| *k != "*" && *k != "strata")
+                    .cloned()
+                    .unwrap_or(active_model_b)
+            }
+        };
+        (cloud_provider, use_strata, backend_base, request_model)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            None,
+            false,
+            state.paths.llama_base(),
+            active_model.to_string(),
+        )
+    });
+    PreparedChat { messages, llm_user_text, est_tokens, use_strata, backend_base, request_model, cloud_provider }
 }
 
 /// Aktif bir sohbetteki kısa/zamirli takip mesajlarında (`bu tasarımına kaç puan verirsin`,
@@ -546,7 +398,34 @@ pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::should_inject_auto_context;
+    use super::*;
+
+    #[test]
+    fn live_history_survives_until_the_model_changes() {
+        let sid = "test-live-history";
+        let messages = [json!({ "role": "system", "content": "eski" }), json!({ "role": "user", "content": "Session folder: `C:\\x`" })];
+        snapshot_session_live_messages(sid, "m1", &messages);
+        let history = live_history(sid, "m1").unwrap();
+        assert_eq!(history, messages[1..], "sistem istemi her turda yeniden kurulur");
+        assert!(history_mentions(&history, "Session folder: `C:\\x`"));
+        assert!(!history_mentions(&history, "Session folder: `C:\\y`"));
+        assert!(live_history(sid, "m2").is_none());
+        invalidate_session_prefix_cache(sid);
+        assert!(live_history(sid, "m1").is_none());
+    }
+
+    #[test]
+    fn embedding_is_skipped_for_a_while_after_repeated_failures() {
+        let breaker = EmbedBreaker { failures: AtomicU32::new(0), closed_until_ms: AtomicI64::new(0) };
+        breaker.record(false);
+        breaker.record(false);
+        breaker.record(true);
+        breaker.record(false);
+        breaker.record(false);
+        assert!(breaker.allows());
+        breaker.record(false);
+        assert!(!breaker.allows());
+    }
 
     #[test]
     fn skips_auto_context_on_short_deictic_followups_in_active_chat() {

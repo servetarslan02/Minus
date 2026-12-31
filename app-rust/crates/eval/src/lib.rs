@@ -5,7 +5,7 @@
 //! - Anthropic + bulut OpenAI istek sanitizasyonu (`sanitize_openai_cloud_payload`) doğrulaması
 
 use minus_agent::{
-    extract_healed_tool_calls, heal_tool_arguments, PrefixStablePrompt, ThinkingStreamSplitter,
+    extract_healed_tool_calls, heal_tool_arguments, strip_wrapped_context, system_prompt, wrap_user_message, ThinkingStreamSplitter,
 };
 use serde::{Deserialize, Serialize};
 
@@ -158,20 +158,12 @@ pub fn run_core_eval_suite() -> EvalReport {
     }
 
     // 3) Prefix-Stable Prompt Cache determinizmi + dinamik sızıntı kontrolü
-    let p1 = PrefixStablePrompt::build("Kurallar", "AGENTS", "Hafıza", "Araçlar", "Tur-1", "RAG-1");
-    let p2 = PrefixStablePrompt::build("Kurallar", "AGENTS", "Hafıza", "Araçlar", "Tur-2", "RAG-2");
-    let w1 = p1.wrap_user_message("A");
-    let w2 = p2.wrap_user_message("B");
-    let prefix_stable = p1.system_prefix == p2.system_prefix
-        && !p1.system_prefix.contains("Tur-1")
-        && !p1.system_prefix.contains("RAG-1")
-        && !p2.system_prefix.contains("Tur-2")
-        && !p2.system_prefix.contains("RAG-2")
-        && w1.contains("Tur-1")
-        && w1.contains("RAG-1")
-        && w2.contains("Tur-2")
-        && w2.contains("RAG-2")
-        && w1 != w2;
+    let turn = wrap_user_message("A", "Klasör-1", "RAG-1");
+    let prefix_stable = system_prompt(&["Kurallar", "", "Araçlar"]) == "Kurallar\n\nAraçlar"
+        && turn.starts_with("A\n")
+        && turn.contains("Klasör-1")
+        && turn.contains("RAG-1")
+        && strip_wrapped_context(&turn) == "A";
     if !prefix_stable {
         failures.push("Prefix-stable prompt önek tutarsızlığı veya dinamik sızıntı".into());
     }

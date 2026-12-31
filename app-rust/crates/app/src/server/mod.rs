@@ -31,7 +31,7 @@ use minus_agent::{
     scan_strata_model_path, send_llama_chat_stream, start_llama_server,
     start_strata_server, stop_llama_server, stop_strata_server, trim_head_tail,
     update_io_guard_config, AppState, GenerationRunStore,
-    LiveMetrics, PrefixStablePrompt, ProgressGuard, ProgressVerdict, RepetitionGuard, ToolObservation, StreamJob, StreamJobInner,
+    LiveMetrics, ProgressGuard, ProgressVerdict, RepetitionGuard, ToolObservation, StreamJob, StreamJobInner,
     ThinkingStreamSplitter,
 };
 use minus_engine::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
@@ -280,7 +280,7 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             }
             return Json(m).into_response();
         }
-        if let Some(mut m) = fetch_strata_metrics_json(&state.http).await {
+        if let Some(mut m) = fetch_strata_metrics_json(&state.http, state.paths.strata_port, false).await {
             if let Some(obj) = m.as_object_mut() {
                 obj.insert("compaction".to_string(), compact_stats);
             }

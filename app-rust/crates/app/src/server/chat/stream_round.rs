@@ -186,8 +186,29 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, mut progress: Tu
 async fn restart_engine(state: &Arc<AppState>) -> bool {
     // Bağlantı, süreç bitişinden bir an önce kopar.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    super::prefix_pin::forget();
     let state = state.clone();
     tokio::task::spawn_blocking(move || minus_agent::strata_mgr::restart_lost_engine(&state)).await.unwrap_or(false)
+}
+
+/// Sohbet isteğinin gövdesi. Önek ısıtması da aynı gövdeyi gönderir ki motor aynı metni görsün.
+pub(super) fn chat_payload(model: &str, messages: &[Value], tools: &Value, effort: &str) -> Value {
+    let thinking = effort != "off";
+    json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "cache_prompt": true,
+        "tools": tools,
+        "tool_choice": "auto",
+        "reasoning_effort": if thinking { effort } else { "none" },
+        "chat_template_kwargs": {
+            "enable_thinking": thinking,
+            "preserve_thinking": thinking,
+            "reasoning_effort": effort
+        }
+    })
 }
 
 async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> StreamRoundOutcome {
@@ -195,35 +216,10 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
     let TurnProgress { full_text, full_reasoning, total_gen_tok, sent_stopped, rep_guard, turn_telem, sentence_buf, total_tool_healed, total_tool_errors } = progress;
     let push = |b: Bytes| push_sse_event(job_bg, b);
     let mut context_overflow = false;
-    let chat_template_kwargs = if reasoning_effort_bg == "off" {
-                    json!({
-                        "enable_thinking": false,
-                        "preserve_thinking": false,
-                        "reasoning_effort": "off"
-                    })
-                } else {
-                    json!({
-                        "enable_thinking": true,
-                        "preserve_thinking": true,
-                        "reasoning_effort": reasoning_effort_bg
-                    })
-                };
-                let top_level_effort = if reasoning_effort_bg == "off" {
-                    "none"
-                } else {
-                    reasoning_effort_bg
-                };
-                let mut llama_payload = json!({
-                    "model": request_model,
-                    "messages": messages,
-                    "stream": true,
-                    "stream_options": { "include_usage": true },
-                    "cache_prompt": true,
-                    "tools": tools_schema,
-                    "tool_choice": "auto",
-                    "reasoning_effort": top_level_effort,
-                    "chat_template_kwargs": chat_template_kwargs
-                });
+                let mut llama_payload = chat_payload(request_model, messages, tools_schema, reasoning_effort_bg);
+                let is_strata = cloud_provider.is_none() && is_strata_url(backend_base);
+                let pin = if is_strata { super::prefix_pin::request_pin(&mut llama_payload, tools_schema) } else { None };
+                let pin_requested = llama_payload.get("strata_prefix").is_some();
                 // Son mesaj yarım kalmış bir yanıtsa model yeni tura başlamaz, son harften sürdürür.
                 if cloud_provider.is_none() && messages.last().is_some_and(|m| m["role"] == "assistant") {
                     llama_payload["continue_final_message"] = json!(true);
@@ -234,8 +230,7 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                 {
                     obj.insert("max_tokens".to_string(), json!(mt));
                 }
-                if cloud_provider.is_none()
-                    && minus_agent::is_strata_url(backend_base)
+                if is_strata
                     && let Some(cfg) = minus_agent::find_strata_config_for_model(request_model)
                     && let Some(samp) = cfg.get("sampling").and_then(|v| v.as_object())
                     && let Some(obj) = llama_payload.as_object_mut()
@@ -783,6 +778,10 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                             entry.3 = Some(loop_err);
                         }
                 }
+    if let Some(hash) = pin.filter(|_| turn_telem.prompt_tokens > 0) {
+        let prefix = super::prefix_pin::prefix_tokens(messages, tools_schema, turn_telem.prompt_tokens);
+        super::prefix_pin::confirm(hash, pin_requested, turn_telem.cached_tokens, prefix);
+    }
     StreamRoundOutcome {
         round_text,
         calls_to_run,
@@ -855,7 +854,7 @@ fn engine_is_down(text: &str) -> bool {
     .any(|phrase| low.contains(phrase))
 }
 
-fn is_model_loading_error(code: u16, txt: &str) -> bool {
+pub(super) fn is_model_loading_error(code: u16, txt: &str) -> bool {
     if engine_is_down(txt) {
         return false;
     }

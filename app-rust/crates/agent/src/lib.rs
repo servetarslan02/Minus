@@ -26,7 +26,7 @@ pub use context::{
     clear_old_tool_results, estimate_messages_tokens, hard_clamp_context,
     is_context_overflow_error, is_read_only_tool, load_instruction_files,
     micro_compact_tool_results, offload_large_tool_output, prepend_notice_to_or_insert_user,
-    GenerationRunStore, PrefixStablePrompt, QueuedPrompt,
+    strip_wrapped_context, system_prompt, wrap_user_message, GenerationRunStore, QueuedPrompt,
 };
 pub use healing::{
     extract_healed_tool_calls, split_text_tool_calls, ToolTagHold, find_code_spans, heal_tool_arguments, repair_relaxed_json,
@@ -323,8 +323,9 @@ pub fn build_compaction_summary(messages: &[Value], max_chars: usize) -> String 
 
         match role {
             "user" => {
-                if !raw_content.is_empty() {
-                    user_msgs.push(raw_content);
+                let own_text = strip_wrapped_context(&raw_content).trim();
+                if !own_text.is_empty() {
+                    user_msgs.push(own_text.to_string());
                 }
             }
             "assistant" => {

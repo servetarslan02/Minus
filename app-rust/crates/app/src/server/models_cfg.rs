@@ -756,6 +756,7 @@ pub(super) async fn api_models_configure(
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
                 if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                     started_server = true;
+                    chat::prefix_pin::spawn_warmup(state.clone());
                     load_triggered = true;
                     load_ok = true;
                     strata_note = res
@@ -783,6 +784,7 @@ pub(super) async fn api_models_configure(
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
                 if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                     started_server = true;
+                    chat::prefix_pin::spawn_warmup(state.clone());
                     load_triggered = true;
                     load_ok = true;
                     strata_note = Some(if switching_profile && !restart_strata {
@@ -900,6 +902,12 @@ pub(super) async fn api_models_configure(
     .into_response()
 }
 
+fn warm_up_if_started(state: &Arc<AppState>, result: &Value) {
+    if result["ok"] == true {
+        chat::prefix_pin::spawn_warmup(state.clone());
+    }
+}
+
 pub(super) async fn api_strata_server(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -929,6 +937,7 @@ pub(super) async fn api_strata_server(
             })
                 .await
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            warm_up_if_started(&state, &res);
             Json(res)
         }
         "stop" => {
@@ -954,6 +963,7 @@ pub(super) async fn api_strata_server(
             })
             .await
             .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            warm_up_if_started(&state, &res);
             Json(res)
         }
         _ => Json(json!({ "ok": false, "error": format!("Bilinmeyen Strata action: {action}") })),

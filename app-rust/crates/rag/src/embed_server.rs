@@ -1,7 +1,7 @@
 //! Yerel GGUF Embedding Sunucusu (`llama-server.exe --embedding --port 18084 -ngl 0`).
 //! CPU'da çalışarak GPU VRAM'inden 0 MB harcar; `ProcessSupervisor` (Job Object) altında yönetilir.
 
-use minus_core::{invalidate_port_cache, port_open, AppPaths, ProcessSupervisor};
+use minus_core::{port_open, AppPaths, ProcessSupervisor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -294,7 +294,6 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    invalidate_port_cache(DEFAULT_EMBED_PORT);
     if port_open(DEFAULT_EMBED_PORT) {
         return json!({ "ok": true, "already_running": true, "port": DEFAULT_EMBED_PORT });
     }
@@ -354,7 +353,6 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
                         "error": format!("embed-server erken kapandı ({status}); logs\\embed-server.log kontrol et.")
                     });
                 }
-                invalidate_port_cache(DEFAULT_EMBED_PORT);
                 if port_open(DEFAULT_EMBED_PORT) {
                     return json!({
                         "ok": true,

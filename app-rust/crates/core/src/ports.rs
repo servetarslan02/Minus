@@ -1,11 +1,6 @@
 //! Loopback portları: açık mı, kim tutuyor, boş olan hangisi.
 
-use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{LazyLock, Mutex, PoisonError},
-    time::{Duration, Instant},
-};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use windows::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
     NetworkManagement::IpHelper::{
@@ -15,33 +10,9 @@ use windows::Win32::{
     Networking::WinSock::{AF_INET, AF_INET6},
 };
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(15);
-const PROBE_TTL: Duration = Duration::from_millis(400);
-
-static PROBES: LazyLock<Mutex<HashMap<u16, (bool, Instant)>>> = LazyLock::new(Mutex::default);
-
-/// Portta dinleyen var mı? Sonuç 400 ms saklanır; durum yoklaması sıcak yollarda bedava kalır.
+/// Portta dinleyen var mı? Windows'un dinleyen soketler tablosundan okunur; kapalı porta bağlanmayı beklemez.
 pub fn port_open(port: u16) -> bool {
-    let cached = PROBES.lock().unwrap_or_else(PoisonError::into_inner).get(&port).copied();
-    match cached {
-        Some((open, at)) if at.elapsed() < PROBE_TTL => open,
-        _ => port_open_uncached(port),
-    }
-}
-
-pub fn port_open_uncached(port: u16) -> bool {
-    let open = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))]
-        .iter()
-        .any(|addr| TcpStream::connect_timeout(addr, PROBE_TIMEOUT).is_ok());
-    PROBES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(port, (open, Instant::now()));
-    open
-}
-
-pub fn invalidate_port_cache(port: u16) {
-    PROBES.lock().unwrap_or_else(PoisonError::into_inner).remove(&port);
+    pid_listening_on(port).is_some()
 }
 
 /// Tarayıcıların güvenlik nedeniyle bağlanmayı reddettiği portlar (Fetch standardı, "bad port").
@@ -171,12 +142,10 @@ mod tests {
         for host in ["127.0.0.1", "::1"] {
             let Ok(listener) = TcpListener::bind((host, 0)) else { continue };
             let port = listener.local_addr().unwrap().port();
-            assert!(port_open_uncached(port), "{host}");
+            assert!(port_open(port), "{host}");
             assert_eq!(pid_listening_on(port), Some(std::process::id()), "{host}");
             assert_ne!(find_available_port(port, 5), Some(port), "{host}");
             drop(listener);
-            assert!(port_open(port), "sonuç saklanmalı");
-            invalidate_port_cache(port);
             assert!(!port_open(port), "{host}");
             assert_eq!(pid_listening_on(port), None, "{host}");
         }

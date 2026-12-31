@@ -121,7 +121,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     });
     let strata_metrics_fut = async {
         if strata_up {
-            fetch_strata_metrics_json_fresh(&state.http, false).await
+            fetch_strata_metrics_json(&state.http, state.paths.strata_port, false).await
         } else {
             None
         }
@@ -634,92 +634,49 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
     None
 }
 
-pub(super) async fn fetch_strata_metrics_json(http: &Client) -> Option<Value> {
-    fetch_strata_metrics_json_fresh(http, false).await
+/// Ayarlı porttaki Strata'nın hız ve istek sayaçları.
+pub(super) async fn fetch_strata_metrics_json(http: &Client, strata_port: u16, bypass_cache: bool) -> Option<Value> {
+    use std::time::Instant;
+    type Cached = (u16, Instant, Option<Value>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    if !bypass_cache && let Some((port, at, value)) = &*CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        let ttl = Duration::from_millis(if value.is_some() { 200 } else { 500 });
+        if *port == strata_port && at.elapsed() < ttl {
+            return value.clone();
+        }
+    }
+    let value = read_strata_metrics(http, strata_port).await;
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((strata_port, Instant::now(), value.clone()));
+    value
 }
 
-pub(super) async fn fetch_strata_metrics_json_fresh(http: &Client, bypass_cache: bool) -> Option<Value> {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static LAST_OK: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
-    type StrataRespCache = OnceLock<Mutex<Option<(Instant, Option<Value>)>>>;
-    static RESP_CACHE: StrataRespCache = OnceLock::new();
-    let cache = LAST_OK.get_or_init(|| Mutex::new(None));
-    let resp_cache = RESP_CACHE.get_or_init(|| Mutex::new(None));
-
-    if !bypass_cache
-        && let Ok(guard) = resp_cache.lock()
-            && let Some((ts, ref cached_val)) = *guard {
-                let ttl = if cached_val.is_some() {
-                    Duration::from_millis(200)
-                } else {
-                    Duration::from_millis(500)
-                };
-                if ts.elapsed() < ttl {
-                    return cached_val.clone();
-                }
-            }
-
-    let mut candidates: Vec<(u16, String)> = Vec::with_capacity(8);
-    if let Ok(guard) = cache.lock()
-        && let Some(ref prev) = *guard {
-            candidates.push(prev.clone());
-        }
-    for (inst_port, key) in load_strata_instances() {
-        if candidates.iter().all(|(cp, ck)| *cp != inst_port || *ck != key) {
-            candidates.push((inst_port, key));
-        }
+async fn read_strata_metrics(http: &Client, port: u16) -> Option<Value> {
+    if !tokio::task::spawn_blocking(move || port_open(port)).await.unwrap_or(false) {
+        return None;
     }
-    let global_key = minus_agent::get_strata_api_key().unwrap_or_default();
-    let configured_port = minus_core::strata_port();
-    let mut probe_ports: Vec<u16> = vec![configured_port];
-    if let Some(ap) = minus_agent::strata_mgr::get_active_strata_port()
-        && !probe_ports.contains(&ap)
-    {
-        probe_ports.push(ap);
-    }
-    for p in [47831u16, 18500u16, 18501u16] {
-        if !probe_ports.contains(&p) {
-            probe_ports.push(p);
-        }
-    }
-    for p in probe_ports {
-        if !global_key.is_empty() && candidates.iter().all(|(cp, ck)| *cp != p || *ck != global_key) {
-            candidates.push((p, global_key.clone()));
-        }
-        if candidates.iter().all(|(cp, ck)| *cp != p || !ck.is_empty()) {
-            candidates.push((p, String::new()));
-        }
-    }
-    for (p, key) in candidates {
-        let open = tokio::task::spawn_blocking(move || port_open(p))
-            .await
-            .unwrap_or(false);
-        if !open {
+    let mut keys: Vec<String> = minus_agent::get_strata_api_key().into_iter().collect();
+    keys.extend(load_strata_instances().into_iter().filter(|(p, _)| *p == port).map(|(_, key)| key));
+    keys.push(String::new());
+    let mut tried: Vec<String> = Vec::new();
+    for key in keys {
+        if tried.contains(&key) {
             continue;
         }
         let mut req = http
-            .get(format!("http://127.0.0.1:{p}/metrics"))
+            .get(format!("http://127.0.0.1:{port}/metrics"))
             .header(header::ACCEPT, "application/json")
             .timeout(Duration::from_millis(800));
         if !key.is_empty() {
-            req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+            req = req.bearer_auth(&key);
         }
+        tried.push(key);
         if let Ok(resp) = req.send().await
             && resp.status().is_success()
-                && let Ok(v) = resp.json::<Value>().await
-                    && (v.get("live").is_some() || v.get("totals").is_some()) {
-                        if let Ok(mut guard) = cache.lock() {
-                            *guard = Some((p, key));
-                        }
-                        if let Ok(mut guard) = resp_cache.lock() {
-                            *guard = Some((Instant::now(), Some(v.clone())));
-                        }
-                        return Some(v);
-                    }
-    }
-    if let Ok(mut guard) = resp_cache.lock() {
-        *guard = Some((Instant::now(), None));
+            && let Ok(v) = resp.json::<Value>().await
+            && (v.get("live").is_some() || v.get("totals").is_some())
+        {
+            return Some(v);
+        }
     }
     None
 }

@@ -940,7 +940,6 @@ pub fn launch_cdp_browser(
 ) -> Value {
     let _launch_guard = CDP_LAUNCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if cdp_port_ready(cdp_port) {
-        minus_core::invalidate_port_cache(cdp_port);
         return json!({
             "ok": true,
             "ready": true,
@@ -998,7 +997,6 @@ pub fn launch_cdp_browser(
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 if ready {
-                    minus_core::invalidate_port_cache(cdp_port);
                     return json!({
                         "ok": true,
                         "ready": true,

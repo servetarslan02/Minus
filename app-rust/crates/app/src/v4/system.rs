@@ -676,11 +676,7 @@ pub async fn api_audio_control(
         }
         ("whisper", "stop") => {
             let sup = state.supervisor.clone();
-            let stopped = tokio::task::spawn_blocking(move || {
-                let s = sup.stop_child("whisper-server");
-                minus_core::invalidate_port_cache(DEFAULT_WHISPER_PORT);
-                s
-            })
+            let stopped = tokio::task::spawn_blocking(move || sup.stop_child("whisper-server"))
             .await
             .unwrap_or(false);
             Json(json!({ "ok": true, "stopped": stopped }))
@@ -709,11 +705,7 @@ pub async fn api_audio_control(
         }
         ("tts", "stop") => {
             let sup = state.supervisor.clone();
-            let stopped = tokio::task::spawn_blocking(move || {
-                let s = sup.stop_child("audiocpp-server");
-                minus_core::invalidate_port_cache(DEFAULT_AUDIO_TTS_PORT);
-                s
-            })
+            let stopped = tokio::task::spawn_blocking(move || sup.stop_child("audiocpp-server"))
             .await
             .unwrap_or(false);
             Json(json!({ "ok": true, "stopped": stopped }))

@@ -92,7 +92,6 @@ fn verify_spawned_server(
     let pid = supervisor.register_child(supervisor_name, child, true);
     let deadline = Instant::now() + Duration::from_millis(wait_ms.max(8000));
     loop {
-        minus_core::invalidate_port_cache(port);
         if http_health_ready(port) {
             return json!({
                 "ok": true,
@@ -225,7 +224,6 @@ pub fn start_whisper_server(
         return json!({ "ok": false, "error": "Geçersiz Whisper portu (0)." });
     }
     let _guard = WHISPER_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    minus_core::invalidate_port_cache(port);
     if port_open(port) {
         return json!({ "ok": true, "already_running": true, "port_ready": true, "port": port });
     }
@@ -308,7 +306,6 @@ pub fn start_audio_tts_server_with_opts(
         return json!({ "ok": false, "error": "Geçersiz Audio.cpp TTS portu (0)." });
     }
     let _guard = TTS_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    minus_core::invalidate_port_cache(port);
     if port_open(port) {
         return json!({ "ok": true, "already_running": true, "port_ready": true, "port": port });
     }
