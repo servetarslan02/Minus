@@ -212,11 +212,15 @@ pub fn search_text(matcher: &LineMatcher, text: &str, context: usize, limit: usi
 /// `\\?\` önekini atar ve mümkünse yolu çalışma alanına göreli yazar.
 pub fn display_path(path: &Path, workspace: &Path) -> String {
     let clean = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    let (p, w) = (clean(path), clean(workspace));
-    match p.get(..w.len()) {
-        Some(head) if head.eq_ignore_ascii_case(&w) && p[w.len()..].starts_with('\\') => p[w.len() + 1..].to_string(),
-        _ => p,
-    }
+    let inside = |p: &str, w: &str| {
+        let head = p.get(..w.len()).filter(|_| !w.is_empty())?;
+        (head.eq_ignore_ascii_case(w) && p[w.len()..].starts_with('\\')).then(|| p[w.len() + 1..].to_string())
+    };
+    let p = clean(path);
+    // Klasör kısa adla (`RUNNER~1`) ya da bağlantı üzerinden verilmişse arama sonucu gerçek yolu taşır.
+    inside(&p, &clean(workspace))
+        .or_else(|| inside(&p, &clean(&workspace.canonicalize().ok()?)))
+        .unwrap_or(p)
 }
 
 fn walker(root: &Path, respect_ignore: bool, blocked: PathFilter) -> WalkBuilder {
@@ -461,6 +465,22 @@ pub fn find_files(root: &Path, workspace: &Path, pattern: &str, max_results: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_is_relative_even_through_a_link() {
+        let root = std::env::temp_dir().join(format!("minus-display-{}", std::process::id()));
+        let (real, link) = (root.join("real"), root.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("b.txt"), "x").unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+        assert!(made.status.success());
+        let found = link.join("b.txt").canonicalize().unwrap();
+        assert_eq!(display_path(&found, &link), "b.txt");
+        assert_eq!(display_path(&found, &real), "b.txt");
+        assert!(display_path(&found, Path::new("")).ends_with(r"real\b.txt"));
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn hit(q: &str, re: Option<bool>, text: &str) -> bool {
         search_text(&LineMatcher::compile(q, re).unwrap(), text, 0, 10).1 > 0
