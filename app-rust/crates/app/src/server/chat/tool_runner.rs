@@ -197,13 +197,8 @@ async fn run_rag_search_tool(
 ) -> ToolExecResult {
     let q = parsed_args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let lim = parsed_args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-    let (mut q_vecs, _mode) = if !q.trim().is_empty() {
-        let safe_q = minus_browser::redact_sensitive_text(&q);
-        fetch_embeddings_smart(&state.http, &state.paths.data_dir, &[safe_q]).await
-    } else {
-        (None, "fts5_hash")
-    };
-    let q_emb = q_vecs.as_mut().and_then(|v| v.pop());
+    let embedded = if q.trim().is_empty() { None } else { embed_texts(&state.paths.data_dir, EmbedRole::Query, &[minus_browser::redact_sensitive_text(&q)]).await };
+    let q_emb = embedded.and_then(|mut e| e.vectors.pop());
     let data_dir = state.paths.data_dir.clone();
     let hits = tokio::task::spawn_blocking(move || {
         let rag = RagStore::new(&data_dir);
@@ -458,7 +453,7 @@ pub(super) async fn run_round_tools(
                                 .iter()
                                 .map(|c| minus_browser::redact_sensitive_text(c))
                                 .collect();
-                            let (vecs, _mode) = fetch_embeddings_smart(&state_bg.http, &state_bg.paths.data_dir, &safe_chunks).await;
+                            let vecs = embed_texts(&state_bg.paths.data_dir, EmbedRole::Document, &safe_chunks).await.map(|e| e.vectors);
                             let data_dir = state_bg.paths.data_dir.clone();
                             let path_c = path.clone();
                             let res = tokio::task::spawn_blocking(move || {

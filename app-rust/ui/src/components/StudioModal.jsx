@@ -41,20 +41,20 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     skills, selectedSkill, setSelectedSkill, skillContent, setSkillContent,
     selectedSkills, setSelectedSkills, creatingSkill, setCreatingSkill,
     newSkillForm, setNewSkillForm,
-    memData, memList, memCategories, memQ, setMemQ, memCat, setMemCat,
+    memData, memList, memCategories, memQ, setMemQ, memCat, setMemCat, memArchived, setMemArchived,
     selectedMems, setSelectedMems, newMem, setNewMem,
     notes, noteName, setNoteName, noteContent, setNoteContent,
     todosData, newTodoText, setNewTodoText,
     psCmd, setPsCmd, psOut,
     logs, logName, logQ, setLogQ, logContent,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
-    loadMemory, addMemory, delMemory, bulkDeleteMems, backupMemory, pruneMemory,
+    loadMemory, addMemory, delMemory, archiveMemory, bulkDeleteMems, backupMemory, pruneMemory,
     loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, runPs, runQuickAction,
   } = kn;
   const loadedTabsRef = useRef(new Set());
   const lastToolsFilterRef = useRef("|");
-  const lastMemFilterRef = useRef("|");
+  const lastMemFilterRef = useRef("||");
 
   useEffect(() => {
     if (open && initialTab) setTab(initialTab);
@@ -95,12 +95,12 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
 
   useEffect(() => {
     if (!open || tab !== "memory") return;
-    const key = `${memCat}|${memQ}`;
+    const key = `${memCat}|${memQ}|${memArchived ? "arsiv" : ""}`;
     if (lastMemFilterRef.current === key) return;
     lastMemFilterRef.current = key;
-    const t = setTimeout(() => loadTab("memory"), 150);
+    const t = setTimeout(() => loadTab("memory"), 300);
     return () => clearTimeout(t);
-  }, [open, tab, memQ, memCat]);
+  }, [open, tab, memQ, memCat, memArchived]);
 
   useEffect(() => {
     if (!open || tab !== "models") return;
@@ -417,12 +417,15 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       setMemQ={setMemQ}
                       memCat={memCat}
                       setMemCat={setMemCat}
+                      memArchived={memArchived}
+                      setMemArchived={setMemArchived}
                       selectedMems={selectedMems}
                       setSelectedMems={setSelectedMems}
                       newMem={newMem}
                       setNewMem={setNewMem}
                       addMemory={addMemory}
                       delMemory={delMemory}
+                      archiveMemory={archiveMemory}
                       bulkDeleteMems={bulkDeleteMems}
                       backupMemory={backupMemory}
                       pruneMemory={pruneMemory}

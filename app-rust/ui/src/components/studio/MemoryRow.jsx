@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Check, Copy, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, Check, Copy, Trash2 } from "lucide-react";
 import { Badge } from "../ui.jsx";
 import { Checkbox } from "./StudioPrimitives.jsx";
 
@@ -13,7 +13,7 @@ function parseKeywords(raw) {
     .slice(0, 6);
 }
 
-const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle, onCopy, onDelete }) {
+const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle, onCopy, onArchive, onDelete }) {
   const tags = useMemo(() => parseKeywords(m.keywords), [m.keywords]);
   return (
     <div
@@ -78,6 +78,15 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
           ) : (
             <Copy className="w-3.5 h-3.5" />
           )}
+        </button>
+        <button
+          type="button"
+          data-testid="memory-archive-btn"
+          onClick={() => onArchive(m.id, m.status === "active")}
+          title={m.status === "active" ? "Arşive kaldır" : "Arşivden geri al"}
+          className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+        >
+          {m.status === "active" ? <Archive className="w-3.5 h-3.5" /> : <ArchiveRestore className="w-3.5 h-3.5" />}
         </button>
         <button
           type="button"

@@ -614,50 +614,50 @@ pub async fn v1_embeddings(
             .unwrap_or_else(|e| e.into_inner());
         cfg.enabled && cfg.disable_tools_remote
     };
-    if !inputs.is_empty() && allow_smart_cloud {
-        let (vecs_opt, mode) =
-            minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &inputs).await;
-        if let Some(vecs) = vecs_opt {
-            let data: Vec<Value> = vecs
-                .into_iter()
-                .enumerate()
-                .map(|(i, emb)| {
-                    json!({
-                        "object": "embedding",
-                        "index": i,
-                        "embedding": emb
-                    })
+    if !inputs.is_empty()
+        && allow_smart_cloud
+        && let Some(embedded) = minus_rag::embed_texts(&state.paths.data_dir, minus_rag::EmbedRole::Document, &inputs).await
+    {
+        let (mode, vecs) = (embedded.source.label(), embedded.vectors);
+        let data: Vec<Value> = vecs
+            .into_iter()
+            .enumerate()
+            .map(|(i, emb)| {
+                json!({
+                    "object": "embedding",
+                    "index": i,
+                    "embedding": emb
                 })
-                .collect();
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("emb"),
-                ts_ms: now_ms(),
-                protocol: format!("embeddings_{mode}"),
-                endpoint: "/v1/embeddings".into(),
-                client: "embeddings".into(),
-                model: model_label.clone(),
-                status: 200,
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: None,
-                replay_payload: None,
-            });
-            return (
-                StatusCode::OK,
-                Json(json!({
-                    "object": "list",
-                    "data": data,
-                    "model": model_label,
-                    "provider_mode": mode
-                })),
-            )
-                .into_response();
-        }
+            })
+            .collect();
+        global_api_monitor().record(ApiTraceEntry {
+            id: ApiMonitor::next_id("emb"),
+            ts_ms: now_ms(),
+            protocol: format!("embeddings_{mode}"),
+            endpoint: "/v1/embeddings".into(),
+            client: "embeddings".into(),
+            model: model_label.clone(),
+            status: 200,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            cache_hit_pct: 0.0,
+            ttft_ms: 0.0,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            healed_tools: 0,
+            error: None,
+            replay_payload: None,
+        });
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "object": "list",
+                "data": data,
+                "model": model_label,
+                "provider_mode": mode
+            })),
+        )
+            .into_response();
     }
 
     let embed_up = tokio::task::spawn_blocking(|| port_open(minus_rag::DEFAULT_EMBED_PORT))

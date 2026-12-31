@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory::{remember_blocking, NewFact, Remembered};
 
 pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
     let out = match name {
@@ -6,7 +7,17 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("");
             let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
-            let rows = list_memories_scoped(&state.paths.memory_db, q, cat, ws, 20);
+            let vector = crate::memory::query_vector_blocking(&crate::memory::Memory::new(&state.paths), q);
+            let query = MemoryQuery { text: q, vector: vector.as_ref(), category: cat, workspace: ws, limit: 10, relevance: Relevance::Loose };
+            let found = search_memories(&state.paths.memory_db, &query);
+            crate::memory::mark_used(&state.paths.memory_db, &found);
+            let rows: Vec<Value> = found
+                .iter()
+                .map(|m| json!({ "id": m["id"], "content": m["content"], "category": m["category"], "updated_at": m["updated_at"] }))
+                .collect();
+            if rows.is_empty() {
+                return Some("No matching memory.".to_string());
+            }
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "memory_status" => {
@@ -79,34 +90,17 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 .clamp(1, 3650);
             let raw_imp = args.get("max_importance").and_then(|v| v.as_f64()).unwrap_or(0.35);
             let max_importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.35 };
+            let stale = match prune_old_memories(&state.paths.memory_db, max_age_days, max_importance, dry_run) {
+                Ok(n) => n,
+                Err(e) => return Some(format!("Error: {e}")),
+            };
             if dry_run {
-                if !state.paths.memory_db.exists() {
-                    format!(
-                        "Önizleme (dry_run): 0 eski/düşük önem kayıt budanacak (max_age_days={max_age_days}, max_importance={max_importance:.2})."
-                    )
-                } else {
-                    match open_sqlite_ro(&state.paths.memory_db) {
-                        Ok(conn) => {
-                            let would_delete: i64 = conn
-                                .query_row(
-                                    "SELECT COUNT(*) FROM memory_items WHERE status = 'active' AND importance <= ?1 AND datetime(COALESCE(updated_at, created_at)) <= datetime('now', ?2)",
-                                    params![max_importance, format!("-{max_age_days} days")],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            format!(
-                                "Önizleme (dry_run): {would_delete} eski/düşük önem kayıt budanacak (max_age_days={max_age_days}, max_importance={max_importance:.2})."
-                            )
-                        }
-                        Err(e) => format!(
-                            "Hafıza konsolidasyon önizleme hatası ({}): {e}",
-                            state.paths.memory_db.display()
-                        ),
-                    }
-                }
+                format!("Preview: {stale} unused low-importance memories would be archived (max_age_days={max_age_days}, max_importance={max_importance:.2}). Nothing is ever deleted.")
             } else {
-                let pruned = prune_old_memories(&state.paths.memory_db, max_age_days, max_importance);
-                format!("Hafıza konsolide edildi: {pruned} eski/düşük önem kayıt budandı.")
+                match minus_memory::consolidate_memories(&state.paths.memory_db) {
+                    Ok(done) => format!("Memory consolidated: {} duplicates merged, {stale} unused low-importance memories archived. Nothing was deleted.", done["merged"]),
+                    Err(e) => format!("Error: {e}"),
+                }
             }
         }
         "memory_archive" => {
@@ -131,17 +125,18 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             if icerik.is_empty() {
                 return Some("Error: content is empty".to_string());
             }
-            match add_memory_scoped(&state.paths.memory_db, icerik, cat, kw, imp, ws) {
-                Ok(id) => {
-                    crate::v4::extras::spawn_memory_embedding_for_id(
-                        state.http.clone(),
-                        state.paths.data_dir.clone(),
-                        state.paths.memory_db.clone(),
-                        id,
-                        icerik.to_string(),
-                    );
-                    format!("Memory saved (id={id}, category={cat}).")
-                }
+            let memory = crate::memory::Memory::new(&state.paths);
+            let fact = NewFact { content: icerik.into(), category: cat.into(), keywords: kw.into(), importance: imp, workspace: ws.into() };
+            let done = match remember_blocking(&memory, fact) {
+                Ok(Remembered::Known(id, known)) => Ok(format!("Already remembered (id={id}): {known}\nThis fact is stored; do not add it again.")),
+                Ok(Remembered::Added(id)) => Ok(format!("Memory saved (id={id}, category={cat}). This fact is stored; do not add it again.")),
+                Ok(Remembered::Replaced(id, old)) => Ok(format!("Memory saved (id={id}) and replaced outdated memory {old:?}. This fact is stored; do not add it again.")),
+                Err(e) => Err(e),
+            };
+            crate::memory::index_in_background(memory.clone());
+            crate::memory::refresh_summary_in_background(memory, Vec::new());
+            match done {
+                Ok(report) => report,
                 Err(e) => format!("Error: {e}"),
             }
         }
@@ -190,14 +185,24 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.7 });
             match supersede_memory(&state.paths.memory_db, old_id, icerik, cat, imp) {
                 Ok(new_id) => {
-                    crate::v4::extras::spawn_memory_embedding_for_id(
-                        state.http.clone(),
-                        state.paths.data_dir.clone(),
-                        state.paths.memory_db.clone(),
-                        new_id,
-                        icerik.to_string(),
-                    );
+                    let memory = crate::memory::Memory::new(&state.paths);
+                    crate::memory::index_in_background(memory.clone());
+                    crate::memory::refresh_summary_in_background(memory, Vec::new());
                     format!("Memory updated non-destructively: old id={old_id} (superseded) -> new id={new_id}.")
+                }
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        "memory_delete" => {
+            let Some(id) = args.get("id").and_then(|v| v.as_i64()) else {
+                return Some("Error: id is required. Find it with memory_search.".to_string());
+            };
+            match minus_memory::delete_memory(&state.paths.memory_db, id) {
+                Ok(removed) if removed.is_empty() => format!("No memory with id={id}. Find the right id with memory_search."),
+                Ok(removed) => {
+                    let report = format!("Deleted permanently (id={id}): {}", removed[0]);
+                    crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), removed);
+                    report
                 }
                 Err(e) => format!("Error: {e}"),
             }
@@ -445,6 +450,9 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     if entries.is_empty() {
                         return Some("Hata: tasks listesi boş".to_string());
                     }
+                    if todos::just_finished(&todos_path, &entries) {
+                        return Some("This plan was finished a moment ago and its results are above. No new plan was created. Write your final answer now; if the user has asked for the work again since, just do it without a plan.".to_string());
+                    }
                     match todos::create_todos_batch(&todos_path, &entries, replace) {
                         Ok(items) => todos::render_for_model(&items),
                         Err(e) => format!("Error: {e}"),
@@ -465,7 +473,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                                 .filter(|it| it.get("durum").and_then(|v| v.as_str()) != Some("bitti"))
                                 .collect();
                             if open.is_empty() {
-                                format!("Görev güncellendi: {id}. Tüm plan tamamlandı.")
+                                format!("Step {id} updated. The whole plan is finished. Do not start it again; write your final answer to the user now.")
                             } else {
                                 format!("Görev güncellendi: {id}. Kalan adımlar:\n{}", todos::render_for_model(&open))
                             }

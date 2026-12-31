@@ -310,7 +310,7 @@ pub fn handle_mcp_jsonrpc_full(
         "resources/read" => {
             let uri = req.pointer("/params/uri").and_then(|v| v.as_str()).unwrap_or("").trim();
             let text_res = if uri == "minus://memory/summary" {
-                Ok(build_session_start_context(memory_db))
+                Ok(build_session_start_context(memory_db, ""))
             } else if let Some(name) = uri.strip_prefix("minus://notes/") {
                 read_note(notes_dir, name).map_err(|e| e.to_string())
             } else if let Some(name) = uri.strip_prefix("minus://skills/") {
@@ -519,7 +519,21 @@ pub fn handle_mcp_jsonrpc_full(
                     if raw_lim == 0 {
                         json!([])
                     } else {
-                        json!(minus_memory::list_memories_scoped(memory_db, q, cat, ws, (raw_lim as usize).clamp(1, 200)))
+                        let vector = minus_rag::embed_query_blocking(data_dir, q, |model| minus_memory::vectors_complete(memory_db, model))
+                            .and_then(|e| Some(minus_memory::QueryVector { model: e.model, values: e.vectors.into_iter().next()? }));
+                        let found = minus_memory::search_memories(
+                            memory_db,
+                            &minus_memory::MemoryQuery {
+                                text: q,
+                                vector: vector.as_ref(),
+                                category: cat,
+                                workspace: ws,
+                                limit: (raw_lim as usize).clamp(1, 200),
+                                relevance: minus_memory::Relevance::Loose,
+                            },
+                        );
+                        minus_memory::touch_memory_access(memory_db, &found.iter().filter_map(|m| m["id"].as_i64()).collect::<Vec<_>>());
+                        json!(found)
                     }
                 }
                 "memory_add" => {

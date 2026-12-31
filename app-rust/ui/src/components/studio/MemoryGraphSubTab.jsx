@@ -26,6 +26,11 @@ export default function MemoryGraphSubTab({
           </span>
           <Badge tone="neutral" className="tabular shrink-0">{edges.length} ilişki</Badge>
         </div>
+        {lastExtract?.status === "error" && (
+          <span className="text-[10.5px] text-[var(--danger-text)] truncate max-w-[420px]" title={lastExtract.reason}>
+            Son çıkarım yapılamadı: {lastExtract.reason}
+          </span>
+        )}
         {lastExtract?.status === "ok" && (
           <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)]">
             Son çıkarım: +{lastExtract.memories_added} hafıza, +{lastExtract.edges_added} ilişki

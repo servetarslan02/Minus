@@ -70,6 +70,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/workspace/symbols", get(api_workspace_symbols))
                 .route("/api/workspace/symbol-body", get(api_workspace_symbol_body))
                 .route("/api/memory/{id}", delete(api_memory_del))
+                .route("/api/memory/{id}/archive", post(api_memory_archive))
                 .route("/api/notes", get(api_notes_list).post(api_notes_save))
                 .route("/api/notes/search", get(api_notes_search))
                 .route("/api/notes/{name}", get(api_notes_get).delete(api_notes_delete))

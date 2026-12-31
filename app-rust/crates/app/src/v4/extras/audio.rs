@@ -352,9 +352,7 @@ pub async fn api_audio_stt(
         .unwrap_or_default();
 
     // 2. Katman: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo)
-    if let Some((acc, tok)) = minus_rag::discover_cloudflare_creds(&cfg)
-        && minus_rag::is_valid_cf_account_id(&acc)
-    {
+    for minus_rag::CloudflareAccount { account: acc, token: tok } in minus_rag::discover_cloudflare_accounts(&cfg) {
         let cf_url = format!(
             "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/@cf/openai/whisper-large-v3-turbo",
             acc.trim()
@@ -397,6 +395,7 @@ pub async fn api_audio_stt(
                         "cloudflare_whisper: sessizlik halüsinasyonu filtrelendi".to_string()
                     };
                 }
+                break;
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
@@ -412,9 +411,9 @@ pub async fn api_audio_stt(
         }
     }
 
-    // 3. Katman: Gemini gemini-2.5-flash audio inline_data (4 anahtar dönüşümlü, başlık üzerinden)
+    // 3. Katman: Gemini gemini-3.1-flash-lite audio inline_data (anahtarlar sırayla denenir)
     const GEMINI_STT_URL: &str =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent";
     for key in minus_rag::discover_gemini_keys(&cfg) {
         let prompt_text = if lang == "tr" {
             "Bu ses kaydındaki konuşmayı yalnızca Türkçe metin olarak yaz. Konuşma yoksa boş döndür.".to_string()

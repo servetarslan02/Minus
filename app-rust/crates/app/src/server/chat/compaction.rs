@@ -451,9 +451,9 @@ fn kept_position(conn: &rusqlite::Connection, sid: &str, tail: &[Value]) -> rusq
 
 /// Özeti sohbete kaydeder; sonraki yüklemeler eski mesajlar yerine onu kullanır.
 pub(super) async fn persist(state: &Arc<AppState>, sid: &str, tail: Vec<Value>, block: String) -> bool {
-    let (db, sid) = (state.paths.session_db.clone(), sid.to_string());
+    let (db, memory_db, sid) = (state.paths.session_db.clone(), state.paths.memory_db.clone(), sid.to_string());
     let saved = tokio::task::spawn_blocking(move || {
-        with_db_write(&db, |conn| {
+        let saved = with_db_write(&db, |conn| {
             let tx = conn.transaction()?;
             let Some(position) = kept_position(&tx, &sid, &tail)? else {
                 return Ok(false);
@@ -461,7 +461,11 @@ pub(super) async fn persist(state: &Arc<AppState>, sid: &str, tail: Vec<Value>, 
             save_compaction(&tx, &sid, position, &block)?;
             tx.commit()?;
             Ok(true)
-        })
+        });
+        if saved == Ok(true) {
+            record_episode(&db, &memory_db, &sid, &block);
+        }
+        saved
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -475,6 +479,17 @@ pub(super) async fn persist(state: &Arc<AppState>, sid: &str, tail: Vec<Value>, 
             eprintln!("[minus-compaction] özet kaydedilemedi: {e}");
             false
         }
+    }
+}
+
+/// Özeti hafızanın olay listesine de yazar; sohbet silinse bile ne yapıldığı orada kalır.
+fn record_episode(session_db: &Path, memory_db: &Path, sid: &str, block: &str) {
+    let title: String = open_sqlite_ro(session_db)
+        .and_then(|conn| conn.query_row("SELECT COALESCE(title, '') FROM sessions WHERE id = ?1", [sid], |r| r.get(0)))
+        .unwrap_or_default();
+    let summary = section(block, "summary").unwrap_or(block);
+    if let Err(e) = minus_memory::record_memory_episode(memory_db, sid, &title, summary) {
+        eprintln!("[minus-compaction] özet olay listesine yazılamadı: {e}");
     }
 }
 

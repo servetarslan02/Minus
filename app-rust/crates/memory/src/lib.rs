@@ -1,4 +1,6 @@
 pub mod extras;
+mod schema;
+mod search;
 pub mod sqlite_gate;
 pub use extras::{
     build_skill_catalog, episodic_run_to_skill, list_episodic_runs, list_skill_catalog_entries,
@@ -8,8 +10,8 @@ pub use extras::{
 pub use sqlite_gate::{open_sqlite_wal, with_db_write};
 pub use context::normalize_workspace_key;
 
-use rusqlite::{params, Connection};
-use serde_json::{json, Map, Value};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{Map, Value};
 use std::{
     fs,
     path::Path,
@@ -20,9 +22,11 @@ use std::{
 pub const MAX_BACKUPS: usize = 4;
 /// `global_ozet.py` / `hooks_bridge.py` kuralı: Büyük Özet bağlam bütçesi (karakter).
 pub const GLOBAL_SUMMARY_MAX_CHARS: usize = 1800;
-/// `hooks_bridge.py` kuralı: oturum başlangıcında en fazla 6 aktif çekirdek hafıza, her biri 100 karakter.
+/// Oturum başında verilen çekirdek hafıza: en önemli birkaç kayıt, kısaltılmış.
 pub const SESSION_START_MEMORY_LIMIT: usize = 6;
-pub const SESSION_START_MEMORY_MAX_CHARS: usize = 100;
+pub const SESSION_START_MEMORY_MAX_CHARS: usize = 240;
+/// Mesaja kendiliğinden eklenen en fazla kayıt sayısı.
+pub const PROMPT_MEMORY_LIMIT: usize = 4;
 
 /// Dış bağımlılık olmadan Unix saniyeden `YYYYMMDD` tarih etiketi üretir.
 pub(crate) fn ymd_from_unix_secs(secs: i64) -> String {
@@ -147,531 +151,215 @@ pub fn save_web_metrics(path: &Path, map: &Map<String, Value>) {
     }
 }
 
-const MEMORY_SCHEMA_VERSION: i64 = 2;
-
-pub(crate) fn ensure_memory_schema_migrated(conn: &Connection) {
-    if !table_exists(conn, "memory_items") {
-        return;
-    }
-    let uv: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap_or(0);
-    if uv >= MEMORY_SCHEMA_VERSION {
-        return;
-    }
-    let cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(memory_items)")
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| r.get::<_, String>(1))
-                .ok()
-                .map(|rows| rows.flatten().collect())
-        })
-        .unwrap_or_default();
-    if !cols.iter().any(|n| n == "workspace") {
-        let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN workspace TEXT NOT NULL DEFAULT '';");
-    }
-    if !cols.iter().any(|n| n == "access_count") {
-        let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;");
-    }
-    if !cols.iter().any(|n| n == "last_accessed_at") {
-        let _ = conn.execute_batch("ALTER TABLE memory_items ADD COLUMN last_accessed_at TEXT;");
-    }
-    let _ = conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_memory_items_status_norm ON memory_items(status, normalized_content);
-         CREATE INDEX IF NOT EXISTS idx_memory_items_status_imp_id ON memory_items(status, importance DESC, id DESC);",
-    );
-    backfill_memory_fts_table(conn);
-    let _ = conn.execute_batch(&format!("PRAGMA user_version = {MEMORY_SCHEMA_VERSION};"));
-}
-
-fn backfill_memory_fts_table(conn: &Connection) {
-    if !table_exists(conn, "memory_items") {
-        return;
-    }
-    // Eski Python şemalı memory_items_fts (folded_text vb.) varsa yeni Rust şemasına otomatik göç et.
-    if table_exists(conn, "memory_items_fts") {
-        let has_norm_content = conn
-            .prepare("PRAGMA table_info(memory_items_fts)")
-            .ok()
-            .map(|mut st| {
-                st.query_map([], |r| r.get::<_, String>(1))
-                    .ok()
-                    .map(|rs| rs.flatten().any(|c| c == "norm_content"))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if !has_norm_content {
-            let _ = conn.execute("DROP TABLE IF EXISTS memory_items_fts", []);
-        }
-    }
-    let created = conn
-        .execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
-                norm_content,
-                norm_keywords,
-                norm_category,
-                tokenize='unicode61'
-            );",
-        )
-        .is_ok();
-    if !created {
-        return;
-    }
-    // Tek seferlik FTS5 doldurma/temizleme (PRAGMA user_version göçü sırasında çalışır)
-    let _ = conn.execute(
-        "DELETE FROM memory_items_fts WHERE rowid NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
-        [],
-    );
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, COALESCE(content, ''), COALESCE(keywords, ''), COALESCE(category, 'genel')
-         FROM memory_items
-         WHERE status = 'active'
-           AND id NOT IN (SELECT rowid FROM memory_items_fts)",
-    ) && let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    }) {
-        for (id, c, kw, cat) in rows.flatten() {
-            let _ = sync_memory_fts_row(conn, id, &c, &kw, &cat);
-        }
-    }
-}
-
-pub(crate) fn sync_memory_fts_row(
-    conn: &Connection,
-    id: i64,
-    content: &str,
-    keywords: &str,
-    category: &str,
-) -> Result<(), rusqlite::Error> {
-    if !table_exists(conn, "memory_items_fts") {
-        return Ok(());
-    }
-    conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id])?;
-    conn.execute(
-        "INSERT INTO memory_items_fts (rowid, norm_content, norm_keywords, norm_category) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            id,
-            normalize_tr_lower(content),
-            normalize_tr_lower(keywords),
-            normalize_tr_lower(category)
-        ],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn delete_memory_fts_row(conn: &Connection, id: i64) -> Result<(), rusqlite::Error> {
-    if table_exists(conn, "memory_items_fts") {
-        conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?1", params![id])?;
-    }
-    Ok(())
-}
-
-/// Bağlama enjekte edilen aktif hafıza kayıtlarının erişim sayacını ve son erişim zamanını
-/// tek bir SQLite transaction içinde atomik olarak günceller (FTS5 taraması yapmaz).
+/// Bağlama eklenen kayıtların kullanım sayacını ve son kullanım zamanını günceller.
 pub fn touch_memory_access(db_path: &Path, ids: &[i64]) {
     if ids.is_empty() || !db_path.exists() {
         return;
     }
-    let _ = with_db_write(db_path, |conn| {
-        if !table_exists(conn, "memory_items") {
-            return Ok(());
-        }
-        ensure_memory_schema_migrated(conn);
+    let result = with_db_write(db_path, |conn| {
+        schema::prepare(conn)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare(
-                "UPDATE memory_items SET access_count = COALESCE(access_count, 0) + 1, last_accessed_at = datetime('now') WHERE id = ?1",
-            )?;
-            for &id in ids {
-                stmt.execute(params![id])?;
-            }
+        for id in ids {
+            tx.execute("UPDATE memory_items SET access_count = access_count + 1, last_accessed_at = datetime('now') WHERE id = ?1", [id])?;
         }
-        tx.commit()?;
-        Ok(())
+        tx.commit()
     });
-}
-
-pub fn list_memories(db_path: &Path, search: &str, category: &str, limit: usize) -> Vec<Value> {
-    list_memories_scoped(db_path, search, category, "", limit)
-}
-
-pub fn list_memories_scoped(
-    db_path: &Path,
-    search: &str,
-    category: &str,
-    workspace: &str,
-    limit: usize,
-) -> Vec<Value> {
-    let ws_norm = normalize_workspace_key(workspace);
-    let s_low = normalize_tr_lower(search);
-    let mut items = Vec::new();
-    if !db_path.exists() || limit == 0 {
-        return items;
+    if let Err(e) = result {
+        eprintln!("[minus-memory] kullanım sayacı yazılamadı: {e}");
     }
-    if let Ok(conn) = open_sqlite_ro(db_path) {
-        let use_items = table_exists(&conn, "memory_items");
-        let cat_norm = normalize_tr_lower(category.trim());
-        let has_cat = !cat_norm.is_empty();
-        let scan_limit: i64 = if s_low.is_empty() && ws_norm.is_empty() && !has_cat {
-            limit as i64
-        } else {
-            (limit.saturating_mul(50)).max(5000) as i64
-        };
-        let cols: Vec<String> = if use_items {
-            conn.prepare("PRAGMA table_info(memory_items)")
-                .ok()
-                .and_then(|mut s| {
-                    s.query_map([], |r| r.get::<_, String>(1))
-                        .ok()
-                        .map(|rows| rows.flatten().collect())
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let has_ws_col = cols.iter().any(|n| n == "workspace");
-        let has_acc_col = cols.iter().any(|n| n == "access_count");
-        let has_last_acc = cols.iter().any(|n| n == "last_accessed_at");
-        let has_emb_col = cols.iter().any(|n| n == "embedding");
-        let has_upd_col = cols.iter().any(|n| n == "updated_at");
-        let sql = if use_items {
-            let ws_sel = if has_ws_col { "COALESCE(workspace, '')" } else { "''" };
-            let acc_sel = if has_acc_col { "COALESCE(access_count, 0)" } else { "0" };
-            let la_sel = if has_last_acc { "COALESCE(last_accessed_at, '')" } else { "''" };
-            let emb_sel = if has_emb_col { "CASE WHEN embedding IS NOT NULL AND length(embedding) > 0 THEN 1 ELSE 0 END" } else { "0" };
-            let upd_sel = if has_upd_col { "COALESCE(updated_at, created_at, '')" } else { "COALESCE(created_at, '')" };
-            format!(
-                "SELECT id, content, category, keywords, importance, created_at, memory_type, status, {ws_sel}, {acc_sel}, {la_sel}, {emb_sel}, {upd_sel} \
-                 FROM memory_items WHERE status = 'active' ORDER BY importance DESC, id DESC LIMIT ?1"
-            )
-        } else if table_exists(&conn, "memories") {
-            "SELECT id, content, category, keywords, importance, created_at, 'semantic', 'active', '', 0, '', 0, created_at FROM memories ORDER BY id DESC LIMIT ?1".to_string()
-        } else {
-            return items;
-        };
+}
 
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            let map_row = |r: &rusqlite::Row<'_>| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1).unwrap_or_default(),
-                    r.get::<_, String>(2).unwrap_or_else(|_| "genel".into()),
-                    r.get::<_, String>(3).unwrap_or_default(),
-                    r.get::<_, f64>(4).unwrap_or(0.5),
-                    r.get::<_, String>(5).unwrap_or_default(),
-                    r.get::<_, String>(6).unwrap_or_else(|_| "semantic".into()),
-                    r.get::<_, String>(7).unwrap_or_else(|_| "active".into()),
-                    r.get::<_, String>(8).unwrap_or_default(),
-                    r.get::<_, i64>(9).unwrap_or(0),
-                    r.get::<_, String>(10).unwrap_or_default(),
-                    r.get::<_, i64>(11).unwrap_or(0) > 0,
-                    r.get::<_, String>(12).unwrap_or_default(),
-                ))
-            };
-            let rows_res = stmt.query_map(params![scan_limit], map_row);
-            let mut ws_matched: Vec<Value> = Vec::new();
-            let mut global_matched: Vec<Value> = Vec::new();
-            if let Ok(rows) = rows_res {
-                for (id, content, cat, keywords, importance, created_at, memory_type, status, row_ws, access_count, last_accessed_at, has_embedding, updated_at) in
-                    rows.flatten()
-                {
-                    if has_cat && normalize_tr_lower(cat.trim()) != cat_norm {
-                        continue;
-                    }
-                    if !s_low.is_empty()
-                        && !normalize_tr_lower(&content).contains(&s_low)
-                        && !normalize_tr_lower(&keywords).contains(&s_low)
-                    {
-                        continue;
-                    }
-                    let row_ws_norm = normalize_workspace_key(&row_ws);
-                    if !ws_norm.is_empty() && !row_ws_norm.is_empty() && row_ws_norm != ws_norm {
-                        continue;
-                    }
-                    let age_days = crate::context::age_days_from_sqlite_ts(
-                        if !updated_at.is_empty() { &updated_at } else { &created_at },
-                    );
-                    let quality_score = crate::maintenance::compute_memory_quality_score(
-                        importance,
-                        age_days,
-                        access_count,
-                        false,
-                    );
-                    let obj = json!({
-                        "id": id,
-                        "content": content,
-                        "category": cat,
-                        "keywords": keywords,
-                        "importance": importance,
-                        "quality_score": (quality_score * 100.0).round() / 100.0,
-                        "created_at": created_at,
-                        "updated_at": updated_at,
-                        "memory_type": memory_type,
-                        "status": status,
-                        "workspace": row_ws,
-                        "access_count": access_count,
-                        "last_accessed_at": last_accessed_at,
-                        "has_embedding": has_embedding
-                    });
-                    if !ws_norm.is_empty() && row_ws_norm == ws_norm {
-                        ws_matched.push(obj);
-                        if ws_matched.len() >= limit {
-                            break;
-                        }
-                    } else if global_matched.len() < limit {
-                        global_matched.push(obj);
-                        if ws_norm.is_empty() && global_matched.len() >= limit {
-                            break;
-                        }
-                    }
-                }
+/// Kayıtları önem sırasıyla listeler; çalışma alanının kendi kayıtları önce gelir. Metinle arama `search_memories` ile yapılır.
+pub fn list_memories_scoped(db_path: &Path, category: &str, workspace: &str, status: &str, limit: usize) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Some(conn) = schema::open_memory(db_path) else { return Vec::new() };
+    let workspace = normalize_workspace_key(workspace);
+    let category = normalize_tr_lower(category.trim());
+    let run = || -> rusqlite::Result<Vec<Value>> {
+        let mut own = Vec::new();
+        let mut general = Vec::new();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {} FROM memory_items WHERE status = ?1 ORDER BY importance DESC, id DESC",
+            search::ITEM_COLUMNS
+        ))?;
+        let mut rows = statement.query([status])?;
+        while let Some(row) = rows.next()? {
+            let item = search::item_json(row)?;
+            if (!category.is_empty() && normalize_tr_lower(item["category"].as_str().unwrap_or("").trim()) != category)
+                || !search::visible_in(&item, &workspace)
+            {
+                continue;
             }
-            ws_matched.extend(global_matched);
-            ws_matched.truncate(limit);
-            items = ws_matched;
+            if !workspace.is_empty() && !item["workspace"].as_str().unwrap_or("").trim().is_empty() {
+                own.push(item);
+            } else if general.len() < limit {
+                general.push(item);
+            }
+            if own.len() >= limit || (workspace.is_empty() && general.len() >= limit) {
+                break;
+            }
         }
-    }
-    items
+        own.extend(general);
+        own.truncate(limit);
+        Ok(own)
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("[minus-memory] liste okunamadı: {e}");
+        Vec::new()
+    })
 }
 
-fn find_active_duplicate(
-    tx: &Connection,
-    norm: &str,
-    ws_norm: &str,
-) -> Result<Option<(i64, String, String)>, rusqlite::Error> {
-    let mut st = tx.prepare(
-        "SELECT id, COALESCE(keywords, ''), COALESCE(workspace, ''), COALESCE(category, 'genel')
-         FROM memory_items
-         WHERE status = 'active' AND normalized_content = ?1
-         ORDER BY id DESC",
+struct NewItem<'a> {
+    content: &'a str,
+    category: &'a str,
+    keywords: &'a str,
+    importance: f64,
+    workspace: &'a str,
+}
+
+/// Aynı metin aynı alanda zaten varsa onu günceller, yoksa yeni kayıt açar.
+fn insert_or_refresh(tx: &Connection, item: &NewItem<'_>) -> rusqlite::Result<i64> {
+    let normalized = normalize_tr_lower(item.content);
+    let workspace = normalize_workspace_key(item.workspace);
+    let same: Vec<(i64, String, String, String)> = tx
+        .prepare("SELECT id, COALESCE(keywords, ''), workspace, COALESCE(category, 'genel') FROM memory_items WHERE status = 'active' AND normalized_content = ?1 ORDER BY id DESC")?
+        .query_map([&normalized], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    if let Some((id, keywords, _, category)) = same.into_iter().find(|(_, _, own, _)| normalize_workspace_key(own) == workspace) {
+        let merged = merge_keywords_tr(&keywords, item.keywords);
+        tx.execute(
+            "UPDATE memory_items SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now') WHERE id = ?3",
+            params![item.importance, merged, id],
+        )?;
+        schema::index_text(tx, id, item.content, &merged, &category)?;
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, workspace, valid_from, created_at, updated_at)
+         VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', ?6, datetime('now'), datetime('now'), datetime('now'))",
+        params![item.category, item.content, normalized, item.keywords, item.importance, item.workspace],
     )?;
-    let rows = st.query_map(params![norm], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, kw, rws, cat) = row?;
-        if normalize_workspace_key(&rws) == ws_norm {
-            return Ok(Some((id, kw, cat)));
-        }
-    }
-    Ok(None)
+    let id = tx.last_insert_rowid();
+    schema::index_text(tx, id, item.content, item.keywords, item.category)?;
+    Ok(id)
 }
 
-pub fn add_memory(
-    db_path: &Path,
-    content: &str,
-    category: &str,
-    keywords: &str,
-    importance: f64,
-) -> Result<i64, String> {
-    add_memory_scoped(db_path, content, category, keywords, importance, "")
-}
-
-pub fn add_memory_scoped(
-    db_path: &Path,
-    content: &str,
-    category: &str,
-    keywords: &str,
-    importance: f64,
-    workspace: &str,
-) -> Result<i64, String> {
-    let content_clean = content.trim();
-    if content_clean.is_empty() {
+pub fn add_memory_scoped(db_path: &Path, content: &str, category: &str, keywords: &str, importance: f64, workspace: &str) -> Result<i64, String> {
+    let item = NewItem {
+        content: content.trim(),
+        category: Some(category.trim()).filter(|c| !c.is_empty()).unwrap_or("genel"),
+        keywords: keywords.trim(),
+        importance: if importance.is_finite() { importance.clamp(0.0, 1.0) } else { 0.7 },
+        workspace: workspace.trim(),
+    };
+    if item.content.is_empty() {
         return Err("Hafıza içeriği boş olamaz".into());
     }
-    let cat_clean = if category.trim().is_empty() { "genel" } else { category.trim() };
-    let kw_clean = keywords.trim();
-    let imp = if importance.is_finite() { importance.clamp(0.0, 1.0) } else { 0.7 };
-    let ws_clean = workspace.trim();
-    let ws_norm = normalize_workspace_key(ws_clean);
     with_db_write(db_path, |conn| {
-        if !table_exists(conn, "memory_items") && !table_exists(conn, "memories") {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS memory_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    memory_type TEXT NOT NULL DEFAULT 'semantic',
-                    category TEXT NOT NULL DEFAULT 'genel',
-                    content TEXT NOT NULL,
-                    normalized_content TEXT NOT NULL DEFAULT '',
-                    keywords TEXT NOT NULL DEFAULT '',
-                    importance REAL NOT NULL DEFAULT 0.7,
-                    confidence REAL NOT NULL DEFAULT 0.8,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    workspace TEXT NOT NULL DEFAULT '',
-                    valid_from TEXT NOT NULL DEFAULT (datetime('now')),
-                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-                );",
-            )?;
-        }
-        if table_exists(conn, "memory_items") {
-            ensure_memory_schema_migrated(conn);
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let norm = normalize_tr_lower(content_clean);
-            if let Some((existing_id, existing_kw, existing_cat)) =
-                find_active_duplicate(&tx, &norm, &ws_norm)?
-            {
-                let merged_kw = merge_keywords_tr(&existing_kw, kw_clean);
-                tx.execute(
-                    "UPDATE memory_items
-                     SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now')
-                     WHERE id = ?3",
-                    params![imp, merged_kw, existing_id],
-                )?;
-                sync_memory_fts_row(&tx, existing_id, content_clean, &merged_kw, &existing_cat)?;
-                tx.commit()?;
-                return Ok(existing_id);
-            }
-            tx.execute(
-                "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, workspace, valid_from, created_at, updated_at) \
-                 VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', ?6, datetime('now'), datetime('now'), datetime('now'))",
-                params![cat_clean, content_clean, norm, kw_clean, imp, ws_clean],
-            )?;
-            let new_id = tx.last_insert_rowid();
-            sync_memory_fts_row(&tx, new_id, content_clean, kw_clean, cat_clean)?;
-            tx.commit()?;
-            return Ok(new_id);
-        } else {
-            conn.execute(
-                "INSERT INTO memories (content, category, keywords, importance, created_at) VALUES (?1, ?2, ?3, ?4, datetime('now'))",
-                params![content_clean, cat_clean, kw_clean, imp],
-            )?;
-        }
-        Ok(conn.last_insert_rowid())
-    })
-}
-
-pub fn delete_memory(db_path: &Path, id: i64) -> Result<usize, String> {
-    if !db_path.exists() {
-        return Ok(0);
-    }
-    with_db_write(db_path, |conn| {
-        if table_exists(conn, "memory_items") {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let n = tx.execute("DELETE FROM memory_items WHERE id = ?1", params![id])?;
-            delete_memory_fts_row(&tx, id)?;
-            tx.commit()?;
-            Ok(n)
-        } else if table_exists(conn, "memories") {
-            conn.execute("DELETE FROM memories WHERE id = ?1", params![id])
-        } else {
-            Ok(0)
-        }
-    })
-}
-
-/// Letta tarzı tahribatsız hafıza güncellemesi: eski kaydı `superseded` işaretler, yeni kaydı ekler.
-pub fn supersede_memory(
-    db_path: &Path,
-    old_id: i64,
-    new_content: &str,
-    category: Option<&str>,
-    importance: Option<f64>,
-) -> Result<i64, String> {
-    let new_clean = new_content.trim();
-    if new_clean.is_empty() {
-        return Err("Yeni hafıza içeriği boş olamaz".into());
-    }
-    if !db_path.exists() {
-        return Err(format!("Güncellenecek hafıza kaydı bulunamadı (id={old_id})"));
-    }
-    with_db_write(db_path, |conn| {
-        if table_exists(conn, "memory_items") {
-            ensure_memory_schema_migrated(conn);
-        }
+        schema::prepare(conn)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let use_items = table_exists(&tx, "memory_items");
-        let (old_cat, old_imp, old_kw, old_ws) = if use_items {
-            let row = tx.query_row(
-                "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, ''), COALESCE(workspace, '')
-                 FROM memory_items WHERE id = ?1 AND status = 'active'",
-                params![old_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, f64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )?;
-            tx.execute(
-                "UPDATE memory_items SET status = 'superseded', updated_at = datetime('now') WHERE id = ?1",
-                params![old_id],
-            )?;
-            delete_memory_fts_row(&tx, old_id)?;
-            row
-        } else if table_exists(&tx, "memories") {
-            let old = tx.query_row(
-                "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, ''), ''
-                 FROM memories WHERE id = ?1",
-                params![old_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, f64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )?;
-            tx.execute("DELETE FROM memories WHERE id = ?1", params![old_id])?;
-            old
+        let id = insert_or_refresh(&tx, &item)?;
+        tx.commit()?;
+        Ok(id)
+    })
+}
+
+/// Kaydı kalıcı siler; yalnızca kullanıcının açık isteğiyle çağrılır. Kendiliğinden temizlik `set_memory_archived` kullanır.
+/// Kaydı ve onun yerini aldığı eski sürümleri kalıcı olarak siler; silinen metinleri döndürür.
+/// Bilgi eski Büyük Özet sürümlerinde de kalmasın diye özet geçmişi boşaltılır.
+pub fn delete_memory(db_path: &Path, id: i64) -> Result<Vec<String>, String> {
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    with_db_write(db_path, |conn| {
+        schema::prepare(conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let family: Vec<(i64, String)> = tx
+            .prepare(
+                "WITH RECURSIVE family(id) AS (SELECT ?1 UNION SELECT m.id FROM memory_items m JOIN family f ON m.merged_into = f.id)
+                 SELECT m.id, m.content FROM memory_items m JOIN family f ON m.id = f.id",
+            )?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (member, _) in &family {
+            tx.execute("DELETE FROM memory_items WHERE id = ?1", [member])?;
+            tx.execute("DELETE FROM memory_vectors WHERE memory_id = ?1", [member])?;
+            schema::unindex_text(&tx, *member)?;
+        }
+        if !family.is_empty() && table_exists(&tx, "global_summary_history") {
+            tx.execute("DELETE FROM global_summary_history", [])?;
+        }
+        tx.commit()?;
+        let deleted = family.into_iter().map(|(_, content)| content).collect();
+        Ok(deleted)
+    })
+}
+
+/// Kaydı arşive kaldırır ya da arşivden geri alır; içerik hiçbir durumda silinmez.
+pub fn set_memory_archived(db_path: &Path, id: i64, archived: bool) -> Result<bool, String> {
+    if !db_path.exists() {
+        return Ok(false);
+    }
+    with_db_write(db_path, |conn| {
+        schema::prepare(conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = if archived {
+            let changed = tx.execute("UPDATE memory_items SET status = 'archived', updated_at = datetime('now') WHERE id = ?1 AND status = 'active'", [id])?;
+            schema::unindex_text(&tx, id)?;
+            changed
         } else {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        };
-        let final_cat = category.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&old_cat);
-        let raw_imp = importance.unwrap_or(old_imp);
-        let final_imp = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { old_imp.clamp(0.0, 1.0) };
-        let new_id = if use_items {
-            let norm = normalize_tr_lower(new_clean);
-            let old_ws_norm = normalize_tr_lower(old_ws.trim());
-            if let Some((eid, ekw, ecat)) = find_active_duplicate(&tx, &norm, &old_ws_norm)? {
-                let merged_kw = merge_keywords_tr(&ekw, &old_kw);
-                tx.execute(
-                    "UPDATE memory_items SET importance = MAX(importance, ?1), keywords = ?2, updated_at = datetime('now') WHERE id = ?3",
-                    params![final_imp, merged_kw, eid],
+            let changed = tx.execute(
+                "UPDATE memory_items SET status = 'active', merged_into = NULL, updated_at = datetime('now') WHERE id = ?1 AND status != 'active'",
+                [id],
+            )?;
+            if changed > 0 {
+                let (content, keywords, category): (String, String, String) = tx.query_row(
+                    "SELECT content, COALESCE(keywords, ''), COALESCE(category, 'genel') FROM memory_items WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
-                sync_memory_fts_row(&tx, eid, new_clean, &merged_kw, &ecat)?;
-                eid
-            } else {
-                tx.execute(
-                    "INSERT INTO memory_items (memory_type, category, content, normalized_content, keywords, importance, confidence, status, workspace, valid_from, created_at, updated_at) \
-                     VALUES ('semantic', ?1, ?2, ?3, ?4, ?5, 0.8, 'active', ?6, datetime('now'), datetime('now'), datetime('now'))",
-                    params![final_cat, new_clean, norm, old_kw, final_imp, old_ws],
-                )?;
-                let nid = tx.last_insert_rowid();
-                sync_memory_fts_row(&tx, nid, new_clean, &old_kw, final_cat)?;
-                nid
+                schema::index_text(&tx, id, &content, &keywords, &category)?;
             }
-        } else {
-            tx.execute(
-                "INSERT INTO memories (content, category, keywords, importance, created_at) VALUES (?1, ?2, ?3, ?4, datetime('now'))",
-                params![new_clean, final_cat, old_kw, final_imp],
-            )?;
-            tx.last_insert_rowid()
+            changed
         };
         tx.commit()?;
-        Ok(new_id)
+        Ok(changed > 0)
     })
-    .map_err(|e| {
-        if e.contains("no rows") || e.contains("QueryReturnedNoRows") {
-            format!("Güncellenecek hafıza kaydı bulunamadı (id={old_id})")
-        } else {
-            e
-        }
-    })
+}
+
+/// Bilgi değiştiğinde yeni kaydı ekler, eskisini geçmiş olarak saklar (`superseded`, yenisine bağlı).
+pub fn supersede_memory(db_path: &Path, old_id: i64, new_content: &str, category: Option<&str>, importance: Option<f64>) -> Result<i64, String> {
+    let content = new_content.trim();
+    if content.is_empty() {
+        return Err("Yeni hafıza içeriği boş olamaz".into());
+    }
+    let missing = || format!("Güncellenecek hafıza kaydı bulunamadı (id={old_id})");
+    if !db_path.exists() {
+        return Err(missing());
+    }
+    let new_id = with_db_write(db_path, |conn| {
+        schema::prepare(conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old = tx
+            .query_row(
+                "SELECT COALESCE(category, 'genel'), COALESCE(importance, 0.7), COALESCE(keywords, ''), workspace FROM memory_items WHERE id = ?1 AND status = 'active'",
+                [old_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+            )
+            .optional()?;
+        let Some((old_category, old_importance, keywords, workspace)) = old else { return Ok(None) };
+        tx.execute("UPDATE memory_items SET status = 'superseded', updated_at = datetime('now') WHERE id = ?1", [old_id])?;
+        schema::unindex_text(&tx, old_id)?;
+        let importance = importance.filter(|v| v.is_finite()).unwrap_or(old_importance).clamp(0.0, 1.0);
+        let category = category.map(str::trim).filter(|c| !c.is_empty()).unwrap_or(&old_category);
+        let id = insert_or_refresh(&tx, &NewItem { content, category, keywords: &keywords, importance, workspace: &workspace })?;
+        tx.execute("UPDATE memory_items SET merged_into = ?1 WHERE id = ?2", [id, old_id])?;
+        tx.commit()?;
+        Ok(Some(id))
+    })?;
+    new_id.ok_or_else(missing)
 }
 
 
@@ -680,31 +368,55 @@ pub mod context;
 pub mod graph;
 pub mod maintenance;
 pub mod notes_skills;
-pub use context::{
-    build_auto_context, build_auto_context_scoped, build_prompt_context,
-    build_prompt_context_hybrid, build_prompt_context_hybrid_scoped,
-    build_prompt_context_hybrid_with_hits, build_session_start_context,
-    build_session_start_context_scoped,
-};
+pub use context::{build_prompt_context, build_session_start_context};
 pub use graph::{
     delete_memory_edge, memory_edge_stats, query_memory_edges, query_memory_edges_scoped,
-    set_memory_embedding, upsert_memory_edge, upsert_memory_edge_scoped,
+    upsert_memory_edge, upsert_memory_edge_scoped,
 };
-use graph::{cosine_sim_f32, decode_f32_le_bytes};
+pub use search::{
+    duplicate_of, memories_changed_since, memories_without_vector, search_memories, MemoryChanges, set_memory_vector, vectors_complete, MemoryQuery, QueryVector, Relevance,
+};
 pub use maintenance::{
-    backup_memory_db, clean_old_images, compute_memory_quality_score, consolidate_memories,
-    ensure_memory_quality_columns, prune_old_memories, recompute_quality_scores,
+    backup_memory_db, clean_old_images, compute_memory_quality_score, consolidate_memories, prune_old_memories,
     record_memory_episode, retention_clean_sessions, retention_clean_sessions_excluding,
     retention_find_old_sessions, search_sessions_history,
 };
 pub use notes_skills::{
     delete_note, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
-    list_notes, list_skills, read_note, save_global_summary, save_note, save_skill, search_notes,
+    list_notes, list_skills, load_global_summary, read_note, save_global_summary, save_note, save_skill, search_notes,
     upsert_skill_index, MAX_SKILL_BYTES,
 };
 
+/// Testlerin kısa yazımı: genel alan, vektörsüz.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn add_memory(db: &Path, content: &str, category: &str, keywords: &str, importance: f64) -> Result<i64, String> {
+        add_memory_scoped(db, content, category, keywords, importance, "")
+    }
+
+    pub(crate) fn list_memories(db: &Path, text: &str, category: &str, limit: usize) -> Vec<Value> {
+        let needle = normalize_tr_lower(text);
+        let mut items = list_memories_scoped(db, category, "", "active", usize::MAX);
+        items.retain(|m| normalize_tr_lower(&format!("{} {}", m["content"], m["keywords"])).contains(&needle));
+        items.truncate(limit);
+        items
+    }
+
+    pub(crate) fn vector(values: &[f32]) -> QueryVector {
+        QueryVector { model: "test".into(), values: values.to_vec() }
+    }
+
+    pub(crate) fn find(db: &Path, text: &str, workspace: &str, limit: usize) -> Vec<Value> {
+        search_memories(db, &MemoryQuery { text, vector: None, category: "", workspace, limit, relevance: Relevance::Strict })
+    }
+}
+
 #[cfg(test)]
 mod workspace_tests {
+    use serde_json::json;
+    use super::test_support::*;
     use super::*;
 
     #[test]
@@ -727,7 +439,7 @@ mod workspace_tests {
         add_memory_scoped(&tmp, "Proje B kurali", "karar", "b", 0.8, "C:\\projB").unwrap();
         add_memory_scoped(&tmp, "Genel tercih", "tercih", "g", 0.9, "").unwrap();
 
-        let a_list = list_memories_scoped(&tmp, "", "", "C:\\projA", 20);
+        let a_list = list_memories_scoped(&tmp, "", "C:\\projA", "active", 20);
         let contents_a: Vec<&str> = a_list.iter().filter_map(|v| v["content"].as_str()).collect();
         assert!(contents_a.contains(&"Proje A kurali"));
         assert!(contents_a.contains(&"Genel tercih"));
@@ -749,9 +461,9 @@ mod workspace_tests {
         let missing_db = base.join("never-created.db");
 
         // 1. Olmayan DB üzerinde delete/prune/query boş dosya oluşturmamalı ve hata fırlatmamalı
-        assert_eq!(delete_memory(&missing_db, 1).unwrap(), 0);
+        assert_eq!(delete_memory(&missing_db, 1), Ok(Vec::new()));
         assert_eq!(delete_memory_edge(&missing_db, 1).unwrap(), 0);
-        assert_eq!(prune_old_memories(&missing_db, 30, 0.4), 0);
+        assert_eq!(prune_old_memories(&missing_db, 30, 0.4, false).unwrap(), 0);
         assert!(list_memories(&missing_db, "", "", 20).is_empty());
         assert!(query_memory_edges(&missing_db, "test", true, 10).is_empty());
         assert!(supersede_memory(&missing_db, 1, "yeni", None, None).is_err());
@@ -772,7 +484,7 @@ mod workspace_tests {
         for i in 0..50 {
             add_memory_scoped(&db, &format!("ProjB dolgu kuralı #{i}"), "karar", "dolgu", 1.0, "C:\\ProjB").unwrap();
         }
-        let proj_a_list = list_memories_scoped(&db, "", "", "C:\\ProjA", 10);
+        let proj_a_list = list_memories_scoped(&db, "", "C:\\ProjA", "active", 10);
         assert!(
             proj_a_list.iter().any(|v| v["id"].as_i64() == Some(id_a)),
             "50 yüksek öncelikli başka workspace kaydı Proje A listesini aç bırakmamalı"
@@ -799,7 +511,7 @@ mod workspace_tests {
         for i in 0..25 {
             add_memory_scoped(&db, &format!("Global baskın kayıt #{i}"), "genel", "global", 1.0, "").unwrap();
         }
-        let ws_priority = list_memories_scoped(&db, "", "KARAR", "C:\\ProjA", 5);
+        let ws_priority = list_memories_scoped(&db, "KARAR", "C:\\ProjA", "active", 5);
         assert!(
             ws_priority.iter().any(|v| v["id"].as_i64() == Some(id_sup)),
             "25 global kayıt ve büyük harfli kategori filtresi varken proje kaydı düşmemeli"
@@ -816,13 +528,13 @@ mod workspace_tests {
         let id_old_hi = add_memory_scoped(&db, "Eski kritik karar korunmalı", "karar", "kritik", 0.95, "").unwrap();
         with_db_write(&db, |conn| {
             conn.execute(
-                "UPDATE memory_items SET created_at = datetime('now', '-120 days') WHERE id IN (?1, ?2)",
+                "UPDATE memory_items SET created_at = datetime('now', '-120 days'), updated_at = datetime('now', '-120 days') WHERE id IN (?1, ?2)",
                 params![id_old_temp, id_old_hi],
             )?;
             Ok(())
         })
         .unwrap();
-        let pruned_cnt = prune_old_memories(&db, 90, 0.35);
+        let pruned_cnt = prune_old_memories(&db, 90, 0.35, false).unwrap();
         assert!(pruned_cnt >= 1, "Eski düşük önemli temp kaydı budanmalı");
         assert!(list_memories(&db, "Eski geçici not budanmalı", "", 5).is_empty());
         assert_eq!(list_memories(&db, "Eski kritik karar korunmalı", "", 5).len(), 1);
@@ -843,17 +555,15 @@ mod workspace_tests {
         assert!(with_hist.iter().any(|e| e["object"] == "llama-v1" && e["status"] == "superseded"));
 
         // 7. Hibrit embedding + NaN/Inf vektör koruması + prompt-hook + session-start
-        set_memory_embedding(&db, id_sup, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        set_memory_vector(&db, id_sup, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
         // Bozuk NaN/Inf vektör mevcut geçerli embedding'i ezmemeli ve cosine_sim_f32 0.0 dönmeli
-        set_memory_embedding(&db, id_sup, &[f32::NAN, 1.0, 0.0, 0.0]).unwrap();
-        assert_eq!(cosine_sim_f32(&[f32::NAN, 1.0], &[1.0, 1.0]), 0.0);
-        assert_eq!(cosine_sim_f32(&[f32::INFINITY, 1.0], &[1.0, 1.0]), 0.0);
-        let hybrid = build_prompt_context_hybrid(&db, "Bu tamamen alakasız bir vektör sorgusu", Some(&[0.99, 0.05, 0.0, 0.0]));
+        assert!(set_memory_vector(&db, id_sup, &vector(&[f32::NAN, 1.0, 0.0, 0.0])).is_err());
+        let hybrid = build_prompt_context(&db, "Bu tamamen alakasız bir vektör sorgusu", "", Some(&vector(&[0.99, 0.05, 0.0, 0.0]))).0;
         assert!(hybrid.contains("Rust derleyici 1.86 kullan"), "Hibrit vektör araması eşleşmeli: {hybrid}");
-        assert!(build_prompt_context(&db, "/compact").is_empty());
-        assert!(build_prompt_context(&db, "kısa").is_empty());
+        assert!(build_prompt_context(&db, "/compact", "", None).0.is_empty());
+        assert!(build_prompt_context(&db, "kısa", "", None).0.is_empty());
         save_global_summary(&db, "Ana proje Minus Rust masaüstü ajanıdır.").unwrap();
-        let ss = build_session_start_context(&db);
+        let ss = build_session_start_context(&db, "");
         assert!(ss.contains("Ana proje Minus Rust masaüstü ajanıdır."));
 
         // 8. VACUUM INTO atomik yedekleme + aynı gün ikinci yedek + artık .tmp kalmaması
@@ -940,7 +650,7 @@ mod workspace_tests {
         })
         .unwrap();
 
-        let hits = build_auto_context(&db, "rust cargo workspace derleme", 5);
+        let hits = find(&db, "rust cargo workspace derleme", "", 5);
         assert!(hits.len() >= 2, "FTS5/BM25 her iki kaydı da bulmalı");
         assert_eq!(
             hits[0]["id"].as_i64(),
@@ -948,6 +658,7 @@ mod workspace_tests {
             "Eşit önemde taze kayıt recency decay nedeniyle önde olmalı"
         );
 
+        touch_memory_access(&db, &[fresh_id]);
         // touch_memory_access çalıştığını doğrula (access_count >= 1, last_accessed_at dolu)
         let listed = list_memories(&db, "cargo workspace", "", 10);
         let fresh_row = listed.iter().find(|r| r["id"].as_i64() == Some(fresh_id)).unwrap();
@@ -1081,7 +792,7 @@ mod workspace_tests {
         })
         .unwrap();
 
-        let ctx = build_auto_context(&db, &format!("{deep_token} nedir?"), 10);
+        let ctx = find(&db, &format!("{deep_token} nedir?"), "", 10);
         assert!(
             ctx.iter().any(|v| v["content"].as_str().unwrap_or("").contains(deep_token)),
             "300 satır limitinin dışındaki FTS5 kaydı build_auto_context içinde bulunmalı; ctx={ctx:?}"
@@ -1152,12 +863,8 @@ mod workspace_tests {
             0.9,
         )
         .unwrap();
-        set_memory_embedding(&hyb_db, sem_id, &[1.0, 0.0, 0.0, 0.0]).unwrap();
-        let hyb_ctx = build_prompt_context_hybrid(
-            &hyb_db,
-            "AlfaBetaSorgu hakkında bilgi ver",
-            Some(&[0.99, 0.01, 0.0, 0.0]),
-        );
+        set_memory_vector(&hyb_db, sem_id, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
+        let hyb_ctx = build_prompt_context(&hyb_db, "SözlükselAday AlfaBetaSorgu", "", Some(&vector(&[0.99, 0.01, 0.0, 0.0]))).0;
         assert!(
             hyb_ctx.contains("AnlamsalZirveKaydi999"),
             "3 sözlüksel kayıt doluyken yüksek benzerlikli vektör kaydı 1 yuva alabilmeli; ctx={hyb_ctx}"
@@ -1201,39 +908,37 @@ mod workspace_tests {
             "C:\\ProjBeta",
         )
         .unwrap();
-        set_memory_embedding(&db, id_inj, &[1.0, 0.0, 0.0, 0.0]).unwrap();
-        set_memory_embedding(&db, id_other, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        set_memory_vector(&db, id_inj, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
+        set_memory_vector(&db, id_other, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
 
-        let ss = build_session_start_context_scoped(&db, "C:\\ProjAlpha");
+        let ss = build_session_start_context(&db, "C:\\ProjAlpha");
         assert!(!ss.contains("</sistem_arka_plan_baglami>"), "Session start etiketi kaçırmalı: {ss}");
         assert!(ss.contains("ProjeAlpha kuralı"), "Aktif workspace kaydı görünmeli: {ss}");
         assert!(!ss.contains("ProjeBeta gizli kuralı"), "Başka workspace kaydı sızmamalı: {ss}");
 
         // 2. Hibrit bağlam workspace izolasyonu + touch_access=false TTFT koruması
-        let (hyb_ctx, hit_ids) = build_prompt_context_hybrid_with_hits(
+        let (hyb_ctx, hit_ids) = build_prompt_context(
             &db,
             "ProjeAlpha kuralları nelerdir detaylı anlat",
             "C:\\ProjAlpha",
-            Some(&[1.0, 0.0, 0.0, 0.0]),
-            false,
+            Some(&vector(&[1.0, 0.0, 0.0, 0.0])),
         );
         assert!(!hyb_ctx.contains("</sistem_arka_plan_baglami>"));
         assert!(hyb_ctx.contains("ProjeAlpha kuralı"));
         assert!(!hyb_ctx.contains("ProjeBeta gizli kuralı"), "Vektör araması başka workspace'i sızdırmamalı");
         assert!(hit_ids.contains(&id_inj));
-        let before_touch = list_memories_scoped(&db, "ProjeAlpha kuralı", "", "C:\\ProjAlpha", 5);
+        let before_touch = list_memories_scoped(&db, "", "C:\\ProjAlpha", "active", 5);
         assert_eq!(before_touch[0]["access_count"].as_i64(), Some(0), "touch_access=false yazma yapmamalı");
         touch_memory_access(&db, &hit_ids);
-        let after_touch = list_memories_scoped(&db, "ProjeAlpha kuralı", "", "C:\\ProjAlpha", 5);
+        let after_touch = list_memories_scoped(&db, "", "C:\\ProjAlpha", "active", 5);
         assert_eq!(after_touch[0]["access_count"].as_i64(), Some(1), "Toplu touch_memory_access 1 artırmalı");
 
         // 3. Tekrarlanan sorgu tokenları skoru yapay şişirmemeli
         let id_single = add_memory_scoped(&db, "Vulkan motoru testi", "genel", "vulkan", 0.5, "").unwrap();
         let id_multi = add_memory_scoped(&db, "Vulkan shader derleme hattı", "genel", "vulkan, shader, derleme", 0.5, "").unwrap();
-        let res = build_auto_context(&db, "vulkan vulkan vulkan vulkan shader derleme", 2);
-        assert_eq!(res.len(), 2);
-        assert_eq!(res[0]["id"].as_i64(), Some(id_multi), "Çoklu özgül eşleşme, tekrarlı tek kelimeden önde olmalı");
-        assert_eq!(res[1]["id"].as_i64(), Some(id_single));
+        let res = find(&db, "vulkan vulkan vulkan vulkan shader derleme", "", 2);
+        let found: Vec<_> = res.iter().filter_map(|m| m["id"].as_i64()).collect();
+        assert_eq!(found, [id_multi], "yalnızca tek genel kelimesi tutan {id_single} kendiliğinden eklenmemeli");
 
         // 4. Legacy `memories` tablosunda supersede_memory eski satırı silmeli (çift kayıt olmamalı)
         let leg_db = base.join("legacy.db");
@@ -1292,7 +997,7 @@ mod workspace_tests {
         let stored_obj = dev_res[0]["object"].as_str().unwrap();
         assert!(stored_obj.chars().count() <= 400, "DB object tavanı aşıldı: {}", stored_obj.chars().count());
         assert!(!stored_obj.contains('\0') && !stored_obj.contains('\n'));
-        let (ctx_str, _) = build_prompt_context_hybrid_with_hits(&db, "DevDugum icerik bilgisini göster", "", None, false);
+        let (ctx_str, _) = build_prompt_context(&db, "DevDugum icerik bilgisini göster", "", None);
         assert!(ctx_str.contains("DevDugum") && ctx_str.len() < 1200, "Bağlam kenar kısaltması çalışmalı: {}", ctx_str.len());
 
         // P1-1: Workspace izolasyonu (ProjB, ProjA kenarını superseded yapmamalı ve sızdırmamalı)
@@ -1361,7 +1066,7 @@ mod workspace_tests {
                 .unwrap();
             (uv, i1, i2)
         };
-        assert_eq!(uv, 2);
+        assert_eq!(uv, 3);
         assert_eq!(idx_norm, 1);
         assert_eq!(idx_imp, 1);
 
@@ -1387,7 +1092,7 @@ mod workspace_tests {
 
         // delete_memory hem memory_items hem memory_items_fts satırını tek transaction'da silmeli
         let id2 = add_memory_scoped(&db, "Silinecek FTS kaydı", "test", "sil", 0.5, "").unwrap();
-        assert_eq!(delete_memory(&db, id2).unwrap(), 1);
+        assert_eq!(delete_memory(&db, id2).unwrap().len(), 1);
         let fts_after: i64 = open_sqlite_ro(&db)
             .unwrap()
             .query_row("SELECT COUNT(*) FROM memory_items_fts WHERE rowid = ?1", params![id2], |r| r.get(0))

@@ -28,8 +28,8 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
   const [embedCfg, setEmbedCfg] = useState({
     provider: "auto",
     api_url: "https://generativelanguage.googleapis.com/v1beta/openai/embeddings",
-    model: "gemini-embedding-001",
-    cf_model: "@cf/baai/bge-m3",
+    model: "gemini-embedding-2",
+    cf_model: "@cf/qwen/qwen3-embedding-0.6b",
     api_key: "",
     has_api_key: false,
     api_key_masked: "",

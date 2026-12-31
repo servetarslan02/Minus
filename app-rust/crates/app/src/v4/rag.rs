@@ -5,7 +5,7 @@ use axum::{extract::State, Json};
 use minus_agent::AppState;
 use minus_core::{now_ms, port_open};
 use minus_rag::{
-    chunk_text_smart, discover_cloudflare_creds, discover_gemini_keys, fetch_embeddings_smart,
+    chunk_text_smart, discover_cloudflare_accounts, discover_gemini_keys, embed_texts, EmbedRole,
     find_local_embedding_gguf, load_embed_config, save_embed_config, start_embedding_server,
     test_cloud_embeddings, EmbedConfig, RagStore, DEFAULT_EMBED_PORT,
 };
@@ -33,7 +33,7 @@ pub async fn api_rag_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
         let rag = RagStore::new(&data_dir);
         let cfg = load_embed_config(&data_dir);
         let gem_keys = discover_gemini_keys(&cfg).len();
-        let cf_ready = discover_cloudflare_creds(&cfg).is_some();
+        let cf_ready = !discover_cloudflare_accounts(&cfg).is_empty();
         json!({
             "ok": true,
             "stats": rag.stats(),
@@ -56,7 +56,7 @@ pub async fn api_rag_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
 pub async fn api_rag_embed_config_get(State(state): State<Arc<AppState>>) -> Json<Value> {
     let cfg = load_embed_config(&state.paths.data_dir);
     let gem_keys = discover_gemini_keys(&cfg).len();
-    let cf_ready = discover_cloudflare_creds(&cfg).is_some();
+    let cf_ready = !discover_cloudflare_accounts(&cfg).is_empty();
     Json(json!({
         "ok": true,
         "provider": cfg.provider,
@@ -146,14 +146,14 @@ pub async fn api_rag_embed_config_post(
             "cf_account_id_masked": mask_key(&cfg.cf_account_id),
             "has_cf_token": !cfg.cf_api_token.trim().is_empty(),
             "gemini_env_keys_count": discover_gemini_keys(&cfg).len(),
-            "cloudflare_env_ready": discover_cloudflare_creds(&cfg).is_some()
+            "cloudflare_env_ready": !discover_cloudflare_accounts(&cfg).is_empty()
         })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
 
 pub async fn api_rag_embed_test(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(test_cloud_embeddings(&state.http, &state.paths.data_dir).await)
+    Json(test_cloud_embeddings(&state.paths.data_dir).await)
 }
 
 pub async fn api_rag_embed_control(
@@ -205,7 +205,9 @@ pub async fn api_rag_ingest(
     if chunks.len() > MAX_CHUNKS {
         chunks.truncate(MAX_CHUNKS);
     }
-    let (neural_vecs, mode) = fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
+    let embedded = embed_texts(&state.paths.data_dir, EmbedRole::Document, &chunks).await;
+    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
+    let neural_vecs = embedded.map(|e| e.vectors);
     let dim = neural_vecs.as_ref().and_then(|v| v.first()).map(|x| x.len()).unwrap_or(128);
     let data_dir = state.paths.data_dir.clone();
     let path_owned = path.to_string();
@@ -228,12 +230,9 @@ pub async fn api_rag_search(
 ) -> Json<Value> {
     let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
     let limit = (body.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize).clamp(1, 50);
-    let (mut q_vecs, mode) = if !q.trim().is_empty() {
-        fetch_embeddings_smart(&state.http, &state.paths.data_dir, &[q.to_string()]).await
-    } else {
-        (None, "fts5_hash")
-    };
-    let q_emb = q_vecs.as_mut().and_then(|v| v.pop());
+    let embedded = if q.trim().is_empty() { None } else { embed_texts(&state.paths.data_dir, EmbedRole::Query, &[q.to_string()]).await };
+    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
+    let q_emb = embedded.and_then(|mut e| e.vectors.pop());
     let dim = q_emb.as_ref().map(|v| v.len()).unwrap_or(128);
     let data_dir = state.paths.data_dir.clone();
     let q_owned = q.to_string();
@@ -279,7 +278,7 @@ pub async fn api_rag_sync_folder(
         return Json(json!({ "ok": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki klasörler indekslenebilir." }));
     }
     let rag = RagStore::new(&state.paths.data_dir);
-    match rag.sync_folder_async(&canon_dir, &state.http).await {
+    match rag.sync_folder_async(&canon_dir).await {
         Ok(v) => Json(v),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }

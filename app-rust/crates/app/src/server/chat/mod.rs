@@ -1183,14 +1183,7 @@ pub(super) async fn api_send_message(
                 live_history_saved = true;
             }
             if !was_cancelled {
-                crate::v4::extras::spawn_background_memory_extraction_scoped(
-                    state_bg.http.clone(),
-                    state_bg.paths.data_dir.clone(),
-                    state_bg.paths.memory_db.clone(),
-                    content_bg.clone(),
-                    assistant_to_save,
-                    state_bg.paths.root.to_string_lossy().to_string(),
-                );
+                crate::memory::learn_from_turn(crate::memory::Memory::new(&state_bg.paths), content_bg.clone());
             }
         }
         // Yanıt başlamadan durdurulan ya da hatayla biten turun istemi yalnızca veritabanındadır.

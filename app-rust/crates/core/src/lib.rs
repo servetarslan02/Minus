@@ -9,6 +9,7 @@ mod ports;
 mod process;
 mod self_kill;
 mod supervisor;
+mod user_env;
 
 pub use files::{persist_file, safe_open_under, safe_resolve_under, write_atomic};
 pub use ini::{parse_ini_sections, render_ini_sections, IniSections};
@@ -25,6 +26,7 @@ pub use ports::{
 pub use process::{assign_child_to_global_job, assign_shell_to_job, kill_process_tree, Job};
 pub use self_kill::{normalize_shell, self_kill_guard, SelfKillGuard};
 pub use supervisor::{ManagedProcessInfo, ProcessSupervisor};
+pub use user_env::user_env;
 
 use std::{
     env, fs,

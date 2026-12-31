@@ -25,7 +25,7 @@ pub use library_queue::{
 pub use memory_graph::{
     api_memory_auto_extract_config_get, api_memory_auto_extract_config_post, api_memory_graph_add,
     api_memory_graph_delete, api_memory_graph_list,
-    spawn_background_memory_extraction_scoped, spawn_memory_embedding_for_id,
+    memory_learning_enabled,
 };
 pub use research_battle::{
     api_battle_compare, api_mcp_import, api_research_run, api_youtube_transcript,

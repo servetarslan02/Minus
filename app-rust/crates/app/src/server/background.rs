@@ -19,6 +19,7 @@ pub(super) fn spawn_all(state: &Arc<AppState>) {
         tokio::task::spawn_blocking(move || start_embedding_server(&st.paths, &st.supervisor));
     }
     spawn_kaggle_startup_notifier(state.clone());
+    crate::memory::index_in_background(crate::memory::Memory::new(&state.paths));
     tokio::spawn(run_schedule(state.paths.clone()));
 }
 

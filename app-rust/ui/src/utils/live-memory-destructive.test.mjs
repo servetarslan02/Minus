@@ -64,24 +64,15 @@ test("LIVE-MEM-1: Boş DB sınırları, doğrulama, CRUD, Türkçe İ/ı tekille
   assert.equal(delMissing.status, 200);
   assert.equal((await delMissing.json()).deleted, 0);
 
-  const pruneMissing = await fetch(`${BASE_URL}/api/memory/prune`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ max_age_days: -50, max_importance: 9.5 }),
-  });
-  assert.equal(pruneMissing.status, 400, "Yaş sınırı olmadan gerçek budama reddedilmeli");
-  const pruneDry = await fetch(`${BASE_URL}/api/memory/prune`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ max_age_days: -50, max_importance: 9.5, dry_run: true }),
-  });
-  assert.equal(pruneDry.status, 200);
-  const pruneJ = await pruneDry.json();
-  assert.equal(pruneJ.ok, true);
-  assert.equal(pruneJ.deleted, 0);
-  assert.equal(pruneJ.would_delete, 0);
-  assert.equal(pruneJ.max_age_days, 0);
-  assert.equal(pruneJ.max_importance, 1);
+  for (const dry_run of [false, true]) {
+    const prune = await fetch(`${BASE_URL}/api/memory/prune`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_age_days: -50, max_importance: 9.5, dry_run }),
+    });
+    assert.equal(prune.status, 200);
+    assert.deepEqual(await prune.json(), { ok: true, dry_run, would_archive: 0, archived: 0, max_age_days: 1, max_importance: 1 });
+  }
   assert.equal(fs.existsSync(TMP_MEMORY_DB), false, "Boş DB üzerinde delete/prune dosya yaratmamalı");
 
   // 2. Boş içerik -> 400 Bad Request
@@ -703,7 +694,7 @@ test("LIVE-MEM-6: Otomatik bulut embedding, sıkıştırma, note_search, session
     const role = i % 2 === 0 ? "user" : "assistant";
     const text = i === 0
       ? `Kalıcı mimari karar: ${uniqToken} için Iğdır yedekleme sunucusu aktif olacak ve PostgreSQL 16 kullanılacak.`
-      : `Tur ${i} yanıtı: ${uniqToken} adımı doğrulandı.`;
+      : `Tur ${i} yanıtı: ${uniqToken} adımı doğrulandı. ${"Sunucu, yedek ve veritabanı ayarları tek tek sınandı. ".repeat(20)}`;
     ins.run(sid, i, JSON.stringify({ role, content: text }));
   }
   db.close();
@@ -833,6 +824,22 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
     })
   ).json();
   assert.equal(gAdd.ok, true);
+  // Arşive kaldırılan kayıt aramadan düşer, arşivde durur ve geri alınır
+  const ids = async (query) =>
+    (await (await fetch(`${BASE_URL}/api/memory?q=${encodeURIComponent(query)}&status=active`)).json()).items.map((x) => Number(x.id));
+  const archive = (archived) =>
+    fetch(`${BASE_URL}/api/memory/${gAdd.id}/archive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ archived }),
+    });
+  assert.equal((await archive(true)).status, 200);
+  assert.equal((await ids(ghostTok)).includes(Number(gAdd.id)), false);
+  const archivedList = await (await fetch(`${BASE_URL}/api/memory?status=archived`)).json();
+  assert.ok(archivedList.items.some((x) => Number(x.id) === Number(gAdd.id)), "Arşivlenen kayıt arşivde görünmeli");
+  assert.equal((await archive(false)).status, 200);
+  assert.equal((await ids(ghostTok)).includes(Number(gAdd.id)), true, "Geri alınan kayıt yeniden bulunmalı");
+
   const gDel = await (await fetch(`${BASE_URL}/api/memory/${gAdd.id}`, { method: "DELETE" })).json();
   assert.equal(gDel.deleted, 1);
   const gCtx = await (
@@ -960,7 +967,7 @@ test("LIVE-MEM-7: Yıkıcı kenar durumlar — 0-ortak-kelime vektör araması, 
     const msg =
       i === 7
         ? { role, multi_content: [{ type: "text", text: `Görsel açıklaması ${multiTok} doğrulandı` }] }
-        : { role, content: `Paralel yarış tur ${i} mesajı` };
+        : { role, content: `Paralel yarış tur ${i} mesajı. ${"Sunucu, yedek ve veritabanı ayarları sınandı. ".repeat(20)}` };
     ins.run(rsid, i, JSON.stringify(msg));
   }
   sdb.close();

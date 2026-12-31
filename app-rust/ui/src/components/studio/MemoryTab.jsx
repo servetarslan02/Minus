@@ -1,6 +1,7 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   Brain,
   Database,
   FolderArchive,
@@ -11,7 +12,6 @@ import {
   Plus,
   RotateCcw,
   Sparkles,
-  Trash2,
 } from "lucide-react";
 import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
@@ -30,12 +30,15 @@ export default function MemoryTab({
   setMemQ,
   memCat,
   setMemCat,
+  memArchived,
+  setMemArchived,
   selectedMems,
   setSelectedMems,
   newMem,
   setNewMem,
   addMemory,
   delMemory,
+  archiveMemory,
   bulkDeleteMems,
   backupMemory,
   pruneMemory,
@@ -98,8 +101,8 @@ export default function MemoryTab({
         const merged = Number(r.merged || 0);
         toast?.(
           merged > 0
-            ? `${merged} benzer hafıza kaydı tekilleştirildi ve kalite puanları güncellendi.`
-            : `Tekrarlayan kayıt yok; ${Number(r.quality_updated || 0)} kaydın kalite puanı güncellendi.`
+            ? `${merged} tekrar kayıt arşive kaldırıldı; hiçbiri silinmedi.`
+            : "Tekrarlayan kayıt yok."
         );
         await onReloadMemory?.();
       } else {
@@ -265,7 +268,7 @@ export default function MemoryTab({
 
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_MEMS);
-  }, [memQ, memCat, wsFilter]);
+  }, [memQ, memCat, memArchived, wsFilter]);
 
   const toggleSelectMem = useCallback(
     (id, val) => {
@@ -414,6 +417,18 @@ export default function MemoryTab({
             <Badge tone="neutral">{episodicRuns.length} görev</Badge>
           </div>
           <div className="flex-1 min-h-0 p-4 space-y-2.5 overflow-y-auto">
+            {(memData?.episodes || []).map((ep) => (
+              <details
+                key={`ozet-${ep.id}`}
+                data-testid="memory-episode"
+                className="rounded-xl border border-[var(--border)] bg-[var(--bg-base)] px-3.5 py-3"
+              >
+                <summary className="cursor-pointer text-[13px] font-medium text-[var(--text-primary)] break-words">
+                  {ep.title} <span className="text-[11px] font-normal text-[var(--text-muted)]">· sohbet özeti · {String(ep.created_at).slice(0, 10)}</span>
+                </summary>
+                <p className="mt-2 text-[11.5px] text-[var(--text-secondary)] whitespace-pre-wrap break-words">{ep.summary}</p>
+              </details>
+            ))}
             {episodicLoading ? (
               <div className="text-xs text-[var(--text-muted)] py-6 text-center">Yükleniyor...</div>
             ) : episodicRuns.length === 0 ? (
@@ -516,7 +531,7 @@ export default function MemoryTab({
               data-testid="memory-consolidate-btn"
               disabled={consolidating}
               onClick={handleConsolidate}
-              title="Benzer kayıtları tekilleştir ve kalite puanlarını güncelle"
+              title="Aynı bilgiyi tekrarlayan kayıtları arşive kaldır"
             >
               <Sparkles className="w-3.5 h-3.5" />
               {consolidating ? "Birleştiriliyor…" : "Birleştir"}
@@ -533,13 +548,14 @@ export default function MemoryTab({
             </Button>
             <Button
               size="sm"
-              variant="danger"
+              variant="secondary"
               className="!h-8 !rounded-xl"
               disabled={isBusy("pruneMem")}
               onClick={pruneMemory}
+              title="Önemi düşük ve uzun süredir kullanılmayan kayıtları arşive kaldır"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              Buda
+              <Archive className="w-3.5 h-3.5" />
+              Eskileri Arşivle
             </Button>
           </div>
         </div>
@@ -613,6 +629,15 @@ export default function MemoryTab({
               placeholder="Hafıza kayıtlarında veya anahtar kelimelerde ara…"
               className="flex-1 min-w-[220px]"
             />
+            <Button
+              size="sm"
+              variant={memArchived ? "primary" : "secondary"}
+              className="!h-8 !rounded-xl"
+              data-testid="memory-archive-toggle"
+              onClick={() => setMemArchived((v) => !v)}
+            >
+              <Archive className="w-3.5 h-3.5" /> Arşiv
+            </Button>
             <Badge tone="neutral" className="tabular">{filteredMemList.length} kayıt</Badge>
           </div>
 
@@ -701,7 +726,7 @@ export default function MemoryTab({
           {filteredMemList.length === 0 ? (
             <EmptyState
               icon={Brain}
-              title="Hafıza kaydı bulunamadı"
+              title={memArchived ? "Arşiv boş" : "Hafıza kaydı bulunamadı"}
               desc="Filtreni temizleyebilir veya yukarıdan yeni bir kalıcı bilgi ekleyebilirsin."
             />
           ) : (
@@ -714,6 +739,7 @@ export default function MemoryTab({
                   isCopied={copiedId === m.id}
                   onToggle={toggleSelectMem}
                   onCopy={copyContent}
+                  onArchive={archiveMemory}
                   onDelete={delMemory}
                 />
               ))}

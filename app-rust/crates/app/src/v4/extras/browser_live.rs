@@ -685,7 +685,9 @@ pub async fn api_browser_native_rag_save(
     if chunks.len() > MAX_NATIVE_RAG_CHUNKS {
         chunks.truncate(MAX_NATIVE_RAG_CHUNKS);
     }
-    let (vecs, mode) = minus_rag::fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
+    let embedded = minus_rag::embed_texts(&state.paths.data_dir, minus_rag::EmbedRole::Document, &chunks).await;
+    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
+    let vecs = embedded.map(|e| e.vectors);
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let store = minus_rag::RagStore::new(&data_dir);

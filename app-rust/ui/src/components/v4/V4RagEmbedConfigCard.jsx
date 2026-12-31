@@ -87,12 +87,12 @@ export default function V4RagEmbedConfigCard({
           )}
           {embedTest.gemini && (
             <Badge tone={embedTest.gemini.ok ? "success" : "danger"}>
-              Gemini: {embedTest.gemini.ok ? `${embedTest.gemini.dim}d · ${embedTest.gemini.latency_ms}ms · #${embedTest.gemini.key_index_used}/${embedTest.gemini.keys_found}` : (embedTest.gemini.error || "Hata")}
+              Gemini: {embedTest.gemini.ok ? `${embedTest.gemini.dim}d · ${embedTest.gemini.latency_ms}ms · ${embedTest.gemini.keys_working}/${embedTest.gemini.keys_found} anahtar` : (embedTest.gemini.error || "Hata")}
             </Badge>
           )}
           {embedTest.cloudflare && (
             <Badge tone={embedTest.cloudflare.ok ? "success" : "danger"}>
-              Cloudflare: {embedTest.cloudflare.ok ? `${embedTest.cloudflare.dim}d · ${embedTest.cloudflare.latency_ms}ms` : (embedTest.cloudflare.error || "Hata")}
+              Cloudflare: {embedTest.cloudflare.ok ? `${embedTest.cloudflare.dim}d · ${embedTest.cloudflare.latency_ms}ms · ${embedTest.cloudflare.keys_working}/${embedTest.cloudflare.keys_found} anahtar` : (embedTest.cloudflare.error || "Hata")}
             </Badge>
           )}
           <span className="text-[var(--text-muted)]">Aktif: {embedTest.active_provider}</span>
@@ -108,8 +108,8 @@ export default function V4RagEmbedConfigCard({
             className="w-full ui-input !h-9 !py-0 !rounded-xl text-xs truncate"
           >
             <option value="auto">Otomatik Bulut · Gemini + Cloudflare (Önerilen)</option>
-            <option value="gemini">Yalnızca Gemini (gemini-embedding-001)</option>
-            <option value="cloudflare">Yalnızca Cloudflare (@cf/baai/bge-m3)</option>
+            <option value="gemini">Yalnızca Gemini (gemini-embedding-2)</option>
+            <option value="cloudflare">Yalnızca Cloudflare (@cf/qwen/qwen3-embedding-0.6b)</option>
             <option value="cloud">Özel OpenAI-Uyumlu Bulut API</option>
             <option value="local">Yerel Model (CPU :18084)</option>
             <option value="disabled">Kapalı (Yalnızca Kelime Arama)</option>
@@ -122,7 +122,7 @@ export default function V4RagEmbedConfigCard({
             <input
               value={embedCfg.model}
               onChange={(e) => setEmbedCfg((p) => ({ ...p, model: e.target.value }))}
-              placeholder="gemini-embedding-001"
+              placeholder="gemini-embedding-2"
               className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
             />
           </div>
@@ -134,7 +134,7 @@ export default function V4RagEmbedConfigCard({
             <input
               value={embedCfg.cf_model}
               onChange={(e) => setEmbedCfg((p) => ({ ...p, cf_model: e.target.value }))}
-              placeholder="@cf/baai/bge-m3"
+              placeholder="@cf/qwen/qwen3-embedding-0.6b"
               className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
             />
           </div>
@@ -156,7 +156,7 @@ export default function V4RagEmbedConfigCard({
               <input
                 value={embedCfg.model}
                 onChange={(e) => setEmbedCfg((p) => ({ ...p, model: e.target.value }))}
-                placeholder="gemini-embedding-001"
+                placeholder="gemini-embedding-2"
                 className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
               />
             </div>
@@ -178,7 +178,7 @@ export default function V4RagEmbedConfigCard({
                 {
                   label: "Gemini",
                   url: "https://generativelanguage.googleapis.com/v1beta/openai/embeddings",
-                  model: "gemini-embedding-001",
+                  model: "gemini-embedding-2",
                 },
                 {
                   label: "OpenAI",

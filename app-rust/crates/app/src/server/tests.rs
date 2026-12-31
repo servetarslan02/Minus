@@ -6142,14 +6142,14 @@ async fn p1_security_regressions_paket_22_to_27() {
         .unwrap();
     assert_eq!(r_cwd.status(), StatusCode::FORBIDDEN);
 
-    // 3. /api/memory/prune: max_age_days=0 without dry_run rejected with 400
+    // 3. /api/memory/prune: bugünkü kayıtlara hiçbir ayarla dokunulmaz
     let r_prune = client
         .post(format!("{base}/api/memory/prune"))
         .json(&json!({ "max_age_days": 0 }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r_prune.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r_prune.json::<Value>().await.unwrap()["max_age_days"], 1);
 
     // 4. /api/memory: >16k chars rejected with 400
     let r_mem_big = client

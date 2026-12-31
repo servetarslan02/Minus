@@ -5,10 +5,7 @@
 
 use super::*;
 use minus_agent::context::{system_prompt, wrap_user_message};
-use std::sync::{
-    atomic::{AtomicI64, AtomicU32, Ordering},
-    OnceLock,
-};
+use std::sync::OnceLock;
 
 const MAX_CACHED_SESSIONS: usize = 16;
 const MAX_SESSION_PREFIX_BYTES: usize = 4 * 1024 * 1024;
@@ -130,62 +127,6 @@ fn history_mentions(messages: &[Value], needle: &str) -> bool {
     })
 }
 
-/// Embedding sunucusu üst üste yanıt vermezse bir süre denenmez; sohbet onu beklemez.
-struct EmbedBreaker {
-    failures: AtomicU32,
-    closed_until_ms: AtomicI64,
-}
-
-static EMBED_BREAKER: EmbedBreaker = EmbedBreaker { failures: AtomicU32::new(0), closed_until_ms: AtomicI64::new(0) };
-
-impl EmbedBreaker {
-    const MAX_FAILURES: u32 = 3;
-    const COOLDOWN_MS: i64 = 60_000;
-
-    fn allows(&self) -> bool {
-        now_ms() >= self.closed_until_ms.load(Ordering::Relaxed)
-    }
-
-    fn record(&self, ok: bool) {
-        if ok {
-            self.failures.store(0, Ordering::Relaxed);
-        } else if self.failures.fetch_add(1, Ordering::Relaxed) + 1 >= Self::MAX_FAILURES {
-            self.failures.store(0, Ordering::Relaxed);
-            self.closed_until_ms.store(now_ms().saturating_add(Self::COOLDOWN_MS), Ordering::Relaxed);
-        }
-    }
-}
-
-fn memory_db_has_embeddings(memory_db: &Path) -> bool {
-    let Ok(conn) = minus_memory::open_sqlite_ro(memory_db) else {
-        return false;
-    };
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memory_items WHERE status = 'active' AND embedding IS NOT NULL LIMIT 1)",
-        [],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
-}
-
-async fn embed_query(state: &Arc<AppState>, query: &str) -> Option<Vec<f32>> {
-    const TIMEOUT: Duration = Duration::from_millis(1200);
-    if !EMBED_BREAKER.allows() || query.trim().is_empty() {
-        return None;
-    }
-    let memory_db = state.paths.memory_db.clone();
-    if !tokio::task::spawn_blocking(move || memory_db_has_embeddings(&memory_db)).await.unwrap_or(false) {
-        return None;
-    }
-    let request = [truncate_utf8_chars(query, 2000)];
-    let vector = tokio::time::timeout(TIMEOUT, fetch_embeddings_smart(&state.http, &state.paths.data_dir, &request))
-        .await
-        .ok()
-        .and_then(|(vectors, _)| vectors?.pop());
-    EMBED_BREAKER.record(vector.is_some());
-    vector
-}
-
 fn rag_context(data_dir: &Path, query: &str) -> String {
     let mut block = String::new();
     for hit in RagStore::new(data_dir).search_fast_fts(query, 2).into_iter().filter(|h| h.score >= 1.5) {
@@ -198,7 +139,7 @@ fn rag_context(data_dir: &Path, query: &str) -> String {
 /// Mesaja göre değişen bağlam: çağrılan beceriler, açık görev listesi ve (`recall` ise) hafıza, belge ve benzer iş kayıtları.
 async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: bool) -> String {
     let safe_query = minus_browser::redact_sensitive_text(content);
-    let vector = if recall { embed_query(state, &safe_query).await } else { None };
+    let vector = if recall { crate::memory::query_vector(&crate::memory::Memory::new(&state.paths), &safe_query).await } else { None };
     let todos_path = session_todos_path(state, Some(sid));
     let paths = state.paths.clone();
     let content = content.to_string();
@@ -206,12 +147,9 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
         let workspace = paths.root.to_string_lossy();
         let mut parts: Vec<String> = Vec::new();
         if recall {
-            let (memories, hit_ids) =
-                build_prompt_context_hybrid_with_hits(&paths.memory_db, &safe_query, &workspace, vector.as_deref(), false);
+            let (memories, hit_ids) = build_prompt_context(&paths.memory_db, &safe_query, &workspace, vector.as_ref());
             parts.push(memories);
-            if !hit_ids.is_empty() {
-                touch_memory_access(&paths.memory_db, &hit_ids);
-            }
+            touch_memory_access(&paths.memory_db, &hit_ids);
         }
         let mentions = resolve_skill_mentions(&content, &paths.skills_dir);
         if recall && mentions.is_empty() && let Some(skill) = suggest_matching_skill(&paths.skills_dir, &content) {
@@ -248,7 +186,7 @@ async fn session_info(state: &Arc<AppState>, sid: &str, history: &[Value]) -> St
         if known {
             return String::new();
         }
-        format!("{line}\n{}", build_session_start_context_scoped(&memory_db, &workspace))
+        format!("{line}\n{}", build_session_start_context(&memory_db, &workspace))
     })
     .await
     .unwrap_or_default()
@@ -432,19 +370,6 @@ mod tests {
         assert!(live_history(sid, "m2").is_none());
         invalidate_session_prefix_cache(sid);
         assert!(live_history(sid, "m1").is_none());
-    }
-
-    #[test]
-    fn embedding_is_skipped_for_a_while_after_repeated_failures() {
-        let breaker = EmbedBreaker { failures: AtomicU32::new(0), closed_until_ms: AtomicI64::new(0) };
-        breaker.record(false);
-        breaker.record(false);
-        breaker.record(true);
-        breaker.record(false);
-        breaker.record(false);
-        assert!(breaker.allows());
-        breaker.record(false);
-        assert!(!breaker.allows());
     }
 
     #[test]

@@ -2070,6 +2070,7 @@ dependencies = [
 name = "minus-rag"
 version = "1.1.0"
 dependencies = [
+ "futures-util",
  "lopdf",
  "minus-core",
  "minus-memory",

@@ -239,6 +239,17 @@
         Ok(removed)
     }
 
+    /// Aynı adımlardan oluşan plan son bir dakikada tamamlandı mı? Model biten işi baştan alırsa bununla durdurulur.
+    pub fn just_finished(path: &Path, entries: &[(String, String)]) -> bool {
+        let recent = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < std::time::Duration::from_secs(60)));
+        let items = if recent { load_todos(path) } else { Vec::new() };
+        items.len() == entries.len()
+            && !items.is_empty()
+            && items.iter().zip(entries).all(|(item, (text, _))| item["durum"] == "bitti" && item["aciklama"] == text.trim())
+    }
+
     pub fn create_todos_batch(path: &Path, entries: &[(String, String)], replace: bool) -> Result<Vec<Value>, String> {
         let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut items = if replace { Vec::new() } else { load_todos_checked(path)? };
@@ -326,6 +337,19 @@
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_finished_plan_is_not_started_again() {
+            let p = std::env::temp_dir().join(format!("minus_todos_biten_{}.json", std::process::id()));
+            let plan = [("Başlat".to_string(), "bekliyor".to_string()), ("Durdur".to_string(), "bekliyor".to_string())];
+            create_todos_batch(&p, &plan, true).unwrap();
+            update_todo_status_with_error(&p, "todo_1", "done", None).unwrap();
+            assert!(!just_finished(&p, &plan));
+            update_todo_status_with_error(&p, "todo_2", "done", None).unwrap();
+            assert!(just_finished(&p, &plan));
+            assert!(!just_finished(&p, &plan[..1]));
+            let _ = fs::remove_file(&p);
+        }
 
         #[test]
         fn todos_dag_dependencies_cycle_guard_and_replan() {

@@ -7,7 +7,7 @@ use axum::{
 use minus_agent::{AppState, GenerationRunStore};
 use minus_core::now_ms;
 use minus_memory::{CharacterStore, LibraryStore};
-use minus_rag::{chunk_text_smart, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic, fetch_embeddings_smart, index_conversation_archive_async, RagStore};
+use minus_rag::{chunk_text_smart, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic, embed_texts, EmbedRole, index_conversation_archive_async, RagStore};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 
@@ -38,7 +38,7 @@ pub async fn api_rag_archive_sessions(
     };
     let limit = (body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize).clamp(1, 500);
     let rag = RagStore::new(&state.paths.data_dir);
-    Json(index_conversation_archive_async(&rag, &state.paths.session_db, limit, &state.http).await)
+    Json(index_conversation_archive_async(&rag, &state.paths.session_db, limit).await)
 }
 
 const MAX_RAG_PLAIN_TEXT_BYTES: u64 = 8 * 1024 * 1024;
@@ -149,7 +149,9 @@ pub async fn api_rag_ingest_file(
             if chunks.len() > MAX_CHUNKS_PER_INGEST {
                 chunks.truncate(MAX_CHUNKS_PER_INGEST);
             }
-            let (vecs, mode) = fetch_embeddings_smart(&state.http, &state.paths.data_dir, &chunks).await;
+            let embedded = embed_texts(&state.paths.data_dir, EmbedRole::Document, &chunks).await;
+    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
+    let vecs = embedded.map(|e| e.vectors);
             let data_dir = state.paths.data_dir.clone();
             let path_for_db = path_str.clone();
             let ext_for_db = ext.clone();

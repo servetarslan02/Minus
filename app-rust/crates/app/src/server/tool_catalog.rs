@@ -12,6 +12,7 @@ const EXPERTS: &[(&str, &str, &str)] = &[
     ("search_skills", "query*, limit", "Search skills by keyword. beceri ara"),
     ("call_sculta", "tool* (eval|inspect|tx|export), args*", "3D modeling/CAD. 3b model; read_skill sculta first"),
     ("list_mcp", "server", "List MCP servers, or one server's tools with parameters. mcp sunucu listele"),
+    ("memory_delete", "id*", "Delete a memory record permanently; only when the user asks to forget it. hafıza sil unut"),
     ("memory_update", "id*, content*, category, importance", "Replace a memory record. hafıza güncelle"),
     ("memory_status", "", "Memory store statistics. hafıza durum"),
     ("memory_graph_add", "subject*, relation*, object*, confidence", "Add a knowledge-graph edge. hafıza graf ekle"),

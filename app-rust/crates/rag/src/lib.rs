@@ -9,7 +9,7 @@ pub mod embed_server;
 pub mod extractors;
 pub mod ocr;
 pub use embed_server::{
-    cloudflare_embed_url, discover_cloudflare_creds, discover_gemini_keys, embed_base_url,
+    cloudflare_embed_url, discover_cloudflare_accounts, CloudflareAccount, discover_gemini_keys, embed_base_url,
     find_local_embedding_gguf, is_valid_cf_account_id, load_embed_config, save_embed_config,
     start_embedding_server, EmbedConfig, DEFAULT_CLOUDFLARE_EMBED_MODEL, DEFAULT_EMBED_PORT,
     DEFAULT_GEMINI_EMBED_MODEL, GEMINI_EMBED_URL,
@@ -22,7 +22,6 @@ pub use ocr::extract_image_ocr_windows;
 
 use minus_core::now_ms;
 use minus_memory::{open_sqlite_ro, with_db_write};
-use reqwest::Client;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -641,7 +640,7 @@ impl RagStore {
     }
 
     /// Klasördeki dosyaları yapılandırılmış embedding kaynağıyla (Bulut API / yerel BGE / FTS5) indeksler.
-    pub async fn sync_folder_async(&self, root: &Path, http: &Client) -> Result<Value, String> {
+    pub async fn sync_folder_async(&self, root: &Path) -> Result<Value, String> {
         const MAX_SYNC_FILES: usize = 10_000;
         const MAX_SYNC_BYTES: u64 = 256 * 1024 * 1024;
         let canon_root = canonicalize_and_validate_sync_root(root)?;
@@ -730,7 +729,9 @@ impl RagStore {
                 continue;
             }
             let chunks = chunk_text_smart(&text, 900, 120);
-            let (vecs, mode) = fetch_embeddings_smart(http, &data_dir, &chunks).await;
+            let embedded = embed_texts(&data_dir, EmbedRole::Document, &chunks).await;
+            let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
+            let vecs = embedded.map(|e| e.vectors);
             last_mode = mode;
 
             let db_path_ing = self.db_path.clone();
@@ -883,11 +884,12 @@ pub fn is_sensitive_filename(name: &str) -> bool {
         || low.ends_with(".kdbx")
 }
 
-/// Uzak/yerel `/v1/embeddings` ucundan (opsiyonel Bearer API anahtarıyla, 64'lü partiler halinde) vektör çeker.
+mod cloud;
 pub mod embeddings;
+pub use cloud::{ask_json, CloudError, TEXT_MODELS};
 pub use embeddings::{
-    chunk_text_smart, fetch_embeddings, fetch_embeddings_smart, fetch_embeddings_with_auth,
-    local_hash_embed, redact_for_cloud_embedding, test_cloud_embeddings, validate_cloud_embed_url,
+    chunk_text_smart, embed_from, embed_query_blocking, embed_query_fast, embed_sources, embed_texts, local_hash_embed, EmbedRole, EmbedSource, Embedded,
+    redact_for_cloud_embedding, test_cloud_embeddings, validate_cloud_embed_url,
 };
 use embeddings::{encode_f32_le, is_indexable_text_file, sanitize_fts_query, sha256_hex};
 

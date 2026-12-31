@@ -343,7 +343,6 @@ pub async fn index_conversation_archive_async(
     rag: &RagStore,
     session_db: &Path,
     limit_sessions: usize,
-    http: &reqwest::Client,
 ) -> Value {
     if !session_db.exists() {
         return json!({ "ok": false, "error": "web-session.db bulunamadı" });
@@ -407,7 +406,9 @@ pub async fn index_conversation_archive_async(
             continue;
         }
         let chunks = crate::chunk_text_smart(&body, 900, 120);
-        let (vecs, mode) = crate::fetch_embeddings_smart(http, data_dir, &chunks).await;
+        let embedded = crate::embed_texts(data_dir, crate::EmbedRole::Document, &chunks).await;
+        let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
+        let vecs = embedded.map(|e| e.vectors);
         if mode != "none" {
             last_mode = mode;
         }

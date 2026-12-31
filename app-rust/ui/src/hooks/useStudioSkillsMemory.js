@@ -13,6 +13,7 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   const [memData, setMemData] = useState(null);
   const [memQ, setMemQ] = useState("");
   const [memCat, setMemCat] = useState("");
+  const [memArchived, setMemArchived] = useState(false);
   const [selectedMems, setSelectedMems] = useState([]);
   const [newMem, setNewMem] = useState({ category: "genel", content: "", keywords: "" });
 
@@ -183,7 +184,7 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
     setBusy("memory", true);
     try {
       const d = await api(
-        `/api/memory?q=${encodeURIComponent(memQ)}&category=${encodeURIComponent(memCat)}&limit=200`
+        `/api/memory?q=${encodeURIComponent(memQ)}&category=${encodeURIComponent(memCat)}&limit=200&status=${memArchived ? "archived" : "active"}`
       );
       if (seq !== memReqSeqRef.current) return;
       setMemData(d);
@@ -217,6 +218,17 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
       await api(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
       setSelectedMems((prev) => prev.filter((x) => x !== id));
       toast("Hafıza kaydı silindi.");
+      await loadMemory();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const archiveMemory = async (id, archived) => {
+    try {
+      await api(`/api/memory/${encodeURIComponent(id)}/archive`, { method: "POST", body: JSON.stringify({ archived }) });
+      setSelectedMems((prev) => prev.filter((x) => x !== id));
+      toast(archived ? "Kayıt arşive kaldırıldı." : "Kayıt arşivden geri alındı.");
       await loadMemory();
     } catch (e) {
       toast(e.message, "err");
@@ -268,18 +280,26 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   };
 
   const pruneMemory = async () => {
+    const body = (dry_run) => ({ method: "POST", body: JSON.stringify({ dry_run }) });
+    let count = 0;
+    try {
+      count = (await api("/api/memory/prune", body(true))).would_archive || 0;
+    } catch (e) {
+      return toast(e.message, "err");
+    }
+    if (!count) return toast("Arşive kaldırılacak eski kayıt yok.");
     const ok = await confirmAction({
-      title: "Hafızayı Buda",
-      description: "Eski ve düşük öncelikli hafıza kayıtları kalıcı olarak temizlenecek.",
-      confirmText: "Buda",
+      title: "Eskileri Arşive Kaldır",
+      description: `Önemi düşük ve 30 gündür kullanılmayan ${count} kayıt arşive kaldırılacak. Hiçbiri silinmez; Arşiv'den geri alabilirsin.`,
+      confirmText: "Arşive Kaldır",
       tone: "warn",
       icon: "prune",
     });
     if (!ok) return;
     setBusy("pruneMem", true);
     try {
-      const r = await api("/api/memory/prune", { method: "POST", body: JSON.stringify({}) });
-      toast(r.ok === false ? r.error || "Budama başarısız" : "Hafıza temizliği tamamlandı.");
+      const r = await api("/api/memory/prune", body(false));
+      toast(`${r.archived || 0} kayıt arşive kaldırıldı.`);
       await loadMemory();
     } catch (e) {
       toast(e.message, "err");
@@ -304,9 +324,9 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   return {
     skills, selectedSkill, setSelectedSkill, skillContent, setSkillContent,
     selectedSkills, setSelectedSkills, creatingSkill, setCreatingSkill, newSkillForm, setNewSkillForm,
-    memData, memList, memCategories, memQ, setMemQ, memCat, setMemCat,
+    memData, memList, memCategories, memQ, setMemQ, memCat, setMemCat, memArchived, setMemArchived,
     selectedMems, setSelectedMems, newMem, setNewMem,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
-    loadMemory, addMemory, delMemory, bulkDeleteMems, backupMemory, pruneMemory,
+    loadMemory, addMemory, delMemory, archiveMemory, bulkDeleteMems, backupMemory, pruneMemory,
   };
 }

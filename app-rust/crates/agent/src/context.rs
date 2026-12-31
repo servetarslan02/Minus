@@ -1,7 +1,6 @@
 //! Bağlam mühendisliği (`context.rs`):
 //! - `AGENTS.md` / `CLAUDE.md` talimat keşfi ve enjeksiyonu
 //! - Prefix-Stable Prompt Caching (`prefix_boundary`: sabit önek vs dinamik sonek ayrımı)
-//! - İki kademeli compaction (Kademe 1: Micro-Compaction / eski araç çıktısı budama, Kademe 2: Structured LLM Compaction)
 //! - Paralel salt-okunur araç sınıflandırması (`is_read_only_tool`)
 //! - `chat_generation_runs.db` checkpoint/resume + Prompt Queue deposu
 

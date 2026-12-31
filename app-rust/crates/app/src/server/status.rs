@@ -582,13 +582,14 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
 ) -> Option<Value> {
     use std::sync::OnceLock;
     use std::time::Instant;
-    type StrataJsonCache = OnceLock<Mutex<Option<(Instant, Option<Value>)>>>;
+    type StrataJsonCache = OnceLock<Mutex<Option<(u16, Instant, Option<Value>)>>>;
     static MON_CACHE: StrataJsonCache = OnceLock::new();
     let cell = MON_CACHE.get_or_init(|| Mutex::new(None));
 
     if !bypass_cache
         && let Ok(guard) = cell.lock()
-            && let Some((ts, ref cached_val)) = *guard {
+            && let Some((cached_port, ts, ref cached_val)) = *guard
+            && cached_port == strata_port {
                 let ttl = if cached_val.is_some() {
                     Duration::from_millis(200)
                 } else {
@@ -615,7 +616,7 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
                 if let Ok(v) = r.json::<Value>().await
                     && (v.get("phase").is_some() || v.get("requests").is_some()) {
                         if let Ok(mut guard) = cell.lock() {
-                            *guard = Some((Instant::now(), Some(v.clone())));
+                            *guard = Some((strata_port, Instant::now(), Some(v.clone())));
                         }
                         return Some(v);
                     }
@@ -629,7 +630,7 @@ pub(super) async fn fetch_strata_monitor_json_fresh(
     }
 
     if let Ok(mut guard) = cell.lock() {
-        *guard = Some((Instant::now(), None));
+        *guard = Some((strata_port, Instant::now(), None));
     }
     None
 }

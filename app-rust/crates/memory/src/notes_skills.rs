@@ -1,4 +1,4 @@
-use crate::with_db_write;
+use crate::{open_sqlite_ro, table_exists, with_db_write};
 use minus_core::safe_resolve_under;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -491,24 +491,50 @@ pub fn search_notes(notes_dir: &Path, query: &str, limit: usize) -> Vec<Value> {
     hits.into_iter().take(limit).map(|(_, v)| v).collect()
 }
 
-/// `bulut_ozet.py` / `global_ozet.py` yazma tarafı: `global_summary` (id=1) tablosunu oluşturur/günceller.
+pub struct GlobalSummary {
+    pub content: String,
+    pub updated_at: String,
+}
+
+pub fn load_global_summary(db_path: &Path) -> Option<GlobalSummary> {
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = open_sqlite_ro(db_path).ok()?;
+    if !table_exists(&conn, "global_summary") {
+        return None;
+    }
+    let summary = conn
+        .query_row("SELECT content, COALESCE(updated_at, '') FROM global_summary WHERE id = 1", [], |r| {
+            Ok(GlobalSummary { content: r.get::<_, String>(0)?.trim().to_string(), updated_at: r.get(1)? })
+        })
+        .ok()?;
+    (!summary.content.is_empty()).then_some(summary)
+}
+
+/// Büyük Özet'i yeniler; önceki sürüm `global_summary_history` tablosunda kalır.
 pub fn save_global_summary(db_path: &Path, content: &str) -> Result<(), String> {
     with_db_write(db_path, |conn| {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS global_summary (id INTEGER PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT)",
-            [],
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS global_summary (id INTEGER PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT);
+             CREATE TABLE IF NOT EXISTS global_summary_history (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, updated_at TEXT);
+             INSERT INTO global_summary_history (content, updated_at) SELECT content, updated_at FROM global_summary WHERE id = 1 AND content != '';
+             DELETE FROM global_summary_history WHERE id NOT IN (SELECT id FROM global_summary_history ORDER BY id DESC LIMIT 20);",
         )?;
-        conn.execute(
-            "INSERT INTO global_summary (id, content, updated_at) VALUES (1, ?1, datetime('now')) \
+        tx.execute(
+            "INSERT INTO global_summary (id, content, updated_at) VALUES (1, ?1, datetime('now'))
              ON CONFLICT(id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
             params![content.trim()],
         )?;
-        Ok(())
+        tx.commit()
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use crate::test_support::*;
     use crate::*;
 
     #[test]
@@ -534,7 +560,7 @@ mod tests {
         assert_eq!(list_memories(&db, "istanbul", "", 10).len(), 1);
         assert_eq!(list_memories(&db, "İSTANBUL", "", 10).len(), 1);
         assert_eq!(list_memories(&db, "içerik", "", 10).len(), 1);
-        let ctx = build_auto_context(&db, "istanbul islem durumu", 3);
+        let ctx = find(&db, "istanbul islem durumu", "", 3);
         assert_eq!(ctx.len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
@@ -569,7 +595,7 @@ mod tests {
         assert!(rows[0]["keywords"].as_str().unwrap().contains("render"));
 
         add_memory(&db, "Sadece alakasız bir not daha var", "genel", "", 0.8).unwrap();
-        let ctx = build_auto_context(&db, "bu bir vulkan için nasıl nedir", 2);
+        let ctx = find(&db, "bu bir vulkan için nasıl nedir", "", 2);
         assert_eq!(ctx.len(), 1);
         assert!(ctx[0]["content"].as_str().unwrap().contains("Vulkan"));
 
@@ -612,7 +638,7 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|x| x["status"] == json!("superseded") && x["valid_until"].is_string()));
 
-        let ctx = build_prompt_context(&db, "kullanıcı şehir bilgisi nedir?");
+        let ctx = build_prompt_context(&db, "kullanıcı şehir bilgisi nedir?", "", None).0;
         assert!(ctx.contains("[MINUS BİLGİ GRAFI — AKTİF İLİŞKİLER]"));
         assert!(ctx.contains("Ankara"));
         assert!(!ctx.contains("İstanbul"));
@@ -680,8 +706,8 @@ mod tests {
         assert_eq!(removed, 1);
 
         let mid = add_memory(&db, "Kullanıcı koyu tema tercih ediyor", "tercih", "arayuz", 0.8).unwrap();
-        set_memory_embedding(&db, mid, &[1.0, 0.0, 0.0, 0.0]).unwrap();
-        let hyb = build_prompt_context_hybrid(&db, "ekran renk görünümü nasıl olsun?", Some(&[0.98, 0.02, 0.0, 0.0]));
+        set_memory_vector(&db, mid, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
+        let hyb = build_prompt_context(&db, "ekran renk görünümü nasıl olsun?", "", Some(&vector(&[0.98, 0.02, 0.0, 0.0]))).0;
         assert!(hyb.contains("koyu tema"), "vector similarity should surface memory even with zero lexical overlap");
 
         let _ = fs::remove_dir_all(&tmp);

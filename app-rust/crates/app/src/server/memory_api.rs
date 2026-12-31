@@ -11,17 +11,29 @@ pub(super) async fn api_memory_list(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(200);
     let limit = if raw_limit == 0 { 0 } else { raw_limit.clamp(1, 500) };
-    let res = tokio::task::spawn_blocking(move || {
-    let items = if limit == 0 {
-        Vec::new()
-    } else if workspace == "__global__" {
-        let mut raw = list_memories_scoped(&state.paths.memory_db, &search, &cat, "", limit.saturating_mul(2).min(500));
-        raw.retain(|it| it.get("workspace").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty());
-        raw.truncate(limit);
-        raw
-    } else {
-        list_memories_scoped(&state.paths.memory_db, &search, &cat, &workspace, limit)
+    let status = match q.get("status").map(String::as_str) {
+        Some("archived") => "archived",
+        Some("superseded") => "superseded",
+        _ => "active",
     };
+    let global_only = workspace == "__global__";
+    let scope = if global_only { String::new() } else { workspace };
+    let found = if limit > 0 && status == "active" && !search.trim().is_empty() {
+        Some(crate::memory::search(&crate::memory::Memory::new(&state.paths), &search, &cat, &scope, limit).await)
+    } else {
+        None
+    };
+    let res = tokio::task::spawn_blocking(move || {
+    let mut items = found.unwrap_or_else(|| {
+        let needle = minus_memory::normalize_tr_lower(search.trim());
+        let mut all = list_memories_scoped(&state.paths.memory_db, &cat, &scope, status, if limit == 0 { 0 } else { 5000 });
+        all.retain(|m| needle.is_empty() || minus_memory::normalize_tr_lower(m["content"].as_str().unwrap_or("")).contains(&needle));
+        all
+    });
+    if global_only {
+        items.retain(|m| m["workspace"].as_str().unwrap_or("").trim().is_empty());
+    }
+    items.truncate(limit);
 
     let mut memory_items_count: i64 = items.len() as i64;
     let mut episodes_count: i64 = 0;
@@ -228,21 +240,14 @@ pub(super) async fn api_memory_add(
     let importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.8 };
     let workspace = truncate_utf8_chars(body.get("workspace").and_then(|v| v.as_str()).unwrap_or("").trim(), 256);
     let db = state.paths.memory_db.clone();
-    let content_for_db = content.clone();
     let res = tokio::task::spawn_blocking(move || {
-        add_memory_scoped(&db, &content_for_db, &category, &keywords, importance, &workspace)
+        add_memory_scoped(&db, &content, &category, &keywords, importance, &workspace)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(id) => {
-            crate::v4::extras::spawn_memory_embedding_for_id(
-                state.http.clone(),
-                state.paths.data_dir.clone(),
-                state.paths.memory_db.clone(),
-                id,
-                content,
-            );
+            crate::memory::index_in_background(crate::memory::Memory::new(&state.paths));
             Json(json!({ "ok": true, "id": id })).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -256,7 +261,7 @@ pub(super) async fn api_memory_del(
 ) -> Response {
     let workspace = q.get("workspace").map(|s| s.trim().to_string()).unwrap_or_default();
     let db = state.paths.memory_db.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         if !workspace.is_empty() && db.exists() {
             let conn = open_sqlite_ro(&db).map_err(|e| e.to_string())?;
             let row_ws: Option<String> = conn
@@ -278,7 +283,9 @@ pub(super) async fn api_memory_del(
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
-        Ok(deleted) => {
+        Ok(removed) => {
+            let deleted = usize::from(!removed.is_empty());
+            crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), removed);
             Json(json!({ "ok": true, "deleted": deleted })).into_response()
         }
         Err(e) if e == "WORKSPACE_MISMATCH" => (
@@ -301,18 +308,30 @@ pub(super) async fn api_memory_context(
         return Json(json!({ "ok": true, "items": [], "count": 0 })).into_response();
     }
     let limit = raw_limit.clamp(1, 50) as usize;
-    let db = state.paths.memory_db.clone();
-    match tokio::task::spawn_blocking(move || {
-        minus_memory::build_auto_context_scoped(&db, &query, &workspace, limit)
-    })
-    .await
-    {
-        Ok(items) => Json(json!({ "ok": true, "items": items, "count": items.len() })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": format!("Bellek bağlam görevi başarısız: {e}") })),
-        )
-            .into_response(),
+    let items = crate::memory::search(&crate::memory::Memory::new(&state.paths), &query, "", &workspace, limit).await;
+    let (db, used) = (state.paths.memory_db.clone(), items.clone());
+    let _ = tokio::task::spawn_blocking(move || crate::memory::mark_used(&db, &used)).await;
+    Json(json!({ "ok": true, "items": items, "count": items.len() })).into_response()
+}
+
+/// Kaydı arşive kaldırır (`archived: true`) ya da geri alır.
+pub(super) async fn api_memory_archive(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let archived = body["archived"].as_bool().unwrap_or(true);
+    let memory = crate::memory::Memory::new(&state.paths);
+    let db = memory.db.clone();
+    let result = tokio::task::spawn_blocking(move || minus_memory::set_memory_archived(&db, id, archived)).await.unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Ok(true) => {
+            crate::memory::index_in_background(memory.clone());
+            crate::memory::refresh_summary_in_background(memory, Vec::new());
+            Json(json!({ "ok": true, "id": id, "archived": archived })).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Kayıt bulunamadı ya da zaten bu durumda." }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
@@ -386,77 +405,30 @@ pub(super) async fn api_memory_episodic_to_skill(
     }
 }
 
-pub(super) async fn api_memory_prune(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let max_age_days = body.get("max_age_days").and_then(|v| v.as_i64()).unwrap_or(30).max(0);
-    let dry_run = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-    if max_age_days == 0 && !dry_run {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "max_age_days == 0 ile toplu silme için dry_run: true kullanılmalı veya max_age_days >= 1 verilmelidir."
-            })),
-        )
-            .into_response();
-    }
-    let raw_imp = body.get("max_importance").and_then(|v| v.as_f64()).unwrap_or(0.4);
-    let max_importance = if raw_imp.is_finite() { raw_imp.clamp(0.0, 1.0) } else { 0.4 };
+/// Önemi düşük ve uzun süredir kullanılmayan kayıtları arşive kaldırır; `dry_run` yalnızca sayar.
+pub(super) async fn api_memory_prune(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let max_age_days = body["max_age_days"].as_i64().unwrap_or(30).clamp(1, 3650);
+    let max_importance = body["max_importance"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.4).clamp(0.0, 1.0);
+    let dry_run = body["dry_run"].as_bool().unwrap_or(false);
     let db = state.paths.memory_db.clone();
-    if dry_run {
-        let would_delete = tokio::task::spawn_blocking(move || -> i64 {
-            if !db.exists() {
-                return 0;
-            }
-            let Ok(conn) = open_sqlite_ro(&db) else {
-                return 0;
-            };
-            conn.query_row(
-                "SELECT COUNT(*) FROM memory_items WHERE status = 'active' AND importance <= ?1 AND datetime(COALESCE(updated_at, created_at)) <= datetime('now', ?2)",
-                params![max_importance, format!("-{max_age_days} days")],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-        })
-        .await;
-        let would_delete = match would_delete {
-            Ok(n) => n,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("Bellek budama önizleme hatası: {e}") })),
-                )
-                    .into_response();
-            }
-        };
-        return Json(json!({
+    let result = tokio::task::spawn_blocking(move || prune_old_memories(&db, max_age_days, max_importance, dry_run)).await.unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Ok(count) => Json(json!({
             "ok": true,
-            "dry_run": true,
-            "would_delete": would_delete,
-            "deleted": 0,
+            "dry_run": dry_run,
+            "would_archive": if dry_run { count } else { 0 },
+            "archived": if dry_run { 0 } else { count },
             "max_age_days": max_age_days,
             "max_importance": max_importance
         }))
-        .into_response();
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
-    let deleted = match tokio::task::spawn_blocking(move || prune_old_memories(&db, max_age_days, max_importance)).await {
-        Ok(n) => n,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("Bellek budama görevi başarısız: {e}") })),
-            )
-                .into_response();
-        }
-    };
-    Json(json!({ "ok": true, "dry_run": false, "deleted": deleted, "max_age_days": max_age_days, "max_importance": max_importance })).into_response()
 }
 
 pub(super) async fn api_memory_session_start(State(state): State<Arc<AppState>>) -> Response {
     let db = state.paths.memory_db.clone();
-    match tokio::task::spawn_blocking(move || build_session_start_context(&db)).await {
+    match tokio::task::spawn_blocking(move || build_session_start_context(&db, "")).await {
         Ok(context) => Json(json!({ "ok": true, "context": context })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -466,57 +438,15 @@ pub(super) async fn api_memory_session_start(State(state): State<Arc<AppState>>)
     }
 }
 
-pub(super) async fn api_memory_prompt_hook(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let use_hybrid = body.get("hybrid").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (context, used_embedding) = if use_hybrid && prompt.trim().chars().count() >= 12 {
-        let safe_prompt = truncate_utf8_chars(&minus_browser::redact_sensitive_text(&prompt), 2000);
-        let q_emb: Option<Vec<f32>> = if safe_prompt.trim().is_empty() {
-            None
-        } else {
-            tokio::time::timeout(
-                Duration::from_millis(2500),
-                fetch_embeddings_smart(&state.http, &state.paths.data_dir, &[safe_prompt]),
-            )
-            .await
-            .ok()
-            .and_then(|(mut vecs, _)| vecs.as_mut().and_then(|v| v.pop()))
-        };
-        let has_emb = q_emb.is_some();
-        let db = state.paths.memory_db.clone();
-        let ctx = match tokio::task::spawn_blocking(move || {
-            build_prompt_context_hybrid(&db, &prompt, q_emb.as_deref())
-        })
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("Hibrit prompt bağlam görevi başarısız: {e}") })),
-                )
-                    .into_response();
-            }
-        };
-        (ctx, has_emb)
-    } else {
-        let db = state.paths.memory_db.clone();
-        let ctx = match tokio::task::spawn_blocking(move || build_prompt_context(&db, &prompt)).await {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("Prompt bağlam görevi başarısız: {e}") })),
-                )
-                    .into_response();
-            }
-        };
-        (ctx, false)
-    };
-    Json(json!({ "ok": true, "context": context, "used_embedding": used_embedding })).into_response()
+pub(super) async fn api_memory_prompt_hook(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let prompt = body["prompt"].as_str().unwrap_or("").to_string();
+    let vector = crate::memory::query_vector(&crate::memory::Memory::new(&state.paths), &prompt).await;
+    let used_embedding = vector.is_some();
+    let db = state.paths.memory_db.clone();
+    match tokio::task::spawn_blocking(move || build_prompt_context(&db, &prompt, "", vector.as_ref()).0).await {
+        Ok(context) => Json(json!({ "ok": true, "context": context, "used_embedding": used_embedding })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    }
 }
 
 pub(super) async fn api_sessions_retention(

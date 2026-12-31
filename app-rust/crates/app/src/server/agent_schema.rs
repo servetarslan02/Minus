@@ -741,7 +741,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "memory_search",
-                "description": "Searches persistent memory records.",
+                "description": "Searches persistent memory records. To forget or correct a found record: call_expert_tool with tool=memory_delete args={id} or tool=memory_update args={id, content}.",
                 "parameters": {
                     "type": "object",
                     "properties": {

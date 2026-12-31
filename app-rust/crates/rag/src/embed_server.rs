@@ -1,7 +1,7 @@
 //! Yerel GGUF Embedding Sunucusu (`llama-server.exe --embedding --port 18084 -ngl 0`).
 //! CPU'da çalışarak GPU VRAM'inden 0 MB harcar; `ProcessSupervisor` (Job Object) altında yönetilir.
 
-use minus_core::{port_open, AppPaths, ProcessSupervisor};
+use minus_core::{port_open, user_env, AppPaths, ProcessSupervisor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -14,8 +14,8 @@ use std::{
 
 pub const GEMINI_EMBED_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/embeddings";
-pub const DEFAULT_GEMINI_EMBED_MODEL: &str = "gemini-embedding-001";
-pub const DEFAULT_CLOUDFLARE_EMBED_MODEL: &str = "@cf/baai/bge-m3";
+pub const DEFAULT_GEMINI_EMBED_MODEL: &str = "gemini-embedding-2";
+pub const DEFAULT_CLOUDFLARE_EMBED_MODEL: &str = "@cf/qwen/qwen3-embedding-0.6b";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,13 +60,6 @@ pub fn cloudflare_embed_url(account_id: &str) -> String {
     )
 }
 
-fn read_nonempty_env(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// Yapılandırma + ortam değişkenlerinden (`MINUS_GEMINI_KEY*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`)
 /// benzersiz Gemini anahtarlarını sırayla döndürür.
 /// `cloud` (özel OpenAI/OpenRouter vb.) modunda `cfg.api_key` Google Gemini ucuna sızdırılmaz.
@@ -81,40 +74,51 @@ pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
     if matches!(cfg.provider.trim().to_ascii_lowercase().as_str(), "auto" | "gemini" | "") {
         push_unique(cfg.api_key.clone());
     }
-    if let Some(k) = read_nonempty_env("MINUS_GEMINI_KEY") {
+    if let Some(k) = user_env("MINUS_GEMINI_KEY") {
         push_unique(k);
     }
     for i in 2..=9 {
-        if let Some(k) = read_nonempty_env(&format!("MINUS_GEMINI_KEY{i}")) {
+        if let Some(k) = user_env(&format!("MINUS_GEMINI_KEY{i}")) {
             push_unique(k);
         }
     }
     for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
-        if let Some(k) = read_nonempty_env(name) {
+        if let Some(k) = user_env(name) {
             push_unique(k);
         }
     }
     keys
 }
 
-/// Yapılandırma + ortam değişkenlerinden (`CLOUDFLARE_ACCOUNT_ID` ve
-/// `MINUS_CF_TOKEN`/`CLOUDFLARE_API_TOKEN`) Cloudflare Workers AI kimlik bilgilerini bulur.
-pub fn discover_cloudflare_creds(cfg: &EmbedConfig) -> Option<(String, String)> {
-    let acc = if !cfg.cf_account_id.trim().is_empty() {
-        cfg.cf_account_id.trim().to_string()
-    } else {
-        read_nonempty_env("CLOUDFLARE_ACCOUNT_ID")?
+/// Bir Cloudflare Workers AI hesabı ve ona erişen anahtar.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct CloudflareAccount {
+    pub account: String,
+    pub token: String,
+}
+
+/// Ayardaki ve ortam değişkenlerindeki bütün Cloudflare anahtarları: `MINUS_CF_TOKEN`, `MINUS_CF_TOKEN2`…`9` ve
+/// `CLOUDFLARE_API_TOKEN`. Hesap `MINUS_CF_ACCOUNT2`…`9` ile ayrıca verilmediyse `CLOUDFLARE_ACCOUNT_ID` geçerlidir.
+pub fn discover_cloudflare_accounts(cfg: &EmbedConfig) -> Vec<CloudflareAccount> {
+    let main_account = Some(cfg.cf_account_id.trim().to_string()).filter(|a| !a.is_empty()).or_else(|| user_env("CLOUDFLARE_ACCOUNT_ID"));
+    let mut found: Vec<CloudflareAccount> = Vec::new();
+    let mut add = |account: Option<String>, token: Option<String>| {
+        if let (Some(account), Some(token)) = (account, token)
+            && is_valid_cf_account_id(&account)
+        {
+            let entry = CloudflareAccount { account, token };
+            if !found.contains(&entry) {
+                found.push(entry);
+            }
+        }
     };
-    if !is_valid_cf_account_id(&acc) {
-        return None;
+    add(main_account.clone(), Some(cfg.cf_api_token.trim().to_string()).filter(|t| !t.is_empty()));
+    for n in std::iter::once(String::new()).chain((2..=9).map(|n| n.to_string())) {
+        let account = user_env(&format!("MINUS_CF_ACCOUNT{n}")).or_else(|| main_account.clone());
+        add(account, user_env(&format!("MINUS_CF_TOKEN{n}")));
     }
-    let tok = if !cfg.cf_api_token.trim().is_empty() {
-        cfg.cf_api_token.trim().to_string()
-    } else {
-        read_nonempty_env("MINUS_CF_TOKEN")
-            .or_else(|| read_nonempty_env("CLOUDFLARE_API_TOKEN"))?
-    };
-    Some((acc, tok))
+    add(main_account, user_env("CLOUDFLARE_API_TOKEN"));
+    found
 }
 
 pub fn load_embed_config(data_dir: &Path) -> EmbedConfig {

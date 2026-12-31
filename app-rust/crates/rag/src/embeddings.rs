@@ -1,39 +1,24 @@
+use crate::cloud::{official_client, post_json, with_keys, CloudError};
 use crate::{
-    cloudflare_embed_url, discover_cloudflare_creds, discover_gemini_keys, embed_base_url,
+    cloudflare_embed_url, discover_cloudflare_accounts, discover_gemini_keys, embed_base_url, CloudflareAccount,
     load_embed_config, EmbedConfig, DEFAULT_CLOUDFLARE_EMBED_MODEL, DEFAULT_EMBED_PORT,
     DEFAULT_GEMINI_EMBED_MODEL, GEMINI_EMBED_URL,
 };
+use futures_util::future::join_all;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::VecDeque,
     path::Path,
-    sync::OnceLock,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
-const MAX_EMBED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Tek istekte gönderilen en çok metin; ücretsiz planın dakikalık sınırı metin sayısıyla işler.
+const BATCH: usize = 32;
 
-fn shared_embed_client(loopback: bool) -> &'static Client {
-    static REMOTE_CLIENT: OnceLock<Client> = OnceLock::new();
-    static LOOPBACK_CLIENT: OnceLock<Client> = OnceLock::new();
-    if loopback {
-        LOOPBACK_CLIENT.get_or_init(|| {
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .unwrap_or_else(|_| Client::new())
-        })
-    } else {
-        REMOTE_CLIENT.get_or_init(|| {
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_else(|_| Client::new())
-        })
-    }
-}
+/// Bu süre içinde yanıt gelmezse soru ikinci kaynağa da sorulur, önce gelen kullanılır.
+const HEDGE_AFTER: Duration = Duration::from_millis(400);
 
 fn is_blocked_embed_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -124,204 +109,6 @@ fn validate_cloud_embed_url_runtime(raw: &str) -> Result<(), String> {
         }
     }
     validate_cloud_embed_url(raw)
-}
-
-pub async fn fetch_embeddings_with_auth(
-    _http: &Client,
-    url: &str,
-    api_key: Option<&str>,
-    model: &str,
-    inputs: &[String],
-) -> Option<Vec<Vec<f32>>> {
-    if inputs.is_empty() {
-        return Some(Vec::new());
-    }
-    let trimmed = url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let endpoint = if trimmed.ends_with("/embeddings") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/v1/embeddings")
-    };
-    let parsed_ep = reqwest::Url::parse(&endpoint).ok()?;
-    let host_raw = parsed_ep.host_str()?;
-    let host_clean = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    let is_loopback = host_clean == "127.0.0.1"
-        || host_clean == "::1"
-        || host_clean.eq_ignore_ascii_case("localhost");
-
-    // Uzak alan adları için async DNS çözümlemesi + IP pinning (DNS rebinding / SSRF koruması)
-    let pinned_client: Option<Client> = if is_loopback {
-        None
-    } else if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
-        if is_blocked_embed_ip(ip) {
-            return None;
-        }
-        None
-    } else {
-        let port = parsed_ep.port_or_known_default().unwrap_or(443);
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_clean, port))
-            .await
-            .ok()?
-            .collect();
-        if addrs.is_empty() || addrs.iter().any(|a| is_blocked_embed_ip(a.ip())) {
-            return None;
-        }
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(host_clean, &addrs)
-            .build()
-            .ok()?;
-        Some(client)
-    };
-    let safe_client: &Client = match pinned_client.as_ref() {
-        Some(c) => c,
-        None => {
-            if !is_loopback {
-                return None;
-            }
-            shared_embed_client(true)
-        }
-    };
-    let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut out = Vec::with_capacity(inputs.len());
-    let mut expected_dim: Option<usize> = None;
-
-    for batch in inputs.chunks(64) {
-        let body = json!({ "model": model, "input": batch });
-        let mut resp_opt = None;
-        for attempt in 0..3u32 {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let mut req = safe_client
-                .post(&endpoint)
-                .json(&body)
-                .timeout(remaining.min(Duration::from_secs(30)));
-            if let Some(k) = clean_key {
-                req = req.bearer_auth(k);
-            }
-            match req.send().await {
-                Ok(r) if r.status().is_success() => {
-                    resp_opt = Some(r);
-                    break;
-                }
-                Ok(r) if (r.status().as_u16() == 429 || r.status().is_server_error()) && attempt < 2 => {
-                    let backoff = Duration::from_millis(150 * (1u64 << attempt));
-                    if Instant::now() + backoff >= deadline {
-                        return None;
-                    }
-                    tokio::time::sleep(backoff).await;
-                }
-                _ => return None,
-            }
-        }
-        let mut resp = resp_opt?;
-        if resp.content_length().is_some_and(|len| len as usize > MAX_EMBED_RESPONSE_BYTES) {
-            return None;
-        }
-        let mut raw_bytes = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if raw_bytes.len().saturating_add(chunk.len()) > MAX_EMBED_RESPONSE_BYTES {
-                return None;
-            }
-            raw_bytes.extend_from_slice(&chunk);
-        }
-        let val: Value = serde_json::from_slice(&raw_bytes).ok()?;
-        let data = val.get("data")?.as_array()?;
-        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
-        let mut seen_indices: HashSet<usize> = HashSet::with_capacity(data.len());
-        for (pos, item) in data.iter().enumerate() {
-            let idx = item
-                .get("index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(pos);
-            if idx >= batch.len() || !seen_indices.insert(idx) {
-                return None;
-            }
-            let arr = item.get("embedding")?.as_array()?;
-            if arr.is_empty() {
-                return None;
-            }
-            let mut vec: Vec<f32> = Vec::with_capacity(arr.len());
-            for x in arr {
-                let f = x.as_f64()?;
-                let f32_v = f as f32;
-                if !f.is_finite() || !f32_v.is_finite() {
-                    return None;
-                }
-                vec.push(f32_v);
-            }
-            match expected_dim {
-                Some(dim) if vec.len() != dim => return None,
-                None => expected_dim = Some(vec.len()),
-                _ => {}
-            }
-            indexed.push((idx, vec));
-        }
-        if indexed.len() != batch.len() {
-            return None;
-        }
-        indexed.sort_by_key(|(i, _)| *i);
-        for (_, v) in indexed {
-            out.push(v);
-        }
-    }
-    Some(out)
-}
-
-fn resolve_gemini_model(cfg: &EmbedConfig) -> &str {
-    let m = cfg.model.trim();
-    if m.is_empty() || m.starts_with("@cf/") {
-        DEFAULT_GEMINI_EMBED_MODEL
-    } else {
-        m
-    }
-}
-
-fn resolve_cf_model(cfg: &EmbedConfig) -> &str {
-    let m = cfg.cf_model.trim();
-    if m.is_empty() {
-        DEFAULT_CLOUDFLARE_EMBED_MODEL
-    } else {
-        m
-    }
-}
-
-async fn try_gemini_embeddings(
-    http: &Client,
-    cfg: &EmbedConfig,
-    inputs: &[String],
-) -> Option<(Vec<Vec<f32>>, usize)> {
-    let model = resolve_gemini_model(cfg);
-    for (idx, key) in discover_gemini_keys(cfg).iter().enumerate() {
-        if let Some(vecs) =
-            fetch_embeddings_with_auth(http, GEMINI_EMBED_URL, Some(key), model, inputs).await
-        {
-            return Some((vecs, idx + 1));
-        }
-    }
-    None
-}
-
-async fn try_cloudflare_embeddings(
-    http: &Client,
-    cfg: &EmbedConfig,
-    inputs: &[String],
-) -> Option<Vec<Vec<f32>>> {
-    let (acc, tok) = discover_cloudflare_creds(cfg)?;
-    let url = cloudflare_embed_url(&acc);
-    let model = resolve_cf_model(cfg);
-    fetch_embeddings_with_auth(http, &url, Some(&tok), model, inputs).await
 }
 
 fn is_secret_token(core: &str) -> bool {
@@ -458,294 +245,295 @@ pub fn redact_for_cloud_embedding(text: &str) -> String {
     out
 }
 
-/// Yapılandırmaya göre (`auto`, `gemini`, `cloudflare`, `cloud`, `local`, `disabled`) en uygun
-/// embedding kaynağını seçer; `auto` modunda Gemini (tüm anahtarlar) -> Cloudflare failover yapar.
-pub async fn fetch_embeddings_smart(
-    http: &Client,
-    data_dir: &Path,
-    inputs: &[String],
-) -> (Option<Vec<Vec<f32>>>, &'static str) {
-    if inputs.is_empty() {
-        return (Some(Vec::new()), "none");
+/// Metnin rolü: saklanan bilgi ve arama sorusu modele farklı biçimde verilir, eşleşme bununla belirgin artar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmbedRole {
+    Document,
+    Query,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmbedSource {
+    Gemini,
+    Cloudflare,
+    Custom,
+    Local,
+}
+
+impl EmbedSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini_cloud",
+            Self::Cloudflare => "cloudflare_cloud",
+            Self::Custom => "cloud_api",
+            Self::Local => "local_gguf",
+        }
     }
-    let cfg = load_embed_config(data_dir);
-    let redacted_inputs: Vec<String> = inputs.iter().map(|s| redact_for_cloud_embedding(s)).collect();
+
+    /// Farklı modellerin vektörleri birbiriyle karşılaştırılamaz; bu ad her vektörle birlikte saklanır.
+    pub fn model(self, cfg: &EmbedConfig) -> String {
+        let chosen = match self {
+            Self::Gemini if !cfg.model.trim().starts_with("@cf/") => cfg.model.trim(),
+            Self::Gemini => "",
+            Self::Cloudflare => cfg.cf_model.trim(),
+            Self::Custom => return cfg.model.trim().to_string(),
+            Self::Local => return "bge".into(),
+        };
+        let default = if self == Self::Gemini { DEFAULT_GEMINI_EMBED_MODEL } else { DEFAULT_CLOUDFLARE_EMBED_MODEL };
+        if chosen.is_empty() { default.into() } else { chosen.into() }
+    }
+}
+
+/// Son sorulan soru (model adıyla) ve vektörü.
+type RecentQuery = (String, Vec<f32>);
+
+#[derive(Clone, Debug)]
+pub struct Embedded {
+    pub vectors: Vec<Vec<f32>>,
+    pub model: String,
+    pub source: EmbedSource,
+}
+
+/// Ayara göre kullanılacak kaynaklar, tercih sırasıyla.
+pub fn embed_sources(cfg: &EmbedConfig) -> Vec<EmbedSource> {
+    let gemini = || (!discover_gemini_keys(cfg).is_empty()).then_some(EmbedSource::Gemini);
+    let cloudflare = || (!discover_cloudflare_accounts(cfg).is_empty()).then_some(EmbedSource::Cloudflare);
     match cfg.provider.as_str() {
-        "auto" => {
-            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, &redacted_inputs).await {
-                return (Some(vecs), "gemini_cloud");
-            }
-            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, &redacted_inputs).await {
-                return (Some(vecs), "cloudflare_cloud");
-            }
-            (None, "fts5_hash")
-        }
-        "gemini" => {
-            if let Some((vecs, _)) = try_gemini_embeddings(http, &cfg, &redacted_inputs).await {
-                return (Some(vecs), "gemini_cloud");
-            }
-            (None, "fts5_hash")
-        }
-        "cloudflare" => {
-            if let Some(vecs) = try_cloudflare_embeddings(http, &cfg, &redacted_inputs).await {
-                return (Some(vecs), "cloudflare_cloud");
-            }
-            (None, "fts5_hash")
-        }
-        "cloud" if !cfg.api_url.trim().is_empty() => {
-            if validate_cloud_embed_url_runtime(&cfg.api_url).is_err() {
-                return (None, "fts5_hash");
-            }
-            let key = if cfg.api_key.trim().is_empty() {
-                None
-            } else {
-                Some(cfg.api_key.as_str())
-            };
-            if let Some(vecs) =
-                fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, &redacted_inputs).await
-            {
-                return (Some(vecs), "cloud_api");
-            }
-            (None, "fts5_hash")
-        }
-        "local" if minus_core::port_open(DEFAULT_EMBED_PORT) => {
-            if let Some(vecs) = fetch_embeddings(http, &embed_base_url(), "bge", inputs).await {
-                return (Some(vecs), "local_gguf");
-            }
-            (None, "fts5_hash")
-        }
-        _ => (None, "fts5_hash"),
+        "auto" => gemini().into_iter().chain(cloudflare()).collect(),
+        "gemini" => gemini().into_iter().collect(),
+        "cloudflare" => cloudflare().into_iter().collect(),
+        "cloud" if !cfg.api_url.trim().is_empty() => vec![EmbedSource::Custom],
+        "local" if minus_core::port_open(DEFAULT_EMBED_PORT) => vec![EmbedSource::Local],
+        _ => Vec::new(),
     }
 }
 
-/// Yapılandırılmış embedding moduna göre (`auto`, `gemini`, `cloudflare`, `cloud`, `local`, `disabled`)
-/// doğru kaynağı canlı test eder.
-pub async fn test_cloud_embeddings(http: &Client, data_dir: &Path) -> Value {
+fn with_role(model: &str, role: EmbedRole, text: &str) -> String {
+    if model.contains("gemini-embedding-2") {
+        match role {
+            EmbedRole::Document => format!("title: none | text: {text}"),
+            EmbedRole::Query => format!("task: search result | query: {text}"),
+        }
+    } else if model.contains("qwen3-embedding") && role == EmbedRole::Query {
+        format!("Instruct: Given a question, retrieve records that answer it\nQuery:{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Kullanıcının verdiği adres için istemci: ad bir kez çözülür, iç ağa çıkıyorsa reddedilir, bağlantı o IP'ye sabitlenir.
+async fn custom_client(url: &str) -> Result<Client, CloudError> {
+    let refuse = |why: &str| CloudError::new(0, why);
+    validate_cloud_embed_url_runtime(url).map_err(|e| CloudError::new(0, e))?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| refuse("adres geçersiz"))?;
+    let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']', '.']).to_string();
+    let builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return builder.no_proxy().build().map_err(|_| refuse("istemci kurulamadı"));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| refuse("adres çözülemedi"))?.collect();
+    if addrs.is_empty() || addrs.iter().any(|a| is_blocked_embed_ip(a.ip())) {
+        return Err(refuse("adres iç ağa çıkıyor"));
+    }
+    builder.resolve_to_addrs(&host, &addrs).build().map_err(|_| refuse("istemci kurulamadı"))
+}
+
+fn parse_vectors(reply: &Value, expected: usize) -> Option<Vec<Vec<f32>>> {
+    let data = reply["data"].as_array().filter(|d| d.len() == expected)?;
+    let mut vectors: Vec<Vec<f32>> = vec![Vec::new(); expected];
+    for (position, item) in data.iter().enumerate() {
+        let index = item["index"].as_u64().map_or(position, |i| i as usize);
+        let vector = item["embedding"].as_array()?.iter().map(|v| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite())).collect::<Option<Vec<f32>>>()?;
+        let place = vectors.get_mut(index).filter(|v| v.is_empty())?;
+        *place = vector;
+    }
+    let dim = vectors.first()?.len();
+    (dim > 0 && vectors.iter().all(|v| v.len() == dim)).then_some(vectors)
+}
+
+async fn request_vectors(client: &Client, url: &str, key: Option<&str>, model: &str, texts: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, CloudError> {
+    let mut body = json!({ "model": model, "input": texts });
+    if model.starts_with("gemini-embedding") {
+        body["dimensions"] = json!(768);
+    }
+    let reply = post_json(client, url, key, &body, timeout).await?;
+    parse_vectors(&reply, texts.len()).ok_or_else(|| CloudError::new(0, "beklenmeyen vektör yanıtı"))
+}
+
+/// Metinleri yalnızca verilen kaynakla vektöre çevirir. Gizli bilgiler gönderilmeden önce maskelenir.
+pub async fn embed_from(source: EmbedSource, cfg: &EmbedConfig, role: EmbedRole, inputs: &[String]) -> Result<Embedded, CloudError> {
+    static RECENT: LazyLock<Mutex<VecDeque<RecentQuery>>> = LazyLock::new(Mutex::default);
+    let model = source.model(cfg);
+    let texts: Vec<String> = inputs.iter().map(|t| with_role(&model, role, &redact_for_cloud_embedding(t))).collect();
+    let recent_key = match texts.as_slice() {
+        [text] if role == EmbedRole::Query && source != EmbedSource::Custom => Some(format!("{model}\n{text}")),
+        _ => None,
+    };
+    if let Some(key) = &recent_key
+        && let Some((_, vector)) = RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| k == key)
+    {
+        return Ok(Embedded { vectors: vec![vector.clone()], model, source });
+    }
+    let timeout = if role == EmbedRole::Query { Duration::from_millis(1500) } else { Duration::from_secs(30) };
+    let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(BATCH) {
+        let name = model.as_str();
+        let part = match source {
+            EmbedSource::Gemini => {
+                with_keys(&discover_gemini_keys(cfg), name, |key| async move {
+                    request_vectors(official_client(), GEMINI_EMBED_URL, Some(&key), name, batch, timeout).await
+                })
+                .await?
+            }
+            EmbedSource::Cloudflare => {
+                with_keys(&discover_cloudflare_accounts(cfg), name, |CloudflareAccount { account, token }| async move {
+                    request_vectors(official_client(), &cloudflare_embed_url(&account), Some(&token), name, batch, timeout).await
+                })
+                .await?
+            }
+            EmbedSource::Custom | EmbedSource::Local => {
+                let base = if source == EmbedSource::Local { embed_base_url() } else { cfg.api_url.clone() };
+                let base = base.trim().trim_end_matches('/');
+                let url = if base.ends_with("/embeddings") { base.to_string() } else { format!("{base}/v1/embeddings") };
+                let (client, key) = if source == EmbedSource::Local {
+                    (Client::builder().no_proxy().build().unwrap_or_default(), None)
+                } else {
+                    (custom_client(&url).await?, Some(cfg.api_key.trim()).filter(|k| !k.is_empty()))
+                };
+                request_vectors(&client, &url, key, name, batch, timeout).await?
+            }
+        };
+        if vectors.first().is_some_and(|v| v.len() != part[0].len()) {
+            return Err(CloudError::new(0, "vektör boyutu değişti"));
+        }
+        vectors.extend(part);
+    }
+    if let (Some(key), [vector]) = (recent_key, vectors.as_slice()) {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        recent.push_front((key, vector.clone()));
+        recent.truncate(64);
+    }
+    Ok(Embedded { vectors, model, source })
+}
+
+/// Metinleri ilk yanıt veren kaynakla vektöre çevirir; hiçbiri olmazsa `None` döner ve kelime araması yeterli olur.
+pub async fn embed_texts(data_dir: &Path, role: EmbedRole, inputs: &[String]) -> Option<Embedded> {
+    if inputs.is_empty() {
+        return None;
+    }
     let cfg = load_embed_config(data_dir);
-    let probe = vec!["Minus embedding bağlantısı testi".to_string()];
-
-    // Disabled modu: dış ağa çıkmadan FTS5/Hash aktif olarak bildir.
-    if cfg.provider == "disabled" {
-        return json!({
-            "ok": true,
-            "configured_mode": "disabled",
-            "active_provider": "fts5_hash",
-            "message": "Embedding devre dışı; yalnızca yerel FTS5 + 128d hash aktif.",
-            "gemini": Value::Null,
-            "cloudflare": Value::Null
-        });
-    }
-
-    // Özel OpenAI-uyumlu bulut API modu: yalnızca yapılandırılan api_url/model/api_key ucunu test et.
-    if cfg.provider == "cloud" {
-        let t_c = std::time::Instant::now();
-        let key = if cfg.api_key.trim().is_empty() {
-            None
-        } else {
-            Some(cfg.api_key.as_str())
-        };
-        let custom_res = if cfg.api_url.trim().is_empty() {
-            json!({
-                "ok": false,
-                "url": "",
-                "model": cfg.model,
-                "dim": 0,
-                "latency_ms": 0,
-                "error": "Özel API Endpoint URL boş"
-            })
-        } else if let Err(url_err) = validate_cloud_embed_url_runtime(&cfg.api_url) {
-            json!({
-                "ok": false,
-                "url": cfg.api_url,
-                "model": cfg.model,
-                "dim": 0,
-                "latency_ms": 0,
-                "error": url_err
-            })
-        } else {
-            match fetch_embeddings_with_auth(http, &cfg.api_url, key, &cfg.model, &probe).await {
-                Some(vecs) => json!({
-                    "ok": true,
-                    "url": cfg.api_url,
-                    "model": cfg.model,
-                    "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
-                    "latency_ms": t_c.elapsed().as_millis() as u64,
-                    "error": Value::Null
-                }),
-                None => json!({
-                    "ok": false,
-                    "url": cfg.api_url,
-                    "model": cfg.model,
-                    "dim": 0,
-                    "latency_ms": t_c.elapsed().as_millis() as u64,
-                    "error": "Özel bulut embedding isteği başarısız oldu"
-                }),
-            }
-        };
-        let ok = custom_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        return json!({
-            "ok": ok,
-            "configured_mode": "cloud",
-            "active_provider": if ok { "cloud_api" } else { "fts5_hash" },
-            "custom": custom_res,
-            "gemini": Value::Null,
-            "cloudflare": Value::Null
-        });
-    }
-
-    // Yerel GGUF sunucu modu: buluta çıkmadan :18084 portunu test et.
-    if cfg.provider == "local" {
-        let t_l = std::time::Instant::now();
-        let running = minus_core::port_open(DEFAULT_EMBED_PORT);
-        let local_res = if !running {
-            json!({
-                "ok": false,
-                "port": DEFAULT_EMBED_PORT,
-                "dim": 0,
-                "latency_ms": 0,
-                "error": format!("Yerel embedding sunucusu (:{DEFAULT_EMBED_PORT}) çalışmıyor")
-            })
-        } else {
-            match fetch_embeddings(http, &embed_base_url(), "bge", &probe).await {
-                Some(vecs) => json!({
-                    "ok": true,
-                    "port": DEFAULT_EMBED_PORT,
-                    "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
-                    "latency_ms": t_l.elapsed().as_millis() as u64,
-                    "error": Value::Null
-                }),
-                None => json!({
-                    "ok": false,
-                    "port": DEFAULT_EMBED_PORT,
-                    "dim": 0,
-                    "latency_ms": t_l.elapsed().as_millis() as u64,
-                    "error": "Yerel embedding sunucusu yanıt vermedi"
-                }),
-            }
-        };
-        let ok = local_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        return json!({
-            "ok": ok,
-            "configured_mode": "local",
-            "active_provider": if ok { "local_gguf" } else { "fts5_hash" },
-            "local": local_res,
-            "gemini": Value::Null,
-            "cloudflare": Value::Null
-        });
-    }
-
-    // 1. Gemini testi (auto veya gemini modunda)
-    let test_gem = cfg.provider == "auto" || cfg.provider == "gemini";
-    let gem_keys = discover_gemini_keys(&cfg);
-    let gem_model = resolve_gemini_model(&cfg);
-    let t_gem = std::time::Instant::now();
-    let gem_res = if !test_gem {
-        Value::Null
-    } else if gem_keys.is_empty() {
-        json!({
-            "ok": false,
-            "keys_found": 0,
-            "key_index_used": Value::Null,
-            "model": gem_model,
-            "dim": 0,
-            "latency_ms": 0,
-            "error": "Gemini API anahtarı bulunamadı"
-        })
-    } else {
-        match try_gemini_embeddings(http, &cfg, &probe).await {
-            Some((vecs, idx)) => json!({
-                "ok": true,
-                "keys_found": gem_keys.len(),
-                "key_index_used": idx,
-                "model": gem_model,
-                "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
-                "latency_ms": t_gem.elapsed().as_millis() as u64,
-                "error": Value::Null
-            }),
-            None => json!({
-                "ok": false,
-                "keys_found": gem_keys.len(),
-                "key_index_used": Value::Null,
-                "model": gem_model,
-                "dim": 0,
-                "latency_ms": t_gem.elapsed().as_millis() as u64,
-                "error": "Hiçbir Gemini anahtarı geçerli vektör döndürmedi"
-            }),
+    for source in embed_sources(&cfg) {
+        match embed_from(source, &cfg, role, inputs).await {
+            Ok(embedded) => return Some(embedded),
+            Err(e) => eprintln!("[minus-embed] {} yanıt vermedi: {e}", source.model(&cfg)),
         }
-    };
-
-    // 2. Cloudflare Workers AI testi (auto veya cloudflare modunda)
-    let test_cf = cfg.provider == "auto" || cfg.provider == "cloudflare";
-    let cf_creds = discover_cloudflare_creds(&cfg);
-    let cf_model = resolve_cf_model(&cfg);
-    let t_cf = std::time::Instant::now();
-    let cf_res = if !test_cf {
-        Value::Null
-    } else {
-        match cf_creds {
-            None => json!({
-                "ok": false,
-                "configured": false,
-                "model": cf_model,
-                "dim": 0,
-                "latency_ms": 0,
-                "error": "Cloudflare hesap kimliği veya token bulunamadı"
-            }),
-            Some(_) => match try_cloudflare_embeddings(http, &cfg, &probe).await {
-                Some(vecs) => json!({
-                    "ok": true,
-                    "configured": true,
-                    "model": cf_model,
-                    "dim": vecs.first().map(|v| v.len()).unwrap_or(0),
-                    "latency_ms": t_cf.elapsed().as_millis() as u64,
-                    "error": Value::Null
-                }),
-                None => json!({
-                    "ok": false,
-                    "configured": true,
-                    "model": cf_model,
-                    "dim": 0,
-                    "latency_ms": t_cf.elapsed().as_millis() as u64,
-                    "error": "Cloudflare embedding isteği başarısız oldu"
-                }),
-            },
-        }
-    };
-
-    let gem_ok = gem_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    let cf_ok = cf_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (overall_ok, active_provider) = match cfg.provider.as_str() {
-        "cloudflare" => (cf_ok, if cf_ok { "cloudflare_cloud" } else { "fts5_hash" }),
-        "gemini" => (gem_ok, if gem_ok { "gemini_cloud" } else { "fts5_hash" }),
-        _ => (
-            gem_ok || cf_ok,
-            if gem_ok {
-                "gemini_cloud"
-            } else if cf_ok {
-                "cloudflare_cloud"
-            } else {
-                "fts5_hash"
-            },
-        ),
-    };
-
-    json!({
-        "ok": overall_ok,
-        "configured_mode": cfg.provider,
-        "active_provider": active_provider,
-        "gemini": gem_res,
-        "cloudflare": cf_res
-    })
+    }
+    None
 }
 
-/// Uzak/yerel `/v1/embeddings` ucundan vektör çeker; erişilemezse `None` döner (yerel yedek devreye girer).
-pub async fn fetch_embeddings(
-    http: &Client,
-    base_url: &str,
-    model: &str,
-    inputs: &[String],
-) -> Option<Vec<Vec<f32>>> {
-    fetch_embeddings_with_auth(http, base_url, None, model, inputs).await
+/// Tek soruyu en kısa sürede vektöre çevirir: ilk kaynak gecikirse ikincisi de sorulur ve önce gelen kullanılır.
+/// Yalnızca her kaynağın vektörü saklanan veride (hafıza) kullanılmalı; `ready`, o modelin vektörlerinin eksiksiz olup
+/// olmadığını söyler ve eksiği olan kaynağa ancak öteki yanıt vermezse başvurulur.
+pub async fn embed_query_fast(data_dir: &Path, text: &str, ready: impl Fn(&str) -> bool) -> Option<Embedded> {
+    let cfg = load_embed_config(data_dir);
+    let mut sources: Vec<(bool, EmbedSource)> = embed_sources(&cfg).into_iter().map(|s| (ready(&s.model(&cfg)), s)).collect();
+    sources.sort_by_key(|(ready, _)| !ready);
+    let input = [text.to_string()];
+    let ask = |source| embed_from(source, &cfg, EmbedRole::Query, &input);
+    let first = ask(sources.first()?.1);
+    let Some(&(second_ready, second)) = sources.get(1) else { return first.await.ok() };
+    tokio::pin!(first);
+    let patience = if second_ready { HEDGE_AFTER } else { Duration::from_secs(2) };
+    match tokio::time::timeout(patience, &mut first).await {
+        Ok(Ok(embedded)) => return Some(embedded),
+        Ok(Err(_)) => return ask(second).await.ok(),
+        Err(_) => {}
+    }
+    let second = ask(second);
+    tokio::pin!(second);
+    tokio::select! {
+        result = &mut first => match result { Ok(embedded) => Some(embedded), Err(_) => second.await.ok() },
+        result = &mut second => match result { Ok(embedded) => Some(embedded), Err(_) => first.await.ok() },
+    }
+}
+
+/// `embed_query_fast`'in eşzamanlı kod için hâli; çalışan bir ortam yoksa kendisi kurar.
+pub fn embed_query_blocking(data_dir: &Path, text: &str, ready: impl Fn(&str) -> bool + Sync) -> Option<Embedded> {
+    let runtime = tokio::runtime::Handle::try_current();
+    let ask = || match &runtime {
+        Ok(runtime) => runtime.block_on(embed_query_fast(data_dir, text, &ready)),
+        Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(embed_query_fast(data_dir, text, &ready)),
+    };
+    std::thread::scope(|scope| scope.spawn(ask).join().ok()?)
+}
+
+/// Ayarlanan her kaynağı gerçek bir istekle dener.
+pub async fn test_cloud_embeddings(data_dir: &Path) -> Value {
+    async fn check(source: EmbedSource, cfg: &EmbedConfig) -> Value {
+        let started = Instant::now();
+        let result = embed_from(source, cfg, EmbedRole::Document, &["Minus bağlantı testi".to_string()]).await;
+        json!({
+            "ok": result.is_ok(),
+            "model": source.model(cfg),
+            "dim": result.as_ref().map_or(0, |r| r.vectors[0].len()),
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "error": result.err().map(|e| e.to_string())
+        })
+    }
+    let cfg = load_embed_config(data_dir);
+    let sources = embed_sources(&cfg);
+    let run = |source| {
+        let cfg = &cfg;
+        let wanted = sources.contains(&source);
+        async move { if wanted { check(source, cfg).await } else { Value::Null } }
+    };
+    let (mut gemini, mut cloudflare, mut custom, mut local) =
+        tokio::join!(run(EmbedSource::Gemini), run(EmbedSource::Cloudflare), run(EmbedSource::Custom), run(EmbedSource::Local));
+    let missing = |result: &mut Value, asked: bool, why: &str| {
+        if asked && result.is_null() {
+            *result = json!({ "ok": false, "dim": 0, "latency_ms": 0, "error": why });
+        }
+    };
+    let mode = cfg.provider.as_str();
+    missing(&mut gemini, matches!(mode, "auto" | "gemini"), "Gemini API anahtarı bulunamadı");
+    missing(&mut cloudflare, matches!(mode, "auto" | "cloudflare"), "Cloudflare hesap kimliği veya token bulunamadı");
+    missing(&mut custom, mode == "cloud", "Özel API adresi boş");
+    missing(&mut local, mode == "local", "Yerel embedding sunucusu çalışmıyor");
+    // Bozuk ya da kotası dolu anahtar, ötekiler çalıştığı için gözden kaçmasın diye her biri ayrı denenir.
+    let input = ["Minus bağlantı testi".to_string()];
+    let input = &input;
+    let timeout = Duration::from_secs(15);
+    if gemini["ok"].is_boolean() {
+        let (keys, name) = (discover_gemini_keys(&cfg), EmbedSource::Gemini.model(&cfg));
+        let name = name.as_str();
+        let tried = join_all(keys.iter().map(|key| request_vectors(official_client(), GEMINI_EMBED_URL, Some(key), name, input, timeout))).await;
+        gemini["keys_found"] = json!(keys.len());
+        gemini["keys_working"] = json!(tried.iter().filter(|r| r.is_ok()).count());
+    }
+    if cloudflare["ok"].is_boolean() {
+        let (accounts, name) = (discover_cloudflare_accounts(&cfg), EmbedSource::Cloudflare.model(&cfg));
+        let name = name.as_str();
+        let tried = join_all(accounts.iter().map(|a| async move {
+            request_vectors(official_client(), &cloudflare_embed_url(&a.account), Some(&a.token), name, input, timeout).await
+        }))
+        .await;
+        cloudflare["keys_found"] = json!(accounts.len());
+        cloudflare["keys_working"] = json!(tried.iter().filter(|r| r.is_ok()).count());
+    }
+    let active = [(&gemini, EmbedSource::Gemini), (&cloudflare, EmbedSource::Cloudflare), (&custom, EmbedSource::Custom), (&local, EmbedSource::Local)]
+        .into_iter()
+        .find(|(result, _)| result["ok"] == true)
+        .map(|(_, source)| source.label());
+    json!({
+        "ok": active.is_some() || mode == "disabled",
+        "configured_mode": mode,
+        "active_provider": active.unwrap_or("fts5_hash"),
+        "gemini": gemini,
+        "cloudflare": cloudflare,
+        "custom": custom,
+        "local": local
+    })
 }
 
 pub(crate) fn is_indexable_text_file(p: &Path) -> bool {
@@ -1435,13 +1223,13 @@ mod tests {
         };
         save_embed_config(&tmp, &cfg).unwrap();
 
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // 1. Doğrudan fetch_embeddings_smart çağrısı: ters dönen index'leri sıraya sokmalı.
         let inputs = vec!["birinci parça".to_string(), "ikinci parça".to_string()];
-        let (vecs, mode) = fetch_embeddings_smart(&http, &tmp, &inputs).await;
-        assert_eq!(mode, "cloud_api");
-        let vecs = vecs.expect("HTTP embedding vektörleri dönmeli");
+        let embedded = embed_texts(&tmp, EmbedRole::Document, &inputs).await;
+        let embedded = embedded.expect("HTTP embedding vektörleri dönmeli");
+        assert_eq!((embedded.source, embedded.model.as_str()), (EmbedSource::Custom, "mock-embed-4d"));
+        let vecs = embedded.vectors;
         assert_eq!(vecs.len(), 2);
         assert_eq!(vecs[0], vec![1.0, 0.25, 0.5, 0.75]);
         assert_eq!(vecs[1], vec![2.0, 0.25, 0.5, 0.75]);
@@ -1449,7 +1237,7 @@ mod tests {
 
         // 2. sync_folder_async gerçek HTTP üzerinden 4d vektörü (16 byte) SQLite'a yazmalı.
         let store = RagStore::new(&tmp);
-        let res1 = store.sync_folder_async(&ws, &http).await.unwrap();
+        let res1 = store.sync_folder_async(&ws).await.unwrap();
         assert_eq!(res1["ok"], json!(true));
         assert_eq!(res1["embedding_mode"], json!("cloud_api"));
         assert_eq!(res1["chunks_added"], json!(1));
@@ -1461,7 +1249,7 @@ mod tests {
 
         // 3. Değişmeyen dosya için ikinci sync HTTP isteği atmadan atlanmalı.
         let hits_before = hits.load(Ordering::SeqCst);
-        let res2 = store.sync_folder_async(&ws, &http).await.unwrap();
+        let res2 = store.sync_folder_async(&ws).await.unwrap();
         assert_eq!(res2["chunks_added"], json!(0));
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -1497,14 +1285,10 @@ mod tests {
         };
         save_embed_config(&tmp, &cfg).unwrap();
 
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (vecs, mode) =
-            fetch_embeddings_smart(&http, &tmp, &["deneme".to_string()]).await;
-        assert!(vecs.is_none());
-        assert_eq!(mode, "fts5_hash");
+        assert!(embed_texts(&tmp, EmbedRole::Document, &["deneme".to_string()]).await.is_none());
 
         let store = RagStore::new(&tmp);
-        let res = store.sync_folder_async(&ws, &http).await.unwrap();
+        let res = store.sync_folder_async(&ws).await.unwrap();
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["embedding_mode"], json!("fts5_hash"));
         assert_eq!(res["chunks_added"], json!(1));
@@ -1531,7 +1315,7 @@ mod tests {
             cfg.cf_model,
             !cfg.api_key.trim().is_empty(),
             discover_gemini_keys(&cfg).len(),
-            discover_cloudflare_creds(&cfg).is_some()
+            !discover_cloudflare_accounts(&cfg).is_empty()
         );
 
         let rag_db = data_dir.join("veri").join("rag.db");
@@ -1553,8 +1337,7 @@ mod tests {
             println!("[LIVE RAG DB] missing");
         }
 
-        let http = Client::new();
-        let test_res = test_cloud_embeddings(&http, &data_dir).await;
+        let test_res = test_cloud_embeddings(&data_dir).await;
         println!("[LIVE EMBED TEST] {}", serde_json::to_string(&test_res).unwrap());
     }
 
@@ -1607,7 +1390,6 @@ mod tests {
     async fn test_cloud_embeddings_respects_cloud_local_and_disabled_modes() {
         let tmp = std::env::temp_dir().join(format!("minus_rag_modes_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let http = Client::builder().no_proxy().build().unwrap();
 
         // 1. disabled modu dış ağa çıkmadan ok=true / fts5_hash dönmeli
         let mut cfg = EmbedConfig {
@@ -1615,7 +1397,7 @@ mod tests {
             ..Default::default()
         };
         save_embed_config(&tmp, &cfg).unwrap();
-        let res_dis = test_cloud_embeddings(&http, &tmp).await;
+        let res_dis = test_cloud_embeddings(&tmp).await;
         assert_eq!(res_dis["ok"], json!(true));
         assert_eq!(res_dis["active_provider"], json!("fts5_hash"));
         assert!(res_dis["gemini"].is_null());
@@ -1629,7 +1411,7 @@ mod tests {
         cfg.api_key = "custom-token-77".to_string();
         cfg.model = "custom-4d".to_string();
         save_embed_config(&tmp, &cfg).unwrap();
-        let res_cloud = test_cloud_embeddings(&http, &tmp).await;
+        let res_cloud = test_cloud_embeddings(&tmp).await;
         assert_eq!(res_cloud["ok"], json!(true));
         assert_eq!(res_cloud["active_provider"], json!("cloud_api"));
         assert_eq!(res_cloud["custom"]["dim"], json!(4));
@@ -1651,7 +1433,6 @@ mod tests {
         fs::write(ws.join("doc.md"), "BoyutDegisimTesti belgesi içeriği.").unwrap();
 
         let store = RagStore::new(&tmp);
-        let http = Client::builder().no_proxy().build().unwrap();
 
         // Önce disabled (128d hash = 512 bayt) ile indeksle
         let mut cfg = EmbedConfig {
@@ -1659,7 +1440,7 @@ mod tests {
             ..Default::default()
         };
         save_embed_config(&tmp, &cfg).unwrap();
-        let r1 = store.sync_folder_async(&ws, &http).await.unwrap();
+        let r1 = store.sync_folder_async(&ws).await.unwrap();
         assert_eq!(r1["chunks_added"], json!(1));
         let len1: i64 = open_sqlite_ro(store.db_path())
             .unwrap()
@@ -1673,7 +1454,7 @@ mod tests {
         cfg.api_url = format!("http://{addr}/v1/embeddings");
         cfg.model = "mock-4d".to_string();
         save_embed_config(&tmp, &cfg).unwrap();
-        let r2 = store.sync_folder_async(&ws, &http).await.unwrap();
+        let r2 = store.sync_folder_async(&ws).await.unwrap();
         assert_eq!(r2["embedding_mode"], json!("cloud_api"));
         assert_eq!(r2["chunks_added"], json!(1), "Sağlayıcı değişince belge yeniden gömülmeli");
         let len2: i64 = open_sqlite_ro(store.db_path())
@@ -1846,14 +1627,8 @@ mod tests {
                 let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
-        let http = Client::new();
-        let res = fetch_embeddings(
-            &http,
-            &format!("http://127.0.0.1:{port}"),
-            "m",
-            &["a".into(), "b".into()],
-        )
-        .await;
-        assert!(res.is_none(), "yinelenen index reddedilmeli");
+        let cfg = EmbedConfig { provider: "cloud".into(), api_url: format!("http://127.0.0.1:{port}"), model: "m".into(), ..Default::default() };
+        let res = embed_from(EmbedSource::Custom, &cfg, EmbedRole::Document, &["a".into(), "b".into()]).await;
+        assert!(res.is_err(), "yinelenen index reddedilmeli");
     }
 }

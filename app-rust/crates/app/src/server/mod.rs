@@ -36,7 +36,7 @@ use minus_agent::{
 };
 use minus_engine::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
 use minus_rag::{
-    chunk_text_smart, fetch_embeddings_smart, find_local_embedding_gguf, start_embedding_server,
+    chunk_text_smart, embed_texts, EmbedRole, find_local_embedding_gguf, start_embedding_server,
     RagStore, DEFAULT_EMBED_PORT,
 };
 use minus_scheduler::tick_due_tasks;
@@ -49,14 +49,12 @@ use minus_core::{
     ProcessSupervisor,
 };
 use minus_memory::{
-    add_memory_scoped, backup_memory_db, build_prompt_context,
-    build_prompt_context_hybrid, build_prompt_context_hybrid_with_hits,
-    build_session_start_context, build_session_start_context_scoped, build_skill_catalog,
+    add_memory_scoped, backup_memory_db, build_prompt_context, build_session_start_context, build_skill_catalog,
     clean_old_images, delete_memory, delete_note, delete_skill,
     list_memories_scoped, list_notes, list_skills,
     load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
     resolve_skill_mentions, save_global_summary, save_note, save_skill,
-    save_web_metrics, search_notes, search_sessions_history, supersede_memory, touch_memory_access,
+    save_web_metrics, search_memories, search_notes, search_sessions_history, MemoryQuery, Relevance, supersede_memory, touch_memory_access,
     upsert_memory_edge, with_db_write,
 };
 use minus_tools::{

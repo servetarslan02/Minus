@@ -1,8 +1,10 @@
-use crate::{normalize_tr_lower, open_sqlite_ro, table_exists, today_ymd, truncate_chars, with_db_write, MAX_BACKUPS};
+use crate::search::{same_fact, word_set};
+use crate::{schema, normalize_tr_lower, open_sqlite_ro, table_exists, today_ymd, truncate_chars, with_db_write, MAX_BACKUPS};
 use minus_core::now_ms;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -106,92 +108,43 @@ pub fn backup_memory_db(db_path: &Path, backup_dir: &Path) -> Result<String, Str
     Ok(fallback.to_string_lossy().to_string())
 }
 
-/// Eski ve düşük önem puanlı kayıtları temizler (Aşama 4.3 retention).
-/// Güvenlik için `max_age_days` en az 1 gün olarak uygulanır.
-pub fn prune_old_memories(db_path: &Path, max_age_days: i64, max_importance: f64) -> usize {
+/// Önemi düşük ve uzun süredir ne değişmiş ne kullanılmış kayıtları arşive kaldırır; hiçbir kayıt silinmez.
+/// `dry_run` ise yalnızca kaç kaydın kaldırılacağını sayar.
+pub fn prune_old_memories(db_path: &Path, max_age_days: i64, max_importance: f64, dry_run: bool) -> Result<usize, String> {
+    const STALE: &str = "status = 'active' AND COALESCE(verified, 0) = 0 AND importance <= ?1
+         AND MAX(COALESCE(updated_at, ''), COALESCE(created_at, ''), COALESCE(last_accessed_at, '')) <= datetime('now', ?2)";
     if !db_path.exists() {
-        return 0;
+        return Ok(0);
     }
-    let safe_days = max_age_days.max(1);
-    let safe_imp = if max_importance.is_finite() {
-        max_importance.clamp(0.0, 1.0)
-    } else {
-        0.4
-    };
-    let modifier = format!("-{safe_days} days");
+    let importance = if max_importance.is_finite() { max_importance.clamp(0.0, 1.0) } else { 0.4 };
+    let age = format!("-{} days", max_age_days.max(1));
+    if dry_run {
+        let Some(conn) = schema::open_memory(db_path) else { return Ok(0) };
+        return conn
+            .query_row(&format!("SELECT COUNT(*) FROM memory_items WHERE {STALE}"), params![importance, age], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .map_err(|e| e.to_string());
+    }
     with_db_write(db_path, |conn| {
-        if table_exists(conn, "memory_items") {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let sql = "DELETE FROM memory_items WHERE (importance < ?1 OR status != 'active') AND created_at < datetime('now', ?2)";
-            let n = tx.execute(sql, params![safe_imp, modifier])?;
-            if n > 0 && table_exists(&tx, "memory_items_fts") {
-                tx.execute(
-                    "DELETE FROM memory_items_fts WHERE rowid NOT IN (SELECT id FROM memory_items WHERE status = 'active')",
-                    [],
-                )?;
-            }
-            tx.commit()?;
-            Ok(n)
-        } else if table_exists(conn, "memories") {
-            let sql = "DELETE FROM memories WHERE importance < ?1 AND created_at < datetime('now', ?2)";
-            conn.execute(sql, params![safe_imp, modifier])
-        } else {
-            Ok(0)
-        }
+        schema::prepare(conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let archived = tx.execute(&format!("UPDATE memory_items SET status = 'archived' WHERE {STALE}"), params![importance, age])?;
+        tx.execute("DELETE FROM memory_items_fts WHERE rowid NOT IN (SELECT id FROM memory_items WHERE status = 'active')", [])?;
+        tx.commit()?;
+        Ok(archived)
     })
-    .unwrap_or(0)
 }
 
-/// Sıkıştırma (compact) veya oturum dönüm noktalarında kalıcı epizodik kayıt (`episodes`) ekler.
-pub fn record_memory_episode(
-    db_path: &Path,
-    session_id: &str,
-    title: &str,
-    summary: &str,
-) -> Result<i64, String> {
-    let sum_clean = summary.trim();
-    if sum_clean.is_empty() {
+/// Sıkıştırılan sohbetin özetini hafızanın olay listesine yazar.
+pub fn record_memory_episode(db_path: &Path, session_id: &str, title: &str, summary: &str) -> Result<i64, String> {
+    let (summary, _) = truncate_chars(summary.trim(), 1800);
+    if summary.is_empty() {
         return Err("Epizot özeti boş olamaz".into());
     }
-    let title_clean = {
-        let t = title.trim();
-        if t.is_empty() {
-            format!("Oturum Sıkıştırma ({})", session_id.trim())
-        } else {
-            t.to_string()
-        }
-    };
-    let (sum_short, _) = truncate_chars(sum_clean, 1800);
+    let title = Some(title.trim()).filter(|t| !t.is_empty()).unwrap_or("Sohbet özeti");
     with_db_write(db_path, |conn| {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS episodes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT,
-                summary TEXT,
-                event_date TEXT,
-                created_at TEXT
-            );",
-        )?;
-        let cols: Vec<String> = conn
-            .prepare("PRAGMA table_info(episodes)")
-            .ok()
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).ok().map(|rs| rs.flatten().collect()))
-            .unwrap_or_default();
-        if !cols.iter().any(|c| c == "event_date") {
-            let _ = conn.execute_batch("ALTER TABLE episodes ADD COLUMN event_date TEXT;");
-        }
-        let has_session_id = cols.iter().any(|c| c == "session_id");
-        if has_session_id {
-            conn.execute(
-                "INSERT INTO episodes (session_id, title, summary, event_date, created_at) VALUES (?1, ?2, ?3, date('now'), datetime('now'))",
-                params![session_id.trim(), title_clean, sum_short],
-            )?;
-        } else {
-            conn.execute(
-                "INSERT INTO episodes (title, summary, event_date, created_at) VALUES (?1, ?2, date('now'), datetime('now'))",
-                params![title_clean, sum_short],
-            )?;
-        }
+        schema::prepare(conn)?;
+        conn.execute("INSERT INTO episodes (session_id, title, summary) VALUES (?1, ?2, ?3)", params![session_id.trim(), title, summary])?;
         Ok(conn.last_insert_rowid())
     })
 }
@@ -726,13 +679,6 @@ pub fn clean_old_images(
     }
 }
 
-/// `memory_items` tablosuna kalite skoru ve birleştirme (`merged_into`) sütunlarını idempotent ekler.
-pub fn ensure_memory_quality_columns(conn: &rusqlite::Connection) {
-    let _ = conn.execute("ALTER TABLE memory_items ADD COLUMN quality_score REAL DEFAULT 0.75", []);
-    let _ = conn.execute("ALTER TABLE memory_items ADD COLUMN verified INTEGER DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE memory_items ADD COLUMN merged_into INTEGER DEFAULT NULL", []);
-}
-
 /// Çok sinyalli hafıza kalite skoru:
 /// `clamp(0.40 * importance + 0.30 * recency + 0.20 * access_norm + 0.10 * verified, 0.05, 1.0)`
 pub fn compute_memory_quality_score(
@@ -752,218 +698,93 @@ pub fn compute_memory_quality_score(
     (0.40 * imp + 0.30 * recency + 0.20 * access_norm + 0.10 * ver).clamp(0.05, 1.0)
 }
 
-fn memory_token_set(text: &str) -> std::collections::HashSet<String> {
-    normalize_tr_lower(text)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
-        .map(|w| w.to_string())
-        .collect()
-}
-
-fn jaccard_similarity(
-    a: &std::collections::HashSet<String>,
-    b: &std::collections::HashSet<String>,
-) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let inter = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
-    if union <= 0.0 { 0.0 } else { inter / union }
-}
-
-fn merge_keyword_strings(a: &str, b: &str) -> String {
-    let mut seen: Vec<String> = Vec::new();
-    for raw in [a, b] {
-        for tok in raw.split([',', ';', ' ']) {
-            let t = tok.trim();
-            if !t.is_empty() && !seen.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                seen.push(t.to_string());
-                if seen.len() >= 12 {
-                    break;
-                }
-            }
-        }
-    }
-    seen.join(", ")
-}
-
-/// Tüm aktif hafıza kayıtlarının `quality_score` değerlerini günceller.
-pub fn recompute_quality_scores(db_path: &Path) -> Result<usize, String> {
-    if !db_path.exists() {
-        return Ok(0);
-    }
-    with_db_write(db_path, |conn| {
-        if !table_exists(conn, "memory_items") {
-            return Ok(0);
-        }
-        ensure_memory_quality_columns(conn);
-        let rows: Vec<(i64, f64, i64, i64, String)> = {
-            let mut st = conn.prepare(
-                "SELECT id, COALESCE(importance, 0.5), COALESCE(access_count, 0), COALESCE(verified, 0),
-                        COALESCE(NULLIF(updated_at, ''), COALESCE(created_at, ''))
-                 FROM memory_items WHERE status = 'active' AND merged_into IS NULL",
-            )?;
-            let mapped = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
-            mapped.flatten().collect()
-        };
-        let mut updated = 0usize;
-        for (id, imp, acc, ver, ts) in rows {
-            let age = crate::context::age_days_from_sqlite_ts(&ts);
-            let q = compute_memory_quality_score(imp, age, acc, ver > 0);
-            conn.execute(
-                "UPDATE memory_items SET quality_score = ?1 WHERE id = ?2",
-                params![q, id],
-            )?;
-            updated += 1;
-        }
-        Ok(updated)
-    })
-}
-
-/// Aynı `workspace` + `category` içindeki benzer (`Jaccard >= 0.82`) aktif hafıza kayıtlarını
-/// veri silmeden (`status = 'merged'`, `merged_into = canonical_id`) tekilleştirir ve kalite puanlarını günceller.
+/// Aynı bilgiyi anlatan etkin kayıtları birleştirir: en kapsamlısı kalır, ötekiler ona bağlı olarak arşive kalkar.
 pub fn consolidate_memories(db_path: &Path) -> Result<Value, String> {
-    if !db_path.exists() {
-        return Ok(json!({ "ok": true, "scanned": 0, "merged": 0, "clusters": 0, "quality_updated": 0 }));
-    }
-    #[derive(Clone)]
-    struct RowItem {
+    struct Item {
         id: i64,
         workspace: String,
-        category: String,
         content: String,
         keywords: String,
+        category: String,
         importance: f64,
         access_count: i64,
-        tokens: std::collections::HashSet<String>,
+        words: HashSet<String>,
+        vectors: Vec<(String, Vec<f32>)>,
     }
-
-    let (scanned, merged, clusters) = with_db_write(db_path, |conn| {
-        if !table_exists(conn, "memory_items") {
-            return Ok((0usize, 0usize, 0usize));
+    if !db_path.exists() {
+        return Ok(json!({ "ok": true, "scanned": 0, "merged": 0, "clusters": 0 }));
+    }
+    let same = |a: &Item, b: &Item| {
+        if a.workspace != b.workspace {
+            return false;
         }
-        ensure_memory_quality_columns(conn);
-        let items: Vec<RowItem> = {
-            let mut st = conn.prepare(
-                "SELECT id, COALESCE(workspace, ''), COALESCE(category, 'genel'), COALESCE(content, ''),
-                        COALESCE(keywords, ''), COALESCE(importance, 0.5), COALESCE(access_count, 0)
-                 FROM memory_items
-                 WHERE status = 'active' AND merged_into IS NULL
-                 ORDER BY id DESC LIMIT 1000",
-            )?;
-            let mapped = st.query_map([], |r| {
-                let content: String = r.get(3)?;
-                let tokens = memory_token_set(&content);
-                Ok(RowItem {
+        let shared = a.vectors.iter().filter_map(|(model, v)| {
+            let (_, w) = b.vectors.iter().find(|(m, _)| m == model)?;
+            (v.len() == w.len()).then(|| (model.as_str(), v.iter().zip(w).map(|(x, y)| f64::from(x * y)).sum::<f64>()))
+        });
+        same_fact(&a.words, &b.words, None) || shared.into_iter().any(|meaning| same_fact(&a.words, &b.words, Some(meaning)))
+    };
+    let (scanned, merged, clusters) = with_db_write(db_path, |conn| {
+        schema::prepare(conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut items: Vec<Item> = tx
+            .prepare(
+                "SELECT id, workspace, content, COALESCE(keywords, ''), COALESCE(category, 'genel'), COALESCE(importance, 0.5), access_count
+                 FROM memory_items WHERE status = 'active' ORDER BY LENGTH(content) DESC, importance DESC, id DESC",
+            )?
+            .query_map([], |r| {
+                let content: String = r.get(2)?;
+                Ok(Item {
                     id: r.get(0)?,
-                    workspace: crate::context::normalize_workspace_key(&r.get::<_, String>(1)?),
-                    category: normalize_tr_lower(r.get::<_, String>(2)?.trim()),
+                    workspace: crate::normalize_workspace_key(&r.get::<_, String>(1)?),
+                    words: word_set(&content),
                     content,
-                    keywords: r.get(4)?,
+                    keywords: r.get(3)?,
+                    category: r.get(4)?,
                     importance: r.get(5)?,
                     access_count: r.get(6)?,
-                    tokens,
+                    vectors: Vec::new(),
                 })
-            })?;
-            mapped.flatten().collect()
-        };
-        let scanned = items.len();
-        let mut by_group: std::collections::HashMap<(String, String), Vec<RowItem>> =
-            std::collections::HashMap::new();
-        for it in items {
-            by_group
-                .entry((it.workspace.clone(), it.category.clone()))
-                .or_default()
-                .push(it);
+            })?
+            .collect::<Result<_, _>>()?;
+        for item in &mut items {
+            item.vectors = tx
+                .prepare_cached("SELECT model, vector FROM memory_vectors WHERE memory_id = ?1")?
+                .query_map([item.id], |r| {
+                    let blob: Vec<u8> = r.get(1)?;
+                    Ok((r.get(0)?, blob.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()))
+                })?
+                .collect::<Result<_, _>>()?;
         }
-
-        let mut total_merged = 0usize;
-        let mut total_clusters = 0usize;
-        for group in by_group.values() {
-            if group.len() < 2 {
+        let scanned = items.len();
+        let (mut merged, mut clusters) = (0usize, 0usize);
+        // En uzun kayıt önce geldiğinden kalan hep en kapsamlısıdır.
+        while !items.is_empty() {
+            let mut kept = items.remove(0);
+            let (duplicates, rest): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|other| same(&kept, other));
+            items = rest;
+            if duplicates.is_empty() {
                 continue;
             }
-            let mut used = vec![false; group.len()];
-            for i in 0..group.len() {
-                if used[i] {
-                    continue;
-                }
-                let mut cluster_idx = vec![i];
-                for j in (i + 1)..group.len() {
-                    if used[j] {
-                        continue;
-                    }
-                    if jaccard_similarity(&group[i].tokens, &group[j].tokens) >= 0.82 {
-                        cluster_idx.push(j);
-                    }
-                }
-                if cluster_idx.len() < 2 {
-                    continue;
-                }
-                for &idx in &cluster_idx {
-                    used[idx] = true;
-                }
-                // Kanonik seçim: en kapsamlı içerik, ardından yüksek önem ve en yeni id
-                let Some(&canon_i) = cluster_idx
-                    .iter()
-                    .max_by(|&&a, &&b| {
-                        group[a]
-                            .content
-                            .len()
-                            .cmp(&group[b].content.len())
-                            .then_with(|| group[a].importance.total_cmp(&group[b].importance))
-                            .then_with(|| group[a].id.cmp(&group[b].id))
-                    })
-                else {
-                    continue;
-                };
-                let canon = &group[canon_i];
-                let mut merged_kw = canon.keywords.clone();
-                let mut max_imp = canon.importance;
-                let mut sum_acc = canon.access_count;
-                for &idx in &cluster_idx {
-                    if idx == canon_i {
-                        continue;
-                    }
-                    let dup = &group[idx];
-                    merged_kw = merge_keyword_strings(&merged_kw, &dup.keywords);
-                    if dup.importance.is_finite() && dup.importance > max_imp {
-                        max_imp = dup.importance;
-                    }
-                    sum_acc = sum_acc.saturating_add(dup.access_count.max(0));
-                    conn.execute(
-                        "UPDATE memory_items SET status = 'archived', merged_into = ?1 WHERE id = ?2",
-                        params![canon.id, dup.id],
-                    )?;
-                    total_merged += 1;
-                }
-                conn.execute(
-                    "UPDATE memory_items SET keywords = ?1, importance = ?2, access_count = ?3 WHERE id = ?4",
-                    params![merged_kw, max_imp, sum_acc, canon.id],
-                )?;
-                total_clusters += 1;
+            for duplicate in &duplicates {
+                kept.keywords = crate::merge_keywords_tr(&kept.keywords, &duplicate.keywords);
+                kept.importance = kept.importance.max(duplicate.importance);
+                kept.access_count += duplicate.access_count.max(0);
+                tx.execute("UPDATE memory_items SET status = 'archived', merged_into = ?1 WHERE id = ?2", [kept.id, duplicate.id])?;
+                schema::unindex_text(&tx, duplicate.id)?;
+                merged += 1;
             }
+            tx.execute(
+                "UPDATE memory_items SET keywords = ?1, importance = ?2, access_count = ?3 WHERE id = ?4",
+                params![kept.keywords, kept.importance, kept.access_count, kept.id],
+            )?;
+            schema::index_text(&tx, kept.id, &kept.content, &kept.keywords, &kept.category)?;
+            clusters += 1;
         }
-        Ok((scanned, total_merged, total_clusters))
+        tx.commit()?;
+        Ok((scanned, merged, clusters))
     })?;
-
-    let quality_updated = recompute_quality_scores(db_path).unwrap_or(0);
-    Ok(json!({
-        "ok": true,
-        "scanned": scanned,
-        "merged": merged,
-        "clusters": clusters,
-        "quality_updated": quality_updated
-    }))
+    Ok(json!({ "ok": true, "scanned": scanned, "merged": merged, "clusters": clusters }))
 }
 
 #[cfg(test)]
@@ -980,7 +801,7 @@ mod tests {
         // 1. prune_old_memories: max_age_days=0 geçilse bile en az 1 gün korunmalı (bugünkü kayıt silinmemeli)
         let db = dir.join("mem.db");
         let id_today = add_memory_scoped(&db, "Bugünkü düşük önemli kayıt", "temp", "t", 0.1, "").unwrap();
-        let pruned = prune_old_memories(&db, 0, 1.0);
+        let pruned = prune_old_memories(&db, 0, 1.0, false).unwrap();
         assert_eq!(pruned, 0, "max_age_days=0 bugünkü kaydı silmemeli");
         let cnt: i64 = open_sqlite_ro(&db)
             .unwrap()
@@ -1123,7 +944,7 @@ mod tests {
         assert_eq!(rep["merged"], json!(4), "5 benzer kayıttan 4'ü birleştirilmeli: {rep}");
         assert_eq!(rep["clusters"], json!(1));
 
-        let remaining = crate::list_memories_scoped(&db, "", "", "minus", 20);
+        let remaining = crate::list_memories_scoped(&db, "", "minus", "active", 20);
         assert_eq!(remaining.len(), 2, "Yalnızca 1 kanonik + 1 farklı kayıt aktif kalmalı: {remaining:?}");
         assert!(remaining.iter().all(|m| m["quality_score"].as_f64().unwrap_or(0.0) >= 0.05));
 
