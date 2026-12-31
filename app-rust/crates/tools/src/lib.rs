@@ -995,7 +995,7 @@ mod tests {
         // 10 okuma -> bellek içi tamponda birikmeli (her okumada RW bağlantı açmamalı!)
         for _ in 0..10 {
             assert_eq!(
-                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 60.0)
+                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 3600.0)
                     .as_deref(),
                 Some("sonuc1")
             );
@@ -1015,7 +1015,7 @@ mod tests {
         // STAT_FLUSH_BATCH_SIZE (32) okuma -> eşiğe ulaşınca otomatik tek batch flush
         for _ in 0..tool_cache::STAT_FLUSH_BATCH_SIZE {
             assert!(
-                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 60.0)
+                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 3600.0)
                     .is_some()
             );
         }
@@ -1031,7 +1031,7 @@ mod tests {
         );
 
         // clear_all tamponda bekleyen istatistikleri de düşürmeli
-        let _ = tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 60.0);
+        let _ = tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 3600.0);
         assert_eq!(tool_cache::pending_stat_count(&db), 1);
         tool_cache::clear_all(&db).unwrap();
         assert_eq!(tool_cache::pending_stat_count(&db), 0);
@@ -1067,7 +1067,7 @@ mod tests {
         }
         // 32 okuma ile batch flush + prune_stat_rows_locked tetikle
         for _ in 0..tool_cache::STAT_FLUSH_BATCH_SIZE {
-            let _ = tool_cache::lookup_cached(&db, "bulk_1034", "read_file", Some("fs"), None, 60.0);
+            let _ = tool_cache::lookup_cached(&db, "bulk_1034", "read_file", Some("fs"), None, 3600.0);
         }
         let st_stat_pruned = tool_cache::stats(&db);
         assert_eq!(

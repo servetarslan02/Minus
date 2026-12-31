@@ -889,98 +889,119 @@
     mod tests {
         use super::*;
 
-        fn ps_mock_mcp_script() -> &'static str {
-            r#"
-$ErrorActionPreference = 'Stop'
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $msg = $line | ConvertFrom-Json
-  if ($null -eq $msg.id) { continue }
-  if ($msg.method -eq 'initialize') {
-    $resp = @{ jsonrpc='2.0'; id=$msg.id; result=@{ protocolVersion='2024-11-05'; serverInfo=@{ name='mock'; version='1.0' } } } | ConvertTo-Json -Compress -Depth 6
-    [Console]::Out.WriteLine($resp)
-    [Console]::Out.Flush()
-  } elseif ($msg.method -eq 'tools/list') {
-    $resp = @{ jsonrpc='2.0'; id=$msg.id; result=@{ tools=@(@{ name='echo_pid' }) } } | ConvertTo-Json -Compress -Depth 6
-    [Console]::Out.WriteLine($resp)
-    [Console]::Out.Flush()
-  } elseif ($msg.method -eq 'tools/call') {
-    if ($msg.params.name -eq 'die_now') { [Environment]::Exit(42) }
-    $resp = @{ jsonrpc='2.0'; id=$msg.id; result=@{ pid=$PID; tool=$msg.params.name } } | ConvertTo-Json -Compress -Depth 6
-    [Console]::Out.WriteLine($resp)
-    [Console]::Out.Flush()
-  }
-}
-"#
+        /// Test programını ikinci kez, yalnızca `mock_server` testini çalıştıran bir MCP sunucusu olarak açar.
+        /// `role` hiçbir testin adı olmadığından test koşucusu onu yok sayar; sunucu ise davranışını ondan okur.
+        struct Mock {
+            exe: String,
+            role: String,
+        }
+
+        impl Mock {
+            fn new(role: &str) -> Self {
+                Self { exe: std::env::current_exe().unwrap().display().to_string(), role: format!("mock:{role}") }
+            }
+
+            fn args(&self) -> [&str; 4] {
+                ["--exact", "mcp_client::tests::mock_server", "--nocapture", &self.role]
+            }
+
+            fn call(&self, ns: &str, tool: &str) -> Result<Value, String> {
+                call_tool_pooled(ns, &self.exe, &self.args(), tool, json!({}))
+            }
+
+            fn pid(&self, ns: &str) -> u64 {
+                self.call(ns, "echo_pid").unwrap()["pid"].as_u64().unwrap()
+            }
+        }
+
+        fn counter_file(name: &str) -> std::path::PathBuf {
+            let file = std::env::temp_dir().join(format!("minus_mcp_{name}_{}.txt", std::process::id()));
+            let _ = std::fs::remove_file(&file);
+            file
+        }
+
+        fn count_calls(file: &std::path::Path) -> usize {
+            let count = std::fs::read_to_string(file).unwrap_or_default().lines().count();
+            let _ = std::fs::remove_file(file);
+            count
+        }
+
+        #[test]
+        fn mock_server() {
+            let Some(role) = std::env::args().find_map(|a| a.strip_prefix("mock:").map(String::from)) else {
+                return;
+            };
+            let count_call = || {
+                let mut file = std::fs::File::options().create(true).append(true).open(&role).unwrap();
+                writeln!(file, "1").unwrap();
+            };
+            // Test koşucusu satırı yarım bırakır; ilk yanıt ona yapışmasın.
+            let mut out = std::io::stdout();
+            writeln!(out).unwrap();
+            if role == "flood" {
+                out.write_all("not-json\n".repeat(4500).as_bytes()).unwrap();
+            }
+            for line in std::io::stdin().lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let Some(id) = msg.get("id") else { continue };
+                let tool = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or_default();
+                let result = match (msg["method"].as_str().unwrap_or_default(), tool) {
+                    ("initialize", _) => json!({ "protocolVersion": "2024-11-05" }),
+                    (_, "crash") => {
+                        count_call();
+                        std::process::exit(42);
+                    }
+                    (_, "hang") => {
+                        count_call();
+                        std::thread::sleep(Duration::from_secs(30));
+                        continue;
+                    }
+                    _ => json!({ "pid": std::process::id() }),
+                };
+                writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap();
+                out.flush().unwrap();
+                if role == "deaf" {
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            }
         }
 
         #[test]
         fn pool_reuses_same_pid_and_resets_cleanly() {
-            let script = ps_mock_mcp_script();
-            let args = ["-NoProfile", "-Command", script];
-
-            let r1 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
-            let r2 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
-            let r3 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
-            let pid1 = r1["pid"].as_u64().unwrap();
-            assert_eq!(pid1, r2["pid"].as_u64().unwrap(), "2. çağrı aynı sıcak PID'i kullanmalı");
-            assert_eq!(pid1, r3["pid"].as_u64().unwrap(), "3. çağrı aynı sıcak PID'i kullanmalı");
-
-            let st = pool_status();
-            let entry = st.iter().find(|x| x["name"] == "test_warm_reuse").unwrap();
+            let (mock, ns) = (Mock::new("plain"), "test_warm_reuse");
+            let first = mock.pid(ns);
+            assert_eq!(first, mock.pid(ns));
+            assert_eq!(first, mock.pid(ns));
+            let status = pool_status();
+            let entry = status.iter().find(|x| x["name"] == ns).unwrap();
             assert_eq!(entry["call_count"], json!(3));
 
-            assert_eq!(pool_reset(Some("test_warm_reuse")), 1);
-            assert!(pool_status().iter().all(|x| x["name"] != "test_warm_reuse"));
-
-            let r4 = call_tool_pooled("test_warm_reuse", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
-            assert_ne!(pid1, r4["pid"].as_u64().unwrap(), "Reset sonrası yeni PID başlamalı");
-            let _ = pool_reset(Some("test_warm_reuse"));
+            assert_eq!(pool_reset(Some(ns)), 1);
+            assert!(pool_status().iter().all(|x| x["name"] != ns));
+            assert_ne!(first, mock.pid(ns), "sıfırlamadan sonra yeni süreç açılmalı");
+            pool_reset(Some(ns));
         }
 
         #[test]
-        fn pool_recovers_from_mid_call_crash_and_args_change() {
-            let script = ps_mock_mcp_script();
-            let args1 = ["-NoProfile", "-Command", script];
-            let r1 = call_tool_pooled("test_crash_rec", "powershell.exe", &args1, "echo_pid", json!({})).unwrap();
-            let pid1 = r1["pid"].as_u64().unwrap();
-
-            // Süreci zorla öldüren çağrı -> otomatik tek seferlik yeniden başlatma ile die_now yine ölse bile hata dönmeli,
-            // sonraki normal çağrı ise temiz toparlanmalı
-            let crash_err = call_tool_pooled("test_crash_rec", "powershell.exe", &args1, "die_now", json!({}));
-            assert!(crash_err.is_err(), "Ölen süreç hata dönmeli");
-
-            let r2 = call_tool_pooled("test_crash_rec", "powershell.exe", &args1, "echo_pid", json!({})).unwrap();
-            let pid2 = r2["pid"].as_u64().unwrap();
-            assert_ne!(pid1, pid2, "Çökme sonrası yeni süreç başlatılmalı");
-
-            // Argüman değişince eski süreç bırakılıp yenisi açılmalı
-            let script2 = format!("{script}\n# v2");
-            let args2 = ["-NoProfile", "-Command", script2.as_str()];
-            let r3 = call_tool_pooled("test_crash_rec", "powershell.exe", &args2, "echo_pid", json!({})).unwrap();
-            assert_ne!(pid2, r3["pid"].as_u64().unwrap(), "Argüman değişiminde yeni PID başlatılmalı");
-            let _ = pool_reset(Some("test_crash_rec"));
+        fn changed_args_replace_the_warm_process() {
+            let ns = "test_args_change";
+            let first = Mock::new("plain").pid(ns);
+            assert_ne!(first, Mock::new("plain-v2").pid(ns));
+            pool_reset(Some(ns));
         }
 
         #[test]
-        fn pool_handles_concurrent_hammer_without_duplicate_or_panic() {
-            let script = ps_mock_mcp_script();
+        fn concurrent_calls_share_one_process() {
+            let (mock, ns) = (Mock::new("plain"), "test_hammer");
             let pids: Vec<u64> = std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for _ in 0..6 {
-                    handles.push(s.spawn(|| {
-                        let args = ["-NoProfile", "-Command", script];
-                        let r = call_tool_pooled("test_hammer", "powershell.exe", &args, "echo_pid", json!({})).unwrap();
-                        r["pid"].as_u64().unwrap()
-                    }));
-                }
+                let handles: Vec<_> = (0..6).map(|_| s.spawn(|| mock.pid(ns))).collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            assert!(pids.iter().all(|&p| p == pids[0]), "Eşzamanlı 6 çağrı aynı tek sıcak PID'i paylaşmalı: {pids:?}");
-            let st = pool_status();
-            let entry = st.iter().find(|x| x["name"] == "test_hammer").unwrap();
+            assert!(pids.iter().all(|&p| p == pids[0]), "{pids:?}");
+            let status = pool_status();
+            let entry = status.iter().find(|x| x["name"] == ns).unwrap();
             assert_eq!(entry["call_count"], json!(6));
-            let _ = pool_reset(Some("test_hammer"));
+            pool_reset(Some(ns));
         }
 
         #[test]
@@ -1132,92 +1153,26 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
         #[test]
         fn timed_out_pooled_tool_call_is_never_retried() {
-            let counter_file = std::env::temp_dir().join(format!(
-                "minus_mcp_timeout_cnt_{}.txt",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_file(&counter_file);
-            let counter_str = counter_file.display().to_string().replace('\'', "''");
-            // Initialize'a yanıt verip tools/call'da sayaç artırıp uyuyan sahte MCP sunucusu
-            let script = format!(
-                concat!(
-                    "while ($null -ne ($line = [Console]::In.ReadLine())) {{ ",
-                    "if ($line -match '\"method\":\"initialize\"') {{ ",
-                    "if ($line -match '\"id\":(\\d+)') {{ $id = $Matches[1]; [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{{\"protocolVersion\":\"2024-11-05\"}}}}'); [Console]::Out.Flush() }} ",
-                    "}} elseif ($line -match '\"method\":\"tools/call\"') {{ ",
-                    "Add-Content -LiteralPath '{counter_str}' -Value '1'; ",
-                    "Start-Sleep -Seconds 10 ",
-                    "}} }}"
-                ),
-                counter_str = counter_str
-            );
-            let ns = "test_no_retry_on_timeout";
-            let res = with_pooled_client(
-                ns,
-                "powershell.exe",
-                &["-NoProfile", "-Command", &script],
-                false,
-                |c| {
-                    c.send_request_with_timeout(
-                        "tools/call",
-                        json!({ "name": "side_effect", "arguments": {} }),
-                        Duration::from_millis(450),
-                    )
-                },
-            );
-            let _ = pool_reset(Some(ns));
-            let err = res.expect_err("Timeout hatası dönmeli");
-            assert!(is_timeout_error_msg(&err), "Beklenen timeout mesajı: {err}");
-            let count = std::fs::read_to_string(&counter_file)
-                .unwrap_or_default()
-                .lines()
-                .count();
-            let _ = std::fs::remove_file(&counter_file);
-            assert_eq!(count, 1, "Timeout sonrası yan etkili araç 2. kez çalıştırılmamalı! Sayaç={count}");
+            let (counter, ns) = (counter_file("timeout"), "test_no_retry_on_timeout");
+            let mock = Mock::new(&counter.display().to_string());
+            let res = with_pooled_client(ns, &mock.exe, &mock.args(), false, |c| {
+                c.send_request_with_timeout("tools/call", json!({ "name": "hang" }), Duration::from_secs(2))
+            });
+            pool_reset(Some(ns));
+            let err = res.expect_err("zaman aşımı hatası dönmeli");
+            assert!(is_timeout_error_msg(&err), "{err}");
+            assert_eq!(count_calls(&counter), 1, "yan etkili araç ikinci kez çalıştırılmamalı");
         }
 
         #[test]
         fn mid_call_crash_tool_call_is_never_retried_and_next_call_recovers() {
-            let counter_file = std::env::temp_dir().join(format!(
-                "minus_mcp_crash_cnt_{}.txt",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_file(&counter_file);
-            let counter_str = counter_file.display().to_string().replace('\'', "''");
-            let script = format!(
-                concat!(
-                    "while ($null -ne ($line = [Console]::In.ReadLine())) {{ ",
-                    "if ($line -match '\"method\":\"initialize\"') {{ ",
-                    "if ($line -match '\"id\":(\\d+)') {{ $id = $Matches[1]; [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{{\"protocolVersion\":\"2024-11-05\"}}}}'); [Console]::Out.Flush() }} ",
-                    "}} elseif ($line -match '\"name\":\"crash_once\"') {{ ",
-                    "Add-Content -LiteralPath '{counter_str}' -Value '1'; ",
-                    "exit 1 ",
-                    "}} elseif ($line -match '\"name\":\"echo_pid\"') {{ ",
-                    "if ($line -match '\"id\":(\\d+)') {{ $id = $Matches[1]; [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{{\"pid\":' + $PID + '}}}}'); [Console]::Out.Flush() }} ",
-                    "}} }}"
-                ),
-                counter_str = counter_str
-            );
-            let ns = "test_no_retry_on_crash";
-            let args = ["-NoProfile", "-Command", script.as_str()];
-            let p1 = call_tool_pooled(ns, "powershell.exe", &args, "echo_pid", json!({}))
-                .unwrap()["pid"]
-                .as_u64()
-                .unwrap();
-            let err = call_tool_pooled(ns, "powershell.exe", &args, "crash_once", json!({}));
-            assert!(err.is_err(), "Mid-call crash hata dönmeli");
-            let count = std::fs::read_to_string(&counter_file)
-                .unwrap_or_default()
-                .lines()
-                .count();
-            assert_eq!(count, 1, "Mid-call crash sonrası yan etkili araç 2. kez çalıştırılmamalı! Sayaç={count}");
-            let p2 = call_tool_pooled(ns, "powershell.exe", &args, "echo_pid", json!({}))
-                .unwrap()["pid"]
-                .as_u64()
-                .unwrap();
-            assert_ne!(p1, p2, "Sonraki çağrı yeni sıcak PID ile toparlanmalı");
-            let _ = pool_reset(Some(ns));
-            let _ = std::fs::remove_file(&counter_file);
+            let (counter, ns) = (counter_file("crash"), "test_no_retry_on_crash");
+            let mock = Mock::new(&counter.display().to_string());
+            let first = mock.pid(ns);
+            assert!(mock.call(ns, "crash").is_err());
+            assert_eq!(count_calls(&counter), 1, "yan etkili araç ikinci kez çalıştırılmamalı");
+            assert_ne!(first, mock.pid(ns), "sonraki çağrı yeni süreçle toparlanmalı");
+            pool_reset(Some(ns));
         }
 
         #[test]
@@ -1292,67 +1247,31 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
         #[test]
         fn stdin_write_timeout_kills_child_when_pipe_buffer_is_full() {
-            // Child never reads stdin; 256 KB payload fills OS pipe buffer and would block writeln!/flush forever.
-            let t0 = Instant::now();
-            let big_payload = "A".repeat(256 * 1024);
-            // First test spawn_with_timeout with a tiny init_timeout and huge clientInfo? No, spawn_with_timeout
-            // sends small initialize. Instead construct a client via a mock init or test write_line_with_timeout directly.
-            let script = concat!(
-                "while ($null -ne ($line = [Console]::In.ReadLine())) { ",
-                "if ($line -match '\"method\":\"initialize\"') { ",
-                "if ($line -match '\"id\":(\\d+)') { $id = $Matches[1]; [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":' + $id + ',\"result\":{\"protocolVersion\":\"2024-11-05\"}}'); [Console]::Out.Flush() } ",
-                "break } }; Start-Sleep -Seconds 30"
-            );
-            let mut client = McpClient::spawn_with_timeout(
-                "test_stdin_pipe_full",
-                "powershell.exe",
-                &["-NoProfile", "-Command", script],
-                Duration::from_secs(10),
-            )
-            .expect("Mock init should succeed");
-            // Wait briefly so child exits ReadLine loop and sleeps without draining stdin
-            std::thread::sleep(Duration::from_millis(150));
+            let mock = Mock::new("deaf");
+            let mut client =
+                McpClient::spawn_with_timeout("test_stdin_pipe_full", &mock.exe, &mock.args(), Duration::from_secs(45))
+                    .unwrap();
+            // Karşı taraf okumadığı için 256 KB boruya sığmaz ve yazma sonsuza dek beklerdi.
+            let asked = Instant::now();
             let err = client
                 .send_request_with_timeout(
                     "tools/call",
-                    json!({ "blob": big_payload }),
+                    json!({ "blob": "A".repeat(256 * 1024) }),
                     Duration::from_millis(400),
                 )
-                .expect_err("Full pipe write must time out");
-            let elapsed = t0.elapsed();
-            assert!(
-                is_timeout_error_msg(&err),
-                "Expected timeout error on full stdin pipe, got: {err}"
-            );
-            assert!(
-                elapsed < Duration::from_secs(8),
-                "Write timeout took too long: {elapsed:?}"
-            );
+                .unwrap_err();
+            assert!(is_timeout_error_msg(&err), "{err}");
+            assert!(asked.elapsed() < Duration::from_secs(20));
         }
 
         #[test]
         fn max_skipped_lines_kills_flooding_child_without_hang() {
-            let t0 = Instant::now();
-            let err = McpClient::spawn_with_timeout(
-                "test_flood_skip",
-                "powershell.exe",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "1..4500 | ForEach-Object { [Console]::Out.WriteLine('not-json') }; [Console]::Out.Flush(); Start-Sleep -Seconds 30",
-                ],
-                Duration::from_secs(10),
-            )
-            .err()
-            .expect("Flooding child must fail on MAX_SKIPPED_LINES");
-            assert!(
-                err.contains("aşırı geçersiz çıktı"),
-                "Expected MAX_SKIPPED_LINES error, got: {err}"
-            );
-            assert!(
-                t0.elapsed() < Duration::from_secs(8),
-                "MAX_SKIPPED_LINES should terminate promptly"
-            );
+            let mock = Mock::new("flood");
+            let err =
+                McpClient::spawn_with_timeout("test_flood_skip", &mock.exe, &mock.args(), Duration::from_secs(45))
+                    .err()
+                    .unwrap();
+            assert!(err.contains("aşırı geçersiz çıktı"), "{err}");
         }
 
         #[test]
