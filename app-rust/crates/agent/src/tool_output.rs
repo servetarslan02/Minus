@@ -92,16 +92,17 @@ fn paginate(raw: &str, budget: usize) -> String {
         }
     };
     let cut = byte_at_char(body, budget);
-    let page = match body[..cut].rfind('\n') {
-        Some(i) => &body[..i],
-        None => &body[..cut],
+    let (page, cut_line) = match body[..cut].rfind('\n') {
+        Some(i) => (&body[..i], ""),
+        // Satırın kalanı sonraki sayfada da gelmeyecek; model bunu bilmeli.
+        None => (&body[..cut], "\n[KESİLDİ: çok uzun satır; kalanı için search_files kullan.]"),
     };
     let last = start + page.lines().count().max(1) - 1;
     if last >= total {
         return format!("[Satır {start}..{last} / Toplam {total}]\n{page}\n[KESİLDİ: çok uzun satır; içinde aramak için search_files kullan.]");
     }
     format!(
-        "[Satır {start}..{last} / Toplam {total}]\n{page}\n[DEVAMI VAR: kalan için start_line={} ver. Belirli bir yer arıyorsan önce search_files kullan.]",
+        "[Satır {start}..{last} / Toplam {total}]\n{page}{cut_line}\n[DEVAMI VAR: kalan için start_line={} ver. Belirli bir yer arıyorsan önce search_files kullan.]",
         last + 1
     )
 }
@@ -109,6 +110,15 @@ fn paginate(raw: &str, budget: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_long_line_is_announced_even_when_more_lines_follow() {
+        let raw = format!("{}\nikinci\nüçüncü", "x".repeat(20_000));
+        let (out, _) = fit_tool_output("read_file", "c", &raw, 4_000);
+        assert!(out.contains("KESİLDİ: çok uzun satır") && out.contains("start_line=2"), "{}", &out[out.len() - 200..]);
+        let normal = "kısa satır\n".repeat(2_000);
+        assert!(!fit_tool_output("read_file", "c", &normal, 4_000).0.contains("KESİLDİ"));
+    }
 
     #[test]
     fn budget_scales_with_free_context_and_parallel_calls() {

@@ -478,6 +478,11 @@ pub fn get_strata_api_key() -> Option<String> {
     fresh
 }
 
+/// "Basic configuration" bir kimlik bilgisi değildir: gerçek değerde rakam, base64 işareti ya da sözcük ortasında büyük harf olur.
+fn looks_random(token: &str) -> bool {
+    token.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'=' | b'+')) || token.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+}
+
 /// Bulut LLM özetleyiciye gönderilecek transkriptteki API anahtarı, Bearer token ve şifre kalıplarını maskeler.
 pub fn redact_compaction_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -513,7 +518,9 @@ pub fn redact_compaction_secrets(input: &str) -> String {
             "ya29.",
         ]
         .iter()
-        .find(|p| rest.starts_with(**p));
+        .find(|p| rest.starts_with(**p))
+        // `task-scheduler.rs` içindeki "sk-" bir anahtarın başı değildir.
+        .filter(|_| i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
         if let Some(pref) = matched_prefix {
             let token_len = rest
                 .bytes()
@@ -531,7 +538,7 @@ pub fn redact_compaction_secrets(input: &str) -> String {
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='))
                 .count();
-            if token_len >= 16 {
+            if token_len >= 16 && looks_random(&after[..token_len]) {
                 out.push_str("Bearer [REDACTED_TOKEN]");
                 i += 7 + token_len;
                 continue;
@@ -543,7 +550,7 @@ pub fn redact_compaction_secrets(input: &str) -> String {
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
                 .count();
-            if token_len >= 12 {
+            if token_len >= 12 && looks_random(&after[..token_len]) {
                 out.push_str("Basic [REDACTED_TOKEN]");
                 i += 6 + token_len;
                 continue;

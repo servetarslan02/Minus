@@ -437,6 +437,17 @@ use serde_json::json;
     }
 
     #[test]
+    fn ordinary_names_and_words_are_not_secrets() {
+        for text in ["src/task-scheduler-service.rs", "docs/risk-assessment-2026.md", "Basic configuration of the app", "bearer authentication-required here", "disk-cleanup-utility.exe ğ"] {
+            assert_eq!(crate::redact_compaction_secrets(text), text);
+        }
+        let key = ["sk", "-proj-abcdefghij1234567890"].concat();
+        for text in [format!("key={key}"), format!("\"{key}\""), format!("ğ {key}"), "Authorization: Basic dXNlcjpwYXNzd29yZA==".to_string()] {
+            assert!(crate::redact_compaction_secrets(&text).contains("[REDACTED_"), "{text}");
+        }
+    }
+
+    #[test]
     fn offload_large_tool_output_redacts_secrets_on_disk_and_records_metrics() {
         let key_oa2 = concat!("sk-", "proj-9876543210abcdef98765432");
         let jwt_2 = concat!("eyJhbGciOi", "JIUzI1NiIsInR5cCI6IkpXVCJ9.xyz.123");
