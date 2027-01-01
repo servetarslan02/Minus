@@ -307,6 +307,10 @@ mod tests {
         state.active_streams.lock().unwrap().clear();
 
         let list: Value = client.get(format!("{base}/maintenance/backups")).send().await.unwrap().json().await.unwrap();
+        let (_, seen) = post("maintenance/restore/preview", json!({ "backup": list["backups"][0]["name"] })).await;
+        assert_eq!(seen["parts"][0]["returned"], json!({ "count": 1, "names": ["Şişli"] }), "{seen}");
+        assert_eq!(post("maintenance/restore", json!({ "parts": "chats" })).await.0, 400);
+        assert_eq!(episodes(), ["s2"]);
         let (_, back) = post("maintenance/restore", json!({ "backup": list["backups"][0]["name"] })).await;
         assert_eq!(back["ok"], true, "{back}");
         let sessions: Value = client.get(format!("{base}/sessions")).send().await.unwrap().json().await.unwrap();
