@@ -37,6 +37,13 @@ tao = "0.38"
 wry = "0.58"
 zstd = "0.14.6"
 
+# Hata ayıklama bilgisi yalnız satır numarası taşır, bağımlılıklarda hiç yoktur; yoksa derleme önbelleği onlarca GB büyür.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"
