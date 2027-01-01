@@ -1075,6 +1075,11 @@ export default function App() {
             onEffortChange={(next) => setEffort(next, false)}
             status={status}
             strataUpdate={strataUpdate}
+            onPollStatus={refreshStatus}
+            theme={theme}
+            onThemeChange={setTheme}
+            autoSpeak={autoSpeak}
+            onToggleAutoSpeak={toggleAutoSpeak}
           />
         )}
       </Suspense>

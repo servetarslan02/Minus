@@ -595,14 +595,13 @@ export function useAppTelemetry({
         e.preventDefault();
         newChatNow();
       }
-      if (e.key === "Escape") {
+      // Açık pencere Esc'i kendisi işler; aynı basış arkasındaki ekranı da kapatmasın.
+      if (e.key === "Escape" && !e.defaultPrevented) {
         setModelPopOpen(false);
         setSvcPopOpen(false);
         setSlashOpen(false);
         setAtOpen(false);
         setPreviewArtifact(null);
-        setStudioOpen(false);
-        setCmdOpen(false);
         setRenamingId(null);
       }
     };

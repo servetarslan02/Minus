@@ -214,6 +214,8 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   };
 
   const delMemory = async (id) => {
+    const ok = await confirmAction({ title: "Hafıza kaydını sil", description: "Kayıt kalıcı olarak silinir. Saklamak istersen arşive kaldırabilirsin.", confirmText: "Sil", tone: "danger" });
+    if (!ok) return;
     try {
       await api(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
       setSelectedMems((prev) => prev.filter((x) => x !== id));

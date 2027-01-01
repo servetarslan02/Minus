@@ -256,8 +256,8 @@ input[type="range"] {
   appearance: none;
   height: 4px;
   border-radius: 999px;
-  background: var(--border-strong);
-  outline: none;
+  background: var(--track, var(--border-strong));
+  outline-offset: 6px;
   cursor: pointer;
 }
 input[type="range"]::-webkit-slider-thumb {
@@ -266,9 +266,8 @@ input[type="range"]::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: var(--bg-surface);
-  border: 2px solid var(--accent);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  background: var(--text-primary);
+  border: 0;
   cursor: pointer;
 }
 input[type="range"]::-moz-range-thumb {
@@ -388,3 +387,11 @@ details[open] > summary .accordion-chevron {
   transform: rotate(90deg);
 }
 
+
+/* Basılamayan ana düğme soluk mavi değil, düz görünür; yazısı okunur kalır. */
+button.glass-btn-primary:disabled {
+  border-color: transparent;
+  background: var(--bg-active);
+  color: var(--text-secondary);
+  opacity: 0.7;
+}

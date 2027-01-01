@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { foldTr } from "./chatHelpers.js";
 
 const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
 
@@ -106,6 +107,7 @@ test("main.jsx provides RootErrorBoundary and minus:live-error global dispatch",
 
 test("CommandPalette and ChatOutline use Turkish locale-aware case folding", () => {
   const outlineSrc = read("../components/chat/ChatOutline.jsx");
-  assert.ok(cmdPaletteSrc.includes('toLocaleLowerCase("tr-TR")'));
+  assert.ok(cmdPaletteSrc.includes('import { foldTr } from "../utils/chatHelpers.js"'));
+  assert.equal(foldTr("IŞIK İzmir ÇAĞRI"), foldTr("ışık izmir çağrı"));
   assert.ok(outlineSrc.includes('toLocaleLowerCase("tr-TR")'));
 });

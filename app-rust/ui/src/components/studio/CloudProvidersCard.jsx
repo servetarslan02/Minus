@@ -1,8 +1,8 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useState } from "react";
-import { Cloud, Play, Plus, Trash2, Zap } from "lucide-react";
 import { api } from "../../api.js";
-import { Badge, Button } from "../ui.jsx";
+import { Button } from "../ui.jsx";
+import { Field, Group, Mark, Notice, Page } from "../settings/kit.jsx";
 
 function isSafeHttpUrl(raw) {
   try {
@@ -20,7 +20,6 @@ export default function CloudProvidersCard({ onActivated, toast }) {
   const [busyMap, setBusyMap] = useState({});
   const setBusyKey = (k, val) => setBusyMap((prev) => ({ ...prev, [k]: val }));
   const [testResult, setTestResult] = useState({});
-  const [customOpen, setCustomOpen] = useState(false);
   const [customForm, setCustomForm] = useState({
     id: "",
     name: "",
@@ -195,7 +194,6 @@ export default function CloudProvidersCard({ onActivated, toast }) {
       if (d?.ok) {
         setProviders(d.providers || []);
         setCustomForm({ id: "", name: "", base_url: "", model: "", api_key: "" });
-        setCustomOpen(false);
         toast?.("Özel bulut sağlayıcısı eklendi", "ok");
       } else {
         toast?.(d?.error || "Özel sağlayıcı eklenemedi", "err");
@@ -207,193 +205,64 @@ export default function CloudProvidersCard({ onActivated, toast }) {
     }
   };
 
+  const BUILT_IN = ["gemini", "openai", "anthropic", "cloudflare"];
   return (
-    <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden shrink-0">
-      <div className="min-h-[52px] px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-            <Cloud className="w-4 h-4 text-[var(--accent-text)]" />
-          </span>
-          <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-            Bulut Model Sağlayıcıları (Gemini · OpenAI · Anthropic · Cloudflare)
-          </span>
-          <Badge tone={activeId !== "local" ? "accent" : "neutral"} className="shrink-0">
-            {activeId !== "local" ? `Aktif: ${activeId}` : "Yerel Model Aktif"}
-          </Badge>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {activeId !== "local" && (
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={Boolean(busyMap["act:local"])}
-              onClick={() => activateProvider("local")}
-              className="!h-8 !rounded-xl"
-            >
-              Yerel Modele Dön
-            </Button>
-          )}
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => setCustomOpen((v) => !v)}
-            className="!h-8 !rounded-xl"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Özel API
-          </Button>
-        </div>
-      </div>
-
-      {customOpen && (
-        <div className="p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 grid grid-cols-1 @md:grid-cols-12 gap-2.5 items-center">
-          <input
-            value={customForm.id}
-            onChange={(e) => setCustomForm({ ...customForm, id: e.target.value })}
-            placeholder="ID (ör. openrouter)"
-            className="@md:col-span-2 ui-input !h-9 !rounded-xl text-xs font-mono"
-          />
-          <input
-            value={customForm.base_url}
-            onChange={(e) => setCustomForm({ ...customForm, base_url: e.target.value })}
-            placeholder="https://openrouter.ai/api/v1"
-            className="@md:col-span-4 ui-input !h-9 !rounded-xl text-xs font-mono"
-          />
-          <input
-            value={customForm.model}
-            onChange={(e) => setCustomForm({ ...customForm, model: e.target.value })}
-            placeholder="Model adı"
-            className="@md:col-span-3 ui-input !h-9 !rounded-xl text-xs font-mono"
-          />
-          <div className="@md:col-span-3 flex items-center gap-2">
-            <input
-              type="password"
-              value={customForm.api_key}
-              onChange={(e) => setCustomForm({ ...customForm, api_key: e.target.value })}
-              placeholder="API Key"
-              className="ui-input !h-9 !rounded-xl text-xs font-mono flex-1 min-w-0"
-            />
-            <Button
-              size="xs"
-              variant="primary"
-              disabled={Boolean(busyMap.custom)}
-              onClick={addCustom}
-              className="!h-9 !rounded-xl shrink-0"
-            >
-              Ekle
-            </Button>
-          </div>
-        </div>
-      )}
-
-      <div className="p-4 grid grid-cols-1 @xl:grid-cols-2 gap-4">
-        {providers.map((p) => {
-          const isAct = activeId === p.id;
-          const tr = testResult[p.id];
-          return (
-            <div
-              key={p.id}
-              className={`min-w-0 p-4 rounded-2xl border transition space-y-3 ${
-                isAct
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/25"
-                  : "border-[var(--border)] bg-[var(--bg-canvas)]/55"
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                    {p.name}
-                  </span>
-                  {p.has_key && <Badge tone="info">{p.api_key_masked || "Anahtarlı"}</Badge>}
-                  {p.env_detected && <Badge tone="neutral">ENV</Badge>}
-                  {isAct && <Badge tone="accent">Aktif</Badge>}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={Boolean(busyMap[`test:${p.id}`]) || !p.has_key}
-                    onClick={() => testProvider(p)}
-                    title="Canlı bağlantı testi"
-                    className="!h-8 !rounded-xl"
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    Test
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant={isAct ? "secondary" : "primary"}
-                    disabled={Boolean(busyMap[`act:${p.id}`]) || !p.has_key || isAct}
-                    onClick={() => activateProvider(p.id)}
-                    className="!h-8 !rounded-xl"
-                  >
-                    <Play className="w-3 h-3 fill-current" />
-                    {isAct ? "Kullanımda" : "Kullan"}
-                  </Button>
-                  {(p.has_key || !["gemini", "openai", "anthropic", "cloudflare"].includes(p.id)) && (
-                    <Button
-                      size="xs"
-                      variant="danger"
-                      disabled={Boolean(busyMap[`del:${p.id}`])}
-                      onClick={() => deleteProvider(p.id)}
-                      title="Anahtarı temizle / sil"
-                      className="!h-8 !w-8 !p-0 !rounded-xl"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </Button>
+    <Page
+      title="Bulut modelleri"
+      desc="Kendi API anahtarınla internetteki bir modeli kullan. Açıkken mesajların o sağlayıcıya gider."
+      actions={activeId !== "local" && <Button variant="primary" disabled={Boolean(busyMap["act:local"])} onClick={() => activateProvider("local")}>Yerel modele dön</Button>}
+    >
+      <Group title="Sağlayıcılar">
+        <div data-setting="cloud-providers">
+          {providers.map((p) => {
+            const active = activeId === p.id;
+            const tr = testResult[p.id];
+            const edited = Object.keys(edits[p.id] || {}).length > 0;
+            return (
+              <details key={p.id} className="set-fold" open={active || undefined}>
+                <summary>
+                  <Mark state={active ? "on" : "off"} />
+                  <span className="flex-1 font-medium">{p.name}</span>
+                  {edited && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
+                  <span className="set-item-meta">{active ? `Kullanılıyor: ${p.model}` : p.has_key ? `Anahtar var ${p.api_key_masked || ""}` : "Anahtar yok"}</span>
+                </summary>
+                <div className="set-form">
+                  <Field label="Model" span={5}>
+                    <input value={getField(p, "model", p.model || "")} onChange={(e) => setField(p.id, "model", e.target.value)} className="ui-input" />
+                  </Field>
+                  <Field label="API anahtarı" span={p.provider === "cloudflare" ? 4 : 5} hint={p.env_detected ? "Bilgisayarındaki ortam değişkeninden okundu." : ""}>
+                    <input type="password" autoComplete="off" value={getField(p, "api_key", "")} onChange={(e) => setField(p.id, "api_key", e.target.value)} placeholder={p.has_key ? "Değiştirmek için yaz" : "Anahtarı yapıştır"} className="ui-input" />
+                  </Field>
+                  {p.provider === "cloudflare" && (
+                    <Field label="Hesap kimliği" span={3}>
+                      <input value={getField(p, "account_id", "")} onChange={(e) => setField(p.id, "account_id", e.target.value)} placeholder={p.has_account_id ? p.account_id_masked : "Account ID"} className="ui-input" />
+                    </Field>
                   )}
+                  <div className="set-actions">
+                    <Button variant={edited ? "primary" : "secondary"} disabled={Boolean(busyMap[`save:${p.id}`]) || !edited} onClick={() => saveProvider(p)}>Kaydet</Button>
+                    <Button disabled={Boolean(busyMap[`test:${p.id}`]) || !p.has_key} onClick={() => testProvider(p)}>{busyMap[`test:${p.id}`] ? "Deneniyor" : "Bağlantıyı dene"}</Button>
+                    {!active && <Button disabled={Boolean(busyMap[`act:${p.id}`]) || !p.has_key} onClick={() => activateProvider(p.id)}>Bu modeli kullan</Button>}
+                    {(p.has_key || !BUILT_IN.includes(p.id)) && <Button variant="danger" disabled={Boolean(busyMap[`del:${p.id}`])} onClick={() => deleteProvider(p.id)}>{BUILT_IN.includes(p.id) ? "Anahtarı sil" : "Sil"}</Button>}
+                  </div>
+                  {tr && <Notice tone={tr.ok ? "info" : "danger"}>{tr.ok ? `${tr.model} ${tr.latency_ms} ms içinde yanıt verdi: ${tr.reply}` : tr.error}</Notice>}
                 </div>
-              </div>
-
-              <div className="space-y-2.5 min-w-0">
-                <input
-                  value={getField(p, "model", p.model || "")}
-                  onChange={(e) => setField(p.id, "model", e.target.value)}
-                  placeholder="Model adı"
-                  className="w-full min-w-0 ui-input !h-9 !rounded-xl text-xs font-mono"
-                />
-                <div className="flex items-center gap-2 min-w-0">
-                  <input
-                    type="password"
-                    value={getField(p, "api_key", "")}
-                    onChange={(e) => setField(p.id, "api_key", e.target.value)}
-                    placeholder={p.has_key ? "Yeni anahtar (değiştirmek için)" : "API Anahtarı girin"}
-                    className="min-w-0 flex-1 ui-input !h-9 !rounded-xl text-xs font-mono"
-                  />
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className="!h-9 !rounded-xl shrink-0"
-                    disabled={Boolean(busyMap[`save:${p.id}`])}
-                    onClick={() => saveProvider(p)}
-                  >
-                    Kaydet
-                  </Button>
-                </div>
-              </div>
-
-              {p.provider === "cloudflare" && (
-                <input
-                  value={getField(p, "account_id", "")}
-                  onChange={(e) => setField(p.id, "account_id", e.target.value)}
-                  placeholder={p.has_account_id ? `Account ID (${p.account_id_masked})` : "Cloudflare Account ID"}
-                  className="w-full min-w-0 ui-input !h-9 !rounded-xl text-xs font-mono"
-                />
-              )}
-
-              {tr && (
-                <div
-                  className={`text-[11px] font-mono tabular truncate ${
-                    tr.ok ? "text-[var(--success-text)]" : "text-[var(--danger-text)]"
-                  }`}
-                >
-                  {tr.ok ? `✓ ${tr.model} (${tr.latency_ms} ms): ${tr.reply}` : `✕ ${tr.error}`}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
+              </details>
+            );
+          })}
+        </div>
+      </Group>
+      <Group title="Başka bir API" note="OpenAI ile uyumlu olmalı">
+        <form className="set-form" data-setting="cloud-custom" onSubmit={(e) => { e.preventDefault(); addCustom(); }}>
+          {[["id", "Kısa adı", "openrouter", 4], ["base_url", "Adresi", "https://openrouter.ai/api/v1", 8], ["model", "Model", "gpt-4o-mini", 4], ["api_key", "API anahtarı", "", 6]].map(([key, label, ph, span]) => (
+            <Field key={key} label={label} span={span}>
+              <input type={key === "api_key" ? "password" : "text"} autoComplete="off" value={customForm[key]} onChange={(e) => setCustomForm({ ...customForm, [key]: e.target.value })} placeholder={ph} className="ui-input" />
+            </Field>
+          ))}
+          <div data-span={2} className="flex justify-end">
+            <Button type="submit" variant="primary" className="!h-[34px]" disabled={Boolean(busyMap.custom) || !customForm.id.trim() || !customForm.base_url.trim()}>Ekle</Button>
+          </div>
+        </form>
+      </Group>
+    </Page>
   );
 }

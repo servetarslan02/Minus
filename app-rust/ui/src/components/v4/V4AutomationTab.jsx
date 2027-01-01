@@ -1,27 +1,24 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useEffectEvent, useState } from "react";
-import VsCodeOutputBox from "./VsCodeOutputBox.jsx";
-import {
-  Clock,
-  Trash2,
-  Plus,
-  ListOrdered,
-  GitBranch,
-  Download,
-  RefreshCw,
-  Layers,
-} from "lucide-react";
+import { Trash2 } from "lucide-react";
 import { api } from "../../api.js";
-import { Panel, Badge, Button, FieldLabel } from "../ui.jsx";
+import { Button } from "../ui.jsx";
+import { PanelButton } from "../SidePanel.jsx";
+import { Empty, Field, Group, Output, Page, Row, Switch } from "../settings/kit.jsx";
+import { WEEKDAYS, cronOf, cronText } from "../../utils/cron.js";
 
-export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) {
+const GIT_OPS = [["status", "Durum"], ["diff", "Farklar"], ["log", "Geçmiş"], ["branch", "Dallar"]];
+const KINDS = {
+  prompt: { label: "Modele yaptır", field: "Modele ne söylensin", hint: "Dünkü notlarımı özetle" },
+  rag_sync: { label: "Belgeleri güncelle", field: "Klasör", hint: "Boşsa notlar klasörü" },
+  health: { label: "Sağlık kontrolü", field: "Not", hint: "İsteğe bağlı" },
+};
+const NEW_TASK = { name: "", every: "day", time: "09:00", day: "1", cron: "", action_kind: "prompt", prompt: "" };
+
+/** `part`: "schedule" sayfanın kendisi, "git" ve "import" başka sayfalara yerleşen bölümler. */
+export default function V4AutomationTab({ part = "schedule", toast, onStatusChange }) {
   const [tasks, setTasks] = useState([]);
-  const [taskForm, setTaskForm] = useState({
-    name: "",
-    schedule: "0 9 * * *",
-    action_kind: "prompt",
-    prompt: "",
-  });
+  const [taskForm, setTaskForm] = useState(NEW_TASK);
 
   const [toolTasks, setToolTasks] = useState([]);
   const [queue, setQueue] = useState([]);
@@ -31,7 +28,6 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   const [gitOut, setGitOut] = useState("");
 
   const [mcpRaw, setMcpRaw] = useState("");
-  const [mcpOut, setMcpOut] = useState("");
 
   const [busy, setBusy] = useState({});
 
@@ -52,14 +48,14 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
 
   const refreshAll = useEffectEvent(loadAll);
   useEffect(() => {
-    refreshAll();
-  }, [refreshTick]);
+    if (part === "schedule") refreshAll();
+  }, [part]);
 
   const createTask = async () => {
     if (!taskForm.name.trim()) return toast?.("Görev adı gerekli.", "err");
-    const sched = taskForm.schedule.trim() || "0 * * * *";
+    const sched = cronOf(taskForm);
     if (sched.split(/\s+/).filter(Boolean).length !== 5) {
-      return toast?.("Zamanlama ifadesi 5 bölümden oluşmalı (ör. 0 9 * * *).", "err");
+      return toast?.("Cron ifadesi beş bölümden oluşmalı, örneğin 0 9 * * *", "err");
     }
     const rawVal = taskForm.prompt.trim();
     const payload =
@@ -82,8 +78,8 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
         }),
       });
       if (r.ok) {
-        setTaskForm({ name: "", schedule: "0 9 * * *", action_kind: "prompt", prompt: "" });
-        toast?.("Zamanlanmış görev oluşturuldu (yerel saat).");
+        setTaskForm(NEW_TASK);
+        toast?.(`Görev eklendi: ${cronText(sched)}.`);
         loadAll();
         onStatusChange?.();
       } else {
@@ -225,7 +221,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
       });
       if (r.ok) {
         const out = (r.stdout || r.output || "").trim();
-        setGitOut(out || "(Temiz — değişiklik veya çıktı yok)");
+        setGitOut(out || "Değişiklik yok.");
       } else {
         setGitOut(r.stderr || r.error || JSON.stringify(r, null, 2));
       }
@@ -244,10 +240,10 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
         method: "POST",
         body: JSON.stringify({ config: mcpRaw }),
       });
-      setMcpOut(JSON.stringify(r, null, 2));
       if (r.ok) {
         setMcpRaw("");
         toast?.(`${(r.imported || []).length} MCP sunucusu içe aktarıldı.`);
+        onStatusChange?.();
       } else {
         toast?.(r.error || "İçe aktarma başarısız.", "err");
       }
@@ -258,324 +254,121 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
     }
   };
 
+  if (part === "git") {
+    return (
+      <Group title="Proje git durumu" note="Yalnız okur" actions={GIT_OPS.map(([op, label]) => <Button key={op} variant="ghost" disabled={busy.git} onClick={() => runGit(op)}>{label}</Button>)}>
+        <div data-setting="git" className="flex flex-col gap-3 pt-3">
+          <input value={gitPath} aria-label="Proje klasörü" onChange={(e) => setGitPath(e.target.value)} placeholder="Proje klasörü, boşsa Minus'un kendisi" className="ui-input !h-[34px] font-mono !text-[12.5px]" />
+          {gitOut && <Output text={gitOut} className="max-h-64" />}
+        </div>
+      </Group>
+    );
+  }
+  if (part === "import") {
+    return (
+      <Group title="Başka programdan al" note="Claude Desktop ya da Cursor ayarı, veya claude mcp add komutu">
+        <div className="set-form" data-setting="mcp-import">
+          <Field label="Ayar ya da komut">
+            <textarea rows={4} spellCheck={false} value={mcpRaw} onChange={(e) => setMcpRaw(e.target.value)} placeholder="claude mcp add github npx -y @modelcontextprotocol/server-github" className="ui-input font-mono !text-[12.5px]" />
+          </Field>
+          <div className="flex justify-end">
+            <Button variant="primary" disabled={busy.mcp || !mcpRaw.trim()} onClick={importMcp}>İçe aktar</Button>
+          </div>
+        </div>
+      </Group>
+    );
+  }
+  const setPlan = (patch) => setTaskForm((f) => ({ ...f, ...patch }));
   return (
-    <div className="space-y-4">
-      {/* Row 1: Scheduled Tasks + Prompt Queue */}
-      <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
-        <Panel className="@3xl:col-span-7 p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-                <Clock className="w-4 h-4 text-[var(--accent-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
-                Zamanlanmış Görevler ({tasks.length})
-              </h3>
-            </div>
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={loadAll}
-              className="!h-8 !w-8 !p-0 !rounded-xl shrink-0"
-              title="Yenile"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-
-          <div className="grid grid-cols-1 @md:grid-cols-12 gap-2.5">
-            <input
-              value={taskForm.name}
-              onChange={(e) => setTaskForm({ ...taskForm, name: e.target.value })}
-              placeholder="Görev adı (ör. Sabah özeti)"
-              className="@md:col-span-5 ui-input !h-9 !rounded-xl text-xs"
-            />
-            <input
-              value={taskForm.schedule}
-              onChange={(e) => setTaskForm({ ...taskForm, schedule: e.target.value })}
-              placeholder="Zamanlama (0 9 * * *)"
-              className="@md:col-span-4 ui-input !h-9 !rounded-xl font-mono text-xs"
-            />
-            <select
-              value={taskForm.action_kind}
-              onChange={(e) => setTaskForm({ ...taskForm, action_kind: e.target.value })}
-              className="@md:col-span-3 ui-input !h-9 !rounded-xl text-xs"
-            >
-              <option value="prompt">Komut Çalıştır</option>
-              <option value="rag_sync">Bilgi Deposu Eşitle</option>
-              <option value="health">Sağlık Kontrolü</option>
+    <Page title="Zamanlanmış görevler" desc="Minus açıkken belirlediğin saatte kendiliğinden çalışır." actions={<Button onClick={loadAll}>Yenile</Button>}>
+      <Group title="Görev ekle">
+        <form className="set-form" data-setting="schedule" onSubmit={(e) => { e.preventDefault(); createTask(); }}>
+          <Field label="Adı" span={4}>
+            <input value={taskForm.name} onChange={(e) => setPlan({ name: e.target.value })} placeholder="Sabah özeti" className="ui-input" />
+          </Field>
+          <Field label="Ne yapsın" span={3}>
+            <select value={taskForm.action_kind} onChange={(e) => setPlan({ action_kind: e.target.value })} className="ui-input">
+              {Object.entries(KINDS).map(([v, k]) => <option key={v} value={v}>{k.label}</option>)}
             </select>
-          </div>
-          <div className="flex gap-2">
-            <input
-              value={taskForm.prompt}
-              onChange={(e) => setTaskForm({ ...taskForm, prompt: e.target.value })}
-              placeholder={
-                taskForm.action_kind === "rag_sync"
-                  ? "Senkronize edilecek klasör yolu (boş: data/notlar)"
-                  : taskForm.action_kind === "health"
-                    ? "Opsiyonel sağlık kontrolü notu…"
-                    : "Görev komutu / prompt içeriği (yerel saat)…"
-              }
-              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
-            />
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={busy.task}
-              onClick={createTask}
-              className="!h-9 !rounded-xl shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Ekle
-            </Button>
-          </div>
-
-          <div className="space-y-1.5 max-h-40 overflow-y-auto">
-            {tasks.length === 0 ? (
-              <div className="p-4 text-center text-[11px] text-[var(--text-muted)] rounded-xl border border-dashed border-[var(--border)]">
-                Henüz zamanlanmış görev yok.
-              </div>
-            ) : (
-              tasks.map((t) => {
-                let preview = "";
-                try {
-                  const pj = JSON.parse(t.payload_json || "{}");
-                  preview = pj.root || pj.prompt || "";
-                } catch {
-                  preview = "";
-                }
-                return (
-                  <div
-                    key={t.id}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11.5px] font-semibold truncate">{t.name}</span>
-                        <Badge tone={t.enabled ? "success" : "neutral"}>
-                          {t.enabled ? "Aktif" : "Pasif"}
-                        </Badge>
-                        <Badge tone="neutral">{t.schedule}</Badge>
-                        <Badge tone="info">{t.action_kind}</Badge>
-                        {t.last_status && t.last_status !== "idle" && (
-                          <Badge tone={t.last_status === "ok" ? "success" : "danger"}>
-                            son: {t.last_status}
-                          </Badge>
-                        )}
-                      </div>
-                      {preview && (
-                        <div className="text-[10.5px] font-mono text-[var(--text-muted)] truncate mt-0.5">
-                          {t.action_kind === "rag_sync" ? `root: ${preview}` : preview}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Button
-                        size="xs"
-                        variant={t.enabled ? "secondary" : "ghost"}
-                        onClick={() => toggleTask(t)}
-                        className="!h-8 !rounded-xl"
-                      >
-                        {t.enabled ? "Duraklat" : "Aktifleştir"}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="danger"
-                        onClick={() => deleteTask(t.id)}
-                        className="!h-8 !w-8 !p-0 !rounded-xl"
-                        title="Görevi sil"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </Panel>
-
-        <Panel className="@3xl:col-span-5 p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
-                <ListOrdered className="w-4 h-4 text-[var(--info-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Prompt Kuyruğu & Arka Plan İşleri
-              </h3>
-            </div>
-            <Badge tone="neutral" className="tabular shrink-0">{queue.length} kuyrukta</Badge>
-          </div>
-          <div className="flex gap-2">
-            <input
-              value={qText}
-              onChange={(e) => setQText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !busy.queue) enqueuePrompt(); }}
-              placeholder="Sıradaki mesajı kuyruğa ekle…"
-              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
-            />
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={busy.queue}
-              onClick={enqueuePrompt}
-              className="!h-9 !rounded-xl shrink-0"
-            >
-              Ekle
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={busy.queue || queue.length === 0}
-              onClick={popQueueItem}
-              className="!h-9 !rounded-xl shrink-0"
-              title="Sıradaki mesajı kuyruktan al"
-            >
-              Al
-            </Button>
-          </div>
-          <div className="space-y-1.5 max-h-28 overflow-y-auto">
-            {queue.length === 0 ? (
-              <div className="text-[11px] text-[var(--text-muted)] text-center py-2">
-                Kuyruk boş.
-              </div>
-            ) : (
-              queue.map((it) => (
-                <div
-                  key={it.id}
-                  className="px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[11px] flex items-center justify-between gap-2"
-                >
-                  <span className="truncate">{it.content}</span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="font-mono text-[10px] tabular text-[var(--text-muted)]">#{it.id}</span>
-                    <button
-                      type="button"
-                      onClick={() => deleteQueueItem(it.id)}
-                      className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
-                      title="Kuyruktan sil"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-          <div className="pt-2.5 border-t border-[var(--border-subtle)]">
-            <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)] mb-1.5 tabular">
-              <Layers className="w-3.5 h-3.5" />
-              Arka Plan Araç Görevleri ({toolTasks.length})
-            </div>
-            {toolTasks.length === 0 ? (
-              <div className="text-[10.5px] text-[var(--text-muted)]">Aktif arka plan aracı yok.</div>
-            ) : (
-              <div className="space-y-1.5 max-h-20 overflow-y-auto">
-                {toolTasks.map((tt, i) => (
-                  <div key={tt.id || i} className="text-[10.5px] font-mono text-[var(--text-secondary)] flex items-center justify-between gap-2">
-                    <span className="truncate">{tt.tool_name || tt.name || tt.id}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Badge tone={tt.status === "completed" ? "success" : tt.status === "failed" ? "danger" : "info"}>
-                        {tt.status}
-                      </Badge>
-                      {tt.status === "running" && (
-                        <Button size="xs" variant="danger" onClick={() => cancelToolTask(tt.id)} className="!h-7 !rounded-lg">
-                          İptal
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </Panel>
-      </div>
-
-      {/* Row 2: Read-Only Git + MCP Quick Import */}
-      <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-4">
-        <Panel className="p-4 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--success-soft)] border border-[var(--success-border)] flex items-center justify-center shrink-0">
-                <GitBranch className="w-4 h-4 text-[var(--success-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Proje Git Durumu (Salt-Okunur)
-              </h3>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {["status", "diff", "log", "branch"].map((op) => (
-                <Button
-                  key={op}
-                  size="xs"
-                  variant="secondary"
-                  disabled={busy.git}
-                  onClick={() => runGit(op)}
-                  className="!h-8 !rounded-xl font-mono"
-                >
-                  {op}
-                </Button>
-              ))}
-            </div>
-          </div>
-          <input
-            value={gitPath}
-            onChange={(e) => setGitPath(e.target.value)}
-            placeholder="Repo yolu (boş bırakılırsa Minus proje kökü)"
-            className="w-full ui-input !h-9 !rounded-xl font-mono text-xs"
-          />
-          <VsCodeOutputBox
-            text={gitOut || "status / diff / log / branch butonlarından birine tıkla."}
-            language="terminal"
-            label="Git Çıktısı"
-            minHeightClass="min-h-[116px]"
-            maxHeightClass="max-h-44"
-          />
-        </Panel>
-
-        <Panel className="p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-                <Download className="w-4 h-4 text-[var(--accent-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Hızlı MCP İçe Aktarma
-              </h3>
-            </div>
-            <Button
-              size="xs"
-              variant="primary"
-              disabled={busy.mcp}
-              onClick={importMcp}
-              className="!h-8 !rounded-xl shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              İçe Aktar
-            </Button>
-          </div>
-          <div className="space-y-1.5">
-            <FieldLabel>Claude Desktop / Cursor JSON (mcpServers) veya claude mcp add</FieldLabel>
-            <textarea
-              rows={4}
-              value={mcpRaw}
-              onChange={(e) => setMcpRaw(e.target.value)}
-              placeholder={"claude mcp add github npx -y @modelcontextprotocol/server-github"}
-              className="w-full ui-input !rounded-xl font-mono text-[11px] resize-y"
-            />
-          </div>
-          {mcpOut && (
-            <VsCodeOutputBox
-              text={mcpOut}
-              language="terminal"
-              label="MCP İçe Aktarma"
-              maxHeightClass="max-h-28"
-            />
+          </Field>
+          <Field label="Ne sıklıkla" span={taskForm.every === "week" ? 2 : 3}>
+            <select value={taskForm.every} onChange={(e) => setPlan({ every: e.target.value })} className="ui-input">
+              <option value="day">Her gün</option>
+              <option value="workday">Hafta içi</option>
+              <option value="week">Haftada bir</option>
+              <option value="hour">Her saat</option>
+              <option value="cron">Cron ile</option>
+            </select>
+          </Field>
+          {taskForm.every === "week" && (
+            <Field label="Gün" span={2}>
+              <select value={taskForm.day} onChange={(e) => setPlan({ day: e.target.value })} className="ui-input">
+                {WEEKDAYS.map((d) => <option key={d.value} value={d.value}>{d.label}</option>)}
+              </select>
+            </Field>
           )}
-        </Panel>
-      </div>
-    </div>
+          {taskForm.every === "cron" ? (
+            <Field label="Cron" span={2}>
+              <input value={taskForm.cron} onChange={(e) => setPlan({ cron: e.target.value })} placeholder="0 9 * * *" className="ui-input font-mono" />
+            </Field>
+          ) : (
+            taskForm.every !== "hour" && (
+              <Field label="Saat" span={taskForm.every === "week" ? 2 : 2}>
+                <input type="time" value={taskForm.time} onChange={(e) => setPlan({ time: e.target.value })} className="ui-input" />
+              </Field>
+            )
+          )}
+          <Field label={KINDS[taskForm.action_kind].field}>
+            <input value={taskForm.prompt} onChange={(e) => setPlan({ prompt: e.target.value })} placeholder={KINDS[taskForm.action_kind].hint} className="ui-input" />
+          </Field>
+          <div className="flex justify-end">
+            <Button type="submit" variant="primary" disabled={busy.task || !taskForm.name.trim()}>Görevi ekle</Button>
+          </div>
+        </form>
+      </Group>
+
+      <Group title="Görevler" note={tasks.length ? `${tasks.filter((t) => t.enabled).length} / ${tasks.length} açık` : ""}>
+        {tasks.length === 0 && <Empty title="Henüz görev yok" />}
+        {tasks.map((t) => {
+          let detail = "";
+          try {
+            const p = JSON.parse(t.payload_json || "{}");
+            detail = p.root || p.prompt || "";
+          } catch {}
+          const failed = t.last_status && !["idle", "ok"].includes(t.last_status);
+          return (
+            <Row key={t.id} title={t.name} desc={[cronText(t.schedule), KINDS[t.action_kind]?.label || t.action_kind, detail].filter(Boolean).join(". ")}>
+              {t.last_status && t.last_status !== "idle" && <span className="set-tag" data-tone={failed ? "bad" : "good"}>{failed ? "Son çalışma başarısız" : "Son çalışma başarılı"}</span>}
+              <PanelButton icon={Trash2} label={`${t.name} görevini sil`} danger onClick={() => deleteTask(t.id)} />
+              <Switch label={`${t.name} açık`} checked={t.enabled} disabled={busy[`toggle_task_${t.id}`]} onChange={() => toggleTask(t)} />
+            </Row>
+          );
+        })}
+      </Group>
+
+      <Group title="Mesaj kuyruğu" note={queue.length ? `${queue.length} mesaj` : ""} actions={queue.length > 0 && <Button disabled={busy.queue} onClick={popQueueItem}>Sıradakini al</Button>}>
+        <form data-setting="queue" className="flex gap-2 border-b border-[var(--border-subtle)] py-3" onSubmit={(e) => { e.preventDefault(); if (!busy.queue) enqueuePrompt(); }}>
+          <input value={qText} aria-label="Kuyruğa mesaj ekle" onChange={(e) => setQText(e.target.value)} placeholder="Sıraya mesaj ekle" className="ui-input !h-[34px] min-w-0 flex-1" />
+          <Button type="submit" className="!h-[34px]" disabled={busy.queue || !qText.trim()}>Ekle</Button>
+        </form>
+        {queue.map((it) => (
+          <div key={it.id} className="set-item py-1.5">
+            <span className="min-w-0 flex-1 break-words leading-5">{it.content}</span>
+            <PanelButton icon={Trash2} label="Kuyruktan sil" danger onClick={() => deleteQueueItem(it.id)} />
+          </div>
+        ))}
+      </Group>
+
+      <Group title="Arka planda çalışan araçlar">
+        <div data-setting="background">
+          {toolTasks.length === 0 && <p className="set-note py-3">Şu an çalışan yok.</p>}
+          {toolTasks.map((tt, i) => (
+            <Row key={tt.id || i} title={tt.tool_name || tt.name || tt.id} desc={{ running: "Çalışıyor", completed: "Bitti", failed: "Başarısız", cancelled: "Durduruldu" }[tt.status] || tt.status}>
+              {tt.status === "running" && <Button variant="danger" onClick={() => cancelToolTask(tt.id)}>Durdur</Button>}
+            </Row>
+          ))}
+        </div>
+      </Group>
+    </Page>
   );
 }

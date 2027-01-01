@@ -1,20 +1,16 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useRef, useState } from "react";
-import {
-  Users,
-  BookMarked,
-  Plus,
-  Copy,
-  Check,
-  Trash2,
-} from "lucide-react";
+import { Trash2 } from "lucide-react";
 import { api } from "../../api.js";
-import { Panel, Badge, Button } from "../ui.jsx";
+import { Button } from "../ui.jsx";
+import { PanelButton } from "../SidePanel.jsx";
+import { CopyButton, Field, Group, Page } from "../settings/kit.jsx";
 import V4AudioPipelineCard from "./V4AudioPipelineCard.jsx";
 
-export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
+/** `part`: "voice" ses sayfası, "characters" karakterler ve şablonlar. */
+export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, onToggleAutoSpeak }) {
   const [audioStatus, setAudioStatus] = useState({ whisper_running: false, tts_running: false });
-  const [ttsText, setTtsText] = useState("Merhaba, Minus ses sistemi hazır. Cümle akışı aktif!");
+  const [ttsText, setTtsText] = useState("Merhaba, ben Minus. Sesim böyle.");
   const [streamSentences, setStreamSentences] = useState([]);
 
   const [characters, setCharacters] = useState([]);
@@ -22,8 +18,6 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
 
   const [templates, setTemplates] = useState([]);
   const [tplForm, setTplForm] = useState({ title: "", category: "genel", content: "" });
-  const [copiedTpl, setCopiedTpl] = useState(null);
-  const copyTimerRef = useRef(null);
   const reloadTimerRef = useRef(null);
   const mountedRef = useRef(true);
   const streamAbortRef = useRef(null);
@@ -42,7 +36,6 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
       mountedRef.current = false;
       streamAbortRef.current?.abort();
       window.removeEventListener("minus:tts-barge-in", onBargeIn);
-      clearTimeout(copyTimerRef.current);
       clearTimeout(reloadTimerRef.current);
       try {
         window.speechSynthesis?.cancel();
@@ -69,7 +62,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
 
   useEffect(() => {
     loadAll();
-  }, [refreshTick]);
+  }, []);
 
   const audioCtrl = async (service, action) => {
     setBusy((b) => ({ ...b, [`${service}_${action}`]: true }));
@@ -79,7 +72,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
         body: JSON.stringify({ service, action }),
       });
       toast?.(
-        r.ok ? `${service.toUpperCase()} ${action === "start" ? "başlatıldı" : "durduruldu"}.` : r.error || "Hata",
+        r.ok ? `${service === "tts" ? "Seslendirme" : "Konuşma tanıma"} ${action === "start" ? "başlatıldı" : "durduruldu"}.` : r.error || "Hata",
         r.ok ? "ok" : "err"
       );
       clearTimeout(reloadTimerRef.current);
@@ -242,234 +235,71 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
     }
   };
 
-  return (
-    <div className="space-y-4">
-      {/* Row 1: Audio Pipeline */}
-      <V4AudioPipelineCard
-        audioStatus={audioStatus} audioCtrl={audioCtrl} loadAll={loadAll}
-        ttsText={ttsText} setTtsText={setTtsText}
-        speakBrowser={speakBrowser} testTtsServer={testTtsServer}
-        runSentenceStream={runSentenceStream} streamSentences={streamSentences}
-        busy={busy}
-      />
-
-      {/* Row 2: Characters & Prompt Templates */}
-      <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-4">
-        <Panel className="p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
-                <Users className="w-4 h-4 text-[var(--info-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
-                Karakter Kartları ({characters.length})
-              </h3>
-            </div>
-          </div>
-          <div className="space-y-2.5">
-            <div className="grid grid-cols-2 gap-2.5">
-              <input
-                value={charForm.name}
-                onChange={(e) => setCharForm({ ...charForm, name: e.target.value })}
-                placeholder="Karakter adı"
-                className="ui-input !h-9 !rounded-xl text-xs"
-              />
-              <input
-                value={charForm.tags}
-                onChange={(e) => setCharForm({ ...charForm, tags: e.target.value })}
-                placeholder="Etiketler (ör. kod, türkçe)"
-                className="ui-input !h-9 !rounded-xl text-xs"
-              />
-            </div>
-            <textarea
-              rows={2}
-              value={charForm.system_prompt}
-              onChange={(e) => setCharForm({ ...charForm, system_prompt: e.target.value })}
-              placeholder="Karakterin rolü ve davranış talimatı…"
-              className="w-full ui-input !rounded-xl text-xs resize-y"
-            />
-            <input
-              value={charForm.first_message}
-              onChange={(e) => setCharForm({ ...charForm, first_message: e.target.value })}
-              placeholder="İlk karşılama mesajı (isteğe bağlı)…"
-              className="w-full ui-input !h-9 !rounded-xl text-xs"
-            />
-            <div className="flex justify-end">
-              <Button
-                size="xs"
-                variant="primary"
-                disabled={busy.char}
-                onClick={saveCharacter}
-                className="!h-8 !rounded-xl"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Karakter Kaydet
-              </Button>
-            </div>
-          </div>
-          <div className="space-y-1.5 max-h-36 overflow-y-auto">
-            {characters.length === 0 ? (
-              <div className="text-[11px] text-[var(--text-muted)] text-center py-2">
-                Kayıtlı karakter yok.
-              </div>
-            ) : (
-              characters.map((c, i) => (
-                <div
-                  key={c.id || i}
-                  className="flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11.5px] font-semibold truncate">{c.name}</span>
-                      {c.tags && <Badge tone="neutral">{c.tags}</Badge>}
-                    </div>
-                    <div className="text-[10.5px] text-[var(--text-muted)] line-clamp-2 mt-0.5">
-                      {c.system_prompt}
-                    </div>
-                    {c.first_message && (
-                      <div className="text-[10px] text-[var(--text-secondary)] italic line-clamp-1 mt-0.5">
-                        İlk mesaj: {c.first_message}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      title="Sistem talimatını kopyala"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(c.system_prompt || "")?.catch?.(() => {});
-                        setCopiedTpl(`char_${c.id || i}`);
-                        toast?.("Karakter talimatı kopyalandı.");
-                        clearTimeout(copyTimerRef.current);
-                        copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
-                      }}
-                      className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
-                    >
-                      {copiedTpl === `char_${c.id || i}` ? (
-                        <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    {c.id && (
-                      <button
-                        type="button"
-                        title="Karakteri sil"
-                        onClick={() => deleteCharacter(c.id)}
-                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </Panel>
-
-        <Panel className="p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--warning-soft)] border border-[var(--warning-border)] flex items-center justify-center shrink-0">
-                <BookMarked className="w-4 h-4 text-[var(--warning-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate tabular">
-                Hazır Komut Şablonları ({templates.length})
-              </h3>
-            </div>
-          </div>
-          <div className="space-y-2.5">
-            <div className="grid grid-cols-3 gap-2.5">
-              <input
-                value={tplForm.title}
-                onChange={(e) => setTplForm({ ...tplForm, title: e.target.value })}
-                placeholder="Şablon başlığı"
-                className="col-span-2 ui-input !h-9 !rounded-xl text-xs"
-              />
-              <input
-                value={tplForm.category}
-                onChange={(e) => setTplForm({ ...tplForm, category: e.target.value })}
-                placeholder="Kategori"
-                className="ui-input !h-9 !rounded-xl text-xs"
-              />
-            </div>
-            <textarea
-              rows={2}
-              value={tplForm.content}
-              onChange={(e) => setTplForm({ ...tplForm, content: e.target.value })}
-              placeholder="Şablon içeriği…"
-              className="w-full ui-input !rounded-xl text-xs resize-y"
-            />
-            <div className="flex justify-end">
-              <Button
-                size="xs"
-                variant="primary"
-                disabled={busy.tpl}
-                onClick={saveTemplate}
-                className="!h-8 !rounded-xl"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Şablon Ekle
-              </Button>
-            </div>
-          </div>
-          <div className="space-y-1.5 max-h-36 overflow-y-auto">
-            {templates.length === 0 ? (
-              <div className="text-[11px] text-[var(--text-muted)] text-center py-2">
-                Kayıtlı şablon yok.
-              </div>
-            ) : (
-              templates.map((t, i) => (
-                <div
-                  key={t.id || i}
-                  className="flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11.5px] font-semibold truncate">{t.title}</span>
-                      <Badge tone="neutral">{t.category}</Badge>
-                    </div>
-                    <div className="text-[10.5px] text-[var(--text-muted)] line-clamp-2 mt-0.5">
-                      {t.content}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      title="Şablonu kopyala"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(t.content || "")?.catch?.(() => {});
-                        setCopiedTpl(t.id || i);
-                        toast?.("Şablon kopyalandı.");
-                        clearTimeout(copyTimerRef.current);
-                        copyTimerRef.current = setTimeout(() => setCopiedTpl(null), 1500);
-                      }}
-                      className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
-                    >
-                      {copiedTpl === (t.id || i) ? (
-                        <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    {t.id && (
-                      <button
-                        type="button"
-                        title="Şablonu sil"
-                        onClick={() => deleteTemplate(t.id)}
-                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </Panel>
+  if (part === "voice") {
+    return (
+      <Page title="Ses" actions={<Button onClick={loadAll}>Yenile</Button>}>
+        <V4AudioPipelineCard
+          audioStatus={audioStatus} audioCtrl={audioCtrl}
+          ttsText={ttsText} setTtsText={setTtsText}
+          speakBrowser={speakBrowser} testTtsServer={testTtsServer}
+          runSentenceStream={runSentenceStream} streamSentences={streamSentences}
+          busy={busy} autoSpeak={autoSpeak} onToggleAutoSpeak={onToggleAutoSpeak}
+        />
+      </Page>
+    );
+  }
+  const itemRow = (item, title, text, note, remove) => (
+    <div key={item.id || title} className="set-item !items-start py-2.5">
+      <div className="min-w-0 flex-1">
+        <div className="set-item-line"><span className="truncate font-medium">{title}</span>{note && <span className="set-item-meta">{note}</span>}</div>
+        <div className="set-item-desc">{text}</div>
+        {item.first_message && <div className="set-item-desc">İlk mesajı: {item.first_message}</div>}
       </div>
+      <span className="set-item-tail">
+        <CopyButton text={text} label={`${title}: metni kopyala`} />
+        {item.id && <PanelButton icon={Trash2} label={`${title}: sil`} danger iconClassName="!w-3.5 !h-3.5" onClick={() => remove(item.id)} />}
+      </span>
     </div>
+  );
+  return (
+    <Page title="Karakterler ve şablonlar" desc="Asistanın bürüneceği roller ve sık kullandığın komutlar.">
+      <Group title="Karakterler" note={characters.length ? String(characters.length) : ""}>
+        <form className="set-form" data-setting="characters" onSubmit={(e) => { e.preventDefault(); saveCharacter(); }}>
+          <Field label="Adı" span={6}>
+            <input value={charForm.name} onChange={(e) => setCharForm({ ...charForm, name: e.target.value })} className="ui-input" />
+          </Field>
+          <Field label="Etiketler" span={6}>
+            <input value={charForm.tags} onChange={(e) => setCharForm({ ...charForm, tags: e.target.value })} placeholder="kod, oyun" className="ui-input" />
+          </Field>
+          <Field label="Rolü ve nasıl davranacağı">
+            <textarea rows={3} value={charForm.system_prompt} onChange={(e) => setCharForm({ ...charForm, system_prompt: e.target.value })} className="ui-input" />
+          </Field>
+          <Field label="İlk mesajı" span={9}>
+            <input value={charForm.first_message} onChange={(e) => setCharForm({ ...charForm, first_message: e.target.value })} placeholder="İsteğe bağlı" className="ui-input" />
+          </Field>
+          <div data-span={3} className="flex justify-end">
+            <Button type="submit" variant="primary" className="!h-[34px]" disabled={busy.char || !charForm.name.trim()}>Karakteri kaydet</Button>
+          </div>
+        </form>
+        {characters.map((c) => itemRow(c, c.name, c.system_prompt, c.tags, deleteCharacter))}
+      </Group>
+      <Group title="Komut şablonları" note={templates.length ? String(templates.length) : ""}>
+        <form className="set-form" data-setting="templates" onSubmit={(e) => { e.preventDefault(); saveTemplate(); }}>
+          <Field label="Başlık" span={8}>
+            <input value={tplForm.title} onChange={(e) => setTplForm({ ...tplForm, title: e.target.value })} className="ui-input" />
+          </Field>
+          <Field label="Kategori" span={4}>
+            <input value={tplForm.category} onChange={(e) => setTplForm({ ...tplForm, category: e.target.value })} className="ui-input" />
+          </Field>
+          <Field label="Metin">
+            <textarea rows={3} value={tplForm.content} onChange={(e) => setTplForm({ ...tplForm, content: e.target.value })} className="ui-input" />
+          </Field>
+          <div className="flex justify-end">
+            <Button type="submit" variant="primary" disabled={busy.tpl || !tplForm.title.trim() || !tplForm.content.trim()}>Şablonu kaydet</Button>
+          </div>
+        </form>
+        {templates.map((t) => itemRow(t, t.title, t.content, t.category, deleteTemplate))}
+      </Group>
+    </Page>
   );
 }
