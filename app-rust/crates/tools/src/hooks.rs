@@ -88,32 +88,18 @@ use serde_json::{Map, Value};
             || (low.contains(" karakter:") && low.contains(':'))
     }
 
-    /// PowerShell 7 hatası kimlik satırı taşımaz, tek satırdır: `Get-Item: Cannot find path …`. Çıkış kodu, hata son
-    /// komutta değilse 0 kalır; bu satır tanınmazsa başarısız adım başarı sayılır.
-    fn is_ps7_error_line(line: &str) -> bool {
-        // Başlık gibi duran `Content-Type: …` satırları hata sanılmasın diye yalnız PowerShell'in kendi fiilleri sayılır.
-        const VERBS: &[&str] = &[
-            "Add", "Clear", "Compare", "Compress", "Connect", "ConvertFrom", "ConvertTo", "Copy", "Disable", "Enable", "Expand", "Export",
-            "Find", "ForEach", "Format", "Get", "Import", "Install", "Invoke", "Join", "Measure", "Move", "New", "Out", "Push", "Read",
-            "Receive", "Register", "Remove", "Rename", "Resolve", "Restart", "Save", "Select", "Send", "Set", "Sort", "Split", "Start",
-            "Stop", "Test", "Uninstall", "Unregister", "Update", "Wait", "Where", "Write",
-        ];
-        const KINDS: &[&str] = &["ParserError", "RuntimeException", "InvalidArgument", "InvalidOperation", "MethodInvocationException"];
-        let Some((head, message)) = line.split_once(':') else { return false };
-        let cmdlet = head.split_once('-').is_some_and(|(verb, noun)| {
-            VERBS.contains(&verb) && noun.starts_with(|c: char| c.is_ascii_uppercase()) && noun.chars().all(|c| c.is_ascii_alphanumeric())
-        });
-        cmdlet || KINDS.contains(&head) || message.contains("is not recognized as a name of a cmdlet")
-    }
-
     /// PowerShell'in (İngilizce ve Türkçe) konum, `CategoryInfo` ve `FullyQualifiedErrorId` satırlarını ayıklar.
     /// Parça parça gelen çıktıda da çalışır: karar her zaman bütün satıra bakılarak verilir, satır sonları korunur.
+    /// Minus'un komutu sardığı metnin başı ve sonu (bkz. `shell_host::wrap_script`).
+    pub const SCRIPT_HEAD: &str = "[Console]::OutputEncoding=";
+    pub const SCRIPT_TAIL: &str = "; exit 0";
+
     #[derive(Default)]
     pub struct PsErrorFilter {
         /// Satır sonu henüz gelmemiş parça.
         pending: String,
-        /// Süren satırın bütünü; parça parça gösterilmiş olsa da karar tamamına bakılarak verilir.
-        raw: String,
+        /// `Write-Error`, hatanın başına komutun tamamını yazar; burada birikir ve atılır.
+        echo: String,
         /// Bu satırın başı verildi; kalanı olduğu gibi geçer.
         mid_line: bool,
         last: String,
@@ -133,20 +119,15 @@ use serde_json::{Map, Value};
             let mut rest = chunk;
             while let Some(end) = rest.find('\n') {
                 self.pending.push_str(&rest[..end]);
-                self.raw.push_str(&rest[..end]);
-                self.judge_raw();
                 rest = &rest[end + 1..];
                 let line = std::mem::take(&mut self.pending);
                 self.line(line.trim_end(), &mut out);
             }
             self.pending.push_str(rest);
-            if self.raw.len() < 1000 {
-                self.raw.push_str(rest);
-            }
             // `Parola: ` gibi satır sonu olmayan istemler beklemeden görünür.
             let start = self.pending.trim_start();
-            let maybe_noise = ["+", "At ", "Sat", "sat"].iter().any(|p| start.starts_with(p) || p.starts_with(start));
-            if self.mid_line || !(self.pending.is_empty() || maybe_noise || self.in_location || self.in_meta) {
+            let maybe_noise = ["+", "At ", "Sat", "sat", SCRIPT_HEAD].iter().any(|p| start.starts_with(p) || p.starts_with(start));
+            if self.mid_line || !(self.pending.is_empty() || maybe_noise || !self.echo.is_empty() || self.in_location || self.in_meta) {
                 let mut part = std::mem::take(&mut self.pending);
                 // `\r\n` ikiye bölünmüş olabilir.
                 if part.ends_with('\r') {
@@ -166,11 +147,11 @@ use serde_json::{Map, Value};
         /// Akış bitti: bekleyen son satır ve tekrar sayısı.
         pub fn finish(&mut self) -> String {
             let mut out = String::new();
-            self.judge_raw();
             if !self.pending.is_empty() {
                 let line = std::mem::take(&mut self.pending);
                 self.line(line.trim_end(), &mut out);
             }
+            self.release_echo(&mut out);
             if self.repeats > 1 {
                 out.push_str(&format!("  (x{})", self.repeats));
             }
@@ -178,8 +159,29 @@ use serde_json::{Map, Value};
             out
         }
 
-        fn judge_raw(&mut self) {
-            self.cmdlet_error |= is_ps7_error_line(&std::mem::take(&mut self.raw));
+        /// Komutun yankısı sürüyorsa satırı tutar; yankı bitince geriye kalan asıl hata metnini verir.
+        fn hide_echo(&mut self, line: &str) -> Option<String> {
+            self.echo.push_str(line);
+            // PowerShell 5.1 uzun satırı pencere genişliğinde böler; ayırıcı da bölünmüş olabilir.
+            let joined: String = self.echo.chars().filter(|c| *c != '\n').collect();
+            let mark = format!("{SCRIPT_TAIL} : ");
+            let Some(at) = joined.rfind(&mark) else {
+                self.echo.push('\n');
+                return None;
+            };
+            self.echo.clear();
+            Some(format!("Write-Error : {}", &joined[at + mark.len()..]))
+        }
+
+        /// Beklenen sonu gelmeyen yankı olduğu gibi verilir; hiçbir metin kaybolmaz.
+        fn release_echo(&mut self, out: &mut String) {
+            for line in std::mem::take(&mut self.echo).lines() {
+                self.close_line(out);
+                out.push_str(line);
+                self.open_line = true;
+                self.repeats = 1;
+                self.last = line.to_string();
+            }
         }
 
         fn close_line(&mut self, out: &mut String) {
@@ -199,6 +201,18 @@ use serde_json::{Map, Value};
                 self.open_line = true;
                 return;
             }
+            let meta = is_ps_location_line(line.trim_start()) || line.trim_start().starts_with("+ CategoryInfo");
+            if meta {
+                self.release_echo(out);
+            }
+            let shown;
+            let line = if !self.echo.is_empty() || line.starts_with(SCRIPT_HEAD) {
+                let Some(rest) = self.hide_echo(line) else { return };
+                shown = rest;
+                shown.as_str()
+            } else {
+                line
+            };
             if self.is_noise(line) {
                 return;
             }
@@ -668,19 +682,23 @@ use serde_json::{Map, Value};
             let mut prompt = PsErrorFilter::default();
             assert_eq!(prompt.push("Parola: "), "Parola: ");
             let mut native = PsErrorFilter::default();
-            // PowerShell 7'nin gerçek çıktısı: kimlik satırı yok, çıkış kodu da 0.
-            for (text, failed) in [
-                ("Get-Item: Cannot find path '/yok' because it does not exist.\n", true),
-                ("yok-boyle: The term 'yok-boyle' is not recognized as a name of a cmdlet, function, script file, or executable program.\n", true),
-                ("ParserError: \nLine |\n", true),
-                ("RuntimeException: Attempted to divide by zero.\n", true),
-                ("warning: unused import: `a`\nContent-Type: text/html\nRe-run: no\nx86-64: ok\nerror: could not compile\n", false),
+            // PowerShell 7'nin `NormalView` ile verdiği gerçek çıktı: fiil listesi olmadan, modül komutu da tanınır.
+            let id = "+ CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException\n+ FullyQualifiedErrorId : X,Y\n";
+            let echo = format!("{SCRIPT_HEAD}[Text.Encoding]::UTF8; Write-Error 'bir'\nif (1) {{ exit 1 }}{SCRIPT_TAIL} : bir\n{id}son");
+            let split = echo.replace("exit 0 : bir", "exi\nt 0 : bir");
+            for (text, failed, shown) in [
+                (format!("Frobnicate-Thing : bozuldu\nAt line:1 char:1\n+ Frobnicate-Thing\n+ ~~~~\n{id}"), true, "Frobnicate-Thing : bozuldu"),
+                (echo, true, "Write-Error : bir\nson"),
+                (split, true, "Write-Error : bir\nson"),
+                (format!("{SCRIPT_HEAD} yarım\nkaldı"), false, "[Console]::OutputEncoding= yarım\nkaldı"),
+                ("warning: unused import: `a`\nContent-Type: text/html\nGet-Item: bir programın kendi satırı\n".into(), false, "warning: unused import: `a`\nContent-Type: text/html\nGet-Item: bir programın kendi satırı"),
             ] {
-                let mut whole = PsErrorFilter::default();
-                whole.push(text);
-                let mut pieces = PsErrorFilter::default();
-                text.split_inclusive(' ').for_each(|p| drop(pieces.push(p)));
-                assert_eq!((whole.cmdlet_error, pieces.cmdlet_error), (failed, failed), "{text}");
+                for size in [1, 5, text.chars().count()] {
+                    let mut filter = PsErrorFilter::default();
+                    let mut out: String = text.chars().collect::<Vec<_>>().chunks(size).map(|c| filter.push(&c.iter().collect::<String>())).collect();
+                    out.push_str(&filter.finish());
+                    assert_eq!((out.trim_end(), filter.cmdlet_error), (shown, failed), "{size}");
+                }
             }
             native.push("cargo : x\n    + FullyQualifiedErrorId : NativeCommandError\n");
             assert!(!native.cmdlet_error);
