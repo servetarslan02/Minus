@@ -277,6 +277,68 @@ Dürüst okuma: daha önce görülmemiş komutlarda beklenecek yakalama oranı 8
 
 ### Çakışabilecek dosyalar
 `app/src/server/agent_tools_exec.rs` ve `tools_dispatch.rs` (14 ile), `chat/stream_round.rs`, `tools_fs.rs`, `workspace_api.rs`.
+
+## 7. Notlar, şablonlar, karakter kartları · `sistem-07-notlar` · kısmen (notlar ve şablonlar tamam, karakter kartı hâlâ sohbete bağlı değil)
+
+Commit `9f11323`.
+
+**Karar: notlar sökülüp baştan yazıldı (`memory/src/notes/`). Şablon ve karakter deposunun içi yeniden yazıldı, tabloları aynı kaldı.** Karakter kartının gerçekten işe yaraması sohbet (8) ve arayüz (26) değişikliği istiyor; ikisi de "dokunma" listesinde olduğu için yapılmadı.
+
+### Ne vardı
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| Not kaydı önceki hâli siliyordu; silme de kalıcıydı. Ekrandaki "yeni not", var olan adla kaydedilince eskisinin üstüne yazıyor. | Metin geri dönmemek üzere kayboluyordu |
+| Olmayan not boş metin olarak dönüyordu. | Model "not boş" sanıyordu |
+| `note_read` 12.000 karakterde kesiyor, "devamı için `start_line` ver" diyor ama bu değeri okumuyordu. | Uzun notun sonu okunamıyordu |
+| `note_write` içinde `content` yoksa not sıfırlanıyordu. `/api/notes` da öyle. | Yarım çağrı notu siliyordu |
+| Arama her seferinde bütün dosyaları okuyor, sözcüğün yalnızca var olup olmadığına bakıyordu. | Yavaş ve sıralaması anlamsız |
+| 64.000 karaktere kadar kabul edilen şablon 32.000'de, karakter talimatı 32.000 yerine 16.000'de sessizce kesiliyordu. | Metnin sonu kayboluyordu |
+| Bozuk `library.db` ya da `characters.db` boş liste gibi görünüyordu. | Kullanıcı kayıtları silindi sanırdı |
+| Karakter kartı yalnızca saklanıyor ve kopyalanıyor. | **Özellik adı var, sohbette etkisi yok** |
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Geçmiş | [Obsidian](https://obsidian.md/help/plugins/file-recovery) (kapalı kaynak) ve [Joplin](https://joplinapp.org/help/dev/spec/history) (AGPL): aralıklarla sürüm, süre dolunca silme | Her değişiklikte sürüm, not başına 30; silinen not 90 gün | Arayüzde "geçmiş" düğmesi yok |
+| Arama | Obsidian ve Joplin: tam metin, sıralı | BM25; başlık ve ad ağırlıklı, Türkçe ek ve aksan, yazım hatası | Anlamca arama ayrı: notlar belge aramasına (6) girer |
+| Dosya | Düz `.md` | Aynı, başka düzenleyiciyle açılır | Alt klasör ve etiket yok |
+| Şablon | [Open WebUI](https://docs.openwebui.com/features/ai-knowledge/prompts): değişkenli, sürümlü komutlar | Ekle, listele, sil | **Değişken (`{{ad}}`) ve düzenleme yok**, ekranı ister |
+| Karakter | SillyTavern (AGPL): V2/V3 kart, PNG'den alma, sohbette kullanma | Ad, talimat, ilk mesaj, etiket | **Sohbete uygulama ve kart alma yok** |
+
+Yeni paket yok. Hazır arama motorları ([tantivy](https://github.com/quickwit-oss/tantivy), MIT) birkaç bin not için gereksiz ağır; SQLite FTS5 de dosyalarla ayrı bir kopya tutmayı gerektirirdi.
+
+### Ölçüm (2.001 not, toplam yaklaşık 5 MB, aynı makine, Wine, sürüm derlemesi)
+| | `main` | dal |
+|---|---|---|
+| Not listesi | 1,19 sn | **15 ms** |
+| İlk arama (uygulama açılınca) | 2,72 sn | 1,31 sn |
+| Sonraki aramalar | 2,55–2,69 sn | **37–40 ms** |
+| Bir not değiştikten sonra arama | 2,59 sn | 43 ms |
+| Yazım hatalı arama ("kritk") | bulamadı | ilk sırada |
+| Kaydetme | **6,2 ms** | 9,6 ms |
+
+Kaydetme 3 ms yavaşladı: önceki hâl de diske yazılıyor. Wine'da dosya açmak pahalıdır; gerçek Windows'ta `main` bu kadar yavaş olmayabilir, oranı orada ölçmek gerekir. Obsidian ya da Joplin ile yan yana ölçülmedi.
+
+### Ne değişti
+- `memory/src/notes/mod.rs`: dosya, ad denetimi, geçmiş (`notlar/.gecmis/<not>/<zaman>.md`). Önceki hâl saklanamazsa kayıt yapılmaz. `index.rs`: bellekteki arama dizini; her aramada yalnızca değişen dosya okunur.
+- `app/src/server/tools_memory.rs`: `note_read` `start_line` ve `version` değerlerini tanır; `note_write` sonucunda önceki metnin nasıl okunacağını söyler. **Araç şeması ve sistem metni değişmedi**, model bu yolları aracın yanıtından öğrenir.
+- `app/src/server/workspace_api.rs`: `GET /api/notes/{ad}` artık `versions` listesini de verir, `?version=N` önceki hâli döner. Olmayan not 404. `content` verilmeden kayıt 400.
+- `memory/src/extras.rs`, `app/src/v4/extras/library_queue.rs`: tek sınır, açık hata, aynı şablonu ikinci kez eklememe, karakterlerde Türk alfabesi sırası. Kullanılmayan `sidebar_sections` tablosu artık yaratılmıyor; var olan dosyadaki tabloya dokunulmaz.
+
+### Test
+572 geçti, 20 kaldı; kalan liste `main` ile aynı. Clippy temiz. Eski kodda ayrıca koşulup görülen hatalar: olmayan not, kesilen ve çift kaydedilen şablon, saklanmayan önceki hâl, bulunamayan yazım hatası. Değişen eski test: 20.000 karakterlik karakter talimatının kırpılmasını bekleyen satır, artık sınır aşımında hata bekliyor.
+
+### Windows'ta denenecek
+1. Bir notu ekrandan değiştirip kaydet, sonra modele "bu notun önceki hâlini göster" de.
+2. Uzun bir notu (40.000 karakter) modele sonuna kadar okut.
+3. Notlarında Türkçe ekli ve yanlış yazılmış sözcüklerle ara.
+
+### Karar vermen gerekenler
+- Karakter kartı sohbette kullanılsın mı? Öyleyse seçilen karakterin talimatı sohbetin sabit başına girmeli ve sohbet boyunca değişmemeli, yoksa önbellek boşa gider. İstemiyorsan ekrandan kaldırmak daha dürüst olur.
+- Notlar ekranına "geçmiş" düğmesi eklensin mi? Sunucu tarafı hazır.
+
+### Çakışabilecek dosyalar
+`memory/src/notes_skills.rs` ve `extras.rs` (13 ile), `memory/src/lib.rs`, `app/src/server/workspace_api.rs` (11 ile; farklı işlevler), `tools_memory.rs`, `library_queue.rs` (6 ile).
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
