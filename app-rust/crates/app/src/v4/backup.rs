@@ -15,7 +15,11 @@ use std::{
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
 };
 
+#[path = "backup_compare.rs"]
+mod compare;
+
 const PREFIX: &str = "tam-yedek-";
+const OPENED: &str = ".geri-";
 const MANIFEST: &str = "manifest.json";
 const MASK: &str = "[REDACTED]";
 const AUTO_EVERY_MS: i64 = 20 * 3_600_000;
@@ -43,6 +47,13 @@ struct Manifest {
     files: Vec<Entry>,
     skipped: Vec<String>,
     errors: Vec<String>,
+}
+
+/// Denetlenmiş yedek dosyası ve yerine konacağı canlı dosya.
+struct Opened {
+    name: String,
+    opened: PathBuf,
+    target: PathBuf,
 }
 
 /// Bir veri klasöründe aynı anda tek yedekleme ya da geri yükleme çalışır.
@@ -367,31 +378,41 @@ fn old_layout(set: &Path) -> Vec<(String, PathBuf, Option<u64>)> {
     found
 }
 
-/// Seçilen yedeği yerine koyar. Önce yedeğin tamamı açılıp denetlenir, sonra bugünkü durum yedeklenir; yedekte olmayan
-/// dosyalar silinmez. `backup` boşsa en yeni tam yedek alınır.
-pub fn restore(paths: &AppPaths, backup: &str) -> Result<Value, String> {
+/// Yedekteki dosyaları hazırlık klasöründe açıp denetler ve `work`e verir; klasör iş bitince silinir. `backup` boşsa en
+/// yeni tam yedek, `parts` yoksa bütün bölümler alınır. Canlı dosyalara dokunmaz.
+fn with_opened(paths: &AppPaths, backup: &str, parts: Option<&[String]>, work: impl FnOnce(&Path, Vec<Opened>) -> Result<Value, String>) -> Result<Value, String> {
     let _turn = Turn::take(paths)?;
     let set = sets(paths).into_iter().find(|(_, path, manifest)| {
         if backup.is_empty() { manifest.as_ref().is_none_or(|m| m.complete) } else { path.file_name().is_some_and(|n| n == backup) }
     });
     let (_, set, manifest) = set.ok_or("Yedek bulunamadı.")?;
-    let files = match manifest {
+    let mut files = match manifest {
         Some(list) => list.files.into_iter().map(|f| {
             let archive = inside(&set, &format!("{}.zst", f.path)).ok_or_else(|| format!("Yedek listesinde geçersiz yol: {}", f.path))?;
             Ok((f.path, archive, Some(f.bytes)))
         }).collect::<Result<Vec<_>, String>>()?,
         None => old_layout(&set),
     };
-    if files.is_empty() {
-        return Err("Yedekte dosya yok.".into());
+    if let Some(parts) = parts {
+        if let Some(unknown) = parts.iter().find(|part| !compare::PARTS.iter().any(|(id, _)| id == part)) {
+            return Err(format!("Bilinmeyen bölüm: {unknown}"));
+        }
+        files.retain(|(name, ..)| parts.iter().any(|part| part == compare::part_of(name)));
     }
-    let staging = backups_dir(paths).join(format!(".geri-{}", now_ms()));
-    let done = restore_from(paths, &set, files, &staging);
+    if files.is_empty() {
+        return Err(if parts.is_some() { "Seçilen bölümler bu yedekte yok." } else { "Yedekte dosya yok." }.into());
+    }
+    // Program bu sırada kapandıysa geride kalan açılmış dosyalar.
+    for left in fs::read_dir(backups_dir(paths)).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(OPENED)) {
+        let _ = fs::remove_dir_all(left.path());
+    }
+    let staging = backups_dir(paths).join(format!("{OPENED}{}", now_ms()));
+    let done = open_files(paths, files, &staging).and_then(|ready| work(&set, ready));
     let _ = fs::remove_dir_all(&staging);
     done
 }
 
-fn restore_from(paths: &AppPaths, set: &Path, files: Vec<(String, PathBuf, Option<u64>)>, staging: &Path) -> Result<Value, String> {
+fn open_files(paths: &AppPaths, files: Vec<(String, PathBuf, Option<u64>)>, staging: &Path) -> Result<Vec<Opened>, String> {
     let mut ready = Vec::new();
     for (name, archive, bytes) in files {
         let unreadable = |e: String| format!("Yedek bozuk, hiçbir şey değiştirilmedi. {name}: {e}");
@@ -406,12 +427,32 @@ fn restore_from(paths: &AppPaths, set: &Path, files: Vec<(String, PathBuf, Optio
         if is_db(&name) {
             minus_memory::check_db(&opened).map_err(unreadable)?;
         }
-        ready.push((name, opened, target));
+        ready.push(Opened { name, opened, target });
     }
+    Ok(ready)
+}
+
+/// Geri yüklenirse neyin değişeceği. Yedeği geri yüklemedeki gibi açıp denetler, hiçbir şeyi değiştirmez.
+pub fn preview(paths: &AppPaths, backup: &str) -> Result<Value, String> {
+    with_opened(paths, backup, None, |set, ready| {
+        let mut report = compare::compare(&ready)?;
+        report["ok"] = true.into();
+        report["backup"] = set.file_name().unwrap_or_default().to_string_lossy().into();
+        Ok(report)
+    })
+}
+
+/// Seçilen yedeği yerine koyar. Önce yedeğin tamamı açılıp denetlenir, sonra bugünkü durum yedeklenir; yedekte olmayan
+/// dosyalar silinmez.
+pub fn restore(paths: &AppPaths, backup: &str, parts: Option<&[String]>) -> Result<Value, String> {
+    with_opened(paths, backup, parts, |set, ready| put_back(paths, set, ready))
+}
+
+fn put_back(paths: &AppPaths, set: &Path, ready: Vec<Opened>) -> Result<Value, String> {
     // Yanlış yedek seçildiyse dönülebilsin. Bozuk veritabanı yüzünden eksik kalması geri yüklemeyi durdurmaz.
     let before = back_up(paths, set)?;
     let (mut restored, mut missing, mut errors) = (Vec::new(), 0, Vec::new());
-    for (name, opened, target) in ready {
+    for Opened { name, opened, target } in ready {
         let put = if is_db(&name) { overwrite_db(&target, &opened) } else { put_file(&opened, &target).map(|n| missing += n) };
         match put {
             Ok(()) => restored.push(name),
@@ -433,17 +474,22 @@ fn restore_from(paths: &AppPaths, set: &Path, files: Vec<(String, PathBuf, Optio
     Ok(report)
 }
 
-fn put_file(opened: &Path, target: &Path) -> Result<usize, String> {
-    let mut content = fs::read(opened).map_err(|e| e.to_string())?;
-    let mut missing = 0;
+/// Yazılacak içerik ve yeniden girilmesi gereken anahtar sayısı.
+fn final_content(opened: &Path, target: &Path) -> Result<(Vec<u8>, usize), String> {
+    let content = fs::read(opened).map_err(|e| e.to_string())?;
     if target.extension().is_some_and(|e| e == "json")
         && let Ok(mut saved) = serde_json::from_slice::<Value>(&content)
         && String::from_utf8_lossy(&content).contains(MASK)
     {
         let current = fs::read(target).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
-        missing = bring_secrets_back(&mut saved, current.as_ref());
-        content = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
+        let missing = bring_secrets_back(&mut saved, current.as_ref());
+        return Ok((serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?, missing));
     }
+    Ok((content, 0))
+}
+
+fn put_file(opened: &Path, target: &Path) -> Result<usize, String> {
+    let (content, missing) = final_content(opened, target)?;
     fs::create_dir_all(target.parent().unwrap_or(target)).map_err(|e| e.to_string())?;
     write_atomic(target, &content).map_err(|e| e.to_string())?;
     Ok(missing)
@@ -467,11 +513,17 @@ pub async fn api_maintenance_backups(State(state): State<Arc<AppState>>) -> Json
             "created_ms": at,
             "complete": manifest.as_ref().map(|m| m.complete),
             "files": manifest.as_ref().map(|m| m.files.len()),
+            "bytes": manifest.as_ref().map(|m| m.files.iter().map(|f| f.bytes).sum::<u64>()),
             "errors": manifest.map(|m| m.errors).unwrap_or_default(),
         })).collect();
         Ok(json!({ "ok": true, "backups": list }))
     })
     .await
+}
+
+pub async fn api_maintenance_restore_preview(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
+    let backup = body["backup"].as_str().unwrap_or("").to_string();
+    blocking(move || preview(&state.paths, &backup)).await
 }
 
 pub async fn api_maintenance_restore(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
@@ -481,9 +533,16 @@ pub async fn api_maintenance_restore(State(state): State<Arc<AppState>>, Json(bo
         return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": error }))).into_response();
     }
     let backup = body["backup"].as_str().unwrap_or("").to_string();
+    // Anlaşılmayan seçim "hepsi" sayılmaz.
+    let parts = match body.get("parts").filter(|p| !p.is_null()).map(|p| serde_json::from_value::<Vec<String>>(p.clone())) {
+        Some(Err(_)) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Bölüm seçimi okunamadı." }))).into_response();
+        }
+        chosen => chosen.and_then(Result::ok),
+    };
     blocking(move || {
         let _metrics = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
-        restore(&state.paths, &backup)
+        restore(&state.paths, &backup, parts.as_deref())
     })
     .await
     .into_response()
@@ -494,7 +553,7 @@ mod tests {
     use super::*;
     use minus_memory::{open_sqlite_ro, with_db_write};
 
-    fn app(name: &str) -> AppPaths {
+    pub(super) fn app(name: &str) -> AppPaths {
         let root = std::env::temp_dir().join(format!("minus_tamyedek_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut paths = AppPaths::from_env();
@@ -560,7 +619,7 @@ mod tests {
         fs::remove_file(data.join("mcps.json")).unwrap();
 
         let name = Path::new(report["backup_dir"].as_str().unwrap()).file_name().unwrap().to_str().unwrap();
-        let back = restore(&paths, name).unwrap();
+        let back = restore(&paths, name, None).unwrap();
         assert_eq!(back["ok"], true, "{back}");
         assert_eq!([rows(&paths.session_db), rows(&paths.memory_db), rows(&data.join("veri").join("scheduled_tasks.db"))], [1, 1, 1]);
         assert_eq!(fs::read_to_string(data.join("kurallar.md")).unwrap(), "Kısa yaz.");
@@ -625,11 +684,11 @@ mod tests {
         fs::write(&archive, bytes).unwrap();
         put(&paths.kurallar(), "bugünkü");
         add_row(&paths.session_db);
-        let error = restore(&paths, "").unwrap_err();
+        let error = restore(&paths, "", None).unwrap_err();
         assert!(error.contains("hiçbir şey değiştirilmedi") && error.contains("İş.md"), "{error}");
         assert_eq!((rows(&paths.session_db), fs::read_to_string(paths.kurallar()).unwrap().as_str()), (2, "bugünkü"));
         for name in ["../kacis", "tam-yedek-1/../../x", "C:/x"] {
-            assert!(restore(&paths, name).is_err());
+            assert!(restore(&paths, name, None).is_err());
         }
         for name in ["../a", "a/../../b", "C:/a", "/a", "a\\..\\b", ""] {
             assert!(inside(&paths.data_dir, name).is_none(), "{name}");
@@ -648,7 +707,7 @@ mod tests {
         pack("eski kural".as_bytes(), &set.join("kurallar.md.zst"), false).unwrap();
         fs::write(set.join("notlar").join("eski.md"), "eski not").unwrap();
         add_row(&paths.session_db);
-        let back = restore(&paths, "tam-yedek-1700000000000").unwrap();
+        let back = restore(&paths, "tam-yedek-1700000000000", None).unwrap();
         assert_eq!(back["ok"], true, "{back}");
         assert_eq!(rows(&paths.session_db), 1);
         assert_eq!(fs::read_to_string(paths.kurallar()).unwrap(), "eski kural");
