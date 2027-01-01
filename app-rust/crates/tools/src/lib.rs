@@ -14,6 +14,7 @@ pub mod sandbox;
 pub mod screen_capture;
 pub mod search;
 pub mod shell_watch;
+pub mod symbols;
 pub mod todos;
 pub mod unity_bridge;
 pub mod verifier;

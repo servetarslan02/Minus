@@ -7,6 +7,9 @@ use super::*;
 const EXPERTS: &[(&str, &str, &str)] = &[
     ("analyze_project", "path", "Detect tech stack, languages, manifests, file distribution. proje analiz teknoloji dil"),
     ("ast_search", "pattern*, lang*, path, limit", "Structural code search via ast-grep, e.g. pattern='fn $NAME($$$) { $$$ }', lang='rust'. kod yapı arama"),
+    ("file_outline", "path*", "List all symbols (functions, methods, structs, classes, types) in a file with line numbers and signatures. dosya sembol özet taslak"),
+    ("find_symbol", "name*, path, limit", "Find symbol definitions by name across the codebase using tree-sitter. sembol tanım fonksiyon sınıf bul"),
+    ("find_references", "name*, path, limit", "Find where a symbol is used in code (excluding comments and strings), marking definitions. referans kullanım nerede geçiyor bul"),
     ("directory_tree", "path*, max_depth", "Recursive folder tree. klasör dizin ağacı yapısı göster"),
     ("create_skill", "name*, description*, content*", "Create or update a skill. beceri oluştur"),
     ("search_skills", "query*, limit", "Search skills by keyword. beceri ara"),

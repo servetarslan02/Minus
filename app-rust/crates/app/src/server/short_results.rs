@@ -158,6 +158,112 @@ pub(super) fn code_matches(found: &Value) -> String {
     out + &join(rows.iter().map(|m| format!("{}:{}: {}", text(m, "file"), m["line"], text(m, "text"))).collect(), 10_000, "No match. A pattern has to be a whole construct: a function needs its body, as in fn $NAME($$$) { $$$ }. Use search_files for plain text.")
 }
 
+fn rel_display(path: &Path, base: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+pub(super) fn symbol_outline(base: &Path, file: &Path, syms: &[minus_tools::symbols::Symbol]) -> String {
+    if syms.is_empty() {
+        return format!("No symbols found in {}.", rel_display(file, base));
+    }
+    let total = syms.len();
+    let cap = 50usize;
+    let mut lines: Vec<String> = syms
+        .iter()
+        .take(cap)
+        .map(|s| {
+            let rel = rel_display(&s.file, base);
+            let kind = match &s.parent {
+                Some(p) => format!("{}({p})", s.kind.as_str()),
+                None => s.kind.as_str().to_string(),
+            };
+            format!("{rel}:{}  {kind}  {}", s.line, s.signature)
+        })
+        .collect();
+    if total > cap {
+        lines.push(format!(
+            "(+{} more symbols; use find_symbol(name, path=\"{}\") to narrow the search)",
+            total - cap,
+            rel_display(file, base)
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(super) fn symbol_matches(
+    base: &Path,
+    query: &str,
+    syms: &[minus_tools::symbols::Symbol],
+    limit: usize,
+    suggestions: &[String],
+) -> String {
+    if syms.is_empty() {
+        return if suggestions.is_empty() {
+            format!("No symbol matching '{query}'.")
+        } else {
+            format!("No symbol matching '{query}'. Closest: {}", suggestions.join(", "))
+        };
+    }
+    let cap = limit.clamp(1, 50);
+    let total = syms.len();
+    let mut lines: Vec<String> = syms
+        .iter()
+        .take(cap)
+        .map(|s| {
+            let rel = rel_display(&s.file, base);
+            let kind = match &s.parent {
+                Some(p) => format!("{}({p})", s.kind.as_str()),
+                None => s.kind.as_str().to_string(),
+            };
+            format!("{rel}:{}  {kind}  {}", s.line, s.signature)
+        })
+        .collect();
+    if total > cap {
+        lines.push(format!(
+            "(+{} more matches; pass a narrower path or a more specific name)",
+            total - cap
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(super) fn symbol_references(
+    base: &Path,
+    query: &str,
+    refs: &[minus_tools::symbols::Reference],
+    limit: usize,
+    suggestions: &[String],
+) -> String {
+    if refs.is_empty() {
+        return if suggestions.is_empty() {
+            format!("No references to '{query}'.")
+        } else {
+            format!("No references to '{query}'. Closest: {}", suggestions.join(", "))
+        };
+    }
+    let cap = limit.clamp(1, 50);
+    let total = refs.len();
+    let mut lines: Vec<String> = refs
+        .iter()
+        .take(cap)
+        .map(|r| {
+            let rel = rel_display(&r.file, base);
+            let kind = if r.is_definition { "def" } else { "ref" };
+            format!("{rel}:{}  {kind}  {}", r.line, r.text)
+        })
+        .collect();
+    if total > cap {
+        lines.push(format!(
+            "(+{} more references; pass a narrower path to limit results)",
+            total - cap
+        ));
+    }
+    lines.join("\n")
+}
+
 pub(super) fn project(found: &Value) -> String {
     if found["ok"] != true {
         return format!("Error: {}", text(found, "error"));
