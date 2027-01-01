@@ -675,7 +675,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "Searches file contents with the ripgrep engine (case-insensitive, respects .gitignore). Results are grouped by file with line numbers. path may be a directory or a single file, including PDF.",
+                "description": "Searches file contents with the ripgrep engine (case-insensitive, respects .gitignore). Results are grouped by file with line numbers. path may be a directory or a single file, including PDF. For code use call_expert_tool: find_symbol (where a name is defined), find_references (where it is used), file_outline (what a file contains).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -960,6 +960,6 @@ mod schema_tests {
         ] {
             assert!(text.contains(name), "{name} şemadan düşmüş");
         }
-        assert!(text.chars().count() < 12_200, "{} harf", text.chars().count());
+        assert!(text.chars().count() < 12_450, "{} harf", text.chars().count());
     }
 }
