@@ -11,7 +11,7 @@ const MemoMarkdownBlock = React.memo(MarkdownBlock);
 
 function CompactionDivider({ block }) {
   const line = <span className="h-px flex-1 bg-[var(--border)]" />;
-  const sizes = block.before > 0 && block.after > 0 ? ` · ${block.before.toLocaleString()} → ${block.after.toLocaleString()} token` : "";
+  const sizes = block.before > 0 && block.after > 0 ? ` · ${block.before.toLocaleString("tr-TR")} → ${block.after.toLocaleString("tr-TR")} token` : "";
   return (
     <div
       className="w-full flex items-center gap-2.5 py-1.5 text-[12px] text-[var(--text-muted)] select-none"
@@ -125,6 +125,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                               <Mark state={isReadingPhase ? "info" : "on"} busy />
                               {m.meta?.startTs && <LiveElapsed startTs={m.meta.startTs} />}
                             </span>
+                            {m.meta?.reviewing && streaming && <span className="font-sans text-[var(--text-secondary)]">Denetleniyor</span>}
                             {!isReadingPhase && !isWritingPhase && !m.blocks?.length && <span className="font-sans text-[var(--text-secondary)]">Yanıt hazırlanıyor</span>}
 
                             {isReadingPhase && (
@@ -132,12 +133,12 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 <span className="text-[var(--info-text)] font-medium">Okunuyor</span>
                                 {readTarget > 0 ? (
                                   <span title="Okunan / toplam yeni giriş tokenı (Strata prefill)">
-                                    ↓{readDone.toLocaleString()} / {readTarget.toLocaleString()}
+                                    ↓{readDone.toLocaleString("tr-TR")} / {readTarget.toLocaleString("tr-TR")}
                                     {readPct > 0 ? ` (${readPct}%)` : ""}
                                   </span>
                                 ) : liveIn > 0 ? (
                                   <span title="Toplam giriş tokenı (önbellekten)">
-                                    ↓{liveIn.toLocaleString()}
+                                    ↓{liveIn.toLocaleString("tr-TR")}
                                   </span>
                                 ) : null}
                                 {readEtaSec > 0 ? (
@@ -164,7 +165,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 <span className="text-[var(--accent-text)] font-medium">Yazıyor</span>
                                 {liveOut > 0 ? (
                                   <span title="Canlı üretilen token (Strata Generated)">
-                                    ↑{liveOut.toLocaleString()}
+                                    ↑{liveOut.toLocaleString("tr-TR")}
                                   </span>
                                 ) : null}
                                 {liveMetrics.writeSpeed > 0 ? (
@@ -245,10 +246,10 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                               <span title="Toplam süre">{formatDuration(m.meta.durMs) || "<1sn"}</span>
                             ) : null}
                             {m.meta?.inputTokens ? (
-                              <span title="Toplam giriş token (Strata Prompt)">↓{m.meta.inputTokens.toLocaleString()}</span>
+                              <span title="Modelin okuduğu token">↓{m.meta.inputTokens.toLocaleString("tr-TR")}</span>
                             ) : null}
                             {m.meta?.outputTokens ? (
-                              <span title="Toplam çıkış token (Strata Output)">↑{m.meta.outputTokens.toLocaleString()}</span>
+                              <span title="Modelin yazdığı token">↑{m.meta.outputTokens.toLocaleString("tr-TR")}</span>
                             ) : null}
                             {m.meta?.measuredReadSpeed > 0 ? (
                               <span className="text-[var(--info-text)]" title="Strata gerçek okuma (prefill) hızı">

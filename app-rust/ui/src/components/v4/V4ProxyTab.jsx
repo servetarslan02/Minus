@@ -2,6 +2,7 @@ import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { api } from "../../api.js";
+import { copyText as writeClipboard } from "../../utils/clipboard.js";
 import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
 import { More, CopyButton, Empty, Facts, ListItem, Module, Notice, Output, Row, Switch } from "../settings/kit.jsx";
@@ -48,9 +49,8 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
-  const copyText = (text, id) => {
-    if (!text) return;
-    navigator.clipboard?.writeText(text)?.catch?.(() => {});
+  const copyText = async (text, id) => {
+    if (!text || !(await writeClipboard(text))) return;
     setCopiedId(id);
     toast?.("Panoya kopyalandı.");
     clearTimeout(copyTimerRef.current);

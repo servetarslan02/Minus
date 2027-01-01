@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Plus, Trash2 } from "lucide-react";
 import { foldTr } from "../../utils/chatHelpers.js";
+import { copyText } from "../../utils/clipboard.js";
 import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
 import { Editor, Empty, Field, ListItem, Module, More, Page, Split } from "../settings/kit.jsx";
@@ -106,8 +107,8 @@ export default function SkillsTab({
     return true;
   };
 
-  const copyMention = (name) => {
-    navigator.clipboard?.writeText(`@${name}`)?.catch?.(() => {});
+  const copyMention = async (name) => {
+    if (!(await copyText(`@${name}`))) return;
     setCopiedHandle(true);
     clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedHandle(false), 1400);

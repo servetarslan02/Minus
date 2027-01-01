@@ -1405,6 +1405,7 @@ button.set-list-text:hover {
   }
   .set-nav-text,
   .set-nav kbd,
+  .set-nav-upd span:not(.mark),
   .set-nav-item .mark {
     display: none;
   }
@@ -1545,4 +1546,50 @@ button.set-list-text:hover {
   position: absolute;
   top: 34px;
   right: 18px;
+}
+
+.set-nav-upd {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  margin: 8px 12px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-popover);
+  text-align: left;
+  font-size: 13px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.set-nav-upd:hover {
+  background: var(--bg-hover);
+}
+
+/* Arama kaynakları: her biri tek satır */
+.set-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0 2px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.set-sources li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 0;
+  color: var(--text-primary);
+}
+.set-sources small {
+  min-width: 0;
+  margin-left: auto;
+  font-size: 12.5px;
+  text-align: right;
+  color: var(--text-muted);
 }

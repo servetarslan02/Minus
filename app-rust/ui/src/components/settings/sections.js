@@ -1,4 +1,4 @@
-import { Archive, Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, CloudCog, Cpu, DatabaseBackup, Dices, Download, FileCog, FilePlus2, FileSearch, FolderCog, FolderPlus, Gauge, GitBranch, Globe, HardDrive, History, Import, Lightbulb, Link2, ListChecks, ListOrdered, MessageSquareText, MicVocal, NotebookPen, Palette, Plus, Radio, ScrollText, Server, Share2, SlidersHorizontal, Sparkles, Stethoscope, Terminal, TextQuote, Users, Volume2, Waypoints, Wrench, Zap } from "lucide-react";
+import { Archive, Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, CloudCog, Cpu, DatabaseBackup, Dices, Download, FileCog, FilePlus2, FileSearch, FolderCog, FolderPlus, Gauge, GitBranch, Globe, HardDrive, History, Import, Lightbulb, Link2, ListChecks, ListOrdered, MessageSquareText, MicVocal, NotebookPen, Palette, Plus, Radio, ScrollText, Server, Search, Share2, ShieldCheck, SlidersHorizontal, Sparkles, Stethoscope, Terminal, TextQuote, Users, Volume2, Waypoints, Wrench, Zap } from "lucide-react";
 import { ADVANCED, FIELDS, fieldsFor } from "../../utils/modelSettings.js";
 import { ENGINES } from "../../utils/engines.js";
 import { foldTr } from "../../utils/chatHelpers.js";
@@ -33,6 +33,7 @@ export const MODULES = [
 
   card("assistant", "rules", "Kurallar", ScrollText, "blue", { sheet: "rules" }),
   card("assistant", "skills", "Beceriler", BookOpen, "violet", { open: true }),
+  card("assistant", "self-review", "Kendini denetleme", ShieldCheck, "green", { open: true, offered: true }),
   card("assistant", "characters", "Karakterler", Users, "pink", { open: true }),
   card("assistant", "templates", "Komut şablonları", TextQuote, "amber"),
 
@@ -51,6 +52,7 @@ export const MODULES = [
   card("links", "mcp-new", "Sunucu ekle", Plus, "green"),
   card("links", "mcp-from", "Başka programdan al", Import, "gray"),
   card("links", "tools", "Araçlar", Wrench, "amber", { sheet: "tools" }),
+  card("links", "web-search", "Web araması", Search, "blue", { offered: true }),
   card("links", "programs", "Kodlama programını bağla", Terminal, "blue", { open: true }),
   card("links", "addresses", "API adresleri", Link2, "cyan"),
   card("links", "remote", "Uzaktan erişim", Globe, "green"),
@@ -113,6 +115,8 @@ export const OTHER_ITEMS = [
   item("skills", "skills", "Beceriler", "skill.md yönerge yeni beceri"),
   item("notes", "notes", "Notlar", "markdown defter"),
   item("todos", "todos", "Yapılacaklar", "görev panosu todo"),
+  item("self-review", "self-review", "Büyük işleri bitirmeden dene", "eleştiri denetim kontrol test doğrula self review"),
+  item("web-search", "web-backup", "Web aramasında yedek kaynak", "duckduckgo exa internet arama fallback"),
   item("characters", "characters", "Karakterler", "rol kişilik sistem talimatı"),
   item("templates", "templates", "Komut şablonları", "hazır prompt"),
   item("tools", "tools", "Araçları dene", "katalog şema json çalıştır"),
@@ -169,12 +173,19 @@ const INDEX = [
 // Hazır olmayan motorun ve sunucunun desteklemediği ayar, model seçilmeden aramada çıkmaz.
 const USUAL = new Set(ENGINES.filter((e) => e.ready).flatMap((e) => fieldsFor(e.id)).map((f) => f.key));
 
+// Yalnız bazı sunucularda bulunan kartlar; sunucu bildirmeden aramada çıkmaz.
+const offered = new Set();
+export function setOffered(id, yes) {
+  if (yes) offered.add(id);
+  else offered.delete(id);
+}
+
 /** Her kelimesi geçen ayarlar; adı eşleşenler önce gelir. `shown` seçili modelde görünen alan adlarıdır. */
 export function findSettings(query, limit = 24, shown = USUAL) {
   const words = foldTr(query).replaceAll("_", " ").split(/\s+/).filter(Boolean);
   if (!words.length) return [];
   const rank = (x) => (x.name.startsWith(words[0]) ? 0 : words.every((w) => x.name.includes(w)) ? 1 : 2);
-  return INDEX.filter((x) => (!x.field || shown.has(x.id)) && (x.id !== "" || x.module !== "advanced" || shown.has(ADVANCED[0].key)) && words.every((w) => x.all.includes(w)))
+  return INDEX.filter((x) => (!x.field || shown.has(x.id)) && (!MODULE[x.module]?.offered || offered.has(x.module)) && (x.id !== "" || x.module !== "advanced" || shown.has(ADVANCED[0].key)) && words.every((w) => x.all.includes(w)))
     .map((x, i) => [rank(x), i, x])
     .sort((a, b) => a[0] - b[0] || a[1] - b[1])
     .slice(0, limit)

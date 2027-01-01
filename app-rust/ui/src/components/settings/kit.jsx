@@ -4,6 +4,7 @@ import { Dialog, ToggleGroup } from "radix-ui";
 import { Mark } from "../ui.jsx";
 import { SearchInput } from "../studio/StudioPrimitives.jsx";
 import { foldTr } from "../../utils/chatHelpers.js";
+import { copyText } from "../../utils/clipboard.js";
 import { MODULE } from "./sections.js";
 
 /** Renkli simge kutusu: başlıkta, kartta ve pencerede aynı şeyi aynı renkle gösterir. */
@@ -372,8 +373,8 @@ export function useCopied() {
   const [copied, setCopied] = useState("");
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const copy = (text, id = "1") => {
-    navigator.clipboard?.writeText(text || "")?.catch?.(() => {});
+  const copy = async (text, id = "1") => {
+    if (!(await copyText(text))) return;
     setCopied(id);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(""), 1400);

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { ADVANCED, FIELD, FIELDS as ALL_FIELDS, SAMPLING_PRESETS, applyEdits, fieldsFor, fieldsOf, percentOf, presetOf, sameValue, savedForm } from "./modelSettings.js";
-import { MODULE, MODULES, OTHER_ITEMS, SECTION, SECTIONS, findSettings, placeOf } from "../components/settings/sections.js";
+import { MODULE, MODULES, OTHER_ITEMS, SECTION, SECTIONS, findSettings, placeOf, setOffered } from "../components/settings/sections.js";
 import { ENGINE, engineList, engineOf } from "./engines.js";
 import { OLD_PAGES } from "./eski-ayar-sayfalari.js";
 import { cronOf, cronText } from "./cron.js";
@@ -24,6 +24,7 @@ test("aramada çıkan her satır sayfada gerçekten var", () => {
 });
 
 test("her ayar kendi adıyla aranınca ilk sıralarda gelir", () => {
+  for (const m of MODULES.filter((x) => x.offered)) setOffered(m.id, true);
   for (const x of [...FIELDS.map((f) => ({ id: f.key, label: f.label })), ...OTHER_ITEMS]) {
     assert.ok(findSettings(x.label).slice(0, 5).some((r) => r.id === x.id), x.label);
   }
@@ -154,4 +155,14 @@ test("seçili modelde olmayan ayar aramada çıkmaz", () => {
 test("özetleme eşiği oran da yüzde de olsa aynı okunur", () => {
   assert.deepEqual([0.8, "0.92", 95, "70", "", 0.1, 200].map(percentOf), [80, 92, 95, 70, 95, 50, 98]);
   assert.equal(savedForm({ id: "m", yaml_config: { compaction_threshold: "0.9" } }).compaction_threshold, "90");
+});
+
+test("yalnız bazı sunucularda bulunan ayar, sunucu bildirmeden aramada çıkmaz", () => {
+  const ids = () => [...findSettings("yedek kaynak"), ...findSettings("büyük işleri"), ...findSettings("web araması"), ...findSettings("kendini denetleme")].map((x) => x.module);
+  const mine = MODULES.filter((m) => m.offered).map((m) => m.id);
+  assert.deepEqual(mine.sort(), ["self-review", "web-search"]);
+  for (const id of mine) setOffered(id, false);
+  assert.ok(!ids().some((id) => mine.includes(id)));
+  for (const id of mine) setOffered(id, true);
+  for (const id of mine) assert.ok(ids().includes(id), id);
 });

@@ -22,7 +22,7 @@ export function useSessionCrud({
       if (activeSessionRef.current) {
         api(`/api/sessions/${encodeURIComponent(activeSessionRef.current)}/stop`, {
           method: "POST",
-        }).catch(() => {});
+        }).catch((e) => toast(`Önceki sohbetteki yanıt durdurulamadı: ${e.message}`, "err"));
       }
       abortRef.current = null;
       streamingRef.current = false;
@@ -311,9 +311,12 @@ export function useSessionCrud({
 
   const requestDeleteSession = async (s) => {
     let sandbox = null;
+    let unknown = false;
     try {
       sandbox = await api(`/api/sessions/${encodeURIComponent(s.id)}/sandbox`);
-    } catch {}
+    } catch {
+      unknown = true;
+    }
     const fileCount = Number(sandbox?.file_count || 0);
     if (fileCount > 0) {
       const kb = Math.max(1, Math.round(Number(sandbox?.total_bytes || 0) / 1024));
@@ -335,7 +338,7 @@ export function useSessionCrud({
     }
     const ok = await askConfirm({
       title: "Sohbeti Sil",
-      description: `"${s.title || "Yeni sohbet"}" sohbeti ve içindeki mesajlar kalıcı olarak silinecek.`,
+      description: `"${s.title || "Yeni sohbet"}" sohbeti ve içindeki mesajlar kalıcı olarak silinecek.${unknown ? " Çalışma klasörüne bakılamadı; içinde dosya varsa diskte kalır." : ""}`,
       confirmText: "Sohbeti Sil",
       cancelText: "Vazgeç",
       tone: "danger",

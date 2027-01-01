@@ -4,6 +4,7 @@ import { Dialog } from "radix-ui";
 import { api } from "../api.js";
 import { useStudioCore } from "../hooks/useStudioCore.js";
 import { useStudioKnowledge } from "../hooks/useStudioKnowledge.js";
+import { updateView } from "../utils/strataUpdate.js";
 import { FIELD, fieldsOf, modelKey, traitsOf } from "../utils/modelSettings.js";
 import { Button, Mark } from "./ui.jsx";
 import ModelBrandIcon from "./ModelBrandIcon.jsx";
@@ -20,6 +21,7 @@ import NotesTab from "./studio/NotesTab.jsx";
 import SkillsTab, { SkillsCard } from "./studio/SkillsTab.jsx";
 import SystemTab from "./studio/SystemTab.jsx";
 import ToolsTab from "./studio/ToolsTab.jsx";
+import { SelfReviewCard, WebSearchCard, useServerSwitches } from "./settings/ServerSwitches.jsx";
 import V4AutomationTab from "./v4/V4AutomationTab.jsx";
 import V4CreativeTab from "./v4/V4CreativeTab.jsx";
 import V4ProxyTab from "./v4/V4ProxyTab.jsx";
@@ -114,7 +116,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     if (!open) setSheet("");
   }, [open, initialTab]);
 
-  const load = useEffectEvent((data, announce = false) => {
+  const loadNow = (data, announce = false) => {
     if (data === "models") loadModels(announce);
     else if (data === "config") core.loadConfig(announce);
     else if (data === "tools") core.loadTools(announce);
@@ -125,7 +127,10 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
       kn.loadNotes(announce);
       kn.loadTodos();
     }
-  });
+  };
+  const load = useEffectEvent(loadNow);
+
+  const switches = useServerSwitches({ open, toast });
   const loadServices = async () => {
     const [audio, remote] = await Promise.all(["/api/audio/status", "/api/remote/config"].map((u) => api(u).catch(() => null)));
     setServices({ look: Boolean(audio?.whisper_running || audio?.tts_running), links: Boolean((remote?.config || remote)?.bind_lan) });
@@ -220,6 +225,8 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     look: `${theme === "light" ? "Açık" : "Koyu"} tema${services.look ? ", ses açık" : ""}`,
     links: services.links ? "Yerel ağa açık" : SECTION.links.hint,
   };
+  const update = updateView(strataUpdate || {}, { modelUp: engine.up });
+  const updateShown = Boolean(strataUpdate) && (strataUpdate.wanted || strataUpdate.active || strataUpdate.waiting);
   const dirtyTag = <span className="set-tag" data-tone="warn">Kaydedilmedi</span>;
   const hasDraft = Object.keys(modelDraft).length > 0;
   const shared = { isBusy, toast };
@@ -266,6 +273,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
         left={
           <>
             <RulesCard kurallar={core.kurallar} savedConfig={savedConfig} />
+            <SelfReviewCard switches={switches} />
             <V4CreativeTab part="characters" toast={toast} />
           </>
         }
@@ -294,6 +302,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
           <>
             <ToolsTab page="mcp" isBusy={isBusy} {...core} onReload={core.loadTools} toast={toast} />
             <ModuleLink id="tools" sub={core.toolsData?.tools?.length ? `${core.toolsData.tools.length} araç, burada deneyebilirsin` : "MCP sunucularından gelen araçlar"} />
+            <WebSearchCard switches={switches} />
           </>
         }
         right={<V4ProxyTab toast={toast} onStatusChange={loadServices} />}
@@ -460,6 +469,12 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                   </button>
                 ))}
               </div>
+              {updateShown && (
+                <button type="button" className="set-nav-upd" data-state={update.id} onClick={() => { setSection("models"); setQuery(""); setSheet("engine"); openModule("engine-version"); }}>
+                  <Mark state={update.mark} busy={update.id === "running"} />
+                  <span>{update.title}</span>
+                </button>
+              )}
             </nav>
 
             <main className="set-main">
@@ -473,7 +488,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                     label="Sayfayı yenile"
                     iconClassName={`!w-3.5 !h-3.5 ${loading ? "animate-spin" : ""}`}
                     onClick={() => {
-                      data.forEach((d, i) => load(d, i === 0));
+                      data.forEach((d, i) => loadNow(d, i === 0));
                       onRefreshStatus?.();
                     }}
                   />

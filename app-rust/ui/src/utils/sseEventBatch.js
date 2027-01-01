@@ -145,7 +145,7 @@ export function createApplyEventBatch({
           ...(uWriteTps > 0 ? { measuredWriteSpeed: uWriteTps, writeFromStrata: true } : {}),
         });
         if (ctxLen > 0) nextCtxLen = ctxLen;
-        nextTokenMeta = `${(u.input_tokens || 0).toLocaleString()} giriş · ${(u.output_tokens || 0).toLocaleString()} çıkış token`;
+        nextTokenMeta = `${(u.input_tokens || 0).toLocaleString("tr-TR")} giriş · ${(u.output_tokens || 0).toLocaleString("tr-TR")} çıkış token`;
       } else if (t === "context_compacted") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
@@ -239,7 +239,7 @@ export function createApplyEventBatch({
         } else if (t === "stream_started") {
           meta.startTs = turnMetaSnapshot.startTs;
         } else if (t === "stream_stopped") {
-          meta = { ...meta, ...turnMetaSnapshot };
+          meta = { ...meta, ...turnMetaSnapshot, reviewing: false };
           blocks = dropPendingCompaction(blocks);
         } else if (t === "error") {
           blocks = appendBlock(
@@ -249,6 +249,8 @@ export function createApplyEventBatch({
           );
         } else if (t === "token_usage") {
           meta = { ...meta, ...turnMetaSnapshot };
+        } else if (t === "self_review") {
+          meta = { ...meta, reviewing: ev.phase === "started" };
         } else if (t === "verification_result") {
           meta = {
             ...meta,

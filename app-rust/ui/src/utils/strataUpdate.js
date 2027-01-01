@@ -27,6 +27,9 @@ export function overallPercent(job, items) {
 
 const INSTALLING = new Set(["verify", "test", "switch", "repair"]);
 
+/** Biten işin kimliği: aynı sonuç ikinci kez gösterilmesin. */
+export const endKey = (job) => [job?.ok, Boolean(job?.cancelled), job?.message, job?.detail, job?.overall_done_bytes, job?.model_restarted].join("|");
+
 /** Bir paketin listedeki hâli; iş yokken `text` boştur, yerine boyutu yazılır. */
 export function itemState(item, job) {
   if (!job) return { id: "", text: "" };
@@ -43,7 +46,8 @@ const DOWN = "Model yeniden açılamadı, şu an kapalı.";
  * Güncellemenin ekranda anlatılan hâli: `offer`, `waiting` (süren yanıt beklenir), `refused`, `running`, `done`,
  * `stopped`, `failed`, `none`. Çalışan modele ve sohbete ne olacağı her hâlde `model` satırında yazar.
  */
-export function updateView({ info, job, waiting }, { modelUp = false, cloud = false } = {}) {
+export function updateView({ info, job, waiting, lost }, { modelUp = false, cloud = false } = {}) {
+  if (job?.active && lost) return { id: "running", mark: "wait", title: "Güncellemenin durumu bilinmiyor", text: "Minus'un sunucusuna ulaşılamıyor. Bağlantı gelince gidişat yeniden görünür.", step: "Yeniden deneniyor", percent: null };
   if (job?.active) {
     const reopening = job.phase === "restarting";
     const percent = reopening || job.phase !== "download" ? null : overallPercent(job, info?.items);
@@ -51,7 +55,7 @@ export function updateView({ info, job, waiting }, { modelUp = false, cloud = fa
       id: "running",
       mark: "on",
       title: percent === null ? "Strata güncelleniyor" : `Strata güncelleniyor, %${percent}`,
-      text: reopening ? "Strata güncellendi, son adım modelin açılması." : "Pencereyi kapatsan da güncelleme sürer.",
+      text: reopening ? "Strata güncellendi, son adım modelin açılması." : "Kartı kapatsan da güncelleme sürer.",
       step: String(job.message || "").replace(/…$/, ""),
       percent,
       canStop: Boolean(job.can_cancel),

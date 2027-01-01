@@ -390,7 +390,7 @@ export function useChatStream({
     const stopPromise = sid
       ? api(`/api/sessions/${encodeURIComponent(sid)}/stop`, {
           method: "POST",
-        }).catch(() => {})
+        }).catch((e) => toast(`Model durdurulamadı, arkada yazmayı sürdürüyor olabilir: ${e.message}`, "err"))
       : Promise.resolve();
     abortRef.current?.abort();
     if (!keepStreamingVisual) {
@@ -408,9 +408,14 @@ export function useChatStream({
     if (queuedItemId !== null && queuedItemId !== undefined) {
       setQueuedItems((prev) => prev.filter((it) => it.id !== queuedItemId));
       if (sid) {
-        api(`/api/queue/${encodeURIComponent(sid)}/${encodeURIComponent(queuedItemId)}`, {
-          method: "DELETE",
-        }).catch(() => {});
+        // Sıradan çıkmadan gönderilirse aynı mesaj iki kez gider.
+        try {
+          await api(`/api/queue/${encodeURIComponent(sid)}/${encodeURIComponent(queuedItemId)}`, { method: "DELETE" });
+        } catch (e) {
+          toast(`Mesaj sıradan alınamadı, sırası gelince gidecek: ${e.message}`, "err");
+          if (activeSessionRef.current === sid) setQueuedItems((prev) => (prev.some((it) => it.id === queuedItemId) ? prev : [{ id: queuedItemId, content: clean }, ...prev]));
+          return;
+        }
       }
     } else {
       setInput("");

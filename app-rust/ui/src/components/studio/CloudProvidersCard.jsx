@@ -30,14 +30,18 @@ export function useCloudProviders({ open, onActivated, toast }) {
     api_key: "",
   });
 
+  const [loadError, setLoadError] = useState("");
   const loadProviders = useCallback(async () => {
     try {
       const d = await api("/api/cloud/providers");
       if (d?.ok && Array.isArray(d.providers)) {
         setProviders(d.providers);
         setActiveId(d.active_id || "local");
-      }
-    } catch {}
+        setLoadError("");
+      } else setLoadError(d?.error || "Sunucu yanıt vermedi.");
+    } catch (e) {
+      setLoadError(e.message);
+    }
   }, []);
 
   useEffect(() => {
@@ -209,20 +213,21 @@ export function useCloudProviders({ open, onActivated, toast }) {
     }
   };
 
-  return { providers, activeId, edits, getField, setField, saveProvider, testProvider, activateProvider, deleteProvider, addCustom, customForm, setCustomForm, busyMap, testResult };
+  return { providers, loadError, loadProviders, activeId, edits, getField, setField, saveProvider, testProvider, activateProvider, deleteProvider, addCustom, customForm, setCustomForm, busyMap, testResult };
 }
 
 const BUILT_IN = ["gemini", "openai", "anthropic", "cloudflare"];
 
 export default function CloudProvidersCard({ cloud }) {
-  const { providers, activeId, edits, getField, setField, saveProvider, testProvider, activateProvider, deleteProvider, addCustom, customForm, setCustomForm, busyMap, testResult } = cloud;
+  const { providers, loadError, loadProviders, activeId, edits, getField, setField, saveProvider, testProvider, activateProvider, deleteProvider, addCustom, customForm, setCustomForm, busyMap, testResult } = cloud;
   return (
     <Page
       desc="Kendi API anahtarınla internetteki bir modeli kullan. Açıkken mesajların o sağlayıcıya gider."
       actions={activeId !== "local" && <Button variant="primary" disabled={Boolean(busyMap["act:local"])} onClick={() => activateProvider("local")}>Yerel modele dön</Button>}
     >
-      <Module id="cloud" sub={`${providers.length} sağlayıcı, ${providers.filter((p) => p.has_key).length} anahtar kayıtlı`}>
+      <Module id="cloud" sub={loadError ? "Okunamadı" : `${providers.length} sağlayıcı, ${providers.filter((p) => p.has_key).length} anahtar kayıtlı`}>
         <div data-setting="cloud-providers">
+          {loadError && <Notice tone="danger" action={<Button onClick={loadProviders}>Yeniden dene</Button>}>Bulut bağlantıları okunamadı: {loadError}</Notice>}
           <Many items={providers} noun="sağlayıcı" text={(p) => `${p.name} ${p.model || ""}`} render={(p) => {
             const active = activeId === p.id;
             const tr = testResult[p.id];

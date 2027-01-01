@@ -1,5 +1,5 @@
 import React, { useEffect, useEffectEvent, useMemo, useState } from "react";
-import { ChevronRight, Cog, Columns2, FolderPlus, Play, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Square, Zap } from "lucide-react";
+import { ChevronRight, Cog, Columns2, FolderPlus, Play, Plus, RotateCcw, SlidersHorizontal, Square, Zap } from "lucide-react";
 import { Button, Mark } from "../ui.jsx";
 import ModelBrandIcon from "../ModelBrandIcon.jsx";
 import { SearchInput } from "../studio/StudioPrimitives.jsx";

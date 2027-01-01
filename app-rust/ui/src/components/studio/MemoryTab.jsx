@@ -1,6 +1,7 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api.js";
+import { copyText } from "../../utils/clipboard.js";
 import { Button } from "../ui.jsx";
 import { PanelMenu } from "../SidePanel.jsx";
 import { Empty, Facts, Field, Module, More, useModule } from "../settings/kit.jsx";
@@ -268,13 +269,11 @@ export default function MemoryTab({
     [setSelectedMems]
   );
 
-  const copyContent = useCallback((id, text) => {
-    try {
-      navigator.clipboard?.writeText(text || "")?.catch?.(() => {});
-      setCopiedId(id);
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1400);
-    } catch {}
+  const copyContent = useCallback(async (id, text) => {
+    if (!(await copyText(text))) return;
+    setCopiedId(id);
+    clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1400);
   }, []);
 
   const visibleMems = useMemo(() => filteredMemList.slice(0, visibleCount), [filteredMemList, visibleCount]);
