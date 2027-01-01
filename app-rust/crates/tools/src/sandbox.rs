@@ -1,8 +1,6 @@
-//! Windows OS Sandbox (`Low/Medium/High`), `file_history` (undo/diff),
-//! Git entegrasyonu ve Computer Use politika katmanı (adım bütçesi + acil durdurma).
+//! Düzenleme öncesi dosya geçmişi (geri alma) ve salt okunur Git.
 
 use minus_core::now_ms;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -10,39 +8,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::Ordering,
         Mutex,
     },
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SandboxMode {
-    Low,
-    Medium,
-    High,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SandboxPolicy {
-    pub mode: SandboxMode,
-    pub allowed_write_root: Option<PathBuf>,
-    pub allow_egress: bool,
-    pub timeout_secs: u64,
-    pub max_memory_mb: usize,
-}
-
-impl Default for SandboxPolicy {
-    fn default() -> Self {
-        Self {
-            mode: SandboxMode::Medium,
-            allowed_write_root: None,
-            allow_egress: true,
-            timeout_secs: 60,
-            max_memory_mb: 2048,
-        }
-    }
-}
 
 fn resolve_normalized_path(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -75,213 +44,6 @@ fn resolve_normalized_path(path: &Path) -> PathBuf {
         }
     }
     cur
-}
-
-fn normalize_for_prefix_compare(p: &Path) -> String {
-    let mut s = p.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-        s = format!("\\\\{rest}");
-    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
-        s = rest.to_string();
-    }
-    #[cfg(windows)]
-    {
-        s = s.to_ascii_lowercase();
-    }
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
-    }
-    if s.len() > 1 && s.ends_with('\\') && !s.ends_with(":\\") {
-        s.pop();
-    }
-    s
-}
-
-fn is_windows_unc_or_device_ns(raw: &str) -> bool {
-    let s = raw.replace('/', "\\");
-    if let Some(after) = s.strip_prefix("\\\\?\\") {
-        // `\\?\C:\...` canonicalize çıktısı normaldir; yalnız `UNC\` ve `GLOBALROOT\` vb. cihaz adları engellenir
-        let up = after.to_ascii_uppercase();
-        if up.starts_with("UNC\\") {
-            return true;
-        }
-        let b = after.as_bytes();
-        let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-        return !is_drive;
-    }
-    s.starts_with("\\\\")
-}
-
-fn has_windows_reserved_or_trailing_bad_component(path: &Path) -> bool {
-    const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    for comp in path.components() {
-        if let std::path::Component::Normal(os) = comp {
-            let s = os.to_string_lossy();
-            if s.is_empty() {
-                continue;
-            }
-            if s.ends_with('.') || s.ends_with(' ') {
-                return true;
-            }
-            let stem = s.split('.').next().unwrap_or(&s).to_ascii_uppercase();
-            if RESERVED.contains(&stem.as_str()) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_protected_system_path(norm_lower: &str) -> bool {
-    let p = norm_lower.replace('/', "\\");
-    let win_roots = [
-        "\\windows",
-        "\\program files",
-        "\\program files (x86)",
-        "\\programdata",
-        "\\system32",
-    ];
-    for wr in win_roots {
-        if let Some(pos) = p.find(wr) {
-            let after = p.as_bytes().get(pos + wr.len()).copied();
-            if matches!(after, None | Some(b'\\')) {
-                let before_ok = pos == 0
-                    || p.as_bytes().get(pos - 1) == Some(&b':')
-                    || p.as_bytes().get(pos - 1) == Some(&b'\\');
-                if before_ok {
-                    return true;
-                }
-            }
-        }
-    }
-    let posix_p = norm_lower.replace('\\', "/");
-    for pr in ["/etc", "/usr", "/bin", "/sbin", "/boot", "/proc", "/sys"] {
-        if posix_p == pr || posix_p.starts_with(&format!("{pr}/")) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Yazma yolunu sandbox politikasına göre doğrular.
-/// `Medium` ve `High` modlarda NUL, ADS (`:`), UNC/DeviceNS, rezerve Windows adları,
-/// sondaki nokta/boşluk, kırık symlink ve korunan sistem dizinleri her zaman reddedilir.
-/// `High` mod ek olarak yolu `allowed_write_root` dizini içine kilitler.
-pub fn validate_write_path(policy: &SandboxPolicy, target: &Path) -> Result<(), String> {
-    let raw_str = target.to_string_lossy();
-    if raw_str.contains('\0') {
-        return Err("Sandbox ihlali: hedef yol NUL karakteri içeremez.".into());
-    }
-    if is_windows_unc_or_device_ns(&raw_str) {
-        return Err("Sandbox ihlali: UNC veya Windows cihaz ad alanı (\\??\\ / \\\\.\\) izinli değil.".into());
-    }
-    if has_windows_reserved_or_trailing_bad_component(target) {
-        return Err("Sandbox ihlali: rezerve cihaz adı veya sondaki nokta/boşluk içeren yol izinli değil.".into());
-    }
-    if policy.mode == SandboxMode::Low {
-        return Ok(());
-    }
-    // Windows sürücü harfi (C:) dışındaki ':' NTFS Alternate Data Stream kaçışını engelle
-    for comp in target.components() {
-        if let std::path::Component::Normal(s) = comp
-            && s.to_string_lossy().contains(':')
-        {
-            return Err("Sandbox ihlali: NTFS Alternate Data Stream (':') izinli değil.".into());
-        }
-    }
-    // Hedefin kendisi veya ara klasörlerinden biri kırık (dangling) symlink ise reddet
-    let mut probe = Some(target);
-    while let Some(p) = probe {
-        if let Ok(meta) = fs::symlink_metadata(p)
-            && meta.file_type().is_symlink()
-            && !p.exists()
-        {
-            return Err(format!(
-                "Sandbox ihlali: '{}' kırık sembolik bağdır.",
-                p.display()
-            ));
-        }
-        if p.exists() {
-            break;
-        }
-        probe = p.parent();
-    }
-    let target_canon = resolve_normalized_path(target);
-    let target_norm = normalize_for_prefix_compare(&target_canon);
-    let raw_norm = normalize_for_prefix_compare(target);
-    if is_protected_system_path(&target_norm) || is_protected_system_path(&raw_norm) {
-        return Err(format!(
-            "Sandbox ihlali: korunan sistem dizinine yazma engellendi ('{}').",
-            target.display()
-        ));
-    }
-    if policy.mode != SandboxMode::High {
-        return Ok(());
-    }
-    let Some(root) = &policy.allowed_write_root else {
-        return Err("Yüksek sandbox modunda izinli çalışma klasörü tanımlı değil.".into());
-    };
-    let root_canon = resolve_normalized_path(root);
-    let root_norm = normalize_for_prefix_compare(&root_canon);
-    let inside = target_norm == root_norm
-        || target_norm.starts_with(&format!("{root_norm}\\"))
-        || (root_norm.ends_with(":\\") && target_norm.starts_with(&root_norm));
-    if !inside {
-        return Err(format!(
-            "Sandbox ihlali: '{}' izinli klasör ('{}') dışında.",
-            target.display(),
-            root.display()
-        ));
-    }
-    Ok(())
-}
-
-/// `validate_write_path` doğrulamasını yaptıktan sonra Windows reparse-point/symlink takibini
-/// engelleyerek yazılabilir dosya tanıtıcısı açar (TOCTOU penceresini kapatır).
-pub fn open_write_checked(policy: &SandboxPolicy, target: &Path) -> Result<fs::File, String> {
-    validate_write_path(policy, target)?;
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(target)
-            .map_err(|e| e.to_string())?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || meta.file_type().is_symlink()
-        {
-            return Err("Sandbox ihlali: symlink / NTFS reparse point hedefine yazılamaz.".into());
-        }
-        Ok(file)
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(meta) = fs::symlink_metadata(target)
-            && meta.file_type().is_symlink()
-        {
-            return Err("Sandbox ihlali: symlink hedefine yazılamaz.".into());
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(target)
-            .map_err(|e| e.to_string())
-    }
 }
 
 #[derive(Clone)]
@@ -720,72 +482,14 @@ pub fn run_git_readonly(repo_dir: &Path, args: &[&str]) -> Value {
     })
 }
 
-/// Computer Use politika katmanı: adım bütçesi + anında acil durdurma kilidi.
-pub struct ComputerUsePolicy {
-    max_steps: u32,
-    used_steps: AtomicU32,
-    emergency_stopped: AtomicBool,
-}
-
-impl ComputerUsePolicy {
-    pub fn new(max_steps: u32) -> Self {
-        Self {
-            max_steps: max_steps.max(1),
-            used_steps: AtomicU32::new(0),
-            emergency_stopped: AtomicBool::new(false),
-        }
-    }
-
-    pub fn trigger_emergency_stop(&self) {
-        self.emergency_stopped.store(true, Ordering::SeqCst);
-    }
-
-    pub fn reset(&self) {
-        self.used_steps.store(0, Ordering::SeqCst);
-        self.emergency_stopped.store(false, Ordering::SeqCst);
-    }
-
-    pub fn consume_step(&self, action: &str) -> Result<u32, String> {
-        if self.emergency_stopped.load(Ordering::SeqCst) {
-            return Err("Computer Use acil durdurma ile kesildi.".into());
-        }
-        match self.used_steps.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-            if cur < self.max_steps {
-                Some(cur + 1)
-            } else {
-                None
-            }
-        }) {
-            Ok(prev) => Ok(prev + 1),
-            Err(_) => Err(format!(
-                "Computer Use adım bütçesi ({}) aşıldı ('{action}' engellendi).",
-                self.max_steps
-            )),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn high_sandbox_blocks_writes_outside_working_dir() {
+    fn run_git_readonly_rejects_writes_and_injection() {
         let root = std::env::temp_dir().join(format!("minus_sbx_{}", std::process::id()));
         let _ = fs::create_dir_all(&root);
-        let policy = SandboxPolicy {
-            mode: SandboxMode::High,
-            allowed_write_root: Some(root.clone()),
-            ..Default::default()
-        };
-        assert!(validate_write_path(&policy, &root.join("ok.txt")).is_ok());
-        assert!(validate_write_path(&policy, &root.join("yeni_alt").join("ic").join("ok.txt")).is_ok());
-        assert!(validate_write_path(&policy, &root.join("yeni_alt").join("..").join("ok.txt")).is_ok());
-        assert!(validate_write_path(&policy, &root.join("yeni_alt").join("..").join("..").join("kacis.txt")).is_err());
-        assert!(validate_write_path(&policy, Path::new("C:\\Windows\\System32\\bad.txt")).is_err());
-        // P0-1 regresyon: NTFS ADS ':' ve NUL engellenmeli
-        assert!(validate_write_path(&policy, &root.join("ok.txt:evil")).is_err());
-        // P0-2 regresyon: run_git_readonly yazma/enjeksiyon komutlarını reddetmeli
         assert_eq!(run_git_readonly(&root, &["reset", "--hard"])["ok"], json!(false));
         assert_eq!(run_git_readonly(&root, &["-c", "core.pager=calc", "log"])["ok"], json!(false));
         assert_eq!(run_git_readonly(&root, &["branch", "-D", "main"])["ok"], json!(false));
@@ -906,56 +610,6 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), raw_bytes);
         assert_eq!(hist.snapshot_count(&p), 0);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn computer_use_enforces_step_budget_and_emergency_stop() {
-        let pol = ComputerUsePolicy::new(2);
-        assert_eq!(pol.consume_step("click").unwrap(), 1);
-        assert_eq!(pol.consume_step("type").unwrap(), 2);
-        assert!(pol.consume_step("click").is_err());
-        pol.reset();
-        pol.trigger_emergency_stop();
-        assert!(pol.consume_step("click").is_err());
-    }
-
-    #[test]
-    fn p1_09_10_medium_and_high_sandbox_block_system_paths_unc_reserved_case_and_prefix_collision() {
-        let med = SandboxPolicy::default();
-        assert_eq!(med.mode, SandboxMode::Medium);
-        // Medium modda sistem dizinleri, UNC, DeviceNS, rezerve adlar ve sondaki nokta/boşluk engellenmeli
-        assert!(validate_write_path(&med, Path::new(r"C:\Windows\System32\evil.dll")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"C:\Program Files\App\x.exe")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"\\server\share\evil.txt")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"\\.\PhysicalDrive0")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"C:\tmp\CON.txt")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"C:\tmp\NUL")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"C:\tmp\bad.")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"C:\tmp\bad ")).is_err());
-        assert!(validate_write_path(&med, Path::new(r"C:\tmp\a.txt:ads")).is_err());
-
-        // High modda \\?\ öneki ve büyük/küçük harf farkı tutarlı olmalı; proj2 proj ile çakışmamalı
-        let base = std::env::temp_dir().join(format!("minus_p1_09_{}", std::process::id()));
-        let proj = base.join("proj");
-        let proj2 = base.join("proj2");
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&proj2).unwrap();
-        let high = SandboxPolicy {
-            mode: SandboxMode::High,
-            allowed_write_root: Some(proj.clone()),
-            ..SandboxPolicy::default()
-        };
-        let ok_file = proj.join("ok.txt");
-        assert!(open_write_checked(&high, &ok_file).is_ok());
-        assert!(validate_write_path(&high, &proj2.join("escape.txt")).is_err());
-        let upper_ok = PathBuf::from(ok_file.to_string_lossy().to_uppercase());
-        #[cfg(windows)]
-        assert!(validate_write_path(&high, &upper_ok).is_ok());
-        let extended_ok = PathBuf::from(format!("\\\\?\\{}", ok_file.to_string_lossy()));
-        #[cfg(windows)]
-        assert!(validate_write_path(&high, &extended_ok).is_ok());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

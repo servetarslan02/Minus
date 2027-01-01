@@ -88,71 +88,137 @@ use serde_json::{Map, Value};
             || (low.contains(" karakter:") && low.contains(':'))
     }
 
-    /// `kabuk_denetim.py` (`gurultu_ayikla`) karşılığı: PowerShell (İngilizce ve Türkçe)
-    /// konum/CategoryInfo/FullyQualifiedErrorId gürültüsünü atar; sonraki gerçek hata satırlarını korur.
+    /// PowerShell'in (İngilizce ve Türkçe) konum, `CategoryInfo` ve `FullyQualifiedErrorId` satırlarını ayıklar.
+    /// Parça parça gelen çıktıda da çalışır: karar her zaman bütün satıra bakılarak verilir, satır sonları korunur.
+    #[derive(Default)]
+    pub struct PsErrorFilter {
+        /// Satır sonu henüz gelmemiş parça.
+        pending: String,
+        /// Bu satırın başı verildi; kalanı olduğu gibi geçer.
+        mid_line: bool,
+        last: String,
+        repeats: usize,
+        /// Verilmiş ama satır sonu, tekrar sayısı belli olsun diye bekletilen satır var.
+        open_line: bool,
+        in_location: bool,
+        in_meta: bool,
+        marked: bool,
+        /// Cmdlet hatası görüldü; `2>&1` ile sarılan yerel stderr (`NativeCommandError`) sayılmaz.
+        pub cmdlet_error: bool,
+    }
+
+    impl PsErrorFilter {
+        pub fn push(&mut self, chunk: &str) -> String {
+            let mut out = String::new();
+            let mut rest = chunk;
+            while let Some(end) = rest.find('\n') {
+                self.pending.push_str(&rest[..end]);
+                rest = &rest[end + 1..];
+                let line = std::mem::take(&mut self.pending);
+                self.line(line.trim_end(), &mut out);
+            }
+            self.pending.push_str(rest);
+            // `Parola: ` gibi satır sonu olmayan istemler beklemeden görünür.
+            let start = self.pending.trim_start();
+            let maybe_noise = ["+", "At ", "Sat", "sat"].iter().any(|p| start.starts_with(p) || p.starts_with(start));
+            if self.mid_line || !(self.pending.is_empty() || maybe_noise || self.in_location || self.in_meta) {
+                let mut part = std::mem::take(&mut self.pending);
+                // `\r\n` ikiye bölünmüş olabilir.
+                if part.ends_with('\r') {
+                    part.pop();
+                    self.pending.push('\r');
+                }
+                if !self.mid_line {
+                    self.close_line(&mut out);
+                    self.last.clear();
+                    self.mid_line = true;
+                }
+                out.push_str(&part);
+            }
+            out
+        }
+
+        /// Akış bitti: bekleyen son satır ve tekrar sayısı.
+        pub fn finish(&mut self) -> String {
+            let mut out = String::new();
+            if !self.pending.is_empty() {
+                let line = std::mem::take(&mut self.pending);
+                self.line(line.trim_end(), &mut out);
+            }
+            if self.repeats > 1 {
+                out.push_str(&format!("  (x{})", self.repeats));
+            }
+            self.repeats = 0;
+            out
+        }
+
+        fn close_line(&mut self, out: &mut String) {
+            if self.open_line {
+                if self.repeats > 1 {
+                    out.push_str(&format!("  (x{})", self.repeats));
+                }
+                out.push('\n');
+            }
+            self.open_line = false;
+            self.repeats = 0;
+        }
+
+        fn line(&mut self, line: &str, out: &mut String) {
+            if std::mem::take(&mut self.mid_line) {
+                out.push_str(line);
+                self.open_line = true;
+                return;
+            }
+            if self.is_noise(line) {
+                return;
+            }
+            if self.marked && line.is_empty() && self.last.is_empty() {
+                return;
+            }
+            if self.marked && self.repeats > 0 && !line.is_empty() && line == self.last {
+                self.repeats += 1;
+                return;
+            }
+            self.close_line(out);
+            out.push_str(line);
+            self.open_line = true;
+            self.repeats = 1;
+            self.last = line.to_string();
+        }
+
+        fn is_noise(&mut self, line: &str) -> bool {
+            let text = line.trim_start();
+            if is_ps_location_line(text) {
+                (self.in_location, self.in_meta, self.marked) = (true, false, true);
+                return true;
+            }
+            let id = text.starts_with("+ FullyQualifiedErrorId");
+            if id || text.starts_with("+ CategoryInfo") {
+                self.cmdlet_error |= id && !text.contains("NativeCommandError");
+                (self.in_location, self.in_meta, self.marked) = (false, true, true);
+                return true;
+            }
+            if self.in_location && (text.is_empty() || text.starts_with('+')) {
+                return true;
+            }
+            self.in_location = false;
+            if self.in_meta && (line.starts_with("    ") || line.starts_with('\t')) && !text.is_empty() {
+                return true;
+            }
+            // Kimlik bloğunun ardındaki boş satır da gürültüdür.
+            std::mem::take(&mut self.in_meta) && text.is_empty()
+        }
+    }
+
+    /// Bütün hâlde duran hata metnini ayıklar.
     pub fn strip_ps_error_noise(text: &str) -> String {
-        let trimmed_lines: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).collect();
-        let joined = trimmed_lines.join("\n");
-        let has_noise_marker = joined.contains("FullyQualifiedErrorId")
-            || joined.contains("CategoryInfo")
-            || trimmed_lines.iter().any(|l| is_ps_location_line(l.trim_start()));
-        if !has_noise_marker {
-            return joined;
-        }
-        let mut out: Vec<(String, usize)> = Vec::new();
-        let mut in_loc_block = false;
-        let mut in_meta_continuation = false;
-        for line in trimmed_lines {
-            let lt = line.trim_start();
-            if is_ps_location_line(lt) {
-                in_loc_block = true;
-                in_meta_continuation = false;
-                continue;
-            }
-            let is_category = lt.starts_with("+ CategoryInfo");
-            let is_fqid = lt.starts_with("+ FullyQualifiedErrorId");
-            if is_category || is_fqid {
-                in_loc_block = false;
-                in_meta_continuation = true;
-                continue;
-            }
-            if in_loc_block {
-                if lt.starts_with('+') || lt.is_empty() {
-                    continue;
-                }
-                in_loc_block = false;
-            }
-            if in_meta_continuation {
-                if lt.is_empty() {
-                    in_meta_continuation = false;
-                    continue;
-                }
-                if (line.starts_with("    ") || line.starts_with('\t')) && !is_ps_location_line(lt) {
-                    continue;
-                }
-                in_meta_continuation = false;
-            }
-            if lt.is_empty() {
-                if out.last().is_some_and(|(s, _)| !s.is_empty()) {
-                    out.push((String::new(), 1));
-                }
-                continue;
-            }
-            if let Some(last) = out.last_mut()
-                && last.0 == line
-            {
-                last.1 += 1;
-                continue;
-            }
-            out.push((line, 1));
-        }
-        while out.last().is_some_and(|(s, _)| s.is_empty()) {
-            out.pop();
-        }
-        out.into_iter()
-            .map(|(s, n)| if n == 1 { s } else { format!("{s}  (x{n})") })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let marked = text.contains("FullyQualifiedErrorId") || text.contains("CategoryInfo") || text.lines().any(|l| is_ps_location_line(l.trim_start()));
+        let mut filter = PsErrorFilter { marked, ..Default::default() };
+        // Satır sonuyla bitirilir ki son satır da tekrar sayımına girsin.
+        let mut out = filter.push(&format!("{}\n", text.trim_end_matches('\n')));
+        out.push_str(&filter.finish());
+        out.truncate(out.trim_end_matches('\n').len());
+        out
     }
 
     fn contains_ident(hay: &str, ident: &str) -> bool {
@@ -547,6 +613,29 @@ use serde_json::{Map, Value};
             let tr_only = "Hata: Yetki reddedildi\nSatır:4 Karakter:2\n+ Remove-Item foo\n+ ~~~~~~~~~~~~~~~";
             let cleaned_tr_only = strip_ps_error_noise(tr_only);
             assert_eq!(cleaned_tr_only, "Hata: Yetki reddedildi");
+        }
+
+        #[test]
+        fn ps_error_filter_gives_the_same_text_however_the_stream_is_cut() {
+            let err = "ilk uyarı\r\nGet-Item : 'C:\\yok' yok.\r\nAt line:1 char:1\r\n+ Get-Item C:\\yok\r\n+ ~~~~~~~~~\r\n    + CategoryInfo          : ObjectNotFound: (C:\\yok:String) [Get-Item], ItemNotFoundException\r\n    + FullyQualifiedErrorId : PathNotFound,GetItemCommand\r\n \r\nson satır\r\nson satır\r\n  girintili: ayrıntı\r\n";
+            let expected = "ilk uyarı\nGet-Item : 'C:\\yok' yok.\nson satır  (x2)\n  girintili: ayrıntı";
+            assert_eq!(strip_ps_error_noise(err), expected);
+            let chars: Vec<char> = err.chars().collect();
+            for size in [1, 2, 3, 7, 40, 4096] {
+                let mut filter = PsErrorFilter::default();
+                let mut out: String = chars.chunks(size).map(|c| filter.push(&c.iter().collect::<String>())).collect();
+                out.push_str(&filter.finish());
+                // Kısa parçalarda satırın başı hemen verildiği için tekrar sayılmaz; metin yine eksiksizdir.
+                assert_eq!(out.trim_end().replace("son satır\nson satır", "son satır  (x2)"), expected, "{size}");
+                assert!(filter.cmdlet_error);
+            }
+            let plain = "Compiling a\nCompiling a\n\n\nbitti";
+            assert_eq!(strip_ps_error_noise(plain), plain, "PowerShell hatası olmayan metne dokunulmaz");
+            let mut prompt = PsErrorFilter::default();
+            assert_eq!(prompt.push("Parola: "), "Parola: ");
+            let mut native = PsErrorFilter::default();
+            native.push("cargo : x\n    + FullyQualifiedErrorId : NativeCommandError\n");
+            assert!(!native.cmdlet_error);
         }
 
         #[test]

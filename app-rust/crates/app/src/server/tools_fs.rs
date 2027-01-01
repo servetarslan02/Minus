@@ -392,7 +392,10 @@ pub(super) fn try_exec_fs_tool_with_sid(
         "edit_file" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
-            let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            // Eksik new_text silme sayılmaz; çağrı yarım gelmiş olabilir.
+            let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
+                return Some("Hata: new_text verilmedi, dosyaya dokunulmadı. Silmek için new_text: \"\" yaz.".to_string());
+            };
             let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
@@ -580,10 +583,13 @@ pub(super) fn try_exec_fs_tool_with_sid(
         }
         "write_file" => {
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
             }
+            // Eksik alan boş metin sayılmaz; dosyayı sıfırlardı.
+            let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+                return Some("Hata: content verilmedi, dosyaya dokunulmadı. Boş dosya için content: \"\" yaz.".to_string());
+            };
             let abs = match resolve_and_confine_fs_path(state, sid, p_str, true) {
                 Ok(p) => p,
                 Err(e) => return Some(e),
@@ -781,6 +787,24 @@ pub(super) fn try_exec_fs_tool_with_sid(
 mod security_tests {
     use super::is_protected_windows_path;
     use std::path::Path;
+
+    #[test]
+    fn a_call_missing_its_text_leaves_the_file_untouched() {
+        use super::try_exec_fs_tool;
+        use serde_json::json;
+        let (state, root) = super::super::tests::make_test_state("fs_missing_text");
+        let file = root.join("dolu.txt");
+        std::fs::write(&file, "önemli metin").unwrap();
+        let path = file.to_string_lossy().to_string();
+        for (tool, args) in [("write_file", json!({"path": path})), ("edit_file", json!({"path": path, "old_text": "önemli"}))] {
+            let out = try_exec_fs_tool(&state, tool, &args).unwrap();
+            assert!(out.starts_with("Hata:"), "{tool}: {out}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "önemli metin", "{tool}");
+        }
+        try_exec_fs_tool(&state, "write_file", &json!({"path": path, "content": ""})).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "", "açıkça boş metin yazılabilir");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn protected_windows_path_blocks_windows_unc_ads_device_and_secret_configs() {
