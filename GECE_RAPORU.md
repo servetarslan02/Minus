@@ -4,7 +4,7 @@
 
 - **On sistemin onu da ele alındı ve dalı gönderildi.** Üçü benim tarafımda tamam (bilgi grafı, proxy, MCP), güvenlik de öyle; altısı "kısmen", çünkü son adımları gerçek Windows, telefon ya da model istiyor. Her bölümün "Denenmeyenler" listesi o adımları sayar.
 - **İkinci aşamada öteki sistemlerdeki hatalar düzeltildi:** ayrı `duzeltme-…` dallarında, her biri `main`'de kaldığı gösterilen testlerle. Özeti "İkinci aşama" bölümünde.
-- **Bütün dallar yerelde birlikte denendi:** derleniyor, 763 test geçiyor, `main`'de kalmayan hiçbir test kalmıyor. Bu birleşim GitHub'a gönderilmedi. Nasıl birleştirileceği "Birleştirme" bölümünde.
+- **Bütün dallar yerelde birlikte denendi:** derleniyor, 770 test geçiyor, `main`'de kalmayan hiçbir test kalmıyor. Bu birleşim GitHub'a gönderilmedi. Nasıl birleştirileceği "Birleştirme" bölümünde.
 - **Hiçbiri gerçek Windows'ta, gerçek modelle denenmedi.** Birleştirmeden önce bakılacaklar aşağıda.
 
 ### Windows'ta ilk bakılacaklar
@@ -756,12 +756,13 @@ Kural: yalnız `main`'de kaldığı bir testle gösterilen hata düzeltildi, hi�
 | `duzeltme-08-sohbet` | `928bc40` | Kaybolan mesaj, görsel ve yarım yanıt; yavaş sohbet listesi | 8 |
 | `duzeltme-15-bulut` | `549a38f` | Emekli model adı, sağlayıcının reddettiği istekler, 120 saniyede kesilen yanıt | 8 |
 | `duzeltme-15-motor` | `60ce787` | Silinen ve yanlış modele yazılan ayarlar, iki motorun birden VRAM'de kalması | 6 |
-| `duzeltme-17-tarayici` | `49f526a` | Kesilen sayfa metni, yanlış sekmede işlem, açılmayan yeni sekme | 5 |
+| `duzeltme-17-tarayici` | `66f20b7` | Kesilen sayfa metni, yanlış sekmede işlem, silinen kayıtlı sekmeler | 6 |
 | `duzeltme-18-ses` | `50e7b84` | İçinde "izlediğiniz için teşekkürler" geçen diktenin tümüyle silinmesi | 1 (genişledi) |
 | `duzeltme-19-dosya` | `b98ad0c` | "Geri al"ın eski ya da elle yapılan değişikliği ezmesi, bozulan satır sonu ve kodlama | 6 |
-| `duzeltme-20-arama` | `7f395cf` | Kodda bulunmayan ifadeler, Türkçe (1254) ve büyük dosyalar, sağlam dosyaya "bozuk" denmesi | 5 |
+| `duzeltme-20-arama` | `e447652` | Kodda bulunmayan ifadeler, Türkçe (1254) dosya ve ekler, sağlam dosyaya "bozuk" denmesi | 9 |
 | `duzeltme-21-kaggle` | `ac438a8` | Kaybolan "iş bitti" bildirimi, çift indirme, başarı sayılan Unity hatası | 2 |
 | `duzeltme-gorev-listesi` | `42b3ab3` | Uzun planda görünmeyen adımlar, kilitli kalan adımlar | 3 |
+| `duzeltme-konsol` | `aeb8a54` | Konsolda iki kez çalışan ve yanlış klasörde başlayan komut | 2 |
 | `duzeltme-26-arayuz` | `482ba36` | Kaybolan ek, taslak, not ve ayar; 100 MB dosya yükleme | 14 |
 
 ## 8. Sohbet · `duzeltme-08-sohbet`
@@ -795,6 +796,7 @@ Yeni testlerin sekizi de `main`'de kaldı.
 - Sayfada `<input type="hidden">` varsa (neredeyse her form) model sayfanın kalanını göremiyordu.
 - Tablo hücreleri ve kutular boşluksuz birleşiyordu; `&amp;lt;` iki kez çözülüyordu.
 - Etkin sekme bulunamayınca rastgele bir sekmede işlem yapılıyordu; artık açık hata veriyor.
+- Panel açılmadan tıklanan bağlantı, kayıtlı bütün sekmelerin üstüne yazılıyordu; modelin istediği sayfa ise hiç açılmıyordu. Hangi sekmelerin açılacağı test ediliyor, pencere kısmı Wine'da denenemedi.
 - Yeni sekme düğmesi hiç çalışmıyordu. "fc" ve "fd" ile başlayan siteler (örneğin fda.gov) başlangıç sayfasında engelliydi; bunun testi yok.
 
 ## 18. Ses · `duzeltme-18-ses`
@@ -809,6 +811,7 @@ Sessizlik süzgeci artık yalnız metnin tamamı kalıpsa çalışıyor.
 - `a || b` ve `arr[0]+1` gibi ifadeler ya bulunmuyor ya her satıra uyuyordu.
 - Windows-1254 ve 10 MB üstü dosyalar sessizce atlanıyordu; sınır 512 MB, aşılırsa söyleniyor.
 - Boş `__init__.py`, yorumlu `tsconfig.json` ve silinmiş yardımcı dosya "bozuk" sayılıyordu.
+- Sohbete eklenen ANSI ya da UTF-16 metin bozuk, Excel dosyası anlamsız işaret olarak modele gidiyordu. `task-scheduler.rs` gibi adlar anahtar sanılıp gizleniyordu. @ ile aramada `@ödev`, `Ödev.docx`'i bulmuyordu.
 - Hız `main` ile aynı (146 dosya: ~67 ms, `main` ~63 ms). Yeni bağımlılık: `encoding_rs` (zaten ağaçtaydı).
 
 ## 21. Kaggle ve Unity · `duzeltme-21-kaggle`
@@ -817,6 +820,9 @@ Sessizlik süzgeci artık yalnız metnin tamamı kalıpsa çalışıyor.
 
 ## Görev listesi · `duzeltme-gorev-listesi`
 20 adımdan uzun planda model yalnız bitmiş adımları görüyordu. Silinen adımı bekleyenler kilitli kalıyordu. Bozuk dosya her okumada yeniden kopyalanıyordu.
+
+## Konsol · `duzeltme-konsol`
+Stüdyo'daki PowerShell konsolunda içinde `exit` olan komut baştan sona iki kez çalışıyordu (ekleme, taşıma, silme dahil). `cmd` ve `.bat` komutları Minus klasörü yerine `C:\Windows`'ta başlıyordu. Testler PowerShell yerine `cmd` ile koşuyor; gerçek PowerShell'de denenmedi.
 
 ## 26. Arayüz · `duzeltme-26-arayuz`
 Testler gerçek kancaları Node'da çalıştırıyor. Uygulama ayrıca jsdom içinde açıldı: açılışta hata yok, Stüdyo kapanıp açılınca yazılan not duruyor. Gerçek tarayıcıda ve Windows'ta denenmedi.
@@ -843,13 +849,17 @@ Testler gerçek kancaları Node'da çalıştırıyor. Uygulama ayrıca jsdom iç
 - Kaggle indirmesi 180 saniyede kesiliyor, oysa `uret.py` tek adımda 300 saniyeye izin veriyor.
 - Seslendirme ucu sesi üretiyor ama geri döndürmüyor. Ses sunucusuna başlaması için en az 8 saniye tanınıyor, yavaş diskte yetmeyebilir.
 
+- Konsol, hata veren bir PowerShell komutunu (örneğin olmayan dosyayı silmek) "çıkış kodu 0" diye gösteriyor.
+- Masaüstü denetiminde bir programa gönderilen tuş, o program önde değilse öndeki pencereye gidiyor. Klasör açma, zaten açık olan başka bir Gezgin penceresini "yeni açıldı" sayıyor. Başlığı "İ" ile başlayan pencere bulunamıyor.
+- Disk koruması kapalıyken de motor çalıştıkça saniyede yaklaşık 40 kez süreç listesi alıyor olabilir (`io_guard.rs`); ölçülmedi.
+
 **Arayüzde kalan küçükler:** onaylanan değişiklik sayısı geri alınınca düşmüyor; arka plan kartında canlı durum görünmüyor; "Geri al" birden çok dosyada hata verirse hepsini göstermiyor.
 
 # Birleştirme
 
-Yirmi dal yerelde aşağıdaki sırayla birleştirildi, derlendi ve sınandı: **763 geçti, 19 kaldı** (hepsi `main`'de zaten kalanlar). Clippy'de yalnız `minus-memory` içinde birleşmeden doğan üç kullanılmayan içe aktarma uyarısı var. Bu birleşim hiçbir dala gönderilmedi.
+Yirmi bir dal yerelde aşağıdaki sırayla birleştirildi, derlendi ve sınandı: **770 geçti, 19 kaldı** (hepsi `main`'de zaten kalanlar). Clippy'de yalnız `minus-memory` içinde birleşmeden doğan üç kullanılmayan içe aktarma uyarısı var. Bu birleşim hiçbir dala gönderilmedi.
 
-Sıra: 05, 16, 14, 11, 07, 12, 06, 25, 24, 13, ardından `duzeltme-` dalları (08, 15-bulut, 19, 20, 15-motor, 17, 18, 21, görev listesi, 26).
+Sıra: 05, 16, 14, 11, 07, 12, 06, 25, 24, 13, ardından `duzeltme-` dalları (08, 15-bulut, 19, 20, 15-motor, 17, 18, 21, görev listesi, 26, konsol).
 
 | Çakışma | Çözüm |
 |---|---|
@@ -857,7 +867,8 @@ Sıra: 05, 16, 14, 11, 07, 12, 06, 25, 24, 13, ardından `duzeltme-` dalları (0
 | 25 → `memory/src/lib.rs` | iki tarafı da bırak |
 | 24 → `app/src/server/bg_jobs.rs` | 12'deki dosyayı al |
 | 13 → `memory/src/lib.rs`, `extras.rs` | `notes_skills`'ten yalnız `load_global_summary` ve `save_global_summary` kalsın, beceriler `skills`'ten, notlar `notes`'tan gelsin |
-| 19, 15-motor, 26 → `app/src/server/tests.rs` sonu | iki tarafın `mod` satırlarını da bırak |
+| 19, 20, 15-motor, 26 → `app/src/server/tests.rs` sonu | iki tarafın `mod` satırlarını da bırak |
+| 20 → `app/src/v4/extras/workspace_files.rs` | 20'nin `decode_attached_text` satırını al |
 
 Dalları tek tek almak da mümkün; yukarıdakiler dışında hiçbir ikili çakışmıyor.
 
