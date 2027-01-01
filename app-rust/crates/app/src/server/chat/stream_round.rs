@@ -120,6 +120,8 @@ pub(super) struct RoundRequest<'a> {
     /// `false` ise araç tanımları istemde kalır (önbellek bozulmaz) ama model araç çağıramaz.
     pub(super) allow_tools: bool,
     pub(super) reasoning_effort_bg: &'a str,
+    /// En çok bu kadar belirteç düşünülür; istem metnini değiştirmez.
+    pub(super) thinking_budget: Option<u64>,
     pub(super) max_tokens: Option<u64>,
     pub(super) round: usize,
     pub(super) round_prompt_tok: u64,
@@ -242,7 +244,7 @@ pub(super) fn apply_model_sampling(payload: &mut Value, model: &str) {
 }
 
 async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> StreamRoundOutcome {
-    let RoundRequest { state_bg, job_bg, backend_base, request_model, cloud_provider, messages, tools_schema, allow_tools, reasoning_effort_bg, max_tokens, round, round_prompt_tok, prev_cached_ctx, can_retry_overflow } = request;
+    let RoundRequest { state_bg, job_bg, backend_base, request_model, cloud_provider, messages, tools_schema, allow_tools, reasoning_effort_bg, thinking_budget, max_tokens, round, round_prompt_tok, prev_cached_ctx, can_retry_overflow } = request;
     let TurnProgress { full_text, full_reasoning, total_gen_tok, sent_stopped, rep_guard, turn_telem, sentence_buf, total_tool_healed, total_tool_errors } = progress;
     let push = |b: Bytes| push_sse_event(job_bg, b);
     let mut context_overflow = false;
@@ -262,6 +264,9 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                     && let Some(obj) = llama_payload.as_object_mut()
                 {
                     obj.insert("max_tokens".to_string(), json!(mt));
+                }
+                if let Some(budget) = thinking_budget {
+                    llama_payload["thinking_budget_tokens"] = json!(budget);
                 }
                 if is_strata {
                     apply_model_sampling(&mut llama_payload, request_model);

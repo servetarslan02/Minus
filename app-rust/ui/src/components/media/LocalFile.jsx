@@ -1,7 +1,9 @@
-import React, { Suspense, lazy } from "react";
-import { AudioLines, Box, Braces, Clapperboard, FileQuestion, FileSpreadsheet, FileText, Image, Presentation, Table2 } from "lucide-react";
+import React, { Suspense, lazy, useState } from "react";
+import { AppWindow, AudioLines, Box, Braces, Clapperboard, Code2, FileQuestion, FileSpreadsheet, FileText, Image, Presentation, Table2 } from "lucide-react";
 import CodeView from "../chat/CodeView.jsx";
+import { PanelButton } from "../SidePanel.jsx";
 import ImageView from "./ImageView.jsx";
+import WebFrame from "./WebFrame.jsx";
 import MediaCard, { CopyButton, FileMenu, Fold, FoldRow, MediaError, MediaState } from "./MediaCard.jsx";
 import { AudioView, VideoView } from "./Player.jsx";
 import { openInPanel, revealFile, useFile, useFlash, useText } from "./files.js";
@@ -15,13 +17,13 @@ const OfficeView = lazy(() => import("./OfficeView.jsx"));
 
 const MAX_TEXT_BYTES = 1024 * 1024;
 
-function TextFile({ path, alt, full, theme, ext }) {
+function TextFile({ path, alt, full, theme, ext, extra }) {
   const file = useFile(path, "text");
   const s = useText(file, MAX_TEXT_BYTES);
   const name = alt || basenameOf(path);
   const plain = ["txt", "log", "md"].includes(ext);
   return (
-    <MediaCard icon={FileText} name={name} full={full} className="media-code" testId="text-card" actions={<>{s.text && <CopyButton text={s.text} />}<FileMenu path={path} kind="text" file={file} name={basenameOf(path)} full={full} /></>}>
+    <MediaCard icon={FileText} name={name} full={full} className="media-code" testId="text-card" actions={<>{extra}{s.text && <CopyButton text={s.text} />}<FileMenu path={path} kind="text" file={file} name={basenameOf(path)} full={full} /></>}>
       {s.error ? (
         <MediaError file={file} error={s.error} retry={file.retry} style={{ height: 160 }} />
       ) : s.text === null ? (
@@ -32,6 +34,19 @@ function TextFile({ path, alt, full, theme, ext }) {
         </div>
       )}
       {s.cut && <p className="media-note">Dosyanın ilk 1 MB'ı gösteriliyor.</p>}
+    </MediaCard>
+  );
+}
+
+/** Tam boy açılan web sayfası çalışır hâliyle görünür; kaynağına düğmeyle geçilir. */
+function WebPage({ path, alt, theme }) {
+  const file = useFile(path, "text");
+  const s = useText(file, MAX_TEXT_BYTES);
+  const [source, setSource] = useState(false);
+  if (source || s.cut) return <TextFile path={path} alt={alt} theme={theme} ext="html" full extra={!s.cut && <PanelButton icon={AppWindow} label="Sayfayı göster" onClick={() => setSource(false)} />} />;
+  return (
+    <MediaCard icon={AppWindow} name={alt || basenameOf(path)} full className="media-code" testId="web-page-card" actions={<><PanelButton icon={Code2} label="Kodu göster" onClick={() => setSource(true)} /><FileMenu path={path} kind="text" file={file} name={basenameOf(path)} full /></>}>
+      {s.error ? <MediaError file={file} error={s.error} retry={file.retry} style={{ height: 160 }} /> : s.text === null ? <MediaState busy title="Sayfa açılıyor" style={{ height: 160 }} /> : <div style={{ flex: 1, minHeight: 0 }}><WebFrame html={s.text} theme={theme} fill /></div>}
     </MediaCard>
   );
 }
@@ -64,6 +79,7 @@ function FileView({ path, alt, theme, full, kind, ext }) {
   if (kind === "image") return <ImageView {...props} />;
   if (kind === "audio") return <AudioView {...props} />;
   if (kind === "video") return <VideoView {...props} />;
+  if (kind === "text" && full && ext === "html") return <div className="media-block" data-full><WebPage {...props} theme={theme} /></div>;
   if (kind === "text") return <div className="media-block" data-full={full || undefined}><TextFile {...props} theme={theme} ext={ext} /></div>;
   const View = { "3d": Model3DViewer, pdf: PdfView, table: DataTableCard, json: DataTableCard, office: OfficeView }[kind];
   if (!View) return <div className="media-block"><UnknownFile path={path} alt={alt} ext={ext} /></div>;

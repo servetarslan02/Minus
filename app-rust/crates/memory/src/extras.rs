@@ -336,30 +336,26 @@ pub fn list_episodic_runs(db_path: &Path, workspace: &str, limit: usize) -> Vec<
         .collect()
 }
 
-/// Benzer bir önceki başarılı görevi deterministik token kesişimiyle bulup bağlama enjekte edilecek özeti döndürür.
+/// Benzer bir önceki başarılı görevin özeti. Modelin bağlamı ilgisiz geçmişle dolmasın diye iki görevin ayırt edici
+/// sözcüklerinin en az yarısı ortak olmalıdır.
 pub fn recall_similar_episodic_run(db_path: &Path, workspace: &str, query: &str) -> Option<String> {
-    let q_low = crate::normalize_tr_lower(query);
-    let q_tokens: std::collections::HashSet<&str> = q_low
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 4)
-        .collect();
-    if q_tokens.len() < 2 {
+    const LEAST_SHARED: usize = 2;
+    const LEAST_SHARE: f64 = 0.5;
+    let asked = crate::search::query_stems(query);
+    if asked.len() < LEAST_SHARED {
         return None;
     }
-    let runs = list_episodic_runs(db_path, workspace, 40);
-    let mut best: Option<(usize, Value)> = None;
-    for r in runs {
-        if r.get("outcome").and_then(|v| v.as_str()) != Some("success") {
+    let mut best: Option<(f64, Value)> = None;
+    for run in list_episodic_runs(db_path, workspace, 300) {
+        if run["outcome"] != "success" {
             continue;
         }
-        let goal = r.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-        let g_low = crate::normalize_tr_lower(goal);
-        let overlap = q_tokens
-            .iter()
-            .filter(|&&tok| g_low.contains(tok))
-            .count();
-        if overlap >= 2 && best.as_ref().is_none_or(|(b, _)| overlap > *b) {
-            best = Some((overlap, r));
+        let goal = crate::search::query_stems(run["goal"].as_str().unwrap_or(""));
+        let shared = asked.iter().filter(|w| goal.contains(w)).count();
+        let share = 2.0 * shared as f64 / (asked.len() + goal.len()) as f64;
+        // Liste yeniden eskiye sıralıdır; eşitlikte yenisi kalır.
+        if shared >= LEAST_SHARED && share >= LEAST_SHARE && best.as_ref().is_none_or(|(b, _)| share > *b) {
+            best = Some((share, run));
         }
     }
     let (_, chosen) = best?;
@@ -682,6 +678,11 @@ mod tests {
         .expect("benzer epizodik çözüm dönmeli");
         assert!(recalled.contains("[BENZER ÖNCEKİ GÖREV ÇÖZÜMÜ]"));
         assert!(recalled.contains("edit_file"));
+
+        // Birkaç ortak sözcük yetmez, başarısız iş örnek gösterilmez.
+        assert!(recall_similar_episodic_run(&db, "c:/work/minus", "Rust ile release notlarını anlatan uzun bir blog yazısı hazırla, görsel ekle").is_none());
+        record_episodic_run(&db, r"C:\Work\Minus", "Kaggle defterini çalıştır", &["powershell".into()], "failed", "").unwrap();
+        assert!(recall_similar_episodic_run(&db, "c:/work/minus", "Kaggle defterini çalıştır").is_none());
 
         // Farklı projeden sızıntı olmamalı
         assert!(

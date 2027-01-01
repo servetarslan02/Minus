@@ -83,7 +83,7 @@ pub(crate) fn words(text: &str) -> Vec<String> {
 }
 
 /// Sorgunun ayırt edici kelimelerinin kökleri: Türkçe ekler sonda olduğundan ilk harfler yeterlidir.
-fn query_stems(text: &str) -> Vec<String> {
+pub(crate) fn query_stems(text: &str) -> Vec<String> {
     let stop: HashSet<String> = STOPWORDS.iter().flat_map(|w| words(w)).collect();
     let mut stems: Vec<String> = Vec::new();
     for word in words(text) {

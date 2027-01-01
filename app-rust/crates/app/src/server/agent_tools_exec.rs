@@ -288,7 +288,10 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 .unwrap_or("")
                 .trim();
             let active_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
-            let target_url = match validate_open_browser_target(raw_url, active_port, &state.paths.root) {
+            // Göreli yol önce sohbetin kendi klasöründe aranır; model dosyalarını oraya yazar.
+            let in_chat = sid.and_then(|s| super::sessions::session_sandbox_dir(&state.paths.root, s)).map(|dir| dir.join(raw_url)).filter(|p| !raw_url.is_empty() && p.is_file());
+            let raw_url = in_chat.as_ref().map_or(raw_url.into(), |p| p.to_string_lossy());
+            let target_url = match validate_open_browser_target(&raw_url, active_port, &state.paths.root) {
                 Ok(u) => u,
                 Err(e) => return e,
             };
@@ -461,7 +464,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             if query.is_empty() {
                 return "Hata: query gerekli (yapmak istediğin işi birkaç sözcükle yaz).".to_string();
             }
-            tool_catalog::find_tool(&state.paths.arac_index_db, &state.paths.root, &load_mcps(state), query)
+            let success = minus_tools::health::ToolHealthStore::for_data_dir(&state.paths.data_dir).success_rates();
+            tool_catalog::find_tool(&state.paths.arac_index_db, &success, &state.paths.root, &load_mcps(state), query)
         }
         "web_search" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -677,9 +681,9 @@ pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspa
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let is_supported_media = media_api::media_type(&ext).is_some_and(|(_, kind)| kind != "text");
+    let is_supported_media = media_api::media_type(&ext).is_some_and(|(_, kind)| kind != "text") || matches!(ext.as_str(), "html" | "md" | "txt");
     if !is_supported_media {
-        return Err("Hata: Geçerli bir http:// veya https:// URL ya da desteklenen bir yerel medya/3B/PDF dosyası gerekli.".to_string());
+        return Err("Hata: Geçerli bir http:// veya https:// URL ya da desteklenen bir yerel dosya (HTML, resim, ses, video, 3B, PDF, tablo) gerekli.".to_string());
     }
     let meta = fs::symlink_metadata(&pb)
         .map_err(|_| "Hata: Yerel medya dosyası bulunamadı.".to_string())?;
@@ -829,6 +833,9 @@ mod create_skill_module13_tests {
         assert!(validate_open_browser_target(r"C:\Users\serve\Minus\data\auth.json", 8765, &root).is_err());
         assert!(validate_open_browser_target(&out_pdf.to_string_lossy(), 8765, &root).is_err(), "Workspace dışı PDF engellenmeli");
         assert!(validate_open_browser_target(&ok_pdf.to_string_lossy(), 8765, &root).is_ok(), "Workspace içi PDF izinli olmalı");
+        let page = root.join("sayfa.html");
+        fs::write(&page, "<p>a</p>").unwrap();
+        assert!(validate_open_browser_target(&page.to_string_lossy(), 8765, &root).unwrap().contains("media_viewer="));
         assert!(validate_open_browser_target("https://example.com/?a=1&b=2", 8765, &root).is_ok());
 
         let _ = fs::remove_dir_all(&root);

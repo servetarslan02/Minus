@@ -594,7 +594,7 @@ pub(super) async fn run_round_tools(
                             }
                             let sid_exec = session_id.to_string();
                             if nm == "find_tool" {
-                                mcp_call::discover_missing(&state_bg).await;
+                                mcp_call::discover_missing(state_bg).await;
                             }
                             tokio::task::spawn_blocking(move || {
                                 let watch = file_changes::Watch::start(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);
@@ -686,7 +686,11 @@ pub(super) async fn run_round_tools(
                     // Salt gözlem: araç sağlık ve performans metriği kaydet (asla engelleme yapmaz)
                     {
                         let health_dir = state_bg.paths.data_dir.clone();
-                        let health_nm = nm.clone();
+                        // MCP aracının başarısı kendi adına yazılır, hepsi tek `call_mcp` satırında toplanmaz.
+                        let health_nm = match (nm.as_str(), parsed_args["server"].as_str(), parsed_args["tool"].as_str()) {
+                            ("call_mcp", Some(server), Some(tool)) => format!("{server}.{tool}"),
+                            _ => nm.clone(),
+                        };
                         let health_ok = !exec_res.is_error || stopped_by_user;
                         let health_ms = exec_res.duration_ms;
                         let health_err = if !health_ok {

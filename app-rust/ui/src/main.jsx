@@ -47,6 +47,8 @@ class RootErrorBoundary extends React.Component {
 if (typeof window !== "undefined" && !window.__minusGlobalErrorHooksInstalled) {
   window.__minusGlobalErrorHooksInstalled = true;
   window.addEventListener("error", (ev) => {
+    // Tarayıcının "ölçüm bir sonraki kareye kaldı" bildirimidir, hata değildir.
+    if (String(ev?.message).startsWith("ResizeObserver loop")) return;
     window.dispatchEvent(
       new CustomEvent("minus:live-error", {
         detail: { message: ev?.message || "Arayüz hatası", source: "window.error" },

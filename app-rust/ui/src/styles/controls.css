@@ -415,18 +415,36 @@ details[open] > summary .accordion-chevron {
   border-radius: 10px;
   font-size: 13px;
 }
+/* Tek düğme: ok, asıl düğmenin içinde sağda durur. */
 .ui-split {
+  position: relative;
   display: inline-flex;
 }
-.ui-split .ui-btn:first-child {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+.ui-split > button:first-child {
+  padding-right: 36px !important; /* Button kendi boşluğunu sınıfla verir */
 }
-.ui-split .ui-btn:last-child {
-  margin-left: 1px;
-  padding: 0 7px;
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
+.ui-split-more {
+  position: absolute;
+  inset: 4px 4px 4px auto;
+  display: grid;
+  width: 24px;
+  place-items: center;
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+.ui-split-more[data-on="primary"] {
+  color: #fff;
+}
+.ui-split-more:hover,
+.ui-split-more[data-state="open"] {
+  background: color-mix(in srgb, currentColor 20%, transparent);
+}
+.ui-split-more svg {
+  transition: transform 0.15s;
+}
+.ui-split-more[data-state="open"] svg {
+  transform: rotate(180deg);
 }
 .ui-btn:active:not(:disabled) {
   transform: scale(0.97);

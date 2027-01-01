@@ -228,7 +228,7 @@ fn scale_text(view: View) -> String {
 
 fn save_picture(home: &FileHome, frame: &Frame, whole: bool) -> Result<(std::path::PathBuf, u32, u32), String> {
     let (w, h) = (frame.area.w as u32, frame.area.h as u32);
-    let rgb: Vec<u8> = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let rgb: Vec<u8> = frame.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
     let full = image::RgbImage::from_raw(w, h, rgb).ok_or("Görüntü boyu tutarsız.")?;
     let (pw, ph) = picture_size(frame.area.w, frame.area.h, !whole);
     let small = if (pw, ph) == (w, h) {
@@ -747,8 +747,11 @@ fn root_window_at(p: (i32, i32)) -> Option<WinInfo> {
     win_native::list_visible_windows().into_iter().find(|w| w.hwnd == hwnd)
 }
 
+/// Gidilen nokta, hedefin adı ve alınan görüntü.
+type Approach = ((i32, i32), String, Option<Frame>);
+
 /// Hedef noktayı bulur, fareyi oraya götürür, model oraya bakalı beri yer değişmişse durur.
-fn approach(args: &Value, check_target: bool) -> Result<((i32, i32), String, Option<Frame>), Fail> {
+fn approach(args: &Value, check_target: bool) -> Result<Approach, Fail> {
     let (point, label) = if let Some((x, y)) = point_arg(args, "x", "y") {
         let point = place(x, y)?;
         (point, format!("({x}, {y})"))

@@ -39,7 +39,7 @@ fn messages(request: &Value) -> Vec<Value> {
 /// Modele verilen denetim notları.
 fn notes(chat: &LongChat) -> Vec<String> {
     let last = |r: &Value| messages(r).last().and_then(|m| m["content"].as_str().map(String::from));
-    chat.requests().iter().filter_map(last).filter(|t| t.starts_with("[SELF-REVIEW]")).collect()
+    chat.requests().iter().filter_map(last).filter(|t| t.starts_with("[SELF-REVIEW")).collect()
 }
 
 fn finished(events: &str) -> Value {
@@ -241,7 +241,7 @@ async fn whatever_breaks_the_answer_is_kept() {
         let sent = messages(chat.requests().last().unwrap());
         assert_eq!(json!(sent).to_string().matches("ASIL_YANIT").count(), 1, "{fault:?}");
         assert!(sent.windows(2).all(|w| !(w[0]["role"] == "user" && w[1]["role"] == "user")), "{fault:?}");
-        assert!(!sent.last().unwrap()["content"].as_str().unwrap().contains("[SELF-REVIEW]"), "{fault:?}: yarım denetim yeni mesaja karışmaz");
+        assert!(!sent.last().unwrap()["content"].as_str().unwrap().contains("[SELF-REVIEW"), "{fault:?}: yarım denetim yeni mesaja karışmaz");
     }
 }
 

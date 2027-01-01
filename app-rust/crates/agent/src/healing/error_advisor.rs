@@ -39,6 +39,9 @@ pub fn classify_tool_error(
         || low.contains("not found in the file")
         || low.contains("eşleşen blok bulunamad")
         || (matches!(tn.as_str(), "edit_file" | "patch_file")
+            && !low.contains("dosya bulunamad")
+            && !low.contains("os error 2)")
+            && !low.contains("os error 3)")
             && (low.contains("bulunamadı") || low.contains("mismatch")))
     {
         return Some(ToolErrorAdvice {
@@ -109,7 +112,11 @@ pub fn classify_tool_error(
     {
         return Some(ToolErrorAdvice {
             kind: ToolErrorKind::Timeout,
-            hint: "Komut zaman aşımına uğradı; uzun süren işlemi run_background_job ile arka planda başlat.".to_string(),
+            hint: if tn == "powershell" {
+                "Komut zaman aşımına uğradı; uzun süren işlemi run_background_job ile arka planda başlat.".to_string()
+            } else {
+                "Karşı taraf zamanında yanıt vermedi; bir kez daha dene, yine olmazsa başka bir kaynak ya da araç kullan.".to_string()
+            },
         });
     }
 
@@ -175,6 +182,7 @@ mod tests {
             ("read_file", "Cannot find path 'C:\\foo\\bar.rs' because it does not exist.", None, ToolErrorKind::NotFound),
             ("read_file", "No such file or directory (os error 2)", None, ToolErrorKind::NotFound),
             ("edit_file", "Target bulunamadı: aranan blok dosyada yok.", None, ToolErrorKind::EditTargetMismatch),
+            ("edit_file", "Dosya bulunamadı: a.txt", None, ToolErrorKind::NotFound),
             ("edit_file", "old_string not found in file", None, ToolErrorKind::EditTargetMismatch),
             ("write_file", "Access is denied. (os error 5)", None, ToolErrorKind::PermissionOrLocked),
             ("write_file", "The process cannot access the file because it is being used by another process. (os error 32)", None, ToolErrorKind::PermissionOrLocked),
@@ -193,6 +201,8 @@ mod tests {
             assert!(!adv.hint.is_empty());
         }
 
+        assert!(classify_tool_error("powershell", "timed out", None).unwrap().hint.contains("run_background_job"));
+        assert!(!classify_tool_error("web_fetch_content", "timed out", None).unwrap().hint.contains("run_background_job"));
         let formatted = format_recovery_hint(
             "powershell",
             "grep : The term 'grep' is not recognized as the name of a cmdlet",

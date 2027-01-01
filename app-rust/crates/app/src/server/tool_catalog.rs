@@ -28,7 +28,7 @@ const EXPERTS: &[(&str, &str, &str)] = &[
     ("session_search", "query*, limit", "Search past chats (sessions). geçmiş eski sohbet konuşma ara bul"),
     ("rag_ingest", "path*, text*", "Add text to the RAG store. belge ekle"),
     ("spawn_subagent", "task* - read-only research in a separate context, returns only the conclusion", "Research a question in a separate context with read-only file, document and web tools; returns only the conclusion. task must be self-contained. alt ajan araştır incele"),
-    ("open_browser", "url*", "Open a URL or local media file in the side browser. tarayıcı aç göster"),
+    ("open_browser", "url*", "Open a URL or a local file (HTML, image, PDF, 3D...) in the side browser. tarayıcı aç göster"),
 ];
 
 /// `call_expert_tool` açıklaması: her uzman aracın imzası. Sabit tablodan üretildiği için turlar arasında aynı kalır.
@@ -208,6 +208,8 @@ fn terms(text: &str) -> Vec<String> {
 struct Candidate {
     line: String,
     name: String,
+    /// Başarı kaydındaki adı: MCP aracında `sunucu.araç`.
+    health: String,
     terms: HashMap<String, f64>,
     length: f64,
 }
@@ -220,7 +222,8 @@ impl Candidate {
                 *weights.entry(term).or_default() += weight;
             }
         }
-        Self { line, name: name.to_lowercase(), length: weights.values().sum(), terms: weights }
+        let health = if server.is_empty() { name.to_lowercase() } else { format!("{server}.{name}").to_lowercase() };
+        Self { line, name: name.to_lowercase(), health, length: weights.values().sum(), terms: weights }
     }
 }
 
@@ -267,7 +270,7 @@ fn rank(candidates: &[Candidate], query: &str, synonyms: &[String]) -> Vec<(f64,
 }
 
 /// `find_tool`: çekirdek, uzman ve MCP araçlarından işe en uygun olanları çağrı biçimiyle verir.
-pub(super) fn find_tool(db: &Path, synonym_root: &Path, mcps: &[Value], query: &str) -> String {
+pub(super) fn find_tool(db: &Path, success: &HashMap<String, f64>, synonym_root: &Path, mcps: &[Value], query: &str) -> String {
     const MAX_HITS: usize = 6;
     let enabled: Vec<String> = mcps
         .iter()
@@ -285,7 +288,12 @@ pub(super) fn find_tool(db: &Path, synonym_root: &Path, mcps: &[Value], query: &
         candidates.push(Candidate::new(&t.server, &t.name, &format!("{} {}", t.desc, t.category), line));
     }
     let synonyms: Vec<String> = minus_tools::expand_query_terms(synonym_root, query).into_iter().skip(1).collect();
-    let hits = rank(&candidates, query, &synonyms);
+    let mut hits = rank(&candidates, query, &synonyms);
+    // Benzer iki araçtan sık hata veren geriye düşer; hiçbir araç engellenmez.
+    for (score, i) in &mut hits {
+        *score *= 0.7 + 0.3 * success.get(&candidates[*i].health).copied().unwrap_or(1.0);
+    }
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
     let mut out = if hits.is_empty() {
         format!("'{query}' için araç bulunamadı.\n")
@@ -453,10 +461,21 @@ mod tests {
         ];
         index_mcp_tools(&db, "context7", &tools);
         let mcps = [json!({"name": "context7", "enable": true}), json!({"name": "github", "enable": true})];
-        let out = find_tool(&db, &dir, &mcps, "library documentation");
+        let out = find_tool(&db, &HashMap::new(), &dir, &mcps, "library documentation");
         assert!(out.contains("server=\"context7\", tool=\"query-docs\", args={libraryId*: string, query*: string, tokens: integer}"), "{out}");
         assert!(out.contains("github (list_mcp ile listele)") && out.contains("context7 (2)"), "{out}");
-        assert!(find_tool(&db, &dir, &mcps, "notlarda ara").contains("note_search"));
+        assert!(find_tool(&db, &HashMap::new(), &dir, &mcps, "notlarda ara").contains("note_search"));
+        // Eş değer iki araçtan sürekli hata veren ikinci sıraya düşer, listeden çıkmaz.
+        let twins: Vec<Value> = ["paint_a", "paint_b"].iter().map(|n| json!({"name": n, "description": "Paint a wall", "inputSchema": {}})).collect();
+        index_mcp_tools(&db, "github", &twins);
+        let order = |success: &HashMap<String, f64>| {
+            let out = find_tool(&db, success, &dir, &mcps, "paint wall");
+            (out.find("paint_a").unwrap(), out.find("paint_b").unwrap())
+        };
+        let (a, b) = order(&HashMap::from([("github.paint_a".to_string(), 0.0)]));
+        assert!(b < a);
+        let (a, b) = order(&HashMap::from([("github.paint_b".to_string(), 0.0)]));
+        assert!(a < b);
         assert!(mcp_usage_hint(&db, "context7", "query-docs").contains("libraryId*"));
         assert!(mcp_usage_hint(&db, "context7", "docs").contains("resolve-library-id"));
         index_mcp_tools(&db, "context7", &tools[..1]);
@@ -580,7 +599,7 @@ mod tests {
         let (mut first, mut top3, mut size, mut wrong) = (0, 0, 0, Vec::new());
         let started = std::time::Instant::now();
         for (query, wanted) in questions {
-            let out = find_tool(&db, &dir, &mcps, query);
+            let out = find_tool(&db, &HashMap::new(), &dir, &mcps, query);
             size += out.chars().count();
             let rank = out.lines().filter(|l| l.starts_with("- ")).position(|l| {
                 let named = l.split("tool=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| l[2..].split(':').next().unwrap_or(""));

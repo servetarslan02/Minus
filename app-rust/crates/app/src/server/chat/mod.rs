@@ -508,6 +508,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let mut turn_tools_used: Vec<String> = Vec::new();
         let mut last_tool_name = String::new();
         let mut verification_retries: u32 = 0;
+        let mut files_verified = true;
         let mut display_checked = false;
         // Düzelen yanıt `final_round_text` içinde bütündür; `full_text` bozuk hâlini de taşır.
         let mut display_mended = false;
@@ -523,6 +524,14 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             select_adaptive_effort(&content_bg, open_todos).to_string()
         } else {
             reasoning_effort_bg.clone()
+        };
+        // Yerel motorda düzey istem metninin başındadır; değişirse bütün sohbet baştan okunur. Bu yüzden "auto"
+        // metindeki düzeyi sabit tutar, yalnızca düşünme sınırını değiştirir.
+        let local_auto = is_adaptive_effort && cloud_provider.is_none();
+        let mut sent_effort = if local_auto {
+            auto_prompt_effort(context_prep::live_effort(&sid_bg).as_deref(), &default_reasoning_effort(&state_bg, &active_model)).to_string()
+        } else {
+            effective_effort.clone()
         };
 
         let run_store = GenerationRunStore::new(&state_bg.paths.data_dir);
@@ -671,7 +680,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                         state: &state_bg,
                         backend: &backend,
                         tools: &tools_schema,
-                        effort: &effective_effort,
+                        effort: &sent_effort,
                         ctx_size: window,
                         calibration: calibration_ratio,
                         sid: &sid_bg,
@@ -749,7 +758,8 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     messages: &messages,
                     tools_schema: &tools_schema,
                     allow_tools: true,
-                    reasoning_effort_bg: &effective_effort,
+                    reasoning_effort_bg: &sent_effort,
+                    thinking_budget: if local_auto { auto_thinking_budget(&effective_effort) } else { None },
                     max_tokens: max_tokens_cfg,
                     round,
                     round_prompt_tok,
@@ -878,6 +888,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     })
                     .await
                     .unwrap_or_else(|_| minus_tools::verifier::VerificationReport::empty());
+                    files_verified = report.passed;
                     if !report.items.is_empty() {
                         let ev_v = json!({
                             "type": "verification_result",
@@ -893,6 +904,9 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                             verification_retries += 1;
                             if is_adaptive_effort {
                                 effective_effort = escalate_effort(&effective_effort);
+                                if !local_auto {
+                                    sent_effort = effective_effort.clone();
+                                }
                             }
                             keep_text(&mut db_tool_history, &round_text, None).await;
                             if !round_text.trim().is_empty() {
@@ -1219,7 +1233,8 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     messages: &messages,
                     tools_schema: &tools_schema,
                     allow_tools: false,
-                    reasoning_effort_bg: &effective_effort,
+                    reasoning_effort_bg: &sent_effort,
+                    thinking_budget: if local_auto { auto_thinking_budget(&effective_effort) } else { None },
                     max_tokens: max_tokens_cfg,
                     round: max_agent_rounds,
                     round_prompt_tok: wrap_est,
@@ -1457,7 +1472,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             assistant_to_save = "Yanıt kullanıcı tarafından durduruldu.".into();
             saved_text = assistant_to_save.clone();
         }
-        // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet
+        // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet; dosyası bozuk kalan iş örnek gösterilmez
         if !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
             let ep_db = state_bg.paths.memory_db.clone();
             let ep_ws = state_bg.paths.root.to_string_lossy().to_string();
@@ -1470,7 +1485,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     &ep_ws,
                     &ep_goal,
                     &ep_tools,
-                    "success",
+                    if files_verified { "success" } else { "failed" },
                     &ep_lessons,
                 );
             });
@@ -1547,7 +1562,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             .await
             .is_ok();
             if save_ok && !had_stream_error && turn_is_current {
-                snapshot_session_live_messages(&sid_bg, &active_model, &effective_effort, &messages);
+                snapshot_session_live_messages(&sid_bg, &active_model, &sent_effort, &messages);
                 live_history_saved = true;
             }
             if !was_cancelled {
@@ -1734,6 +1749,21 @@ pub(super) fn select_adaptive_effort(prompt: &str, open_todos: usize) -> &'stati
     "medium"
 }
 
+/// "auto" sohbetin istem metnindeki düzey: önbellekte hangi metin varsa o, yoksa açılışta ısıtılan metin.
+/// Modele düşünmemeyi ya da az düşünmeyi söyleyen düzeyler, zor bir işte sınırı açmayı boşa çıkaracağından kullanılmaz.
+fn auto_prompt_effort<'a>(live: Option<&'a str>, default: &'a str) -> &'a str {
+    [live.unwrap_or(""), default].into_iter().find(|e| matches!(*e, "medium" | "high" | "xhigh")).unwrap_or("medium")
+}
+
+/// "auto" düzeyinin yerel motordaki karşılığı: en çok kaç belirteç düşünülür. `None` sınırsızdır.
+fn auto_thinking_budget(level: &str) -> Option<u64> {
+    match level {
+        "low" => Some(512),
+        "medium" => Some(3000),
+        _ => None,
+    }
+}
+
 pub(super) fn escalate_effort(cur: &str) -> String {
     match cur.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "low" => "medium".to_string(),
@@ -1789,6 +1819,13 @@ mod tests {
         assert_eq!(escalate_effort("low"), "medium");
         assert_eq!(escalate_effort("medium"), "high");
         assert_eq!(escalate_effort("high"), "xhigh");
+        // Kolay sorudan zor işe geçerken istem metni aynı kalır, yalnızca sınır açılır.
+        use super::{auto_prompt_effort, auto_thinking_budget};
+        assert_eq!(auto_prompt_effort(None, "high"), "high");
+        assert_eq!(auto_prompt_effort(Some("xhigh"), "high"), "xhigh");
+        assert_eq!(auto_prompt_effort(Some("low"), "off"), "medium");
+        assert!(auto_thinking_budget("low") < auto_thinking_budget("medium"));
+        assert_eq!(auto_thinking_budget("high"), None);
     }
 }
 

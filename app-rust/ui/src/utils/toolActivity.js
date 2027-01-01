@@ -186,33 +186,6 @@ export function readableOutput(text, path = "") {
   return out;
 }
 
-/** Sohbette okunan web sayfaları, en son okunan önde; aynı adres bir kez yazar. */
-export function visitedPages(messages) {
-  const pages = new Map();
-  for (const m of messages || []) {
-    for (const b of m?.role === "assistant" ? m.blocks || [] : []) {
-      if (b.type !== "tool" || !b.done || b.isError) continue;
-      const { name, args } = toolCall(b);
-      if (name !== "web_fetch_content" && name !== "browser_control") continue;
-      for (const raw of [args.url, args.urls].flat()) {
-        if (typeof raw !== "string" || !URL.canParse(raw) || !/^https?:/i.test(raw)) continue;
-        const { href, hostname, pathname } = new URL(raw);
-        pages.delete(href);
-        pages.set(href, { url: href, site: hostname.replace(/^www\./, ""), path: pathname === "/" ? "" : decodePath(pathname) });
-      }
-    }
-  }
-  return [...pages.values()].reverse();
-}
-
-const decodePath = (path) => {
-  try {
-    return decodeURIComponent(path).slice(1);
-  } catch {
-    return path.slice(1);
-  }
-};
-
 const FINISHED_JOB_MS = 30 * 60 * 1000;
 
 /**

@@ -38,6 +38,13 @@ export function detectMediaKind(path) {
   return { kind: KIND_OF.get(ext) || "unknown", ext };
 }
 
+const PAGES = new Set(["md", "html", "txt"]);
+/** Sohbetin ortaya koyduğu dosya mı: belge, resim, 3B, ses, video ya da sayfa. Kod ve ayar dosyaları değişikliklerde görünür. */
+export function isOutput(path) {
+  const { kind, ext } = detectMediaKind(path);
+  return kind === "text" ? PAGES.has(ext) : kind !== "unknown" && kind !== "json";
+}
+
 export const isRemote = (src) => /^https?:\/\//i.test(src);
 
 /** Dosyanın sunucudaki adresi. `opts`: `sid` sohbet, `part` modelin ek dosyası, `info`, `download`. */

@@ -42,7 +42,7 @@ function WithNow({ variant, onNow, onClick, children }) {
       <Button variant={variant} onClick={onClick}>{children}</Button>
       <DropdownMenu.Root modal={false}>
         <DropdownMenu.Trigger asChild>
-          <Button variant={variant} aria-label="Güncelleme seçenekleri"><ChevronDown className="w-3.5 h-3.5" aria-hidden="true" /></Button>
+          <button type="button" className="ui-split-more" data-on={variant} aria-label="Güncelleme seçenekleri"><ChevronDown className="w-3.5 h-3.5" aria-hidden="true" /></button>
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
           <DropdownMenu.Content side="top" align="end" sideOffset={6} collisionPadding={8} className="panel-menu upd-now">

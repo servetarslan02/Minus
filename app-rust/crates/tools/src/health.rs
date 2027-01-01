@@ -198,11 +198,10 @@ impl ToolHealthStore {
         rows.flatten().collect()
     }
 
-    pub fn score_map(&self) -> HashMap<String, f64> {
-        self.list_all()
-            .into_iter()
-            .map(|m| (m.tool_name, m.score))
-            .collect()
+    /// Yeterince denenmiş araçların başarı oranı (0-1). Süre katılmaz: derleme yapan araç yavaş diye kötü değildir.
+    pub fn success_rates(&self) -> HashMap<String, f64> {
+        const ENOUGH_CALLS: i64 = 3;
+        self.list_all().into_iter().filter(|m| m.total_calls >= ENOUGH_CALLS).map(|m| (m.tool_name.to_lowercase(), m.success_rate)).collect()
     }
 }
 

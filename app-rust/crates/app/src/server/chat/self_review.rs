@@ -10,7 +10,7 @@ use super::command_read::{asks_local_server, bulk_deletes, bulk_moves, is_local_
 use super::review_level::{admits_no_trial, choose, claims_it_works, claims_trial, files_written_by, is_trial_file, written_targets, Facts, Level, TRIAL_DIR};
 use super::*;
 
-pub(super) const NOTICE: &str = "[SELF-REVIEW]";
+pub(super) const NOTICE: &str = "[SELF-REVIEW, sent by the app, not by the user]";
 /// Denetimde art arda bu kadar tur yeni bir şey düzeltilmediyse yeni kusur çıkmıyor demektir.
 pub(super) const MAX_QUIET_ROUNDS: usize = 6;
 
@@ -552,7 +552,7 @@ pub(super) fn closing_note(reason: &str) -> String {
     format!("{NOTICE} Stop here: {reason}. Do not call tools. Add at most two sentences to your answer in the user's language: what was tried and what came out, and what was not tried. If something is still wrong, say so plainly.")
 }
 
-pub(super) const EMPTY_CLAIM_NOTE: &str = "[SELF-REVIEW] Your last message says something was run or tested, but no command ran after the last change. Write that message again without the claim and say that it was not tried. Do not call tools.";
+pub(super) const EMPTY_CLAIM_NOTE: &str = "[SELF-REVIEW, sent by the app, not by the user] Your last message says something was run or tested, but no command ran after the last change. Write that message again without the claim and say that it was not tried. Do not call tools.";
 
 pub(super) fn trial_dir(state: &AppState, sid: &str) -> PathBuf {
     session_workspace(state, Some(sid)).join(TRIAL_DIR)

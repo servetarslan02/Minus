@@ -5,7 +5,8 @@ import { createApplyEventBatch } from "./sseEventBatch.js";
 import { classifyTerminalLine } from "./codeTheme.js";
 import { extractSessionFileChanges } from "./floatingDockLayout.js";
 import { clampMarks, collectFileChanges, lineDiff, newestFirst, toolDiffRows } from "./fileChanges.js";
-import { describeRun, describeTool, terminalLines, toolRuns, visitedPages } from "./toolActivity.js";
+import { describeRun, describeTool, terminalLines, toolRuns } from "./toolActivity.js";
+import { isOutput } from "./media.js";
 
 const tool = (name, args, extra = {}) => ({ type: "tool", id: `${name}-${JSON.stringify(args)}`, name, args: JSON.stringify(args), done: true, result: "", ...extra });
 const turn = (...blocks) => [{ role: "assistant", blocks }];
@@ -152,18 +153,7 @@ test("mesaj silinince onay ve geri alma kayıtları kalan değişikliklere iner"
   assert.deepEqual(later.files.map((f) => f.path), ["C:/b.txt"], "sonraki değişiklik gizlenmemeli");
 });
 
-test("okunan sayfalar bir kez ve en sonki önde yazar; hatalı ve adressiz çağrı sayılmaz", () => {
-  const messages = [
-    { role: "user", content: "bak" },
-    { role: "assistant", meta: { durMs: 1500 }, blocks: [
-      tool("web_fetch_content", { url: "https://www.ornek.com/yaz%C4%B1" }),
-      tool("browser_control", { action: "navigate", url: "https://rust-lang.org/" }),
-      tool("web_fetch_content", { url: "https://kapali.com/" }, { isError: true }),
-      tool("browser_control", { action: "navigate", url: "javascript:alert(1)" }),
-      tool("read_file", { path: "a.txt" }),
-      tool("web_fetch_content", { url: "https://www.ornek.com/yaz%C4%B1" }),
-    ] },
-  ];
-  assert.deepEqual(visitedPages(messages).map((p) => [p.site, p.path]), [["ornek.com", "yazı"], ["rust-lang.org", ""]]);
-  assert.deepEqual(visitedPages(undefined), []);
+test("çıktılar belge, resim ve sayfadır; kod ve ayar dosyaları sayılmaz", () => {
+  const files = ["rapor.pdf", "C:/x/araba.glb", "sayfa.html", "not.md", "kod.py", "ayar.json", "stil.css", "adsız"];
+  assert.deepEqual(files.filter(isOutput), ["rapor.pdf", "C:/x/araba.glb", "sayfa.html", "not.md"]);
 });

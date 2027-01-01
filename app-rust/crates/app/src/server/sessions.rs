@@ -592,30 +592,52 @@ fn dir_stats_recursive(dir: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
+/// Klasördeki dosyalar, en son değişen önde. Gizli klasörler ve derleme artıkları atlanır.
+fn newest_files(dir: &Path, limit: usize) -> Vec<Value> {
+    const SKIP: [&str; 6] = ["node_modules", "target", "dist", "build", "venv", "__pycache__"];
+    let mut found: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(folder) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_string());
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if name.starts_with('.') || meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if !SKIP.contains(&name.as_str()) {
+                    stack.push(path);
+                }
+            } else {
+                let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+                found.push((changed, meta.len(), path));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found.truncate(limit);
+    found.into_iter().map(|(changed_ms, bytes, path)| json!({ "path": path.display().to_string(), "bytes": bytes, "changed_ms": changed_ms })).collect()
+}
+
 pub(super) async fn api_session_sandbox(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
 ) -> Json<Value> {
+    const LISTED: usize = 200;
     let Some(dir) = session_sandbox_dir(&state.paths.root, &sid) else {
-        return Json(json!({ "ok": false, "exists": false, "file_count": 0, "total_bytes": 0 }));
+        return Json(json!({ "ok": false, "exists": false, "file_count": 0, "total_bytes": 0, "files": [] }));
     };
-    let dir_clone = dir.clone();
-    let (exists, file_count, total_bytes) = tokio::task::spawn_blocking(move || {
-        if dir_clone.is_dir() {
-            let (fc, tb) = dir_stats_recursive(&dir_clone);
-            (true, fc, tb)
-        } else {
-            (false, 0, 0)
-        }
-    })
-    .await
-    .unwrap_or((false, 0, 0));
+    let folder = dir.clone();
+    let (exists, (file_count, total_bytes), files) =
+        tokio::task::spawn_blocking(move || (folder.is_dir(), dir_stats_recursive(&folder), newest_files(&folder, LISTED))).await.unwrap_or_default();
     Json(json!({
         "ok": true,
         "exists": exists,
         "path": dir.display().to_string(),
         "file_count": file_count,
-        "total_bytes": total_bytes
+        "total_bytes": total_bytes,
+        "files": files
     }))
 }
 
@@ -1198,6 +1220,20 @@ mod tests {
         assert!(resolve_command_cwd(&state, Some("s1"), &json!({ "cwd": root })).is_ok());
         assert!(resolve_command_cwd(&state, Some("s1"), &json!({ "cwd": root.join("yok") })).unwrap_err().contains("does not exist"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newest_files_skips_hidden_and_build_folders() {
+        let dir = std::env::temp_dir().join(format!("minus_cikti_{}", std::process::id()));
+        for name in ["belgeler/rapor.pdf", "node_modules/a.js", ".git/b.txt"] {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        let files = newest_files(&dir, 10);
+        assert_eq!(files.len(), 1);
+        assert!(files[0]["path"].as_str().unwrap().ends_with("rapor.pdf"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
