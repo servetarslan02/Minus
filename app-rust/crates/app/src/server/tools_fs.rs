@@ -34,6 +34,7 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
         return true;
     }
     // Symlink / NTFS directory junction kaçışını yakalamak için mevcut en derin atayı kanonikleştir.
+    // Her çağrıda diske gidildiği için klasör gezerken `is_protected_entry` kullanılır.
     let mut check_path = path.to_path_buf();
     let mut probe = path;
     while !probe.exists() {
@@ -48,6 +49,13 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
                 check_path = canon_ancestor.join(rel_tail);
             }
 
+    is_protected_entry(&check_path)
+}
+
+/// Yolun kendisine bakar, diske gitmez. Gerçek yolu bilinen bir klasörün içindekiler için yeterlidir; bağlantılar
+/// (symlink, junction) için `is_protected_windows_path` gerekir.
+fn is_protected_entry(check_path: &Path) -> bool {
+    use std::path::Component;
     let mut norm = PathBuf::new();
     for comp in check_path.components() {
         match comp {
@@ -634,7 +642,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             {
                 return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
             }
-            const MAX_LIST_ENTRIES: usize = 500;
+            const MAX_LIST_ENTRIES: usize = 250;
             let max_entries = args
                 .get("max_results")
                 .and_then(|v| v.as_u64())
@@ -643,17 +651,14 @@ pub(super) fn try_exec_fs_tool_with_sid(
             match fs::read_dir(&abs) {
                 Ok(entries) => {
                     let mut rows = Vec::new();
-                    let mut total_seen: usize = 0;
                     for e in entries.flatten() {
                         let ep = e.path();
-                        if is_protected_windows_path(&ep) {
+                        let kind = e.file_type();
+                        let linked = kind.as_ref().map_or(true, |t| t.is_symlink());
+                        if if linked { is_protected_windows_path(&ep) } else { is_protected_entry(&ep) } {
                             continue;
                         }
-                        total_seen += 1;
-                        if rows.len() >= max_entries {
-                            continue;
-                        }
-                        let (ft, sz) = match e.file_type() {
+                        let (ft, sz) = match kind {
                             Ok(t) if t.is_symlink() => ("symlink", 0u64),
                             Ok(t) if t.is_dir() => ("dir", 0u64),
                             _ => ("file", e.metadata().map(|m| m.len()).unwrap_or(0)),
@@ -661,11 +666,13 @@ pub(super) fn try_exec_fs_tool_with_sid(
                         rows.push(format!("{ft}\t{}\t{sz}", e.file_name().to_string_lossy()));
                     }
                     rows.sort();
+                    let total_seen = rows.len();
+                    rows.truncate(max_entries);
                     if rows.is_empty() {
                         "(boş klasör)".to_string()
                     } else if total_seen > rows.len() {
                         format!(
-                            "{}\n[KESİLDİ: {} öğeden ilk {} tanesi gösterildi ({} ek öğe gizlendi).]",
+                            "{}\n[KESİLDİ: {} öğeden ilk {} tanesi gösterildi, {} öğe daha var. Ada göre bulmak için find_files kullan.]",
                             rows.join("\n"),
                             total_seen,
                             rows.len(),
@@ -699,85 +706,165 @@ pub(super) fn try_exec_fs_tool_with_sid(
             {
                 return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
             }
-            const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__"];
-            const MAX_TREE_ENTRIES: usize = 2_000;
-            const MAX_TREE_CHARS: usize = 64_000;
-            let mut lines: Vec<String> = Vec::new();
-            let mut truncated = false;
-            let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-            if let Ok(canon_root) = fs::canonicalize(&abs) {
-                visited.insert(canon_root);
-            }
-            fn walk_tree(
-                dir: &Path,
-                depth: usize,
-                max_depth: Option<usize>,
-                visited: &mut std::collections::HashSet<PathBuf>,
-                lines: &mut Vec<String>,
-                truncated: &mut bool,
-            ) {
-                if depth >= 128 || lines.len() >= MAX_TREE_ENTRIES {
-                    if lines.len() >= MAX_TREE_ENTRIES {
-                        *truncated = true;
-                    }
-                    return;
-                }
-                if let Some(limit) = max_depth
-                    && depth > limit {
-                        return;
-                    }
-                let Ok(entries) = fs::read_dir(dir) else { return };
-                let mut sorted: Vec<_> = entries.flatten().collect();
-                sorted.sort_by_key(|e| e.file_name());
-                let indent = "  ".repeat(depth);
-                for e in sorted {
-                    if lines.len() >= MAX_TREE_ENTRIES {
-                        *truncated = true;
-                        return;
-                    }
-                    let p = e.path();
-                    if is_protected_windows_path(&p) {
-                        continue;
-                    }
-                    let name = e.file_name().to_string_lossy().to_string();
-                    let Ok(ft) = e.file_type() else { continue };
-                    if ft.is_symlink() {
-                        lines.push(format!("{indent}{name} -> [symlink]"));
-                        continue;
-                    }
-                    if ft.is_dir() {
-                        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
-                            continue;
-                        }
-                        lines.push(format!("{indent}{name}/"));
-                        if let Ok(canon) = fs::canonicalize(&p)
-                            && visited.insert(canon) {
-                                walk_tree(&p, depth + 1, max_depth, visited, lines, truncated);
-                            }
-                    } else {
-                        lines.push(format!("{indent}{name}"));
-                    }
-                }
-            }
-            if is_protected_windows_path(&abs) {
-                "Güvenlik engeli: Korumalı sistem dizini taranamaz.".to_string()
-            } else if !abs.is_dir() {
+            if !abs.is_dir() {
                 format!("Dizin bulunamadı: {}", shown(&abs))
             } else {
-                walk_tree(&abs, 0, max_depth, &mut visited, &mut lines, &mut truncated);
-                if lines.is_empty() {
-                    "(boş klasör)".to_string()
-                } else {
-                    if truncated {
-                        lines.push(format!("[KESİLDİ: En fazla {MAX_TREE_ENTRIES} öğe gösterildi; daha dar bir path veya max_depth verin.]"));
-                    }
-                    truncate_utf8_chars(&lines.join("\n"), MAX_TREE_CHARS)
-                }
+                directory_tree(&abs, max_depth)
             }
         }
         _ => return None,
     };
     Some(out)
+}
+
+/// Ağaçtaki bir klasör. Gizli ve üretilmiş klasörler hiç girmez.
+#[derive(Default)]
+struct TreeDir {
+    dirs: Vec<(String, TreeDir)>,
+    files: Vec<String>,
+    /// Alt klasörlerdekiler dahil dosya sayısı.
+    total: usize,
+}
+
+const TREE_MAX_LINES: usize = 400;
+const TREE_MAX_ENTRIES: usize = 20_000;
+
+/// Klasör ağacı. Büyük klasörde baştaki dallar bütün yeri kaplamaz: her klasörün ilk dosyaları ve kalanların sayısı
+/// gösterilir, yine sığmazsa derin klasörler sayıya iner.
+fn directory_tree(root: &Path, max_depth: Option<usize>) -> String {
+    let mut left = TREE_MAX_ENTRIES;
+    let tree = read_tree(root, 0, max_depth.unwrap_or(64).min(64), &mut left);
+    if tree.dirs.is_empty() && tree.files.is_empty() {
+        return "(boş klasör)".to_string();
+    }
+    let mut lines = Vec::new();
+    for (files, depth) in [(usize::MAX, 64), (30, 64), (12, 64), (6, 64), (6, 4), (4, 3), (4, 2), (4, 1), (4, 0)] {
+        lines.clear();
+        render_tree(&tree, 0, files, depth, &mut lines);
+        if lines.len() <= TREE_MAX_LINES {
+            break;
+        }
+    }
+    if lines.len() > TREE_MAX_LINES {
+        let more = lines.len() - TREE_MAX_LINES;
+        lines.truncate(TREE_MAX_LINES);
+        lines.push(format!("[KESİLDİ: {more} satır daha var; daha dar bir path ver.]"));
+    }
+    if left == 0 {
+        lines.push(format!("[Klasör çok büyük: ilk {TREE_MAX_ENTRIES} öğe sayıldı, sayılar eksik olabilir. Daha dar bir path ver.]"));
+    }
+    lines.join("\n")
+}
+
+fn read_tree(dir: &Path, depth: usize, max_depth: usize, left: &mut usize) -> TreeDir {
+    const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "_arsiv", "dist", "build", ".venv", "__pycache__"];
+    let mut tree = TreeDir::default();
+    let Ok(entries) = fs::read_dir(dir) else { return tree };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let path = e.path();
+        let Ok(kind) = e.file_type() else { continue };
+        if *left == 0 || if kind.is_symlink() { is_protected_windows_path(&path) } else { is_protected_entry(&path) } {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if kind.is_dir() {
+            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            *left -= 1;
+            // Gerçek klasörlerin içinde dolaşıldığı için (bağlantılar izlenmez) döngü oluşmaz.
+            let sub = if depth < max_depth { read_tree(&path, depth + 1, max_depth, left) } else { TreeDir::default() };
+            tree.total += sub.total;
+            tree.dirs.push((name, sub));
+        } else {
+            *left -= 1;
+            tree.total += 1;
+            tree.files.push(if kind.is_symlink() { format!("{name} -> [symlink]") } else { name });
+        }
+    }
+    tree
+}
+
+fn render_tree(tree: &TreeDir, depth: usize, files: usize, max_depth: usize, lines: &mut Vec<String>) {
+    let indent = "  ".repeat(depth);
+    for (name, sub) in &tree.dirs {
+        if depth < max_depth || sub.total == 0 {
+            lines.push(format!("{indent}{name}/"));
+            render_tree(sub, depth + 1, files, max_depth, lines);
+        } else {
+            lines.push(format!("{indent}{name}/ ({} dosya)", sub.total));
+        }
+    }
+    let shown = if tree.files.len() <= files.saturating_add(1) { tree.files.len() } else { files };
+    lines.extend(tree.files[..shown].iter().map(|f| format!("{indent}{f}")));
+    if shown < tree.files.len() {
+        lines.push(format!("{indent}… {} dosya daha", tree.files.len() - shown));
+    }
+}
+
+#[cfg(test)]
+mod folder_listing_tests {
+    use super::*;
+
+    #[test]
+    fn a_big_tree_shows_every_branch_and_counts_the_rest() {
+        let (state, root) = super::super::tests::make_test_state("agac");
+        for d in 0..12 {
+            let dir = root.join(format!("bolum{d:02}")).join("ic");
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..90 {
+                fs::write(dir.join(format!("d{f:02}.txt")), "").unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("zz_son.txt"), "").unwrap();
+        let tree = |args: Value| try_exec_fs_tool(&state, "directory_tree", &args).unwrap();
+        let path = root.to_string_lossy().to_string();
+        let out = tree(json!({ "path": path }));
+        assert!(out.contains("bolum11/") && out.contains("zz_son.txt") && out.contains(" dosya daha"), "{out}");
+        assert!(out.lines().count() <= TREE_MAX_LINES + 2 && !out.contains("node_modules"));
+        let shallow = tree(json!({ "path": path, "max_depth": 0 }));
+        assert!(shallow.contains("bolum03/") && !shallow.contains("ic/"), "{shallow}");
+        let one = tree(json!({ "path": root.join("bolum00") }));
+        assert_eq!(one.lines().filter(|l| l.contains(".txt")).count(), 90, "sığan klasör eksiksiz gösterilir");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_crowded_folder_lists_its_first_names_in_order() {
+        let (state, root) = super::super::tests::make_test_state("kalabalik");
+        let dir = root.join("k");
+        fs::create_dir_all(&dir).unwrap();
+        for i in (0..600).rev() {
+            fs::write(dir.join(format!("d{i:03}.txt")), "x").unwrap();
+        }
+        fs::write(dir.join("auth.json"), "sır").unwrap();
+        let out = try_exec_fs_tool(&state, "list_directory", &json!({ "path": dir })).unwrap();
+        let names: Vec<&str> = out.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+        assert_eq!((names.len(), names[0], names[249]), (250, "d000.txt", "d249.txt"));
+        assert!(out.contains("600 öğeden") && !out.contains("auth.json"), "{}", &out[out.len() - 200..]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn secrets_stay_hidden_from_search_and_find() {
+        let (state, root) = super::super::tests::make_test_state("gizli_ara");
+        fs::create_dir_all(root.join(".ssh")).unwrap();
+        for f in ["auth.json", ".env", "anahtar.pem", ".ssh/config", "acik.txt"] {
+            fs::write(root.join(f), "ARANAN").unwrap();
+        }
+        let path = root.to_string_lossy().to_string();
+        for (tool, args) in [("search_files", json!({"path": path, "query": "aranan"})), ("find_files", json!({"path": path, "pattern": "*"})), ("directory_tree", json!({"path": path}))] {
+            let out = try_exec_fs_tool(&state, tool, &args).unwrap();
+            assert!(out.contains("acik.txt"), "{tool}: {out}");
+            for secret in ["auth.json", ".env", "anahtar.pem", "config"] {
+                assert!(!out.contains(secret), "{tool} {secret}: {out}");
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
@@ -1372,7 +1459,8 @@ fn read_pdf_text_with_slice(abs: &Path, start_opt: Option<usize>, end_opt: Optio
 }
 
 fn protected_path_filter() -> minus_tools::search::PathFilter {
-    std::sync::Arc::new(|p: &Path| is_protected_windows_path(p))
+    // Aranan klasörün gerçek yolu `search_base` içinde çözülür, gezinme de bağlantıların içine girmez.
+    std::sync::Arc::new(|p: &Path| is_protected_entry(p))
 }
 
 fn search_base(state: &AppState, sid: Option<&str>, args: &Value) -> Result<PathBuf, String> {
