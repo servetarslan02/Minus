@@ -1,7 +1,7 @@
 mod tabs;
 pub use tabs::{
     default_home_url, native_browser_tabs_json, native_browser_url, native_browser_visible,
-    send_window_cmd, WindowCmd, DEFAULT_HOME_URL,
+    send_window_cmd, WindowCmd,
 };
 use tabs::{
     is_main_minus_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
@@ -389,16 +389,11 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                 WindowCmd::BrowserNewTab(target_url) => {
                     let id = next_tab_id;
                     next_tab_id += 1;
-                    let u = if target_url.trim().is_empty() {
-                        DEFAULT_HOME_URL
-                    } else {
-                        target_url.trim()
-                    };
                     if let Some(tab) = build_child_tab(
                         &window,
                         &mut browser_web_context,
                         id,
-                        u,
+                        &target_url,
                         last_rect,
                         is_browser_visible,
                     ) {
@@ -438,14 +433,14 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = removed.webview.set_visible(false);
                         drop(removed);
                         if browser_tabs.is_empty() {
-                            // Son sekme kapanırsa temiz bir Google ana sayfa sekmesi aç
+                            // Son sekme kapanırsa boş adres başlangıç sayfasını açar
                             let new_id = next_tab_id;
                             next_tab_id += 1;
                             if let Some(tab) = build_child_tab(
                                 &window,
                                 &mut browser_web_context,
                                 new_id,
-                                DEFAULT_HOME_URL,
+                                "",
                                 last_rect,
                                 is_browser_visible,
                             ) {

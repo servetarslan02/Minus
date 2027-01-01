@@ -378,6 +378,55 @@ fn strip_html_comments(html: &str) -> String {
     out
 }
 
+/// Önündeki ve arkasındaki metni ayıran öğeler; ayrılmazsa komşu kutuların sözcükleri birbirine yapışır.
+const BLOCK_TAGS: &[&str] = &[
+    "br", "li", "tr", "div", "section", "article", "header", "footer", "main", "nav", "aside", "ul", "ol", "dl", "dt", "dd", "table",
+    "blockquote", "pre", "hr", "h4", "h5", "h6", "form", "figure", "figcaption", "option", "address", "details", "summary",
+];
+
+/// Varlıkları tek geçişte çözer: `&amp;lt;` ekranda `&lt;` görünür, `<` değil.
+fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.bytes().take(12).position(|b| b == b';');
+        let decoded = end.and_then(|end| {
+            let name = &rest[1..end];
+            match name {
+                "nbsp" => Some(' '),
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => {
+                    let code = name.strip_prefix('#')?;
+                    let code = match code.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => code.parse(),
+                    };
+                    let c = code.ok().and_then(char::from_u32)?;
+                    Some(if c == '\u{a0}' { ' ' } else { c }).filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                }
+            }
+        });
+        match (decoded, end) {
+            (Some(c), Some(end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `<script>`, `<style>`, `<noscript>`, `<svg>`, `<iframe>` ve HTML yorumlarını atlayıp temel Markdown metni çıkarır.
 pub fn html_to_markdown(html: &str) -> String {
     let mut cleaned = strip_html_comments(html);
@@ -409,8 +458,13 @@ pub fn html_to_markdown(html: &str) -> String {
                     out.push_str("- ");
                 } else if matches!(t.as_str(), "/h1" | "/h2" | "/h3" | "/p") {
                     out.push_str("\n\n");
-                } else if matches!(t.as_str(), "br" | "br/" | "br /" | "/li" | "/tr") {
-                    out.push('\n');
+                } else if matches!(t.as_str(), "/td" | "/th") {
+                    out.push_str(" | ");
+                } else {
+                    let name = t.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+                    if BLOCK_TAGS.contains(&name) {
+                        out.push('\n');
+                    }
                 }
             } else {
                 tag_buf.push(c);
@@ -420,16 +474,9 @@ pub fn html_to_markdown(html: &str) -> String {
         out.push(c);
     }
 
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
+    decode_html_entities(&out)
         .lines()
-        .map(str::trim_end)
+        .map(|l| l.trim_end().trim_end_matches(" |"))
         .filter(|l| !l.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -496,11 +543,33 @@ fn is_hidden_opening_tag(attrs_lower: &str) -> bool {
     {
         return true;
     }
-    // Bağımsız `hidden` özniteliği (ör. `<div hidden>` veya `<span hidden="">`)
-    attrs_lower
-        .split(|c: char| c.is_whitespace() || c == '=' || c == '/' || c == '>')
-        .any(|tok| tok == "hidden")
+    // Bağımsız `hidden` özniteliği (ör. `<div hidden>`); `type="hidden"` ya da `class="hidden md:block"` sayılmaz.
+    let mut quote = None;
+    let mut name = String::new();
+    let mut in_value = false;
+    for c in attrs_lower.chars().chain([' ']) {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    (quote, in_value) = (None, false);
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() || c == '/' || c == '=' => {
+                if !in_value && name == "hidden" {
+                    return true;
+                }
+                in_value = c == '=' || (in_value && name.is_empty());
+                name.clear();
+            }
+            None => name.push(c),
+        }
+    }
+    false
 }
+
+/// Kapanışı olmayan öğeler; gizli olsalar da arkalarındaki sayfa atlanmaz.
+const VOID_TAGS: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 
 fn strip_hidden_elements(html: &str) -> String {
     let low = html.to_ascii_lowercase();
@@ -527,7 +596,7 @@ fn strip_hidden_elements(html: &str) -> String {
         let tag_name = &trimmed[..tag_name_end];
         let attrs = &trimmed[tag_name_end..];
         if !tag_name.is_empty() && is_hidden_opening_tag(attrs) {
-            if inner.trim_end().ends_with('/') {
+            if inner.trim_end().ends_with('/') || VOID_TAGS.contains(&tag_name) {
                 idx = tag_end;
                 continue;
             }
@@ -1366,5 +1435,32 @@ mod tests {
         });
         assert!(cdp_port_ready(cdp_port), "geçerli CDP /json/version yanıtı kabul edilmeli");
         let _ = cdp_srv.join();
+    }
+
+    #[test]
+    fn hidden_form_fields_and_icons_do_not_cut_the_page() {
+        for tag in [
+            r#"<input type="hidden" name="csrf" value="x">"#,
+            r#"<input type=hidden name=csrf>"#,
+            r#"<img src="a.png" aria-hidden="true">"#,
+            r#"<br hidden>"#,
+            r#"<nav class="hidden md:flex">Menü</nav>"#,
+        ] {
+            let md = html_to_markdown(&format!("<h1>Başlık</h1>{tag}<p>Asıl metin</p>"));
+            assert!(md.contains("Başlık") && md.contains("Asıl metin"), "{tag} -> {md}");
+        }
+        let md = html_to_markdown("<div class=\"a b\" hidden>GİZLİ</div><div id=x hidden=\"\">GİZLİ</div><p>Açık</p>");
+        assert_eq!(md, "Açık");
+    }
+
+    #[test]
+    fn neighbouring_boxes_and_cells_stay_apart() {
+        let md = html_to_markdown("<table><tr><th>Ürün</th><th>Fiyat</th></tr><tr><td>Kalem</td><td>12</td></tr></table><div>bir</div><div>iki</div>");
+        assert_eq!(md, "Ürün | Fiyat\nKalem | 12\nbir\niki");
+    }
+
+    #[test]
+    fn entities_are_decoded_exactly_once() {
+        assert_eq!(html_to_markdown("<p>&amp;lt;b&amp;gt; &#8217;tek&#x2019; &copy &amp; A&B &#0; ğ&nbsp;ş</p>"), "&lt;b&gt; ’tek’ &copy & A&B &#0; ğ ş");
     }
 }

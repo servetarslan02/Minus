@@ -384,28 +384,24 @@ fn is_eligible_browser_page_target(t: &Value) -> bool {
     is_page && has_ws && !is_minus_ui
 }
 
+/// Etkin sekmenin CDP hedefini seçer. Hangi sekme olduğu belli değilse tahmin etmez: yanlış sayfaya tıklanır ya da
+/// yanlış sayfa okunurdu.
 fn select_page_target(tabs: &[Value], preferred_url: Option<&str>) -> Option<Value> {
     let eligible: Vec<&Value> = tabs.iter().filter(|t| is_eligible_browser_page_target(t)).collect();
-    if let Some(pref) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let pref_norm = pref.trim_end_matches('/');
-        if let Some(exact) = eligible.iter().find(|t| {
-            t.get("url")
-                .and_then(|v| v.as_str())
-                .map(|u| u.trim().trim_end_matches('/') == pref_norm)
-                .unwrap_or(false)
-        }) {
-            return Some((*exact).clone());
-        }
-        if let Some(prefix_hit) = eligible.iter().find(|t| {
-            t.get("url")
-                .and_then(|v| v.as_str())
-                .map(|u| u.trim().starts_with(pref_norm) || pref_norm.starts_with(u.trim().trim_end_matches('/')))
-                .unwrap_or(false)
-        }) {
-            return Some((*prefix_hit).clone());
-        }
+    let Some(preferred) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return eligible.first().map(|t| (*t).clone());
+    };
+    let url = |t: &Value| t.get("url").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let plain = |u: &str| u.split('#').next().unwrap_or(u).trim_end_matches('/').to_string();
+    let host = |u: &str| reqwest::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()));
+    let only = |hits: Vec<&&Value>| (hits.len() == 1).then(|| (**hits[0]).clone());
+    if let Some(exact) = eligible.iter().find(|t| url(t) == preferred).or_else(|| eligible.iter().find(|t| plain(&url(t)) == plain(preferred))) {
+        return Some((*exact).clone());
     }
-    eligible.into_iter().next().cloned()
+    // Sayfa kendi adresini değiştirmiş olabilir (yönlendirme, tek sayfalık uygulama).
+    let preferred_host = host(preferred);
+    only(eligible.iter().filter(|t| preferred_host.is_some() && host(&url(t)) == preferred_host).collect())
+        .or_else(|| only(eligible.iter().collect()))
 }
 
 /// Çalışan CDP tarayıcıda aktif `page` sekmesini döner (Minus UI :8765 sekmesini ASLA seçmez!).
@@ -425,7 +421,7 @@ pub async fn cdp_ensure_page_target_for_url(
     {
         return Ok(page);
     }
-    Err("Sağ tarayıcı sekmesi henüz açık değil.".to_string())
+    Err("Sağ tarayıcı sekmesi henüz açık değil ya da etkin sekme ayırt edilemedi; sayfa yükleniyorsa birazdan yeniden dene.".to_string())
 }
 
 pub fn cdp_set_viewport(ws_url: &str, width: u32, height: u32, dpr: f64) -> Result<(), String> {
@@ -735,6 +731,13 @@ mod ws_tests {
         ];
         let picked = select_page_target(&tabs, Some(tab2_url)).unwrap();
         assert_eq!(picked["webSocketDebuggerUrl"], json!("ws://127.0.0.1:9222/t2"));
+        let pick = |tabs: &[Value], url: &str| select_page_target(tabs, Some(url)).map(|t| t["webSocketDebuggerUrl"].as_str().unwrap().rsplit('/').next().unwrap().to_string());
+        assert_eq!(pick(&tabs, &format!("{tab2_url}/sonuc?x=1#b")).as_deref(), Some("t2"), "aynı sitede yer değiştiren sayfa");
+        assert_eq!(pick(&tabs, concat!("ht", "tps://third.invalid/")), None, "etkin sekme yoksa başka sayfada işlem yapılmaz");
+        assert_eq!(pick(&tabs[..2], concat!("ht", "tps://third.invalid/")).as_deref(), Some("t1"), "tek sekme varsa odur");
+        let mut blank = tabs.clone();
+        blank.insert(0, json!({ "type": "page", "url": "", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/bos" }));
+        assert_eq!(pick(&blank, &format!("{tab2_url}#bolum")).as_deref(), Some("t2"), "adresi boş sekme etkin sekme sayılmaz");
 
         // [::1]:8765 Minus UI sekmesi de dışlanmalı, /browser-home izinli olmalı
         let v6_ui = json!({ "type": "page", "url": "http://[::1]:8765/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/v6" });
