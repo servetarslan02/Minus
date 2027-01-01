@@ -1,14 +1,17 @@
 import React, { Suspense, lazy, useMemo, useState } from "react";
-import { AppWindow, Code2, Eye, FileDiff, ListTree, PanelRight, Shapes, TextWrap } from "lucide-react";
+import { AppWindow, ChartColumn, Code2, Columns2, Eye, FileDiff, FileDown, Images, ListTree, PanelRight, Shapes, Table2, TextWrap, Workflow } from "lucide-react";
 import CodeView from "../chat/CodeView.jsx";
 import { CsvBlock } from "../DataTableCard.jsx";
 import { PanelButton } from "../SidePanel.jsx";
 import { CompareView, Gallery, Picture } from "./ImageView.jsx";
-import MediaCard, { CopyButton, MediaState } from "./MediaCard.jsx";
+import MediaCard, { ActButton, CopyButton, Fold, FoldRow, MediaState } from "./MediaCard.jsx";
 import WebFrame from "./WebFrame.jsx";
 import { svgImage } from "../../utils/safeHtml.js";
+import { saveAs } from "../../utils/clipboard.js";
 import { detectPrismLang } from "../../utils/codeTheme.js";
+import { parseChart } from "../../utils/chart.js";
 import { readDiff, readImageList } from "../../utils/codeBlocks.js";
+import { basenameOf } from "../../utils/media.js";
 
 const MermaidBlock = lazy(() => import("../MermaidBlock.jsx"));
 const ChartBlock = lazy(() => import("./ChartBlock.jsx"));
@@ -40,6 +43,8 @@ function Code({ text, lang, theme, extra, children, icon }) {
   );
 }
 
+const SaveText = ({ text, type, name }) => <ActButton icon={FileDown} label="Dosya olarak indir" done="İndirildi" fail="İndirilemedi" run={() => saveAs(new Blob([text], { type: `${type};charset=utf-8` }), name)} />;
+
 function Diff({ text, theme }) {
   const rows = useMemo(() => readDiff(text), [text]);
   const lang = rows.file ? detectPrismLang(rows.file) : "plain";
@@ -68,6 +73,7 @@ function Html({ text, lang, theme, onPreview }) {
       extra={
         <>
           <button type="button" className="ui-btn glass-btn" data-size="xs" aria-pressed={live} onClick={() => setLive((v) => !v)}>{live ? <Code2 className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}{live ? "Kod" : "Çalıştır"}</button>
+          <SaveText text={text} type="text/html" name="sayfa.html" />
           {onPreview && <PanelButton icon={PanelRight} label="Yan panelde aç" iconClassName="!w-3.5 !h-3.5" onClick={() => onPreview({ lang: "html", code: text })} />}
         </>
       }
@@ -91,6 +97,7 @@ function Svg({ text, theme, onPreview }) {
       extra={
         <>
           {image && !bad && <PanelButton icon={code ? Eye : Code2} label={code ? "Çizimi göster" : "Kodu göster"} iconClassName="!w-3.5 !h-3.5" onClick={() => setCode((v) => !v)} />}
+          <SaveText text={text} type="image/svg+xml" name="cizim.svg" />
           {onPreview && <PanelButton icon={PanelRight} label="Yan panelde aç" iconClassName="!w-3.5 !h-3.5" onClick={() => onPreview({ lang: "svg", code: text })} />}
         </>
       }
@@ -126,10 +133,7 @@ function Csv({ text, lang, theme }) {
 
 const DRAWN = { mermaid: "Diyagram", chart: "Grafik", svg: "Çizim", csv: "Tablo", tsv: "Tablo" };
 
-/**
- * ``` ile yazılan her blok. `open`: blok henüz yazılıyor; çizilen türler bitmeden çizilmez, yazılan metin akar.
- */
-const CodeCard = React.memo(function CodeCard({ text, lang, theme, onPreview, open = false }) {
+function CodeBody({ text, lang, theme, onPreview, open = false }) {
   if (open && DRAWN[lang]) {
     return (
       <div className="media-block">
@@ -145,7 +149,7 @@ const CodeCard = React.memo(function CodeCard({ text, lang, theme, onPreview, op
   if (lang === "math") return <Suspense fallback={<div className="math-wait" data-block>{text}</div>}><MathView tex={text} block /></Suspense>;
   if (lang === "compare" || lang === "gallery") {
     const items = readImageList(text);
-    if (items.length >= 2) return <div className="media-block">{lang === "compare" && items.length === 2 ? <CompareView items={items} /> : <Gallery items={items} />}</div>;
+    if (items.length >= 2) return <>{lang === "compare" && items.length === 2 ? <CompareView items={items} /> : <Gallery items={items} />}</>;
   }
   const body =
     lang === "csv" || lang === "tsv" ? <Csv text={text} lang={lang} theme={theme} />
@@ -155,6 +159,31 @@ const CodeCard = React.memo(function CodeCard({ text, lang, theme, onPreview, op
             : lang === "json" && !open ? <Json text={text} theme={theme} />
               : <Code text={text} lang={lang} theme={theme} />;
   return <div className="media-block">{body}</div>;
+}
+
+const ROWS = { mermaid: ["Diyagram", Workflow], chart: ["Grafik", ChartColumn], svg: ["Çizim", Shapes], csv: ["Tablo", Table2], tsv: ["Tablo", Table2], html: ["Web sayfası", AppWindow], htm: ["Web sayfası", AppWindow], diff: ["Değişiklik", FileDiff], patch: ["Değişiklik", FileDiff], compare: ["Karşılaştırma", Columns2], gallery: ["Galeri", Images] };
+
+/** Kapalı blok: grafiğin başlığı, değişen dosyanın adı ya da kodun dili ile satır sayısı. */
+function CodeRow({ text, lang }) {
+  const lines = text.split("\n").length;
+  const [verb, icon] = ROWS[lang] || ["Kod", Code2];
+  const images = lang === "compare" || lang === "gallery" ? readImageList(text) : [];
+  if (images.length > 1) return <FoldRow icon={icon} verb={verb} name={images.slice(0, 3).map((it) => it.alt || basenameOf(it.path)).join(", ")} meta={`${images.length} resim`} />;
+  if (lang === "diff" || lang === "patch") {
+    const d = readDiff(text);
+    return <FoldRow icon={icon} verb={verb} name={d.file.split(/[\\/]/).pop()} meta={<><span className="text-[var(--diff-add-text)]">+{d.added}</span> <span className="text-[var(--diff-del-text)]">−{d.removed}</span></>} />;
+  }
+  const name = lang === "chart" ? parseChart(text).title : lang === "html" || lang === "htm" ? /<title[^>]*>([^<]+)/i.exec(text)?.[1].trim() : ROWS[lang] ? "" : NAMES[lang] || lang || "Metin";
+  return <FoldRow icon={icon} verb={verb} name={name || ""} meta={["chart", "mermaid", "svg"].includes(lang) ? "" : `${lines.toLocaleString("tr-TR")} satır`} />;
+}
+
+/**
+ * ``` ile yazılan her blok. `open`: blok henüz yazılıyor; çizilen türler bitmeden çizilmez, yazılan metin akar.
+ */
+const CodeCard = React.memo(function CodeCard(props) {
+  const { text, lang, open } = props;
+  if (lang === "math") return <CodeBody {...props} />;
+  return <Fold what={open ? "" : `${lang}\n${text}`} row={<CodeRow text={text} lang={lang} />}><CodeBody {...props} /></Fold>;
 });
 
 export default CodeCard;

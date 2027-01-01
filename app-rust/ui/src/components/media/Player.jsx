@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AudioLines, Clapperboard, Maximize2, Minimize2, Pause, PictureInPicture2, Play, Volume2, VolumeX } from "lucide-react";
 import { PanelButton, PanelMenu } from "../SidePanel.jsx";
-import { fetchLocal, useFile, useNear } from "./files.js";
-import MediaCard, { FileMenu, MediaError, MediaState } from "./MediaCard.jsx";
+import { fetchLocal, keepPlace, placeOf, useFile, useNear } from "./files.js";
+import MediaCard, { ActButton, CardName, FileMenu, MediaError, MediaState, Noted } from "./MediaCard.jsx";
 import { basenameOf, formatBytes, formatTime, wavePeaks } from "../../utils/media.js";
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
@@ -18,8 +18,8 @@ const savedVolume = () => {
 };
 
 /** `<audio>` ve `<video>` için ortak denetim: durum, çalma, ilerletme, ses, hız. */
-function usePlayer(ref) {
-  const [s, setS] = useState({ on: false, time: 0, length: 0, loaded: 0, waiting: false, volume: 1, muted: false, speed: 1, error: "", w: 0, h: 0 });
+function usePlayer(ref, key) {
+  const [s, setS] = useState({ on: false, time: placeOf(key) || 0, length: 0, loaded: 0, waiting: false, volume: 1, muted: false, speed: 1, error: "", w: 0, h: 0 });
   const patch = (p) => setS((prev) => ({ ...prev, ...p }));
   const frame = useRef(0);
   const tick = () => {
@@ -28,14 +28,23 @@ function usePlayer(ref) {
     patch({ time: el.currentTime });
     frame.current = el.paused ? 0 : requestAnimationFrame(tick);
   };
-  useEffect(() => {
-    const at = frame;
-    return () => cancelAnimationFrame(at.current);
-  }, []);
+  const stop = useEffectEvent((el) => {
+    cancelAnimationFrame(frame.current);
+    if (!el) return;
+    if (el.currentTime > 1 && !el.ended) keepPlace(key, el.currentTime);
+    el.pause(); // kapatılan kayıt arkada çalmayı sürdürmez
+    if (playing === el) playing = null;
+  });
+  useLayoutEffect(() => {
+    const at = ref;
+    return () => stop(at.current);
+  }, [ref]);
   const length = (el) => (Number.isFinite(el.duration) ? el.duration : 0);
   const events = {
     onLoadedMetadata: (e) => {
       e.target.volume = savedVolume();
+      // Video kaldığı yeri adresindeki `#t=` ile alır.
+      if (e.target.tagName === "AUDIO" && placeOf(key)) e.target.currentTime = placeOf(key);
       patch({ length: length(e.target), w: e.target.videoWidth || 0, h: e.target.videoHeight || 0, volume: e.target.volume, error: "" });
     },
     onDurationChange: (e) => patch({ length: length(e.target) }),
@@ -47,7 +56,10 @@ function usePlayer(ref) {
       frame.current = requestAnimationFrame(tick);
     },
     onPause: () => patch({ on: false }),
-    onEnded: () => patch({ on: false }),
+    onEnded: () => {
+      keepPlace(key, 0);
+      patch({ on: false });
+    },
     onSeeked: (e) => patch({ time: e.target.currentTime }),
     onWaiting: () => patch({ waiting: true }),
     onPlaying: () => patch({ waiting: false }),
@@ -169,22 +181,22 @@ export function AudioView({ path, alt = "", full = false }) {
   const file = useFile(path, "audio");
   const el = useRef(null);
   const { ref, near } = useNear("300px");
-  const { s, events, act, onKeyDown } = usePlayer(el);
+  const { s, events, act, onKeyDown } = usePlayer(el, path);
   const peaks = useWave(file.src, file.info, s.length, near);
   const name = alt || basenameOf(path);
   const done = s.length ? s.time / s.length : 0;
   const error = file.error || s.error;
   return (
     <div ref={ref} className="media-block">
-      <section className="media-card media-audio" data-full={full || undefined} aria-label={name} data-testid="inline-audio-card" onKeyDown={onKeyDown}>
+      <Noted>{(note) => <section className="media-card media-audio" data-full={full || undefined} aria-label={name} data-testid="inline-audio-card" onKeyDown={onKeyDown}>
         <button type="button" className="media-play" aria-label={s.on ? "Duraklat" : "Çal"} title={s.on ? "Duraklat" : "Çal"} onClick={act.toggle} disabled={!!error || !file.info}>
           {s.on ? <Pause className="w-4 h-4" fill="currentColor" /> : <Play className="w-4 h-4 translate-x-px" fill="currentColor" />}
         </button>
         <div className="media-audio-body">
           <div className="media-audio-line">
-            <AudioLines className="media-icon w-3.5 h-3.5" aria-hidden="true" />
-            <span className="media-name" title={path}>{name}</span>
-            <span className="media-meta">{error ? "" : s.length ? `${formatTime(s.time)} / ${formatTime(s.length)}` : ""}</span>
+            <CardName icon={AudioLines} name={name} title={path} fixed={full} />
+            {note && <span className="media-warn" role="alert">{note}</span>}
+            <span className="media-meta">{error || note ? "" : s.length ? `${formatTime(s.time)} / ${formatTime(s.length)}` : ""}</span>
           </div>
           {error ? (
             <p className="media-audio-error" role="alert">{file.info?.size === 0 ? "Dosya boş." : error}</p>
@@ -204,7 +216,7 @@ export function AudioView({ path, alt = "", full = false }) {
           <FileMenu path={path} kind="audio" file={file} name={basenameOf(path)} full={full} extra={[...speedItems(s, act), null]} />
         </span>
         {file.src && <audio ref={el} src={file.src} preload="metadata" {...events} />}
-      </section>
+      </section>}</Noted>
     </div>
   );
 }
@@ -214,7 +226,7 @@ export function VideoView({ path, alt = "", full = false }) {
   const el = useRef(null);
   const frame = useRef(null);
   const { ref, near } = useNear("600px");
-  const { s, events, act, onKeyDown } = usePlayer(el);
+  const { s, events, act, onKeyDown } = usePlayer(el, path);
   const [big, setBig] = useState(false);
   const [idle, setIdle] = useState(false);
   const rest = useRef(0);
@@ -233,7 +245,7 @@ export function VideoView({ path, alt = "", full = false }) {
     clearTimeout(rest.current);
     rest.current = setTimeout(() => setIdle(true), 2200);
   };
-  const toggleBig = () => (big ? document.exitFullscreen() : frame.current.requestFullscreen())?.catch?.(() => {});
+  const toggleBig = async () => void (await (big ? document.exitFullscreen() : frame.current.requestFullscreen()));
   // Uzaklaşan video belleği bırakır, dönünce kaldığı yerden sürer. Baştaki kare siyah olabilir; önizleme onda bir saniyeden alınır.
   const shown = near || s.on || full;
   const src = useMemo(() => (shown && file.src ? `${file.src}#t=${Math.max(0.1, s.time).toFixed(1)}` : ""), [shown, file.src]);
@@ -252,10 +264,10 @@ export function VideoView({ path, alt = "", full = false }) {
         actions={<FileMenu path={path} kind="video" file={file} name={basenameOf(path)} full={full} />}
       >
         {error ? (
-          <MediaError error={file.info?.size === 0 ? "Dosya boş." : error} retry={file.error ? file.retry : undefined} style={{ height: 180 }} />
+          <MediaError file={file} error={file.info?.size === 0 ? "Dosya boş." : error} retry={file.error ? file.retry : undefined} style={{ height: 180 }} />
         ) : (
           <div ref={frame} className="media-screen" style={box} data-idle={(idle && s.on) || undefined} onPointerMove={wake} onPointerLeave={() => setIdle(true)} onKeyDown={onKeyDown}>
-            {src ? <video ref={el} src={src} preload="metadata" playsInline onClick={act.toggle} onDoubleClick={toggleBig} {...events} /> : <MediaState busy title="Video hazırlanıyor" />}
+            {src ? <video ref={el} src={src} preload="metadata" playsInline onClick={act.toggle} onDoubleClick={() => toggleBig().catch(() => {})} {...events} /> : <MediaState busy title="Video hazırlanıyor" />}
             {!s.on && s.length > 0 && (
               <button type="button" className="media-play media-play-big" aria-label="Çal" onClick={act.toggle}>
                 <Play className="w-6 h-6 translate-x-px" fill="currentColor" />
@@ -273,8 +285,8 @@ export function VideoView({ path, alt = "", full = false }) {
                 <span className="media-time">{formatTime(s.time)} / {formatTime(s.length)}</span>
                 <span className="ml-auto flex">
                   <PanelMenu label="Hız" icon={speedIcon(s.speed)} items={speedItems(s, act)} />
-                  {globalThis.document?.pictureInPictureEnabled && <PanelButton icon={PictureInPicture2} label="Küçük pencerede izle" onClick={() => el.current.requestPictureInPicture().catch(() => {})} />}
-                  <PanelButton icon={big ? Minimize2 : Maximize2} label={big ? "Tam ekrandan çık" : "Tam ekran"} onClick={toggleBig} />
+                  {globalThis.document?.pictureInPictureEnabled && <ActButton icon={PictureInPicture2} small={false} label="Küçük pencerede izle" fail="Küçük pencere açılamadı" run={() => el.current.requestPictureInPicture()} />}
+                  <ActButton icon={big ? Minimize2 : Maximize2} small={false} label={big ? "Tam ekrandan çık" : "Tam ekran"} done={big ? "Tam ekrandan çık" : "Tam ekran"} fail="Tam ekran açılamadı" run={toggleBig} />
                 </span>
               </div>
             </div>

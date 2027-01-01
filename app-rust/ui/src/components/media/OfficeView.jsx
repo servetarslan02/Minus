@@ -3,7 +3,7 @@ import { FileSpreadsheet, FileText, Presentation } from "lucide-react";
 import { Tabs } from "radix-ui";
 import { DataGrid } from "../DataTableCard.jsx";
 import { fetchLocal, useFile, useNear } from "./files.js";
-import MediaCard, { FileMenu, MediaError, MediaState } from "./MediaCard.jsx";
+import MediaCard, { BigButton, FileMenu, MediaError, MediaState, OutsideButton, useBig } from "./MediaCard.jsx";
 import { basenameOf, detectMediaKind, formatBytes } from "../../utils/media.js";
 import { readSlides, readWorkbook } from "../../utils/office.js";
 import { plainBulletCss, plainSymbolsIn } from "../../utils/wordSymbols.js";
@@ -12,7 +12,7 @@ const MAX_BYTES = 40 * 1024 * 1024;
 const ICONS = { docx: FileText, xlsx: FileSpreadsheet, xlsm: FileSpreadsheet, pptx: Presentation };
 
 /** Word belgesini sayfa düzeniyle çizer. Bağlantılar çalışmaz, gömülü web içeriği alınmaz. */
-function Word({ data, full }) {
+function Word({ data, full, file }) {
   const box = useRef(null);
   const [state, setState] = useState("busy");
   useEffect(() => {
@@ -50,7 +50,7 @@ function Word({ data, full }) {
       fit?.disconnect();
     };
   }, [data]);
-  if (state === "bad") return <MediaError error="Word belgesi okunamadı: dosya bozuk olabilir." style={{ height: 180 }} />;
+  if (state === "bad") return <MediaError file={file} error="Word belgesi okunamadı: dosya bozuk olabilir." style={{ height: 180 }} />;
   return (
     <>
       {state === "busy" && <MediaState busy title="Belge açılıyor" style={{ height: 200 }} />}
@@ -113,16 +113,18 @@ export default function OfficeView({ path, alt = "", full = false }) {
     })().catch((e) => e.name !== "AbortError" && setS({ error: /zip|central|corrupt/i.test(e.message) ? "Dosya bozuk ya da yarım yazılmış." : e.message }));
     return () => stop.abort();
   }, [near, src, info, ext]);
+  const view = useBig();
+  const tall = full || view.big;
   const name = alt || basenameOf(path);
   const error = file.error || (info?.size === 0 ? "Dosya boş." : s.error);
   const meta = s.slides ? `${s.slides.length} slayt, yalnız metin` : info ? formatBytes(info.size) : "";
   return (
     <div ref={ref} className="media-block" data-full={full || undefined}>
-      <MediaCard icon={ICONS[ext]} name={name} meta={meta} full={full} testId="office-card" actions={<FileMenu path={path} kind="office" file={file} name={basenameOf(path)} full={full} />}>
-        {error ? <MediaError error={error} retry={file.error ? file.retry : undefined} style={{ height: 180 }} />
-          : s.word ? <Word data={s.word} full={full} />
-            : s.book ? <Sheets book={s.book} full={full} />
-              : s.slides ? <Slides slides={s.slides} full={full} />
+      <MediaCard icon={ICONS[ext]} name={name} meta={meta} full={full} view={view} testId="office-card" actions={<>{info && <OutsideButton path={info.path} />}{!full && !error && <BigButton view={view} />}<FileMenu path={path} kind="office" file={file} name={basenameOf(path)} full={full} outside={false} /></>}>
+        {error ? <MediaError file={file} error={error} retry={file.error ? file.retry : undefined} style={{ height: 180 }} />
+          : s.word ? <Word data={s.word} full={tall} file={file} />
+            : s.book ? <Sheets book={s.book} full={tall} />
+              : s.slides ? <Slides slides={s.slides} full={tall} />
                 : <MediaState busy title="Dosya açılıyor" style={{ height: 200 }} />}
       </MediaCard>
     </div>

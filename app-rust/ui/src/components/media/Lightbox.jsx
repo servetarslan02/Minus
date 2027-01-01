@@ -2,8 +2,8 @@ import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } f
 import { ChevronLeft, ChevronRight, FolderOpen, Minus, Plus, X } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { PanelButton } from "../SidePanel.jsx";
-import { revealFile } from "./files.js";
-import { CopyButton } from "./MediaCard.jsx";
+import { onThisPc, revealFile } from "./files.js";
+import { ActButton, CopyButton } from "./MediaCard.jsx";
 import { copyImage } from "../../utils/clipboard.js";
 import { keepInside, zoomAt } from "../../utils/media.js";
 
@@ -102,7 +102,7 @@ export default function Lightbox({ from, onClose }) {
               <PanelButton icon={Minus} label="Uzaklaştır (−)" disabled={view.scale <= 1} onClick={() => zoom(1 / 1.5)} />
               <PanelButton icon={Plus} label="Yakınlaştır (+)" onClick={() => zoom(1.5)} />
               {!/^https?:/i.test(shot.src) && <CopyButton key={at} label="Resmi kopyala" copy={() => copyImage(shot.src)} />}
-              {shot.path && <PanelButton icon={FolderOpen} label="Klasörde göster" onClick={() => revealFile(shot.path).catch(() => {})} />}
+              {shot.path && onThisPc() && <ActButton icon={FolderOpen} small={false} label="Klasörde göster" done="Açıldı" fail="Klasör açılamadı" run={() => revealFile(shot.path)} />}
               <Dialog.Close asChild>
                 <PanelButton icon={X} label="Kapat (Esc)" />
               </Dialog.Close>

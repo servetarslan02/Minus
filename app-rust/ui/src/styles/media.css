@@ -70,6 +70,55 @@
 .media-head:not(:last-child) {
   border-bottom: 1px solid var(--border-subtle);
 }
+/* Kapanan gösterim: kapalı hâli komut satırıdır (activity-row). */
+.media-fold-box[data-closed] {
+  margin: 0.25rem 0;
+}
+.media-title {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+button.media-title {
+  height: 28px;
+  margin-left: -6px;
+  padding-left: 6px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+button.media-title:hover {
+  background: var(--bg-hover);
+}
+button.media-title:focus-visible {
+  outline-offset: -2px;
+}
+.media-warn {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--danger-text);
+}
+.media-card[data-bare] {
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.media-card[data-bare] > .media-head {
+  height: 32px;
+  padding: 0 0 2px 2px;
+  border-bottom: 0;
+}
+.media-expanded[data-bare],
+.media-expanded .media-gallery {
+  margin: 0;
+}
 .media-icon {
   flex-shrink: 0;
   color: var(--text-muted);
@@ -150,9 +199,19 @@
   inset: 12px;
   display: flex;
   width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  overscroll-behavior: contain;
   flex-direction: column;
   border-color: var(--border-strong);
   box-shadow: var(--shadow-popover);
+}
+.media-expanded::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+.media-expanded .media-compare {
+  margin: auto;
 }
 @container (max-width: 460px) {
   .media-wide {
@@ -268,6 +327,9 @@
 .media-missing-why {
   font-size: 12px;
   line-height: 17px;
+}
+.media-card .media-gallery {
+  margin: 0;
 }
 .media-gallery {
   display: grid;
@@ -495,8 +557,8 @@
   align-items: center;
   gap: 7px;
 }
-.media-audio-line .media-meta {
-  margin-left: auto;
+.media-audio-line .media-title {
+  height: 22px;
 }
 .media-audio-error {
   font-size: 12px;
@@ -725,7 +787,8 @@
 .media-card[data-full] .doc-scroll,
 .media-card[data-full] .table-scroll,
 .media-card[data-full] .json-tree,
-.media-card[data-full] .slide-list {
+.media-card[data-full] .slide-list,
+.media-expanded :is(.pdf-scroll, .doc-scroll, .table-scroll, .json-tree, .slide-list) {
   flex: 1;
   min-height: 0;
 }
@@ -1238,14 +1301,11 @@
   background: var(--bg-canvas);
   color: var(--text-primary);
 }
-.viewer-page .media-figure {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  margin: 16px;
+.viewer-page .media-picture {
+  margin: auto;
+}
+.viewer-page .media-card[data-bare] > .media-head {
+  padding: 0 8px 0 14px;
 }
 @media (prefers-reduced-motion: reduce) {
   .media-spin,

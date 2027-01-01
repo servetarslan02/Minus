@@ -13,6 +13,10 @@ const KINDS = {
 };
 const KIND_OF = new Map(Object.entries(KINDS).flatMap(([kind, exts]) => exts.split(" ").map((ext) => [ext, kind])));
 
+// Sunucudaki `opens_outside` listesiyle aynıdır: betik ya da makro çalıştırabilen türler (html, svg, xlsm, js, bat…) yoktur.
+const OUTSIDE = new Set("png apng jpg jpeg webp avif gif bmp ico glb gltf fbx obj stl ply 3mf wav mp3 ogg oga opus m4a aac flac weba mp4 m4v mov webm mkv ogv pdf csv tsv docx xlsx pptx txt log md".split(" "));
+export const opensOutside = (path) => OUTSIDE.has(detectMediaKind(path).ext);
+
 export function decodePath(raw) {
   const s = String(raw || "").trim();
   try {

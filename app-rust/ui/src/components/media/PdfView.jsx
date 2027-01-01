@@ -1,8 +1,8 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, FileText, Minus, MoveHorizontal, Plus } from "lucide-react";
 import { PanelButton } from "../SidePanel.jsx";
-import { useFile, useNear } from "./files.js";
-import MediaCard, { FileMenu, MediaError, MediaState } from "./MediaCard.jsx";
+import { keepPlace, placeOf, useFile, useNear } from "./files.js";
+import MediaCard, { BigButton, FileMenu, MediaError, MediaState, useBig } from "./MediaCard.jsx";
 import { getAuthHeaders } from "../../api.js";
 import { basenameOf } from "../../utils/media.js";
 
@@ -98,6 +98,8 @@ export default function PdfView({ path, alt = "", full = false }) {
   const [zoom, setZoom] = useState(1);
   const [room, setRoom] = useState(0);
   const scroll = useRef(null);
+  const view = useBig();
+  const tall = full || view.big;
   const name = alt || basenameOf(path);
   const count = pdf?.doc.numPages || 0;
 
@@ -131,11 +133,22 @@ export default function PdfView({ path, alt = "", full = false }) {
     return () => ro.disconnect();
   }, [pdf]);
 
+  // Kapatılıp açılan belge kaldığı sayfadan sürer.
+  const resume = useEffectEvent(() => placeOf(path) > 1 && go(placeOf(path)));
+  const ready = room > 0 && pdf;
+  useEffect(() => {
+    if (ready) resume();
+  }, [ready]);
+  const seen = (n) => {
+    setPage(n);
+    keepPlace(path, n);
+  };
+
   const go = (n) => {
     const to = Math.min(count, Math.max(1, Math.round(n) || 1));
     const el = scroll.current?.querySelector(`[data-page="${to}"]`);
     if (el) scroll.current.scrollTop = el.offsetTop - 12;
-    setPage(to);
+    seen(to);
   };
   const scale = (next) => {
     const el = scroll.current;
@@ -155,7 +168,7 @@ export default function PdfView({ path, alt = "", full = false }) {
   };
   const width = Math.round(Math.min(room - 24, 980) * zoom);
   const problem = file.error || (file.info?.size === 0 ? "Dosya boş." : error);
-  const height = full ? undefined : 560;
+  const height = tall ? undefined : 560;
 
   return (
     <div ref={ref} className="media-block" data-full={full || undefined}>
@@ -163,6 +176,7 @@ export default function PdfView({ path, alt = "", full = false }) {
         icon={FileText}
         name={name}
         full={full}
+        view={view}
         testId="inline-pdf-card"
         actions={
           <>
@@ -186,20 +200,21 @@ export default function PdfView({ path, alt = "", full = false }) {
                 <span>/ {count}</span>
                 <PanelButton icon={ChevronDown} label="Sonraki sayfa" disabled={page >= count} onClick={() => go(page + 1)} />
                 <span className="media-sep media-wide" />
-                <PanelButton icon={Minus} label="Küçült" className="media-wide" disabled={zoom <= 0.5} onClick={() => scale(zoom / 1.25)} />
+                <PanelButton icon={Minus} label="Uzaklaştır" className="media-wide" disabled={zoom <= 0.5} onClick={() => scale(zoom / 1.25)} />
                 <PanelButton icon={MoveHorizontal} label="Genişliğe sığdır" className="media-wide" disabled={zoom === 1} onClick={() => scale(1)} />
-                <PanelButton icon={Plus} label="Büyüt" className="media-wide" disabled={zoom >= 4} onClick={() => scale(zoom * 1.25)} />
+                <PanelButton icon={Plus} label="Yakınlaştır" className="media-wide" disabled={zoom >= 4} onClick={() => scale(zoom * 1.25)} />
               </span>
             )}
+            {!full && !problem && <BigButton view={view} />}
             <FileMenu path={path} kind="pdf" file={file} name={basenameOf(path)} full={full} />
           </>
         }
       >
         {problem ? (
-          <MediaError error={problem} retry={file.error ? file.retry : undefined} style={{ height: 180 }} />
+          <MediaError file={file} error={problem} retry={file.error ? file.retry : undefined} style={{ height: 180 }} />
         ) : pdf ? (
           <div ref={scroll} className="pdf-scroll" style={{ height }} tabIndex={0} role="document" aria-label={`${name}, ${count} sayfa`} onKeyDown={onKeyDown}>
-            {room > 0 && Array.from({ length: count }, (_, i) => <Page key={i} lib={pdf.lib} doc={pdf.doc} no={i + 1} width={width} ratio={pdf.ratio} root={scroll} onSeen={setPage} />)}
+            {room > 0 && Array.from({ length: count }, (_, i) => <Page key={i} lib={pdf.lib} doc={pdf.doc} no={i + 1} width={width} ratio={pdf.ratio} root={scroll} onSeen={seen} />)}
           </div>
         ) : (
           <MediaState busy title="PDF açılıyor" style={{ height }} />

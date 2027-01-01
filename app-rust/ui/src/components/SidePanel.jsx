@@ -12,14 +12,18 @@ export const PanelButton = React.forwardRef(function PanelButton({ icon: Icon, l
   );
 });
 
+/** Menünün çizileceği öğe. Ekranı kaplayan bir kart en üst katmandadır; menüsü de onun içinde açılmalıdır. */
+export const MenuHome = React.createContext(null);
+
 /** Düğmeye bağlı menü. `items`: `{ id, label, icon?, hint?, checked?, danger?, disabled?, onSelect }`; `null` ayraçtır. */
 export function PanelMenu({ label = "Seçenekler", icon = MoreHorizontal, active = false, side = "bottom", align = "end", testId, items }) {
+  const home = React.useContext(MenuHome);
   return (
     <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild>
         <PanelButton icon={icon} label={label} active={active} data-testid={testId} />
       </DropdownMenu.Trigger>
-      <DropdownMenu.Portal>
+      <DropdownMenu.Portal container={home?.current || undefined}>
         <DropdownMenu.Content side={side} align={align} sideOffset={4} collisionPadding={8} className="panel-menu">
           {items.map((it, i) => {
             if (!it) return <DropdownMenu.Separator key={`ayraç${i}`} className="panel-menu-line" />;

@@ -1,16 +1,16 @@
 import React, { useRef, useState } from "react";
-import { Globe, ImageOff, Maximize2 } from "lucide-react";
-import { PanelButton } from "../SidePanel.jsx";
-import { useFile } from "./files.js";
+import { Columns2, Copy, FolderOpen, Globe, Image, ImageOff, Images, Maximize2, MoreHorizontal } from "lucide-react";
+import { PanelButton, PanelMenu } from "../SidePanel.jsx";
+import { onThisPc, revealFile, useFile } from "./files.js";
 import Lightbox from "./Lightbox.jsx";
-import { CopyButton, FileMenu, MediaError } from "./MediaCard.jsx";
-import { copyImage } from "../../utils/clipboard.js";
+import MediaCard, { BigButton, CopyButton, FileMenu, MediaError, useBig, useTell } from "./MediaCard.jsx";
+import { copyImage, copyText } from "../../utils/clipboard.js";
 import { basenameOf } from "../../utils/media.js";
 
 const MAX_HEIGHT = 440;
 
-/** Resmin kendisi. Ölçüsü baştan bilindiği için yüklenirken yer ayrılır, tıklayınca büyür. */
-export function Picture({ src, name, path = "", width, height, caption = "", tile = false, menu, onError, note }) {
+/** Resmin kendisi. Ölçüsü baştan bilindiği için yüklenirken yer ayrılır, tıklayınca büyür. `card`: adı ve düğmeleri üstünde duran kapanabilir kart; değilse düğmeler üzerine gelince çıkar. */
+export function Picture({ src, name, path = "", width, height, caption = "", tile = false, card = false, full = false, menu, onError }) {
   const ref = useRef(null);
   const [zoom, setZoom] = useState(false);
   const [size, setSize] = useState(null);
@@ -18,8 +18,14 @@ export function Picture({ src, name, path = "", width, height, caption = "", til
   const w = width || size?.w;
   const h = height || size?.h;
   const box = tile ? undefined : w && h ? { width: Math.round(Math.min(w, (MAX_HEIGHT * w) / h)), aspectRatio: `${w} / ${h}` } : { maxHeight: MAX_HEIGHT, minHeight: 48 };
-  return (
-    <figure className="media-figure" data-tile={tile || undefined}>
+  const acts = (
+    <>
+      {!/^https?:/i.test(src) && <CopyButton label="Resmi kopyala" copy={() => copyImage(src)} />}
+      <PanelButton icon={Maximize2} label="Büyüt" iconClassName="!w-3.5 !h-3.5" onClick={() => setZoom(true)} />
+      {menu}
+    </>
+  );
+  const body = (
       <div className="media-picture" style={box} data-ready={ready || undefined}>
         <button ref={ref} type="button" className="media-zoom" aria-label={`${name}: büyüt`} onClick={() => setZoom(true)} data-shot={src} data-shot-name={name} data-shot-path={path}>
           <img
@@ -36,15 +42,23 @@ export function Picture({ src, name, path = "", width, height, caption = "", til
             onError={onError}
           />
         </button>
-        <span className="media-over">
-          {note}
-          {!/^https?:/i.test(src) && <CopyButton label="Resmi kopyala" copy={() => copyImage(src)} />}
-          <PanelButton icon={Maximize2} label="Büyüt" iconClassName="!w-3.5 !h-3.5" onClick={() => setZoom(true)} />
-          {menu}
-        </span>
+        {!card && <span className="media-over">{acts}</span>}
       </div>
+  );
+  const big = zoom && <Lightbox from={ref.current} onClose={() => setZoom(false)} />;
+  if (card) {
+    return (
+      <div className="media-block" data-full={full || undefined} style={full || !w ? undefined : { width: `min(100%, ${Math.max(320, box.width || 0)}px)` }}>
+        <MediaCard bare icon={Image} name={name} title={path || name} full={full} testId="image-card" meta={w && h ? <span className="media-wide">{w} × {h}</span> : ""} actions={acts}>{body}</MediaCard>
+        {big}
+      </div>
+    );
+  }
+  return (
+    <figure className="media-figure" data-tile={tile || undefined}>
+      {body}
       {caption && <figcaption title={caption}>{caption}</figcaption>}
-      {zoom && <Lightbox from={ref.current} onClose={() => setZoom(false)} />}
+      {big}
     </figure>
   );
 }
@@ -81,10 +95,29 @@ export default function ImageView({ path, alt = "", tile = false, full = false }
       path={file.info.path}
       width={file.info.width}
       height={file.info.height}
-      caption={alt && alt !== own ? alt : ""}
+      caption={tile && alt && alt !== own ? alt : ""}
       tile={tile}
+      card={!tile}
+      full={full}
       onError={() => setBad(true)}
       menu={<FileMenu path={path} kind="image" file={file} name={own} full={full} />}
+    />
+  );
+}
+
+const winPath = (p) => p.replaceAll("/", "\\");
+
+/** Birkaç resmin ortak işlemleri. */
+function GroupMenu({ items, names }) {
+  const tell = useTell();
+  return (
+    <PanelMenu
+      label="Dosya işlemleri"
+      icon={MoreHorizontal}
+      items={[
+        ...(onThisPc() ? items.slice(0, 6).map((it, i) => ({ id: `yer${i}`, label: `${names?.[i] || it.alt || basenameOf(it.path)}: klasörde göster`, icon: FolderOpen, onSelect: () => revealFile(it.real || it.path).catch((e) => tell(e.message)) })) : []),
+        { id: "yollar", label: "Yolları kopyala", icon: Copy, onSelect: async () => (await copyText(items.map((it) => winPath(it.real || it.path)).join("\n"))) || tell("Yollar kopyalanamadı.") },
+      ]}
     />
   );
 }
@@ -94,15 +127,19 @@ export function Gallery({ items }) {
   const [all, setAll] = useState(false);
   const shown = all || items.length <= 9 ? items : items.slice(0, 9);
   return (
-    <div className="media-gallery" data-count={Math.min(items.length, 5)} role="group" aria-label={`${items.length} resim`}>
-      {shown.map((it, i) => (
-        <ImageView key={`${it.path}-${i}`} path={it.path} alt={it.alt} tile />
-      ))}
-      {shown.length < items.length && (
-        <button type="button" className="ui-btn glass-btn media-gallery-more" data-size="xs" onClick={() => setAll(true)}>
-          {items.length - shown.length} resim daha
-        </button>
-      )}
+    <div className="media-block">
+      <MediaCard bare icon={Images} name="Galeri" meta={<span>{items.length} resim</span>} testId="gallery-card" actions={<GroupMenu items={items} />}>
+        <div className="media-gallery" data-count={Math.min(items.length, 5)} role="group" aria-label={`${items.length} resim`}>
+          {shown.map((it, i) => (
+            <ImageView key={`${it.path}-${i}`} path={it.path} alt={it.alt} tile />
+          ))}
+          {shown.length < items.length && (
+            <button type="button" className="ui-btn glass-btn media-gallery-more" data-size="xs" onClick={() => setAll(true)}>
+              {items.length - shown.length} resim daha
+            </button>
+          )}
+        </div>
+      </MediaCard>
     </div>
   );
 }
@@ -113,21 +150,36 @@ export function CompareView({ items }) {
   const a = useFile(items[0].path, "image");
   const b = useFile(items[1].path, "image");
   const [bad, setBad] = useState("");
+  const view = useBig();
+  const names = [items[0].alt || "Önce", items[1].alt || "Sonra"];
   const error = a.error || b.error || bad;
-  if (error) {
-    const which = a.error || bad === items[0].path ? items[0] : items[1];
-    return <section className="media-card"><MediaError error={`${basenameOf(which.path)}: ${a.error || b.error || "resim bozuk."}`} retry={() => { setBad(""); a.retry(); b.retry(); }} style={{ height: 160 }} /></section>;
-  }
-  const ratio = a.info?.width ? `${a.info.width} / ${a.info.height}` : "16 / 9";
-  const width = a.info?.width ? `min(100%, ${Math.round(Math.min(a.info.width, (MAX_HEIGHT * a.info.width) / a.info.height))}px)` : "100%";
+  const which = a.error || bad === items[0].path ? items[0] : items[1];
+  const ratio = a.info?.width ? a.info.width / a.info.height : 16 / 9;
+  const width = a.info?.width && !view.big ? Math.round(Math.min(a.info.width, MAX_HEIGHT * ratio)) : 0;
   return (
-    <div className="media-compare" style={{ aspectRatio: ratio, width }} data-testid="image-compare">
-      {b.src && <img src={b.src} alt={items[1].alt || "Sonra"} draggable={false} onError={() => setBad(items[1].path)} />}
-      {a.src && <img src={a.src} alt={items[0].alt || "Önce"} draggable={false} style={{ clipPath: `inset(0 ${100 - at}% 0 0)` }} onError={() => setBad(items[0].path)} />}
-      <span className="media-compare-tag" style={{ left: 10 }}>{items[0].alt || "Önce"}</span>
-      <span className="media-compare-tag" style={{ right: 10 }}>{items[1].alt || "Sonra"}</span>
-      <span className="media-compare-line" style={{ left: `${at}%` }} aria-hidden="true" />
-      <input type="range" min="0" max="100" step="0.5" value={at} onChange={(e) => setAt(Number(e.target.value))} aria-label="Önce ve sonra arasındaki çizgi" />
+    <div className="media-block" style={width ? { width: `min(100%, ${Math.max(320, width)}px)` } : undefined}>
+      <MediaCard
+        bare
+        icon={Columns2}
+        name="Karşılaştırma"
+        view={view}
+        testId="compare-card"
+        meta={<span className="media-wide">{names.join(" / ")}</span>}
+        actions={<>{!error && <BigButton view={view} />}<GroupMenu names={names} items={[{ ...items[0], real: a.info?.path }, { ...items[1], real: b.info?.path }]} /></>}
+      >
+        {error ? (
+          <MediaError error={`${basenameOf(which.path)}: ${a.error || b.error || "resim bozuk."}`} retry={() => { setBad(""); a.retry(); b.retry(); }} style={{ height: 160 }} />
+        ) : (
+          <div className="media-compare" style={{ aspectRatio: ratio, width: view.big ? `min(100%, calc((100vh - 86px) * ${ratio}))` : width ? `min(100%, ${width}px)` : "100%" }} data-testid="image-compare">
+            {b.src && <img src={b.src} alt={names[1]} draggable={false} onError={() => setBad(items[1].path)} />}
+            {a.src && <img src={a.src} alt={names[0]} draggable={false} style={{ clipPath: `inset(0 ${100 - at}% 0 0)` }} onError={() => setBad(items[0].path)} />}
+            <span className="media-compare-tag" style={{ left: 10 }}>{names[0]}</span>
+            <span className="media-compare-tag" style={{ right: 10 }}>{names[1]}</span>
+            <span className="media-compare-line" style={{ left: `${at}%` }} aria-hidden="true" />
+            <input type="range" min="0" max="100" step="0.5" value={at} onChange={(e) => setAt(Number(e.target.value))} aria-label="Önce ve sonra arasındaki çizgi" />
+          </div>
+        )}
+      </MediaCard>
     </div>
   );
 }
@@ -143,7 +195,7 @@ export function RemoteImage({ src, alt = "" }) {
     host = new URL(src).host;
   } catch {}
   if (bad) return <BrokenImage name={alt || host} error={`${host} adresinden yüklenemedi.`} retry={() => setBad(false)} />;
-  if (show) return <Picture src={src} name={alt || basenameOf(src.split(/[?#]/)[0]) || host} caption={alt} onError={() => setBad(true)} />;
+  if (show) return <Picture card src={src} name={alt || basenameOf(src.split(/[?#]/)[0]) || host} onError={() => setBad(true)} />;
   return (
     <div className="media-missing">
       <Globe className="w-4 h-4 shrink-0" aria-hidden="true" />

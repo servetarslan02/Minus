@@ -1,12 +1,14 @@
-import React, { Suspense, lazy, useMemo } from "react";
+import React, { Suspense, createContext, lazy, useContext, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { Image, Images } from "lucide-react";
 import CodeCard from "./media/CodeCard.jsx";
 import { Gallery, Picture, RemoteImage } from "./media/ImageView.jsx";
 import LocalFile, { FileLink } from "./media/LocalFile.jsx";
+import { Fold, FoldRow } from "./media/MediaCard.jsx";
 import { localLinkPath, prepareMarkdown } from "../utils/markdownPrep.js";
-import { decodePath, detectMediaKind, isRemote } from "../utils/media.js";
+import { basenameOf, decodePath, detectMediaKind, isRemote } from "../utils/media.js";
 import { markdownUrlTransform } from "../utils/safeHtml.js";
 
 const MathView = lazy(() => import("./media/MathView.jsx"));
@@ -17,11 +19,11 @@ const textOf = (node) => (node.type === "text" ? node.value : (node.children || 
 
 function Media({ src, alt = "", theme }) {
   if (!src) return <span className="text-[var(--text-muted)]">{alt || "Adresi olmayan resim"}</span>;
-  if (/^data:image\//i.test(src)) return <Picture src={src} name={alt || "Resim"} caption={alt} />;
+  if (/^data:image\//i.test(src)) return <Fold what={src} row={<FoldRow icon={Image} verb="Resim" name={alt} />}><Picture card src={src} name={alt || "Resim"} /></Fold>;
   const path = decodePath(src);
   if (isRemote(path)) {
     const { kind } = detectMediaKind(path);
-    return kind === "image" || kind === "unknown" ? <RemoteImage src={src} alt={alt} /> : <a href={src} target="_blank" rel="noopener noreferrer">{alt || path}</a>;
+    return kind === "image" || kind === "unknown" ? <Fold what={src} row={<FoldRow icon={Image} verb="Resim" name={alt || path} meta="internetten" />}><RemoteImage src={src} alt={alt} /></Fold> : <a href={src} target="_blank" rel="noopener noreferrer">{alt || path}</a>;
   }
   return <LocalFile path={path} alt={alt} theme={theme} />;
 }
@@ -34,12 +36,17 @@ function galleryItems(node) {
   return items.every((it) => it.path && !isRemote(it.path) && !/^data:/i.test(it.path) && detectMediaKind(it.path).kind === "image") ? items : null;
 }
 
-function makeComponents(theme, onPreview, open) {
+const Writing = createContext(false); // blok hâlâ yazılıyor mu
+
+/** Yazım bitince aynı öğe sürer; yeniden kurulsaydı kapatılan kutu açılır, çalan kayıt baştan başlardı. */
+const Block = (props) => <CodeCard {...props} open={useContext(Writing)} />;
+
+function makeComponents(theme, onPreview) {
   return {
     pre({ node }) {
       const code = node.children.find((c) => c.tagName === "code");
       const lang = /language-([^\s]+)/.exec((code?.properties?.className || []).join(" "))?.[1]?.toLowerCase() || "";
-      return <CodeCard text={textOf(code || node).replace(/\n$/, "")} lang={lang} theme={theme} onPreview={onPreview} open={open} />;
+      return <Block text={textOf(code || node).replace(/\n$/, "")} lang={lang} theme={theme} onPreview={onPreview} />;
     },
     code({ node, className, children }) {
       if (/\bmath-inline\b/.test(className || "")) {
@@ -51,7 +58,9 @@ function makeComponents(theme, onPreview, open) {
     img: ({ src, alt }) => <Media src={src} alt={alt} theme={theme} />,
     p({ node, children }) {
       const items = galleryItems(node);
-      if (items) return <Gallery items={items} />;
+      if (items) return <Fold what={items.map((it) => it.path).join("\n")} row={<FoldRow icon={Images} verb="Galeri" name={items.slice(0, 3).map((it) => it.alt || basenameOf(it.path)).join(", ")} meta={`${items.length} resim`} />}><Gallery items={items} /></Fold>;
+      // Tek başına duran kartın boşluğu kendisindedir.
+      if (node.children.length === 1 && node.children[0].tagName === "img") return children;
       // İçinde kart olan paragraf <p> olamaz: tarayıcı kartı paragrafın dışına atar.
       return node.children.some((c) => c.tagName === "img") ? <div className="prose-p">{children}</div> : <p>{children}</p>;
     },
@@ -71,11 +80,10 @@ const Part = React.memo(function Part({ text, components }) {
 /** Modelin yazdığı Markdown. Metin parça parça çizilir; yazım sürerken yalnız son parça yenilenir. */
 function MarkdownBlock({ content, theme = "dark", onPreview }) {
   const { blocks, open } = useMemo(() => prepareMarkdown(content), [content]);
-  const done = useMemo(() => makeComponents(theme, onPreview, false), [theme, onPreview]);
-  const writing = useMemo(() => makeComponents(theme, onPreview, true), [theme, onPreview]);
+  const components = useMemo(() => makeComponents(theme, onPreview), [theme, onPreview]);
   return (
     <div className="prose-minus">
-      {blocks.map((text, i) => <Part key={i} text={text} components={open && i === blocks.length - 1 ? writing : done} />)}
+      {blocks.map((text, i) => <Writing.Provider key={i} value={open && i === blocks.length - 1}><Part text={text} components={components} /></Writing.Provider>)}
     </div>
   );
 }

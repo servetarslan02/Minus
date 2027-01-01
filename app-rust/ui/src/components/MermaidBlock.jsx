@@ -3,7 +3,7 @@ import { Code2, Eye, ImageDown, PanelRight, Workflow } from "lucide-react";
 import CodeView from "./chat/CodeView.jsx";
 import { PanelButton } from "./SidePanel.jsx";
 import Lightbox from "./media/Lightbox.jsx";
-import MediaCard, { CopyButton, MediaState } from "./media/MediaCard.jsx";
+import MediaCard, { ActButton, CopyButton, MediaState } from "./media/MediaCard.jsx";
 import { saveAs, svgToPng } from "../utils/clipboard.js";
 import { sanitizeMermaidSvg } from "../utils/safeHtml.js";
 
@@ -93,7 +93,7 @@ export default function MermaidBlock({ code, theme: wanted, onPreview }) {
         actions={
           <>
             {s.svg && <PanelButton icon={asCode ? Eye : Code2} label={asCode ? "Diyagramı göster" : "Kodu göster"} iconClassName="!w-3.5 !h-3.5" onClick={() => setAsCode((v) => !v)} />}
-            {s.svg && !asCode && <PanelButton icon={ImageDown} label="Resim olarak kaydet" iconClassName="!w-3.5 !h-3.5" onClick={() => png().then((b) => saveAs(b, "diyagram.png")).catch(() => {})} />}
+            {s.svg && !asCode && <ActButton icon={ImageDown} label="Resim olarak indir" done="İndirildi" fail="İndirilemedi" run={async () => saveAs(await png(), "diyagram.png")} />}
             {onPreview && <PanelButton icon={PanelRight} label="Yan panelde aç" iconClassName="!w-3.5 !h-3.5" onClick={() => onPreview({ lang: "mermaid", code })} />}
             <CopyButton text={text} label="Kodu kopyala" />
           </>

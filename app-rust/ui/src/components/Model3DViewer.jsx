@@ -1,8 +1,8 @@
 import React, { useContext, useEffect, useEffectEvent, useRef, useState } from "react";
-import { Box, Camera, Grid3X3, Maximize2, Minimize2, Pause, Play, RefreshCw, RotateCcw, Triangle } from "lucide-react";
+import { Box, Camera, Grid3X3, Pause, Play, RefreshCw, RotateCcw, Triangle } from "lucide-react";
 import { PanelButton, PanelMenu } from "./SidePanel.jsx";
-import { ChatSession, fetchLocal, useFile, useFlash, useNear } from "./media/files.js";
-import MediaCard, { FileMenu, MediaError, MediaState } from "./media/MediaCard.jsx";
+import { ChatSession, fetchLocal, useFile, useNear } from "./media/files.js";
+import MediaCard, { ActButton, BigButton, FileMenu, MediaError, MediaState, useBig } from "./media/MediaCard.jsx";
 import { basenameOf, detectMediaKind, formatBytes, localMediaUrl } from "../utils/media.js";
 
 const MAX_BYTES = 300 * 1024 * 1024;
@@ -30,9 +30,9 @@ export default function Model3DViewer({ path, alt = "", full = false }) {
   const [spin, setSpin] = useState(false);
   const [wire, setWire] = useState(false);
   const [grid, setGrid] = useState(true);
-  const [big, setBig] = useState(false);
+  const view = useBig();
+  const { big } = view;
   const [turn, setTurn] = useState(0);
-  const [snapped, flash] = useFlash(1800);
   const name = alt || basenameOf(path);
   const { ext } = detectMediaKind(path);
   const { src, info } = file;
@@ -115,14 +115,8 @@ export default function Model3DViewer({ path, alt = "", full = false }) {
   const snap = () => {
     const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-code").trim() || "#101216";
     window.dispatchEvent(new CustomEvent("minus:attach-image", { detail: { dataUrl: viewer.current.picture(bg), name: `${name}_aci.png` } }));
-    flash();
   };
   const onKeyDown = (e) => {
-    if (e.key === "Escape" && big) {
-      e.stopPropagation();
-      setBig(false);
-      return;
-    }
     if (e.target !== host.current || !viewer.current) return;
     const v = viewer.current;
     const run = { ArrowLeft: () => v.turn(-0.15, 0), ArrowRight: () => v.turn(0.15, 0), ArrowUp: () => v.turn(0, 0.12), ArrowDown: () => v.turn(0, -0.12), "+": () => v.zoom(0.85), "-": () => v.zoom(1.18), 0: () => v.reset() }[e.key];
@@ -140,8 +134,8 @@ export default function Model3DViewer({ path, alt = "", full = false }) {
         icon={Box}
         name={name}
         full={full}
+        view={view}
         testId="model-3d-viewer"
-        className={big ? "media-expanded" : ""}
         onKeyDown={onKeyDown}
         meta={facts && ok ? <span className="media-wide">{facts.points && !facts.triangles ? `${facts.points.toLocaleString("tr-TR")} nokta` : `${facts.triangles.toLocaleString("tr-TR")} üçgen`}</span> : info && <span>{formatBytes(info.size)}</span>}
         actions={
@@ -158,8 +152,8 @@ export default function Model3DViewer({ path, alt = "", full = false }) {
               <>
                 <PanelButton icon={RefreshCw} label={spin ? "Döndürmeyi durdur" : "Kendiliğinden döndür"} active={spin} disabled={!ok} onClick={() => setSpin((v) => !v)} />
                 <PanelButton icon={RotateCcw} label="Başlangıç açısı" disabled={!ok} onClick={() => viewer.current?.reset()} />
-                <PanelButton icon={Camera} label={snapped ? "Sohbete eklendi" : "Bu açıyı sohbete ekle"} active={Boolean(snapped)} disabled={!ok} data-testid="model-3d-snap-btn" onClick={snap} />
-                {!full && <PanelButton icon={big ? Minimize2 : Maximize2} label={big ? "Küçült (Esc)" : "Büyüt"} onClick={() => setBig((v) => !v)} />}
+                <ActButton icon={Camera} small={false} label="Bu açıyı sohbete ekle" done="Sohbete eklendi" fail="Eklenemedi" disabled={!ok} data-testid="model-3d-snap-btn" run={snap} />
+                {!full && <BigButton view={view} />}
               </>
             )}
             <FileMenu
@@ -178,7 +172,7 @@ export default function Model3DViewer({ path, alt = "", full = false }) {
         }
       >
         {problem ? (
-          <MediaError error={problem} retry={() => { file.retry(); setTurn((t) => t + 1); }} style={{ height: 200 }} />
+          <MediaError file={file} error={problem} retry={() => { file.retry(); setTurn((t) => t + 1); }} style={{ height: 200 }} />
         ) : (
           <div className="model-stage">
             {still && !ok && <img src={still} alt="" aria-hidden="true" className="model-still" />}

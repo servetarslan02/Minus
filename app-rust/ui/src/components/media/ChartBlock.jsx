@@ -3,7 +3,7 @@ import { ChartColumn, FileDown, ImageDown, Table2 } from "lucide-react";
 import { PanelButton } from "../SidePanel.jsx";
 import { DataGrid } from "../DataTableCard.jsx";
 import { ChatSession, fetchLocal } from "./files.js";
-import MediaCard, { CopyButton, MediaState } from "./MediaCard.jsx";
+import MediaCard, { ActButton, CopyButton, MediaState } from "./MediaCard.jsx";
 import { saveAs, svgToPng } from "../../utils/clipboard.js";
 import { chartFromTable, formatTick, formatValue, niceTicks, parseChart, valueRange } from "../../utils/chart.js";
 import { localMediaUrl } from "../../utils/media.js";
@@ -304,7 +304,7 @@ export default function ChartBlock({ code }) {
   const png = async () => {
     const svg = card.current.querySelector(".viz-plot svg");
     const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-code").trim();
-    return svgToPng(exportSvg(svg), { width: svg.width.baseVal.value, height: svg.height.baseVal.value, background: bg });
+    return svgToPng(exportSvg(svg), { width: Number(svg.getAttribute("width")), height: Number(svg.getAttribute("height")), background: bg });
   };
   return (
     <div ref={card} className="media-block">
@@ -317,9 +317,9 @@ export default function ChartBlock({ code }) {
             <>
               <PanelButton icon={asRows ? ChartColumn : Table2} label={asRows ? "Grafiği göster" : "Tabloyu göster"} onClick={() => setAsRows((v) => !v)} />
               {asRows ? (
-                <PanelButton icon={FileDown} label="CSV olarak kaydet" onClick={() => saveAs(new Blob([toCsv(table)], { type: "text/csv;charset=utf-8" }), `${file}.csv`)} />
+                <ActButton icon={FileDown} small={false} label="CSV olarak indir" done="İndirildi" fail="İndirilemedi" run={() => saveAs(new Blob([toCsv(table)], { type: "text/csv;charset=utf-8" }), `${file}.csv`)} />
               ) : (
-                <PanelButton icon={ImageDown} label="Resim olarak kaydet" onClick={() => png().then((b) => saveAs(b, `${file}.png`)).catch(() => {})} />
+                <ActButton icon={ImageDown} small={false} label="Resim olarak indir" done="İndirildi" fail="İndirilemedi" run={async () => saveAs(await png(), `${file}.png`)} />
               )}
             </>
           )

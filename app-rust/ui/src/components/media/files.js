@@ -1,9 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api, getAuthHeaders } from "../../api.js";
+import { saveAs } from "../../utils/clipboard.js";
 import { localMediaUrl } from "../../utils/media.js";
 
 /** İçeriğin ait olduğu sohbet. Kısa yazılan dosya adı önce o sohbetin klasöründe aranır. */
 export const ChatSession = createContext("");
+/** İçeriğin sohbetteki kaçıncı soruya ait olduğu. */
+export const ChatTurn = createContext(0);
+
+/** Uygulama bu bilgisayarda mı açık? Uzaktan bağlananın düğmesi başka bilgisayarda pencere açmamalı. */
+export const onThisPc = () => /^(127\.0\.0\.1|localhost|\[::1\])$/.test(globalThis.location?.hostname || "");
 
 const known = new Map(); // adres -> dosya bilgisi sözü; aynı dosya sohbette kaç kez geçerse geçsin bir kez sorulur
 
@@ -87,13 +93,35 @@ export function useNear(margin = "600px") {
   return { ref, near, seen };
 }
 
-export const revealFile = (path) => api("/api/reveal-file", { method: "POST", body: JSON.stringify({ path }) });
+const post = async (url, body) => {
+  const r = await api(url, { method: "POST", body: JSON.stringify(body) });
+  if (r?.ok === false) throw new Error(r.error || "İşlem yapılamadı.");
+  return r;
+};
+
+export const revealFile = (path) => post("/api/reveal-file", { path });
+
+/** Dosyayı Windows'ta o türe bağlı programla açar. Çalışabilen türleri sunucu geri çevirir. */
+export const openOutside = (path) => post("/api/open-file", { path });
+
+/** İndirir. Dosya bu arada silindiyse bozuk bir indirme başlatmak yerine nedenini söyler. */
+export async function downloadFile(path, kind, sid, name) {
+  await fetchLocal(localMediaUrl(path, kind, { sid, info: true }));
+  saveAs(localMediaUrl(path, kind, { sid, download: true }), name);
+}
+
+const places = new Map(); // gösterim kapanıp açılınca kaldığı yer (saniye ya da sayfa); uygulama kapanınca unutulur
+export const placeOf = (key) => places.get(key);
+export const keepPlace = (key, value) => {
+  if (places.size > 300) places.clear();
+  places.set(key, value);
+};
 
 /** Dosyayı sağdaki tarayıcı panelinde tam boy açar. */
 export function openInPanel(path) {
   const url = `${window.location.origin}/?media_viewer=${encodeURIComponent(path)}`;
   window.dispatchEvent(new CustomEvent("minus:open-browser", { detail: { url } }));
-  api("/api/browser/native/action", { method: "POST", body: JSON.stringify({ action: "navigate", url }) }).catch(() => {});
+  return post("/api/browser/native/action", { action: "navigate", url });
 }
 
 /** Bir süre görünüp kaybolan durum ("Kopyalandı" gibi). */

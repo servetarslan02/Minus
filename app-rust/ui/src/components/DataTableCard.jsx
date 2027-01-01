@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Braces, FileDown, Search, Table2, X } from "lucide-
 import { PanelButton } from "./SidePanel.jsx";
 import JsonTree from "./media/JsonTree.jsx";
 import { fetchLocal, useFile, useText } from "./media/files.js";
-import MediaCard, { CopyButton, FileMenu, MediaError, MediaState } from "./media/MediaCard.jsx";
+import MediaCard, { ActButton, BigButton, CopyButton, FileMenu, MediaError, MediaState, useBig } from "./media/MediaCard.jsx";
 import { saveAs } from "../utils/clipboard.js";
 import { basenameOf } from "../utils/media.js";
 import { csvReader, describeColumns, filterRows, jsonTable, MAX_ROWS, parseCsv, sortRows, toCsv, toTable } from "../utils/table.js";
@@ -53,7 +53,7 @@ function useCsv(src, size) {
 }
 
 /** Arama, sıralama ve yalnız görünen satırları çizen tablo. */
-export function DataGrid({ table, full = false, toolbar = true, busy = false, note = "", height = 360 }) {
+export function DataGrid({ table, full = false, toolbar = true, busy = false, note = "", height = 360, name = "tablo" }) {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState(null); // { col, dir }
   const [top, setTop] = useState(0);
@@ -91,7 +91,7 @@ export function DataGrid({ table, full = false, toolbar = true, busy = false, no
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Tabloda ara" aria-label="Tabloda ara" onKeyDown={(e) => e.key === "Escape" && query && (e.stopPropagation(), setQuery(""))} />
           {query && <PanelButton icon={X} label="Aramayı temizle" iconClassName="!w-3.5 !h-3.5" onClick={() => setQuery("")} />}
           <span className="media-meta" role="status">{asked ? `${order.length.toLocaleString("tr-TR")} / ${rows} satır` : `${rows} satır`}{busy ? ", okunuyor" : ""}</span>
-          <PanelButton icon={FileDown} label="Görünen satırları CSV olarak kaydet" iconClassName="!w-3.5 !h-3.5" onClick={() => saveAs(new Blob([toCsv(table, order)], { type: "text/csv;charset=utf-8" }), "tablo.csv")} />
+          <ActButton icon={FileDown} label="Görünen satırları CSV olarak indir" done="İndirildi" fail="İndirilemedi" run={() => saveAs(new Blob([toCsv(table, order)], { type: "text/csv;charset=utf-8" }), `${name}.csv`)} />
         </div>
       )}
       <div ref={box} className="table-scroll" style={full ? undefined : { maxHeight: height }} tabIndex={0} role="region" aria-label="Tablo" onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
@@ -137,9 +137,10 @@ export function DataGrid({ table, full = false, toolbar = true, busy = false, no
 /** ```csv bloğu: metni baştan eldedir. */
 export function CsvBlock({ text, onShowCode }) {
   const table = useMemo(() => parseCsv(text), [text]);
+  const view = useBig();
   return (
-    <MediaCard icon={Table2} name="Tablo" testId="data-table-card" actions={<><PanelButton icon={Braces} label="Ham metni göster" iconClassName="!w-3.5 !h-3.5" onClick={onShowCode} /><CopyButton text={text} /></>}>
-      <DataGrid table={table} toolbar={table.rows.length > 8} />
+    <MediaCard icon={Table2} name="Tablo" view={view} testId="data-table-card" actions={<><PanelButton icon={Braces} label="Ham metni göster" iconClassName="!w-3.5 !h-3.5" onClick={onShowCode} /><CopyButton text={text} /><BigButton view={view} /></>}>
+      <DataGrid table={table} full={view.big} toolbar={table.rows.length > 8 || view.big} />
     </MediaCard>
   );
 }
@@ -147,13 +148,14 @@ export function CsvBlock({ text, onShowCode }) {
 function CsvFile({ path, name, full }) {
   const file = useFile(path, "table");
   const csv = useCsv(file.src, file.info?.size);
+  const view = useBig();
   const error = file.error || csv.error || (file.info?.size === 0 ? "Dosya boş." : "");
   return (
-    <MediaCard icon={Table2} name={name} full={full} testId="data-table-card" actions={<FileMenu path={path} kind="table" file={file} name={basenameOf(path)} full={full} />}>
+    <MediaCard icon={Table2} name={name} full={full} view={view} testId="data-table-card" actions={<>{!full && !error && <BigButton view={view} />}<FileMenu path={path} kind="table" file={file} name={basenameOf(path)} full={full} /></>}>
       {error ? (
-        <MediaError error={error} retry={file.error ? file.retry : undefined} style={{ height: 160 }} />
+        <MediaError file={file} error={error} retry={file.error ? file.retry : undefined} style={{ height: 160 }} />
       ) : csv.table ? (
-        <DataGrid table={csv.table} full={full} busy={!csv.done} note={csv.full ? `İlk ${MAX_ROWS.toLocaleString("tr-TR")} satır gösteriliyor.` : ""} />
+        <DataGrid table={csv.table} name={basenameOf(path).replace(/\.\w+$/, "")} full={full || view.big} busy={!csv.done} note={csv.full ? `İlk ${MAX_ROWS.toLocaleString("tr-TR")} satır gösteriliyor.` : ""} />
       ) : (
         <MediaState busy title="Tablo okunuyor" style={{ height: full ? undefined : 240 }} />
       )}
@@ -177,13 +179,16 @@ function JsonFile({ path, name, full }) {
     }
   }, [s.text, s.cut]);
   const error = s.error || data?.error;
+  const view = useBig();
+  const tall = full || view.big;
   return (
     <MediaCard
       icon={data?.table ? Table2 : Braces}
       name={name}
       full={full}
+      view={view}
       testId="data-table-card"
-      actions={<>{s.text && <CopyButton text={s.text} />}<FileMenu path={path} kind="json" file={file} name={basenameOf(path)} full={full} /></>}
+      actions={<>{s.text && <CopyButton text={s.text} />}{!full && !error && <BigButton view={view} />}<FileMenu path={path} kind="json" file={file} name={basenameOf(path)} full={full} /></>}
     >
       {error ? (
         <MediaError error={error} retry={file.retry} style={{ height: 160 }} />
@@ -195,9 +200,9 @@ function JsonFile({ path, name, full }) {
           <pre className="media-source">{s.text.slice(0, 20_000) || "Dosya boş."}</pre>
         </>
       ) : data.table ? (
-        <DataGrid table={data.table} full={full} />
+        <DataGrid table={data.table} name={basenameOf(path).replace(/\.\w+$/, "")} full={tall} />
       ) : (
-        <JsonTree value={data.value} full={full} />
+        <JsonTree value={data.value} full={tall} />
       )}
     </MediaCard>
   );
