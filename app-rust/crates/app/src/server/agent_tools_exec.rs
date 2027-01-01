@@ -494,6 +494,10 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             other,
             args,
         ) {
+            Ok(v) if other == "web_search" => {
+                let found = v["results"].as_array().map(Vec::as_slice).unwrap_or_default();
+                minus_tools::web_search::render_results(v["query"].as_str().unwrap_or(""), found)
+            }
             Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
             Err(e) => format!("Araç hatası ({other}): {e}"),
         },

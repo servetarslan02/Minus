@@ -21,7 +21,7 @@ pub(super) async fn api_web_search(Json(body): Json<Value>) -> Response {
         .unwrap_or(5)
         .min(20) as usize;
     let query_bg = query.clone();
-    let search_res = tokio::task::spawn_blocking(move || web_search::search_ddg(&query_bg, max_results))
+    let search_res = tokio::task::spawn_blocking(move || web_search::search(&query_bg, max_results))
         .await
         .unwrap_or_else(|e| Err(format!("Web arama görev hatası: {e}")));
     match search_res {

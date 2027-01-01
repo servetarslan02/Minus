@@ -164,7 +164,8 @@ use serde_json::{json, Value};
                 String::new()
             };
             let href = hooks::unwrap_redirect_param(raw_href);
-            if !title.is_empty() && !href.is_empty() {
+            // `y.js` adresleri reklamdır.
+            if !title.is_empty() && !href.is_empty() && !href.contains("duckduckgo.com/y.js") {
                 results.push(json!({
                     "title": title,
                     "href": href,
@@ -192,9 +193,38 @@ use serde_json::{json, Value};
             .parse()
             .map_err(|_| format!("Geçersiz HTTP durum kodu: {code_str}"))?;
         if !(200..300).contains(&status) {
-            return Err(format!("DuckDuckGo HTTP hatası: {status}"));
+            return Err(format!("HTTP {status}"));
         }
         Ok((body, status))
+    }
+
+    /// Ortak sınırlarla `curl` çalıştırır. Anahtar taşıyan başlıklar `config` ile standart girdiden verilir; komut
+    /// satırında dursalar öteki programlar görürdü.
+    fn curl(args: &[&str], config: &str) -> Result<String, String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+        cmd.args(["-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "3", "--connect-timeout", "5"])
+            .args(["--max-filesize", "2097152", "--max-time", "15", "-A", UA, "-H", "Accept-Language: tr-TR,tr;q=0.9,en;q=0.8"])
+            .args(["-w", "\n__MINUS_HTTP_STATUS__:%{http_code}", "--config", "-"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("curl çalıştırılamadı: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(config.as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| format!("curl çalıştırılamadı: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("bağlantı hatası: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// `curl` ile sıkı HTTPS/boyut/yönlendirme sınırlarıyla DuckDuckGo HTML POST araması yapar.
@@ -206,55 +236,13 @@ use serde_json::{json, Value};
         if max_results == 0 {
             return Ok(Vec::new());
         }
-        let target = format!("{}{}", "https://", "html.duckduckgo.com/html/");
-        #[cfg(windows)]
-        let mut cmd = Command::new("curl.exe");
-        #[cfg(not(windows))]
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-sS",
-            "-L",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "3",
-            "--connect-timeout",
-            "5",
-            "--max-filesize",
-            "2097152",
-            "--max-time",
-            "15",
-            "-A",
-            UA,
-            "-H",
-            "Accept-Language: tr-TR,tr;q=0.9,en;q=0.8",
-            "--data-raw",
-            &build_ddg_form_body(q),
-            "-w",
-            "\n__MINUS_HTTP_STATUS__:%{http_code}",
-            &target,
-        ]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("curl çalıştırılamadı: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "curl hata: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let raw_body = String::from_utf8_lossy(&out.stdout);
+        let raw_body = curl(&["--data-raw", &build_ddg_form_body(q), "https://html.duckduckgo.com/html/"], "")?;
         let (body, _status) = parse_curl_http_response(&raw_body)?;
         let parsed = parse_ddg_html(body, max_results);
-        if parsed.is_empty() && (body.contains("anomaly-modal") || body.contains("anomaly.js")) {
-            return Err("DuckDuckGo bot engeli (anomaly)".to_string());
+        // Gerçekten sonuç yoksa sayfa bunu söyler. Söylemiyorsa bot engeli ya da değişmiş bir sayfadır; boş liste
+        // dönmek modele "internette yok" dedirtirdi.
+        if parsed.is_empty() && !body.contains("no-results") {
+            return Err("DuckDuckGo sonuç yerine engel sayfası döndürdü".to_string());
         }
         Ok(parsed)
     }
@@ -287,3 +275,278 @@ use serde_json::{json, Value};
             assert_eq!(build_ddg_form_body("rust async"), "q=rust+async");
         }
     }
+
+/// Arama kaynakları, denenme sırasıyla: anahtarı girilmiş olanlar, DuckDuckGo, son olarak Exa'nın anahtarsız ucu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Tavily,
+    Brave,
+    Exa,
+    DuckDuckGo,
+    ExaFree,
+}
+
+impl Source {
+    const ALL: [Self; 5] = [Self::Tavily, Self::Brave, Self::Exa, Self::DuckDuckGo, Self::ExaFree];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Brave => "brave",
+            Self::Exa => "exa",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::ExaFree => "exa-free",
+        }
+    }
+
+    fn key_name(self) -> Option<&'static str> {
+        match self {
+            Self::Tavily => Some("TAVILY_API_KEY"),
+            Self::Brave => Some("BRAVE_API_KEY"),
+            Self::Exa => Some("EXA_API_KEY"),
+            Self::DuckDuckGo | Self::ExaFree => None,
+        }
+    }
+}
+
+/// Kullanılacak kaynaklar. `MINUS_WEB_SEARCH` verilirse yalnız oradakiler, o sırayla (ör. `duckduckgo` ya da `brave,duckduckgo`).
+fn sources(env: impl Fn(&str) -> Option<String>) -> Vec<(Source, String)> {
+    let chosen: Vec<Source> = match env("MINUS_WEB_SEARCH").filter(|v| !v.trim().is_empty()) {
+        Some(list) => list.split(',').filter_map(|id| Source::ALL.into_iter().find(|s| s.id().eq_ignore_ascii_case(id.trim()))).collect(),
+        None => Source::ALL.to_vec(),
+    };
+    let key = |s: Source| match s.key_name() {
+        Some(name) => env(name).map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && !k.contains(['"', '\\', '\n', '\r'])),
+        None => Some(String::new()),
+    };
+    chosen.into_iter().filter_map(|s| Some((s, key(s)?))).collect()
+}
+
+fn ask(source: Source, key: &str, query: &str, max_results: usize) -> Result<Vec<Value>, String> {
+    if source == Source::DuckDuckGo {
+        return search_ddg(query, max_results);
+    }
+    let json_header = "Content-Type: application/json";
+    let raw = match source {
+        Source::Tavily => {
+            let body = json!({ "query": query, "max_results": max_results }).to_string();
+            curl(&["-H", json_header, "--data-raw", &body, "https://api.tavily.com/search"], &format!("header = \"Authorization: Bearer {key}\"\n"))?
+        }
+        Source::Brave => {
+            let url = format!("https://api.search.brave.com/res/v1/web/search?{}&count={max_results}", build_ddg_form_body(query));
+            curl(&["-H", "Accept: application/json", &url], &format!("header = \"X-Subscription-Token: {key}\"\n"))?
+        }
+        Source::Exa => {
+            let body = json!({ "query": query, "numResults": max_results, "contents": { "highlights": true } }).to_string();
+            curl(&["-H", json_header, "--data-raw", &body, "https://api.exa.ai/search"], &format!("header = \"x-api-key: {key}\"\n"))?
+        }
+        _ => {
+            let arguments = json!({ "query": query, "numResults": max_results });
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "web_search_exa", "arguments": arguments } }).to_string();
+            curl(&["-H", json_header, "-H", "Accept: application/json, text/event-stream", "--data-raw", &body, "https://mcp.exa.ai/mcp"], "")?
+        }
+    };
+    let (body, _) = parse_curl_http_response(&raw)?;
+    parse_api_answer(source, body, max_results)
+}
+
+/// API yanıtını DuckDuckGo sonuçlarıyla aynı biçime getirir.
+fn parse_api_answer(source: Source, body: &str, max_results: usize) -> Result<Vec<Value>, String> {
+    let item = |title: &str, href: &str, text: &str| {
+        let safe = href.starts_with("https://") || href.starts_with("http://");
+        safe.then(|| json!({ "title": strip_html_tags(title), "href": href, "snippet": strip_html_tags(text).chars().take(300).collect::<String>(), "source": source.id() }))
+    };
+    if source == Source::ExaFree {
+        return parse_exa_text(&mcp_text(body)?, item).map(|found| found.into_iter().take(max_results).collect());
+    }
+    let answer: Value = serde_json::from_str(body).map_err(|e| format!("yanıt okunamadı: {e}"))?;
+    let rows = answer.pointer(if source == Source::Brave { "/web/results" } else { "/results" }).and_then(Value::as_array);
+    // Brave sonuç bulamayınca `web` alanını hiç göndermez.
+    let Some(rows) = rows else {
+        return if source == Source::Brave && answer.get("type").is_some() { Ok(Vec::new()) } else { Err("yanıtta sonuç listesi yok".into()) };
+    };
+    let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let found = rows.iter().filter_map(|row| {
+        let snippet = match source {
+            Source::Tavily => text(row, "content"),
+            Source::Brave => text(row, "description"),
+            _ => row.get("highlights").and_then(Value::as_array).map(|h| h.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" … ")).unwrap_or_else(|| text(row, "text")),
+        };
+        item(&text(row, "title"), &text(row, "url"), &snippet)
+    });
+    Ok(found.take(max_results).collect())
+}
+
+/// MCP yanıtı düz JSON ya da SSE (`data: …`) olarak gelebilir.
+fn mcp_text(body: &str) -> Result<String, String> {
+    let messages = body.lines().filter_map(|l| l.strip_prefix("data:")).chain(std::iter::once(body));
+    let answer = messages.filter_map(|m| serde_json::from_str::<Value>(m.trim()).ok()).find(|v| v.get("result").is_some() || v.get("error").is_some());
+    let answer = answer.ok_or("yanıt okunamadı")?;
+    if let Some(error) = answer.pointer("/error/message").and_then(Value::as_str) {
+        return Err(error.chars().take(200).collect());
+    }
+    let text = answer.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_string();
+    if answer.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+        return Err(text.chars().take(200).collect());
+    }
+    Ok(text)
+}
+
+fn parse_exa_text(text: &str, item: impl Fn(&str, &str, &str) -> Option<Value>) -> Result<Vec<Value>, String> {
+    let (mut out, mut title, mut url, mut rest) = (Vec::new(), String::new(), String::new(), String::new());
+    for line in text.lines().chain(std::iter::once("Title: ")) {
+        if let Some(next) = line.strip_prefix("Title:") {
+            out.extend(item(&title, &url, &rest));
+            (title, url, rest) = (next.trim().to_string(), String::new(), String::new());
+        } else if let Some(address) = line.strip_prefix("URL:").filter(|_| url.is_empty()) {
+            url = address.trim().to_string();
+        } else if !["Published", "Author:", "ID:", "Score:", "---"].iter().any(|p| line.starts_with(p)) {
+            let words = ["Highlights:", "Text:", "Summary:"].iter().find_map(|p| line.strip_prefix(p)).unwrap_or(line);
+            rest.push_str(words);
+            rest.push(' ');
+        }
+    }
+    if out.is_empty() && !text.trim().is_empty() && !text.contains("No search results") {
+        return Err("yanıtın biçimi tanınmadı".into());
+    }
+    Ok(out)
+}
+
+/// Engelleyen ya da hata veren kaynak bir süre denenmez; her aramada aynı kaynağın zaman aşımı beklenmez.
+#[derive(Default)]
+struct Cooldown(std::sync::Mutex<Vec<(Source, std::time::Instant)>>);
+
+impl Cooldown {
+    const REST: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn rests(&self, source: Source) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(s, since)| *s == source && since.elapsed() < Self::REST)
+    }
+
+    fn mark(&self, source: Source, failed: bool) {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(s, _)| *s != source);
+        if failed {
+            list.push((source, std::time::Instant::now()));
+        }
+    }
+}
+
+/// Kaynakları sırayla dener; biri sonuç verince durur.
+pub fn search(query: &str, max_results: usize) -> Result<Vec<Value>, String> {
+    static COOLDOWN: std::sync::OnceLock<Cooldown> = std::sync::OnceLock::new();
+    let list = sources(|name| std::env::var(name).ok());
+    search_with(COOLDOWN.get_or_init(Cooldown::default), &list, |source, key| ask(source, key, query.trim(), max_results), query, max_results)
+}
+
+fn search_with(cooldown: &Cooldown, list: &[(Source, String)], ask: impl Fn(Source, &str) -> Result<Vec<Value>, String>, query: &str, max_results: usize) -> Result<Vec<Value>, String> {
+    if query.trim().is_empty() {
+        return Err("Sorgu boş".to_string());
+    }
+    if max_results == 0 {
+        return Ok(Vec::new());
+    }
+    let (ready, resting): (Vec<_>, Vec<_>) = list.iter().partition(|(s, _)| !cooldown.rests(*s));
+    let mut errors = Vec::new();
+    let mut answered = false;
+    // Hepsi dinleniyorsa yine de denenir; bekletmek sonuç vermekten iyi değildir.
+    for (source, key) in ready.into_iter().chain(resting) {
+        match ask(*source, key) {
+            Ok(found) => {
+                cooldown.mark(*source, false);
+                if !found.is_empty() {
+                    return Ok(found);
+                }
+                answered = true;
+            }
+            Err(e) => {
+                cooldown.mark(*source, true);
+                errors.push(format!("{}: {e}", source.id()));
+            }
+        }
+    }
+    if answered {
+        return Ok(Vec::new());
+    }
+    Err(format!("Arama kaynaklarının hiçbiri yanıt vermedi ({}).", errors.join("; ")))
+}
+
+/// Modele giden sonuç: JSON yerine başlık, adres ve özet satırları.
+pub fn render_results(query: &str, results: &[Value]) -> String {
+    if results.is_empty() {
+        return format!("'{query}' için sonuç bulunamadı.");
+    }
+    let text = |r: &Value, key: &str| r[key].as_str().unwrap_or("").to_string();
+    let rows = results.iter().enumerate().map(|(i, r)| {
+        let snippet = text(r, "snippet");
+        let snippet = if snippet.is_empty() { String::new() } else { format!("\n{snippet}") };
+        format!("{}. {}\n{}{snippet}", i + 1, text(r, "title"), text(r, "href"))
+    });
+    rows.collect::<Vec<_>>().join("\n\n")
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+    }
+    fn hit(source: Source) -> Vec<Value> {
+        vec![json!({ "title": "t", "href": "https://a.test", "snippet": "s", "source": source.id() })]
+    }
+
+    #[test]
+    fn keys_and_the_users_choice_decide_the_order() {
+        let ids = |pairs: &[(&str, &str)]| sources(env(pairs)).iter().map(|(s, _)| s.id()).collect::<Vec<_>>();
+        assert_eq!(ids(&[]), ["duckduckgo", "exa-free"]);
+        assert_eq!(ids(&[("BRAVE_API_KEY", " k ")]), ["brave", "duckduckgo", "exa-free"]);
+        assert_eq!(ids(&[("MINUS_WEB_SEARCH", "duckduckgo")]), ["duckduckgo"]);
+        assert_eq!(ids(&[("MINUS_WEB_SEARCH", "duckduckgo, tavily"), ("TAVILY_API_KEY", "k")]), ["duckduckgo", "tavily"]);
+        assert_eq!(ids(&[("TAVILY_API_KEY", "a\"\nurl = x")]), ["duckduckgo", "exa-free"], "anahtar curl ayarına satır ekleyemez");
+    }
+
+    #[test]
+    fn a_blocked_source_does_not_stop_the_search_and_rests_afterwards() {
+        let cooldown = Cooldown::default();
+        let list = sources(env(&[]));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |source: Source, _: &str| {
+            asked.borrow_mut().push(source);
+            if source == Source::DuckDuckGo { Err("engel".to_string()) } else { Ok(hit(source)) }
+        };
+        for _ in 0..2 {
+            assert_eq!(search_with(&cooldown, &list, ask, "rust", 5).unwrap()[0]["source"], "exa-free");
+        }
+        assert_eq!(*asked.borrow(), [Source::DuckDuckGo, Source::ExaFree, Source::ExaFree]);
+        let all_fail = search_with(&cooldown, &list, |_, _| Err("yok".into()), "rust", 5).unwrap_err();
+        assert!(all_fail.contains("duckduckgo: yok") && all_fail.contains("exa-free: yok"), "{all_fail}");
+        assert!(search_with(&cooldown, &list, |_, _| Ok(Vec::new()), "rust", 5).unwrap().is_empty(), "sonuçsuz arama hata değildir");
+    }
+
+    #[test]
+    fn every_api_answer_gets_the_same_shape() {
+        let cases = [
+            (Source::Tavily, r#"{"results":[{"title":"Başlık","url":"https://a.test/1","content":"özet"},{"title":"x","url":"javascript:1"}]}"#.to_string()),
+            (Source::Brave, r#"{"type":"search","web":{"results":[{"title":"<strong>Başlık</strong>","url":"https://a.test/1","description":"özet"}]}}"#.to_string()),
+            (Source::Exa, r#"{"results":[{"title":"Başlık","url":"https://a.test/1","highlights":["özet"]}]}"#.to_string()),
+            (Source::ExaFree, format!("event: message\ndata: {}\n\n", json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: Başlık\nURL: https://a.test/1\nPublished: 2026\nHighlights:\nözet"}]}}))),
+        ];
+        for (source, body) in cases {
+            let found = parse_api_answer(source, &body, 5).unwrap();
+            assert_eq!(found, [json!({ "title": "Başlık", "href": "https://a.test/1", "snippet": "özet", "source": source.id() })], "{source:?}");
+        }
+        assert!(parse_api_answer(Source::Brave, r#"{"type":"search"}"#, 5).unwrap().is_empty());
+        assert!(parse_api_answer(Source::Tavily, r#"{"detail":"bad key"}"#, 5).is_err());
+        let limited = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"rate limit"}]}}"#;
+        assert_eq!(parse_api_answer(Source::ExaFree, limited, 5).unwrap_err(), "rate limit");
+    }
+
+    #[test]
+    fn the_model_sees_short_lines_and_no_ads() {
+        let html = r#"<a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=x">Reklam</a><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test%2F">Gerçek</a><a class="result__snippet" href="x">özet</a>"#;
+        let found = parse_ddg_html(html, 5);
+        assert_eq!(render_results("q", &found), "1. Gerçek\nhttps://a.test/\nözet");
+        assert!(render_results("q", &[]).contains("bulunamadı"));
+    }
+}
