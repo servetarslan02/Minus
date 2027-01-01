@@ -31,6 +31,7 @@ class UiErrorBoundary extends React.Component {
     return this.props.children;
   }
 }
+import { copyFolds } from "./utils/folds.js";
 import { BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { registerConfirmHandler } from "./utils/confirmDialog.js";
 import LiveErrorBanner from "./components/LiveErrorBanner.jsx";
@@ -838,6 +839,7 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       if (res?.ok && res.id) {
+        copyFolds(sid, res.id);
         await loadSessions();
         await openSession(res.id);
         toast(`Yeni sohbet dalı açıldı: ${res.title || "[Dal]"}`);

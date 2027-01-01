@@ -11,7 +11,32 @@ export const ChatTurn = createContext(0);
 /** Uygulama bu bilgisayarda mı açık? Uzaktan bağlananın düğmesi başka bilgisayarda pencere açmamalı. */
 export const onThisPc = () => /^(127\.0\.0\.1|localhost|\[::1\])$/.test(globalThis.location?.hostname || "");
 
-const known = new Map(); // adres -> dosya bilgisi sözü; aynı dosya sohbette kaç kez geçerse geçsin bir kez sorulur
+const known = new Map(); // adres -> son bilinen dosya bilgisi; yeni kart bununla hemen çizilir
+const asking = new Map(); // adres -> süren soru; aynı anda açılan kartlar bir kez sorar
+
+/** Dosya aynı adla yenilenmiş olabilir, bu yüzden her yeni kart yeniden sorar. */
+function askInfo(url) {
+  if (!asking.has(url)) {
+    asking.set(
+      url,
+      fetchLocal(url)
+        .then((r) => r.json())
+        .then((info) => {
+          const old = known.get(url);
+          if (old && JSON.stringify(old) === JSON.stringify(info)) return old; // değişmediyse kart yeniden çizilmez
+          if (known.size > 500) known.clear();
+          known.set(url, info);
+          return info;
+        })
+        .catch((e) => {
+          known.delete(url);
+          throw e;
+        })
+        .finally(() => asking.delete(url))
+    );
+  }
+  return asking.get(url);
+}
 
 export async function fetchLocal(url, opts = {}) {
   const r = await fetch(url, { ...opts, headers: { ...getAuthHeaders(), ...opts.headers } });
@@ -30,17 +55,10 @@ export function useFile(path, kind) {
   const [turn, setTurn] = useState(0);
   useEffect(() => {
     let alive = true;
-    setState({ info: null, error: "" });
-    if (!known.has(ask)) {
-      if (known.size > 500) known.clear();
-      known.set(ask, fetchLocal(ask).then((r) => r.json()));
-    }
-    known.get(ask).then(
-      (info) => alive && setState({ info, error: "" }),
-      (e) => {
-        known.delete(ask);
-        if (alive) setState({ info: null, error: e.message });
-      }
+    setState({ info: known.get(ask) || null, error: "" });
+    askInfo(ask).then(
+      (info) => alive && setState((was) => (was.info === info ? was : { info, error: "" })),
+      (e) => alive && setState({ info: null, error: e.message })
     );
     return () => {
       alive = false;

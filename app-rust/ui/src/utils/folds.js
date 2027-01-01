@@ -29,12 +29,23 @@ export function shortHash(text) {
 /** Aynı dosya başka bir turda yeniden gösterilirse o ayrı bir gösterimdir ve açık gelir. */
 export const foldId = (chat, turn, what) => `${chat}:${turn}:${shortHash(what)}`;
 
+const save = (list) => {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(list.slice(-MAX)));
+  } catch {}
+};
+
+/** Dallanan sohbet, kapalı gösterimleri kapalı olarak devralır. */
+export function copyFolds(from, to) {
+  const list = read();
+  const mine = list.filter((id) => id.startsWith(`${from}:`)).map((id) => to + id.slice(from.length));
+  if (mine.length) save([...list, ...mine]);
+}
+
 export const isClosed = (id) => read().includes(id);
 
 export function setClosed(id, closed) {
   const rest = read().filter((v) => v !== id); // öteki pencerenin yazdığı da korunur
   if (closed) rest.push(id);
-  try {
-    localStorage.setItem(KEY, JSON.stringify(rest.slice(-MAX)));
-  } catch {}
+  save(rest);
 }

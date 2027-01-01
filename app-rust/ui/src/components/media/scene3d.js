@@ -4,6 +4,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { niceTicks } from "../../utils/chart.js";
+import { checkFbx, checkGltf } from "../../utils/modelCheck.js";
+import { checkZip } from "../../utils/unzip.js";
+
+const MAX_3MF = 150 * 1024 * 1024; // içindeki model XML'i
 
 const plain = () => new THREE.MeshStandardMaterial({ color: 0x98a3b3, metalness: 0.1, roughness: 0.5, side: THREE.DoubleSide });
 
@@ -15,6 +19,7 @@ export async function readModel(data, ext, part, onMissing = () => {}) {
   manager.onError = (url) => onMissing(url);
   const group = new THREE.Group();
   if (ext === "glb" || ext === "gltf") {
+    checkGltf(data);
     const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([import("three/examples/jsm/loaders/GLTFLoader.js"), import("three/examples/jsm/libs/meshopt_decoder.module.js")]);
     const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder).register((parser) => insideFiles(parser, manager));
     const draco = await dracoFor(data, manager);
@@ -27,6 +32,7 @@ export async function readModel(data, ext, part, onMissing = () => {}) {
     }
   }
   if (ext === "fbx") {
+    checkFbx(data);
     const { FBXLoader } = await import("three/examples/jsm/loaders/FBXLoader.js");
     const root = new FBXLoader(manager).parse(data, "");
     return { root, clips: root.animations || [], unit: "" };
@@ -41,6 +47,7 @@ export async function readModel(data, ext, part, onMissing = () => {}) {
       await fetch(part(lib)).then((r) => (r.ok ? r.text() : Promise.reject())).then((mtl) => loader.setMaterials(new MTLLoader(manager).parse(mtl, ""))).catch(() => onMissing(lib));
     }
     const root = loader.parse(text);
+    dropBroken(root);
     if (!lib) root.traverse((o) => o.isMesh && (o.material = plain()));
     return { root, clips: [], unit: "" };
   }
@@ -63,6 +70,7 @@ export async function readModel(data, ext, part, onMissing = () => {}) {
     return { root: group, clips: [], unit: "" };
   }
   if (ext === "3mf") {
+    await checkZip(data, { xml: MAX_3MF });
     const { ThreeMFLoader } = await import("three/examples/jsm/loaders/3MFLoader.js");
     group.add(new ThreeMFLoader(manager).parse(data));
     group.rotation.x = -Math.PI / 2;
@@ -111,6 +119,23 @@ async function dracoFor(data, manager) {
     return this.decoderPending;
   };
   return loader;
+}
+
+/** Olmayan noktaya bağlı ya da sayı olmayan yüzeyleri atar; tek bozuk yüzey bütün ölçüyü ve kamerayı bozar. */
+function dropBroken(root) {
+  root.traverse((o) => {
+    const position = o.geometry?.attributes.position;
+    if (!position || position.array.every(Number.isFinite)) return;
+    const step = o.isMesh ? 3 : o.isLineSegments ? 2 : 1;
+    const keep = [];
+    for (let i = 0; i + step <= position.count; i += step) {
+      if (position.array.subarray(i * 3, (i + step) * 3).every(Number.isFinite)) for (let k = 0; k < step; k += 1) keep.push(i + k);
+    }
+    o.geometry.setIndex(keep);
+    const clean = o.geometry.toNonIndexed();
+    o.geometry.dispose();
+    o.geometry = clean;
+  });
 }
 
 export function dispose(root) {
@@ -285,6 +310,7 @@ export function createViewer(host, { dark, onLost }) {
       scene.add(root);
       const m = measure(root);
       if (!m.size) throw new Error("Modelde görünecek bir şey yok.");
+      if (![m.size.x, m.size.y, m.size.z].every(Number.isFinite)) throw new Error("Model dosyası bozuk: noktaların yeri okunamıyor.");
       stage = buildStage(scene, m.box, { dark });
       frame(camera, stage.sphere);
       controls.target.copy(stage.sphere.center);

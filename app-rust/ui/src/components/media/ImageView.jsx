@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Columns2, Copy, FolderOpen, Globe, Image, ImageOff, Images, Maximize2, MoreHorizontal } from "lucide-react";
 import { PanelButton, PanelMenu } from "../SidePanel.jsx";
 import { onThisPc, revealFile, useFile } from "./files.js";
@@ -8,6 +8,7 @@ import { copyImage, copyText } from "../../utils/clipboard.js";
 import { basenameOf } from "../../utils/media.js";
 
 const MAX_HEIGHT = 440;
+const MAX_PIXELS = 300_000_000; // açılınca piksel başına 4 bayt tutar
 
 /** Resmin kendisi. Ölçüsü baştan bilindiği için yüklenirken yer ayrılır, tıklayınca büyür. `card`: adı ve düğmeleri üstünde duran kapanabilir kart; değilse düğmeler üzerine gelince çıkar. */
 export function Picture({ src, name, path = "", width, height, caption = "", tile = false, card = false, full = false, menu, onError }) {
@@ -79,6 +80,7 @@ export function BrokenImage({ name, error, retry, tile }) {
 export default function ImageView({ path, alt = "", tile = false, full = false }) {
   const file = useFile(path, "image");
   const [bad, setBad] = useState(false);
+  useEffect(() => setBad(false), [file.src]); // dosya yenilendiyse yeniden denenir
   const own = basenameOf(path);
   const name = alt || own;
   const retry = () => {
@@ -86,6 +88,8 @@ export default function ImageView({ path, alt = "", tile = false, full = false }
     file.retry();
   };
   if (file.error) return <BrokenImage name={name} error={file.error} retry={retry} tile={tile} />;
+  const pixels = (file.info?.width || 0) * (file.info?.height || 0);
+  if (pixels > MAX_PIXELS) return <BrokenImage name={name} error={`Resim burada açılamayacak kadar büyük (${file.info.width} × ${file.info.height}).`} tile={tile} />;
   if (bad) return <BrokenImage name={name} error={file.info?.size === 0 ? "Dosya boş." : "Resim bozuk ya da yarım yazılmış."} retry={retry} tile={tile} />;
   if (!file.info) return <div className="media-wait" data-tile={tile || undefined} aria-busy="true" />;
   return (

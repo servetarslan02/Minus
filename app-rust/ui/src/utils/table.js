@@ -109,8 +109,7 @@ export function parseCsv(text) {
 }
 
 /** İlk satırı başlık sayar; boş ve tekrar eden başlıkları adlandırır. */
-export function toTable(rows) {
-  const width = rows.slice(0, 200).reduce((m, r) => Math.max(m, r.length), 0);
+export function toTable(rows, width = rows.slice(0, 200).reduce((m, r) => Math.max(m, r.length), 0)) {
   const seen = new Map();
   const columns = Array.from({ length: width }, (_, i) => {
     const base = String(rows[0]?.[i] ?? "").trim() || `Sütun ${i + 1}`;

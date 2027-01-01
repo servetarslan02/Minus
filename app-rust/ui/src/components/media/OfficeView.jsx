@@ -6,10 +6,24 @@ import { fetchLocal, useFile, useNear } from "./files.js";
 import MediaCard, { BigButton, FileMenu, MediaError, MediaState, OutsideButton, useBig } from "./MediaCard.jsx";
 import { basenameOf, detectMediaKind, formatBytes } from "../../utils/media.js";
 import { readSlides, readWorkbook } from "../../utils/office.js";
+import { checkZip } from "../../utils/unzip.js";
 import { plainBulletCss, plainSymbolsIn } from "../../utils/wordSymbols.js";
 
 const MAX_BYTES = 40 * 1024 * 1024;
+const MAX_PARAGRAPHS = 60_000;
 const ICONS = { docx: FileText, xlsx: FileSpreadsheet, xlsm: FileSpreadsheet, pptx: Presentation };
+
+/** Word'ü çizen kitaplık dosyayı kendi açar; şişen ya da arayüzü donduracak kadar uzun belge ona hiç verilmez. */
+async function checkWord(data) {
+  let paragraphs = 0;
+  await checkZip(data, {
+    seen: (name, chunk) => {
+      if (/^word\/[^/]+\.xml$/.test(name)) paragraphs += chunk.match(/<w:p[ >/]/g)?.length || 0;
+      if (paragraphs > MAX_PARAGRAPHS) throw new Error("Belge burada gösterilemeyecek kadar uzun; kendi programında aç.");
+    },
+  });
+  return { word: data };
+}
 
 /** Word belgesini sayfa düzeniyle çizer. Bağlantılar çalışmaz, gömülü web içeriği alınmaz. */
 function Word({ data, full, file }) {
@@ -65,7 +79,7 @@ function Sheets({ book, full }) {
   const many = book.sheets.length > 1;
   return (
     <>
-      <DataGrid key={sheet.name} table={sheet.table} full={full} toolbar={sheet.table.rows.length > 8} note={sheet.cut ? "Sayfanın ilk 100.000 satırı gösteriliyor." : ""} />
+      <DataGrid key={sheet.name} table={sheet.table} full={full} toolbar={sheet.table.rows.length > 8} note={sheet.more} />
       {many && (
         <Tabs.Root value={sheet.name} onValueChange={setAt}>
           <Tabs.List aria-label="Sayfalar" className="panel-tabs sheet-tabs">
@@ -108,7 +122,7 @@ export default function OfficeView({ path, alt = "", full = false }) {
     const stop = new AbortController();
     (async () => {
       const data = await (await fetchLocal(src, { signal: stop.signal })).arrayBuffer();
-      const next = ext === "docx" ? { word: data } : ext === "pptx" ? { slides: await readSlides(data) } : { book: await readWorkbook(data) };
+      const next = ext === "docx" ? await checkWord(data) : ext === "pptx" ? { slides: await readSlides(data) } : { book: await readWorkbook(data) };
       if (!stop.signal.aborted) setS({ error: "", ...next });
     })().catch((e) => e.name !== "AbortError" && setS({ error: /zip|central|corrupt/i.test(e.message) ? "Dosya bozuk ya da yarım yazılmış." : e.message }));
     return () => stop.abort();
