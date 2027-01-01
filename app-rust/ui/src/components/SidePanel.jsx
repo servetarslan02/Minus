@@ -12,12 +12,12 @@ export const PanelButton = React.forwardRef(function PanelButton({ icon: Icon, l
   );
 });
 
-/** Düğmeye bağlı menü. `items`: `{ id, label, icon?, checked?, danger?, disabled?, onSelect }`; `null` ayraçtır. */
-export function PanelMenu({ label = "Seçenekler", icon = MoreHorizontal, items }) {
+/** Düğmeye bağlı menü. `items`: `{ id, label, icon?, hint?, checked?, danger?, disabled?, onSelect }`; `null` ayraçtır. */
+export function PanelMenu({ label = "Seçenekler", icon = MoreHorizontal, active = false, items }) {
   return (
     <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild>
-        <PanelButton icon={icon} label={label} />
+        <PanelButton icon={icon} label={label} active={active} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content align="end" sideOffset={4} collisionPadding={8} className="panel-menu">
@@ -28,6 +28,7 @@ export function PanelMenu({ label = "Seçenekler", icon = MoreHorizontal, items 
               <Item key={it.id} className="panel-menu-item" disabled={it.disabled} data-danger={it.danger || undefined} checked={it.checked} onSelect={it.onSelect}>
                 {it.icon && <it.icon className="w-3.5 h-3.5 shrink-0 opacity-75" aria-hidden="true" />}
                 <span className="flex-1">{it.label}</span>
+                {it.hint !== undefined && <span className="text-[12px] tabular-nums text-[var(--text-muted)]">{it.hint}</span>}
                 {it.checked && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" aria-hidden="true" />}
               </Item>
             );

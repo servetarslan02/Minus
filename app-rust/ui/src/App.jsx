@@ -47,7 +47,7 @@ import { useStrataUpdate } from "./hooks/useStrataUpdate.js";
 import StrataUpdateToast from "./components/StrataUpdateToast.jsx";
 
 
-import { localDateStr } from "./utils/chatHelpers.js";
+import { sortSessions } from "./utils/sessionGroups.js";
 import ChatSidebar from "./components/chat/ChatSidebar.jsx";
 import ChatTopBar from "./components/chat/ChatTopBar.jsx";
 import ChatWelcome from "./components/chat/ChatWelcome.jsx";
@@ -688,47 +688,13 @@ export default function App() {
     streamingRef, inputTextRef, sendMessageRef, activeSessionRef, setInput,
     sendMessage, enqueuePrompt, toast,
   });
-  const today = localDateStr();
-  const weekAgo = localDateStr(new Date(Date.now() - 7 * 864e5));
-  const sessionActivityMs = (s) => {
-    const u = Number(s?.updated_at_ms || 0);
-    if (u > 0) return u;
-    const c = Date.parse(String(s?.created_at || ""));
-    return Number.isNaN(c) ? 0 : c;
-  };
   const { archivedCount, starredCount, visibleSessions } = useMemo(() => {
-    const archSet = new Set(archivedIds);
-    const archivedCnt = sessions.filter((s) => archSet.has(s.id)).length;
-    const starred = sessions.filter((s) => s.starred && !archSet.has(s.id)).length;
-    const vis = (
-      sbFilter === "archived"
-        ? sessions.filter((s) => archSet.has(s.id))
-        : sbFilter === "starred"
-          ? sessions.filter((s) => s.starred && !archSet.has(s.id))
-          : sessions.filter((s) => !archSet.has(s.id))
-    )
-      .slice()
-      .sort((a, b) => {
-        const starDiff = (b.starred ? 1 : 0) - (a.starred ? 1 : 0);
-        if (starDiff !== 0) return starDiff;
-        const tsDiff = sessionActivityMs(b) - sessionActivityMs(a);
-        if (tsDiff !== 0) return tsDiff;
-        return String(b.created_at || "").localeCompare(String(a.created_at || ""));
-      });
-    const grp = { Yıldızlı: [], Bugün: [], "Son 7 gün": [], "Daha eski": [] };
-    for (const s of vis) {
-      if (s.starred) {
-        grp["Yıldızlı"].push(s);
-        continue;
-      }
-      const actMs = sessionActivityMs(s);
-      const d = actMs > 0 ? localDateStr(new Date(actMs)) : String(s.created_at || "").slice(0, 10);
-      if (d >= today) grp["Bugün"].push(s);
-      else if (d >= weekAgo) grp["Son 7 gün"].push(s);
-      else grp["Daha eski"].push(s);
-    }
-    return { archivedCount: archivedCnt, starredCount: starred, visibleSessions: vis, groups: grp };
-  }, [sessions, sbFilter, archivedIds, today, weekAgo]);
+    const archived = new Set(archivedIds);
+    const open = sessions.filter((s) => !archived.has(s.id));
+    const starred = open.filter((s) => s.starred);
+    const list = sbFilter === "archived" ? sessions.filter((s) => archived.has(s.id)) : sbFilter === "starred" ? starred : open;
+    return { archivedCount: sessions.length - open.length, starredCount: starred.length, visibleSessions: sortSessions(list) };
+  }, [sessions, sbFilter, archivedIds]);
 
   const activeSession = sessions.find((s) => s.id === sessionId) || null;
   const activeModel = status?.active?.model || "Model yükleniyor…";
