@@ -960,10 +960,10 @@ fn turn_id(state: &AppState, sid: Option<&str>) -> String {
 pub(super) fn with_shell_history(state: &AppState, sid: Option<&str>, cwd: &Path, run: impl FnOnce() -> ToolExecResult) -> ToolExecResult {
     static WATCH: std::sync::LazyLock<minus_tools::shell_watch::ShellWatch> = std::sync::LazyLock::new(Default::default);
     let Ok(root) = fs::canonicalize(cwd) else { return run() };
-    let watched = WATCH.before(&root, protected_path_filter());
+    let before = WATCH.before(&root, protected_path_filter());
     let result = run();
-    if watched {
-        WATCH.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history(), protected_path_filter());
+    if let Some(before) = before {
+        before.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history(), protected_path_filter());
     }
     result
 }
