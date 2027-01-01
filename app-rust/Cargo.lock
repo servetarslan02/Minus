@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "minus-agent"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "minus-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "minus-audio"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minus-core",
  "serde_json",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "minus-auth"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "getrandom",
  "minus-core",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "minus-browser"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minus-core",
  "reqwest",
@@ -2209,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "minus-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "minus-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minus-core",
  "minus-memory",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "minus-eval"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minus-agent",
  "serde",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "minus-mcp-server"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minus-core",
  "minus-memory",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "minus-memory"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minus-core",
  "rusqlite",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "minus-proxy"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "minus-rag"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "calamine",
  "encoding_rs",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "minus-scheduler"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "croner",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "minus-tools"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "dom_query",
  "dom_smoothie",
