@@ -26,6 +26,8 @@ Bütün koordinatlar **0-1000** ölçeğindedir ve sana **en son gösterilen** r
 - Öne alma: `activate_element({ title: "..." })`. Açık pencereler: `get_applications_and_windows_list({})`.
 - Kısayol ve yazıda hedef pencereyi `title` ile ver; vermezsen öndeki pencereye gider.
 - Komut satırı için `powershell` aracını kullan, pencereye komut yazma.
+- Çalıştır kutusu, Başlat araması ve Dosya Gezgini'nin adres çubuğuna yazılamaz; yerine `open_application` kullan.
+- Minus'un kendi penceresine tıklanmaz ve yazılmaz; orada bir şey gerekiyorsa kişiden iste.
 
 ## Hız
 Arada bakmak gerekmeyen adımları tek seferde yap: `execute_sequence({ steps: [{ tool: "click_element", args: { x, y } }, { tool: "type_into_element", args: { text: "..." } }] })`. İlk hatada durur ve hangi adımda kaldığını söyler.

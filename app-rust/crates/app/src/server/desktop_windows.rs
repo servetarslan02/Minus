@@ -393,8 +393,15 @@ fn windows_shown() -> Vec<WinInfo> {
     all
 }
 
+#[cfg(not(test))]
 fn is_ours(win: &WinInfo) -> bool {
     win.pid == std::process::id()
+}
+
+/// Testte bütün pencereler bu süreçtendir; Minus'un yerini "Sohbet" tutar.
+#[cfg(test)]
+fn is_ours(win: &WinInfo) -> bool {
+    win.title == "Sohbet"
 }
 
 /// `title`, `process` ya da `Window|...` seçicisiyle anılan pencere. Hiçbiri verilmemişse `None`.
@@ -506,19 +513,89 @@ fn activate(args: &Value) -> Step {
     Ok(Done { text, point: None, acts: true, before: None })
 }
 
-/// Çağrı bir pencere adı veriyorsa onu öne getirir; vermiyorsa öndeki pencere kalır ama Minus'un kendisi olamaz.
-fn aim(args: &Value, keyboard: bool) -> Result<(), String> {
-    if let Some(win) = find_window(args)? {
-        return focus(&win);
-    }
-    if keyboard {
-        let front = win_native::foreground();
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
-        if pid == std::process::id() {
-            return Err("öndeki pencere Minus'un kendisi, tuşlar sohbete giderdi. Hedef pencereyi title ile belirt.".to_string());
+const OURS: &str = "orası Minus'un kendi penceresi; sohbeti ve ayarları yalnızca kişi kullanır. Başka bir pencere hedefliyorsan title ile belirtip activate_element ile öne getir, yoksa bu adımı kişiden iste.";
+
+fn window_info(hwnd: HWND) -> Option<WinInfo> {
+    win_native::list_visible_windows().into_iter().find(|w| w.hwnd == hwnd)
+}
+
+fn refuse_ours(win: Option<&WinInfo>) -> Result<(), String> {
+    if win.is_some_and(is_ours) { Err(OURS.to_string()) } else { Ok(()) }
+}
+
+/// `leaf` öğesinden en üst pencereye kadar sınıf adları ve o yer komut çalıştırıyorsa adı.
+fn command_place_at(leaf: HWND) -> Option<&'static str> {
+    unsafe extern "system" fn combo(h: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            if class_of(h) == "ComboBox" {
+                *(found.0 as *mut bool) = true;
+            }
         }
-        refuse_if_higher(pid)?;
+        BOOL(1)
+    }
+    let root = unsafe { GetAncestor(leaf, GA_ROOT) };
+    let mut inside = Vec::new();
+    let mut at = leaf;
+    for _ in 0..32 {
+        inside.push(class_of(at));
+        if at == root || at.is_invalid() {
+            break;
+        }
+        at = unsafe { GetAncestor(at, GA_PARENT) };
+    }
+    let mut pid = 0;
+    let mut has_combo = false;
+    unsafe {
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        let _ = EnumChildWindows(Some(root), Some(combo), LPARAM(&mut has_combo as *mut bool as isize));
+    }
+    command_place(&win_native::process_name(pid).unwrap_or_default(), &class_of(root), &inside, has_combo)
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn place_error(place: &str) -> String {
+    format!("burası {place}; yazılan şey denetimden geçmeden komut olarak çalışırdı. Komut için powershell aracını, program ya da klasör açmak için open_application kullan.")
+}
+
+/// Klavyenin şu an gideceği yer: Minus'un kendisi, yönetici programı ya da (`keys` zararsız değilse) komut çalıştıran bir yer olamaz.
+fn check_keyboard(harmless: bool) -> Result<(), String> {
+    let front = win_native::foreground();
+    refuse_ours(window_info(front).as_ref())?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
+    refuse_if_higher(pid)?;
+    if harmless {
+        return Ok(());
+    }
+    let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let focus = unsafe { GetGUIThreadInfo(0, &mut gui) }.ok().map(|_| gui.hwndFocus).filter(|h| !h.is_invalid());
+    command_place_at(focus.unwrap_or(front)).map_or(Ok(()), |place| Err(place_error(place)))
+}
+
+/// Fare düğmesinin bırakılacağı yer. Sağ tık ve sürükleme, komut yerine yazı yapıştırabilir; Çalıştır kutusunda sol tık da çalıştırır.
+fn check_mouse(point: (i32, i32), may_paste: bool) -> Result<(), String> {
+    let win = root_window_at(point);
+    refuse_ours(win.as_ref())?;
+    if let Some(w) = &win {
+        refuse_if_higher(w.pid)?;
+    }
+    let leaf = unsafe { WindowFromPoint(POINT { x: point.0, y: point.1 }) };
+    match command_place_at(leaf) {
+        Some(place) if may_paste || place == "Çalıştır kutusu" => Err(place_error(place)),
+        _ => Ok(()),
+    }
+}
+
+/// Çağrı bir pencere adı veriyorsa onu öne getirir; vermiyorsa öndeki pencere kalır. Minus'un kendi penceresi hedef olamaz.
+fn aim(args: &Value) -> Result<(), String> {
+    if let Some(win) = find_window(args)? {
+        refuse_ours(Some(&win))?;
+        focus(&win)?;
     }
     Ok(())
 }
@@ -698,6 +775,7 @@ fn approach(args: &Value, check_target: bool) -> Result<((i32, i32), String, Opt
     } else {
         let want = wanted(args).or_else(|| text_arg(args, &["name"]).map(parse_selector)).ok_or_else(|| "x ve y (0-1000) ya da selector gerekli.".to_string())?;
         let (win, el, screen) = find_element(args, &want)?;
+        refuse_ours(Some(&win))?;
         focus(&win)?;
         // Öne gelirken yerleşim değişmiş olabilir.
         let el = find_element(args, &want).map(|(_, e, _)| e).unwrap_or(el);
@@ -705,12 +783,10 @@ fn approach(args: &Value, check_target: bool) -> Result<((i32, i32), String, Opt
     };
     let by_eye = point_arg(args, "x", "y").is_some();
     if by_eye {
-        aim(args, false)?;
+        aim(args)?;
     }
+    check_mouse(point, false)?;
     let win = root_window_at(point);
-    if let Some(w) = &win {
-        refuse_if_higher(w.pid)?;
-    }
     move_to(point)?;
     let before = grab(monitor_around(Area { x: point.0, y: point.1, w: 1, h: 1 })?).ok();
     if by_eye
@@ -754,6 +830,7 @@ fn click(tool: &str, args: &Value, check_target: bool) -> Step {
     let double = button == "double" || tool == "double_click" || flag(args, "double");
     let times = if double { 2 } else { number(args.get("clicks").or_else(|| args.get("click_count"))).unwrap_or(1.0).clamp(1.0, 3.0) as u32 };
     let (point, label, before) = approach(args, check_target)?;
+    check_mouse(point, button == "right" || button == "middle")?;
     click_here(button, times)?;
     let what = match (button, times) {
         ("right", _) => "Sağ tıklandı",
@@ -771,7 +848,7 @@ fn scroll(args: &Value) -> Step {
     let point = if point_arg(args, "x", "y").is_some() || wanted(args).is_some() {
         approach(args, false)?.0
     } else {
-        aim(args, false)?;
+        aim(args)?;
         let win = target_window(args)?;
         let mut r = RECT::default();
         unsafe { GetWindowRect(win.hwnd, &mut r) }.map_err(|e| e.to_string())?;
@@ -799,10 +876,12 @@ fn drag(args: &Value, check_target: bool) -> Step {
     let to = point_arg(args, "end_x", "end_y").or_else(|| point_arg(args, "x2", "y2")).or_else(|| point_arg(args, "to_x", "to_y"));
     let (from, to) = from.zip(to).ok_or_else(|| "start_x, start_y, end_x, end_y (0-1000) gerekli.".to_string())?;
     let end = view()?.to_screen(to.0, to.1)?;
+    check_mouse(end, true)?;
     let mut start_args = args.clone();
     start_args["x"] = json!(from.0);
     start_args["y"] = json!(from.1);
     let (start, label, before) = approach(&start_args, check_target)?;
+    check_mouse(end, true)?;
     send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
     let moved = (|| {
         for i in 1..=15 {
@@ -812,7 +891,8 @@ fn drag(args: &Value, check_target: bool) -> Step {
             send(&[mouse(MOUSEEVENTF_MOVE, 0)])?;
         }
         std::thread::sleep(Duration::from_millis(40));
-        Ok::<(), String>(())
+        // Sürüklerken başka pencere öne çıktıysa oraya bırakılmaz: Esc sürüklemeyi iptal eder.
+        check_mouse(end, true).inspect_err(|_| drop(win_native::send_vks(&[0x1B])))
     })();
     // Hata olsa da düğme basılı kalmaz.
     send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
@@ -841,12 +921,10 @@ fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
         std::thread::sleep(Duration::from_millis(40));
         (point, before, place) = (Some(p), frame, format!(" {label}"));
     } else {
-        aim(args, true)?;
+        aim(args)?;
     }
+    check_keyboard(false)?;
     let front = win_native::foreground();
-    if win_native::list_visible_windows().iter().any(|w| w.hwnd == front && matches!(w.class_name.as_str(), "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS")) {
-        return Err(Fail::Say("öndeki pencere komut satırı; komutları denetimden geçen powershell aracıyla çalıştır.".into()));
-    }
     let before = before.map_or_else(|| grab(front_monitor()?), Ok).ok();
     if tool == "set_value" || flag(args, "clear_before_typing") || flag(args, "clear") {
         // Ctrl+A çok satırlı eski yazı kutularında çalışmaz, eski metin kalırdı: Ctrl+End, Ctrl+Shift+Home, Delete.
@@ -860,6 +938,8 @@ fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
         if win_native::foreground() != front || cancelled(args) {
             return Err(Fail::Say(format!("yazı yarıda kaldı: {} harften sonra öne başka pencere geçti ya da iş durduruldu.", i * 40)));
         }
+        // Odak, aynı pencerede adres çubuğuna da geçebilir; Enter oraya gitmesin.
+        check_keyboard(false).map_err(|e| format!("yazı {} harften sonra durdu: {e}", i * 40))?;
         let mut inputs = Vec::with_capacity(part.len() * 2);
         for c in part {
             match c {
@@ -874,6 +954,7 @@ fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
     let enter = flag(args, "submit") || flag(args, "press_enter");
     if enter {
         std::thread::sleep(Duration::from_millis(30));
+        check_keyboard(false).map_err(|e| format!("yazı yazıldı ama Enter basılmadı: {e}"))?;
         win_native::send_vks(&[0x0D])?;
     }
     let text = format!("{} harf yazıldı{place}{}", chars.len(), if enter { ", Enter basıldı" } else { "" });
@@ -883,19 +964,28 @@ fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
 fn press_key(args: &Value) -> Step {
     let keys = text_arg(args, &["key", "keys", "shortcut"]).ok_or_else(|| "key gerekli (ör. Enter, Ctrl+S).".to_string())?;
     let vks = parse_key_combo_vks(keys).ok_or_else(|| format!("'{keys}' tuşu tanınmadı. Örnekler: Enter, Tab, Ctrl+S, Alt+F4, Ctrl+Shift+N, F5. Yazı yazmak için type_into_element kullan."))?;
+    if opens_launcher(&vks) {
+        return Err(Fail::Say(format!("{keys} Çalıştır, Başlat ya da arama kutusu açar; oraya yazılan şey denetimsiz komut olur. Program ya da klasör için open_application, komut için powershell aracını kullan.")));
+    }
+    // Pencere yerleşimi ve masaüstü kısayolları sisteme gider; hedef verilmediyse öndeki pencere sorulmaz.
+    let system_wide = vks.contains(&0x5B) && find_window(args)?.is_none();
     if wanted(args).is_some() {
         approach(args, false)?;
         click_here("left", 1)?;
-    } else if vks[0] == 0x5B && text_arg(args, &["title", "process"]).is_none() {
-        // Win kısayolları sisteme gider, hangi pencerenin önde olduğu önemsizdir.
+        std::thread::sleep(Duration::from_millis(40));
     } else {
-        aim(args, true)?;
+        aim(args)?;
     }
+    let harmless = harmless_keys(&vks) || vks.contains(&0x5B);
     let before = grab(front_monitor()?).ok();
     let times = number(args.get("repeat").or_else(|| args.get("count"))).unwrap_or(1.0).clamp(1.0, 50.0) as u32;
     for i in 0..times {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(25));
+        }
+        // Her basıştan önce: bir önceki tuş (Alt+Tab, Alt+F4) başka pencereyi öne getirmiş olabilir.
+        if !system_wide {
+            check_keyboard(harmless)?;
         }
         win_native::send_vks(&vks)?;
     }

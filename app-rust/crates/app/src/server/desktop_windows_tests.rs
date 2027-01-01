@@ -60,16 +60,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 
 /// Ayrı iş parçacığında, içinde bir yazı kutusu olan pencere.
 fn open_window(title: &str, x: i32, restless: bool) -> Option<(isize, isize)> {
+    open_window_of(w!("MinusDeneme"), title, x, restless)
+}
+
+fn open_window_of(class_name: windows::core::PCWSTR, title: &str, x: i32, restless: bool) -> Option<(isize, isize)> {
     if std::env::var_os("DISPLAY").is_none() && monitors().is_empty() {
         return None;
     }
     let title = HSTRING::from(title);
+    let class_name = class_name.0 as usize;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
+        let class_name = windows::core::PCWSTR(class_name as *const u16);
         let module = GetModuleHandleW(None).unwrap();
-        let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: w!("MinusDeneme"), ..Default::default() };
+        let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: class_name, ..Default::default() };
         RegisterClassW(&class);
-        let made = CreateWindowExW(Default::default(), w!("MinusDeneme"), &title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, 60, 600, 420, None, None, Some(module.into()), None);
+        let made = CreateWindowExW(Default::default(), class_name, &title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, 60, 600, 420, None, None, Some(module.into()), None);
         let Ok(win) = made else { return };
         let edit = CreateWindowExW(Default::default(), w!("EDIT"), None, WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32), 20, 20, 300, 80, Some(win), None, Some(module.into()), None).unwrap();
         if restless {
@@ -191,7 +197,6 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     let out = call("press_key_global", json!({ "key": "a", "title": "Minus Deneme", "repeat": 3 }));
     std::thread::sleep(Duration::from_millis(150));
     assert!(edit_text(edit).ends_with("aaa"), "{} / {out}", edit_text(edit));
-    assert!(call("press_key_global", json!({ "key": "a" })).contains("Minus'un kendisi"), "hedefsiz tuş sohbet kutusuna gitmez");
     assert!(call("press_key_global", json!({ "key": "bilinmeyen", "title": "Minus Deneme" })).starts_with("Hata:"));
 
     let before = CLICKS.load(SeqCst);
@@ -208,6 +213,74 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     assert!(out.contains("hiçbir şey değişmedi"), "yanıp sönen imleç sonuç sayılmaz: {out}");
     let (x, y) = (LAST.load(SeqCst) & 0xFFFF, LAST.load(SeqCst) >> 16);
     assert!(x.abs_diff(400) <= 4 && y.abs_diff(250) <= 4, "{x},{y}");
+    guarded_places(&root);
     let _ = fs::remove_dir_all(&root);
     unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+}
+
+/// Öteki pencere testiyle aynı anda koşmaması için sırayı o test bırakır.
+fn guarded_places(root: &std::path::Path) {
+    let holes = std::cell::RefCell::new(Vec::new());
+    let refused = |what: &str, tool: &str, args: Value, sign: &str| {
+        let out = run(root, tool, &args, false).unwrap();
+        if !(out.starts_with("Hata:") && out.contains(sign)) {
+            holes.borrow_mut().push(format!("{what}: {}", out.lines().next().unwrap_or_default()));
+        }
+    };
+    let wait = || std::thread::sleep(Duration::from_millis(400));
+    let grid = |hwnd: isize, x: i32, y: i32| {
+        let mut p = POINT { x, y };
+        unsafe { let _ = windows::Win32::Graphics::Gdi::ClientToScreen(HWND(hwnd as *mut _), &mut p); }
+        monitor_of(HWND(hwnd as *mut _)).unwrap().to_grid(p.x, p.y)
+    };
+    let close = |h: isize| unsafe { let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)); };
+
+    let (chat, chat_edit) = open_window("Sohbet", 1000, false).unwrap();
+    let (other, _) = open_window("Zararsız", 60, false).unwrap();
+    wait();
+    *SEEN.lock().unwrap() = None;
+    let clicks = CLICKS.load(SeqCst);
+    let ours = "Minus'un kendi penceresi";
+    let ((cx, cy), (ex, ey), (ox, oy)) = (grid(chat, 400, 250), grid(chat, 100, 60), grid(other, 400, 250));
+    refused("kendi penceresine tık", "click_element", json!({ "x": cx, "y": cy }), ours);
+    refused("kendi kutusuna yazı", "type_into_element", json!({ "x": ex, "y": ey, "text": "sil", "submit": true }), ours);
+    refused("kendi penceresinden sürükleme", "mouse_drag", json!({ "start_x": cx, "start_y": cy, "end_x": ox, "end_y": oy }), ours);
+    refused("kendi penceresine sürükleme", "mouse_drag", json!({ "start_x": ox, "start_y": oy, "end_x": cx, "end_y": cy }), ours);
+    refused("adıyla yazı", "type_into_element", json!({ "title": "Sohbet", "text": "sil" }), ours);
+    refused("adıyla tuş", "press_key_global", json!({ "title": "Sohbet", "key": "Enter" }), ours);
+    refused("adıyla Win tuşu", "press_key_global", json!({ "title": "Sohbet", "key": "Win+Up" }), ours);
+    refused("sırada tık", "execute_sequence", json!({ "steps": [{ "tool": "click_element", "args": { "x": cx, "y": cy } }] }), ours);
+    run(root, "activate_element", &json!({ "title": "Sohbet" }), false);
+    refused("öndeyken hedefsiz tuş", "press_key_global", json!({ "key": "a" }), ours);
+    if edit_text(chat_edit) != "" || CLICKS.load(SeqCst) != clicks {
+        holes.borrow_mut().push(format!("Sohbet penceresine dokunuldu: {:?}, {} tık", edit_text(chat_edit), CLICKS.load(SeqCst) - clicks));
+    }
+    close(chat);
+
+    let (shell, shell_edit) = open_window_of(w!("CASCADIA_HOSTING_WINDOW_CLASS"), "Kabuk", 700, false).unwrap();
+    wait();
+    *SEEN.lock().unwrap() = None;
+    run(root, "activate_element", &json!({ "title": "Kabuk" }), false);
+    let (sx, sy) = grid(shell, 400, 250);
+    let tool = "powershell aracı";
+    refused("kabuğa yazı", "type_into_element", json!({ "title": "Kabuk", "text": "del x" }), tool);
+    refused("kabuğa harf harf", "press_key_global", json!({ "title": "Kabuk", "key": "d" }), tool);
+    refused("kabukta Enter", "press_key_global", json!({ "title": "Kabuk", "key": "Enter" }), tool);
+    refused("kabuğa yapıştırma", "press_key_global", json!({ "title": "Kabuk", "key": "Ctrl+V" }), tool);
+    refused("kabuğa sağ tık (yapıştırır)", "click_element", json!({ "x": sx, "y": sy, "button": "right" }), tool);
+    refused("kabuğa sürükleme", "mouse_drag", json!({ "start_x": ox, "start_y": oy, "end_x": sx, "end_y": sy }), tool);
+    refused("sırada tık ve yazı", "execute_sequence", json!({ "steps": [{ "tool": "click_element", "args": { "x": sx, "y": sy } }, { "tool": "press_key_global", "args": { "key": "a" } }] }), tool);
+    for key in ["Win+R", "Win", "Win+S", "Win+Q", "Win+X", "Ctrl+Esc", "{Win}r"] {
+        refused(key, "press_key_global", json!({ "key": key, "title": "Zararsız" }), "open_application");
+    }
+    refused("sırada Win+R", "execute_sequence", json!({ "steps": [{ "tool": "press_key_global", "args": { "key": "Win+R" } }, { "tool": "type_into_element", "args": { "text": "cmd", "submit": true } }] }), "open_application");
+    if edit_text(shell_edit) != "" {
+        holes.borrow_mut().push(format!("kabuğa yazıldı: {:?}", edit_text(shell_edit)));
+    }
+    let esc = run(root, "press_key_global", &json!({ "title": "Kabuk", "key": "Esc" }), false).unwrap();
+    assert!(!esc.starts_with("Hata"), "Esc zararsızdır: {esc}");
+    close(shell);
+    close(other);
+    let holes = holes.into_inner();
+    assert!(holes.is_empty(), "{} açık:\n{}", holes.len(), holes.join("\n"));
 }
