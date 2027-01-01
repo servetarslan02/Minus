@@ -466,6 +466,14 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
         if is_summary_asst {
             msg["role"] = json!("user");
         }
+        // Araç çağrısından önce ayrı satıra yazılmış metin, çağrıyı yapan mesajın metnidir.
+        if msg["role"] == "assistant"
+            && msg.get("tool_calls").is_some()
+            && let Some(prev) = normalized.pop_if(|m| m["role"] == "assistant" && m.get("tool_calls").is_none() && m["content"].is_string())
+        {
+            let before = prev["content"].as_str().unwrap_or("");
+            msg["content"] = json!(msg["content"].as_str().filter(|t| !t.is_empty()).map_or_else(|| before.to_string(), |own| format!("{before}\n\n{own}")));
+        }
         let cur_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         if cur_role == "user"
             && normalized

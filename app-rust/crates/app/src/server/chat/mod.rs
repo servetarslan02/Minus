@@ -446,6 +446,8 @@ pub(super) async fn api_send_message(
         let mut last_tool_name = String::new();
         let mut verification_retries: u32 = 0;
         let mut display_checked = false;
+        // İçeriği görünmediği için geri gönderilen yanıt ve `db_tool_history` içindeki yeri.
+        let mut returned_draft: Option<(usize, display_check::Draft)> = None;
         let is_adaptive_effort = reasoning_effort_bg == "auto";
         let mut effective_effort = if is_adaptive_effort {
             let todos_p = session_todos_path(&state_bg, Some(&sid_bg));
@@ -516,6 +518,19 @@ pub(super) async fn api_send_message(
         let max_agent_rounds = read_max_iterations_from_yaml(&state_bg.paths.qwen_yaml);
         // Doluysa araçlar kapatılır ve model bu gerekçeyle son özetini yazar.
         let mut forced_finish: Option<String> = None;
+        // Turun son bölümünden önce yazılıp kullanıcının gördüğü metin, araç geçmişiyle birlikte saklanır.
+        let keep_text = async |history: &mut Vec<Value>, text: &str| {
+            if text.trim().is_empty() {
+                return;
+            }
+            let item = json!({ "role": "assistant", "content": text });
+            history.push(item.clone());
+            push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
+            if user_msg_persisted_in_db {
+                let (db, sid, agent, model) = (state_bg.paths.session_db.clone(), sid_bg.clone(), agent_name.clone(), active_model.clone());
+                let _ = tokio::task::spawn_blocking(move || append_turn_tool_items(&db, &sid, &agent, &model, &[item])).await;
+            }
+        };
         for round in 0usize..max_agent_rounds {
             if cancelled_while_queued {
                 break;
@@ -681,6 +696,7 @@ pub(super) async fn api_send_message(
             if let Some(loop_warn) = outcome.text_loop_warning {
                 text_loop_nudges = text_loop_nudges.saturating_add(1);
                 if text_loop_nudges <= 3 {
+                    keep_text(&mut db_tool_history, &outcome.round_text).await;
                     if !outcome.round_text.trim().is_empty() {
                         messages.push(json!({ "role": "assistant", "content": outcome.round_text }));
                     }
@@ -690,6 +706,7 @@ pub(super) async fn api_send_message(
                     let msg = json!({ "type": "error", "error": loop_warn });
                     push(Bytes::from(format!("data: {msg}\n\n")));
                     sent_stopped = true;
+                    final_round_text = outcome.round_text;
                     break;
                 }
             }
@@ -758,6 +775,10 @@ pub(super) async fn api_send_message(
             if calls_to_run.is_empty() {
                 let pending_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
                 if !pending_recalls.is_empty() {
+                    keep_text(&mut db_tool_history, &round_text).await;
+                    if !round_text.trim().is_empty() {
+                        messages.push(json!({ "role": "assistant", "content": round_text }));
+                    }
                     for recall_txt in pending_recalls {
                         append_user_message_merged(&mut messages, &recall_txt);
                     }
@@ -786,6 +807,7 @@ pub(super) async fn api_send_message(
                             if is_adaptive_effort {
                                 effective_effort = escalate_effort(&effective_effort);
                             }
+                            keep_text(&mut db_tool_history, &round_text).await;
                             if !round_text.trim().is_empty() {
                                 messages.push(json!({ "role": "assistant", "content": round_text }));
                             }
@@ -796,13 +818,20 @@ pub(super) async fn api_send_message(
                     }
                 }
                 // Yanıtta gösterilmek istenen dosya görünmeyecekse model bir kez uyarılır.
-                if !display_checked && !round_text.trim().is_empty() {
+                let stopped = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+                if !display_checked && !stopped && round + 1 < max_agent_rounds && !round_text.trim().is_empty() {
                     display_checked = true;
                     let (root, sid, text) = (state_bg.paths.root.clone(), sid_bg.clone(), round_text.clone());
-                    let feedback = tokio::task::spawn_blocking(move || display_check::feedback(&root, &sid, &text)).await.ok().flatten();
-                    if let Some(feedback) = feedback {
+                    let found = tokio::task::spawn_blocking(move || display_check::check(&root, &sid, &text)).await.ok().flatten();
+                    if let Some(draft) = found {
+                        let row = db_tool_history.len();
+                        keep_text(&mut db_tool_history, &round_text).await;
+                        if let Some(sentence) = sentence_buf.flush() {
+                            push(Bytes::from(format!("data: {}\n\n", json!({ "type": "tts_sentence", "sentence": sentence }))));
+                        }
                         messages.push(json!({ "role": "assistant", "content": round_text }));
-                        append_user_message_merged(&mut messages, &feedback);
+                        append_user_message_merged(&mut messages, &draft.message);
+                        returned_draft = Some((row, draft));
                         continue;
                     }
                 }
@@ -994,6 +1023,45 @@ pub(super) async fn api_send_message(
         let mut actual_cached = turn_telem.cached_tokens;
 
         let was_cancelled = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+        let assistant_to_save = if db_tool_history.is_empty() { full_text.clone() } else { std::mem::take(&mut final_round_text) };
+        // Sohbete yazılan son satır: arada araç çalışmadıysa geri gönderilen yanıt da onun başındadır.
+        let mut saved_text = assistant_to_save.clone();
+        if let Some((row, draft)) = returned_draft {
+            let finished = !was_cancelled && !had_stream_error && !sent_stopped;
+            let later: Vec<&str> = db_tool_history[row + 1..]
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .filter_map(|m| m["content"].as_str())
+                .chain([assistant_to_save.as_str()])
+                .filter(|t| !t.trim().is_empty())
+                .collect();
+            let later = finished.then(|| later.join("\n\n")).filter(|t| !t.is_empty());
+            let alone = row + 1 == db_tool_history.len();
+            let (root, db, sid) = (state_bg.paths.root.clone(), state_bg.paths.session_db.clone(), sid_bg.clone());
+            let settled = tokio::task::spawn_blocking(move || {
+                let text = later.map_or_else(|| draft.text.clone(), |later| draft.mended(&root, &sid, &later));
+                draft.settle_row(&db, &sid, if alone { "" } else { &text });
+                (draft, text)
+            })
+            .await;
+            if let Ok((draft, text)) = settled {
+                if text != draft.text {
+                    push(Bytes::from(format!("data: {}\n\n", json!({ "type": "answer_mended", "from": draft.text, "to": text }))));
+                }
+                if alone && assistant_to_save.trim().is_empty() {
+                    // Karşılıksız kalan uyarı geçmişte kalmaz; geçerli olan ilk yanıttır.
+                    messages.pop_if(|m| m["role"] == "user" && m["content"] == json!(draft.message));
+                }
+                if alone {
+                    db_tool_history.remove(row);
+                    saved_text = [text.as_str(), assistant_to_save.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+                } else if text.is_empty() {
+                    db_tool_history.remove(row);
+                } else {
+                    db_tool_history[row]["content"] = json!(text);
+                }
+            }
+        }
         let concurrent_active = state_bg
             .active_streams
             .lock()
@@ -1122,11 +1190,6 @@ pub(super) async fn api_send_message(
             })
             .await;
         }
-        let assistant_to_save = if db_tool_history.is_empty() {
-            full_text.clone()
-        } else {
-            final_round_text.clone()
-        };
         // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet
         if !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
             let ep_db = state_bg.paths.memory_db.clone();
@@ -1137,7 +1200,7 @@ pub(super) async fn api_send_message(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| content_bg.chars().take(280).collect());
             let ep_tools = turn_tools_used.clone();
-            let ep_lessons: String = assistant_to_save.trim().chars().take(500).collect();
+            let ep_lessons: String = saved_text.trim().chars().take(500).collect();
             tokio::task::spawn_blocking(move || {
                 let _ = minus_memory::record_episodic_run(
                     &ep_db,
@@ -1186,7 +1249,7 @@ pub(super) async fn api_send_message(
             let llm_user_save = llm_user_text_bg.clone();
             let tools_save = db_tool_history.clone();
             let reasoning_save = full_reasoning.clone();
-            let asst_save = assistant_to_save.clone();
+            let asst_save = saved_text;
             let save_ok = tokio::task::spawn_blocking(move || {
                 if user_msg_persisted_in_db {
                     let _ = finalize_turn_assistant_message(

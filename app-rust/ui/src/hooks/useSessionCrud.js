@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { api } from "../api.js";
-import { appendBlock, setCompactionBlock, settleToolBlocks, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
+import { appendBlock, appendStoredText, setCompactionBlock, settleToolBlocks, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
 
 export function useSessionCrud({
   sessionId, setSessionId, sessions,
@@ -144,7 +144,7 @@ export function useSessionCrud({
             blocks = appendBlock(blocks, "reasoning", m.reasoning_content);
           }
           if (m.content) {
-            blocks = appendBlock(blocks, "text", m.content);
+            blocks = appendStoredText(blocks, m.content);
           }
           for (const tc of m.tool_calls || []) {
             blocks = upsertToolBlock(blocks, {

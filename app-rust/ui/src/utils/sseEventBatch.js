@@ -1,4 +1,4 @@
-import { appendBlock, dropPendingCompaction, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
+import { appendBlock, dropPendingCompaction, mendText, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
 
 export function createApplyEventBatch({
   sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
@@ -180,6 +180,8 @@ export function createApplyEventBatch({
           blocks = appendBlock(blocks, "text", chunk);
           meta.liveContent = (meta.liveContent || 0) + 1;
           meta.firstTokenTs = meta.firstTokenTs || turnMetaSnapshot.firstTokenTs || Date.now();
+        } else if (t === "answer_mended") {
+          blocks = mendText(blocks, ev.from || "", ev.to || "");
         } else if (t === "agent_choice_reasoning" || t === "reasoning") {
           const chunk = ev.content || "";
           blocks = appendBlock(blocks, "reasoning", chunk);

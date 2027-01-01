@@ -6753,3 +6753,6 @@ mod yukleme_testleri;
 mod dosya_testleri;
 #[path = "medya_testleri.rs"]
 mod medya_testleri;
+
+#[path = "chat/gosterim_testleri.rs"]
+mod gosterim_testleri;

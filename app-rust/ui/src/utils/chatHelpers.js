@@ -25,6 +25,22 @@ export function appendBlock(blocks, type, chunk) {
   return next;
 }
 
+/** Ayrı satırda saklanmış metni ekler: önceki metinle arasında boş satır kalır, iki yanıt birbirine yapışmaz. */
+export function appendStoredText(blocks, text) {
+  const last = blocks?.[blocks.length - 1];
+  return appendBlock(blocks, "text", last?.type === "text" && last.text ? `\n\n${text}` : text);
+}
+
+/** Sunucu, içeriği görünmeyen yanıtı düzelttiğinde ekrandaki metni de değiştirir; boş metin kalan bloğu kaldırır. */
+export function mendText(blocks, from, to) {
+  const i = from ? (blocks || []).findLastIndex((b) => b.type === "text" && b.text?.includes(from)) : -1;
+  if (i < 0) return blocks;
+  const { text } = blocks[i];
+  const at = text.lastIndexOf(from);
+  const mended = text.slice(0, at) + to + text.slice(at + from.length);
+  return mended.trim() ? blocks.with(i, { ...blocks[i], text: to ? mended : mended.trimStart() }) : blocks.toSpliced(i, 1);
+}
+
 /** Sohbette "buradan öncesi özetlendi" ayracı. Özet sürerken `pending` kalır, bitince aynı blok güncellenir. */
 export function setCompactionBlock(blocks, patch) {
   const next = dropPendingCompaction(blocks);
