@@ -567,7 +567,7 @@ pub fn list_once(root: &Path, max_text: usize, max_all: usize, patience: Duratio
                 }
                 if for_all && !all_over.load(Ordering::Relaxed) {
                     let mut list = all.lock().unwrap_or_else(|e| e.into_inner());
-                    if list.len() >= max_all { all_over.store(true, Ordering::Relaxed) } else { drop(list.insert(path.to_path_buf(), (size, modified))) }
+                    if list.len() >= max_all { all_over.store(true, Ordering::Relaxed) } else { list.insert(path.to_path_buf(), (size, modified)); }
                 }
             }
             if text_over.load(Ordering::Relaxed) && all_over.load(Ordering::Relaxed) { WalkState::Quit } else { WalkState::Continue }

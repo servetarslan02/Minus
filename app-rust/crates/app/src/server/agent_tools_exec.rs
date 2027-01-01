@@ -169,7 +169,7 @@ fn execute_agent_tool_impl(
                     let duration_ms = started.elapsed().as_millis() as u64;
                     let stdout_raw = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
                     // `2>&1` hatayı çıktıya katar; kimlik satırları orada da gürültüdür. Başka çıktıya dokunulmaz.
-                    let stdout_raw = if cmd_str.contains(">&1") { hooks::strip_ps_error_noise(&stdout_raw) } else { stdout_raw };
+                    let stdout_raw = if cmd_str.contains(">&1") && stdout_raw.contains("+ FullyQualifiedErrorId") { hooks::strip_ps_error_noise(&stdout_raw) } else { stdout_raw };
                     let stderr_raw = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
                     // Cargo/git/npm gibi araclar ilerleme satirlarini (Compiling, Doc-tests vb.)
                     // stderr'e yazar ama exit_code 0 doner; yalnizca sifirdan farkli cikis kodu
