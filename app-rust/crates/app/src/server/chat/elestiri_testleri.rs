@@ -107,6 +107,7 @@ async fn real_work_is_tried_and_the_answer_stays_whole() {
     let (last, seen) = shown(&chat, "ASIL_YANIT");
     assert_eq!(last, "ASIL_YANIT: stok.py hazır.\n\nBoş ve bozuk dosyayla denedim, ikisi de geçti; çok büyük dosyayı denemedim.");
     assert_eq!(seen, 1, "yanıt kayıtta bir kez görünür");
+    assert!(notes(&chat)[0].contains("already holds fresh copies"), "{}", notes(&chat)[0]);
     assert!(!session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap().join(".minus-deneme").exists(), "deneme klasörü kalmaz");
 
     chat.send("sağ ol").await;

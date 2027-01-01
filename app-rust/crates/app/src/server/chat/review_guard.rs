@@ -10,6 +10,9 @@ use super::self_review::{page_url, TurnLog, REFUSED};
 use super::*;
 use std::path::Component;
 
+/// İşin kendisi olmayan klasörler: kurulu paketler, derleme çıktıları, denemeler.
+pub(super) const SKIPPED: [&str; 8] = ["node_modules", ".git", "target", "__pycache__", ".venv", "venv", ".pytest_cache", super::review_level::TRIAL_DIR];
+
 pub(super) struct Guard {
     trial: PathBuf,
     folder: PathBuf,
@@ -318,7 +321,6 @@ impl Watch {
     }
 
     fn read(roots: &[(PathBuf, bool)]) -> (HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>, bool) {
-        const SKIPPED: [&str; 8] = ["node_modules", ".git", "target", "__pycache__", ".venv", "venv", ".pytest_cache", super::review_level::TRIAL_DIR];
         let mut seen = HashMap::new();
         let mut stack: Vec<(PathBuf, bool)> = roots.to_vec();
         while let Some((dir, deep)) = stack.pop() {

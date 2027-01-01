@@ -24,7 +24,7 @@ export default function CharacterIntro({ sessionId, empty, children }) {
         </span>
         <div className="min-w-0 flex-1">
           <div className="text-[13px] font-semibold text-[var(--text-primary)] break-words">{character.name}</div>
-          <div className="text-[11.5px] text-[var(--text-muted)]">Bu sohbet karakter kartıyla açıldı.</div>
+          <div className="text-xs text-[var(--text-muted)]">Bu sohbet karakter kartıyla açıldı.</div>
           {character.first_message && (
             <div className="mt-2 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">{character.first_message}</div>
           )}

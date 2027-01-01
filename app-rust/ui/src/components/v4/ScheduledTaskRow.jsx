@@ -26,18 +26,18 @@ function RunHistory({ task }) {
     return () => request.abort();
   }, [task.id, task.running, task.last_run_ms]);
 
-  if (error) return <div className="text-[11px] text-[var(--danger-text)] break-words">{error}</div>;
-  if (!runs) return <div className="text-[11px] text-[var(--text-muted)]">Geçmiş okunuyor…</div>;
-  if (!runs.length) return <div className="text-[11px] text-[var(--text-muted)]">Bu görev henüz çalışıp bitmedi.</div>;
+  if (error) return <div className="text-xs text-[var(--danger-text)] break-words">{error}</div>;
+  if (!runs) return <div className="text-xs text-[var(--text-muted)]">Geçmiş okunuyor…</div>;
+  if (!runs.length) return <div className="text-xs text-[var(--text-muted)]">Bu görev henüz çalışıp bitmedi.</div>;
   return (
     <div className="space-y-1.5">
       {(all ? runs : runs.slice(0, FIRST_SHOWN)).map((run, i) => (
         <details key={`${run.started_at_ms}-${i}`} open={i === 0} className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5">
-          <summary className="cursor-pointer text-[11px] tabular text-[var(--text-secondary)]">
+          <summary className="cursor-pointer text-xs tabular text-[var(--text-secondary)]">
             <span style={{ color: run.ok ? "var(--success-text)" : "var(--danger-text)" }}>{run.ok ? "Başarılı" : "Hata"}</span>
             {` · ${when(run.started_at_ms)} · ${runLength(run)}`}
           </summary>
-          <div className="mt-1.5 max-h-48 overflow-y-auto text-[11px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
+          <div className="mt-1.5 max-h-48 overflow-y-auto text-xs leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
             {runText(task.action_kind, run)}
           </div>
         </details>
@@ -48,7 +48,7 @@ function RunHistory({ task }) {
         </Button>
       )}
       {task.action_kind === "prompt" && (
-        <div className="text-[10.5px] text-[var(--text-muted)]">Konuşmanın tamamı, görevin adını taşıyan sohbette durur.</div>
+        <div className="text-xs text-[var(--text-muted)]">Konuşmanın tamamı, görevin adını taşıyan sohbette durur.</div>
       )}
     </div>
   );

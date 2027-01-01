@@ -950,7 +950,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                         let plan = todos::load_todos(&session_todos_path(&st, Some(&sid)));
                         let open = plan.iter().filter(|t| t["durum"] != "bitti").filter_map(|t| t["aciklama"].as_str().map(String::from)).collect::<Vec<_>>();
                         let trials = self_review::trial_dir(&st, &sid);
-                        let check = log.plan(&request, &answer, &open, &failed_checks, &trials);
+                        let mut check = log.plan(&request, &answer, &open, &failed_checks, &trials);
                         let guard = check.is_some().then(|| {
                             let folder = session_workspace(&st, Some(&sid));
                             // Kendi çalışma klasörü olmayan sohbet Minus'un klasöründedir; orada sürekli yazılır, izlenmez.
@@ -958,6 +958,11 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                             (review_guard::Guard::new(trials.clone(), folder), watch)
                         });
                         let trials = (!trials.exists()).then_some(trials);
+                        // Kullanıcının aynı adlı bir klasörü varsa içine bir şey konmaz.
+                        if let (Some((review_level::Level::Thorough, note)), Some(dir)) = (check.as_mut(), trials.as_deref()) {
+                            let folder = session_workspace(&st, Some(&sid));
+                            note.push_str(&self_review::prepare_trial(dir, &folder, &log.own_files(&folder)));
+                        }
                         (log, check, trials, guard)
                     })
                     .await;

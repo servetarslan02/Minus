@@ -133,7 +133,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
           ? await api("/api/models/server", { method: "POST", body: JSON.stringify({ action }) })
           : await api("/api/models/configure", { method: "POST", timeoutMs: 0, body: JSON.stringify({ id: model.in_ini || model.id, path: model.path, mmproj: model.ini_config?.mmproj || model.suggested_mmproj || "", activate: true }) });
       } else {
-        const payload = { action, model: "" };
+        const payload = { action, model: model?.in_ini || model?.id || "" };
         if (model?.strata_config?.config_path) payload.config_path = model.strata_config.config_path;
         r = await api("/api/strata/server", { method: "POST", body: JSON.stringify(payload) });
       }

@@ -261,6 +261,7 @@ export function createApplyEventBatch({
               passed: Boolean(ev.passed),
               checked: Number(ev.checked || 0),
               failed: Number(ev.failed || 0),
+              unchecked: Number(ev.unchecked || 0),
               attempt: Number(ev.attempt || 1),
               details: Array.isArray(ev.details) ? ev.details : [],
             },

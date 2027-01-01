@@ -185,7 +185,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                           data-testid="turn-verification-badge"
                           title={
                             (m.meta.verification.details || [])
-                              .map((d) => `${d.ok ? "✓" : "✗"} ${d.path}: ${d.message}`)
+                              .map((d) => `${d.check === "unchecked" ? "–" : d.ok ? "✓" : "✗"} ${d.path}: ${d.message}`)
                               .join("\n") || undefined
                           }
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium mt-1 ${
@@ -197,7 +197,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                           {m.meta.verification.passed ? (
                             <>
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>Doğrulandı · {m.meta.verification.checked} dosya</span>
+                              <span>Doğrulandı · {m.meta.verification.checked} dosya{m.meta.verification.unchecked > 0 ? `, ${m.meta.verification.unchecked} dosya denetlenemedi` : ""}</span>
                             </>
                           ) : (
                             <>

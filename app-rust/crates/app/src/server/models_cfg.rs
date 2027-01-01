@@ -1024,6 +1024,19 @@ fn warm_up_if_started(state: &Arc<AppState>, result: &Value) {
     }
 }
 
+/// Motor hangi modelle açıldıysa sohbet de onun örnekleme, özetleme ve düşünme ayarlarını kullanır.
+async fn activate_started_model(state: &Arc<AppState>, body: &Value, started: &Value) {
+    let model = body["model"].as_str().unwrap_or("").trim().to_string();
+    if model.is_empty() || started["ok"] != true || started["already_running"] == true {
+        return;
+    }
+    let yaml = state.paths.qwen_yaml.clone();
+    let saved = tokio::task::spawn_blocking(move || update_model_in_yaml(&yaml, &model, true, None, None, None, None, None, None)).await;
+    if let Ok(Err(e)) = saved {
+        eprintln!("[minus-strata] etkin model kaydedilemedi: {e}");
+    }
+}
+
 pub(super) async fn api_strata_server(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -1053,6 +1066,7 @@ pub(super) async fn api_strata_server(
             })
                 .await
                 .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            activate_started_model(&state, &body, &res).await;
             warm_up_if_started(&state, &res);
             Json(res)
         }
@@ -1079,6 +1093,7 @@ pub(super) async fn api_strata_server(
             })
             .await
             .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+            activate_started_model(&state, &body, &res).await;
             warm_up_if_started(&state, &res);
             Json(res)
         }

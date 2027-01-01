@@ -505,3 +505,25 @@ fn second_audit_table() {
     println!("ikinci denetim kümesi: yanlış {wrong}/{}", cases.len());
     assert_eq!(wrong, 0);
 }
+
+#[test]
+fn the_trial_folder_is_ready_before_the_model_starts() {
+    let dir = env::temp_dir().join(format!("minus_deneme_hazir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let (chat, away) = (dir.join("sohbet"), dir.join("baska"));
+    for (path, text) in [(chat.join("kodlar/is.py"), "1"), (chat.join("kodlar/alt/veri.csv"), "2"), (chat.join("kodlar/node_modules/x.js"), "3"), (away.join("a.py"), "4"), (away.join("kisisel.txt"), "5")] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let trial = chat.join(super::review_level::TRIAL_DIR);
+    let note = prepare_trial(&trial, &chat, &[chat.join("kodlar/is.py")]);
+    assert!(note.contains("is.py") && note.contains("veri.csv") && note.contains("cwd"), "{note}");
+    assert!(trial.join("is.py").is_file() && trial.join("alt/veri.csv").is_file() && !trial.join("node_modules").exists());
+    fs::remove_dir_all(&trial).unwrap();
+    // Sohbet klasörünün dışındaki işte yalnızca değişen dosya kopyalanır, komşuları değil.
+    let note = prepare_trial(&trial, &chat, &[away.join("a.py")]);
+    assert!(note.contains("a.py") && trial.join("a.py").is_file() && !trial.join("kisisel.txt").exists(), "{note}");
+    // Silinmiş bir dosya notu boş bırakır ama klasör yine açıktır.
+    assert!(prepare_trial(&trial, &chat, &[away.join("yok.py")]).is_empty() && trial.is_dir());
+    let _ = fs::remove_dir_all(&dir);
+}

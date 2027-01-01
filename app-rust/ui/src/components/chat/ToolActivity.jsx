@@ -50,14 +50,14 @@ export function ReasoningBlock({ text, live = false }) {
       >
         <Sparkles className={`w-3 h-3 shrink-0 opacity-70 ${live ? "animate-pulse text-[var(--accent-text)]" : ""}`} />
         <span className="font-normal">{live ? "Düşünüyor…" : "Düşünme süreci"}</span>
-        {!live && length > 0 && <span className="text-[11px] font-mono opacity-65">· {length.toLocaleString("tr-TR")} krk</span>}
+        {!live && length > 0 && <span className="text-xs font-mono opacity-65">· {length.toLocaleString("tr-TR")} krk</span>}
         <ChevronRight className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 ${open ? "rotate-90" : ""}`} />
       </button>
       {open && (
         <AutoScrollPane
           as="pre"
           contentKey={`${length}-${live ? 1 : 0}`}
-          className="px-3 pb-2.5 pt-2 border-t border-[var(--border-subtle)] font-mono text-[11.5px] leading-relaxed text-[var(--text-secondary)]/85 whitespace-pre-wrap break-words max-h-[200px] overflow-y-auto"
+          className="px-3 pb-2.5 pt-2 border-t border-[var(--border-subtle)] font-mono text-xs leading-relaxed text-[var(--text-secondary)]/85 whitespace-pre-wrap break-words max-h-[200px] overflow-y-auto"
         >
           {text}
           {live && <span className="inline-block w-1.5 h-3 bg-[var(--accent)] animate-pulse ml-0.5 align-middle rounded-sm" />}
