@@ -1,16 +1,39 @@
 // Belirteç tahmini; ağırlıkların kaynağı `minus_agent::estimate_tokens`.
 export function estimateTextTokens(text) {
+  const s = text || "";
   let units = 0;
-  for (const ch of text || "") {
-    if (/[a-zA-Z]/.test(ch)) units += 25;
-    else if (/[0-9]/.test(ch)) units += 130;
-    else if (ch === "\n") units += 110;
-    else if (ch > "\x7f") units += 95;
-    else if (/\s/.test(ch)) units += 3;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c > 127) units += c >= 0xdc00 && c <= 0xdfff ? 0 : 95; // çift kodlu harfin ikinci yarısı sayılmaz
+    else if ((c | 32) >= 97 && (c | 32) <= 122) units += 25;
+    else if (c >= 48 && c <= 57) units += 130;
+    else if (c === 10) units += 110;
+    else if (c === 32 || (c >= 9 && c <= 13)) units += 3;
     else units += 55;
   }
   return Math.ceil(units / 100);
 }
+
+// Sohbet her yazı parçasında yeniden sayılmaz: bitmiş parçanın sayısı saklanır, yalnız büyüyen parça yeniden sayılır.
+const counted = new WeakMap();
+function countOnce(item, mark, count) {
+  const known = counted.get(item);
+  if (known?.mark === mark) return known.tokens;
+  const tokens = count();
+  counted.set(item, { mark, tokens });
+  return tokens;
+}
+
+function toolTokens(b) {
+  const args = typeof b.args === "string" ? b.args : null;
+  // `result` zaten stdout ile stderr'in birleşimidir; yalnızca biri sayılır.
+  const out = b.result || [b.stdout, b.stderr, b.out].filter(Boolean).join("\n");
+  // Canlı akışta `offloadedPath`, veritabanından `offloaded_path` gelir.
+  const inContext = (b.offloadedPath || b.offloaded_path) && out.length > 2400 ? out.slice(0, 2400) : out;
+  return countOnce(b, `${inContext.length}/${args?.length ?? "o"}`, () => 16 + estimateTextTokens(b.name) + estimateTextTokens(args ?? JSON.stringify(b.args || {})) + estimateTextTokens(inContext));
+}
+
+const textTokens = (item, text = "") => countOnce(item, text.length, () => estimateTextTokens(text));
 
 /** Modelin olduğu gibi gördüğü kısım: son özet ayracından sonrası. */
 function sinceLastCompaction(messages) {
@@ -128,36 +151,14 @@ export function computeContextRingState({
   const { messages: activeMessages, compacted } = sinceLastCompaction(messages);
   for (const m of activeMessages) {
     if (m.role === "user") {
-      estUser += 4 + estimateTextTokens(m.content || "") + (m.image ? 256 : 0);
+      estUser += 4 + textTokens(m, m.content || "") + (m.image ? 256 : 0);
     } else if (m.role === "assistant") {
       estAssistant += 4;
-      if (Array.isArray(m.blocks) && m.blocks.length > 0) {
-        for (const b of m.blocks) {
-          if (b.type === "text") {
-            estAssistant += estimateTextTokens(b.text || "");
-          } else if (b.type === "reasoning" || b.type === "think") {
-            estThink += estimateTextTokens(b.text || "");
-          } else if (b.type === "tool") {
-            const argsStr =
-              typeof b.args === "string" ? b.args : JSON.stringify(b.args || {});
-            // b.result zaten stdout+stderr birleşimidir; çift sayımı önlemek için yalnızca biri alınır.
-            const rawOut =
-              b.result || [b.stdout, b.stderr, b.out].filter(Boolean).join("\n");
-            // Canlı akışta sseEventBatch `offloadedPath` (camelCase), DB yüklemede `offloaded_path` gelebilir.
-            const isOffloaded = Boolean(b.offloadedPath || b.offloaded_path);
-            const ctxOut =
-              isOffloaded && rawOut.length > 2400
-                ? rawOut.slice(0, 2400)
-                : rawOut;
-            estTool +=
-              16 +
-              estimateTextTokens(b.name || "") +
-              estimateTextTokens(argsStr) +
-              estimateTextTokens(ctxOut);
-          }
-        }
-      } else {
-        estAssistant += estimateTextTokens(m.content || "");
+      if (!m.blocks?.length) estAssistant += textTokens(m, m.content || "");
+      for (const b of m.blocks || []) {
+        if (b.type === "text") estAssistant += textTokens(b, b.text || "");
+        else if (b.type === "reasoning" || b.type === "think") estThink += textTokens(b, b.text || "");
+        else if (b.type === "tool") estTool += toolTokens(b);
       }
     }
   }

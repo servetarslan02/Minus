@@ -40,7 +40,7 @@ pub(crate) fn build_webview2_flags(enable_cdp: bool) -> String {
         "--disk-cache-size=16777216",
         "--media-cache-size=4194304",
         "--disable-features=BackForwardCache,Translate,OptimizationHints,MediaRouter,msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion,AutofillServerCommunication,DialMediaRouteProvider,InterestFeedContentSuggestions,Spellcheck",
-        "--js-flags=\"--max-old-space-size=256\"",
+        "--js-flags=\"--max-old-space-size=1536\"",
     ]);
     flags.join(" ")
 }

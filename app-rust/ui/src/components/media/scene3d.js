@@ -236,6 +236,31 @@ export function prepareModel(root, { shadows = true } = {}) {
   });
 }
 
+/** Hareket sırasında çözünürlük: ekran kartı yetişemiyorsa (ağır model, arkada çalışan başka iş) kademe kademe iner,
+ * hareket bitince tam çözünürlük döner. Kare aralıkları ms. */
+export function framePace(full) {
+  const steps = [1, 0.75, 0.5];
+  let step = 0;
+  let slow = 0;
+  let fast = 0;
+  return {
+    full,
+    moving(gap) {
+      if (gap > 200) return full * steps[step]; // ilk kare ya da arka plandan dönüş
+      slow = gap > 34 ? slow + 1 : 0;
+      fast = gap > 0 && gap < 20 ? fast + 1 : 0;
+      if (slow >= 4 && step < steps.length - 1) {
+        step += 1;
+        slow = 0;
+      } else if (fast >= 90 && step > 0) {
+        step -= 1;
+        fast = 0;
+      }
+      return full * steps[step];
+    },
+  };
+}
+
 /** Ekrandaki görüntüleyici. Aynı anda bir kare çizer; `draw()` istenmeden ekran kartı çalışmaz. */
 export function createViewer(host, { dark, onLost }) {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "low-power" });
@@ -270,11 +295,20 @@ export function createViewer(host, { dark, onLost }) {
   let settle = 0;
   let dead = false;
 
+  const pace = framePace(Math.min(window.devicePixelRatio || 1, 2));
+  const sharpen = (ratio) => {
+    if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
+  };
   const live = () => visible && !document.hidden && (controls.autoRotate || (mixer && playing));
+  // `raf` kare çizilirken dolu kalır: `controls.update()` "change" yayınca `draw()` ikinci bir döngü başlatmasın.
   const loop = () => {
-    raf = 0;
-    if (dead || !visible || document.hidden) return;
-    const dt = Math.min(clock.getDelta(), 0.1);
+    if (dead || !visible || document.hidden) {
+      raf = 0;
+      return;
+    }
+    const gap = clock.getDelta();
+    const dt = Math.min(gap, 0.1);
+    sharpen(pace.moving(gap * 1000));
     if (mixer && playing) {
       mixer.update(dt);
       renderer.shadowMap.needsUpdate = true;
@@ -284,7 +318,14 @@ export function createViewer(host, { dark, onLost }) {
     if (live() || settle > 0) {
       settle -= 1;
       raf = requestAnimationFrame(loop);
-    } else clock.stop();
+      return;
+    }
+    raf = 0;
+    clock.stop();
+    if (pace.full !== renderer.getPixelRatio()) {
+      sharpen(pace.full);
+      renderer.render(scene, camera);
+    }
   };
   const draw = () => {
     if (raf || dead) return;

@@ -87,3 +87,14 @@ test("3B dosyanın içine gömülü doku ve veri, içerik politikasının kapatt
   assert.ok(scene.includes(".register((parser) => insideFiles(parser, manager))"));
   for (const f of ["media/ImageView.jsx", "media/Lightbox.jsx"]) assert.ok(!/fetch\((src|shot\.src)\)/.test(readFileSync(new URL(`../components/${f}`, import.meta.url), "utf8")), f);
 });
+
+test("3B sahne yetişemeyen ekran kartında çözünürlüğü iner, rahatlayınca geri çıkar", async () => {
+  const { framePace } = await import("../components/media/scene3d.js");
+  const pace = framePace(2);
+  const run = (gap, n) => Array.from({ length: n }, () => pace.moving(gap)).at(-1);
+  assert.equal(run(16, 50), 2);
+  assert.equal(run(50, 4), 1.5);
+  assert.equal(run(50, 20), 1, "en az yarısı");
+  assert.equal(pace.moving(5000), 1, "arka plandan dönüş yavaş kare sayılmaz");
+  assert.equal(run(10, 180), 2);
+});

@@ -1,8 +1,12 @@
+const FLUSH_MS = 40; // ekran saniyede en çok 25 kez güncellenir; gözün fark etmediği kareler işlemciyi modele bırakır
+
 export async function readSseStream(reader, applyEventBatch) {
   const dec = new TextDecoder();
   let buf = "";
   let pendingEvents = [];
   let rafId = null;
+  let waiting = 0;
+  let lastFlush = 0;
 
   const scheduleFrame =
     typeof requestAnimationFrame === "function"
@@ -12,6 +16,8 @@ export async function readSseStream(reader, applyEventBatch) {
     typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
 
   const flushPending = () => {
+    clearTimeout(waiting);
+    waiting = 0;
     if (rafId !== null) {
       cancelFrame(rafId);
       rafId = null;
@@ -24,16 +30,18 @@ export async function readSseStream(reader, applyEventBatch) {
   };
 
   const scheduleFlush = () => {
-    if (rafId === null) {
+    if (rafId !== null || waiting) return;
+    const frame = () => {
+      waiting = 0;
       rafId = scheduleFrame(() => {
         rafId = null;
-        if (pendingEvents.length) {
-          const batch = pendingEvents;
-          pendingEvents = [];
-          applyEventBatch(batch);
-        }
+        lastFlush = Date.now();
+        flushPending();
       });
-    }
+    };
+    const wait = FLUSH_MS - (Date.now() - lastFlush);
+    if (wait > 0) waiting = setTimeout(frame, wait);
+    else frame();
   };
 
   const parseLine = (ln) => {

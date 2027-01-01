@@ -35,7 +35,8 @@ const FILTERS = [
   { id: "starred", label: "Yıldızlı" },
   { id: "archived", label: "Arşiv" },
 ];
-const fullTime = (s) => new Date(activityMs(s)).toLocaleString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const dayAndTime = new Intl.DateTimeFormat("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const fullTime = (s) => dayAndTime.format(activityMs(s));
 
 export default function ChatSidebar({ ctx }) {
   const renameEscRef = useRef(false);
