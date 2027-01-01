@@ -165,7 +165,16 @@ pub fn validate_strata_patch(patch: &Value) -> Result<(), String> {
     if text(["strata_spec_min_p", "spec_min_p"]).is_some_and(|v| !v.parse::<f64>().is_ok_and(|n| (0.0..=1.0).contains(&n))) {
         return Err("Tahmini kabul eşiği 0 ile 1 arasında olmalı.".into());
     }
-    let counts: [([&str; 2], u64, &str); 9] = [
+    if let Some(line) = patch.get("strata_extra_args").and_then(Value::as_str) {
+        parse_free_flags(line)?;
+    }
+    if text(["strata_loop_recovery"; 2]).is_some_and(|v| !matches!(v.as_str(), "off" | "stop" | "recover")) {
+        return Err("Düşünme döngüsü: off, stop ya da recover olmalı.".into());
+    }
+    let counts: [([&str; 2], u64, &str); 12] = [
+        (["strata_repeat_stop_tokens"; 2], 1_048_576, "Aynı parçayı yineleyince durdur"),
+        (["strata_chat_cache_mib"; 2], 1_048_576, "RAM'de bekleyen sohbetler"),
+        (["strata_chat_cache_slots"; 2], 64, "RAM'de bekleyen sohbet sayısı"),
         (["strata_vram_reserve", "vram_reserve_mib"], 131_072, "Ekran kartında boş bırak"),
         (["strata_ram_keep_gib", "ram_keep_gib"], 1024, "RAM'de boş bırak"),
         (["strata_reasoning_budget_tokens", "reasoning_budget_tokens"], 1_048_576, "Düşünme sınırı"),
@@ -180,6 +189,123 @@ pub fn validate_strata_patch(patch: &Value) -> Result<(), String> {
         // `parallel` llama.cpp alanıyla aynı adı taşır ve orada "auto" olabilir.
         if let Some(value) = text(keys).filter(|v| v != "auto" && !whole(v, max)) {
             return Err(format!("{label}: 0 ile {max} arasında bir tam sayı olmalı ({value} yazıldı)."));
+        }
+    }
+    Ok(())
+}
+
+/// Ekranda ayarı olan ya da Minus'un kendi yazdığı bayraklar; serbest satırdan verilemez.
+const OWN_FLAGS: [&str; 11] = [
+    "--vram-reserve-mib", "--spec", "--batch", "--batch-mtp", "--parallel", "--resident-budget-gib", "--ple-io",
+    "--conversation-cache-min-free-mib", "--conversation-cache-mib", "--conversation-cache-slots", "--deterministic",
+];
+/// Model dosyasını, kapıyı ya da yazılacak yeri değiştiren bayraklar.
+const CLOSED_FLAGS: [&str; 12] = [
+    "--native", "--model", "--pack", "--ple-gguf", "--mmproj", "--mtp", "--serve", "--host", "--port", "--expert-profile", "--draft-model", "--info",
+];
+
+fn is_free_flag(name: &str) -> bool {
+    !OWN_FLAGS.contains(&name) && !MANAGED.iter().any(|(f, _)| *f == name)
+}
+
+/// Kişinin ekranda karşılığı olmayan bayrakları, tek satır hâlinde.
+fn free_flags(cfg: &Value) -> String {
+    let words = groups(cfg.get("user_args")).into_iter().filter(|g| is_free_flag(flag(g))).flatten();
+    words.filter_map(|w| w.as_str().map(str::to_string)).collect::<Vec<_>>().join(" ")
+}
+
+fn parse_free_flags(line: &str) -> Result<Vec<Vec<Value>>, String> {
+    let words: Vec<Value> = line.split_whitespace().map(|w| json!(w)).collect();
+    let list = groups(Some(&Value::Array(words)));
+    for group in &list {
+        let name = flag(group);
+        let plain = name.strip_prefix("--").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        if !plain {
+            return Err(format!("Ek motor seçenekleri \"--ad değer\" biçiminde olmalı: {}", group[0].as_str().unwrap_or("")));
+        }
+        if !is_free_flag(name) {
+            return Err(format!("{name} seçeneğinin ekranda kendi ayarı var; oradan değiştirin."));
+        }
+        if CLOSED_FLAGS.contains(&name) || name.starts_with("--dump-") || name.starts_with("--tokens") || name.ends_with("-gguf") || name.ends_with("-dir") || name.ends_with("-save") {
+            return Err(format!("{name} dosya ya da bağlantı değiştirdiği için buradan verilemez."));
+        }
+    }
+    Ok(list)
+}
+
+/// Strata'da bulunup eskiden Minus'tan yönetilemeyen seçeneklerin profildeki değerleri.
+pub(crate) fn advanced(cfg: &Value) -> Value {
+    let args = Value::Array(effective_args(cfg));
+    let value = |name: &str| groups(Some(&args)).iter().find(|g| flag(g) == name).map(|g| g.get(1).and_then(Value::as_str).unwrap_or("").to_string());
+    let recovery = match &cfg["reasoning_loop_recovery"] {
+        Value::Bool(true) => "recover",
+        Value::String(mode) if mode == "stop" || mode == "recover" => mode,
+        _ => "off",
+    };
+    json!({
+        "answer_room": cfg["answer_room"] != false,
+        "loop_recovery": recovery,
+        "repeat_stop_tokens": cfg["repeat_stop_tokens"].as_u64().unwrap_or(256).to_string(),
+        "level_at_end": cfg["effort_position"] == "end" && cfg.pointer("/env/STRATA_Q4_TAIL_EFFORT").is_some_and(|v| v == "1"),
+        "deterministic": value("--deterministic").is_some(),
+        "chat_cache_mib": value("--conversation-cache-mib").unwrap_or_else(|| "auto".into()),
+        "chat_cache_slots": value("--conversation-cache-slots").unwrap_or_else(|| "4".into()),
+        "extra_args": free_flags(cfg),
+    })
+}
+
+/// Ekrandan gelen gelişmiş seçenekleri Strata'nın okuduğu yere yazar; gönderilmeyen seçenek değişmez.
+pub(crate) fn apply_advanced(obj: &mut Map<String, Value>, patch: &Value) -> Result<(), String> {
+    let text = |key: &str| patch.get(key).filter(|v| !v.is_null()).map(|v| v.as_str().map_or_else(|| v.to_string(), |s| s.trim().to_string()));
+    let on = |key: &str| patch.get(key).and_then(Value::as_bool);
+    if let Some(keep) = on("strata_answer_room") {
+        if keep { obj.remove("answer_room"); } else { obj.insert("answer_room".into(), json!(false)); }
+    }
+    match text("strata_loop_recovery").as_deref() {
+        Some("off") => { obj.remove("reasoning_loop_recovery"); }
+        Some(mode @ ("stop" | "recover")) => { obj.insert("reasoning_loop_recovery".into(), json!(mode)); }
+        _ => {}
+    }
+    if let Some(n) = text("strata_repeat_stop_tokens").and_then(|v| v.parse::<u64>().ok()) {
+        if n == 256 { obj.remove("repeat_stop_tokens"); } else { obj.insert("repeat_stop_tokens".into(), json!(n)); }
+    }
+    if let Some(at_end) = on("strata_level_at_end") {
+        let env = obj.entry("env").or_insert_with(|| json!({}));
+        if let Some(env) = env.as_object_mut() {
+            if at_end { env.insert("STRATA_Q4_TAIL_EFFORT".into(), json!("1")); } else { env.remove("STRATA_Q4_TAIL_EFFORT"); }
+        }
+        obj.insert("effort_position".into(), json!(if at_end { "end" } else { "start" }));
+    }
+    let drop_everywhere = |obj: &mut Map<String, Value>, name: &str| {
+        for key in ["args", "args_written"] {
+            if obj.contains_key(key) {
+                let kept: Vec<Value> = groups(obj.get(key)).into_iter().filter(|g| flag(g) != name).flatten().collect();
+                obj.insert(key.into(), Value::Array(kept));
+            }
+        }
+        set_pinned(obj, name, None);
+    };
+    if let Some(fixed) = on("strata_deterministic") {
+        drop_everywhere(obj, "--deterministic");
+        if fixed {
+            set_pinned(obj, "--deterministic", Some(Vec::new()));
+        }
+    }
+    for (key, name, standard) in [("strata_chat_cache_mib", "--conversation-cache-mib", "auto"), ("strata_chat_cache_slots", "--conversation-cache-slots", "4")] {
+        if let Some(value) = text(key).filter(|v| !v.is_empty()) {
+            drop_everywhere(obj, name);
+            if value != standard {
+                set_pinned(obj, name, Some(vec![json!(value)]));
+            }
+        }
+    }
+    if let Some(line) = text("strata_extra_args") {
+        let wanted = parse_free_flags(&line)?;
+        for old in groups(obj.get("user_args")).iter().map(|g| flag(g).to_string()).filter(|f| is_free_flag(f)) {
+            set_pinned(obj, &old, None);
+        }
+        for group in wanted {
+            set_pinned(obj, flag(&group), Some(group[1..].to_vec()));
         }
     }
     Ok(())
@@ -337,6 +463,34 @@ mod tests {
         }
         for good in [json!({ "strata_kv": "fp8" }), json!({ "strata_prefill": "auto:16384" }), json!({ "strata_expert_cache": 4096 }), json!({ "parallel": "auto" })] {
             assert!(validate_strata_patch(&good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn strata_options_without_a_screen_can_be_managed() {
+        let p = Profile::new("gelismis", json!({ "user_args": ["--prompt-cache", "12"] }));
+        let shown = p.shown()["advanced"].clone();
+        assert_eq!(shown, json!({ "answer_room": true, "loop_recovery": "off", "repeat_stop_tokens": "256", "level_at_end": false,
+            "deterministic": false, "chat_cache_mib": "auto", "chat_cache_slots": "4", "extra_args": "--prompt-cache 12" }));
+        let all = json!({ "strata_answer_room": false, "strata_loop_recovery": "stop", "strata_repeat_stop_tokens": "64", "strata_level_at_end": true,
+            "strata_deterministic": true, "strata_chat_cache_mib": "4096", "strata_chat_cache_slots": "8", "strata_extra_args": "--prompt-cache-every 8192 --prompt-cache-tail" });
+        assert_eq!(p.save(all)["needs_restart"], true);
+        let file = p.file();
+        assert_eq!((&file["answer_room"], &file["reasoning_loop_recovery"], &file["repeat_stop_tokens"]), (&json!(false), &json!("stop"), &json!(64)));
+        assert_eq!((&file["effort_position"], &file["env"]["STRATA_Q4_TAIL_EFFORT"]), (&json!("end"), &json!("1")));
+        let args: Vec<String> = effective_args(&file).iter().map(|a| a.as_str().unwrap().into()).collect();
+        let line = args.join(" ");
+        for part in ["--deterministic", "--conversation-cache-mib 4096", "--conversation-cache-slots 8", "--prompt-cache-every 8192 --prompt-cache-tail"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(!line.contains("--prompt-cache 12"));
+        p.save(json!({}));
+        assert_eq!(p.shown()["advanced"]["extra_args"], "--prompt-cache-every 8192 --prompt-cache-tail", "gönderilmeyen seçenek korunur");
+        p.save(json!({ "strata_answer_room": true, "strata_loop_recovery": "off", "strata_repeat_stop_tokens": "256", "strata_level_at_end": false,
+            "strata_deterministic": false, "strata_chat_cache_mib": "auto", "strata_chat_cache_slots": "4", "strata_extra_args": "--prompt-cache 12" }));
+        assert_eq!(p.shown()["advanced"], shown, "her seçenek eski hâline döner");
+        for bad in ["--native C:\\\\x.gguf", "--port 80", "--kv int8", "--dump-logits x", "rm -rf", "--conversation-spill-dir C:\\\\x", "--A"] {
+            assert!(validate_strata_patch(&json!({ "strata_extra_args": bad })).is_err(), "{bad}");
         }
     }
 

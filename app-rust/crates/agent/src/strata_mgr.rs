@@ -639,6 +639,7 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
         })
         .unwrap_or_default();
     out.insert("user_args".into(), json!(user_args));
+    out.insert("advanced".into(), strata_settings::advanced(&v));
     out.insert("files".into(), Value::Object(files_map));
     Some(Value::Object(out))
 }
@@ -1370,6 +1371,7 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
         }
     }
 
+    strata_settings::apply_advanced(obj, patch)?;
     strata_settings::release_old_pins(obj, patch);
     strata_settings::align(obj);
     let restart = strata_settings::needs_restart(&before, &cfg);
