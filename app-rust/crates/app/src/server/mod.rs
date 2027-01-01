@@ -38,7 +38,6 @@ use minus_rag::{
     chunk_text_smart, embed_texts, EmbedRole, find_local_embedding_gguf, start_embedding_server,
     RagStore, DEFAULT_EMBED_PORT,
 };
-use minus_scheduler::tick_due_tasks;
 use minus_mcp_server::McpRegistryStore;
 use minus_core::{
     now_ms, parse_ini_sections, port_open,
@@ -129,6 +128,7 @@ mod tools_dispatch;
 
 use agent_mcp_bridge::*;
 use agent_schema::*;
+#[cfg(test)]
 use bg_jobs::*;
 use agent_tools_exec::*;
 use chat::*;

@@ -48,6 +48,7 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/scheduled-tasks", get(system::api_scheduled_tasks_list).post(system::api_scheduled_tasks_create))
         .route("/api/scheduled-tasks/{id}", delete(system::api_scheduled_tasks_delete))
         .route("/api/scheduled-tasks/{id}/toggle", post(system::api_scheduled_tasks_toggle))
+        .route("/api/scheduled-tasks/{id}/runs", get(system::api_scheduled_tasks_runs))
         .route("/api/tool-tasks", get(system::api_tool_tasks_list))
         .route("/api/tool-tasks/{id}/cancel", post(system::api_tool_tasks_cancel))
         .route("/api/audio/control", post(system::api_audio_control))

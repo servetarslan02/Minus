@@ -141,15 +141,15 @@ fn execute_agent_tool_impl(
                     })
                 });
 
+                let task_id = args.get("_task_id").and_then(|v| v.as_str()).unwrap_or("");
                 let deadline = started + std::time::Duration::from_secs(timeout_secs);
-                let mut exited_code: Option<Option<i32>> = None;
-                while std::time::Instant::now() < deadline {
-                    if let Ok(Some(st)) = child.try_wait() {
-                        exited_code = Some(st.code());
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                }
+                let Ok(exited_code) = wait_for_command(&mut child, deadline, task_id) else {
+                    let partial = trim_head_tail(shared_out.lock().unwrap_or_else(|e| e.into_inner()).trim_end(), 4000);
+                    return ToolExecResult::error_only(
+                        format!("Komut kullanıcı tarafından durduruldu; süreçleri kapatıldı.\n{partial}").trim_end().to_string(),
+                        started.elapsed().as_millis() as u64,
+                    );
+                };
 
                 if let Some(exit_code) = exited_code {
                     let _ = child.wait();
@@ -215,6 +215,7 @@ fn execute_agent_tool_impl(
                         &cwd,
                         child,
                         shared_out.clone(),
+                        [out_handle, err_handle].into_iter().flatten().collect(),
                         started_ms,
                     );
                     let partial = shared_out.lock().unwrap_or_else(|e| e.into_inner()).trim_end().to_string();
@@ -229,8 +230,9 @@ fn execute_agent_tool_impl(
             Err(e) => ToolExecResult::error_only(format!("Çalıştırma hatası: {e}"), started.elapsed().as_millis() as u64),
         };
     }
-    if let Some(res) = bg_jobs::try_exec_bg_job_tool_with_ctx(state_arc, Some(state), sid, name, args) {
-        return ToolExecResult::from_text(res, started.elapsed().as_millis() as u64);
+    if let Some(res) = bg_jobs::run_bg_job_tool(state_arc, state, sid, name, args) {
+        let ms = started.elapsed().as_millis() as u64;
+        return res.map_or_else(|e| ToolExecResult::error_only(e, ms), |out| ToolExecResult::success(out, ms));
     }
     if let Some(res) = try_exec_fs_tool_with_sid(state, sid, name, args) {
         return ToolExecResult::from_text(res, started.elapsed().as_millis() as u64);
@@ -240,7 +242,6 @@ fn execute_agent_tool_impl(
 }
 
 pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name: &str, args: &Value) -> String {
-    if let Some(res) = try_exec_bg_job_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_fs_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_memory_tool(state, name, args) { return res; }
     match name {
@@ -587,7 +588,24 @@ pub(crate) fn validate_ps_cwd(cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_ps_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8], eof: bool) -> String {
+struct StoppedByUser;
+
+/// Komutun çıkış kodunu bekler; süre dolarsa `None`. Kullanıcı aracı durdurursa süreç ağacı kapatılır.
+fn wait_for_command(child: &mut std::process::Child, deadline: std::time::Instant, task_id: &str) -> Result<Option<Option<i32>>, StoppedByUser> {
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Ok(Some(status.code()));
+        }
+        if crate::v4::system::global_tool_tasks().is_cancelled(task_id) {
+            minus_core::kill_process_tree(child);
+            return Err(StoppedByUser);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    Ok(None)
+}
+
+pub(super) fn decode_ps_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8], eof: bool) -> String {
     pending.extend_from_slice(chunk);
     let mut out = String::new();
     loop {
@@ -887,3 +905,25 @@ mod create_skill_module13_tests {
     }
 }
 
+#[cfg(test)]
+mod command_wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_command_is_killed_and_others_report_their_code() {
+        let spawn = |script: &str| Command::new("cmd.exe").args(["/d", "/c", script]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let soon = |ms| std::time::Instant::now() + Duration::from_millis(ms);
+        assert!(matches!(wait_for_command(&mut spawn("exit 7"), soon(5000), ""), Ok(Some(Some(7)))));
+        let mut long = spawn("ping -n 60 127.0.0.1");
+        assert!(matches!(wait_for_command(&mut long, soon(150), ""), Ok(None)), "süre dolunca süreç yaşar");
+        let tasks = crate::v4::system::global_tool_tasks();
+        tasks.start_task("s:durdur", "powershell").unwrap();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            crate::v4::system::global_tool_tasks().cancel("s:durdur");
+        });
+        let started = std::time::Instant::now();
+        assert!(wait_for_command(&mut long, soon(20_000), "s:durdur").is_err());
+        assert!(started.elapsed() < Duration::from_secs(5) && long.try_wait().unwrap().is_some(), "süreç hâlâ çalışıyor");
+    }
+}

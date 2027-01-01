@@ -570,7 +570,32 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
 
 pub async fn api_scheduled_tasks_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
-    Json(json!({ "ok": true, "tasks": store.list() }))
+    let listed = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+        store.tasks()?.into_iter().map(|task| {
+            let mut row = json!(task);
+            // Arayüz bu alanı olduğu gibi gösterir; hatanın nedeni de görünsün.
+            if task.last_status == "error" && let Some(run) = store.runs(task.id, 1)?.pop() {
+                row["last_status"] = json!(format!("hata: {}", run.output.trim().chars().take(160).collect::<String>()));
+            }
+            Ok(row)
+        }).collect()
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    Json(match listed {
+        Ok(tasks) => json!({ "ok": true, "tasks": tasks }),
+        Err(e) => json!({ "ok": false, "tasks": [], "error": e }),
+    })
+}
+
+/// Görevin bitmiş çalışmaları ve çıktıları, en yenisi başta.
+pub async fn api_scheduled_tasks_runs(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<i64>) -> Json<Value> {
+    let store = ScheduledTaskStore::new(&state.paths.data_dir);
+    let runs = tokio::task::spawn_blocking(move || store.runs(id, 50)).await.unwrap_or_else(|e| Err(e.to_string()));
+    Json(match runs {
+        Ok(runs) => json!({ "ok": true, "runs": runs }),
+        Err(e) => json!({ "ok": false, "runs": [], "error": e }),
+    })
 }
 
 pub async fn api_scheduled_tasks_create(
@@ -614,6 +639,16 @@ pub async fn api_scheduled_tasks_create(
         }
         Value::Object(obj)
     };
+    // Çalışamayacak görev zamanı gelince değil, kaydedilirken geri çevrilir.
+    let has_prompt = payload.get("prompt").and_then(|v| v.as_str()).is_some_and(|p| !p.trim().is_empty());
+    let problem = match action_kind {
+        "prompt" if !has_prompt => Some("Komut görevi için yapılacak işi yazın.".to_string()),
+        "prompt" | "rag_sync" | "health" => None,
+        other => Some(format!("Bilinmeyen görev türü: {other}")),
+    };
+    if let Some(error) = problem {
+        return Json(json!({ "ok": false, "error": error }));
+    }
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
     match store.create(name, schedule, action_kind, &payload) {
         Ok(id) => Json(json!({ "ok": true, "id": id })),
