@@ -308,6 +308,7 @@ pub async fn api_scheduled_tasks_list(State(state): State<Arc<AppState>>) -> Jso
     let listed = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
         store.tasks()?.into_iter().map(|task| {
             let mut row = json!(task);
+            row["running"] = store.is_running(task.id).into();
             // Arayüz bu alanı olduğu gibi gösterir; hatanın nedeni de görünsün.
             if task.last_status == "error" && let Some(run) = store.runs(task.id, 1)?.pop() {
                 row["last_status"] = json!(format!("hata: {}", run.output.trim().chars().take(160).collect::<String>()));
@@ -320,6 +321,13 @@ pub async fn api_scheduled_tasks_list(State(state): State<Arc<AppState>>) -> Jso
     Json(match listed {
         Ok(tasks) => json!({ "ok": true, "tasks": tasks }),
         Err(e) => json!({ "ok": false, "tasks": [], "error": e }),
+    })
+}
+
+pub async fn api_scheduled_tasks_run(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<i64>) -> Json<Value> {
+    Json(match crate::server::background::run_task_now(&state, id).await {
+        Ok(()) => json!({ "ok": true }),
+        Err(e) => json!({ "ok": false, "error": e }),
     })
 }
 

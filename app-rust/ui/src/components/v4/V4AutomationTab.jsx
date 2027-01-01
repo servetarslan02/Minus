@@ -12,6 +12,7 @@ import {
   Layers,
 } from "lucide-react";
 import { api } from "../../api.js";
+import ScheduledTaskRow from "./ScheduledTaskRow.jsx";
 import { Panel, Badge, Button, FieldLabel } from "../ui.jsx";
 
 export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) {
@@ -54,6 +55,16 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   useEffect(() => {
     refreshAll();
   }, [refreshTick]);
+
+  // Çalışan görev bitince satırı ve geçmişi kendiliğinden tazelenir.
+  const anyRunning = tasks.some((t) => t.running);
+  useEffect(() => {
+    if (!anyRunning) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) api("/api/scheduled-tasks").then((r) => r.ok && setTasks(r.tasks)).catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [anyRunning]);
 
   const createTask = async () => {
     if (!taskForm.name.trim()) return toast?.("Görev adı gerekli.", "err");
@@ -331,67 +342,15 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
             </Button>
           </div>
 
-          <div className="space-y-1.5 max-h-40 overflow-y-auto">
+          <div className="space-y-1.5 max-h-[420px] overflow-y-auto">
             {tasks.length === 0 ? (
               <div className="p-4 text-center text-[11px] text-[var(--text-muted)] rounded-xl border border-dashed border-[var(--border)]">
                 Henüz zamanlanmış görev yok.
               </div>
             ) : (
-              tasks.map((t) => {
-                let preview = "";
-                try {
-                  const pj = JSON.parse(t.payload_json || "{}");
-                  preview = pj.root || pj.prompt || "";
-                } catch {
-                  preview = "";
-                }
-                return (
-                  <div
-                    key={t.id}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11.5px] font-semibold truncate">{t.name}</span>
-                        <Badge tone={t.enabled ? "success" : "neutral"}>
-                          {t.enabled ? "Aktif" : "Pasif"}
-                        </Badge>
-                        <Badge tone="neutral">{t.schedule}</Badge>
-                        <Badge tone="info">{t.action_kind}</Badge>
-                        {t.last_status && t.last_status !== "idle" && (
-                          <Badge tone={t.last_status === "ok" ? "success" : "danger"}>
-                            son: {t.last_status}
-                          </Badge>
-                        )}
-                      </div>
-                      {preview && (
-                        <div className="text-[10.5px] font-mono text-[var(--text-muted)] truncate mt-0.5">
-                          {t.action_kind === "rag_sync" ? `root: ${preview}` : preview}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Button
-                        size="xs"
-                        variant={t.enabled ? "secondary" : "ghost"}
-                        onClick={() => toggleTask(t)}
-                        className="!h-8 !rounded-xl"
-                      >
-                        {t.enabled ? "Duraklat" : "Aktifleştir"}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="danger"
-                        onClick={() => deleteTask(t.id)}
-                        className="!h-8 !w-8 !p-0 !rounded-xl"
-                        title="Görevi sil"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })
+              tasks.map((t) => (
+                <ScheduledTaskRow key={t.id} task={t} onToggle={toggleTask} onDelete={deleteTask} onChanged={loadAll} toast={toast} />
+              ))
             )}
           </div>
         </Panel>
