@@ -1,27 +1,27 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
-import VsCodeOutputBox from "./VsCodeOutputBox.jsx";
-import { Activity, RefreshCw } from "lucide-react";
 import { api } from "../../api.js";
-import { Panel, Badge, Button } from "../ui.jsx";
+import { copyText as writeClipboard } from "../../utils/clipboard.js";
+import { Button, Mark } from "../ui.jsx";
+import { Empty, Facts, ListItem, Module, More, Output } from "../settings/kit.jsx";
 import V4ProxyGatewayRow from "./V4ProxyGatewayRow.jsx";
 import V4RemotePanel from "./V4RemotePanel.jsx";
 
 const AGENTS = [
-  { id: "claude-code", label: "Claude Code", protocol: "Anthropic /v1/messages" },
-  { id: "codex", label: "Codex CLI", protocol: "OpenAI /v1/responses" },
-  { id: "opencode", label: "OpenCode", protocol: "OpenAI /v1/chat/completions" },
-  { id: "aider", label: "Aider", protocol: "OpenAI /v1/chat/completions" },
+  { id: "claude-code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "opencode", label: "OpenCode" },
+  { id: "aider", label: "Aider" },
 ];
 
 const ENDPOINTS = [
-  { method: "POST", path: "/v1/chat/completions", label: "OpenAI Chat" },
-  { method: "POST", path: "/v1/responses", label: "Responses (Codex)" },
-  { method: "POST", path: "/v1/messages", label: "Anthropic (Claude)" },
-  { method: "POST", path: "/v1/embeddings", label: "Embeddings" },
-  { method: "POST", path: "/mcp", label: "Minus MCP Server" },
+  { method: "POST", path: "/v1/chat/completions", label: "OpenAI sohbet" },
+  { method: "POST", path: "/v1/responses", label: "OpenAI Responses" },
+  { method: "POST", path: "/v1/messages", label: "Anthropic" },
+  { method: "POST", path: "/v1/embeddings", label: "Anlam vektörü" },
+  { method: "POST", path: "/mcp", label: "Minus'un araçları (MCP)" },
 ];
 
-export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
+export default function V4ProxyTab({ toast, onStatusChange }) {
   const [agent, setAgent] = useState("claude-code");
   const [lean, setLean] = useState(false);
   const [profile, setProfile] = useState(null);
@@ -36,15 +36,13 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
     total_tokens: 0,
     by_model: [],
   });
-  const [caps, setCaps] = useState(null);
 
   const [busy, setBusy] = useState({});
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
-  const copyText = (text, id) => {
-    if (!text) return;
-    navigator.clipboard?.writeText(text)?.catch?.(() => {});
+  const copyText = async (text, id) => {
+    if (!text || !(await writeClipboard(text))) return;
     setCopiedId(id);
     toast?.("Panoya kopyalandı.");
     clearTimeout(copyTimerRef.current);
@@ -86,15 +84,13 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
   const loadAll = async () => {
     setBusy((b) => ({ ...b, load: true }));
     try {
-      const [mR, sR, cR] = await Promise.all([
+      const [mR, sR] = await Promise.all([
         api("/api/monitor?limit=12").catch(() => ({ entries: [] })),
         api("/api/stats?limit=10").catch(() => ({ stats: {} })),
-        api("/api/capabilities").catch(() => null),
       ]);
       setMonitor(mR.entries || []);
       const agg = aggregateStats(sR.stats || sR.summary);
       if (agg) setStats(agg);
-      if (cR) setCaps(cR);
     } finally {
       setBusy((b) => ({ ...b, load: false }));
     }
@@ -124,132 +120,53 @@ export default function V4ProxyTab({ toast, refreshTick, onStatusChange }) {
 
   useEffect(() => {
     loadAll();
-  }, [refreshTick]);
+  }, []);
 
   const refreshLaunchProfile = useEffectEvent(loadLaunchProfile);
   useEffect(() => {
     refreshLaunchProfile(agent, lean);
-  }, [agent, lean, refreshTick]);
+  }, [agent, lean]);
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-
   return (
-    <div className="space-y-4">
-      {/* Row 1: Protocol Gateway + Agent Launcher */}
-      <V4ProxyGatewayRow
-        endpoints={ENDPOINTS}
-        agents={AGENTS}
-        origin={origin}
-        caps={caps}
-        agent={agent}
-        setAgent={setAgent}
-        lean={lean}
-        setLean={setLean}
-        profile={profile}
-        copiedId={copiedId}
-        copyText={copyText}
-      />
+    <>
+      <V4ProxyGatewayRow endpoints={ENDPOINTS} agents={AGENTS} origin={origin} agent={agent} setAgent={setAgent} lean={lean} setLean={setLean} profile={profile} copiedId={copiedId} copyText={copyText} />
 
-      {/* Row 2: Live API Monitor & Remote Access */}
-      <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
-        <Panel className="@3xl:col-span-7 p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
-                <Activity className="w-4 h-4 text-[var(--info-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Canlı Bağlantı İzleyici ve Önbellek
-              </h3>
-            </div>
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={busy.load}
-              onClick={loadAll}
-              className="!h-8 !rounded-xl shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${busy.load ? "animate-spin" : ""}`} />
-              Yenile
-            </Button>
+      <V4RemotePanel toast={toast} onStatusChange={onStatusChange} />
+
+      <Module id="requests" sub={monitor.length ? `Son ${monitor.length} istek` : "Henüz istek gelmedi"} actions={<Button variant="ghost" disabled={busy.load} onClick={loadAll}>Yenile</Button>}>
+        <div data-setting="monitor">
+          <div className="py-3">
+            <Facts items={[["Yanıt", stats.total_turns ?? 0], ["Önbellekten", `%${Math.round(stats.avg_cache_hit_pct || 0)}`], ["Ortalama hız", stats.avg_decode_tps > 0 ? `${stats.avg_decode_tps.toFixed(1)} token/sn` : "ölçülmedi"]]} />
           </div>
-
-          <div className="grid grid-cols-2 @md:grid-cols-4 gap-2.5">
-            <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Kayıtlı Tur</div>
-              <div className="text-sm font-mono font-semibold mt-0.5 tabular">{stats.total_turns ?? 0}</div>
-            </div>
-            <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Önbellekten</div>
-              <div className="text-sm font-mono font-semibold text-[var(--success-text)] mt-0.5 tabular">
-                %{Math.round(stats.avg_cache_hit_pct || 0)}
-              </div>
-            </div>
-            <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Ort. Hız</div>
-              <div className="text-sm font-mono font-semibold text-[var(--info-text)] mt-0.5 tabular">
-                {stats.avg_decode_tps > 0 ? `${stats.avg_decode_tps.toFixed(1)} t/s` : "—"}
-              </div>
-            </div>
-            <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-              <div className="text-[10.5px] text-[var(--text-muted)]">Son İstekler</div>
-              <div className="text-sm font-mono font-semibold mt-0.5 tabular">{monitor.length}</div>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] overflow-hidden">
-            {monitor.length === 0 ? (
-              <div className="p-4 text-center text-[11px] text-[var(--text-muted)]">
-                Henüz dış programlardan gelen istek kaydedilmedi.
-              </div>
-            ) : (
-              <div className="divide-y divide-[var(--border-subtle)] max-h-52 overflow-y-auto">
-                {monitor.map((e, i) => {
-                  const tok = e.total_tokens ?? ((e.prompt_tokens || 0) + (e.completion_tokens || 0));
-                  return (
-                    <div
-                      key={e.id || i}
-                      className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] font-mono"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Badge tone={e.status < 400 ? "success" : "danger"} className="tabular">{e.status}</Badge>
-                        <span className="truncate text-[var(--text-primary)]">{e.endpoint || e.path}</span>
-                      </div>
-                      <div className="flex items-center gap-2.5 text-[10.5px] tabular text-[var(--text-muted)] shrink-0">
-                        <span>{e.duration_ms ?? e.latency_ms ?? 0}ms</span>
-                        <span>{tok} tok</span>
-                        {e.id && (
-                          <Button size="xs" variant="ghost" onClick={() => inspectReplay(e.id)} className="!h-7 !rounded-lg">
-                            İncele
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+          {monitor.length === 0 && <Empty title="Henüz istek gelmedi" />}
+          <div className="set-items">
+            <More items={monitor} first={10} noun="istek" render={(e, i) => {
+              const tokens = e.total_tokens ?? (e.prompt_tokens || 0) + (e.completion_tokens || 0);
+              return (
+                <ListItem
+                  key={e.id || i}
+                  mono
+                  lead={<Mark state={e.status < 400 ? "on" : "bad"} label={e.status < 400 ? "Başarılı" : `Hata ${e.status}`} />}
+                  title={e.endpoint || e.path}
+                  active={Boolean(replayView) && replayView.id === e.id}
+                  onClick={() => e.id && inspectReplay(e.id)}
+                  tail={<span className="set-item-meta">{((e.duration_ms ?? e.latency_ms ?? 0) / 1000).toFixed(1)} sn, {tokens.toLocaleString("tr-TR")} token</span>}
+                />
+              );
+            }} />
           </div>
           {replayView && (
-            <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border)] space-y-2">
-              <div className="flex items-center justify-between text-[10.5px] font-mono">
-                <span className="text-[var(--accent-text)] truncate">Kayıt: {replayView.id}</span>
-                <Button size="xs" variant="ghost" onClick={() => setReplayView(null)} className="!h-7 !rounded-lg">
-                  Kapat
-                </Button>
+            <div className="pt-3">
+              <div className="flex items-center justify-between pb-2">
+                <span className="set-note">Seçilen isteğin içeriği</span>
+                <Button variant="ghost" onClick={() => setReplayView(null)}>Kapat</Button>
               </div>
-              <VsCodeOutputBox
-                text={replayView.error ? replayView.error : JSON.stringify(replayView.payload, null, 2)}
-                language={replayView.error ? "terminal" : "json"}
-                label={replayView.error ? "Hata" : "İstek İçeriği"}
-                maxHeightClass="max-h-48"
-              />
+              <Output className="max-h-72" text={replayView.error || (replayView.payload ? JSON.stringify(replayView.payload, null, 2) : "Bu isteğin içeriği saklanmamış.")} />
             </div>
           )}
-        </Panel>
-
-        <V4RemotePanel toast={toast} refreshTick={refreshTick} onStatusChange={onStatusChange} />
-      </div>
-    </div>
+        </div>
+      </Module>
+    </>
   );
 }

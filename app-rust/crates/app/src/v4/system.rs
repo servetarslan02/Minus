@@ -33,7 +33,14 @@ pub async fn api_tool_tasks_cancel(AxumPath(id): AxumPath<String>) -> Json<Value
 
 pub fn global_file_history() -> &'static Arc<FileHistory> {
     static FH: OnceLock<Arc<FileHistory>> = OnceLock::new();
-    FH.get_or_init(|| Arc::new(FileHistory::default()))
+    FH.get_or_init(|| {
+        // Testler kullanıcının gerçek geçmişine yazmaz.
+        if cfg!(test) {
+            return Arc::new(FileHistory::default());
+        }
+        let data = minus_core::AppPaths::from_env().data_dir;
+        Arc::new(FileHistory::open(&data.join("veri").join("dosya-gecmisi.db")))
+    })
 }
 
 pub async fn api_file_history_list() -> Json<Value> {

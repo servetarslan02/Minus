@@ -225,6 +225,7 @@ pub(super) async fn api_cloud_providers_upsert(
                     account_id: String::new(),
                     model: default_model_for(&provider).to_string(),
                     context_size: 128_000,
+                    max_tokens: 0,
                     enabled: true,
                     active: false,
                 });
@@ -268,6 +269,9 @@ pub(super) async fn api_cloud_providers_upsert(
                 && ctx >= 4096
             {
                 cfg.context_size = ctx;
+            }
+            if let Some(limit) = body.get("max_tokens").and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())) {
+                cfg.max_tokens = limit.min(1_048_576);
             }
             if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
                 cfg.enabled = en;

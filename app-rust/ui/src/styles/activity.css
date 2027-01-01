@@ -1,8 +1,6 @@
 /* Sohbetteki işlem satırları, kod ve fark görünümü. Yeşil çubuk (logodaki eksi) yalnız şu an süren işi gösterir. */
 :root,
 [data-theme="dark"] {
-  --live: #34d399;
-  --live-text: #6ee7b7;
   --diff-add: rgba(46, 160, 67, 0.17);
   --diff-add-edge: #2ea043;
   --diff-add-text: #56d364;
@@ -11,8 +9,6 @@
   --diff-del-text: #ff7b72;
 }
 [data-theme="light"] {
-  --live: #0d9468;
-  --live-text: #0a7552;
   --diff-add: #e6ffec;
   --diff-add-edge: #2da44e;
   --diff-add-text: #1a7f37;

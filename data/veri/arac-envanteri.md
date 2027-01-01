@@ -66,6 +66,6 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 
 ## D. Beceriler (`data/beceriler/` — 30 klasör)
 - **Sistem & Güvenlik:** `sistem-durumu` (v1.1), `guvenlik-kontrolu` (v1.1), `dosya-duzenleme`, `windows-bakim`, `uygulama-yonetimi`, `ekran-otomasyonu` (v2.0), `tarayici-otomasyon` (v2.0)
-- **Geliştirme & Web:** `kodlama`, `kod-kurallari`, `rust-gelistirme`, `test-dongusu`, `github-is-akisi`, `docker-yonetimi`, `surum-kontrol`, `arayuz-tasarimi`, `web-tasarim`, `site-yayin-seo`, `yayin`, `uretim`
-- **Araştırma, İçerik & Medya:** `derin-arastirma`, `belge-uretimi`, `gorsel-bulma` (v2.0), `sculta`
+- **Geliştirme & Web:** `kodlama`, `kod-kurallari`, `rust-gelistirme`, `test-dongusu`, `github-is-akisi`, `docker-yonetimi`, `surum-kontrol`, `arayuz-tasarimi` (v2.0), `web-testi`, `site-yayin-seo`, `yayin`, `uretim`
+- **Araştırma, İçerik & Medya:** `derin-arastirma`, `belge-uretimi` (v2.0), `gorsel-bulma` (v2.0), `sculta`
 - **Oyun & 3B (Unity hariç testte):** `oyun-tasarim`, `animasyon`, `efekt`, `sinematik`, `varlik-bulma`, `arac-test-beceri`, `unity` *(test kapsamı dışı)*

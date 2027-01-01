@@ -35,6 +35,9 @@ pub struct CloudProviderConfig {
     pub model: String,
     #[serde(default = "default_ctx")]
     pub context_size: u64,
+    /// Bu sağlayıcının en uzun yanıtı; 0 ise sınırı sağlayıcı koyar. Yerel modelin sınırı buluta gitmez.
+    #[serde(default)]
+    pub max_tokens: u64,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -52,6 +55,7 @@ impl std::fmt::Debug for CloudProviderConfig {
             .field("account_id", &self.account_id)
             .field("model", &self.model)
             .field("context_size", &self.context_size)
+            .field("max_tokens", &self.max_tokens)
             .field("enabled", &self.enabled)
             .field("active", &self.active)
             .finish()
@@ -143,6 +147,7 @@ impl CloudProviderConfig {
             "has_account_id": !self.account_id.trim().is_empty(),
             "model": self.resolved_model(),
             "context_size": self.context_size,
+            "max_tokens": self.max_tokens,
             "enabled": self.enabled,
             "active": self.active,
             "env_detected": env_detected,
@@ -165,6 +170,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("gemini").into(),
             context_size: 1_000_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -177,6 +183,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("openai").into(),
             context_size: 128_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -189,6 +196,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("anthropic").into(),
             context_size: 200_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -201,6 +209,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("cloudflare").into(),
             context_size: 128_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -1465,27 +1474,7 @@ pub async fn send_cloud_chat_once(
                 let snippet: String = redact_error_secrets(&raw_body, &cfg.api_key).chars().take(200).collect();
                 format!("Anthropic JSON hatası: {e} ({snippet})")
             })?;
-        let text = val
-            .get("content")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let mut out = json!({ "choices": [{ "message": { "role": "assistant", "content": text } }] });
-        if let Some(u) = val.get("usage") {
-            let prompt_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let completion_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            out["usage"] = json!({
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens.saturating_add(completion_tokens)
-            });
-        }
-        return Ok(out);
+        return Ok(anthropic_reply_to_openai(&val));
     }
 
     let mut clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
@@ -1512,6 +1501,46 @@ pub async fn send_cloud_chat_once(
             format!("{} JSON hatası: {e} ({snippet})", cfg.name)
         })?;
     Ok(val)
+}
+
+/// Anthropic'in tek parça yanıtı; araç çağrıları ve bitiş nedeni de taşınır.
+fn anthropic_reply_to_openai(val: &Value) -> Value {
+    let text = val
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let calls: Vec<Value> = val["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| json!({ "id": b["id"], "type": "function", "function": { "name": b["name"], "arguments": b["input"].to_string() } }))
+        .collect();
+    let finish = match val["stop_reason"].as_str() {
+        Some("max_tokens") => "length",
+        Some("tool_use") => "tool_calls",
+        _ => "stop",
+    };
+    let mut out = json!({ "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": finish }] });
+    if !calls.is_empty() {
+        out["choices"][0]["message"]["tool_calls"] = json!(calls);
+    }
+    if let Some(u) = val.get("usage") {
+        let prompt_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        out["usage"] = json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+        });
+    }
+    out
 }
 
 async fn read_cloud_body_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
@@ -1834,6 +1863,20 @@ mod tests {
         assert_eq!(msgs[2]["role"], "user");
     }
 
+    #[test]
+    fn an_anthropic_tool_call_is_not_lost() {
+        let out = anthropic_reply_to_openai(&json!({
+            "content": [{ "type": "text", "text": "bakıyorum" }, { "type": "tool_use", "id": "t1", "name": "read_file", "input": { "path": "ığ.txt" } }],
+            "stop_reason": "tool_use", "usage": { "input_tokens": 3, "output_tokens": 4 }
+        }));
+        assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
+        let call = &out["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "read_file");
+        assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap()["path"], "ığ.txt");
+        assert_eq!(out["usage"]["total_tokens"], 7);
+        assert_eq!(anthropic_reply_to_openai(&json!({ "content": [], "stop_reason": "max_tokens" }))["choices"][0]["finish_reason"], "length");
+    }
+
     #[tokio::test]
     async fn anthropic_sse_caps_unbounded_line_buffer() {
         let huge = Bytes::from(vec![b'a'; 4 * 1024 * 1024 + 64]);
@@ -2055,6 +2098,7 @@ mod tests {
             api_key: "sk-super-secret-redirect-test".into(),
             model: "test".into(),
             context_size: 4096,
+            max_tokens: 0,
             active: true,
             enabled: true,
         };
@@ -2081,6 +2125,7 @@ mod tests {
             account_id: String::new(),
             model: "gpt-4o".into(),
             context_size: 128_000,
+            max_tokens: 0,
             enabled: true,
             active: true,
         };

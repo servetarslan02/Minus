@@ -199,3 +199,35 @@ fn a_deck_that_unpacks_too_big_is_refused() {
     let big = " ".repeat(65 * 1024 * 1024);
     assert!(slides_text(zip_of(&[("ppt/presentation.xml", &big)])).unwrap_err().contains("64 MB"));
 }
+
+/// Elle düzenlenmiş gerçek tablolar gibi: üstte bilgi satırları, birleşik iki satırlı başlık, birleşik bölge sütunu, form, boş satırlar.
+#[test]
+fn untidy_sheets_keep_each_value_under_its_own_name() {
+    let text = workbook_text(sample("daginik.xlsx"), MAX_SHEET_TEXT).unwrap();
+    let has = |block: &str| assert!(text.contains(block), "{block}\n---\n{text}");
+    has("Dönem | 2026 ilk yarı\n\nBölge | Şehir | Ocak Adet | Ocak Tutar | Şubat Adet | Şubat Tutar\nDoğu | Iğdır | 10 | 1000 | 11 | 1100\nDoğu | Ağrı | 17 | 1700 | 18 | 1870");
+    has("Batı | Aydın | 45 | 4500 | 46 | 4950");
+    has("Müşteri | Ahmet Yılmaz\nAdres | Kadıköy İstanbul\nCihaz | Kombi 24 kW\nArıza | Su kaçırıyor\nÜcret | 1500");
+    has("Kod | Ad | Stok\nK0 | Parça 0 | 0\nK1 | Parça 1 | 5");
+    has("Hesap | Bakiye\nKasa | 1.250,75");
+}
+
+#[test]
+fn information_rows_above_a_long_table_are_not_taken_for_its_names() {
+    let row = |i: usize, cells: &[&str]| format!("<row r=\"{i}\">{}</row>", cells.iter().zip("ABCDE".chars()).map(|(c, l)| text_cell(&format!("{l}{i}"), c)).collect::<String>());
+    let rows: String = [row(1, &["Firma", "Kuzey Isı"]), row(2, &["Kod", "Ad", "Raf", "Not"])].into_iter().chain((3..200).map(|i| row(i, &[&format!("K{i}"), "Vana", "B-4", "tamam", "adsız"]))).collect();
+    let text = workbook_text(workbook(&rows), MAX_SHEET_TEXT).unwrap();
+    assert!(text.matches("Kod | Ad | Raf | Not").count() > 4 && text.matches("Firma").count() == 1, "{text}");
+}
+
+#[test]
+fn a_missing_cell_does_not_shift_the_others() {
+    let rows = format!("<row r=\"1\">{}{}{}</row><row r=\"2\">{}<c r=\"D2\"><v>7</v></c><c r=\"C2\"><v>5</v></c></row>", text_cell("A1", "Ad"), text_cell("B1", "Alış"), text_cell("C1", "Satış"), text_cell("A2", "Vana"));
+    assert_eq!(workbook_text(workbook(&rows), MAX_SHEET_TEXT).unwrap(), "# S\n\nAd | Alış | Satış\nVana |  | 5 | 7");
+}
+
+#[test]
+fn dates_on_a_chart_axis_are_written_as_dates() {
+    let chart = "<c:chart><c:ser><c:cat><c:numRef><c:numCache><c:formatCode>dd.mm.yyyy</c:formatCode><c:pt idx=\"0\"><c:v>46096</c:v></c:pt></c:numCache></c:numRef></c:cat><c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:pt idx=\"0\"><c:v>46096</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:chart>";
+    assert_eq!(chart_text(chart.as_bytes()).unwrap(), "Grafik\nSeri: 15.03.2026 = 46096");
+}

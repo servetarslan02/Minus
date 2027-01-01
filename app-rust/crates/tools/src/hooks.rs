@@ -438,6 +438,10 @@ use serde_json::{Map, Value};
         None
     }
 
+    pub fn is_unity_csharp(path: &str) -> bool {
+        is_unity_csharp_path(path, &path.to_lowercase())
+    }
+
     fn is_unity_csharp_path(rel_path: &str, low_path: &str) -> bool {
         let norm = low_path.replace('/', "\\");
         if norm.contains("oyunstudyo\\projeler\\")

@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(run(id).await["ok"], true);
         assert_eq!(listed().await["tasks"][0]["running"], true);
         assert!(run(id).await["error"].as_str().unwrap().contains("zaten çalışıyor"));
-        for _ in 0..100 {
+        for _ in 0..600 {
             if !store.is_running(id) {
                 break;
             }

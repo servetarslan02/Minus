@@ -345,7 +345,9 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 None => true,
                 Some(prev) => {
                     let prev_18500 = prev.get("port").and_then(|v| v.as_u64()) == Some(18500);
-                    is_18500 && !prev_18500
+                    // Çalışan profil listenin başında gelir ve aynı adlı ikizine yerini bırakmaz.
+                    let prev_runs = prev["config_path"].as_str().is_some_and(|p| minus_agent::strata_mgr::is_active_strata_config(Path::new(p)));
+                    is_18500 && !prev_18500 && !prev_runs
                 }
             };
             if replace {

@@ -4,7 +4,8 @@ import { api, apiOk } from "../../api.js";
 import { confirmAction } from "../../utils/confirmDialog.js";
 import { backupDate, backupSize, backupState, defaultParts, partChanges, restoreQuestion, restoreResult } from "../../utils/backups.js";
 import { Badge, Button } from "../ui.jsx";
-import { Checkbox, EmptyState } from "./StudioPrimitives.jsx";
+import { Empty } from "../settings/kit.jsx";
+import { Checkbox } from "./StudioPrimitives.jsx";
 
 const EFFECTS = [
   { key: "lost", text: "silinecek", color: "var(--danger-text)" },
@@ -126,7 +127,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
   const restoring = busy === "restore";
 
   return (
-    <div className="flex-1 min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] overflow-hidden grid grid-cols-1 @3xl:grid-cols-12">
+    <div className="my-3 rounded-xl border border-[var(--border-subtle)] overflow-hidden grid grid-cols-1 @3xl:grid-cols-12">
       <div className="@3xl:col-span-4 min-h-0 border-b @3xl:border-b-0 @3xl:border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 flex flex-col">
         <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
           <span className="text-xs font-semibold text-[var(--text-primary)]">Yedekler</span>
@@ -139,9 +140,9 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
             </Button>
           </div>
         </div>
-        <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-1">
+        <div className="max-h-80 overflow-y-auto p-2.5 space-y-1">
           {backups?.length === 0 && (
-            <EmptyState icon={FolderArchive} title="Henüz yedek yok" desc="Minus her gün kendiliğinden bir tam yedek alır. İstersen şimdi de alabilirsin." />
+            <Empty title="Henüz yedek yok" desc="Minus her gün kendiliğinden bir tam yedek alır. İstersen şimdi de alabilirsin." />
           )}
           {(backups || []).map((backup) => {
             const state = backupState(backup);
@@ -175,7 +176,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
       </div>
 
       <div className="@3xl:col-span-8 min-h-0 flex flex-col">
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5">
+        <div className="max-h-96 overflow-y-auto p-4 space-y-2.5">
           {message && (
             <div className="px-4 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--accent-border)] text-xs text-[var(--accent-text)] break-words">
               {message}
@@ -198,7 +199,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
             </div>
           )}
           {!selected && !notice && (
-            <EmptyState icon={ArchiveRestore} title="Soldan bir yedek seç" desc="Geri yüklemeden önce neyin silineceğini, değişeceğini ve geri geleceğini burada görürsün." />
+            <Empty title="Listeden bir yedek seç" desc="Geri yüklemeden önce neyin silineceğini, değişeceğini ve geri geleceğini burada görürsün." />
           )}
           {busy === "preview" && <div className="text-xs text-[var(--text-muted)]">Yedek açılıyor ve denetleniyor…</div>}
           {parts && (

@@ -1,5 +1,9 @@
 import React, { useState } from "react";
 import { Cpu } from "lucide-react";
+import { useLightTheme } from "./ui.jsx";
+
+/** Beyaz çizilmiş simgelerin açık temada görünen koyu eşi. */
+const DARK_TWIN = { OpenAI: "openai", Grok: "grok", Kimi: "kimi" };
 
 /**
  * Model adına göre yerel (/assets/models/*.png) resmi marka logosunu döndürür.
@@ -32,7 +36,9 @@ function resolveBrandAsset(name = "") {
 
 export default function ModelBrandIcon({ name = "", size = 16, className = "" }) {
   const [failedSrc, setFailedSrc] = useState("");
-  const brand = resolveBrandAsset(name);
+  const light = useLightTheme();
+  const found = resolveBrandAsset(name);
+  const brand = found && light && DARK_TWIN[found.label] ? { ...found, src: `/assets/models/${DARK_TWIN[found.label]}-acik.png` } : found;
 
   if (brand && failedSrc !== brand.src) {
     return (

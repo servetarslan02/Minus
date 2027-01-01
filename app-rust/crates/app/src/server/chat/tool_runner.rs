@@ -4,7 +4,7 @@ use std::sync::Arc as StdArc;
 
 const PARALLEL_TOOL_MAX_CONCURRENCY: usize = 4;
 const OFFLOAD_UI_PREVIEW_CHARS: usize = 16_000;
-const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+const WEB_FETCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 async fn wait_job_cancelled(job: &StreamJob) {
     loop {
@@ -99,18 +99,57 @@ pub(crate) async fn fetch_web_page(args: &Value) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Hata: Geçerli bir http:// veya https:// URL gerekli.".to_string());
     }
-    let (status, buf) = fetch_public_web_hop_by_hop(url, &minus_browser::WebAccessPolicy::for_public_web()).await?;
-    let text = strip_html_to_text(&String::from_utf8_lossy(&buf));
+    let page = fetch_public_web_hop_by_hop(url, &minus_browser::WebAccessPolicy::for_public_web()).await?;
+    let status = page.status;
+    let text = tokio::task::spawn_blocking(move || read_web_body(&page)).await.map_err(|e| format!("Sayfa okunamadı: {e}"))??;
+    if !status.is_success() {
+        return Err(truncate_utf8_chars(&format!("Hata: HTTP {status}. {text}"), 1_000));
+    }
     if text.is_empty() {
         return Ok(format!("HTTP {status} (boş içerik)"));
     }
-    Ok(truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 14000))
+    // Modele sığmayan bölüm `fit_tool_output` ile dosyaya taşınır; sayfa burada kesilirse gerisi hiçbir yerde kalmazdı.
+    Ok(truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 400_000))
+}
+
+/// HTML'yi Markdown'a, PDF'yi metne çevirir; öteki metinler olduğu gibi kalır.
+fn read_web_body(page: &FetchedPage) -> Result<String, String> {
+    if page.body.starts_with(b"%PDF-") {
+        if page.truncated {
+            return Err(format!("Hata: PDF {} MB sınırından büyük. Dosyayı indirip read_file ile oku.", WEB_FETCH_MAX_BYTES >> 20));
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("minus_web_{}_{seq}.pdf", std::process::id()));
+        fs::write(&file, &page.body).map_err(|e| format!("PDF kaydedilemedi: {e}"))?;
+        let text = minus_rag::extract_pdf_text_basic(&file);
+        let _ = fs::remove_file(&file);
+        return text.map_err(|e| format!("PDF okunamadı: {e}"));
+    }
+    if page.body.iter().take(8_192).any(|b| *b == 0) && !page.body.starts_with(&[0xFF, 0xFE]) && !page.body.starts_with(&[0xFE, 0xFF]) {
+        return Err(format!("Hata: Adres metin değil, ikili dosya ({}).", if page.content_type.is_empty() { "türü bilinmiyor" } else { &page.content_type }));
+    }
+    let mut text = minus_tools::web_page::page_text(&page.body, &page.content_type, &page.url);
+    if page.truncated {
+        text.push_str(&format!("\n[KESİLDİ: sayfa {} MB sınırını aşıyor.]", WEB_FETCH_MAX_BYTES >> 20));
+    }
+    Ok(text)
+}
+
+#[derive(Debug)]
+pub(crate) struct FetchedPage {
+    pub(crate) status: reqwest::StatusCode,
+    /// Yönlendirmeler sonrası adres.
+    pub(crate) url: String,
+    pub(crate) content_type: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
 pub(crate) async fn fetch_public_web_hop_by_hop(
     url: &str,
     web_pol: &minus_browser::WebAccessPolicy,
-) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+) -> Result<FetchedPage, String> {
     const MAX_REDIRECT_HOPS: usize = 5;
     let client = shared_public_web_client(web_pol.block_private_ips)?;
     let mut current = url.trim().to_string();
@@ -126,6 +165,9 @@ pub(crate) async fn fetch_public_web_hop_by_hop(
         let resp = client
             .get(&current)
             .header("User-Agent", "Mozilla/5.0 Minus")
+            // Markdown sunan siteler sayfayı menüsüz verir.
+            .header("Accept", "text/markdown, text/html;q=0.9, application/json;q=0.8, */*;q=0.5")
+            .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
             .send()
             .await
             .map_err(|e| format!("Bağlantı hatası ({current}): {e}"))?;
@@ -147,6 +189,7 @@ pub(crate) async fn fetch_public_web_hop_by_hop(
             continue;
         }
         let status = resp.status();
+        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let mut buf = Vec::with_capacity(32 * 1024);
         let mut truncated = false;
         let mut stream = resp.bytes_stream();
@@ -173,7 +216,7 @@ pub(crate) async fn fetch_public_web_hop_by_hop(
         if truncated {
             trim_incomplete_utf8_tail(&mut buf);
         }
-        return Ok((status, buf));
+        return Ok(FetchedPage { status, url: current, content_type, body: buf, truncated });
     }
     Err("Çok fazla HTTP yönlendirmesi.".to_string())
 }
@@ -190,7 +233,7 @@ fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
     }
 }
 
-async fn run_rag_search_tool(
+pub(super) async fn run_rag_search_tool(
     state: &Arc<AppState>,
     parsed_args: &Value,
     started: std::time::Instant,
@@ -201,13 +244,13 @@ async fn run_rag_search_tool(
     let vectors = rag.query_vectors(&minus_browser::redact_sensitive_text(&q)).await;
     let found = tokio::task::spawn_blocking(move || rag.search(&q, &vectors, lim, minus_memory::Relevance::Loose)).await.unwrap_or_else(|e| Err(e.to_string()));
     let out = match found {
-        Ok(hits) => truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000),
+        Ok(hits) => crate::server::short_results::documents(&hits),
         Err(e) => return ToolExecResult::error_only(e, started.elapsed().as_millis() as u64),
     };
     ToolExecResult::from_text(out, started.elapsed().as_millis() as u64)
 }
 
-fn is_network_tool(canon_name: &str) -> bool {
+pub(super) fn is_network_tool(canon_name: &str) -> bool {
     matches!(
         canon_name,
         "web_search"
@@ -258,52 +301,6 @@ impl Drop for ToolTaskGuard {
 /// Çağrı sohbete bu sonuçla yazılır; yoksa model isteği yapılmamış sanıp sonraki mesajda baştan başlatır.
 const STOPPED_TOOL: &str = "Araç kullanıcı tarafından durduruldu; işin bir bölümü yapılmış olabilir.";
 
-const SUBAGENT_SYSTEM: &str = "Sen izole bir Minus alt-ajanısın. Yalnızca istenen analizi kısa, net ve yapılandırılmış olarak döndür.";
-
-/// Görevi ayrı bir bağlamda modele sorar. Boş ya da sınırda kesilmiş yanıt hatadır; tamammış gibi ana modele gitmez.
-async fn run_subagent(state: &AppState, backend_base: &str, model: &str, use_strata: bool, cloud: Option<&minus_agent::cloud::CloudProviderConfig>, task: &str) -> Result<String, String> {
-    if task.is_empty() {
-        return Err("Alt-ajan hatası: 'task' boş olamaz.".into());
-    }
-    let payload = json!({
-        "model": model,
-        "stream": false,
-        "temperature": 0.3,
-        "max_tokens": 4096,
-        "messages": [
-            { "role": "system", "content": SUBAGENT_SYSTEM },
-            { "role": "user", "content": task }
-        ]
-    });
-    let reply = if let Some(cfg) = cloud {
-        minus_agent::cloud::send_cloud_chat_once(&state.http, cfg, &payload).await.map_err(|e| format!("Alt-ajan hatası: {e}"))?
-    } else {
-        let mut request = state
-            .http
-            .post(format!("{}/v1/chat/completions", backend_base.trim_end_matches('/')))
-            .json(&payload)
-            .timeout(Duration::from_secs(300));
-        if use_strata && let Some(key) = minus_agent::get_strata_api_key() {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().await.map_err(|e| format!("Alt-ajan hatası: {e}"))?;
-        let status = response.status();
-        let text = response.text().await.map_err(|e| format!("Alt-ajan hatası: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Alt-ajan hatası: model HTTP {status} döndü: {}", truncate_utf8_chars(text.trim(), 300)));
-        }
-        serde_json::from_str(&text).map_err(|e| format!("Alt-ajan hatası: modelin yanıtı okunamadı: {e}"))?
-    };
-    let answer = reply.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").trim();
-    let cut = reply.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length");
-    match (answer.is_empty(), cut) {
-        (true, true) => Err("Alt-ajan hatası: yanıt sınırı düşünmeyle doldu, cevap yazılamadı. Görevi daha küçük parçaya bölün.".into()),
-        (true, false) => Err("Alt-ajan hatası: model boş yanıt döndü.".into()),
-        (false, true) => Err(format!("Alt-ajan hatası: yanıt sınırda kesildi, eksik olabilir. Gelen bölüm:\n{answer}")),
-        (false, false) => Ok(answer.to_string()),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_round_tools(
     state_bg: &Arc<AppState>,
@@ -337,7 +334,7 @@ pub(super) async fn run_round_tools(
                         err.is_none()
                             && is_read_only_tool(c)
                             && (web_enabled || !is_network_tool(c))
-                            && !matches!(c, "list_mcp" | "web_fetch_content")
+                            && c != "list_mcp"
                     })
                 {
                     let sem = StdArc::new(tokio::sync::Semaphore::new(PARALLEL_TOOL_MAX_CONCURRENCY));
@@ -370,6 +367,10 @@ pub(super) async fn run_round_tools(
                                 } else {
                                     let res = if nm_p == "rag_search" {
                                         run_rag_search_tool(&st_p, &args_p, t0).await
+                                    } else if nm_p == "web_fetch_content" {
+                                        let page = fetch_web_page(&args_p).await;
+                                        let ms = t0.elapsed().as_millis() as u64;
+                                        page.map_or_else(|e| ToolExecResult::error_only(e, ms), |text| ToolExecResult::success(text, ms))
                                     } else {
                                 let st_exec = st_p.clone();
                                 let sid_exec = sid_p.clone();
@@ -522,7 +523,20 @@ pub(super) async fn run_round_tools(
                         }
                         "spawn_subagent" => {
                             let task = parsed_args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            let answer = run_subagent(state_bg, backend_base, request_model, use_strata, cloud_provider, task).await;
+                            let task_id = tool_task_guard.id.clone();
+                            let progress = move |line: &str| crate::v4::system::global_tool_tasks().append_output(&task_id, line);
+                            let sub = super::subagent::Subagent {
+                                state: state_bg,
+                                session_id,
+                                backend_base,
+                                model: request_model,
+                                use_strata,
+                                cloud: cloud_provider,
+                                ctx_size,
+                                web_enabled,
+                                progress: &progress,
+                            };
+                            let answer = sub.run(task).await;
                             let ms = tool_start.elapsed().as_millis() as u64;
                             answer.map_or_else(|e| ToolExecResult::error_only(e, ms), |text| ToolExecResult::success(text, ms))
                         }
@@ -787,7 +801,7 @@ pub(super) async fn run_round_tools(
 
 /// Harici çıktı içindeki `<untrusted_external_data>` / `</untrusted_external_data>` etiketlerini
 /// büyük/küçük harf ve boşluk varyasyonlarına karşı etkisizleştirir (XML sınır kaçışı koruması).
-fn sanitize_untrusted_boundary_tags(text: &str) -> String {
+pub(super) fn sanitize_untrusted_boundary_tags(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let needle = "untrusted_external_data";
     if !lower.contains(needle) {
@@ -846,6 +860,9 @@ pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: Option<&Ve
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+            continue;
+        }
+        if crate::server::tools_fs::is_forbidden_path_form(&pb) {
             continue;
         }
         let Ok(sym_meta) = std::fs::symlink_metadata(&pb) else { continue; };
@@ -939,6 +956,53 @@ fn build_tool_images_user_message(paths: &[PathBuf]) -> Option<Value> {
         "role": "user",
         "content": content
     }))
+}
+
+#[cfg(test)]
+mod web_read_tests {
+    use super::*;
+
+    fn page(content_type: &str, body: Vec<u8>) -> FetchedPage {
+        FetchedPage { status: reqwest::StatusCode::OK, url: "https://ornek.test/a/b".into(), content_type: content_type.into(), body, truncated: false }
+    }
+
+    #[test]
+    fn a_long_turkish_page_reaches_the_model_whole() {
+        let menu: String = (0..200).map(|i| format!("<li><a href='/k{i}'>Menü {i}</a></li>")).collect();
+        let parts: String = (0..120).map(|i| format!("<h2>Bölüm {i}</h2><p>{}</p>", "Şirketin ölçüm sonuçları açıklandı; ayrıntılar aşağıda. ".repeat(8))).collect();
+        let html = format!("<html><head><meta charset=windows-1254><title>Ölçüm</title></head><body><nav>{menu}</nav><article>{parts}<p>SON_SATIR &amp; imza</p></article></body></html>");
+        let text = read_web_body(&page("text/html", encoding_rs::WINDOWS_1254.encode(&html).0.into_owned())).unwrap();
+        assert!(!text.contains("Menü 5") && text.contains("Şirketin ölçüm") && text.contains("SON_SATIR & imza"));
+        // Modele baş bölüm ve içindekiler gider, tamamı dosyada aranabilir.
+        let (seen, file) = minus_agent::tool_output::fit_tool_output("web_fetch_content", "uzun_sayfa", &format!("HTTP 200 OK\n{text}"), 14_000);
+        let file = file.unwrap();
+        let saved = fs::read_to_string(&file).unwrap();
+        let (no, name) = seen.lines().filter_map(|l| l.split_once(": Bölüm ")).nth(20).unwrap();
+        assert_eq!(saved.lines().nth(no.parse::<usize>().unwrap() - 1), Some(format!("## Bölüm {name}").as_str()));
+        assert!(saved.contains("SON_SATIR & imza"));
+        let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn binary_answers_are_refused_and_json_is_kept() {
+        assert!(read_web_body(&page("image/png", vec![0x89, b'P', b'N', b'G', 0, 1, 2])).unwrap_err().contains("image/png"));
+        assert_eq!(read_web_body(&page("application/json", b"{\"a\": 1}".to_vec())).unwrap(), "{\"a\": 1}");
+        assert!(read_web_body(&page("application/pdf", b"%PDF-1.4 bozuk".to_vec())).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_final_address_and_type_are_known_after_a_redirect() {
+        use axum::{http::header, routing::get, Router};
+        let app = Router::new()
+            .route("/eski", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/yeni/sayfa")], "").into_response() }))
+            .route("/yeni/sayfa", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=windows-1254")], "x").into_response() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let policy = minus_browser::WebAccessPolicy { blocked_domains: Vec::new(), allowed_domains: Vec::new(), max_bytes: 0, block_private_ips: false };
+        let got = fetch_public_web_hop_by_hop(&format!("{base}/eski"), &policy).await.unwrap();
+        assert_eq!((got.url, got.content_type.as_str()), (format!("{base}/yeni/sayfa"), "text/html; charset=windows-1254"));
+    }
 }
 
 #[cfg(test)]
@@ -1098,34 +1162,5 @@ mod tests {
         assert_eq!((row("sohbet-a:call_0_0"), row("sohbet-b:call_0_0")), (json!("cancelled"), json!("running")), "aynı çağrı kimliği başka sohbeti etkilemez");
         second.finish(true, "çıktı");
         assert_eq!(row("sohbet-b:call_0_0"), "completed");
-    }
-
-    #[tokio::test]
-    async fn a_subagent_failure_is_an_error_not_an_answer() {
-        let model = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(|Json(body): Json<Value>| async move {
-                let reply = |text: &str, reason: &str| Json(json!({ "choices": [{ "message": { "content": text }, "finish_reason": reason }] })).into_response();
-                match body["messages"][1]["content"].as_str().unwrap() {
-                    "iyi" => reply("sonuç", "stop"),
-                    "kesik" => reply("yarım", "length"),
-                    "dolu" => reply("", "length"),
-                    "boş" => reply("", "stop"),
-                    "bozuk" => "html".into_response(),
-                    _ => (StatusCode::BAD_REQUEST, "bağlam doldu").into_response(),
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, model).await });
-        let (state, dir) = crate::server::tests::make_test_state("subagent");
-        let _dir = crate::server::bg_jobs::tests::TestDirGuard(dir);
-        let ask = |task: &'static str| run_subagent(&state, &base, "m", false, None, task);
-        assert_eq!(ask("iyi").await.unwrap(), "sonuç");
-        for (task, why) in [("kesik", "yarım"), ("dolu", "parçaya"), ("boş", "boş yanıt"), ("bozuk", "okunamadı"), ("başka", "bağlam doldu"), ("", "'task'")] {
-            let error = ask(task).await.unwrap_err();
-            assert!(error.contains(why), "{task}: {error}");
-        }
     }
 }

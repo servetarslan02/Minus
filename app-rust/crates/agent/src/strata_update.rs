@@ -205,6 +205,26 @@ fn strata_json(args: &[&str], timeout: Duration) -> Result<Value, Failure> {
     }
 }
 
+/// Strata indirme ve yazma hatalarının hepsini 6 koduyla bildirir; asıl neden metnin içindedir. Windows metni kendi
+/// dilinde yazdığı için önce hata numarasına bakılır. Tanınmayan neden tahmin edilmez.
+fn download_problem(detail: &str) -> &'static str {
+    let low = detail.to_lowercase();
+    let has = |marks: &[&str]| marks.iter().any(|m| low.contains(m));
+    if has(&["winerror 112]", "winerror 39]", "errno 28]", "no space", "not enough space", "disk full"]) {
+        "İndirilemedi, diskte yer kalmamış. Yer açıp yeniden dene; önceki sürüm kullanılıyor."
+    } else if has(&["winerror 32]", "winerror 33]", "used by another process"]) {
+        "Kurulamadı, bir Strata dosyasını başka bir program kullanıyor. O programı kapatıp yeniden dene; önceki sürüm kullanılıyor."
+    } else if has(&["winerror 5]", "errno 13]", "permission denied", "access is denied"]) {
+        "Kurulamadı, Windows Strata klasörüne yazmaya izin vermedi. Virüs koruman engelliyor olabilir; önceki sürüm kullanılıyor."
+    } else if has(&["http error 5", "http error 403", "http error 404", "http error 429"]) {
+        "İndirilemedi, indirme sunucusu dosyayı vermedi. Biraz sonra yeniden dene; önceki sürüm kullanılıyor."
+    } else if has(&["getaddrinfo", "timed out", "timeout", "urlopen", "unreachable", "connection", "winerror 100", "winerror 1100", "errno 1100", "name resolution"]) {
+        "İndirilemedi, internete ulaşılamadı. Bağlantını denetleyip yeniden dene; önceki sürüm kullanılıyor."
+    } else {
+        "İndirilemedi ya da diske yazılamadı; önceki sürüm kullanılıyor."
+    }
+}
+
 fn failure_of(answer: &Value) -> Option<Failure> {
     let failed = answer["results"].as_array().into_iter().flatten().find(|r| r["status"] == "failed");
     let (code, detail) = match failed {
@@ -216,7 +236,7 @@ fn failure_of(answer: &Value) -> Option<Failure> {
     Some(match code.as_i64() {
         Some(130) => Failure::Cancelled,
         Some(5) => Failure::new("Paket doğrulamayı geçmedi ya da bu bilgisayara uymuyor; önceki sürüm kullanılıyor.", detail),
-        Some(6) => Failure::new("İndirilemedi ya da diske yazılamadı; önceki sürüm kullanılıyor.", detail),
+        Some(6) => Failure::new(download_problem(detail), detail),
         Some(7) => Failure::new("Motor başka bir program tarafından kullanılıyor; onu kapatıp yeniden dene.", detail),
         _ => Failure::new("Güncelleme tamamlanamadı; önceki sürüm kullanılıyor.", detail),
     })
@@ -566,6 +586,7 @@ fn sync_strata_profile_vision_exe_in_dirs(
                     continue;
                 }
             }
+            let _writing = crate::strata_mgr::profile_write_lock();
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
@@ -658,6 +679,23 @@ mod tests {
         let before = p.clone();
         p.apply(&json!({ "ok": true, "results": [] }));
         assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_failed_download_says_why() {
+        for (detail, wanted) in [
+            ("[WinError 112] Diskte yeterli yer yok: 'C:\\\\strata\\\\x.zip'", "yer kalmamış"),
+            ("OSError: [Errno 28] No space left on device", "yer kalmamış"),
+            ("[WinError 32] Dosya başka bir işlem tarafından kullanıldığından", "başka bir program"),
+            ("[WinError 5] Erişim engellendi", "izin vermedi"),
+            ("<urlopen error [Errno 11001] getaddrinfo failed>", "internete ulaşılamadı"),
+            ("The read operation timed out", "internete ulaşılamadı"),
+            ("HTTP Error 503: Service Unavailable", "sunucusu"),
+            ("sha256 mismatch", "ya da diske"),
+            ("", "ya da diske"),
+        ] {
+            assert!(download_problem(detail).contains(wanted), "{detail}");
+        }
     }
 
     #[test]

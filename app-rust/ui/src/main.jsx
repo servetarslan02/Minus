@@ -4,6 +4,7 @@ import { MotionConfig } from "framer-motion";
 import "./index.css";
 import App from "./App.jsx";
 import MediaViewerPage from "./components/MediaViewerPage.jsx";
+import CrashCard from "./components/CrashCard.jsx";
 import GlassTooltipLayer from "./components/GlassTooltipLayer.jsx";
 
 class RootErrorBoundary extends React.Component {
@@ -29,19 +30,14 @@ class RootErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#0c0d10] text-zinc-100 flex items-center justify-center p-6">
-          <div className="max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/90 p-5 space-y-3">
-            <h1 className="text-sm font-semibold text-red-400">Arayüz beklenmeyen bir hatayla karşılaştı</h1>
-            <p className="text-xs font-mono text-zinc-400 break-words">{this.state.message}</p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer"
-            >
-              Arayüzü Yenile
-            </button>
-          </div>
-        </div>
+        <CrashCard
+          full
+          title="Ekran çizilemedi"
+          text="Sohbetlerin kayıtlı duruyor. Yenileyince kaldığın yerden sürer."
+          detail={this.state.message}
+          action="Yenile"
+          onAction={() => window.location.reload()}
+        />
       );
     }
     return this.props.children;
@@ -61,7 +57,7 @@ if (typeof window !== "undefined" && !window.__minusGlobalErrorHooksInstalled) {
     const reason = ev?.reason;
     window.dispatchEvent(
       new CustomEvent("minus:live-error", {
-        detail: { message: reason?.message || String(reason || "Yakalanmamış söz reddi"), source: "unhandledrejection" },
+        detail: { message: reason?.message || String(reason || "Bilinmeyen hata"), source: "unhandledrejection" },
       })
     );
   });

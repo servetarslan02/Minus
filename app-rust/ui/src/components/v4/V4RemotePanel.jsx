@@ -1,11 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, KeyRound, Shield, Smartphone, Trash2 } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { Trash2 } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { apiOk } from "../../api.js";
 import { confirmAction } from "../../utils/confirmDialog.js";
 import { connectLink, keyLabel, reachableAddress } from "../../utils/remoteAccess.js";
-import { Badge, Button, FieldLabel, Panel } from "../ui.jsx";
-
+import { Button } from "../ui.jsx";
+import { PanelButton } from "../SidePanel.jsx";
+import { CopyButton, Module, Notice, Row, Switch } from "../settings/kit.jsx";
 
 function QrCode({ text }) {
   const { size, path } = useMemo(() => {
@@ -25,27 +26,12 @@ function QrCode({ text }) {
   );
 }
 
-function Row({ title, detail, children }) {
-  return (
-    <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-      <div className="min-w-0">
-        <div className="text-[11.5px] font-medium">{title}</div>
-        <div className="text-[10px] text-[var(--text-muted)]">{detail}</div>
-      </div>
-      {children}
-    </div>
-  );
-}
-
 /** Telefondan ya da başka bilgisayardan bağlanma: tek düğmeyle karekod, izinler ve kayıtlı anahtarlar. */
-export default function V4RemotePanel({ toast, refreshTick, onStatusChange }) {
+export default function V4RemotePanel({ toast, onStatusChange }) {
   const [remote, setRemote] = useState(null);
   const [tunnel, setTunnel] = useState(null);
   const [newKey, setNewKey] = useState("");
   const [busy, setBusy] = useState("");
-  const [copied, setCopied] = useState("");
-  const copyTimer = useRef(null);
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
 
   useEffect(() => {
     let live = true;
@@ -59,18 +45,7 @@ export default function V4RemotePanel({ toast, refreshTick, onStatusChange }) {
     return () => {
       live = false;
     };
-  }, [refreshTick, toast]);
-
-  const copy = async (text, id) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(id);
-      clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(""), 1500);
-    } catch {
-      toast?.("Panoya kopyalanamadı.", "err");
-    }
-  };
+  }, [toast]);
 
   const save = async (patch) => {
     const config = await apiOk("/api/remote/config", { method: "POST", body: JSON.stringify(patch) });
@@ -95,6 +70,7 @@ export default function V4RemotePanel({ toast, refreshTick, onStatusChange }) {
     }
   };
 
+  // İlk açılışta Cloudflare programı kendiliğinden iner; süre bu yüzden uzun.
   const openTunnel = async () => {
     const started = await apiOk("/api/remote/tunnel/start", { method: "POST", timeoutMs: 600_000, body: "{}" });
     setTunnel(started.url);
@@ -104,6 +80,16 @@ export default function V4RemotePanel({ toast, refreshTick, onStatusChange }) {
     run("phone", async () => {
       const config = await save({ enabled: true, generate_key: true, key_name: "Telefon" });
       if (!reachableAddress(config, tunnel)) await openTunnel();
+    });
+
+  const toggleTunnel = () =>
+    run("tunnel", async () => {
+      if (!tunnel) {
+        if (!remote.enabled) await save({ enabled: true, generate_key: !remote.key_count, key_name: "Program" });
+        return openTunnel();
+      }
+      await apiOk("/api/remote/tunnel/stop", { method: "POST", body: "{}" });
+      setTunnel(null);
     });
 
   const toggleLan = () =>
@@ -144,99 +130,54 @@ export default function V4RemotePanel({ toast, refreshTick, onStatusChange }) {
   const link = address && newKey ? connectLink(address, newKey) : "";
   const waiting = Boolean(busy) || !remote;
 
+  const fullUse = remote?.disable_tools_remote === false;
+  const summary = !remote ? "Okunuyor" : !remote.enabled ? "Kapalı" : [tunnel && "İnternete açık", remote.active_bind_lan && "yerel ağa açık", fullUse ? "tam kullanım" : "yalnız okuma"].filter(Boolean).join(", ");
+
   return (
-    <Panel className="@3xl:col-span-5 p-4 space-y-3.5">
-      <div className="flex items-center justify-between gap-2 min-h-[32px]">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-8 h-8 rounded-xl bg-[var(--warning-soft)] border border-[var(--warning-border)] flex items-center justify-center shrink-0">
-            <Shield className="w-4 h-4 text-[var(--warning-text)]" />
-          </span>
-          <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">Uzaktan Erişim</h3>
-        </div>
-        <Badge tone={remote?.enabled ? "success" : "neutral"} className="shrink-0">{remote?.enabled ? "Açık" : "Kapalı"}</Badge>
-      </div>
-
-      <div className="space-y-2.5">
-        <div className="p-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-[11.5px] font-medium">Telefonla bağlan</div>
-              <div className="text-[10px] text-[var(--text-muted)]">Karekodu okut, anahtar yazmana gerek kalmaz</div>
-            </div>
-            <Button size="xs" variant="accentSoft" disabled={waiting} onClick={connectPhone} className="!h-8 !rounded-xl shrink-0">
-              <Smartphone className="w-3.5 h-3.5" />
-              {busy === "phone" ? "Hazırlanıyor…" : link ? "Yeni Karekod" : "Bağlan"}
-            </Button>
+    <Module id="remote" sub={summary}>
+      <Row id="remote-phone" title="Telefonla bağlan" desc="Karekodu okut, anahtar yazmana gerek kalmaz.">
+        <Button variant="primary" disabled={waiting} onClick={connectPhone}>{busy === "phone" ? "Hazırlanıyor" : link ? "Yeni karekod" : "Bağlan"}</Button>
+      </Row>
+      {link && (
+        <div className="flex flex-wrap items-start gap-4 border-b border-[var(--border-subtle)] py-3">
+          <QrCode text={link} />
+          <div className="flex min-w-[150px] flex-1 flex-col items-start gap-2">
+            <p className="set-note">Bu kod erişim anahtarını içerir, başkasına gösterme. Sayfadan çıkınca bir daha görünmez.</p>
+            <CopyButton text={link} label="Bağlantıyı kopyala" />
           </div>
-          {link && (
-            <div className="flex flex-wrap items-start gap-3">
-              <QrCode text={link} />
-              <div className="flex-1 min-w-[150px] space-y-2 text-[10.5px] text-[var(--text-secondary)]">
-                <p>Bu kod erişim anahtarını içerir, başkasına gösterme. Sayfadan çıkınca bir daha görünmez.</p>
-                {remote.disable_tools_remote && <p className="text-[var(--warning-text)]">Şu an telefondan yalnızca okunur. Mesaj yazmak için aşağıdan tam kullanımı aç.</p>}
-                <Button size="xs" variant="secondary" onClick={() => copy(link, "link")} className="!h-8 !rounded-xl">
-                  {copied === "link" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />} Bağlantıyı Kopyala
-                </Button>
-              </div>
-            </div>
-          )}
         </div>
-
-        {remote?.enabled && (
-          <Row title="Uzaktan erişim" detail={address || "Adres yok: tüneli aç ya da yerel ağı kullan"}>
-            <Button size="xs" variant="danger" disabled={waiting} onClick={() => run("off", () => save({ enabled: false, bind_lan: false }))} className="!h-8 !rounded-xl shrink-0">
-              Tümünü Kapat
-            </Button>
-          </Row>
+      )}
+      {link && !fullUse && <Notice tone="warn">Şu an telefondan yalnız okunur. Mesaj yazmak için aşağıdan tam kullanımı aç.</Notice>}
+      {remote?.enabled && (
+        <Row title="Erişim açık" desc={address || "Adres yok. İnternet adresi ya da yerel ağ açılınca bağlanılabilir."}>
+          {address && <CopyButton text={address} label="Adresi kopyala" />}
+          <Button variant="danger" disabled={waiting} onClick={() => run("off", () => save({ enabled: false, bind_lan: false }))}>Tümünü kapat</Button>
+        </Row>
+      )}
+      <Row id="remote-write" title="Uzaktan tam kullanım" desc={fullUse ? "Mesaj yazılabilir, araçlar çalışır." : "Uzaktan yalnız okunur."}>
+        <Switch label="Uzaktan tam kullanım" checked={fullUse} disabled={waiting} onChange={toggleTools} />
+      </Row>
+      <Row id="remote-tunnel" title="İnternetten erişim" desc={tunnel || (busy === "tunnel" || busy === "phone" ? "Açılıyor. İlk seferde Cloudflare programı iner (55 MB)." : "Cloudflare üzerinden geçici bir adres açar.")}>
+        <Switch label="İnternetten erişim" checked={Boolean(tunnel)} disabled={waiting} onChange={toggleTunnel} />
+      </Row>
+      <Row id="remote-lan" title="Yerel ağdan erişim" desc={remote?.restart_required ? "Minus yeniden açılınca geçerli olur." : remote?.bind_lan ? "Aynı ağdaki cihazlar bağlanabilir." : "Aynı Wi-Fi'daki cihazlar bağlanamaz."}>
+        <Switch label="Yerel ağdan erişim" checked={remote?.bind_lan} disabled={waiting} onChange={toggleLan} />
+      </Row>
+      <Row id="remote-key" title="Erişim anahtarları" desc={newKey ? "Yeni anahtar yalnız şimdi görünür, bir yere kaydet." : remote?.keys?.length ? "Her cihazın anahtarı ayrı iptal edilebilir." : "Henüz anahtar yok."}>
+        {newKey && (
+          <>
+            <input readOnly value={newKey} aria-label="Yeni anahtar" className="ui-input set-input w-56 font-mono" />
+            <CopyButton text={newKey} label="Anahtarı kopyala" />
+          </>
         )}
-
-        <Row title="Uzaktan tam kullanım" detail={remote?.disable_tools_remote === false ? "Mesaj yazılabilir, araçlar çalışır" : "Uzaktan yalnızca okunur"}>
-          <Button size="xs" variant="secondary" disabled={waiting} onClick={toggleTools} className="!h-8 !rounded-xl shrink-0">
-            {remote?.disable_tools_remote === false ? "Kapat" : "Aç"}
-          </Button>
-        </Row>
-
-        <Row title="İnternet tüneli (Cloudflare)" detail={tunnel || (busy === "tunnel" ? "Açılıyor, ilk seferde Cloudflare programı iner (55 MB)" : "Kapalı")}>
-          <Button
-            size="xs"
-            variant="secondary"
-            disabled={waiting || (!tunnel && !remote?.enabled)}
-            onClick={() => run("tunnel", tunnel ? async () => { await apiOk("/api/remote/tunnel/stop", { method: "POST", body: "{}" }); setTunnel(null); } : openTunnel)}
-            className="!h-8 !rounded-xl shrink-0"
-          >
-            {busy === "tunnel" ? "Bekle…" : tunnel ? "Kapat" : "Aç"}
-          </Button>
-        </Row>
-
-        <Row title="Yerel ağ (aynı Wi-Fi)" detail={`${remote?.bind_lan ? "Açık" : "Kapalı"}${remote?.restart_required ? ", Minus yeniden açılınca geçerli olur" : ""}`}>
-          <Button size="xs" variant="secondary" disabled={waiting} onClick={toggleLan} className="!h-8 !rounded-xl shrink-0">
-            {remote?.bind_lan ? "Kapat" : "Aç"}
-          </Button>
-        </Row>
-
-        <div className="space-y-1.5">
-          <FieldLabel right={remote?.key_count ? `${remote.key_count} kayıtlı` : undefined}>Erişim Anahtarları</FieldLabel>
-          {newKey && (
-            <div className="flex items-center gap-2">
-              <input readOnly value={newKey} aria-label="Yeni anahtar" className="flex-1 min-w-0 ui-input !h-9 !rounded-xl font-mono text-[11px]" />
-              <Button size="xs" variant="secondary" onClick={() => copy(newKey, "key")} title="Anahtarı kopyala" aria-label="Anahtarı kopyala" className="!h-9 !w-9 !p-0 !rounded-xl shrink-0">
-                {copied === "key" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              </Button>
-            </div>
-          )}
-          {(remote?.keys || []).map((key) => (
-            <div key={key.id} className="flex items-center justify-between gap-2 pl-3 pr-1 py-1 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[11px]">
-              <span className="truncate">{keyLabel(key)}</span>
-              <Button size="xs" variant="ghost" disabled={waiting} onClick={() => revoke(key)} title="Anahtarı iptal et" aria-label={`${keyLabel(key)} anahtarını iptal et`} className="!h-7 !w-7 !p-0 !rounded-lg shrink-0">
-                <Trash2 className="w-3.5 h-3.5" />
-              </Button>
-            </div>
-          ))}
-          <Button size="xs" variant="secondary" disabled={waiting} onClick={() => run("keys", () => save({ generate_key: true, key_name: "Program" }))} className="!h-8 !rounded-xl">
-            <KeyRound className="w-3.5 h-3.5" /> Başka Program İçin Anahtar Üret
-          </Button>
+        <Button disabled={waiting} onClick={() => run("keys", () => save({ generate_key: true, key_name: "Program" }))}>Program için anahtar</Button>
+      </Row>
+      {(remote?.keys || []).map((key) => (
+        <div key={key.id} className="set-item py-1.5">
+          <span className="min-w-0 flex-1 truncate">{keyLabel(key)}</span>
+          <PanelButton icon={Trash2} label={`${keyLabel(key)} anahtarını iptal et`} danger disabled={waiting} onClick={() => revoke(key)} />
         </div>
-      </div>
-    </Panel>
+      ))}
+    </Module>
   );
 }

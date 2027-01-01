@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { ChevronDown, Play, Trash2 } from "lucide-react";
+import { Trash2 } from "lucide-react";
 import { apiOk } from "../../api.js";
 import { kindLabel, lastError, nextRun, runLength, runText, when } from "../../utils/scheduledTasks.js";
-import { Badge, Button } from "../ui.jsx";
+import { cronText } from "../../utils/cron.js";
+import { Button } from "../ui.jsx";
+import { PanelButton } from "../SidePanel.jsx";
+import { Row, Switch } from "../settings/kit.jsx";
 
 const FIRST_SHOWN = 10;
 
@@ -52,7 +55,7 @@ function RunHistory({ task }) {
 }
 
 /** Zamanlanmış görev satırı: sıradaki zaman, "Şimdi Çalıştır" ve çalışma geçmişi. */
-export default function ScheduledTaskRow({ task, onToggle, onDelete, onChanged, toast }) {
+export default function ScheduledTaskRow({ task, busy, onToggle, onDelete, onChanged, toast }) {
   const [open, setOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const failed = lastError(task);
@@ -76,42 +79,18 @@ export default function ScheduledTaskRow({ task, onToggle, onDelete, onChanged, 
     }
   };
 
+  const info = [cronText(task.schedule), kindLabel(task.action_kind), nextRun(task), !task.running && task.last_run_ms > 0 && `Son: ${when(task.last_run_ms)}`, detail];
   return (
-    <div className="px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1 basis-52">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11.5px] font-semibold break-words min-w-0">{task.name}</span>
-            <Badge tone="neutral">{task.schedule}</Badge>
-            <Badge tone="info">{kindLabel(task.action_kind)}</Badge>
-          </div>
-          <div className="text-[10.5px] tabular mt-0.5" style={{ color: task.running ? "var(--accent-text)" : "var(--text-muted)" }}>
-            {nextRun(task)}
-            {!task.running && task.last_run_ms > 0 && ` · Son: ${when(task.last_run_ms)}`}
-          </div>
-          {failed && <div className="text-[10.5px] text-[var(--danger-text)] break-words mt-0.5">{failed}</div>}
-          {detail && <div className="text-[10.5px] text-[var(--text-muted)] truncate mt-0.5" title={detail}>{detail}</div>}
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <Button size="xs" variant="accentSoft" disabled={starting || task.running} onClick={runNow} className="!h-8 !rounded-xl">
-            <Play className="w-3.5 h-3.5" /> {task.running ? "Çalışıyor…" : "Şimdi Çalıştır"}
-          </Button>
-          <Button size="xs" variant="secondary" aria-expanded={open} onClick={() => setOpen(!open)} className="!h-8 !rounded-xl">
-            Geçmiş <ChevronDown className={`w-3.5 h-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
-          </Button>
-          <Button size="xs" variant={task.enabled ? "secondary" : "ghost"} onClick={() => onToggle(task)} className="!h-8 !rounded-xl">
-            {task.enabled ? "Duraklat" : "Aktifleştir"}
-          </Button>
-          <Button size="xs" variant="danger" onClick={() => onDelete(task.id)} className="!h-8 !w-8 !p-0 !rounded-xl" title="Görevi sil">
-            <Trash2 className="w-3.5 h-3.5" />
-          </Button>
-        </div>
-      </div>
-      {open && (
-        <div className="mt-2 pt-2 border-t border-[var(--border-subtle)]">
-          <RunHistory task={task} />
-        </div>
-      )}
-    </div>
+    <>
+      <Row title={task.name} desc={info.filter(Boolean).join(". ")}>
+        {failed && <span className="set-tag" data-tone="bad" title={failed}>Son çalışma başarısız</span>}
+        <Button disabled={starting || task.running} onClick={runNow}>{task.running ? "Çalışıyor" : "Şimdi çalıştır"}</Button>
+        <Button variant="ghost" aria-expanded={open} onClick={() => setOpen(!open)}>Geçmiş</Button>
+        <PanelButton icon={Trash2} label={`${task.name} görevini sil`} danger onClick={() => onDelete(task.id)} />
+        <Switch label={`${task.name} açık`} checked={task.enabled} disabled={busy} onChange={() => onToggle(task)} />
+      </Row>
+      {failed && <p className="set-note break-words pb-2">{failed}</p>}
+      {open && <div className="pb-3"><RunHistory task={task} /></div>}
+    </>
   );
 }

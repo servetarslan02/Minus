@@ -1,489 +1,510 @@
-import { TAB_GROUPS, ALL_TABS } from "./studio/studioTabsConfig.js";
+import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { ArrowLeft, FolderPlus, Plus, RefreshCw, Search, Zap } from "lucide-react";
+import { Dialog } from "radix-ui";
+import { api } from "../api.js";
 import { useStudioCore } from "../hooks/useStudioCore.js";
 import { useStudioKnowledge } from "../hooks/useStudioKnowledge.js";
-import React, { useEffect, useEffectEvent, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { X, RefreshCw, Columns2 } from "lucide-react";
-import { MinusLogo, StatusDot, Button } from "./ui.jsx";
-import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
-import V4HubPanel from "./v4/V4HubPanel.jsx";
-import ModelsTab from "./studio/ModelsTab.jsx";
-import AgentTab from "./studio/AgentTab.jsx";
-import ToolsTab from "./studio/ToolsTab.jsx";
-import SkillsTab from "./studio/SkillsTab.jsx";
+import { updateView } from "../utils/strataUpdate.js";
+import { FIELD, fieldsOf, modelKey, traitsOf } from "../utils/modelSettings.js";
+import { Button, Mark } from "./ui.jsx";
+import ModelBrandIcon from "./ModelBrandIcon.jsx";
+import { PanelButton } from "./SidePanel.jsx";
+import { Choices, Empty, Module, ModuleLink, ModuleState, Row, SectionPage, Sheet, Tile } from "./settings/kit.jsx";
+import { MODULE, MODULES, SECTION, SECTIONS, findSettings, placeOf } from "./settings/sections.js";
+import ModelsPage, { engineState, modelTitle } from "./settings/ModelsPage.jsx";
+import ModelSettings, { EngineSettings } from "./settings/ModelSettings.jsx";
+import AddModel from "./settings/AddModel.jsx";
+import AgentTab, { RulesCard } from "./studio/AgentTab.jsx";
+import CloudProvidersCard, { useCloudProviders } from "./studio/CloudProvidersCard.jsx";
 import MemoryTab from "./studio/MemoryTab.jsx";
 import NotesTab from "./studio/NotesTab.jsx";
+import SkillsTab, { SkillsCard } from "./studio/SkillsTab.jsx";
 import SystemTab from "./studio/SystemTab.jsx";
+import ToolsTab from "./studio/ToolsTab.jsx";
+import { SelfReviewCard, WebSearchCard, useServerSwitches } from "./settings/ServerSwitches.jsx";
+import V4AutomationTab from "./v4/V4AutomationTab.jsx";
+import V4CreativeTab from "./v4/V4CreativeTab.jsx";
+import V4ProxyTab from "./v4/V4ProxyTab.jsx";
+import V4RagTab from "./v4/V4RagTab.jsx";
 
+const sizeText = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, onOpenCompare, onEffortChange, status, strataUpdate }) {
-  const [tab, setTab] = useState(initialTab || "models");
-  const [hoveredTab, setHoveredTab] = useState(null);
+function SaveBar({ model, draft, state, busy, onSave, onDiscard }) {
+  const join = FIELD.strata_mtp_mode.join(traitsOf(model));
+  const names = [...new Set(Object.keys(draft).map((k) => (join?.keys.includes(k) ? FIELD.strata_mtp_mode : FIELD[k])?.label || k))];
+  const live = state.up && state.isLive(model);
+  return (
+    <div className="set-save" role="region" aria-label="Kaydedilmemiş model ayarları">
+      <Mark state="wait" />
+      <div className="set-save-text">
+        <span>{names.length === 1 ? "1 ayar kaydedilmedi" : `${names.length} ayar kaydedilmedi`}</span>
+        <small title={names.join(", ")}>{modelTitle(model)}: {names.join(", ")}</small>
+      </div>
+      <div className="set-actions">
+        <Button variant="ghost" disabled={busy} onClick={onDiscard}>Vazgeç</Button>
+        <Button disabled={busy} title="Model yeniden başlayınca geçerli olur" onClick={() => onSave(false)}>Kaydet</Button>
+        <Button variant="primary" disabled={busy} onClick={() => onSave(true)}>{busy ? "Kaydediliyor" : live ? "Kaydet ve yeniden başlat" : state.up ? "Kaydet ve bu modele geç" : "Kaydet ve başlat"}</Button>
+      </div>
+    </div>
+  );
+}
+
+function Results({ query, found, at, onOpen }) {
+  return (
+    <SectionPage title="Arama" desc={found.length ? `"${query}" için ${found.length} sonuç` : undefined}>
+      {found.length === 0 && <Empty title={`"${query}" bulunamadı`} desc="Ayarın adını ya da bildiğin İngilizce karşılığını dene, örneğin bağlam ya da context." />}
+      <div role="listbox" aria-label="Bulunan ayarlar" id="set-results" className="set-results">
+        {found.map((x, i) => {
+          const look = x.module ? MODULE[x.module] : SECTION[x.section];
+          return (
+            <button key={`${x.section}/${x.module}/${x.id}`} id={`set-result-${i}`} type="button" role="option" aria-selected={i === at} className="set-result" data-at={i === at || undefined} onClick={() => onOpen(x)}>
+              <Tile icon={look.icon} tone={look.tone} size={32} />
+              <span>{x.label}<small>{x.where}</small></span>
+            </button>
+          );
+        })}
+      </div>
+    </SectionPage>
+  );
+}
+
+export default function StudioModal({ open, initialTab, onClose, toast, askConfirm, onRefreshStatus, onPollStatus, onOpenCompare, onEffortChange, status, strataUpdate, theme, onThemeChange, autoSpeak, onToggleAutoSpeak }) {
+  const [section, setSection] = useState(() => placeOf(initialTab).section);
+  const [sheet, setSheet] = useState("");
+  const [addPath, setAddPath] = useState("");
+  const [opened, setOpened] = useState(() => new Set(MODULES.filter((m) => m.open).map((m) => m.id)));
+  const [query, setQuery] = useState("");
+  const [at, setAt] = useState(0);
   const [busyMap, setBusyMap] = useState({});
-  const [v4RefreshKey, setV4RefreshKey] = useState(0);
+  const [services, setServices] = useState({});
+  const [target, setTarget] = useState(null);
+  const searchRef = useRef(null);
+  const scrollRef = useRef(null);
 
   const setBusy = (key, val) => setBusyMap((prev) => ({ ...prev, [key]: val }));
   const isBusy = (key) => Boolean(busyMap[key]);
-
-  const core = useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus, onEffortChange });
+  const core = useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onEffortChange });
   const kn = useStudioKnowledge({ setBusy, toast, confirmAction: core.confirmAction });
-  const {
-    modelsData, selectedModel, modelForm, setModelForm, iniRaw, setIniRaw,
-    yamlRaw, setYamlRaw, kurallar, setKurallar, tarayiciAyar, setTarayiciAyar,
-    toolsData, toolsNs, setToolsNs, toolsQ, setToolsQ, selectedTool, setSelectedTool,
-    toolArgsJson, setToolArgsJson, toolRunOut, setToolRunOut,
-    mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
-    loadModels, selectModelForEdit, saveModelConfig, saveIniRaw, svcAction,
-    loadConfig, saveConfig, loadTools, runTool, fetchSelectedToolSchema,
-    saveMcp, toggleMcpEnabled, deleteMcp, bulkDeleteMcps,
-  } = core;
-  const {
-    skills, selectedSkill, setSelectedSkill, skillContent, setSkillContent,
-    selectedSkills, setSelectedSkills, creatingSkill, setCreatingSkill,
-    newSkillForm, setNewSkillForm,
-    memData, memList, memCategories, memQ, setMemQ, memCat, setMemCat, memArchived, setMemArchived,
-    selectedMems, setSelectedMems, newMem, setNewMem,
-    notes, noteName, setNoteName, noteContent, setNoteContent,
-    todosData, newTodoText, setNewTodoText,
-    psCmd, setPsCmd, psOut,
-    logs, logName, logQ, setLogQ, logContent,
-    loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
-    loadMemory, addMemory, delMemory, archiveMemory, bulkDeleteMems, backupMemory, pruneMemory,
-    savedNote, newNote, loadNotes, openNote, noteVersions, openNoteVersion, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
-    loadLogs, openLog, runPs, runQuickAction,
-  } = kn;
-  const loadedTabsRef = useRef(new Set());
-  const lastToolsFilterRef = useRef("|");
-  const lastMemFilterRef = useRef("||");
+  const cloud = useCloudProviders({ open, toast, onActivated: () => onRefreshStatus?.() });
+  const { modelsData, selectedModel, modelDraft, drafts, loadModels, toolsNs, toolsQ } = core;
+  const { memQ, memCat, memArchived } = kn;
+  const loadedRef = useRef(new Set());
 
+  const openModule = (id) => setOpened((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+  const modules = useMemo(
+    () => ({
+      isOpen: (id) => opened.has(id),
+      toggle: (id) =>
+        setOpened((prev) => {
+          const next = new Set(prev);
+          if (!next.delete(id)) next.add(id);
+          return next;
+        }),
+      openSheet: setSheet,
+    }),
+    [opened],
+  );
+  const go = useEffectEvent(({ section: to, module }) => {
+    setSection(to);
+    setQuery("");
+    setSheet(module ? MODULE[module].sheet || "" : "");
+    if (module) openModule(module);
+    scrollRef.current?.scrollTo?.(0, 0);
+  });
   useEffect(() => {
-    if (open && initialTab) setTab(initialTab);
+    if (open && initialTab) go(placeOf(initialTab));
+    if (!open) setSheet("");
   }, [open, initialTab]);
 
-  const loadTab = useEffectEvent((name) => {
-    if (name === "models") loadModels();
-    else if (name === "agent") loadConfig();
-    else if (name === "tools") loadTools();
-    else if (name === "skills") loadSkills();
-    else if (name === "memory") loadMemory();
-    else if (name === "notes") {
-      loadNotes();
-      loadTodos();
-    } else if (name === "system") {
-      loadLogs();
+  const loadNow = (data, announce = false) => {
+    if (data === "models") loadModels(announce);
+    else if (data === "config") core.loadConfig(announce);
+    else if (data === "tools") core.loadTools(announce);
+    else if (data === "skills") kn.loadSkills(announce);
+    else if (data === "memory") kn.loadMemory(announce);
+    else if (data === "logs") kn.loadLogs(announce);
+    else if (data === "notes") {
+      kn.loadNotes(announce);
+      kn.loadTodos();
     }
-  });
-  const refreshStatusNow = useEffectEvent(() => onRefreshStatus?.());
+  };
+  const load = useEffectEvent(loadNow);
 
-  // GPU/CPU dostu tembel sekme yükleme: yalnızca açılan aktif sekmenin verisini çeker (9 eşzamanlı API fırtınası yok)
-  useEffect(() => {
-    if (!open) {
-      // Kapanınca yazılanlar durur, listeler bir sonraki açılışta tazelenir.
-      loadedTabsRef.current.clear();
-      return;
-    }
-    if (loadedTabsRef.current.has(tab)) return;
-    loadedTabsRef.current.add(tab);
-    loadTab(tab);
-  }, [open, tab]);
-
-  // Arama/filtre değişince kısa debounce ile yenile (ilk açılışta çift istek atma, ilk filtreyi kaçırma)
-  useEffect(() => {
-    if (!open || tab !== "tools") return;
-    const key = `${toolsNs}|${toolsQ}`;
-    if (lastToolsFilterRef.current === key) return;
-    lastToolsFilterRef.current = key;
-    const t = setTimeout(() => loadTab("tools"), 150);
-    return () => clearTimeout(t);
-  }, [open, tab, toolsNs, toolsQ]);
-
-  useEffect(() => {
-    if (!open || tab !== "memory") return;
-    const key = `${memCat}|${memQ}|${memArchived ? "arsiv" : ""}`;
-    if (lastMemFilterRef.current === key) return;
-    lastMemFilterRef.current = key;
-    const t = setTimeout(() => loadTab("memory"), 300);
-    return () => clearTimeout(t);
-  }, [open, tab, memQ, memCat, memArchived]);
-
-  useEffect(() => {
-    if (!open || tab !== "models") return;
-    refreshStatusNow();
-  }, [open, tab]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e) => {
-      if (e.key === "Escape") onClose?.();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  const tabCounts = {
-    models: (modelsData?.models || []).length || undefined,
-    tools: (toolsData?.tools || []).length || undefined,
-    skills: skills.length || undefined,
-    memory: memData?.stats?.memory_items ?? (memList.length || undefined),
-    notes: notes.length || undefined,
-    system: logs.length || undefined,
+  const switches = useServerSwitches({ open, toast });
+  const loadServices = async () => {
+    const [audio, remote] = await Promise.all(["/api/audio/status", "/api/remote/config"].map((u) => api(u).catch(() => null)));
+    setServices({ look: Boolean(audio?.whisper_running || audio?.tts_running), links: Boolean((remote?.config || remote)?.bind_lan) });
   };
 
-  const activeTabMeta = ALL_TABS.find((t) => t.id === tab);
-  const llamaUp = status?.services?.llama?.running;
-  const strataUp = status?.services?.strata?.running;
+  // Yalnız açılan bölümün verisi okunur. Kapanınca yazılanlar durur, listeler sonraki açılışta tazelenir.
+  useEffect(() => {
+    if (!open) {
+      loadedRef.current.clear();
+      return;
+    }
+    if (!loadedRef.current.size) loadServices();
+    for (const name of ["models", ...SECTION[section].data]) {
+      if (loadedRef.current.has(name)) continue;
+      loadedRef.current.add(name);
+      load(name);
+    }
+  }, [open, section]);
+
+  // Süzgeç değişince liste kısa bir beklemeyle yenilenir; ilk açılışta ikinci istek gitmez.
+  const filters = { tools: `${toolsNs}|${toolsQ}`, memory: `${memCat}|${memQ}|${memArchived}` };
+  const lastFilter = useRef({ tools: "|", memory: "||false" });
+  const changedFilter = open && Object.keys(filters).find((k) => lastFilter.current[k] !== filters[k]);
+  const filterKey = changedFilter ? `${changedFilter}=${filters[changedFilter]}` : "";
+  useEffect(() => {
+    if (!filterKey) return undefined;
+    const [name] = filterKey.split("=", 1);
+    const t = setTimeout(() => {
+      lastFilter.current[name] = filterKey.slice(name.length + 1);
+      load(name);
+    }, name === "tools" ? 150 : 300);
+    return () => clearTimeout(t);
+  }, [filterKey]);
+
+  const found = useMemo(() => findSettings(query, 24, selectedModel ? new Set(fieldsOf(selectedModel).map((f) => f.key)) : undefined), [query, selectedModel]);
+  const openResult = (x) => {
+    if (!x) return;
+    setSection(x.section);
+    setQuery("");
+    setSheet(x.module ? MODULE[x.module].sheet || "" : "");
+    if (x.module) openModule(x.module);
+    if (x.id || x.module) setTarget({ id: x.id, module: x.module });
+    else scrollRef.current?.scrollTo?.(0, 0);
+  };
+  // Aranan satır çizilince ekrana getirilir ve kısa süre parlar.
+  useEffect(() => {
+    if (!target) return undefined;
+    let tries = 0;
+    const t = setInterval(() => {
+      const el = document.querySelector(target.id ? `.set-page [data-setting="${target.id}"], .set-sheet [data-setting="${target.id}"]` : `[data-module="${target.module}"]`);
+      if (!el && ++tries < 25) return;
+      clearInterval(t);
+      if (!el) return;
+      const row = el.closest(".set-row") || el.closest(".set-mod") || el;
+      row.scrollIntoView({ block: "center" });
+      row.setAttribute("data-found", "");
+      setTimeout(() => row.removeAttribute("data-found"), 1800);
+    }, 60);
+    return () => clearInterval(t);
+  }, [target]);
+
+  const onSearchKey = (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!found.length) return;
+      const next = (at + (e.key === "ArrowDown" ? 1 : found.length - 1)) % found.length;
+      setAt(next);
+      document.getElementById(`set-result-${next}`)?.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      openResult(found[at]);
+    }
+  };
+  const openAdd = (path) => {
+    setAddPath(path);
+    setSheet("add");
+  };
+
+  const savedConfig = core.savedConfigRef.current;
+  const noteDirty = (kn.noteName !== kn.savedNote.name || kn.noteContent !== kn.savedNote.content) && Boolean(kn.noteName || kn.noteContent);
+  const filesDirty = core.yamlRaw !== savedConfig.yaml || core.tarayiciAyar !== savedConfig.ayar;
+  const unsaved = {
+    models: Object.keys(drafts).length > 0,
+    assistant: core.kurallar !== savedConfig.kurallar || Boolean(kn.selectedSkill && !kn.creatingSkill && kn.skillContent !== (kn.selectedSkill.content || "")),
+    memory: noteDirty,
+    system: filesDirty,
+  };
+  const engine = engineState(status, modelsData);
+  const running = (modelsData?.models || []).find(engine.isLive);
+  const hints = {
+    models: engine.up ? `${running ? modelTitle(running) : engine.name || "Model"} çalışıyor` : engine.starting ? "Model yükleniyor" : modelsData ? "Çalışan model yok" : SECTION.models.hint,
+    look: `${theme === "light" ? "Açık" : "Koyu"} tema${services.look ? ", ses açık" : ""}`,
+    links: services.links ? "Yerel ağa açık" : SECTION.links.hint,
+  };
+  const update = updateView(strataUpdate || {}, { modelUp: engine.up });
+  const updateShown = Boolean(strataUpdate) && (strataUpdate.wanted || strataUpdate.active || strataUpdate.waiting);
+  const dirtyTag = <span className="set-tag" data-tone="warn">Kaydedilmedi</span>;
+  const hasDraft = Object.keys(modelDraft).length > 0;
+  const shared = { isBusy, toast };
+  const saveBar = hasDraft && selectedModel && <SaveBar key={modelKey(selectedModel)} model={selectedModel} draft={modelDraft} state={engine} busy={isBusy("saveModel")} onSave={core.saveModelConfig} onDiscard={core.discardModelEdits} />;
+  // Kaydedilen ayar çalışan modele ancak yeniden başlayınca geçer.
+  const waiting = core.restartFor && (modelsData?.models || []).find((m) => modelKey(m) === core.restartFor);
+  const restartBar = !saveBar && waiting && engine.isLive(waiting) && (
+    <div className="set-save" role="region" aria-label="Yeniden başlatma bekliyor">
+      <Mark state="wait" />
+      <div className="set-save-text">
+        <span>Kaydedildi, model yeniden başlayınca geçerli</span>
+        <small>Başlatmak süren yanıtı keser.</small>
+      </div>
+      <div className="set-actions">
+        <Button variant="ghost" onClick={() => core.setRestartFor("")}>Sonra</Button>
+        <Button variant="primary" disabled={isBusy("engine")} onClick={() => core.engineAction("restart", waiting)}>{isBusy("engine") ? "Yeniden başlıyor" : "Şimdi yeniden başlat"}</Button>
+      </div>
+    </div>
+  );
+  const data = SECTION[section].data;
+  const loading = data.some((d) => isBusy(d));
+
+  const pages = {
+    models: () => <ModelsPage {...shared} {...core} status={status} onPollStatus={onPollStatus} strataUpdate={strataUpdate} onOpenCompare={onOpenCompare} openSheet={setSheet} openAdd={openAdd} cloud={cloud} />,
+    assistant: () => (
+      <SectionPage
+        title="Asistan"
+        desc="Nasıl konuşacağı, neleri bileceği"
+        actions={
+          <Button
+            size="md"
+            variant="primary"
+            onClick={() => {
+              if (!unsaved.assistant) {
+                kn.setCreatingSkill(true);
+                kn.setSelectedSkill(null);
+              }
+              setSheet("skills");
+            }}
+          >
+            <Plus className="w-3.5 h-3.5" /> Yeni beceri
+          </Button>
+        }
+        left={
+          <>
+            <RulesCard kurallar={core.kurallar} savedConfig={savedConfig} />
+            <SelfReviewCard switches={switches} />
+            <V4CreativeTab part="characters" toast={toast} />
+          </>
+        }
+        right={<SkillsCard {...kn} loading={isBusy("skills")} openSheet={setSheet} />}
+      />
+    ),
+    memory: () => (
+      <SectionPage
+        title="Hafıza"
+        desc="Asistanın sohbetler arasında hatırladıkları ve okuyabildikleri"
+        left={<MemoryTab {...shared} {...kn} onReloadMemory={kn.loadMemory} />}
+        right={
+          <>
+            <ModuleLink id="notes" sub={kn.notes.length ? `${kn.notes.length} not` : "Henüz not yok"} badge={noteDirty && dirtyTag} />
+            <NotesTab {...shared} {...kn} part="todos" />
+            <V4RagTab toast={toast} />
+          </>
+        }
+      />
+    ),
+    links: () => (
+      <SectionPage
+        title="Bağlantılar"
+        desc="Minus'a bağlanan araçlar, programlar ve cihazlar"
+        left={
+          <>
+            <ToolsTab page="mcp" isBusy={isBusy} {...core} onReload={core.loadTools} toast={toast} />
+            <ModuleLink id="tools" sub={core.toolsData?.tools?.length ? `${core.toolsData.tools.length} araç, burada deneyebilirsin` : "MCP sunucularından gelen araçlar"} />
+            <WebSearchCard switches={switches} />
+          </>
+        }
+        right={<V4ProxyTab toast={toast} onStatusChange={loadServices} />}
+      />
+    ),
+    automation: () => (
+      <SectionPage title="Otomasyon" desc="Kendiliğinden çalışan işler">
+        <V4AutomationTab toast={toast} />
+      </SectionPage>
+    ),
+    look: () => (
+      <SectionPage
+        title="Ses ve görünüm"
+        left={
+          <Module id="colors" sub={theme === "light" ? "Açık tema" : "Koyu tema"}>
+            <Row id="theme" title="Tema" desc="Anında uygulanır.">
+              <Choices label="Tema" value={theme} onChange={onThemeChange} options={[{ value: "dark", label: "Koyu" }, { value: "light", label: "Açık" }]} />
+            </Row>
+          </Module>
+        }
+        right={<V4CreativeTab part="voice" toast={toast} onStatusChange={loadServices} autoSpeak={autoSpeak} onToggleAutoSpeak={onToggleAutoSpeak} />}
+      />
+    ),
+    system: () => (
+      <SectionPage
+        title="Sistem"
+        desc="Yedek, bakım ve sorun giderme"
+        left={<SystemTab page="maintenance" {...shared} {...kn} />}
+        right={
+          <>
+            <ModuleLink id="logs" sub={kn.logs.length ? `${kn.logs.length} dosya, ${sizeText(kn.logs.reduce((n, l) => n + Number(l.size || 0), 0))}` : "Bir sorun olduğunda önce buraya bak"} />
+            <ModuleLink id="console" sub="PowerShell komutu çalıştır" />
+            <ModuleLink id="files-raw" sub="qwen4.yaml ve tarayici-ayar.json" badge={filesDirty && dirtyTag} />
+            <V4AutomationTab part="git" toast={toast} />
+          </>
+        }
+      />
+    ),
+  };
+  const tile = (id) => <Tile icon={MODULE[id].icon} tone={MODULE[id].tone} size={42} />;
+  /** Pencereler. `wide` iki sütunlu düzenleyiciler içindir. */
+  const sheets = {
+    model: () => ({
+      title: selectedModel ? modelTitle(selectedModel) : "Model ayarları",
+      icon: <span className="set-run-icon" data-small><ModelBrandIcon name={selectedModel ? modelTitle(selectedModel) : ""} size={26} /></span>,
+      sub: selectedModel && <><Mark state={engine.isLive(selectedModel) ? (engine.up ? "on" : "wait") : "off"} /> {engine.isLive(selectedModel) ? engine.doing : "Kapalı"}</>,
+      footer: saveBar || restartBar,
+      body: <ModelSettings {...shared} {...core} status={status} onRefreshStatus={onRefreshStatus} onReloadModels={loadModels} openAdd={openAdd} />,
+    }),
+    engine: () => ({
+      title: "Strata",
+      icon: <Tile icon={Zap} tone="green" size={42} />,
+      sub: <><Mark state={engine.up ? "on" : engine.starting ? "wait" : "off"} /> {engine.up ? `Çalışıyor, port ${engine.port}` : engine.doing}</>,
+      body: <EngineSettings {...shared} {...core} status={status} strataUpdate={strataUpdate} />,
+    }),
+    cloud: () => ({ title: "Bulut modelleri", icon: tile("cloud"), body: <CloudProvidersCard cloud={cloud} /> }),
+    add: () => ({
+      title: "Model ekle",
+      icon: <Tile icon={FolderPlus} tone="green" size={42} />,
+      sub: "Dosyaların yerinde kalır",
+      body: (
+        <AddModel
+          key={addPath}
+          startPath={addPath}
+          port={engine.port}
+          toast={toast}
+          onAdded={async () => {
+            setSheet("");
+            await loadModels();
+            onRefreshStatus?.();
+          }}
+        />
+      ),
+    }),
+    rules: () => ({ wide: true, title: "Kurallar", icon: tile("rules"), body: <AgentTab page="rules" {...shared} {...core} savedConfig={savedConfig} /> }),
+    skills: () => ({ wide: true, title: "Beceriler", icon: tile("skills"), sub: `${kn.skills.length} beceri`, body: <SkillsTab {...shared} {...kn} confirmAction={core.confirmAction} /> }),
+    notes: () => ({ wide: true, title: "Notlar", icon: tile("notes"), sub: `${kn.notes.length} not`, body: <NotesTab {...shared} {...kn} part="notes" /> }),
+    tools: () => ({ wide: true, title: "Araçlar", icon: tile("tools"), body: <ToolsTab page="tools" isBusy={isBusy} {...core} onReload={core.loadTools} toast={toast} /> }),
+    logs: () => ({ wide: true, title: "Kayıt dosyaları", icon: tile("logs"), body: <SystemTab page="logs" {...shared} {...kn} /> }),
+    console: () => ({ wide: true, title: "Konsol", icon: tile("console"), body: <SystemTab page="console" {...shared} {...kn} /> }),
+    "files-raw": () => ({ wide: true, title: "Ayar dosyaları", icon: tile("files-raw"), body: <AgentTab page="files" {...shared} {...core} savedConfig={savedConfig} /> }),
+  };
+  const shownSheet = sheet && sheets[sheet]?.();
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          key="studio-modal-backdrop"
+    <Dialog.Root open={open} onOpenChange={(next) => !next && onClose?.()}>
+      <Dialog.Portal>
+        <Dialog.Content
           data-testid="studio-modal"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.16 }}
-          onClick={onClose}
-          className="fixed inset-0 z-[80] bg-black/65 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4"
+          aria-describedby={undefined}
+          className="set-window"
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            searchRef.current?.focus();
+          }}
+          onInteractOutside={(e) => e.preventDefault()}
+          onEscapeKeyDown={(e) => {
+            if (!query) return;
+            e.preventDefault();
+            setQuery("");
+          }}
+          onKeyDown={(e) => {
+            if (!(e.ctrlKey || e.metaKey)) return;
+            if (e.key.toLowerCase() === "s" && section === "models") {
+              e.preventDefault();
+              if (hasDraft && !isBusy("saveModel")) core.saveModelConfig(false);
+              return;
+            }
+            if (e.key.toLowerCase() !== "f") return;
+            e.preventDefault();
+            setSheet("");
+            setTimeout(() => {
+              searchRef.current?.focus();
+              searchRef.current?.select();
+            }, 0);
+          }}
         >
-          <motion.div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Minus Stüdyo Ayarları"
-            initial={{ opacity: 0, scale: 0.965, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.975, y: 6 }}
-            transition={SPRING_SNAPPY}
-            onClick={(e) => e.stopPropagation()}
-            className="glass-modal w-full max-w-[1220px] h-[91vh] max-h-[860px] rounded-[14px] text-[var(--text-primary)] flex overflow-hidden"
-          >
-        {/* LEFT NAV SIDEBAR — Saf Antigravity Obsidian */}
-        <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col select-none">
-          <div className="h-[52px] px-4 flex items-center gap-2.5 border-b border-[var(--border-subtle)] shrink-0">
-            <MinusLogo size={24} className="rounded-[7px] shrink-0" />
-            <div className="min-w-0">
-              <div className="text-[13.5px] font-semibold leading-snug truncate text-[var(--text-primary)]">
-                Ayarlar
-              </div>
-              <div className="text-[11px] text-[var(--text-muted)] leading-tight truncate">
-                Minus Stüdyo
-              </div>
-            </div>
-          </div>
-
-          <nav
-            className="flex-1 overflow-y-auto px-2 py-3 space-y-4"
-            onMouseLeave={() => setHoveredTab(null)}
-          >
-            {TAB_GROUPS.map((group) => (
-              <div key={group.title} className="space-y-0.5">
-                <div className="px-2.5 pb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                  {group.title}
-                </div>
-                {group.items.map((t) => {
-                  const Icon = t.icon;
-                  const active = tab === t.id;
-                  const isHovered = hoveredTab === t.id;
-                  const showPill = hoveredTab ? isHovered : active;
-                  const cnt = tabCounts[t.id];
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setTab(t.id)}
-                      onMouseEnter={() => setHoveredTab(t.id)}
-                      className={`relative w-full flex items-center gap-2.5 px-2.5 py-[7px] rounded-[9px] text-[13px] font-medium transition-colors cursor-pointer ${
-                        active || isHovered
-                          ? "text-[var(--text-primary)]"
-                          : "text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {showPill && (
-                        <motion.span
-                          layoutId="studio-nav-pill"
-                          transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.65 }}
-                          className={`absolute inset-0 rounded-[9px] border pointer-events-none ${
-                            active && !isHovered
-                              ? "bg-[var(--bg-elevated)] border-[var(--border)] shadow-[0_2px_8px_rgba(0,0,0,0.14),inset_0_1px_0_rgba(255,255,255,0.08)]"
-                              : "bg-[var(--bg-elevated)]/85 border-[var(--border-subtle)] shadow-[0_2px_10px_rgba(0,0,0,0.16),inset_0_1px_0_rgba(255,255,255,0.07)]"
-                          }`}
-                        />
-                      )}
-                      <Icon
-                        className={`relative z-10 w-4 h-4 shrink-0 transition-colors ${
-                          active || isHovered ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
-                        }`}
-                      />
-                      <span className="relative z-10 flex-1 text-left truncate">{t.label}</span>
-                      {cnt !== undefined && (
-                        <span
-                          className={`relative z-10 text-[10.5px] font-mono tabular px-1.5 py-0.5 rounded-full transition-colors ${
-                            active
-                              ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                              : "bg-[var(--bg-hover)] text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {cnt}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
-          </nav>
-
-          {/* Live Service Status Footer */}
-          <div className="px-4 py-3 border-t border-[var(--border-subtle)] space-y-1.5 text-[11.5px] shrink-0">
-            {[
-              { label: "llama-server", up: llamaUp },
-              { label: "Strata", up: strataUp },
-            ].map((svc) => (
-              <div key={svc.label} className="flex items-center justify-between text-[var(--text-secondary)]">
-                <span className="flex items-center gap-2">
-                  <StatusDot state={svc.up ? "on" : "off"} className="w-1.5 h-1.5" />
-                  {svc.label}
-                </span>
-                <span
-                  className={`font-mono text-[10.5px] ${
-                    svc.up ? "text-[#3fb950]" : "text-[var(--text-muted)]"
-                  }`}
-                >
-                  {svc.up ? "Açık" : "Kapalı"}
-                </span>
-              </div>
-            ))}
-          </div>
-        </aside>
-
-        {/* MAIN CONTENT */}
-        <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg-canvas)]">
-          <header className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0 bg-[var(--bg-sidebar)]">
-            <div className="min-w-0">
-              <h2 className="text-[14px] font-semibold truncate leading-tight text-[var(--text-primary)]">
-                {activeTabMeta?.label}
-              </h2>
-              <p className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 leading-tight">
-                {activeTabMeta?.desc}
-              </p>
-            </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {tab === "models" && onOpenCompare && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="!h-8 !rounded-xl"
-                      onClick={onOpenCompare}
-                      data-testid="open-compare-btn"
-                      title="İki modeli yan yana karşılaştır (Arena)"
-                    >
-                      <Columns2 className="w-3.5 h-3.5" />
-                      Karşılaştır
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    className="!h-8 !rounded-xl"
+          <Dialog.Title className="sr-only">Ayarlar</Dialog.Title>
+          <ModuleState.Provider value={modules}>
+            <nav className="set-nav" aria-label="Ayar bölümleri">
+              <button type="button" className="set-back" onClick={onClose}>
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Ayarlar <kbd>Esc</kbd>
+              </button>
+              <label className="set-search">
+                <Search className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <input
+                  ref={searchRef}
+                  value={query}
+                  role="combobox"
+                  aria-label="Ayarlarda ara"
+                  aria-expanded={Boolean(query)}
+                  aria-controls="set-results"
+                  aria-activedescendant={query && found.length ? `set-result-${at}` : undefined}
+                  placeholder="Ayar ara"
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setAt(0);
+                  }}
+                  onKeyDown={onSearchKey}
+                />
+                {!query && <kbd>Ctrl F</kbd>}
+              </label>
+              <div className="set-nav-list">
+                {SECTIONS.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="set-nav-item"
+                    data-page={s.id}
+                    title={s.label}
+                    aria-current={section === s.id && !query ? "page" : undefined}
                     onClick={() => {
-                      if (tab === "models") loadModels(true);
-                      else if (tab === "v4hub") {
-                        setV4RefreshKey((k) => k + 1);
-                        toast("v4 Hub verileri yenilendi.");
-                      } else if (tab === "agent") loadConfig(true);
-                      else if (tab === "tools") loadTools(true);
-                      else if (tab === "skills") loadSkills(true);
-                      else if (tab === "memory") loadMemory(true);
-                      else if (tab === "notes") {
-                        loadNotes(true);
-                        loadTodos();
-                      } else if (tab === "system") {
-                        loadLogs(true);
-                      }
-                      onRefreshStatus?.();
+                      setSection(s.id);
+                      setQuery("");
+                      scrollRef.current?.scrollTo?.(0, 0);
                     }}
                   >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${
-                        isBusy(tab) || isBusy("logs") ? "animate-spin" : ""
-                      }`}
-                    />
-                    Tara / Yenile
-                  </Button>
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="glass-btn w-8 h-8 rounded-xl flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-                    title="Kapat (Esc)"
-                  >
-                    <X className="w-4 h-4" />
+                    <Tile icon={s.icon} tone={s.tone} size={32} />
+                    <span className="set-nav-text">
+                      <span>{s.label}</span>
+                      <small>{hints[s.id] || s.hint}</small>
+                    </span>
+                    {unsaved[s.id] && <Mark state="wait" label="Kaydedilmedi" />}
                   </button>
-                </div>
-              </header>
-
-              <div className="@container flex-1 min-h-0 flex flex-col overflow-y-auto p-4">
-                  {tab === "models" && (
-                    <ModelsTab
-                      status={status}
-                      modelsData={modelsData}
-                      selectedModel={selectedModel}
-                      modelForm={modelForm}
-                      setModelForm={setModelForm}
-                      selectModelForEdit={selectModelForEdit}
-                      iniRaw={iniRaw}
-                      setIniRaw={setIniRaw}
-                      saveModelConfig={saveModelConfig}
-                      saveIniRaw={saveIniRaw}
-                      svcAction={svcAction}
-                      isBusy={isBusy}
-                      toast={toast}
-                      onRefreshStatus={onRefreshStatus}
-                      onReloadModels={loadModels}
-                      strataUpdate={strataUpdate}
-                    />
-                  )}
-
-                  {tab === "v4hub" && (
-                    <div className="flex-1 min-h-0 flex flex-col">
-                      <V4HubPanel toast={toast} refreshKey={v4RefreshKey} />
-                    </div>
-                  )}
-
-                  {tab === "agent" && (
-                    <AgentTab
-                      kurallar={kurallar}
-                      setKurallar={setKurallar}
-                      yamlRaw={yamlRaw}
-                      setYamlRaw={setYamlRaw}
-                      tarayiciAyar={tarayiciAyar}
-                      setTarayiciAyar={setTarayiciAyar}
-                      saveConfig={saveConfig}
-                      isBusy={isBusy}
-                    />
-                  )}
-
-                  {tab === "tools" && (
-                    <ToolsTab
-                      toolsData={toolsData}
-                      toolsNs={toolsNs}
-                      setToolsNs={setToolsNs}
-                      toolsQ={toolsQ}
-                      setToolsQ={setToolsQ}
-                      selectedTool={selectedTool}
-                      setSelectedTool={setSelectedTool}
-                      toolArgsJson={toolArgsJson}
-                      setToolArgsJson={setToolArgsJson}
-                      toolRunOut={toolRunOut}
-                      setToolRunOut={setToolRunOut}
-                      runTool={runTool}
-                      fetchSelectedToolSchema={fetchSelectedToolSchema}
-                      mcps={mcps}
-                      selectedMcps={selectedMcps}
-                      setSelectedMcps={setSelectedMcps}
-                      mcpForm={mcpForm}
-                      setMcpForm={setMcpForm}
-                      saveMcp={saveMcp}
-                      toggleMcpEnabled={toggleMcpEnabled}
-                      deleteMcp={deleteMcp}
-                      bulkDeleteMcps={bulkDeleteMcps}
-                      isBusy={isBusy}
-                      toast={toast}
-                    />
-                  )}
-
-                  {tab === "skills" && (
-                    <SkillsTab
-                      skills={skills}
-                      selectedSkill={selectedSkill}
-                      setSelectedSkill={setSelectedSkill}
-                      skillContent={skillContent}
-                      setSkillContent={setSkillContent}
-                      selectedSkills={selectedSkills}
-                      setSelectedSkills={setSelectedSkills}
-                      creatingSkill={creatingSkill}
-                      setCreatingSkill={setCreatingSkill}
-                      newSkillForm={newSkillForm}
-                      setNewSkillForm={setNewSkillForm}
-                      createSkill={createSkill}
-                      confirmAction={core.confirmAction}
-                      saveSkill={saveSkill}
-                      deleteSkill={deleteSkill}
-                      bulkDeleteSkills={bulkDeleteSkills}
-                      isBusy={isBusy}
-                    />
-                  )}
-
-                  {tab === "memory" && (
-                    <MemoryTab
-                      memData={memData}
-                      memList={memList}
-                      memCategories={memCategories}
-                      memQ={memQ}
-                      setMemQ={setMemQ}
-                      memCat={memCat}
-                      setMemCat={setMemCat}
-                      memArchived={memArchived}
-                      setMemArchived={setMemArchived}
-                      selectedMems={selectedMems}
-                      setSelectedMems={setSelectedMems}
-                      newMem={newMem}
-                      setNewMem={setNewMem}
-                      addMemory={addMemory}
-                      delMemory={delMemory}
-                      archiveMemory={archiveMemory}
-                      bulkDeleteMems={bulkDeleteMems}
-                      backupMemory={backupMemory}
-                      pruneMemory={pruneMemory}
-                      onReloadMemory={loadMemory}
-                      toast={toast}
-                      isBusy={isBusy}
-                    />
-                  )}
-
-                  {tab === "notes" && (
-                    <NotesTab
-                      notes={notes}
-                      noteName={noteName}
-                      setNoteName={setNoteName}
-                      noteContent={noteContent}
-                      setNoteContent={setNoteContent}
-                      openNote={openNote}
-                      noteVersions={noteVersions}
-                      openNoteVersion={openNoteVersion}
-                      saveNote={saveNote}
-                      savedNote={savedNote}
-                      newNote={newNote}
-                      deleteNote={deleteNote}
-                      todosData={todosData}
-                      newTodoText={newTodoText}
-                      setNewTodoText={setNewTodoText}
-                      addTodo={addTodo}
-                      toggleTodo={toggleTodo}
-                      isBusy={isBusy}
-                    />
-                  )}
-
-                  {tab === "system" && (
-                    <SystemTab
-                      psCmd={psCmd}
-                      setPsCmd={setPsCmd}
-                      psOut={psOut}
-                      runPs={runPs}
-                      runQuickAction={runQuickAction}
-                      logs={logs}
-                      logName={logName}
-                      logQ={logQ}
-                      setLogQ={setLogQ}
-                      logContent={logContent}
-                      openLog={openLog}
-                      isBusy={isBusy}
-                    />
-                  )}
+                ))}
               </div>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+              {updateShown && (
+                <button type="button" className="set-nav-upd" data-state={update.id} onClick={() => { setSection("models"); setQuery(""); setSheet("engine"); openModule("engine-version"); }}>
+                  <Mark state={update.mark} busy={update.id === "running"} />
+                  <span>{update.title}</span>
+                </button>
+              )}
+            </nav>
+
+            <main className="set-main">
+              <div ref={scrollRef} className="set-scroll">
+                {query.trim() ? <Results query={query.trim()} found={found} at={at} onOpen={openResult} /> : <React.Fragment key={section}>{pages[section]()}</React.Fragment>}
+              </div>
+              {data.length > 0 && !query && (
+                <div className="set-refresh">
+                  <PanelButton
+                    icon={RefreshCw}
+                    label="Sayfayı yenile"
+                    iconClassName={`!w-3.5 !h-3.5 ${loading ? "animate-spin" : ""}`}
+                    onClick={() => {
+                      data.forEach((d, i) => loadNow(d, i === 0));
+                      onRefreshStatus?.();
+                    }}
+                  />
+                </div>
+              )}
+              {section === "models" && !query && !shownSheet && (saveBar || restartBar)}
+            </main>
+
+            {shownSheet && (
+              <Sheet key={sheet} name={sheet} title={shownSheet.title} sub={shownSheet.sub} icon={shownSheet.icon} wide={shownSheet.wide} footer={shownSheet.footer} onClose={() => setSheet("")}>
+                {shownSheet.body}
+              </Sheet>
+            )}
+          </ModuleState.Provider>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

@@ -1,7 +1,7 @@
 import React from "react";
 import { AlertTriangle, CheckCircle2, ChevronRight, FileDiff, GitBranch, Layers, RotateCcw, Zap } from "lucide-react";
 import MarkdownBlock from "../MarkdownBlock.jsx";
-import { StatusDot } from "../ui.jsx";
+import { Mark } from "../ui.jsx";
 import { formatDuration, extractPlainText, groupAssistantBlocks } from "../../utils/chatHelpers.js";
 import { extractSessionFileChanges } from "../../utils/floatingDockLayout.js";
 import { LiveElapsed, CopyBtn } from "./ChatWidgets.jsx";
@@ -11,10 +11,10 @@ const MemoMarkdownBlock = React.memo(MarkdownBlock);
 
 function CompactionDivider({ block }) {
   const line = <span className="h-px flex-1 bg-[var(--border)]" />;
-  const sizes = block.before > 0 && block.after > 0 ? ` · ${block.before.toLocaleString()} → ${block.after.toLocaleString()} token` : "";
+  const sizes = block.before > 0 && block.after > 0 ? ` · ${block.before.toLocaleString("tr-TR")} → ${block.after.toLocaleString("tr-TR")} token` : "";
   return (
     <div
-      className="w-full flex items-center gap-2.5 py-1.5 text-[11.5px] text-[var(--text-muted)] select-none"
+      className="w-full flex items-center gap-2.5 py-1.5 text-[12px] text-[var(--text-muted)] select-none"
       title="Model buradan önceki mesajları özet olarak görür. Sohbet geçmişin silinmez."
     >
       {line}
@@ -78,21 +78,8 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                         );
                       })}
 
-                      {m.live && (!m.blocks || m.blocks.length === 0) && (
-                        <div className="glass-metrics-bar inline-flex items-center gap-2.5 self-start px-3.5 py-2 rounded-2xl">
-                          <span className="flex items-center gap-1">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-bounce" />
-                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-bounce [animation-delay:0.14s]" />
-                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-bounce [animation-delay:0.28s]" />
-                          </span>
-                          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                            Yanıt hazırlanıyor…
-                          </span>
-                        </div>
-                      )}
-
                       {/* Canlı metrik satırı — tek kaynak Strata /metrics; okuma ve yazma kesinlikle ayrı */}
-                      {m.live && m.meta?.startTs && (() => {
+                      {m.live && (() => {
                         const fromStrata = Boolean(liveMetrics.fromStrata);
                         const strataState = fromStrata ? String(liveMetrics.state || "idle") : null;
                         const liveIn = fromStrata
@@ -133,23 +120,25 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                           : liveOut > 0;
 
                         return (
-                          <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[11px] font-mono tabular text-[var(--text-muted)]">
+                          <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
                             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                              <StatusDot state={isReadingPhase ? "info" : "accent"} pulse className="w-1.5 h-1.5" />
-                              <LiveElapsed startTs={m.meta?.startTs} />
+                              <Mark state={isReadingPhase ? "info" : "on"} busy />
+                              {m.meta?.startTs && <LiveElapsed startTs={m.meta.startTs} />}
                             </span>
+                            {m.meta?.reviewing && streaming && <span className="font-sans text-[var(--text-secondary)]">Denetleniyor</span>}
+                            {!isReadingPhase && !isWritingPhase && !m.blocks?.length && <span className="font-sans text-[var(--text-secondary)]">Yanıt hazırlanıyor</span>}
 
                             {isReadingPhase && (
                               <>
                                 <span className="text-[var(--info-text)] font-medium">Okunuyor</span>
                                 {readTarget > 0 ? (
                                   <span title="Okunan / toplam yeni giriş tokenı (Strata prefill)">
-                                    ↓{readDone.toLocaleString()} / {readTarget.toLocaleString()}
+                                    ↓{readDone.toLocaleString("tr-TR")} / {readTarget.toLocaleString("tr-TR")}
                                     {readPct > 0 ? ` (${readPct}%)` : ""}
                                   </span>
                                 ) : liveIn > 0 ? (
                                   <span title="Toplam giriş tokenı (önbellekten)">
-                                    ↓{liveIn.toLocaleString()}
+                                    ↓{liveIn.toLocaleString("tr-TR")}
                                   </span>
                                 ) : null}
                                 {readEtaSec > 0 ? (
@@ -176,7 +165,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 <span className="text-[var(--accent-text)] font-medium">Yazıyor</span>
                                 {liveOut > 0 ? (
                                   <span title="Canlı üretilen token (Strata Generated)">
-                                    ↑{liveOut.toLocaleString()}
+                                    ↑{liveOut.toLocaleString("tr-TR")}
                                   </span>
                                 ) : null}
                                 {liveMetrics.writeSpeed > 0 ? (
@@ -199,10 +188,10 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                               .map((d) => `${d.ok ? "✓" : "✗"} ${d.path}: ${d.message}`)
                               .join("\n") || undefined
                           }
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium mt-1 ${
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium mt-1 ${
                             m.meta.verification.passed
-                              ? "border-[#3fb950]/25 bg-[#3fb950]/[0.08] text-[#3fb950]"
-                              : "border-[#f0b44c]/30 bg-[#f0b44c]/[0.1] text-[#f0b44c]"
+                              ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
+                              : "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning-text)]"
                           }`}
                         >
                           {m.meta.verification.passed ? (
@@ -252,15 +241,15 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                       {/* Tamamlanan mesaj alt bilgisi — tek kaynak Strata /metrics requests[0] */}
                       {!m.live && (m.blocks?.length > 0 || m.meta?.durMs || m.meta?.inputTokens || m.meta?.outputTokens) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-0.5 border-t border-[var(--border-subtle)]/60">
-                          <div className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] font-mono tabular text-[var(--text-muted)]">
+                          <div className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
                             {m.meta?.durMs ? (
                               <span title="Toplam süre">{formatDuration(m.meta.durMs) || "<1sn"}</span>
                             ) : null}
                             {m.meta?.inputTokens ? (
-                              <span title="Toplam giriş token (Strata Prompt)">↓{m.meta.inputTokens.toLocaleString()}</span>
+                              <span title="Modelin okuduğu token">↓{m.meta.inputTokens.toLocaleString("tr-TR")}</span>
                             ) : null}
                             {m.meta?.outputTokens ? (
-                              <span title="Toplam çıkış token (Strata Output)">↑{m.meta.outputTokens.toLocaleString()}</span>
+                              <span title="Modelin yazdığı token">↑{m.meta.outputTokens.toLocaleString("tr-TR")}</span>
                             ) : null}
                             {m.meta?.measuredReadSpeed > 0 ? (
                               <span className="text-[var(--info-text)]" title="Strata gerçek okuma (prefill) hızı">
@@ -302,7 +291,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 disabled={streaming}
                                 onClick={() => forkFromMessage(idx)}
                                 data-testid="fork-msg-btn"
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
                                 title="Bu mesajdan yeni sohbet dalı aç (Fork)"
                               >
                                 <GitBranch className="w-3 h-3" />
@@ -314,7 +303,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 type="button"
                                 disabled={streaming}
                                 onClick={() => regenerateFromAssistant(idx)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
                                 title="Bu yanıtı yeniden üret"
                               >
                                 <RotateCcw className="w-3 h-3" />

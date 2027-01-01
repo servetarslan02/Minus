@@ -3,6 +3,7 @@ import {
   ArrowLeft, ArrowRight, BookOpen, Bug, Check, Copy, Database, Globe, Home, Loader2, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, Plus,
   RotateCw, Search, Star, X, ZoomIn, ZoomOut,
 } from "lucide-react";
+import { copyText } from "../utils/clipboard.js";
 import { api, apiOk } from "../api.js";
 import { foldTr } from "../utils/chatHelpers.js";
 import { PanelButton } from "./SidePanel.jsx";
@@ -380,7 +381,7 @@ export default function AgentBrowserDrawer({
     setSavingRag(true);
     setRagSavedMsg("");
     try {
-      const d = await apiOk("/api/browser/native/rag-save", {
+      await apiOk("/api/browser/native/rag-save", {
         method: "POST",
         body: JSON.stringify({ url: currentUrl, title: activeTab?.title || "" }),
       });
@@ -534,7 +535,7 @@ export default function AgentBrowserDrawer({
               label={copiedUrl ? "Adres kopyalandı" : "Adresi kopyala"}
               className="!w-6 !h-6"
               iconClassName="!w-3.5 !h-3.5"
-              onClick={() => { navigator.clipboard?.writeText(currentUrl)?.then(() => { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); }, () => {}); }}
+              onClick={async () => { if (await copyText(currentUrl)) { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); } }}
             />
           </div>
           {onSendPageToChat && <PanelButton icon={extracting ? Loader2 : MessageSquarePlus} label="Sayfayı sohbete ekle" iconClassName={extracting ? "animate-spin" : ""} disabled={extracting} onClick={handleExtractToChat} />}
@@ -569,7 +570,7 @@ export default function AgentBrowserDrawer({
                 <button type="button" tabIndex={-1} onMouseDown={(e) => { e.preventDefault(); handleNavigate(null, s.url); }}>
                   {s.bm ? <Star className="w-3.5 h-3.5 shrink-0 fill-current text-[var(--warning)]" aria-hidden="true" /> : <Globe className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
                   <span className="truncate text-[var(--text-primary)]">{s.title}</span>
-                  <span className="truncate ml-auto max-w-[45%] text-[11.5px] text-[var(--text-muted)]">{s.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                  <span className="truncate ml-auto max-w-[45%] text-[12px] text-[var(--text-muted)]">{s.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
                 </button>
               </li>
             ))}

@@ -1,18 +1,24 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
-import {
-  Database,
-  Search,
-  FileText,
-  RefreshCw,
-  Play,
-  Square,
-} from "lucide-react";
 import { api } from "../../api.js";
-import { Panel, Badge, Button, StatusDot } from "../ui.jsx";
+import { Button, Mark } from "../ui.jsx";
+import { Empty, Facts, Module, Row } from "../settings/kit.jsx";
 import V4RagEmbedConfigCard from "./V4RagEmbedConfigCard.jsx";
 import V4RagIngestPanel from "./V4RagIngestPanel.jsx";
 
-export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
+/** Sunucunun yanıtından okunur tek cümle. */
+function ingestText(r) {
+  if (r.ok === false) return r.error || "Eklenemedi.";
+  const parts = [
+    r.files_scanned !== undefined && `${r.files_scanned} dosyaya bakıldı`,
+    r.sessions_indexed !== undefined && `${r.sessions_indexed} sohbet eklendi`,
+    r.chunks_added !== undefined && `${r.chunks_added} yeni parça`,
+    r.pruned_missing > 0 && `silinmiş ${r.pruned_missing} dosya çıkarıldı`,
+    r.scan_budget_reached && "süre doldu, kalanı için yeniden ekle",
+  ].filter(Boolean);
+  return parts.length ? `${parts.join(", ")}.` : "Eklendi.";
+}
+
+export default function V4RagTab({ toast, onStatusChange }) {
   const [stats, setStats] = useState(null);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState([]);
@@ -24,7 +30,8 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
   const [inlineText, setInlineText] = useState("");
   const [ingestMode, setIngestMode] = useState("folder");
   const [busy, setBusy] = useState({});
-  const [lastLog, setLastLog] = useState("");
+  const [lastLog, setLastLog] = useState(null);
+  const [savedEmbed, setSavedEmbed] = useState(null);
   const [embedCfg, setEmbedCfg] = useState({
     provider: "auto",
     api_url: "https://generativelanguage.googleapis.com/v1beta/openai/embeddings",
@@ -53,6 +60,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
       ]);
       setStats(r);
       if (c?.ok) {
+        setSavedEmbed({ provider: c.provider || "auto", api_url: c.api_url || embedCfg.api_url, model: c.model || embedCfg.model, cf_model: c.cf_model || embedCfg.cf_model });
         setEmbedCfg((prev) => ({
           ...prev,
           provider: c.provider || "auto",
@@ -150,7 +158,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
   const refreshStats = useEffectEvent(loadStats);
   useEffect(() => {
     refreshStats();
-  }, [refreshTick]);
+  }, []);
 
   const runSearch = async () => {
     if (!query.trim()) return;
@@ -183,7 +191,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
-      setLastLog(JSON.stringify(r));
+      setLastLog({ ok: r.ok, text: ingestText(r) });
       toast?.(r.ok === false ? r.error : "Klasör senkronize edildi.", r.ok === false ? "err" : "ok");
       loadStats();
     } catch (e) {
@@ -206,7 +214,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
-      setLastLog(JSON.stringify(r));
+      setLastLog({ ok: r.ok, text: ingestText(r) });
       toast?.(
         r.ok ? `${r.chunks_added || 0} parça eklendi (${r.embedding_mode}).` : r.error || "Hata",
         r.ok ? "ok" : "err"
@@ -227,7 +235,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         method: "POST",
         body: JSON.stringify({ path: inlinePath.trim() || "inline.md", text: inlineText }),
       });
-      setLastLog(JSON.stringify(r));
+      setLastLog({ ok: r.ok, text: ingestText(r) });
       if (r.ok) setInlineText("");
       toast?.(
         r.ok ? `${r.chunks_added || 0} parça indekslendi.` : r.error || "Hata",
@@ -254,7 +262,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
-      setLastLog(JSON.stringify(r));
+      setLastLog({ ok: r.ok, text: ingestText(r) });
       if (r.ok === false) {
         toast?.(r.error || "Sohbet arşivi başarısız", "err");
       } else {
@@ -292,185 +300,42 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
     }
   };
 
-  const embedName = stats?.embed_model
-    ? stats.embed_model.split(/[\\/]/).pop()
-    : "Bulunamadı (Hash yedek)";
-
+  const gemini = stats?.gemini_env_keys_count > 0;
+  const cloud = { auto: gemini || stats?.cloudflare_env_ready, gemini, cloudflare: stats?.cloudflare_env_ready, cloud: stats?.embed_has_key }[savedEmbed?.provider];
+  const changed = Boolean(savedEmbed) && (Boolean(embedCfg.api_key) || ["provider", "api_url", "model", "cf_model"].some((k) => embedCfg[k] !== savedEmbed[k]));
   return (
-    <div className="space-y-4">
-      {/* KPI Header */}
-      <div className="grid grid-cols-1 @md:grid-cols-3 gap-4">
-        <Panel className="p-4 flex items-center justify-between gap-3">
-          <div>
-            <div className="text-[10.5px] text-[var(--text-muted)]">İndekslenmiş Belge</div>
-            <div className="text-lg font-mono font-semibold tabular mt-0.5">
-              {stats?.stats?.documents ?? 0}
+    <>
+      <Module id="docs" sub={`${stats?.stats?.documents ?? 0} belge, arama ${stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"}`} actions={<Button variant="ghost" onClick={loadStats}>Yenile</Button>}>
+        <Facts items={[["Belge", stats?.stats?.documents ?? 0], ["Parça", stats?.stats?.chunks ?? 0], ["Arama", stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"]]} />
+        <form className="flex gap-2 py-3" data-setting="rag-search" onSubmit={(e) => { e.preventDefault(); if (!busy.search) runSearch(); }}>
+          <input value={query} aria-label="Aranacak" onChange={(e) => setQuery(e.target.value)} placeholder="Ne arıyorsun?" className="ui-input !h-[34px] min-w-0 flex-1" />
+          <Button type="submit" className="!h-[34px]" disabled={busy.search || !query.trim()}>{busy.search ? "Aranıyor" : "Ara"}</Button>
+        </form>
+        {searchMeta && hits.length === 0 && <Empty title="Sonuç yok" desc="Başka kelimelerle dene ya da belge ekle." />}
+        {hits.map((h, i) => (
+          <div key={h.id ?? `${h.doc_path || h.path || "doc"}:${h.chunk_index ?? i}`} className="border-t border-[var(--border-subtle)] py-3">
+            <div className="flex items-baseline gap-3">
+              <span className="min-w-0 flex-1 truncate font-medium" title={h.doc_path || h.path}>{String(h.doc_path || h.path || "Belge").split(/[\\/]/).pop()}</span>
+              <span className="set-item-meta">puan {Number(h.score || 0).toFixed(3)}</span>
             </div>
+            <p className="mt-1 max-w-[80ch] whitespace-pre-wrap break-words text-[12.5px] leading-5 text-[var(--text-secondary)] line-clamp-4">{h.content || h.text || "Metin yok"}</p>
           </div>
-          <span className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-            <Database className="w-4.5 h-4.5 text-[var(--accent-text)]" />
-          </span>
-        </Panel>
-        <Panel className="p-4 flex items-center justify-between gap-3">
-          <div>
-            <div className="text-[10.5px] text-[var(--text-muted)]">Toplam Metin Parçası</div>
-            <div className="text-lg font-mono font-semibold tabular mt-0.5">
-              {stats?.stats?.chunks ?? 0}
-            </div>
-          </div>
-          <span className="w-10 h-10 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
-            <FileText className="w-4.5 h-4.5 text-[var(--info-text)]" />
-          </span>
-        </Panel>
-        <Panel className="p-4 flex items-center justify-between gap-2.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
-              <StatusDot
-                state={
-                  stats?.embed_server_running ||
-                  ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
-                    ? "on"
-                    : "off"
-                }
-                className="w-1.5 h-1.5"
-              />
-              {stats?.embed_server_running
-                ? `Yerel Arama Motoru (:${stats?.embed_port || 18084})`
-                : ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
-                ? "Anlam Arama Motoru"
-                : `Arama Sunucusu (:${stats?.embed_port || 18084})`}
-            </div>
-            <div className="text-[11.5px] font-mono font-medium truncate mt-1" title={stats?.embed_model || ""}>
-              {stats?.embed_server_running
-                ? embedName
-                : ["auto", "gemini", "cloudflare", "cloud"].includes(embedCfg.provider)
-                ? "Bulut Aktif (Gemini/CF · 0 MB RAM)"
-                : "Kapalı (Hızlı Kelime Arama)"}
-            </div>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Button
-              size="xs"
-              variant={stats?.embed_server_running ? "danger" : "secondary"}
-              disabled={busy.embed}
-              onClick={toggleEmbedServer}
-              title={stats?.embed_server_running ? "Arama sunucusunu durdur" : "Arama sunucusunu başlat"}
-              className="!h-8 !rounded-xl"
-            >
-              {stats?.embed_server_running ? (
-                <>
-                  <Square className="w-3 h-3 fill-current" />
-                  Durdur
-                </>
-              ) : (
-                <>
-                  <Play className="w-3 h-3 fill-current" />
-                  Başlat
-                </>
-              )}
-            </Button>
-            <Button size="xs" variant="ghost" onClick={loadStats} className="!h-8 !w-8 !p-0 !rounded-xl" title="Yenile">
-              <RefreshCw className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-        </Panel>
-      </div>
-
-      {/* Bulut / Yerel Embedding API Ayarları */}
-      <V4RagEmbedConfigCard
-        embedCfg={embedCfg}
-        setEmbedCfg={setEmbedCfg}
-        embedTest={embedTest}
-        stats={stats}
-        busy={busy}
-        testEmbedCfg={testEmbedCfg}
-        saveEmbedCfg={saveEmbedCfg}
+        ))}
+      </Module>
+      <V4RagIngestPanel
+        ingestMode={ingestMode} setIngestMode={setIngestMode}
+        folderPath={folderPath} setFolderPath={setFolderPath} syncFolder={syncFolder}
+        filePath={filePath} setFilePath={setFilePath} ingestFile={ingestFile}
+        inlinePath={inlinePath} setInlinePath={setInlinePath}
+        inlineText={inlineText} setInlineText={setInlineText} ingestInline={ingestInline}
+        archiveSessions={archiveSessions} lastLog={lastLog} busy={busy} toast={toast}
       />
-
-      {/* Main Split: Search & Ingest */}
-      <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
-        {/* Left: Hybrid Search */}
-        <Panel className="@3xl:col-span-7 p-4 space-y-3.5">
-          <div className="flex items-center justify-between gap-2 min-h-[32px]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-                <Search className="w-4 h-4 text-[var(--accent-text)]" />
-              </span>
-              <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Karma Arama (Anlam + Kelime)
-              </h3>
-            </div>
-            {searchMeta && (
-              <Badge
-                tone={["gemini_cloud", "cloudflare_cloud", "cloud_api", "local_gguf", "neural_gguf"].includes(searchMeta.mode) ? "success" : "neutral"}
-                className="tabular shrink-0"
-              >
-                {searchMeta.mode} · {searchMeta.dim}d
-              </Badge>
-            )}
-          </div>
-
-          <div className="flex gap-2">
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !busy.search) runSearch(); }}
-              placeholder="Belgeler, notlar ve geçmiş sohbetlerde ara…"
-              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
-            />
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={busy.search}
-              onClick={runSearch}
-              className="!h-9 !rounded-xl shrink-0"
-            >
-              <Search className="w-3.5 h-3.5" />
-              {busy.search ? "Aranıyor…" : "Ara"}
-            </Button>
-          </div>
-
-          <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
-            {hits.length === 0 ? (
-              <div className="p-6 text-center text-[11.5px] text-[var(--text-muted)] rounded-xl border border-dashed border-[var(--border)]">
-                Arama sonuçları burada skorlarıyla birlikte listelenir.
-              </div>
-            ) : (
-              hits.map((h, i) => (
-                <div
-                  key={h.id ?? `${h.doc_path || h.path || "doc"}:${h.chunk_index ?? i}`}
-                  className="p-3.5 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] font-semibold text-[var(--accent-text)] truncate">
-                      {h.doc_path || h.path || "Belge"}
-                    </span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {h.chunk_index !== undefined && (
-                        <Badge tone="neutral" className="tabular">#{h.chunk_index}</Badge>
-                      )}
-                      <Badge tone="info" className="tabular">skor {Number(h.score || 0).toFixed(3)}</Badge>
-                    </div>
-                  </div>
-                  <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed line-clamp-4 whitespace-pre-wrap">
-                    {h.content || h.text || "(içerik boş)"}
-                  </p>
-                </div>
-              ))
-            )}
-          </div>
-        </Panel>
-
-        {/* Right: Content Ingestion */}
-        <V4RagIngestPanel
-          ingestMode={ingestMode} setIngestMode={setIngestMode}
-          folderPath={folderPath} setFolderPath={setFolderPath} syncFolder={syncFolder}
-          filePath={filePath} setFilePath={setFilePath} ingestFile={ingestFile}
-          inlinePath={inlinePath} setInlinePath={setInlinePath}
-          inlineText={inlineText} setInlineText={setInlineText} ingestInline={ingestInline}
-          archiveSessions={archiveSessions} lastLog={lastLog} busy={busy}
-        />
-      </div>
-    </div>
+      <V4RagEmbedConfigCard embedCfg={embedCfg} setEmbedCfg={setEmbedCfg} embedTest={embedTest} busy={busy} testEmbedCfg={testEmbedCfg} saveEmbedCfg={saveEmbedCfg} changed={changed} source={stats?.embed_server_running ? "Bu bilgisayarda" : cloud ? "Bulutta" : "Kapalı, yalnız kelimeyle aranır"}>
+        <Row id="embed-server" title={stats?.embed_model ? `Yerel sunucu: ${stats.embed_model.split(/[\\/]/).pop()}` : "Yerel sunucu: model bulunamadı"} desc={stats?.embed_server_running ? `Çalışıyor, port ${stats.embed_port || 18084}` : "Kaynak \"Bu bilgisayarda\" seçiliyken gerekir."}>
+          <Mark state={stats?.embed_server_running ? "on" : "off"} />
+          <Button variant={stats?.embed_server_running ? "danger" : "secondary"} disabled={busy.embed || (!stats?.embed_server_running && !stats?.embed_model)} onClick={toggleEmbedServer}>{stats?.embed_server_running ? "Durdur" : "Başlat"}</Button>
+        </Row>
+      </V4RagEmbedConfigCard>
+    </>
   );
 }

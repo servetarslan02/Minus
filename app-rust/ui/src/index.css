@@ -10,5 +10,10 @@
 @import "./styles/tokens.css";
 @import "./styles/controls.css";
 @import "./styles/prose.css";
+@import "./styles/media.css";
 @import "./styles/activity.css";
 @import "./styles/panels.css";
+@import "./styles/sidebar.css";
+@import "./styles/dock.css";
+@import "./styles/settings.css";
+@import "./styles/modal.css";

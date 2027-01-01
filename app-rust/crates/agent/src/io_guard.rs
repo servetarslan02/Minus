@@ -929,6 +929,10 @@ mod win_io {
     }
 
     pub(crate) fn suspended_pids_marker_path() -> std::path::PathBuf {
+        // Testler aynı anda koşar ve kullanıcının açık Minus'unun dosyasına da dokunmamalıdır.
+        if cfg!(test) {
+            return std::env::temp_dir().join(format!("minus-io-guard-test-{}-{:?}.pids", std::process::id(), std::thread::current().id()));
+        }
         std::env::temp_dir().join("minus-io-guard-suspended.pids")
     }
 

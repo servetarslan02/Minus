@@ -2,12 +2,13 @@ import React from "react";
 import {
   BookOpen, Bot, Brain, ChevronRight, FileText, FilePen, FilePlus2, Folder, Globe, Layers, ListTodo, Monitor, Search, Sparkles, SquareTerminal, Wrench,
 } from "lucide-react";
+import { copyText as writeClipboard } from "../../utils/clipboard.js";
 import { AutoScrollPane, CopyBtn, LiveElapsed } from "./ChatWidgets.jsx";
 import CodeView from "./CodeView.jsx";
 import { backgroundJobText, formatDuration, liveJobOf, summarizeToolGroup } from "../../utils/chatHelpers.js";
 import { classifyTerminalLine, detectGenericOutputKind, detectPrismLang, parseDirListLine, parseSearchLine } from "../../utils/codeTheme.js";
 import { collectFileChanges, countRows, diffSection, lineDiff, toolDiffRows } from "../../utils/fileChanges.js";
-import { describeRun, describeTool, resultNote, terminalLines, toolCall, toolRuns } from "../../utils/toolActivity.js";
+import { describeRun, describeTool, readableOutput, resultNote, terminalLines, toolCall, toolRuns } from "../../utils/toolActivity.js";
 
 const ICONS = {
   read: FileText, folder: Folder, search: Search, edit: FilePen, write: FilePlus2, shell: SquareTerminal, job: Layers, agent: Bot,
@@ -49,7 +50,7 @@ export function ReasoningBlock({ text, live = false }) {
       >
         <Sparkles className={`w-3 h-3 shrink-0 opacity-70 ${live ? "animate-pulse text-[var(--accent-text)]" : ""}`} />
         <span className="font-normal">{live ? "Düşünüyor…" : "Düşünme süreci"}</span>
-        {!live && length > 0 && <span className="text-[11px] font-mono opacity-65">· {length.toLocaleString()} krk</span>}
+        {!live && length > 0 && <span className="text-[11px] font-mono opacity-65">· {length.toLocaleString("tr-TR")} krk</span>}
         <ChevronRight className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 ${open ? "rotate-90" : ""}`} />
       </button>
       {open && (
@@ -172,7 +173,7 @@ function ToolBody({ block, theme, label }) {
   }
   if (name === "write_file" && typeof args.content === "string") {
     const text = live ? args.content.replace(/\r\n/g, "\n").split("\n") : splitLines(args.content);
-    return <>{Title}<CodeView rows={text.map((line, i) => ({ num: i + 1, text: line }))} lang={lang} theme={theme} live={live} limit={live ? 60 : 160} />{block.isError && <ErrorText text={block.result} />}</>;
+    return <>{Title}<CodeView rows={text.map((line, i) => ({ num: i + 1, text: line }))} lang={lang} theme={theme} live={live} limit={live ? 60 : 160} />{block.isError && <ErrorText text={readableOutput(block.result, args.path || args.file_path)} />}</>;
   }
   if (name === "read_file" && block.result && !block.isError) return <>{Title}<CodeView rows={readRows(block)} lang={lang} theme={theme} /></>;
 
@@ -180,7 +181,7 @@ function ToolBody({ block, theme, label }) {
   const split = Boolean(block.stdout || block.stderr);
   const raw = split ? [block.stdout, block.stderr].filter(Boolean).join("\n") : SHELL_TOOLS.has(name) ? backgroundJobText(name, block.result || "") : block.result || "";
   const kind = SHELL_TOOLS.has(name) ? "plain" : detectGenericOutputKind(name, raw);
-  const lines = kind === "json" ? prettyJson(raw) : terminalLines(raw);
+  const lines = kind === "json" ? prettyJson(raw) : terminalLines(readableOutput(raw, args.path || args.file_path));
 
   // Açıkken satırda yazmayan parametreler (uzun metin, seçenekler) görünür; yol ve komut zaten yazıyor.
   const shownTarget = describeTool(block).target;
@@ -299,7 +300,7 @@ const ToolRun = React.memo(function ToolRun({ run, live, jobsById, theme, onOpen
                   type="button"
                   className="activity-action"
                   title={offloaded}
-                  onClick={() => navigator.clipboard?.writeText(offloaded).then(() => toast?.("Tam çıktı dosyasının yolu kopyalandı."), () => {})}
+                  onClick={async () => (await writeClipboard(offloaded)) && toast?.("Tam çıktı dosyasının yolu kopyalandı.")}
                 >
                   Tam çıktının yolunu kopyala
                 </button>

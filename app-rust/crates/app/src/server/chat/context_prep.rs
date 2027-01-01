@@ -12,7 +12,7 @@ const MAX_SESSION_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const RULES_MAX_CHARS: usize = 8000;
 const SKILL_CATALOG_MAX_CHARS: usize = 6000;
 
-const TOOL_GUIDE: &str = "Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. A write or edit that reports success is saved; do not read it back. Open a page directly with the browser tool, without testing the address first. When the context fills up, older messages are replaced by a summary: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and mark each step done when it is finished; the next one starts by itself. SESSION FOLDER: every chat works in its own folder; its path is given in <session_info>. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. Rich UI capabilities: (1) Display local images (.png/.jpg/.webp), interactive 3D models (.glb/.gltf/.fbx/.obj/.stl), audio (.wav/.mp3/.ogg), video (.mp4/.webm), PDF (.pdf), and searchable tables (.csv/.json) inline via Markdown ![Title](C:\\path\\file.ext) or open them in the side browser via call_expert_tool(tool='open_browser', args={url: 'C:\\path\\file.ext'}). (2) Fenced ```mermaid, ```html, ```svg, and ```csv blocks render live inline.";
+const TOOL_GUIDE: &str = "Tool use: put independent calls in one turn so they run in parallel. Do not repeat a call whose result you already have. A write or edit that reports success is saved; do not read it back. Open a page directly with the browser tool, without testing the address first. When the context fills up, older messages are replaced by a summary: when studying large files, write your findings (file:line) as short text between reads. For 3+ step tasks create a checklist with manage_todos(action='batch_create', tasks=[...]) and mark each step done when it is finished; the next one starts by itself. SESSION FOLDER: every chat works in its own folder; its path is given in <session_info>. Relative paths and shell commands without cwd already run there, and everything you create goes there (a bare file name is sorted into `belgeler\\`, `kodlar\\`, `medya\\` or `veriler\\`; the tool result shows the final path). You have access to the whole PC, but read, search or change anything outside this folder only when the user names or points to it (a path, a folder, a program, a project); then use absolute paths. The other folders next to it belong to other chats; do not look into them on your own. SHOWING THINGS: show results in the chat instead of describing them. A file: ![Title](path), with the path relative to the session folder or absolute; this draws images, audio, video, 3D models (glb, gltf, fbx, obj, stl, ply, 3mf), pdf, csv, json, docx, xlsx and pptx. Several images in one paragraph form a gallery. Chart: a ```chart block whose first line is `bar: Title` (or hbar, line, area, pie, scatter), then CSV with a header row, or `file: data.csv`. Before and after: a ```compare block with the lines `Before: a.png` and `After: b.png`. ```mermaid, ```svg, ```html, ```csv and ```diff blocks and $$math$$ are drawn too. A file anywhere on this PC can be shown by its absolute path; do not copy it first. call_expert_tool(tool='open_browser', args={url: path}) opens a file in the side browser. Skill `gosterim` has the details.";
 const WEB_DISABLED_NOTE: &str = "WEB_DISABLED: web/network tools (web_search, web_fetch_content, browser_control, open_browser, parallel_fetch) are turned off by the user for this message.";
 
 /// Son turun mesajları. Veritabanındaki geçmişten farkı, görselleri ve sıkıştırılmış hâli olduğu gibi tutmasıdır;
@@ -237,7 +237,7 @@ pub(super) async fn resolve_ctx_size(state: &Arc<AppState>, backend: &Backend, c
         return cloud.context_size.max(8192);
     }
     if !backend.use_strata {
-        return configured;
+        return llama_chat_ctx(state, &backend.request_model, configured).await;
     }
     let port = state.paths.strata_port;
     let loaded = fetch_strata_loaded_ctx(&state.http, port).await;
@@ -252,6 +252,23 @@ pub(crate) async fn active_model_and_context(state: &Arc<AppState>) -> (String, 
     let backend = resolve_backend(state, &model).await;
     let context = resolve_ctx_size(state, &backend, configured).await;
     (model, context)
+}
+
+/// llama-server bağlamı aynı anda yanıtlanan isteklere böler; bir sohbete düşen payı kendisi bildirir.
+async fn llama_chat_ctx(state: &Arc<AppState>, model: &str, configured: u64) -> u64 {
+    let reported = async {
+        let url = format!("{}/v1/models", state.paths.llama_base());
+        let list: Value = state.http.get(url).timeout(Duration::from_secs(2)).send().await.ok()?.json().await.ok()?;
+        let entry = list["data"].as_array()?.iter().find(|m| m["id"] == model)?.clone();
+        entry["context_length"].as_u64().or_else(|| entry.pointer("/meta/n_ctx")?.as_u64()).filter(|&n| n > 0)
+    };
+    if let Some(ctx) = reported.await {
+        return ctx.min(configured);
+    }
+    let ini = parse_ini_sections(&fs::read_to_string(&state.paths.modeller_ini).unwrap_or_default());
+    let setting = |key: &str| [model, "*"].iter().find_map(|section| ini.get(*section)?.get(key).cloned());
+    let slots = setting("parallel").and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(1);
+    if setting("kv-unified").is_some_and(|v| matches!(v.as_str(), "true" | "on" | "1")) { configured } else { configured / slots }
 }
 
 /// Sohbetin son bağlam uzunluğu ve ölçülen gerçek/tahmini belirteç oranı.
@@ -290,6 +307,9 @@ pub(super) async fn prepare_chat_context(
     let mut info = session_info(state, sid, &history).await;
     if !web_enabled {
         info = format!("{info}\n{WEB_DISABLED_NOTE}");
+    }
+    if let Some(note) = super::self_review::start_note(&state.paths.data_dir, content) {
+        info = format!("{info}\n{note}");
     }
     let llm_user_text = wrap_user_message(content, &info, &turn_context(state, sid, content, recall).await);
 
