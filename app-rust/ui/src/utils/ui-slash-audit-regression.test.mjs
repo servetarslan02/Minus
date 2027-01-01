@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { foldTr } from "./chatHelpers.js";
+import { MAX_ROWS, filterRows, parseCsv } from "./table.js";
 
 const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
 
@@ -47,35 +48,39 @@ test("App.jsx re-enqueues popped message on busy race and memoizes fileSummary",
   assert.ok(appSrc.includes("const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;"));
 });
 
-test("MarkdownBlock disables scripts for inline SVG previews", () => {
-  const mdSrc = read("../components/MarkdownBlock.jsx");
-  assert.ok(
-    mdSrc.includes('sandbox={rawLang === "svg" ? "" : "allow-scripts"}'),
-    "MarkdownBlock must run inline SVG previews with empty sandbox (no scripts)"
-  );
+test("SVG kod bloğu betik çalıştıramayan resim olarak çizilir", () => {
+  // Resim olarak açılan SVG'de betik hiç çalışmaz; eski boş sandbox'ın yerini tutar.
+  const card = read("../components/media/CodeCard.jsx");
+  assert.ok(card.includes("svgImage(text)") && card.includes("<Picture src={image.src}"));
+  assert.ok(read("./safeHtml.js").includes("src: `data:image/svg+xml"));
 });
 
 test("MermaidBlock cleans up copy timer and KaggleJobsWidget skips hidden polling", () => {
   const mermaidSrc = read("../components/MermaidBlock.jsx");
   const kaggleSrc = read("../components/chat/KaggleJobsWidget.jsx");
-  assert.ok(mermaidSrc.includes("clearTimeout(copyTimerRef.current)"));
-  assert.ok(mermaidSrc.includes("mermaidReady = null;"));
+  assert.ok(read("../components/media/files.js").includes("clearTimeout("), "ortak kısa süreli bildirim zamanlayıcısını bırakmalı");
+  assert.ok(mermaidSrc.includes("engine = null;"), "yüklenemeyen çizim motoru yeniden denenmeli");
   assert.ok(kaggleSrc.includes("document.hidden"));
 });
 
-test("DataTableCard scopes auth headers to local API, caps size, deduplicates CSV headers, and uses tr-TR search", () => {
+test("Tablo yalnız yerel uçtan okur, satırı sınırlar, aynı adlı sütunları ayırır ve Türkçe arar", () => {
   const dtSrc = read("../components/DataTableCard.jsx");
-  assert.ok(dtSrc.includes("isLocalApi ? { headers: getAuthHeaders() } : { credentials: \"omit\" }"));
-  assert.ok(dtSrc.includes("MAX_TABLE_BYTES = 5 * 1024 * 1024"));
-  assert.ok(dtSrc.includes("const seenCols = new Map();"));
-  assert.ok(dtSrc.includes('toLocaleLowerCase("tr-TR")'));
+  const files = read("../components/media/files.js");
+  assert.ok(!/\bfetch\(/.test(dtSrc) && dtSrc.includes("fetchLocal("), "kimlik başlığı yalnız yerel uca giden ortak işlevde eklenir");
+  assert.ok(files.includes("localMediaUrl("));
+  const t = parseCsv("ad,ad,şehir\nA,B,IĞDIR\n");
+  assert.equal(new Set(t.columns).size, 3);
+  assert.equal(filterRows(t.rows, "ığdır").length, 1);
+  assert.equal(filterRows(t.rows, "igdir").length, 0);
+  assert.ok(MAX_ROWS <= 1_000_000);
 });
 
-test("MarkdownBlock avoids auto-running HTML and avoids auto-embedding external links", () => {
-  const mdSrc = read("../components/MarkdownBlock.jsx");
-  assert.ok(mdSrc.includes('rawLang === "html" || rawLang === "htm" ? "code" : "preview"'));
-  assert.ok(mdSrc.includes('referrerPolicy="no-referrer"'));
-  assert.ok(mdSrc.includes("if (!isExternalHttp &&"));
+test("HTML kendiliğinden çalışmaz, uzak dosya kendiliğinden yüklenmez", () => {
+  const card = read("../components/media/CodeCard.jsx");
+  assert.ok(card.includes("const [live, setLive] = useState(false);"));
+  assert.ok(card.includes('sandbox="allow-scripts" referrerPolicy="no-referrer"'));
+  assert.ok(!card.includes("allow-same-origin"));
+  // Uzak resim düğmeye basılmadan istenmez: davranışı gosterim.test.mjs sınar.
 });
 
 test("ArtifactDrawer uses local MermaidBlock instead of external CDN", () => {
@@ -83,13 +88,15 @@ test("ArtifactDrawer uses local MermaidBlock instead of external CDN", () => {
   assert.ok(artifactSrc.includes('const MermaidBlock = lazy(() => import("./MermaidBlock.jsx"))'));
 });
 
-test("Model3DViewer avoids WebGL re-init on expand, pauses when hidden, and cleans timers", () => {
-  const m3dSrc = read("../components/Model3DViewer.jsx");
-  assert.ok(m3dSrc.includes("}, [mediaUrl, ext]);"));
-  assert.ok(m3dSrc.includes("document.hidden"));
-  assert.ok(m3dSrc.includes("applyLoaderAuth"));
-  assert.ok(m3dSrc.includes("clearTimeout(snapTimerRef.current)"));
-  assert.ok(m3dSrc.includes("frameCameraOnObject"));
+test("Model3DViewer büyütünce yeniden kurulmaz, görünmezken çizmez, ekran kartını geri verir", () => {
+  const view = read("../components/Model3DViewer.jsx");
+  const scene = read("../components/media/scene3d.js");
+  const deps = /\}, \[(awake[^\]]*)\]\);/.exec(view)?.[1] || "";
+  assert.ok(deps.includes("src") && !/\bbig\b|\bspin\b|\bwire\b/.test(deps), "büyütme ve görünüm seçimi modeli yeniden yüklememeli");
+  assert.ok(scene.includes("document.hidden") && scene.includes("visible(on)"));
+  assert.ok(scene.includes("cancelAnimationFrame(raf)") && scene.includes("forceContextLoss()"));
+  assert.ok(view.includes("fetchLocal(src"), "model yalnız yerel uçtan okunur");
+  assert.ok(scene.includes("export function frame(camera"));
 });
 
 test("useChatStream executes builtin slash commands before streaming early return", () => {

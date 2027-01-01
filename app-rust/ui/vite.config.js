@@ -1,9 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { mediaAssets } from "./vite.media.js";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), mediaAssets()],
   build: {
     outDir: "../crates/app/ui-dist",
     emptyOutDir: true,
@@ -20,7 +21,7 @@ export default defineConfig({
             { name: "vendor-motion", test: /node_modules[\\/]framer-motion[\\/]/ },
             {
               name: "vendor-markdown",
-              test: /node_modules[\\/](react-markdown|remark-gfm|prism-react-renderer)[\\/]/,
+              test: /node_modules[\\/](react-markdown|remark-gfm|remark-math|prism-react-renderer)[\\/]/,
             },
           ],
         },

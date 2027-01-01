@@ -1,4 +1,5 @@
 import React from "react";
+import { Picture } from "../media/ImageView.jsx";
 import { motion } from "framer-motion";
 import { Pencil, Undo2 } from "lucide-react";
 import { Button } from "../ui.jsx";
@@ -62,13 +63,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
       ) : (
         <>
           <div className="max-w-[82%] rounded-[18px] bg-[var(--user-bubble-bg)] border border-[var(--border-subtle)] px-4 py-2.5 text-[var(--text-primary)] text-[14px] leading-[1.6] whitespace-pre-wrap break-words">
-            {m.image && (
-              <img
-                src={m.image}
-                alt="ek"
-                className="max-h-60 rounded-xl mb-2.5 border border-[var(--border)]"
-              />
-            )}
+            {m.image && <Picture src={m.image} name="Ekli resim" />}
             {m.content}
           </div>
           <div className="absolute top-full right-0 z-10 inline-flex items-center gap-1 pt-0.5 pr-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">

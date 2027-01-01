@@ -1,11 +1,12 @@
 import React from "react";
 import UserMessageBubble from "./UserMessageBubble.jsx";
 import AssistantMessageBubble from "./AssistantMessageBubble.jsx";
+import { ChatSession } from "../media/files.js";
 
 export default function ChatMessageList({ ctx }) {
-  const { messages } = ctx;
+  const { messages, sessionId } = ctx;
   return (
-    <>
+    <ChatSession.Provider value={sessionId || ""}>
       {messages.map((m, idx) => (
         <div
           key={m.id || `${m.role}-${m.ts || m.created_at || idx}`}
@@ -19,6 +20,6 @@ export default function ChatMessageList({ ctx }) {
           )}
         </div>
       ))}
-    </>
+    </ChatSession.Provider>
   );
 }

@@ -23,9 +23,9 @@ const MAX_DOC_BYTES = 24 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 
 const RICH_DROP_EXTS = new Set([
-  "glb", "gltf", "fbx", "obj", "stl",
-  "mp4", "webm", "wav", "mp3", "ogg",
-  "pdf", "csv", "json",
+  "glb", "gltf", "fbx", "obj", "stl", "ply", "3mf",
+  "mp4", "webm", "m4v", "mov", "mkv", "wav", "mp3", "ogg", "m4a", "flac", "opus",
+  "pdf", "csv", "tsv", "json",
 ]);
 
 export function useAttachments({
