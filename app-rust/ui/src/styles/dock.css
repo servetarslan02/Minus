@@ -789,3 +789,7 @@ kbd {
     transition: none;
   }
 }
+/* Bildirim, kaydet ve yeniden başlat düğmelerinin üstünü örtmez. */
+body:has(.set-save) .toasts {
+  bottom: 84px;
+}

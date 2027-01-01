@@ -4,7 +4,7 @@ import { Dialog } from "radix-ui";
 import { api } from "../api.js";
 import { useStudioCore } from "../hooks/useStudioCore.js";
 import { useStudioKnowledge } from "../hooks/useStudioKnowledge.js";
-import { FIELD, modelKey } from "../utils/modelSettings.js";
+import { FIELD, fieldsOf, modelKey, traitsOf } from "../utils/modelSettings.js";
 import { Button, Mark } from "./ui.jsx";
 import ModelBrandIcon from "./ModelBrandIcon.jsx";
 import { PanelButton } from "./SidePanel.jsx";
@@ -28,7 +28,8 @@ import V4RagTab from "./v4/V4RagTab.jsx";
 const sizeText = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
 function SaveBar({ model, draft, state, busy, onSave, onDiscard }) {
-  const names = Object.keys(draft).map((k) => FIELD[k]?.label || k);
+  const join = FIELD.strata_mtp_mode.join(traitsOf(model));
+  const names = [...new Set(Object.keys(draft).map((k) => (join?.keys.includes(k) ? FIELD.strata_mtp_mode : FIELD[k])?.label || k))];
   const live = state.up && state.isLive(model);
   return (
     <div className="set-save" role="region" aria-label="Kaydedilmemiş model ayarları">
@@ -159,7 +160,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     return () => clearTimeout(t);
   }, [filterKey]);
 
-  const found = useMemo(() => findSettings(query), [query]);
+  const found = useMemo(() => findSettings(query, 24, selectedModel ? new Set(fieldsOf(selectedModel).map((f) => f.key)) : undefined), [query, selectedModel]);
   const openResult = (x) => {
     if (!x) return;
     setSection(x.section);
@@ -223,6 +224,21 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
   const hasDraft = Object.keys(modelDraft).length > 0;
   const shared = { isBusy, toast };
   const saveBar = hasDraft && selectedModel && <SaveBar key={modelKey(selectedModel)} model={selectedModel} draft={modelDraft} state={engine} busy={isBusy("saveModel")} onSave={core.saveModelConfig} onDiscard={core.discardModelEdits} />;
+  // Kaydedilen ayar çalışan modele ancak yeniden başlayınca geçer.
+  const waiting = core.restartFor && (modelsData?.models || []).find((m) => modelKey(m) === core.restartFor);
+  const restartBar = !saveBar && waiting && engine.isLive(waiting) && (
+    <div className="set-save" role="region" aria-label="Yeniden başlatma bekliyor">
+      <Mark state="wait" />
+      <div className="set-save-text">
+        <span>Kaydedildi, model yeniden başlayınca geçerli</span>
+        <small>Başlatmak süren yanıtı keser.</small>
+      </div>
+      <div className="set-actions">
+        <Button variant="ghost" onClick={() => core.setRestartFor("")}>Sonra</Button>
+        <Button variant="primary" disabled={isBusy("engine")} onClick={() => core.engineAction("restart", waiting)}>{isBusy("engine") ? "Yeniden başlıyor" : "Şimdi yeniden başlat"}</Button>
+      </div>
+    </div>
+  );
   const data = SECTION[section].data;
   const loading = data.some((d) => isBusy(d));
 
@@ -324,7 +340,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
       title: selectedModel ? modelTitle(selectedModel) : "Model ayarları",
       icon: <span className="set-run-icon" data-small><ModelBrandIcon name={selectedModel ? modelTitle(selectedModel) : ""} size={26} /></span>,
       sub: selectedModel && <><Mark state={engine.isLive(selectedModel) ? (engine.up ? "on" : "wait") : "off"} /> {engine.isLive(selectedModel) ? engine.doing : "Kapalı"}</>,
-      footer: saveBar,
+      footer: saveBar || restartBar,
       body: <ModelSettings {...shared} {...core} status={status} onRefreshStatus={onRefreshStatus} onReloadModels={loadModels} openAdd={openAdd} />,
     }),
     engine: () => ({
@@ -463,7 +479,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                   />
                 </div>
               )}
-              {section === "models" && !query && !shownSheet && saveBar}
+              {section === "models" && !query && !shownSheet && (saveBar || restartBar)}
             </main>
 
             {shownSheet && (

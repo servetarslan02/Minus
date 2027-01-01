@@ -3,18 +3,19 @@ import { CircleCheck, Cog, Lock, Pencil, RefreshCw, Trash2, Zap } from "lucide-r
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
 import { confirmAction } from "../../utils/confirmDialog.js";
-import { FIELD, SAMPLING_PRESETS, enginePreview, fieldsFor, modelKey, presetOf } from "../../utils/modelSettings.js";
+import { FIELD, SAMPLING_PRESETS, enginePreview, fieldsOf, modelKey, percentOf, presetOf, traitsOf } from "../../utils/modelSettings.js";
 import { ENGINES, engineOf } from "../../utils/engines.js";
 import { updateView } from "../../utils/strataUpdate.js";
 import { StrataUpdateBody } from "../StrataUpdatePanel.jsx";
-import { Choices, Group, Module, Notice, Output, Range, Row, Switch, ValueInput } from "./kit.jsx";
+import { Choices, Group, Module, Notice, OtherValue, Output, Range, Row, Switch, ValueInput } from "./kit.jsx";
 import { PathField, roleName } from "./AddModel.jsx";
 import { engineState, modelTitle, shortCtx } from "./ModelsPage.jsx";
 import { speedText, useIoGuard } from "./useIoGuard.js";
 
 function FieldControl({ field: f, form, ctx, edit, disabled }) {
-  const value = form[f.key];
-  const change = (v) => edit({ [f.key]: v });
+  const join = f.join?.(ctx);
+  const value = join ? join.read(form) : form[f.key];
+  const change = (v) => edit(join ? join.write(v, form) : { [f.key]: v });
   const off = disabled || Boolean(f.locked?.(ctx));
   if (f.type === "switch") return <Switch checked={value} onChange={change} label={f.label} disabled={off} />;
   if (f.type === "range") return <Range value={value} onChange={change} min={f.min} max={f.max} step={f.step} digits={f.digits} label={f.label} disabled={off} />;
@@ -23,11 +24,13 @@ function FieldControl({ field: f, form, ctx, edit, disabled }) {
   return (
     <>
       <Choices value={value} onChange={change} options={options} label={f.label} disabled={off} />
-      {f.input && <ValueInput value={value} onCommit={change} label={`${f.label}: başka değer`} disabled={off} />}
+      {f.input && <OtherValue value={value} options={options} onCommit={change} label={f.label} disabled={off} />}
       {f.unit && <span className="set-unit">{f.unit}</span>}
     </>
   );
 }
+
+const SSD_LIMITS = [200, 400, 600, 800, 1000].map((v) => ({ value: v, label: String(v) }));
 
 function SsdCard({ toast }) {
   const { guard, change, busy } = useIoGuard(toast);
@@ -44,8 +47,8 @@ function SsdCard({ toast }) {
         <Switch label="SSD koruması" checked={config.enabled} disabled={busy || !guard} onChange={(v) => change({ enabled: v })} />
       </Row>
       <Row id="ssd-limit" title="En yüksek disk hızı" desc="25 ile 1200 arası, önerilen 800.">
-        <Choices label="En yüksek disk hızı" value={config.max_mb_s ?? 800} disabled={busy || !guard} onChange={setLimit} options={[200, 400, 600, 800, 1000].map((v) => ({ value: v, label: String(v) }))} />
-        <ValueInput label="En yüksek disk hızı: başka değer" value={config.max_mb_s ?? 800} onCommit={setLimit} disabled={busy || !guard} />
+        <Choices label="En yüksek disk hızı" value={config.max_mb_s ?? 800} disabled={busy || !guard} onChange={setLimit} options={SSD_LIMITS} />
+        <OtherValue label="En yüksek disk hızı" value={config.max_mb_s ?? 800} options={SSD_LIMITS} onCommit={setLimit} disabled={busy || !guard} />
         <span className="set-unit">MB/sn</span>
       </Row>
       <Row id="ssd-priority" title="Motoru düşük öncelikte çalıştır" desc="SSD koruması açıkken Windows ve tarayıcı akıcı kalır.">
@@ -163,6 +166,7 @@ const SUMMARY = {
   engine: (f, v, llama) => llama ? [`katman ${f["n-gpu-layers"]}`, `sohbet belleği ${f["cache-type-k"]}`] : [v("strata_resource_profile"), `ekran kartında ${v("strata_vram_reserve")} MiB boş`],
   sampling: (f) => [SAMPLING_PRESETS.find((p) => p.id === presetOf(f))?.label || "Özel", `yaratıcılık ${Number(f.temp || 0).toFixed(2)}`],
   server: (f, v, llama) => llama ? [`aynı anda ${f.parallel} istek`] : [Number(f.strata_idle_unload_s) ? `${v("strata_idle_unload_s")} boşta kalınca kapanır` : "Boşta kapanmaz", `aynı anda ${v("strata_parallel")} istek`],
+  advanced: (f) => [f.strata_extra_args ? "Ek seçenek yazılı" : "Ender gereken Strata seçenekleri"],
 };
 
 /** Modelin penceresi: motoru ve bütün ayarları, açılıp kapanan kartlarda. */
@@ -172,11 +176,11 @@ export default function ModelSettings({ status, modelsData, selectedModel, model
   const cfg = selectedModel.strata_config;
   const llama = engineOf(selectedModel) === "llama";
   const ready = llama || Boolean(selectedModel.has_strata_config && cfg);
-  const family = `${selectedModel.id || ""} ${selectedModel.name || ""} ${cfg?.arch || ""}`;
-  const ctx = { glimmer: /glimmer/i.test(family), qwen4: !/glimmer/i.test(family) && /qwen4/i.test(family) };
-  const fields = fieldsFor(engineOf(selectedModel));
-  const rawPct = Number(modelForm.compaction_threshold) || 0.95;
-  const compactAt = Math.min(98, Math.max(50, Math.round(rawPct <= 1 ? rawPct * 100 : rawPct)));
+  const ctx = traitsOf(selectedModel);
+  const fields = fieldsOf(selectedModel);
+  const keysOf = (f) => f.join?.(ctx)?.keys || [f.key];
+  const isChanged = (f) => keysOf(f).some((k) => k in modelDraft);
+  const revert = (f) => editModel(Object.fromEntries(keysOf(f).map((k) => [k, undefined])));
 
   return (
     <>
@@ -184,8 +188,9 @@ export default function ModelSettings({ status, modelsData, selectedModel, model
       {!ready && <Notice tone="warn" action={<Button onClick={() => openAdd(selectedModel.path || "")}>Kurulumu tamamla</Button>}>Bu modelin kurulumu bitmedi, ayarları kurulumdan sonra açılır.</Notice>}
       {Object.keys(SUMMARY).map((page) => {
         const own = fields.filter((f) => f.page === page);
+        if (!own.length) return null;
         const groups = [...new Set(own.map((f) => f.group))];
-        const changed = own.filter((f) => f.key in modelDraft).length;
+        const changed = own.filter(isChanged).length + (page === "answers" && "compaction_threshold" in modelDraft ? 1 : 0);
         return (
           <Module key={page} id={page} sub={SUMMARY[page](modelForm, (k) => shownValue(k, modelForm, ctx), llama).join(", ")} badge={changed > 0 && <span className="set-tag" data-tone="warn">{changed} değişti</span>}>
             {page === "sampling" && (
@@ -198,14 +203,14 @@ export default function ModelSettings({ status, modelsData, selectedModel, model
                 {own.filter((f) => f.group === g).map((f) => {
                   const noVision = f.key === "strata_vision" && cfg && !cfg.has_vision_mmproj;
                   return (
-                    <Row key={f.key} id={f.key} title={f.label} desc={noVision ? "Bu modelin görsel dosyası yok. Aşağıdaki Dosyalar kartından ekleyebilirsin." : typeof f.desc === "function" ? f.desc(modelForm, ctx) : f.desc} changed={f.key in modelDraft} onRevert={() => editModel({ [f.key]: undefined })}>
+                    <Row key={f.key} id={f.key} title={f.label} desc={noVision ? "Bu modelin görsel dosyası yok. Aşağıdaki Dosyalar kartından ekleyebilirsin." : typeof f.desc === "function" ? f.desc(modelForm, ctx) : f.desc} changed={isChanged(f)} onRevert={() => revert(f)}>
                       <FieldControl field={f} form={modelForm} ctx={ctx} edit={editModel} disabled={!ready} />
                     </Row>
                   );
                 })}
                 {g === "Uzunluk" && (
-                  <Row id="compaction" title="Dolunca özetle" desc="Eski mesajları model özetler ve kaldığı yerden sürer. Mesajlar silinmez.">
-                    <span className="set-note">En geç %{compactAt} dolunca</span>
+                  <Row id="compaction" title="Dolunca özetle" desc={`Sohbet en geç %${modelForm.compaction_threshold} dolunca eski mesajlar özetlenir. Mesajlar silinmez.`} changed={"compaction_threshold" in modelDraft} onRevert={() => editModel({ compaction_threshold: undefined })}>
+                    <FieldControl field={FIELD.compaction_threshold} form={modelForm} ctx={ctx} edit={(patch) => editModel({ compaction_threshold: String(percentOf(patch.compaction_threshold)) })} disabled={!ready} />
                   </Row>
                 )}
               </Group>

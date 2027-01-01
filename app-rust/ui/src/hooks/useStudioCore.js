@@ -87,6 +87,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
     }
   };
 
+  const [restartFor, setRestartFor] = useState("");
   const saveModelConfig = async (activate = false) => {
     if (!modelForm.id) return;
     setBusy("saveModel", true);
@@ -104,8 +105,11 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
           load_vram: activate || Boolean(activeId && modelForm.id === activeId),
         }),
       });
+      // Özetleme eşiği motorun değil Minus'un ayarıdır, kendi yerine yazılır.
+      if ("compaction_threshold" in sent) await api("/api/models/compaction", { method: "POST", body: JSON.stringify({ id: modelForm.id, percent: modelForm.compaction_threshold }) });
+      setRestartFor(r.restart_required ? key : (old) => (activate && old === key ? "" : old));
       if (r.load_error) toast(`Kaydedildi, ama model yüklenemedi: ${r.load_error}`, "err");
-      else toast(r.note || (activate ? `${r.id} kaydedildi ve çalışıyor.` : `${r.id} ayarları kaydedildi.`));
+      else if (!r.restart_required) toast(r.note || (activate ? `${r.id} kaydedildi ve çalışıyor.` : `${r.id} ayarları kaydedildi.`));
       const effort = String(modelForm["reasoning-effort"] || "").trim().toLowerCase();
       if (effort) onEffortChange?.(effort === "none" ? "off" : effort);
       await loadModels();
@@ -133,6 +137,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
         if (model?.strata_config?.config_path) payload.config_path = model.strata_config.config_path;
         r = await api("/api/strata/server", { method: "POST", body: JSON.stringify(payload) });
       }
+      if (r.ok !== false) setRestartFor("");
       if (r.ok === false) toast(r.output || r.error || "İşlem yapılamadı.", "err");
       else toast(r.output || { start: "Model başlatıldı.", stop: "Model durduruldu.", restart: "Model yeniden başlatıldı." }[action]);
       onRefreshStatus?.();
@@ -385,7 +390,9 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
     toolsData, toolsNs, setToolsNs, toolsQ, setToolsQ, selectedTool, setSelectedTool,
     toolArgsJson, setToolArgsJson, toolRunOut, setToolRunOut,
     mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
-    loadModels, selectModel, saveModelConfig, engineAction,
+    loadModels, selectModel, restartFor,
+    setRestartFor,
+    saveModelConfig, engineAction,
     loadConfig, saveConfig, loadTools, runTool, fetchSelectedToolSchema,
     saveMcp, toggleMcpEnabled, confirmAction, deleteMcp, bulkDeleteMcps,
   };

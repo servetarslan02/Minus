@@ -151,6 +151,7 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
           enabled: patch.enabled ?? remote?.enabled ?? false,
           bind_lan: patch.bind_lan ?? remote?.bind_lan ?? false,
           generate_key: !!patch.generate_key,
+          ...(patch.disable_tools_remote === undefined ? {} : { disable_tools_remote: patch.disable_tools_remote }),
         }),
       });
       const cfg = r.config || r;
@@ -160,7 +161,7 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
         api_key: cfg.new_api_key || cfg.api_key || prev?.api_key || "",
       }));
       onStatusChange?.();
-      toast?.(patch.generate_key ? "Yeni API anahtarı oluşturuldu." : "Uzaktan erişim güncellendi.");
+      toast?.(patch.generate_key ? "Yeni erişim anahtarı hazır." : "Uzaktan erişim güncellendi.");
     } catch (e) {
       toast?.(e.message, "err");
     } finally {
@@ -193,9 +194,9 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
     <>
       <V4ProxyGatewayRow endpoints={ENDPOINTS} agents={AGENTS} origin={origin} agent={agent} setAgent={setAgent} lean={lean} setLean={setLean} profile={profile} copiedId={copiedId} copyText={copyText} />
 
-      <Module id="remote" sub={!remote ? "Okunuyor" : [remote.bind_lan ? "Yerel ağa açık" : "Yalnız bu bilgisayar", remote.enabled ? "anahtar soruluyor" : "anahtar sorulmuyor"].join(", ")}>
+      <Module id="remote" sub={!remote ? "Okunuyor" : [remote.bind_lan ? "Yerel ağa açık" : "Yalnız bu bilgisayar", remote.enabled ? "anahtar soruluyor" : "anahtar sorulmuyor", remote.disable_tools_remote === false && "yazma izni açık"].filter(Boolean).join(", ")}>
         <Row id="remote-key" title="Dışarıdan gelene anahtar sor" desc="Bu bilgisayar dışından bağlananlar erişim anahtarını yazmalı.">
-          <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote} onChange={(v) => updateRemote({ enabled: v })} />
+          <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote} onChange={(v) => updateRemote(v ? { enabled: true } : { enabled: false, disable_tools_remote: true })} />
         </Row>
         <Row title="Erişim anahtarı" desc={remote?.api_key ? "Anahtar yalnız şimdi görünür, bir yere kaydet." : remote?.key_count ? `${remote.key_count} anahtar geçerli. Gizli tutuldukları için gösterilmez.` : "Henüz anahtar yok."}>
           {remote?.api_key && (
@@ -215,6 +216,17 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
             onChange={async (next) => {
               const ok = !next || (await confirmAction({ title: "Yerel ağa aç", description: "Aynı ağdaki cihazlar Minus'a erişebilecek. Anahtar sorma kapalıysa herkes bağlanabilir.", confirmText: "Aç", tone: "danger" }));
               if (ok) updateRemote({ bind_lan: next });
+            }}
+          />
+        </Row>
+        <Row id="remote-write" title="Telefondan yazabilme" desc={remote?.disable_tools_remote === false ? "Anahtarı olan herkes mesaj yazar ve bu bilgisayarda komut çalıştırabilir." : "Kapalıyken bağlanan cihaz sohbetleri yalnız okur, mesaj yazamaz."}>
+          <Switch
+            label="Telefondan yazabilme"
+            checked={remote?.disable_tools_remote === false}
+            disabled={busy.remote || !remote}
+            onChange={async (next) => {
+              const ok = !next || (await confirmAction({ title: "Telefondan yazmaya izin ver", description: "Erişim anahtarını bilen herkes Minus'a mesaj yazabilir, dosyalarını okuyup değiştirebilir ve bu bilgisayarda komut çalıştırabilir. Anahtarı yalnız kendi cihazlarında kullan. Anahtar sorma da açılır.", confirmText: "İzin ver", tone: "danger" }));
+              if (ok) updateRemote(next ? { enabled: true, disable_tools_remote: false } : { disable_tools_remote: true });
             }}
           />
         </Row>

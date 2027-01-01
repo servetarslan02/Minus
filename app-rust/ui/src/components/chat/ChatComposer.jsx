@@ -6,6 +6,8 @@ import { PanelButton, PanelMenu } from "../SidePanel.jsx";
 import EffortPicker from "./EffortPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ContextRing from "./ContextRing.jsx";
+import { traitsOf } from "../../utils/modelSettings.js";
+import { isActiveModel } from "../../utils/pickModels.js";
 import { buildPromptHistory, loadInputHistory, pushInputHistory, stepInputHistory } from "../../utils/inputHistory.js";
 
 export default function ChatComposer({ ctx, padClassName = "" }) {
@@ -279,7 +281,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  <EffortPicker value={effort} onChange={setEffort} streaming={streaming} />
+                  <EffortPicker value={effort} onChange={setEffort} streaming={streaming} qwen4={!ctx?.status?.active?.cloud_provider && traitsOf((modelsData?.models || []).find((m) => isActiveModel(m, activeModel))).qwen4} />
                   <ContextRing
                     sessionId={sessionId}
                     streaming={streaming}

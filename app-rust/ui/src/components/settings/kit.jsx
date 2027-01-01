@@ -250,6 +250,18 @@ export function ValueInput({ value, onCommit, label, width = 84, placeholder, di
   );
 }
 
+/** Seçeneklerde olmayan değer için kutu; değer zaten seçeneklerdeyse boş durur, aynı sayı iki kez yazılmaz. */
+export function OtherValue({ value, options, onCommit, label, disabled = false }) {
+  const shown = options.some((o) => String(o.value) === String(value ?? "")) ? "" : String(value ?? "");
+  const [text, setText] = useState(shown);
+  useEffect(() => setText(shown), [shown]);
+  const commit = () => {
+    if (text.trim() && text !== shown) onCommit(text.trim());
+    setText(shown);
+  };
+  return <input value={text} aria-label={`${label}: başka değer`} disabled={disabled} placeholder="Başka" onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && commit()} style={{ width: 84 }} className="ui-input set-input font-mono" />;
+}
+
 export function Range({ value, onChange, min, max, step, digits = 2, label, disabled = false }) {
   const n = Math.min(max, Math.max(min, Number(value) || 0));
   return (

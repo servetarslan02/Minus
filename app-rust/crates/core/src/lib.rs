@@ -15,7 +15,7 @@ pub use files::{persist_file, safe_open_under, safe_resolve_under, write_atomic}
 pub use ini::{parse_ini_sections, render_ini_sections, IniSections};
 pub use instance::{InstanceError, InstanceInfo, InstanceLock};
 pub use model_config::{
-    find_field, read_active_model_from_yaml, read_compaction_threshold_from_yaml, read_max_iterations_from_yaml,
+    find_field, read_active_model_from_yaml, read_compaction_threshold_from_yaml, read_max_iterations_from_yaml, write_compaction_threshold,
     read_max_tokens_from_yaml, read_reasoning_effort_from_yaml, ModelConfig,
 };
 pub use paths::AppPaths;

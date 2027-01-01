@@ -56,7 +56,7 @@ export function useCloudProviders({ open, onActivated, toast }) {
     if (busyMap[key]) return;
     const baseUrl = getField(p, "base_url", p.base_url || "");
     if (baseUrl && !isSafeHttpUrl(baseUrl)) {
-      toast?.("Geçerli bir http/https bağlantı adresi girin", "err");
+      toast?.("Adres http:// ya da https:// ile başlamalı.", "err");
       return;
     }
     setBusyKey(key, true);
@@ -70,6 +70,8 @@ export function useCloudProviders({ open, onActivated, toast }) {
         api_key: getField(p, "api_key", ""),
         enabled: true,
       };
+      // Boş bırakılan sınır 0 olarak gider: o zaman sağlayıcı belirler.
+      if (edits[p.id]?.max_tokens !== undefined) body.max_tokens = Math.max(0, Math.round(Number(edits[p.id].max_tokens) || 0));
       if (p.provider !== "cloudflare" || edits[p.id]?.base_url !== undefined) {
         body.base_url = baseUrl;
       }
@@ -81,12 +83,12 @@ export function useCloudProviders({ open, onActivated, toast }) {
         setProviders(d.providers || []);
         setActiveId(d.active_id || "local");
         setEdits((prev) => ({ ...prev, [p.id]: {} }));
-        toast?.(`${p.name} kaydedildi`, "ok");
+        toast?.(`${p.name} kaydedildi.`, "ok");
       } else {
-        toast?.(d?.error || "Kaydedilemedi", "err");
+        toast?.(d?.error || "Kaydedilemedi.", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Kaydetme sırasında bağlantı hatası", "err");
+      toast?.(e?.message || "Kaydedilemedi, Minus'a ulaşılamadı.", "err");
     } finally {
       setBusyKey(key, false);
     }
@@ -102,10 +104,10 @@ export function useCloudProviders({ open, onActivated, toast }) {
         body: JSON.stringify({ id: p.id }),
       });
       setTestResult((prev) => ({ ...prev, [p.id]: d }));
-      if (d?.ok) toast?.(`${p.name}: OK (${d.latency_ms} ms)`, "ok");
-      else toast?.(d?.error || "Bağlantı testi başarısız", "err");
+      if (d?.ok) toast?.(`${p.name} ${d.latency_ms} ms içinde yanıt verdi.`, "ok");
+      else toast?.(d?.error || "Bağlantı kurulamadı.", "err");
     } catch (e) {
-      toast?.(e?.message || "Bağlantı testi sırasında hata oluştu", "err");
+      toast?.(e?.message || "Bağlantı denenemedi.", "err");
     } finally {
       setBusyKey(key, false);
     }
@@ -125,14 +127,14 @@ export function useCloudProviders({ open, onActivated, toast }) {
         setActiveId(d.active_id || "local");
         onActivated?.();
         toast?.(
-          id === "local" ? "Yerel Qwen4 / Strata modeline dönüldü" : `${id} bulut modeli aktifleştirildi`,
+          id === "local" ? "Yerel modele dönüldü." : `${d.providers?.find((x) => x.id === id)?.name || id} kullanılıyor.`,
           "ok"
         );
       } else {
-        toast?.(d?.error || "Aktifleştirilemedi", "err");
+        toast?.(d?.error || "Bu modele geçilemedi.", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Aktifleştirme sırasında hata oluştu", "err");
+      toast?.(e?.message || "Bu modele geçilemedi.", "err");
     } finally {
       setBusyKey(key, false);
     }
@@ -142,8 +144,8 @@ export function useCloudProviders({ open, onActivated, toast }) {
     const key = `del:${id}`;
     if (busyMap[key]) return;
     const ok = await confirmAction({
-      title: "Sağlayıcıyı Sil",
-      description: `"${id}" bulut sağlayıcısı yapılandırmadan kaldırılacak.`,
+      title: "Sağlayıcıyı sil",
+      description: `"${id}" ve kayıtlı anahtarı silinecek.`,
       confirmText: "Sil",
       tone: "danger",
     });
@@ -157,12 +159,12 @@ export function useCloudProviders({ open, onActivated, toast }) {
         setProviders(d.providers || []);
         setActiveId(d.active_id || "local");
         onActivated?.();
-        toast?.(`${id} temizlendi / silindi`, "ok");
+        toast?.(`${id} silindi.`, "ok");
       } else {
-        toast?.(d?.error || "Silinemedi", "err");
+        toast?.(d?.error || "Silinemedi.", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Silme sırasında bağlantı hatası", "err");
+      toast?.(e?.message || "Silinemedi.", "err");
     } finally {
       setBusyKey(key, false);
     }
@@ -171,11 +173,11 @@ export function useCloudProviders({ open, onActivated, toast }) {
   const addCustom = async () => {
     const id = customForm.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
     if (!id || !customForm.base_url.trim()) {
-      toast?.("Sağlayıcı kısa adı ve bağlantı adresi gerekli", "err");
+      toast?.("Kısa ad ve adres gerekli.", "err");
       return;
     }
     if (!isSafeHttpUrl(customForm.base_url.trim())) {
-      toast?.("Geçerli bir http/https bağlantı adresi girin", "err");
+      toast?.("Adres http:// ya da https:// ile başlamalı.", "err");
       return;
     }
     if (busyMap.custom) return;
@@ -196,12 +198,12 @@ export function useCloudProviders({ open, onActivated, toast }) {
       if (d?.ok) {
         setProviders(d.providers || []);
         setCustomForm({ id: "", name: "", base_url: "", model: "", api_key: "" });
-        toast?.("Özel bulut sağlayıcısı eklendi", "ok");
+        toast?.("Sağlayıcı eklendi.", "ok");
       } else {
-        toast?.(d?.error || "Özel sağlayıcı eklenemedi", "err");
+        toast?.(d?.error || "Sağlayıcı eklenemedi.", "err");
       }
     } catch (e) {
-      toast?.(e?.message || "Özel sağlayıcı eklenirken bağlantı hatası", "err");
+      toast?.(e?.message || "Sağlayıcı eklenemedi.", "err");
     } finally {
       setBusyKey("custom", false);
     }
@@ -244,6 +246,11 @@ export default function CloudProvidersCard({ cloud }) {
                   {p.provider === "cloudflare" && (
                     <Field label="Hesap kimliği" span={3}>
                       <input value={getField(p, "account_id", "")} onChange={(e) => setField(p.id, "account_id", e.target.value)} placeholder={p.has_account_id ? p.account_id_masked : "Account ID"} className="ui-input" />
+                    </Field>
+                  )}
+                  {p.max_tokens !== undefined && (
+                    <Field label="En uzun yanıt" span={4} hint="Token. Boşsa sağlayıcı belirler.">
+                      <input type="number" min="0" step="1024" inputMode="numeric" value={getField(p, "max_tokens", p.max_tokens || "")} onChange={(e) => setField(p.id, "max_tokens", e.target.value)} placeholder="Sağlayıcı belirler" className="ui-input" />
                     </Field>
                   )}
                   <div className="set-actions">

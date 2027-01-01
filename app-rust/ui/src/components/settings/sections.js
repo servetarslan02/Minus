@@ -1,5 +1,5 @@
-import { Archive, Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, CloudCog, Cpu, DatabaseBackup, Dices, Download, FileCog, FilePlus2, FileSearch, FolderCog, FolderPlus, Gauge, GitBranch, Globe, HardDrive, History, Import, Lightbulb, Link2, ListChecks, ListOrdered, MessageSquareText, MicVocal, NotebookPen, Palette, Plus, Radio, ScrollText, Server, Share2, Sparkles, Stethoscope, Terminal, TextQuote, Users, Volume2, Waypoints, Wrench, Zap } from "lucide-react";
-import { fieldsFor } from "../../utils/modelSettings.js";
+import { Archive, Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, CloudCog, Cpu, DatabaseBackup, Dices, Download, FileCog, FilePlus2, FileSearch, FolderCog, FolderPlus, Gauge, GitBranch, Globe, HardDrive, History, Import, Lightbulb, Link2, ListChecks, ListOrdered, MessageSquareText, MicVocal, NotebookPen, Palette, Plus, Radio, ScrollText, Server, Share2, SlidersHorizontal, Sparkles, Stethoscope, Terminal, TextQuote, Users, Volume2, Waypoints, Wrench, Zap } from "lucide-react";
+import { ADVANCED, FIELDS, fieldsFor } from "../../utils/modelSettings.js";
 import { ENGINES } from "../../utils/engines.js";
 import { foldTr } from "../../utils/chatHelpers.js";
 
@@ -22,6 +22,7 @@ export const MODULES = [
   card("models", "engine", "Bellek ve hız", Gauge, "green", { sheet: "model" }),
   card("models", "sampling", "Yaratıcılık", Dices, "amber", { sheet: "model" }),
   card("models", "server", "Sunucu", Server, "cyan", { sheet: "model" }),
+  card("models", "advanced", "Gelişmiş", SlidersHorizontal, "gray", { sheet: "model" }),
   card("models", "files", "Dosyalar", FolderCog, "violet", { sheet: "model" }),
   card("models", "ssd", "SSD koruması", HardDrive, "blue", { sheet: "engine", open: true }),
   card("models", "engine-version", "Sürüm", Download, "green", { sheet: "engine", open: true }),
@@ -127,6 +128,7 @@ export const OTHER_ITEMS = [
   item("addresses", "endpoints", "API adresleri", "v1 chat completions messages responses mcp"),
   item("remote", "remote-key", "Uzaktan erişim anahtarı", "api key doğrulama"),
   item("remote", "remote-lan", "Yerel ağdan erişim", "lan 0.0.0.0 telefon"),
+  item("remote", "remote-write", "Telefondan yazabilme", "uzaktan mesaj araç izni disable_tools_remote"),
   item("remote", "remote-tunnel", "İnternetten erişim tüneli", "cloudflare tunnel cloudflared"),
   item("requests", "monitor", "Gelen istekler", "izleyici önbellek hız istatistik"),
   item("voice", "voice-services", "Konuşma tanıma ve seslendirme", "whisper stt tts audio.cpp 18082 18083"),
@@ -155,8 +157,7 @@ const whereOf = (module) => (module ? MODULE[module].label : SECTION.models.labe
 const INDEX = [
   ...SECTIONS.map((s) => ({ section: s.id, module: "", id: "", label: s.label, words: s.hint })),
   ...MODULES.map((m) => ({ module: m.id, id: "", label: m.label, words: "" })),
-  // Hazır olmayan motorun ayarı aramada çıkmaz.
-  ...[...new Set(ENGINES.filter((e) => e.ready).flatMap((e) => fieldsFor(e.id)))].map((f) => ({ module: f.page, id: f.key, label: f.label, words: `${f.key} ${f.words} ${typeof f.desc === "string" ? f.desc : ""}` })),
+  ...[...FIELDS, ...ADVANCED].map((f) => ({ module: f.page, id: f.key, label: f.label, field: true, words: `${f.key} ${f.words} ${typeof f.desc === "string" ? f.desc : ""}` })),
   ...OTHER_ITEMS,
 ]
   // Kartla aynı adı taşıyan satır varsa kart ayrıca listelenmez.
@@ -166,12 +167,15 @@ const INDEX = [
     return { ...x, section, where: !x.module && !x.id ? "Bölüm" : x.id && x.module ? `${SECTION[section].label}, ${whereOf(x.module)}` : SECTION[section].label, name: foldTr(x.label), all: foldTr(`${x.label} ${x.words} ${whereOf(x.module)}`).replaceAll("_", " ") };
   });
 
-/** Her kelimesi geçen ayarlar; adı eşleşenler önce gelir. */
-export function findSettings(query, limit = 24) {
+// Hazır olmayan motorun ve sunucunun desteklemediği ayar, model seçilmeden aramada çıkmaz.
+const USUAL = new Set(ENGINES.filter((e) => e.ready).flatMap((e) => fieldsFor(e.id)).map((f) => f.key));
+
+/** Her kelimesi geçen ayarlar; adı eşleşenler önce gelir. `shown` seçili modelde görünen alan adlarıdır. */
+export function findSettings(query, limit = 24, shown = USUAL) {
   const words = foldTr(query).replaceAll("_", " ").split(/\s+/).filter(Boolean);
   if (!words.length) return [];
   const rank = (x) => (x.name.startsWith(words[0]) ? 0 : words.every((w) => x.name.includes(w)) ? 1 : 2);
-  return INDEX.filter((x) => words.every((w) => x.all.includes(w)))
+  return INDEX.filter((x) => (!x.field || shown.has(x.id)) && (x.id !== "" || x.module !== "advanced" || shown.has(ADVANCED[0].key)) && words.every((w) => x.all.includes(w)))
     .map((x, i) => [rank(x), i, x])
     .sort((a, b) => a[0] - b[0] || a[1] - b[1])
     .slice(0, limit)

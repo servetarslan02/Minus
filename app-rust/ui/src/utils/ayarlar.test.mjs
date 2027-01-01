@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { FIELDS as ALL_FIELDS, SAMPLING_PRESETS, applyEdits, fieldsFor, presetOf, sameValue, savedForm } from "./modelSettings.js";
+import { ADVANCED, FIELD, FIELDS as ALL_FIELDS, SAMPLING_PRESETS, applyEdits, fieldsFor, fieldsOf, percentOf, presetOf, sameValue, savedForm } from "./modelSettings.js";
 import { MODULE, MODULES, OTHER_ITEMS, SECTION, SECTIONS, findSettings, placeOf } from "../components/settings/sections.js";
 import { ENGINE, engineList, engineOf } from "./engines.js";
 import { OLD_PAGES } from "./eski-ayar-sayfalari.js";
@@ -50,7 +50,7 @@ test("yedi başlık var, kart adları tek ve her kart ekranda", () => {
   assert.equal(SECTIONS.length, 7);
   assert.equal(new Set([...SECTIONS, ...MODULES].map((x) => x.id)).size, SECTIONS.length + MODULES.length);
   for (const m of MODULES) assert.ok(SECTION[m.section], m.id);
-  const model = ["answers", "engine", "sampling", "server"];
+  const model = ["answers", "engine", "sampling", "server", "advanced"];
   const missing = MODULES.filter((m) => !model.includes(m.id) && m.sheet !== "add" && !new RegExp(`<Module(Link)?\\s+id="${m.id}"`).test(sources)).map((m) => m.id);
   assert.deepEqual(missing, []);
 });
@@ -109,4 +109,49 @@ test("hazır olmayan motor listede durur ama seçilmez, ayarı aramada çıkmaz"
   assert.ok(ENGINE.llama.note);
   assert.equal(engineOf({ kind: "gguf" }), "llama");
   assert.ok(!findSettings("katman").some((x) => x.id === "n-gpu-layers"));
+});
+
+const model = (id, sc) => ({ id, provider: "strata", has_strata_config: true, strata_config: { config_path: `C:/${id}.json`, ...sc } });
+const keysOf = (m) => fieldsOf(m).map((f) => f.key);
+
+test("gelişmiş seçenekler yalnız sunucu destekliyorsa görünür, aranır ve kaydedilir", () => {
+  const advanced = { answer_room: true, loop_recovery: "off", repeat_stop_tokens: "256", level_at_end: false, deterministic: false, chat_cache_mib: "auto", chat_cache_slots: "4", extra_args: "" };
+  const [old, fresh] = [model("qwen4-a", {}), model("qwen4-a", { advanced })];
+  assert.deepEqual(ADVANCED.map((f) => f.key.slice(7)).sort(), Object.keys(advanced).sort());
+  assert.ok(!ADVANCED.some((f) => keysOf(old).includes(f.key) || f.key in savedForm(old)));
+  for (const f of ADVANCED) assert.ok(keysOf(fresh).includes(f.key) && savedForm(fresh)[f.key] === advanced[f.key.slice(7)], f.key);
+  assert.ok(!findSettings("gelişmiş").some((x) => x.module === "advanced"));
+  assert.ok(findSettings("gelişmiş", 24, new Set(keysOf(fresh))).some((x) => x.module === "advanced"));
+  assert.ok(findSettings("deterministic", 24, new Set(keysOf(fresh))).length === 1);
+});
+
+test("Qwen4'te üç tahmin ayarı tektir, başka ailede üçü de durur", () => {
+  const trio = ["strata_mtp_mode", "strata_drafting", "strata_spec"];
+  assert.deepEqual(trio.filter((k) => keysOf(model("qwen4-35b", {})).includes(k)), ["strata_mtp_mode"]);
+  assert.equal(keysOf(model("benim-modelim", { arch: "qwen4exp_q4_lite" })).includes("strata_spec"), false);
+  assert.equal(keysOf(model("qwen4-baska-motor", { arch: "qwen4moe" })).includes("strata_spec"), true);
+  for (const id of ["glimmer-2-9b", "gemma-4-27b"]) assert.deepEqual(trio.filter((k) => keysOf(model(id, {})).includes(k)), trio, id);
+  const { read, write } = FIELD.strata_mtp_mode.join({ qwen4: true });
+  for (const from of [{ strata_mtp_mode: "auto", strata_spec: "3", strata_drafting: "off" }, { strata_mtp_mode: "off", strata_spec: "0", strata_drafting: "dflash2" }]) {
+    for (const o of FIELD.strata_mtp_mode.options({ qwen4: true })) {
+      const next = { ...from, ...write(o.value, from) };
+      assert.equal(read(next), o.value, `${from.strata_mtp_mode} > ${o.value}`);
+      assert.notEqual(next.strata_drafting, "dflash2");
+    }
+  }
+  assert.equal(read({ ...write("3", {}) }), "3");
+  assert.equal(FIELD.strata_mtp_mode.join({ qwen4: false }), null);
+});
+
+test("seçili modelde olmayan ayar aramada çıkmaz", () => {
+  const llama = { id: "gemma", kind: "gguf" };
+  const shown = new Set(keysOf(llama));
+  assert.ok(findSettings("katman", 24, shown).some((x) => x.id === "n-gpu-layers"));
+  assert.ok(!findSettings("mtp", 24, shown).some((x) => x.id === "strata_mtp_mode"));
+  assert.ok(findSettings("yedek", 24, shown).length > 0);
+});
+
+test("özetleme eşiği oran da yüzde de olsa aynı okunur", () => {
+  assert.deepEqual([0.8, "0.92", 95, "70", "", 0.1, 200].map(percentOf), [80, 92, 95, 70, 95, 50, 98]);
+  assert.equal(savedForm({ id: "m", yaml_config: { compaction_threshold: "0.9" } }).compaction_threshold, "90");
 });

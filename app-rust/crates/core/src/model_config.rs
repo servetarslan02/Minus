@@ -60,28 +60,39 @@ impl ModelConfig {
     }
 
     /// Modele uyan kayıtlar, en iyi eşleşme önde: tam ad, `strata-` öneki atılmış tam ad, ön ek.
-    fn entries(&self, model: &str) -> impl Iterator<Item = &Value> {
+    fn matches(&self, model: &str) -> Vec<(u8, &str, &Value)> {
         let wanted = model.trim().to_ascii_lowercase();
         let bare = wanted.strip_prefix("strata-").unwrap_or(&wanted).to_string();
-        let mut ranked: Vec<(u8, &Value)> = self
+        let mut ranked: Vec<(u8, &str, &Value)> = self
             .models
             .iter()
             .filter_map(|(name, entry)| {
-                let name = name.to_ascii_lowercase();
-                let rank = if name == wanted {
+                let low = name.to_ascii_lowercase();
+                let rank = if low == wanted {
                     0
-                } else if name == bare {
+                } else if low == bare {
                     1
-                } else if !bare.is_empty() && name.starts_with(&bare) {
+                } else if !bare.is_empty() && low.starts_with(&bare) {
                     2
                 } else {
                     return None;
                 };
-                Some((rank, entry))
+                Some((rank, name.as_str(), entry))
             })
             .collect();
-        ranked.sort_by_key(|(rank, _)| *rank);
-        ranked.into_iter().map(|(_, entry)| entry)
+        ranked.sort_by_key(|(rank, ..)| *rank);
+        ranked
+    }
+
+    fn entries(&self, model: &str) -> impl Iterator<Item = &Value> {
+        self.matches(model).into_iter().map(|(.., entry)| entry)
+    }
+
+    /// Modelin ayarlarının yazılacağı kayıt: eşiği taşıyan ilk kayıt, yoksa en iyi eşleşen.
+    fn entry_name(&self, model: &str) -> Option<&str> {
+        let found = self.matches(model);
+        let holder = found.iter().find(|(.., entry)| find_field(entry, "compaction_threshold").is_some());
+        holder.or(found.first().filter(|(rank, ..)| *rank < 2)).map(|(_, name, _)| *name)
     }
 
     /// Modelin kaydındaki alan; `provider_opts` gibi alt tabloların içinde de aranır.
@@ -131,6 +142,82 @@ impl ModelConfig {
     /// Modelin sağlayıcısı (`strata`, `yerel`, `cloud`...).
     pub fn provider(&self, model: &str) -> Option<&str> {
         self.entries(model).find_map(|entry| entry.get("provider")?.as_str())
+    }
+}
+
+/// Modelin özetleme eşiğini (yüzde, 50-98) `qwen4.yaml` içine yazar; dosyanın öteki satırlarına dokunmaz.
+/// Yazılacak metin önce okunup denenir, dosyayı bozacaksa hiçbir şey yazılmaz.
+pub fn write_compaction_threshold(path: &Path, model: &str, percent: u64) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() || model.contains(['\n', '\r']) {
+        return Err("Model adı geçersiz.".into());
+    }
+    if !(50..=98).contains(&percent) {
+        return Err("Özetleme eşiği 50 ile 98 arasında olmalı.".into());
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("qwen4.yaml okunamadı: {e}")),
+    };
+    let next = with_compaction_threshold(&raw, model, percent)?;
+    crate::write_atomic(path, next.as_bytes()).map_err(|e| format!("qwen4.yaml yazılamadı: {e}"))
+}
+
+fn with_compaction_threshold(raw: &str, model: &str, percent: u64) -> Result<String, String> {
+    const FIELD: &str = "compaction_threshold";
+    let config = ModelConfig::parse(raw).map_err(|e| format!("qwen4.yaml okunamadı: {e}"))?;
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let blank = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+    // Satırdaki anahtar, tırnakları atılmış hâliyle.
+    let key = |line: &str| -> Option<String> {
+        let t = line.trim_start_matches('\u{FEFF}').trim_start();
+        match t.chars().next()? {
+            q @ ('"' | '\'') => t[1..].split_once(q).filter(|(_, rest)| rest.trim_start().starts_with(':')).map(|(k, _)| k.to_string()),
+            _ => t.split_once(':').filter(|(_, rest)| rest.is_empty() || rest.starts_with(' ')).map(|(k, _)| k.trim().to_string()),
+        }
+    };
+    let block_end = |lines: &[String], at: usize| {
+        let own = indent(&lines[at]);
+        (at + 1..lines.len()).find(|&i| !blank(&lines[i]) && indent(&lines[i]) <= own).unwrap_or(lines.len())
+    };
+    let value = format!("0.{percent:02}");
+
+    let section = lines.iter().position(|l| !blank(l) && indent(l) == 0 && key(l).as_deref() == Some("models"));
+    let entry = section.and_then(|start| {
+        let name = config.entry_name(model)?;
+        (start + 1..block_end(&lines, start)).find(|&i| !blank(&lines[i]) && key(&lines[i]).as_deref() == Some(name))
+    });
+    match (entry, section) {
+        (Some(at), _) => {
+            let end = block_end(&lines, at);
+            if let Some(i) = (at + 1..end).find(|&i| !blank(&lines[i]) && key(&lines[i]).as_deref() == Some(FIELD)) {
+                let note = lines[i].find(" #").map_or(String::new(), |n| lines[i][n..].to_string());
+                lines[i] = format!("{}{FIELD}: {value}{note}", " ".repeat(indent(&lines[i])));
+            } else {
+                let pad = (at + 1..end).find(|&i| !blank(&lines[i])).map_or(indent(&lines[at]) + 2, |i| indent(&lines[i]));
+                lines.insert(at + 1, format!("{}{FIELD}: {value}", " ".repeat(pad)));
+            }
+        }
+        (None, section) => {
+            let at = section.map_or_else(
+                || {
+                    lines.push("models:".into());
+                    lines.len()
+                },
+                |start| start + 1,
+            );
+            let pad = (at..lines.len()).find(|&i| !blank(&lines[i])).map(|i| indent(&lines[i])).filter(|&n| n > 0).unwrap_or(2);
+            let name = Value::String(model.into());
+            lines.splice(at..at, [format!("{}{name}:", " ".repeat(pad)), format!("{}{FIELD}: {value}", " ".repeat(pad + 2))]);
+        }
+    }
+    let next = lines.join(eol) + eol;
+    match ModelConfig::parse(&next) {
+        Ok(read) if read.compaction_threshold(model) == percent && read.models.len() >= config.models.len() && read.agents == config.agents => Ok(next),
+        _ => Err("qwen4.yaml bu ayarla bozulacağı için yazılmadı. Dosyayı Sistem bölümünden elle düzenleyebilirsin.".into()),
     }
 }
 
@@ -184,6 +271,27 @@ pub fn read_max_iterations_from_yaml(path: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_threshold_is_written_without_touching_the_rest() {
+        let write = |raw: &str, model: &str| with_compaction_threshold(raw, model, 80).unwrap();
+        // Var olan satır yerinde değişir, yorumu ve satır sonları korunur.
+        let out = write(&SAMPLE.replace('\n', "\r\n"), "strata-qwen4-foo");
+        assert_eq!(out.matches("\r\n").count(), out.matches('\n').count());
+        assert!(out.contains("    compaction_threshold: 0.80 # %92"));
+        assert_eq!(out.replace("0.80 # %92", "0.92 # %92").replace("\r\n", "\n").trim(), SAMPLE.trim());
+        // Kaydı olup eşiği olmayan, hiç kaydı olmayan ve adı tırnak isteyen model; boş dosya.
+        for (raw, model) in [(SAMPLE, "qwen4-foo-bar"), (SAMPLE, "yeni: #model"), ("", "m"), ("models:\nagents:\n  a:\n    model: m\n", "m")] {
+            let out = write(raw, model);
+            let read = ModelConfig::parse(&out).unwrap();
+            assert_eq!(read.compaction_threshold(model), 80, "{model}");
+            assert_eq!(read.agents, ModelConfig::parse(raw).unwrap().agents);
+        }
+        assert_eq!(ModelConfig::parse(&write(SAMPLE, "qwen4-foo-bar")).unwrap().max_tokens("qwen4-foo-bar"), Some(1111));
+        // Satır satır yazılmamış dosya bozulmaz, hata döner.
+        assert!(with_compaction_threshold("models: {m: {max_tokens: 5}}\n", "m", 80).is_err());
+        assert!(with_compaction_threshold(": [bozuk", "m", 80).is_err());
+    }
 
     const SAMPLE: &str = r#"
 models:

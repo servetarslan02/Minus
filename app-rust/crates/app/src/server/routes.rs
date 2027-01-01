@@ -24,6 +24,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/models", get(api_models))
                 .route("/api/models/ini", post(api_models_ini))
                 .route("/api/models/configure", post(api_models_configure))
+                .route("/api/models/compaction", post(api_models_compaction))
                 .route("/api/models/server", post(api_models_server))
                 .route("/api/strata/server", post(api_strata_server))
                 .route("/api/strata/scan", post(api_strata_scan))
