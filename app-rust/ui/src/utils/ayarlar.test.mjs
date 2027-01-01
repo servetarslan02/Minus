@@ -2,9 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { ADVANCED, FIELD, FIELDS as ALL_FIELDS, SAMPLING_PRESETS, applyEdits, fieldsFor, fieldsOf, percentOf, presetOf, sameValue, savedForm } from "./modelSettings.js";
-import { MODULE, MODULES, OTHER_ITEMS, SECTION, SECTIONS, findSettings, placeOf, setOffered } from "../components/settings/sections.js";
+import { INDEX, MODEL_TABS, findSettings, placeOf, setOffered } from "./settingPlaces.js";
 import { ENGINE, engineList, engineOf } from "./engines.js";
-import { OLD_PAGES } from "./eski-ayar-sayfalari.js";
 import { cronOf, cronText } from "./cron.js";
 
 const FIELDS = fieldsFor("strata");
@@ -12,55 +11,41 @@ const dir = (rel) => {
   const base = new URL(rel, import.meta.url);
   return readdirSync(base).filter((f) => f.endsWith(".jsx")).map((f) => readFileSync(new URL(f, base), "utf8")).join("\n");
 };
-const sources = ["../components/settings/", "../components/studio/", "../components/v4/", "../components/"].map(dir).join("\n");
+const sources = ["../components/studio/", "../components/v4/", "../components/"].map(dir).join("\n");
+
+const rowOf = (x) => x.place.split("#")[1] || "";
 
 test("aramada çıkan her satır sayfada gerçekten var", () => {
-  const missing = OTHER_ITEMS.filter((x) => !new RegExp(`(data-setting=|\\bid=)("|\\{[^}]*")${x.id}"`).test(sources)).map((x) => x.id);
+  const drawn = new Set(MODEL_TABS.flatMap((t) => t.keys));
+  const missing = INDEX.map(rowOf).filter((id) => id && !drawn.has(id) && !new RegExp(`(data-setting=|\\bid=)"${id}"`).test(sources));
   assert.deepEqual(missing, []);
-  const ids = [...OTHER_ITEMS.map((x) => x.id), ...FIELDS.map((f) => f.key)];
-  assert.equal(new Set(ids).size, ids.length);
-  for (const f of FIELDS) assert.equal(MODULE[f.page]?.sheet, "model", f.key);
-  for (const x of OTHER_ITEMS) assert.ok(!x.module || MODULE[x.module], x.module);
+  assert.equal(new Set(INDEX.map((x) => x.place + x.label)).size, INDEX.length);
+});
+
+test("her model ayarı tam bir sekmede durur", () => {
+  const keys = MODEL_TABS.flatMap((t) => t.keys);
+  assert.equal(new Set(keys).size, keys.length);
+  assert.deepEqual([...ALL_FIELDS, ...ADVANCED].map((f) => f.key).filter((k) => !keys.includes(k)), []);
 });
 
 test("her ayar kendi adıyla aranınca ilk sıralarda gelir", () => {
-  for (const m of MODULES.filter((x) => x.offered)) setOffered(m.id, true);
-  for (const x of [...FIELDS.map((f) => ({ id: f.key, label: f.label })), ...OTHER_ITEMS]) {
-    assert.ok(findSettings(x.label).slice(0, 5).some((r) => r.id === x.id), x.label);
-  }
+  const usual = new Set(FIELDS.map((f) => f.key));
+  for (const x of INDEX.filter((i) => !i.key || usual.has(i.key))) assert.ok(findSettings(x.label).slice(0, 5).includes(x), x.label);
 });
 
 test("arama Türkçe harfe ve teknik ada takılmaz", () => {
-  const ids = (q) => findSettings(q).map((x) => x.id);
+  const ids = (q) => findSettings(q).map(rowOf);
   assert.ok(ids("BAĞLAM").includes("ctx-size"));
-  assert.ok(ids("baglam").length === 0 || ids("bağlam").length > 0);
   assert.ok(ids("strata_kv").includes("strata_kv"));
   assert.ok(ids("KARANLIK").includes("theme"));
   assert.ok(ids("karanlık").includes("theme"));
   assert.deepEqual(ids("   "), []);
 });
 
-test("eski sekme adları yeni yerini bulur", () => {
-  const at = (tab) => Object.values(placeOf(tab)).filter(Boolean).join("/");
-  const want = { models: "models", v4hub: "links/programs", agent: "assistant/rules", memory: "memory", skills: "assistant/skills", notes: "memory/notes", tools: "links/tools", system: "system", logs: "system/logs", yok: "models" };
-  for (const [tab, place] of Object.entries(want)) assert.equal(at(tab), place, tab);
-  for (const m of MODULES) assert.equal(at(m.id), `${m.section}/${m.id}`);
-});
-
-test("yedi başlık var, kart adları tek ve her kart ekranda", () => {
-  assert.equal(SECTIONS.length, 7);
-  assert.equal(new Set([...SECTIONS, ...MODULES].map((x) => x.id)).size, SECTIONS.length + MODULES.length);
-  for (const m of MODULES) assert.ok(SECTION[m.section], m.id);
-  const model = ["answers", "engine", "sampling", "server", "advanced"];
-  const missing = MODULES.filter((m) => !model.includes(m.id) && m.sheet !== "add" && !new RegExp(`<Module(Link)?\\s+id="${m.id}"`).test(sources)).map((m) => m.id);
-  assert.deepEqual(missing, []);
-});
-
-test("önceki 22 sayfanın hiçbir satırı kaybolmadı", () => {
-  assert.equal(OLD_PAGES.length, 22);
-  const now = new Set(OTHER_ITEMS.map((x) => x.id));
-  const lost = OLD_PAGES.flatMap(([, , ids]) => ids).filter((id) => !now.has(id));
-  assert.deepEqual(lost, []);
+test("sohbet komutlarının kullandığı adlar yerini bulur", () => {
+  const at = (x) => Object.values(placeOf(x)).filter(Boolean).join("/");
+  const want = { models: "models", cloud: "cloud", voice: "voice", mcp: "mcp", logs: "logs", "web#web-search": "web/web-search", yok: "models" };
+  for (const [name, place] of Object.entries(want)) assert.equal(at(name), place, name);
 });
 
 test("kaydedilmemiş değişiklik: eski haline dönen ayar listeden düşer", () => {
@@ -111,7 +96,7 @@ test("hazır olmayan motor listede durur ama seçilmez, ayarı aramada çıkmaz"
   assert.equal(engineList({ checks: { runtime_llama_exe: false }, services: { llama: { running: true } } }, {})[1].usable, true);
   assert.ok(ENGINE.llama.note);
   assert.equal(engineOf({ kind: "gguf" }), "llama");
-  assert.ok(!findSettings("katman").some((x) => x.id === "n-gpu-layers"));
+  assert.ok(!findSettings("katman").some((x) => x.key === "n-gpu-layers"));
 });
 
 const model = (id, sc) => ({ id, provider: "strata", has_strata_config: true, strata_config: { config_path: `C:/${id}.json`, ...sc } });
@@ -123,9 +108,7 @@ test("gelişmiş seçenekler yalnız sunucu destekliyorsa görünür, aranır ve
   assert.deepEqual(ADVANCED.map((f) => f.key.slice(7)).sort(), Object.keys(advanced).sort());
   assert.ok(!ADVANCED.some((f) => keysOf(old).includes(f.key) || f.key in savedForm(old)));
   for (const f of ADVANCED) assert.ok(keysOf(fresh).includes(f.key) && savedForm(fresh)[f.key] === advanced[f.key.slice(7)], f.key);
-  assert.ok(!findSettings("gelişmiş").some((x) => x.module === "advanced"));
-  assert.ok(findSettings("gelişmiş", 24, new Set(keysOf(fresh))).some((x) => x.module === "advanced"));
-  assert.ok(findSettings("deterministic", 24, new Set(keysOf(fresh))).length === 1);
+  assert.ok(!findSettings("deterministic").some((x) => ADVANCED.some((f) => f.key === x.key)));
 });
 
 test("Qwen4'te üç tahmin ayarı tektir, başka ailede üçü de durur", () => {
@@ -146,25 +129,17 @@ test("Qwen4'te üç tahmin ayarı tektir, başka ailede üçü de durur", () => 
   assert.equal(FIELD.strata_mtp_mode.join({ qwen4: false }), null);
 });
 
-test("seçili modelde olmayan ayar aramada çıkmaz", () => {
-  const llama = { id: "gemma", kind: "gguf" };
-  const shown = new Set(keysOf(llama));
-  assert.ok(findSettings("katman", 24, shown).some((x) => x.id === "n-gpu-layers"));
-  assert.ok(!findSettings("mtp", 24, shown).some((x) => x.id === "strata_mtp_mode"));
-  assert.ok(findSettings("yedek", 24, shown).length > 0);
-});
-
 test("özetleme eşiği oran da yüzde de olsa aynı okunur", () => {
   assert.deepEqual([0.8, "0.92", 95, "70", "", 0.1, 200].map(percentOf), [80, 92, 95, 70, 95, 50, 98]);
   assert.equal(savedForm({ id: "m", yaml_config: { compaction_threshold: "0.9" } }).compaction_threshold, "90");
 });
 
-test("yalnız bazı sunucularda bulunan ayar, sunucu bildirmeden aramada çıkmaz", () => {
-  const ids = () => [...findSettings("yedek kaynak"), ...findSettings("büyük işleri"), ...findSettings("web araması"), ...findSettings("kendini denetleme")].map((x) => x.module);
-  const mine = MODULES.filter((m) => m.offered).map((m) => m.id);
-  assert.deepEqual(mine.sort(), ["self-review", "web-search"]);
-  for (const id of mine) setOffered(id, false);
-  assert.ok(!ids().some((id) => mine.includes(id)));
-  for (const id of mine) setOffered(id, true);
-  for (const id of mine) assert.ok(ids().includes(id), id);
+test("yalnız bazı sunucularda bulunan ayar, sunucu yok deyince aramada çıkmaz", () => {
+  const found = () => [...findSettings("yedek kaynak"), ...findSettings("büyük işleri")].map(rowOf);
+  for (const id of ["self-review", "web-search"]) {
+    setOffered(id, false);
+    assert.ok(!found().includes(id), id);
+    setOffered(id, true);
+    assert.ok(found().includes(id), id);
+  }
 });

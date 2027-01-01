@@ -19,7 +19,7 @@ export function useChatCommands({
       return;
     }
     setCompacting(true);
-    toast("Bağlam özetleniyor…", "info");
+    toast("Context özetleniyor…", "info");
     const targetSid = sessionId;
     try {
       const res = await api(`/api/sessions/${encodeURIComponent(targetSid)}/compact`, { method: "POST", timeoutMs: 0 });
@@ -41,7 +41,7 @@ export function useChatCommands({
       } else if (res?.ok && res.reason) {
         toast(res.reason, "info");
       } else {
-        toast(res?.error || "Bağlam sıkıştırılamadı.", "err");
+        toast(res?.error || "Context özetlenemedi.", "err");
       }
       return res;
     } catch (e) {
@@ -57,13 +57,13 @@ export function useChatCommands({
     if (k === "compact") { runCompactSession(); return true; }
     if (k === "new" || k === "clear") { newChat(); return true; }
     if (k === "studio" || k === "models") { openStudio("models"); return true; }
-    if (k === "agent") { openStudio("agent"); return true; }
+    if (k === "agent") { openStudio("rules"); return true; }
     if (k === "tools") { openStudio("tools"); return true; }
     if (k === "skills") { openStudio("skills"); return true; }
     if (k === "memory") { openStudio("memory"); return true; }
     if (k === "notes") { openStudio("notes"); return true; }
-    if (k === "system") { openStudio("system"); return true; }
-    if (k === "v4") { openStudio("v4hub"); return true; }
+    if (k === "system") { openStudio("maintenance"); return true; }
+    if (k === "v4") { openStudio("gateway"); return true; }
     if (k === "export") {
       if (messages.length > 0) exportChatMarkdown();
       else toast("Kaydedilecek mesaj yok.", "info");

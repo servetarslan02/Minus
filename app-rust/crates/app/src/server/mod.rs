@@ -56,8 +56,8 @@ use minus_memory::{
     with_db_write, EdgeQuery,
 };
 use minus_tools::{
-    audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client::{self, McpTarget},
-    read_text_file_safe, screen_policy, search_tools_with_root, todos, tool_cache,
+    audit_and_maintenance, dispatch_builtin_tool, guard, hooks, mcp_client::{self, McpTarget},
+    read_text_file_safe, screen_policy, todos, tool_cache,
     unity_bridge, web_search, write_text_file_safe,
 };
 use reqwest::Client;

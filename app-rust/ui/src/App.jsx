@@ -27,6 +27,7 @@ class UiErrorBoundary extends React.Component {
     return this.props.children;
   }
 }
+import { AnimatePresence, motion } from "framer-motion";
 import { copyFolds } from "./utils/folds.js";
 import { BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { registerConfirmHandler } from "./utils/confirmDialog.js";
@@ -50,6 +51,7 @@ import ChatTopBar from "./components/chat/ChatTopBar.jsx";
 import ChatWelcome from "./components/chat/ChatWelcome.jsx";
 import CharacterIntro from "./components/chat/CharacterIntro.jsx";
 import { useOpenSessionEvent } from "./hooks/useOpenSessionEvent.js";
+import { useSessionCharacter } from "./hooks/useSessionCharacter.js";
 import ChatMessageList from "./components/chat/ChatMessageList.jsx";
 import ChatOutline from "./components/chat/ChatOutline.jsx";
 import ChatComposer from "./components/chat/ChatComposer.jsx";
@@ -378,6 +380,8 @@ export default function App() {
     inputTextRef.current = input;
   }, [input]);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const modelPopRef = useRef(null);
+  const svcPopRef = useRef(null);
   const slashPopRef = useRef(null);
   const slashBtnRef = useRef(null);
   const [latestCheckpoint, setLatestCheckpoint] = useState(null);
@@ -408,6 +412,8 @@ export default function App() {
   const [runningSessionIds, setRunningSessionIds] = useState([]);
   const [completedUnreadIds, setCompletedUnreadIds] = useState([]);
   const [tokenMeta, setTokenMeta] = useState("");
+  const [modelPopOpen, setModelPopOpen] = useState(false);
+  const [svcPopOpen, setSvcPopOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const slashNavByKeyRef = useRef(false);
@@ -481,6 +487,8 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    // Masaüstü penceresi de temayı bilir: çerçeve ve tarayıcıdaki siteler aynı renk tercihine geçer.
+    window.ipc?.postMessage(`theme:${theme === "light" ? "light" : "dark"}`);
     try {
       localStorage.setItem("minus-theme", theme);
     } catch {}
@@ -564,6 +572,11 @@ export default function App() {
   const openSessionRef = useRef(null);
   compactingRef.current = compacting;
 
+  const insertText = (txt) => {
+    setInput((prev) => `${txt}${prev}`);
+    setTimeout(() => inputRef.current?.focus(), 40);
+  };
+
   const openStudio = (tab = "models") => {
     setStudioTab(tab);
     setStudioOpen(true);
@@ -577,7 +590,8 @@ export default function App() {
     setSlots, setLiveMetrics, setSessionCtxById,
     setRunningSessionIds, setCompletedUnreadIds, toast,
     activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
-    scrollRef, chatContentRef,
+    scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
+    svcPopOpen, setSvcPopOpen, svcPopRef,
     slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
     setStudioOpen, setCmdOpen,
     newChat: () => newChatRef.current?.(),
@@ -621,6 +635,7 @@ export default function App() {
     loadSessions();
   });
   openSessionRef.current = openSession;
+  const { character, busy: characterBusy, pick: pickCharacter } = useSessionCharacter({ sessionId, empty: messages.length === 0, newChat, toast });
 
   const { runCompactSession, runBuiltinSlashCommand } = useChatCommands({
     sessionId, activeSessionRef, compacting, setCompacting,
@@ -894,7 +909,7 @@ export default function App() {
   const actions = useStableActions({
     activateModel, attachAnyFile, attachImageFile, cancelEditMessage, cancelQueuedPrompt,
     cancelRenameSession, commitRenameSession, deleteSession, enqueuePrompt, exportChatMarkdown,
-    forkFromMessage, loadModels, newChat, openReviewPanel, openSession, openStudio, pickWorkspaceFile,
+    forkFromMessage, loadModels, newChat, openReviewPanel, openSession, openStudio, pickCharacter, pickWorkspaceFile,
     quickSvc, regenerateFromAssistant, rewindMessage, runBuiltinSlashCommand, runCompactSession,
     saveEditAndResend, scrollToBottom, sendMessage, setEffort, startEditMessage, startRenameSession,
     steerMessage, stopStream, toast, toggleArchiveSession, toggleAutoSpeak, toggleMic, toggleOverviewOpen,
@@ -903,29 +918,46 @@ export default function App() {
   const ctx = useMemo(() => ({
     ...actions,
     activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
-    archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
+    archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, character, characterBusy, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort, fileRef,
     filteredCommands, greeting, input, inputRef, listening, liveMetrics, llamaUp, messages, modelLoading,
-    modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
+    modelPopOpen, modelPopRef, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
     renameDraft, renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId,
     sessions, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setBrowserOpen, setCmdOpen,
-    setEditDraft, setInput, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
-    setSbSearch, setSlashIdx, setSlashOpen, setTheme, showScrollDown, slashIdx,
+    setEditDraft, setInput, setModelPopOpen, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
+    setSbSearch, setSlashIdx, setSlashOpen, setSvcPopOpen, setTheme, showScrollDown, slashIdx,
     slashNavByKeyRef, slashOpen, slashPopRef, slots, starredCount, status, strataUp, strataUpdating: strataUpdate.active, showStrataUpdate: strataUpdate.show, streaming,
-    theme, tokenMeta, visibleSessions,
+    svcPopOpen, svcPopRef, theme, tokenMeta, visibleSessions,
   }), [
     actions,
     activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
-    archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
+    archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, character, characterBusy, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort,
     filteredCommands, greeting, input, listening, liveMetrics, llamaUp, messages, modelLoading,
-    modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
+    modelPopOpen, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
     renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions, setSbOpen,
-    showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, strataUpdate.active, strataUpdate.show, streaming,
+    showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, strataUpdate.active, strataUpdate.show, streaming, svcPopOpen,
     theme, tokenMeta, visibleSessions,
   ]);
   return (
     <div className="flex h-dvh w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
+      <AnimatePresence>
+        {(modelPopOpen || svcPopOpen) && (
+          <motion.div
+            key="popover-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="fixed inset-0 z-10"
+            onClick={() => {
+              setModelPopOpen(false);
+              setSvcPopOpen(false);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
       {/* ================= SIDEBAR ================= */}
       <ChatSidebar ctx={ctx} />
 
@@ -959,9 +991,14 @@ export default function App() {
           }}
         />
         {(() => {
-          const overviewVisible = overviewOpen && !rightDrawerOpen && viewportW - (sbOpen ? SIDEBAR_PX : 8) - 10 >= 760;
+          const home = messages.length === 0;
+          const canvasW = viewportW - (sbOpen ? SIDEBAR_PX : 8) - 10;
+          const overviewVisible = overviewOpen && !home && !rightDrawerOpen && canvasW >= 760;
+          // Açık güncelleme kartı mesaj kutusunun sağındaki sütuna girer, sohbet sola kayar; genel bakış da aynı sütundadır.
+          const cardInColumn = strataUpdate.wanted && !strataUpdate.mini && !rightDrawerOpen && canvasW >= 900;
+          const sideColumn = overviewVisible || cardInColumn;
           const updateCorner = (place) => (
-            <StrataUpdateCorner place={place} strata={strataUpdate} modelUp={strataUp} cloud={cloudActive} onStartModel={() => quickSvc("strata", "start")} />
+            <StrataUpdateCorner place={place} tight={!sideColumn && !strataUpdate.mini} strata={strataUpdate} modelUp={strataUp} cloud={cloudActive} onStartModel={() => quickSvc("strata", "start")} />
           );
           return (
             <>
@@ -970,17 +1007,17 @@ export default function App() {
                 <div className="@container flex-1 min-w-0 flex flex-col relative">
                   <ChatOutline messages={messages} scrollRef={scrollRef} hidden={rightDrawerOpen} />
                   {/* ================= CHAT STREAM ================= */}
+                  {!home && <div className="chat-fade" aria-hidden="true" />}
                   <div
                     ref={scrollRef}
-                    className="flex-1 overflow-y-auto px-4 @2xl:pl-11 @2xl:pr-6 pt-5 pb-10"
+                    data-home={home || undefined}
+                    className={`flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 ${home ? "@2xl:px-6 py-6" : "@2xl:pl-11 @2xl:pr-6 pt-5 pb-10"}`}
                   >
                     <div
                       ref={chatContentRef}
-                      className={`mx-auto flex flex-col gap-5 min-h-full transition-[max-width] duration-150 ${
-                        overviewVisible ? "max-w-[740px]" : "max-w-[820px]"
-                      }`}
+                      className="chat-col flex flex-col gap-5 min-h-full"
                     >
-                      <CharacterIntro sessionId={sessionId} empty={messages.length === 0}>
+                      <CharacterIntro character={character} empty={messages.length === 0}>
                         {messages.length === 0 ? <ChatWelcome ctx={ctx} /> : <ChatMessageList ctx={ctx} />}
                       </CharacterIntro>
                     </div>
@@ -988,15 +1025,15 @@ export default function App() {
                   {/* ================= COMPOSER (Antigravity Command Surface) ================= */}
                   <ChatComposer
                     ctx={ctx}
-                    padClassName="px-4 @2xl:pl-11 @2xl:pr-6"
-                    corner={overviewVisible ? null : updateCorner("dock")}
+                    padClassName={home ? "px-4 @2xl:px-6" : "px-4 @2xl:pl-11 @2xl:pr-6 chat-gutter"}
+                    corner={sideColumn ? null : updateCorner("dock")}
                   />
                 </div>
 
-                {/* Sağ Genel Bakış Paneli (asla sohbetin üstüne binmez, başka sağ panel açılınca gizlenir) */}
-                {overviewVisible && (
+                {/* Sağ sütun: genel bakış ve güncelleme kartı. Sohbetin üstüne binmez, başka sağ panel açılınca gizlenir. */}
+                {sideColumn && (
                   <div className="overview-col">
-                    <OverviewPanel
+                    {overviewVisible && <OverviewPanel
                       hidden={rightDrawerOpen}
                       theme={theme}
                       sessionId={sessionId}
@@ -1004,6 +1041,7 @@ export default function App() {
                       todos={todos}
                       streaming={streaming}
                       fileSummary={fileSummary}
+                      character={character}
                       goalSummary={activeSession?.goal_summary || ""}
                       goalConstraints={activeSession?.constraints || []}
                       latestCheckpoint={latestCheckpoint}
@@ -1012,7 +1050,7 @@ export default function App() {
                       onClearTodos={clearAllTodos}
                       onAcceptAllChanges={onAcceptOrDismissDiff}
                       toast={toast}
-                    />
+                    />}
                     {updateCorner("side")}
                   </div>
                 )}
@@ -1052,6 +1090,7 @@ export default function App() {
             onThemeChange={setTheme}
             autoSpeak={autoSpeak}
             onToggleAutoSpeak={toggleAutoSpeak}
+            onInsertText={insertText}
           />
         )}
       </Suspense>
@@ -1070,10 +1109,7 @@ export default function App() {
             onOpenSession={openSession}
             onOpenStudio={openStudio}
             onActivateModel={activateModel}
-            onInsertText={(txt) => {
-              setInput((prev) => `${txt}${prev}`);
-              setTimeout(() => inputRef.current?.focus(), 40);
-            }}
+            onInsertText={insertText}
             toast={toast}
           />
         )}

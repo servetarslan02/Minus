@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowRight, BookOpen, Bug, Check, Copy, Database, Globe, Home, Loader2, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, Plus,
+  ArrowLeft, ArrowRight, BookOpen, Bug, Check, Copy, Database, Home, Loader2, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, Plus,
   RotateCw, Search, Star, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { copyText } from "../utils/clipboard.js";
 import { api, apiOk } from "../api.js";
 import { foldTr } from "../utils/chatHelpers.js";
 import { PanelButton } from "./SidePanel.jsx";
+import BrowserStart, { SiteIcon } from "./BrowserStart.jsx";
 
 const ENGINES = [
   { id: "ddg", title: "DuckDuckGo" },
@@ -43,12 +44,11 @@ function getFaviconUrl(url) {
   }
 }
 
+const isHome = (url) => !url || url.includes("/browser-home");
+
 function TabIcon({ tab }) {
-  const src = getFaviconUrl(tab.url);
-  const [failed, setFailed] = useState("");
   if (tab.loading) return <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--live)]" />;
-  if (src && failed !== src) return <img src={src} alt="" referrerPolicy="no-referrer" className="w-3.5 h-3.5 rounded-sm shrink-0" onError={() => setFailed(src)} />;
-  return <Globe className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />;
+  return <SiteIcon src={isHome(tab.url) ? "" : getFaviconUrl(tab.url)} className="w-3.5 h-3.5" />;
 }
 
 export default function AgentBrowserDrawer({
@@ -60,15 +60,12 @@ export default function AgentBrowserDrawer({
   onSendPageToChat,
   onClose,
 }) {
-  const [urlInput, setUrlInput] = useState(() =>
-    typeof window !== "undefined" ? `${window.location.origin}/browser-home` : "/browser-home"
-  );
+  const [urlInput, setUrlInput] = useState("");
   const [tabs, setTabs] = useState([]);
   const [extracting, setExtracting] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [enginePickerOpen, setEnginePickerOpen] = useState(false);
   const [resizing, setResizing] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [zoomPct, setZoomPct] = useState(100);
@@ -118,6 +115,7 @@ export default function AgentBrowserDrawer({
   const activeTab = tabs.find((t) => t.active) || null;
   const activeTabId = activeTab?.id;
   const currentUrl = activeTab?.url || urlInput;
+  const atHome = isHome(activeTab?.url);
   const isBookmarked = bookmarks.some((b) => b.url === currentUrl);
 
   useEffect(() => {
@@ -370,7 +368,7 @@ export default function AgentBrowserDrawer({
         ? lines.join("\n")
         : "Bu sayfada şu ana kadar konsol veya ağ hatası yakalanmadı.";
       setBrowserErr("");
-      onSendPageToChat({ url: d.url || currentUrl, title: `${d.title || "Sayfa"} — Hata Raporu`, text: report });
+      onSendPageToChat({ url: d.url || currentUrl, title: `${d.title || "Sayfa"} hata raporu`, text: report });
     } catch (e) {
       setBrowserErr(`Sayfa hata raporu alınamadı: ${e?.message || "bağlantı hatası"}`);
     } finally { setExtracting(false); }
@@ -395,18 +393,25 @@ export default function AgentBrowserDrawer({
     }
   };
 
-  const toggleBookmark = () => {
-    if (!currentUrl || currentUrl.includes("/browser-home")) return;
-    const next = isBookmarked
-      ? bookmarks.filter((b) => b.url !== currentUrl)
-      : [{ url: currentUrl, title: activeTab?.title || currentUrl }, ...bookmarks].slice(0, 20);
+  const saveBookmarks = (next) => {
     setBookmarks(next);
     try { localStorage.setItem("minus-browser-bookmarks", JSON.stringify(next)); } catch {}
   };
 
+  const clearHistory = () => {
+    setHistoryList([]);
+    try { localStorage.removeItem("minus-browser-history"); } catch {}
+  };
+
+  const toggleBookmark = () => {
+    if (!currentUrl || currentUrl.includes("/browser-home")) return;
+    saveBookmarks(isBookmarked
+      ? bookmarks.filter((b) => b.url !== currentUrl)
+      : [{ url: currentUrl, title: activeTab?.title || currentUrl }, ...bookmarks].slice(0, 20));
+  };
+
   const selectEngine = (id) => {
     setEngine(id);
-    setEnginePickerOpen(false);
     try { localStorage.setItem("minus-search-engine", id); } catch {}
   };
 
@@ -460,20 +465,19 @@ export default function AgentBrowserDrawer({
         .filter((s) => !qLow || foldTr(s.url).includes(qLow) || foldTr(s.title).includes(qLow))
         .slice(0, 6)
     : [];
-  const activeEng = ENGINES.find((e) => e.id === engine) || ENGINES[0];
 
   const openTool = (next) => () => {
     setMoreOpen(false);
     next();
   };
-  const shownTabs = tabs.length > 0 ? tabs : [{ id: 1, title: "Yeni sekme", active: true }];
+  const shownTabs = tabs.length > 0 ? tabs : [{ id: 1, title: "Yeni Sekme", active: true }];
   const closeTab = (t) => {
     if (t.url && !t.url.includes("/browser-home")) closedTabsRef.current.push(t.url);
     sendAction({ action: "close_tab", id: t.id });
   };
   if (!open) return null;
 
-  // Sayfa, WebView2'nin kendi penceresinde çizilir ve HTML'in üstünde kalır. Bu yüzden araçlar ve öneriler açılır
+  // Siteler WebView2'nin kendi penceresinde çizilir ve HTML'in üstünde kalır. Bu yüzden araçlar ve öneriler açılır
   // menü değil, sayfayı aşağı iten satırlardır.
   return (
     <aside data-browser-drawer="1" aria-label="Tarayıcı" style={{ width: `${width}px` }} className="side-panel select-none">
@@ -511,10 +515,11 @@ export default function AgentBrowserDrawer({
       </header>
 
       <div className="side-panel-card">
-        <form onSubmit={handleNavigate} className="side-panel-tools !gap-1">
+        <form onSubmit={handleNavigate} className="side-panel-tools !h-[50px] !gap-0.5">
           <PanelButton icon={ArrowLeft} label="Geri" onClick={() => sendAction({ action: "back" })} />
           <PanelButton icon={ArrowRight} label="İleri" onClick={() => sendAction({ action: "forward" })} />
-          <PanelButton icon={RotateCw} label="Yenile" iconClassName="!w-3.5 !h-3.5" onClick={() => sendAction({ action: "reload" })} />
+          <PanelButton icon={RotateCw} label="Yenile" iconClassName="!w-3.5 !h-3.5" disabled={atHome} onClick={() => sendAction({ action: "reload" })} />
+          <PanelButton icon={Home} label="Başlangıç sayfası" iconClassName="!w-3.5 !h-3.5" disabled={atHome} onClick={() => sendAction({ action: "home" })} />
           <div className="browser-address">
             <input
               ref={urlInputRef}
@@ -527,39 +532,26 @@ export default function AgentBrowserDrawer({
               onFocus={(e) => { setUrlFocused(true); e.target.select(); }}
               onBlur={() => schedule(() => setUrlFocused(false), 160)}
               onKeyDown={(e) => e.key === "Escape" && e.currentTarget.blur()}
-              placeholder={`${activeEng.title} ile ara ya da adres yaz`}
+              placeholder="Ara ya da adres yaz"
             />
-            <PanelButton icon={Star} label={isBookmarked ? "Yer iminden çıkar" : "Yer imine ekle"} aria-pressed={isBookmarked} className="!w-6 !h-6" iconClassName={`!w-3.5 !h-3.5 ${isBookmarked ? "fill-current text-[var(--warning)]" : ""}`} onClick={toggleBookmark} />
-            <PanelButton
-              icon={copiedUrl ? Check : Copy}
-              label={copiedUrl ? "Adres kopyalandı" : "Adresi kopyala"}
-              className="!w-6 !h-6"
-              iconClassName="!w-3.5 !h-3.5"
-              onClick={async () => { if (await copyText(currentUrl)) { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); } }}
-            />
+            {!atHome && <PanelButton icon={Star} label={isBookmarked ? "Yer iminden çıkar" : "Yer imine ekle"} aria-pressed={isBookmarked} className="!w-7 !h-7" iconClassName={`!w-3.5 !h-3.5 ${isBookmarked ? "fill-current text-[var(--warning)]" : ""}`} onClick={toggleBookmark} />}
           </div>
-          {onSendPageToChat && <PanelButton icon={extracting ? Loader2 : MessageSquarePlus} label="Sayfayı sohbete ekle" iconClassName={extracting ? "animate-spin" : ""} disabled={extracting} onClick={handleExtractToChat} />}
-          <PanelButton icon={MoreHorizontal} label="Sayfa araçları" active={moreOpen} aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} />
+          {onSendPageToChat && <PanelButton icon={extracting ? Loader2 : MessageSquarePlus} label="Sayfayı sohbete ekle" iconClassName={extracting ? "animate-spin" : ""} disabled={extracting || atHome} onClick={handleExtractToChat} />}
+          <PanelButton icon={MoreHorizontal} label="Sayfa araçları" active={moreOpen && !atHome} disabled={atHome} aria-expanded={moreOpen && !atHome} onClick={() => setMoreOpen((v) => !v)} />
         </form>
 
-        {moreOpen && (
-          <div className="browser-strip">
-            <button type="button" onClick={openTool(() => sendAction({ action: "home" }))}><Home aria-hidden="true" /> Başlangıç</button>
+        {moreOpen && !atHome && (
+          <div className="browser-tools">
             <button type="button" onClick={openTool(() => { setFindOpen(true); schedule(() => findInputRef.current?.focus(), 40); })}><Search aria-hidden="true" /> Sayfada bul</button>
             <button type="button" onClick={openTool(() => sendAction({ action: "reader_mode" }))}><BookOpen aria-hidden="true" /> Okuma görünümü</button>
-            {onSendPageToChat && <button type="button" title="Konsol ve ağ hatalarını sohbete ekler" onClick={handleSendErrorsToChat}><Bug aria-hidden="true" /> Sayfa hatalarını sohbete ekle</button>}
+            <button type="button" onClick={async () => { if (await copyText(currentUrl)) { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); } }}>{copiedUrl ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />} {copiedUrl ? "Kopyalandı" : "Adresi kopyala"}</button>
             <button type="button" disabled={savingRag} title="Sayfayı belge aramasına ekler" onClick={handleSaveToRag}>{savingRag ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Database aria-hidden="true" />} {ragSavedMsg || "Belgelere kaydet"}</button>
-            <span className="browser-zoom">
-              <PanelButton icon={ZoomOut} label="Uzaklaştır" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => adjustZoom(-10)} />
-              <span className="w-10 text-center tabular">%{zoomPct}</span>
-              <PanelButton icon={ZoomIn} label="Yakınlaştır" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => adjustZoom(10)} />
-            </span>
-            <button type="button" data-testid="browser-engine-btn" aria-expanded={enginePickerOpen} onClick={() => setEnginePickerOpen((v) => !v)}><Globe aria-hidden="true" /> Arama motoru: {activeEng.title}</button>
-            {enginePickerOpen && (
-              <span data-testid="browser-engine-picker" role="radiogroup" aria-label="Arama motoru" className="contents">
-                {ENGINES.map((eng) => <button key={eng.id} type="button" role="radio" aria-checked={eng.id === engine} onClick={() => selectEngine(eng.id)}>{eng.title}</button>)}
-              </span>
-            )}
+            {onSendPageToChat && <button type="button" title="Konsol ve ağ hatalarını sohbete ekler" onClick={handleSendErrorsToChat}><Bug aria-hidden="true" /> Hataları ekle</button>}
+            <div role="group" aria-label="Yakınlık">
+              <PanelButton icon={ZoomOut} label="Uzaklaştır" iconClassName="!w-3.5 !h-3.5" disabled={zoomPct <= 60} onClick={() => adjustZoom(-10)} />
+              <span className="tabular">%{zoomPct}</span>
+              <PanelButton icon={ZoomIn} label="Yakınlaştır" iconClassName="!w-3.5 !h-3.5" disabled={zoomPct >= 180} onClick={() => adjustZoom(10)} />
+            </div>
           </div>
         )}
 
@@ -568,9 +560,9 @@ export default function AgentBrowserDrawer({
             {suggestions.map((s) => (
               <li key={s.url}>
                 <button type="button" tabIndex={-1} onMouseDown={(e) => { e.preventDefault(); handleNavigate(null, s.url); }}>
-                  {s.bm ? <Star className="w-3.5 h-3.5 shrink-0 fill-current text-[var(--warning)]" aria-hidden="true" /> : <Globe className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
+                  {s.bm ? <Star className="w-3.5 h-3.5 shrink-0 fill-current text-[var(--warning)]" aria-hidden="true" /> : <SiteIcon src={getFaviconUrl(s.url)} className="w-3.5 h-3.5" />}
                   <span className="truncate text-[var(--text-primary)]">{s.title}</span>
-                  <span className="truncate ml-auto max-w-[45%] text-[12px] text-[var(--text-muted)]">{s.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                  <span className="truncate ml-auto max-w-[45%] text-[12.5px] text-[var(--text-muted)]">{s.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
                 </button>
               </li>
             ))}
@@ -594,8 +586,20 @@ export default function AgentBrowserDrawer({
           </div>
         )}
 
-        <div ref={hostRef} className="panel-empty flex-1 min-h-0">
-          <p className="max-w-[280px]">Sayfa burada açılır. Adres yazabilir ya da Minus'tan bir siteye bakmasını isteyebilirsin.</p>
+        <div ref={hostRef} className="browser-page">
+          {atHome && (
+            <BrowserStart
+              engines={ENGINES}
+              engine={engine}
+              onEngine={selectEngine}
+              bookmarks={bookmarks}
+              history={historyList}
+              iconOf={getFaviconUrl}
+              onOpen={(url) => handleNavigate(null, url)}
+              onRemoveBookmark={(url) => saveBookmarks(bookmarks.filter((b) => b.url !== url))}
+              onClearHistory={clearHistory}
+            />
+          )}
         </div>
       </div>
     </aside>

@@ -387,10 +387,8 @@ pub(super) async fn api_tools(
 ) -> Json<Value> {
     let ns_filter = q.get("ns").cloned().unwrap_or_default();
     let search = q.get("q").cloned().unwrap_or_default();
-    let db = state.paths.arac_index_db.clone();
-    let root = state.paths.root.clone();
     let res = tokio::task::spawn_blocking(move || {
-        search_tools_with_root(&db, Some(&root), &ns_filter, &search)
+        tool_catalog::list_for_ui(&state.paths.arac_index_db, &state.paths.root, &load_mcps(&state), &ns_filter, &search)
     })
     .await
     .unwrap_or_else(|_| json!({ "tools": [], "namespaces": [] }));

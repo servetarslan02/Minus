@@ -17,10 +17,9 @@ test("güncellemenin her hâli ayrı anlatılır", () => {
   assert.equal(id({ active: false, ok: false, refused: true, message: "Model yazıyor" }), "refused");
 });
 
-test("çalışan modele ne olacağı her adımda yazar", () => {
+test("güncelleme sürerken modele ne olduğu yazar, öneride yazmaz", () => {
   const model = (job, where) => updateView({ info, job }, where).model?.text || "";
-  assert.match(model(null, { modelUp: true }), /kapanır, bitince kendiliğinden açılır/);
-  assert.match(model(null), /çalışan model yok/);
+  assert.equal(model(null, { modelUp: true }), "");
   assert.match(model(run()), /sıraya girer/);
   assert.match(model(run(), { cloud: true }), /etkilenmez/);
   assert.match(model(run({ phase: "restarting" })), /yeniden açılıyor/);

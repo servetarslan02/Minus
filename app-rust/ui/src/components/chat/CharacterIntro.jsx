@@ -1,33 +1,17 @@
-import React, { useEffect, useState } from "react";
-import { UserRound } from "lucide-react";
-import { api } from "../../api.js";
+import React from "react";
+import CharacterFace from "../CharacterFace.jsx";
 
-/** Karakterle açılan sohbette karakterin adı ve ilk mesajı; boş sohbette karşılama ekranının yerine geçer. */
-export default function CharacterIntro({ sessionId, empty, children }) {
-  const [loaded, setLoaded] = useState(null);
-  useEffect(() => {
-    if (!sessionId) return;
-    const request = new AbortController();
-    api(`/api/sessions/${encodeURIComponent(sessionId)}/character`, { signal: request.signal })
-      .then((r) => setLoaded({ sessionId, character: r.character || null }))
-      .catch(() => {});
-    return () => request.abort();
-  }, [sessionId]);
-
-  const character = sessionId && loaded?.sessionId === sessionId ? loaded.character : null;
+/** Karakterli sohbetin başı: karakterin adı ve açış sözü; boş sohbette karşılama ekranının yerine geçer. */
+export default function CharacterIntro({ character, empty, children }) {
   if (!character) return children;
+  const text = character.first_message?.trim();
   return (
     <>
-      <div className="flex items-start gap-3">
-        <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center shrink-0">
-          <UserRound className="w-4 h-4 text-[var(--accent-text)]" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold text-[var(--text-primary)] break-words">{character.name}</div>
-          <div className="text-xs text-[var(--text-muted)]">Bu sohbet karakter kartıyla açıldı.</div>
-          {character.first_message && (
-            <div className="mt-2 text-[14px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">{character.first_message}</div>
-          )}
+      <div className={empty ? "my-auto w-full max-w-[560px] mx-auto flex flex-col items-center text-center" : "flex items-start gap-3"}>
+        <CharacterFace name={character.name} size={empty ? 60 : 34} />
+        <div className={empty ? "mt-4" : "min-w-0 flex-1"}>
+          <div className={`font-semibold text-[var(--text-primary)] break-words ${empty ? "text-[24px] leading-tight tracking-[-0.02em]" : "text-[13.5px]"}`}>{character.name}</div>
+          <div className={`whitespace-pre-wrap break-words leading-relaxed ${empty ? "mt-2.5 text-[15px] text-[var(--text-secondary)]" : "mt-1 text-[14px] text-[var(--text-primary)]"}`}>{text || (empty ? "İlk sözü sen söyle." : "")}</div>
         </div>
       </div>
       {!empty && children}

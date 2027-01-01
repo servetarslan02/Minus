@@ -1,18 +1,4 @@
 use super::*;
-pub(super) async fn api_tools_schema(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let arac = q.get("arac").map(|s| s.as_str()).unwrap_or("").trim();
-    if arac.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "arac gerekli (ns.ad)" }))).into_response();
-    }
-    match bridge::get_tool_schema(&state.paths.arac_index_db, arac) {
-        Some(schema) => Json(json!({ "ok": true, "tool": schema })).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Araç bulunamadı" }))).into_response(),
-    }
-}
-
 pub(super) async fn api_unity_tools(State(state): State<Arc<AppState>>) -> Json<Value> {
     let tools = unity_bridge::list_unity_tools_live_or_cached(
         &state.http,
@@ -218,7 +204,7 @@ pub(super) fn resolve_local_npm_mcp(state: &AppState, ns: &str) -> Option<(Strin
 }
 
 /// HTTP ucundan çalıştırılabilen yerleşik araçlar. Kabuk, dosya yazma, tarayıcı ve masaüstü buradan açılmaz.
-const HTTP_TOOLS: &[&str] = &[
+pub(super) const HTTP_TOOLS: &[&str] = &[
     "analyze_project", "ast_search", "create_skill", "find_tool", "read_skill", "search_skills", "manage_todos",
     "web_search", "web_fetch_content", "session_search", "notes_list", "note_read", "note_write", "note_search",
     "memory_search", "memory_add", "memory_add_temp", "memory_update", "memory_delete", "memory_status", "memory_consolidate",

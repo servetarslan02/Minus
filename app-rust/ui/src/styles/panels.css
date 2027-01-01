@@ -291,7 +291,20 @@
   flex-shrink: 0;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 12px 12px 0;
+  padding: 12px 12px 14px 0;
+  animation: columnIn 180ms ease-out;
+}
+/* Sütun açılırken sohbet yana sıçramaz, kayar. */
+@keyframes columnIn {
+  from {
+    margin-right: -300px;
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .overview-col {
+    animation: none;
+  }
 }
 .overview {
   min-height: 120px;
@@ -341,12 +354,14 @@
   animation: activityLive 1.6s ease-in-out infinite;
 }
 .overview-section {
-  padding: 4px 0 6px;
+  padding: 7px 0 9px;
+}
+.overview-section + .overview-section {
   border-top: 1px solid var(--border-subtle);
 }
 .overview-section h3 {
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-primary);
 }
 .overview-section h3 > span {
@@ -368,18 +383,29 @@
 .overview-section :focus-visible {
   outline-offset: -2px;
 }
-.overview-empty {
-  padding: 0 12px 4px;
-  font-size: 12px;
-  line-height: 17px;
+.overview-facts {
+  padding: 0 12px 6px;
+}
+.overview-facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 2px 0;
+}
+.overview-facts dt {
   color: var(--text-muted);
+}
+.overview-facts dd {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
 }
 .overview-row {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 7px;
-  padding: 2px 12px;
+  gap: 8px;
+  padding: 3px 12px;
 }
 button.overview-row {
   cursor: pointer;
@@ -479,13 +505,13 @@ button.overview-row:hover {
   display: flex;
   flex: 1;
   min-width: 0;
-  height: 30px;
+  height: 34px;
   align-items: center;
   gap: 1px;
   margin: 0 4px;
-  padding: 0 3px 0 11px;
+  padding: 0 3px 0 14px;
   border: 1px solid transparent;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--bg-hover);
 }
 .browser-address:focus-within {
@@ -497,7 +523,7 @@ button.overview-row:hover {
   min-width: 0;
   height: 100%;
   background: transparent;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-primary);
 }
 .browser-address input::placeholder {
@@ -506,44 +532,199 @@ button.overview-row:hover {
 .browser-address input:focus {
   outline: none;
 }
-.browser-strip {
-  display: flex;
+.browser-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+/* Siteler bu ekranın üstünde ayrı bir pencerede çizildiği için araçlar açılır menü değil, sayfayı iten satırlardır. */
+.browser-tools {
+  display: grid;
   flex-shrink: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-  padding: 5px 6px;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 2px 6px;
+  padding: 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
-.browser-strip > button,
-.browser-strip [role="radio"] {
-  display: inline-flex;
-  height: 28px;
+.browser-tools > button,
+.browser-tools > div {
+  display: flex;
+  height: 34px;
   align-items: center;
-  gap: 7px;
-  padding: 0 9px;
-  border-radius: 7px;
-  font-size: 12.5px;
-  color: var(--text-secondary);
+  gap: 10px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.browser-tools > button {
   cursor: pointer;
 }
-.browser-strip button > svg {
-  width: 14px;
-  height: 14px;
-}
-.browser-strip button:hover:not(:disabled) {
+.browser-tools > button:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+.browser-tools > button > svg {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  color: var(--text-secondary);
+}
+.browser-tools > div {
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+/* Siyah çizilmiş site simgeleri (GitHub gibi) koyu temada da görünsün. */
+.site-icon {
+  border-radius: 4px;
+}
+[data-theme="dark"] .site-icon {
+  padding: 1px;
+  background: #e8eaee;
+}
+
+.bstart {
+  display: flex;
+  width: 100%;
+  max-width: 600px;
+  min-height: 100%;
+  flex-direction: column;
+  margin: 0 auto;
+  padding: clamp(28px, 11vh, 120px) 24px 32px;
+}
+.bstart-search {
+  display: flex;
+  height: 48px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-control);
+  color: var(--text-muted);
+  cursor: text;
+}
+.bstart-search:focus-within {
+  border-color: var(--accent);
+}
+.bstart-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+  font-size: 15px;
+  color: var(--text-primary);
+  outline: none;
+}
+.bstart-search input::placeholder {
+  color: var(--text-muted);
+}
+.bstart-engines {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px;
+  margin-top: 12px;
+}
+.bstart-engines button {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.bstart-engines button:hover {
   color: var(--text-primary);
 }
-.browser-strip [role="radio"][aria-checked="true"] {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+.bstart-engines button[aria-checked="true"] {
+  background: var(--bg-active);
+  font-weight: 550;
+  color: var(--text-primary);
 }
-.browser-zoom {
-  display: inline-flex;
+.bstart section {
+  margin-top: 36px;
+}
+.bstart h3 {
+  display: flex;
   align-items: center;
-  font-size: 12px;
-  color: var(--text-secondary);
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.bstart h3 button {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.bstart h3 button:hover {
+  color: var(--text-primary);
+}
+.bstart-sites {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+  gap: 2px 8px;
+}
+.bstart li {
+  position: relative;
+}
+.bstart li > button:first-child {
+  display: flex;
+  width: 100%;
+  height: 40px;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  border-radius: 9px;
+  text-align: left;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.bstart li:hover > button:first-child {
+  background: var(--bg-hover);
+}
+.bstart li span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bstart li small {
+  max-width: 45%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.bstart-remove {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: none;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.bstart li:hover .bstart-remove,
+.bstart li:focus-within .bstart-remove {
+  display: inline-flex;
+}
+.bstart-remove:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 .browser-suggestions {
   flex-shrink: 0;

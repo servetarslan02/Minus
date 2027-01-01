@@ -33,7 +33,7 @@ test("CommandPalette filters before slicing DOM results", () => {
   assert.ok(!cmdPaletteSrc.includes('models.filter((x) => x.kind !== "embedding").slice(0, 12)'));
   assert.ok(!cmdPaletteSrc.includes("skills.slice(0, 20)"));
   assert.ok(!cmdPaletteSrc.includes("sessions.slice(0, 15)"));
-  assert.ok(cmdPaletteSrc.includes("actions.slice(0, 40)"));
+  assert.ok(cmdPaletteSrc.indexOf("words.every(") < cmdPaletteSrc.indexOf("shown[it.group] <="));
 });
 
 test("App.jsx re-enqueues popped message on busy race and memoizes fileSummary", () => {

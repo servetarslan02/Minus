@@ -13,7 +13,6 @@
 @import "./styles/media.css";
 @import "./styles/activity.css";
 @import "./styles/panels.css";
-@import "./styles/sidebar.css";
-@import "./styles/dock.css";
-@import "./styles/settings.css";
-@import "./styles/modal.css";
+@import "./styles/chat.css";
+@import "./styles/update.css";
+@import "./styles/studio.css";

@@ -1,30 +1,29 @@
 import React from "react";
-import { Archive, ArchiveRestore, Check, Copy, Trash2 } from "lucide-react";
-import { PanelButton } from "../SidePanel.jsx";
-import { Checkbox } from "./StudioPrimitives.jsx";
+import { Archive, ArchiveRestore, Copy, Trash2 } from "lucide-react";
+import { Checkbox, IconButton } from "./StudioPrimitives.jsx";
 
-const tagsOf = (raw) => (Array.isArray(raw) ? raw.map(String) : String(raw || "").split(/[,;\s]+/)).map((s) => s.trim()).filter(Boolean).slice(0, 6);
+const words = (raw) => (Array.isArray(raw) ? raw.map(String) : String(raw || "").split(/[,;\s]+/)).map((s) => s.trim()).filter(Boolean).slice(0, 6);
 
-const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle, onCopy, onArchive, onDelete }) {
+const MemoryRow = React.memo(function MemoryRow({ m, checked, picking, onToggle, onCopy, onArchive, onDelete }) {
   const active = m.status === "active";
-  const project = m.workspace ? String(m.workspace).split(/[\\/]/).filter(Boolean).pop() || m.workspace : "";
+  const folder = m.workspace && (String(m.workspace).split(/[\\/]/).filter(Boolean).pop() || m.workspace);
   return (
-    <div className="set-item cv-row !items-start py-1.5" data-active={checked || undefined}>
-      <span className="pt-0.5"><Checkbox checked={checked} label="Kaydı seç" onChange={(val) => onToggle(m.id, val)} /></span>
+    <div className={`st-row st-mem cv-row ${picking ? "is-picking" : ""}`}>
+      <Checkbox label="Kaydı seç" checked={checked} onChange={(on) => onToggle(m.id, on)} />
       <div className="min-w-0 flex-1">
-        <p className="break-words text-[12.5px] leading-[18px]">{m.content}</p>
-        <p className="set-item-desc">
-          {m.category || "genel"}
-          {project && <span title={m.workspace}>, {project}</span>}
-          {typeof m.quality_score === "number" && <span data-testid="memory-quality-badge" title="Önem, güncellik ve kullanıma göre">, önem %{Math.round(Math.max(0, Math.min(1, m.quality_score)) * 100)}</span>}
-          {tagsOf(m.keywords).map((t, i) => <span key={i}> #{t}</span>)}
-        </p>
+        <p>{m.content}</p>
+        <small>
+          <span>{m.category || "genel"}</span>
+          {folder && <span title={m.workspace}>{folder} klasöründe</span>}
+          {typeof m.quality_score === "number" && <span data-testid="memory-quality-badge" title="Önemi, güncelliği ve ne sıklıkla kullanıldığına göre">değeri %{Math.round(Math.max(0, Math.min(1, m.quality_score)) * 100)}</span>}
+          {words(m.keywords).map((t, i) => <span key={i}>#{t}</span>)}
+        </small>
       </div>
-      <span className="set-item-tail">
-        <PanelButton icon={isCopied ? Check : Copy} label={isCopied ? "Kopyalandı" : "Kopyala"} iconClassName="!w-3.5 !h-3.5" onClick={() => onCopy(m.id, m.content)} />
-        <PanelButton icon={active ? Archive : ArchiveRestore} label={active ? "Arşive kaldır" : "Arşivden geri al"} iconClassName="!w-3.5 !h-3.5" data-testid="memory-archive-btn" onClick={() => onArchive(m.id, active)} />
-        <PanelButton icon={Trash2} label="Kaydı sil" danger iconClassName="!w-3.5 !h-3.5" onClick={() => onDelete(m.id)} />
-      </span>
+      <div className="st-row-tools">
+        <IconButton icon={Copy} label="Kopyala" onClick={() => onCopy(m.content)} />
+        <IconButton icon={active ? Archive : ArchiveRestore} label={active ? "Arşive kaldır" : "Arşivden geri al"} data-testid="memory-archive-btn" onClick={() => onArchive(m.id, active)} />
+        <IconButton danger icon={Trash2} label="Kaydı sil" onClick={() => onDelete(m.id)} />
+      </div>
     </div>
   );
 });

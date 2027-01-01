@@ -1,60 +1,110 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { Archive, ArchiveRestore, Check, ListFilter, PanelLeft, Pencil, Plus, Search, Settings, Star, Trash2, X } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  Check,
+  ChevronDown,
+  PanelLeft,
+  Pencil,
+  Plus,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Star,
+  Trash2,
+  X,
+} from "lucide-react";
 import { api } from "../../api.js";
-import { MinusLogo, Mark } from "../ui.jsx";
-import { PanelButton, PanelMenu } from "../SidePanel.jsx";
+import { MinusLogo, StatusDot } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { SIDEBAR_PX } from "../../utils/floatingDockLayout.js";
 import { activityMs, groupSessions, shortAge } from "../../utils/sessionGroups.js";
+import { PanelButton } from "../SidePanel.jsx";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
-/** Açılışta gösterilen, çalışmayan görüşme sayısı; düğme her basışta bu kadarını ekler. */
+/** Açılışta gösterilen, çalışmayan görüşme sayısı; düğme her basışta STEP kadarını ekler. */
 const FIRST = 14;
 const STEP = 50;
 const STARS = 5;
-const EMPTY = { archived: "Arşivlenmiş görüşme yok", starred: "Henüz yıldızlı görüşme yok", all: "Henüz görüşme yok" };
+const FILTERS = [
+  { id: "all", label: "Tümü" },
+  { id: "starred", label: "Yıldızlı" },
+  { id: "archived", label: "Arşiv" },
+];
 const fullTime = (s) => new Date(activityMs(s)).toLocaleString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 
-function RenameField({ value, onChange, onSave, onCancel }) {
-  const done = useRef(false);
-  const finish = (fn) => {
-    if (done.current) return;
-    done.current = true;
-    fn();
-  };
+/** Dört noktalı çalışıyor işareti */
+function WorkingDotsIcon() {
   return (
-    <input
-      autoFocus
-      aria-label="Görüşmenin yeni adı"
-      value={value}
-      onFocus={(e) => e.target.select()}
-      onChange={(e) => onChange(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key !== "Enter" && e.key !== "Escape") return;
-        e.preventDefault();
-        finish(e.key === "Enter" ? onSave : onCancel);
-      }}
-      onBlur={() => finish(onSave)}
-      className="w-full min-w-0 h-6 bg-[var(--bg-field)] border border-[var(--accent)] rounded-md px-2 text-[13px] font-normal text-[var(--text-primary)] outline-none"
-    />
+    <span className="inline-grid grid-cols-2 gap-[2.5px] shrink-0" title="Çalışıyor">
+      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-secondary)] animate-pulse" />
+      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:150ms]" />
+      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:300ms]" />
+      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-secondary)] animate-pulse [animation-delay:450ms]" />
+    </span>
   );
 }
 
 export default function ChatSidebar({ ctx }) {
-  const { activeEngineLabel, modelReady, archivedCount = 0, archivedIds = [], cancelRenameSession, commitRenameSession, completedUnreadIds = [], deleteSession, newChat, openSession, openStudio, renameDraft, renamingId, runningSessionIds = [], sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions = [], setRenameDraft, setSbFilter, setSbOpen, setSbSearch, starredCount = 0, startRenameSession, streaming, toast, toggleArchiveSession, toggleStarSession, visibleSessions } = ctx;
+  const renameEscRef = useRef(false);
   const confirmDelReqRef = useRef(0);
   const popoverRef = useRef(null);
   const cancelRef = useRef(null);
   const [delPop, setDelPop] = useState(null);
-  const [searchOpen, setSearchOpen] = useState(false);
   const [count, setCount] = useState(FIRST);
-  const searching = searchOpen || Boolean(sbSearch);
-  const closeSearch = () => {
-    setSbSearch("");
-    setSearchOpen(false);
-  };
+  const [filterPopOpen, setFilterPopOpen] = useState(false);
+  const filterPopRef = useRef(null);
+
+  useEffect(() => {
+    if (!filterPopOpen) return;
+    const onDown = (e) => {
+      if (filterPopRef.current && !filterPopRef.current.contains(e.target)) {
+        setFilterPopOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [filterPopOpen]);
+
+  const {
+    activeEngineLabel,
+    modelReady,
+    archivedCount = 0,
+    archivedIds = [],
+    cancelRenameSession,
+    commitRenameSession,
+    completedUnreadIds = [],
+    deleteSession,
+    newChat,
+    openSession,
+    openStudio,
+    renameDraft,
+    renamingId,
+    runningSessionIds = [],
+    sbFilter,
+    sbOpen,
+    sbPeek,
+    sbSearch,
+    sessionId,
+    sessions = [],
+    setRenameDraft,
+    setSbFilter,
+    setSbOpen,
+    setSbSearch,
+    starredCount = 0,
+    startRenameSession,
+    streaming,
+    toast,
+    toggleArchiveSession,
+    toggleStarSession,
+    visibleSessions,
+  } = ctx;
+
+  useEffect(() => {
+    renameEscRef.current = false;
+  }, [renamingId]);
 
   const closeDelPop = () => {
     confirmDelReqRef.current += 1;
@@ -129,142 +179,304 @@ export default function ChatSidebar({ ctx }) {
     }
   };
 
-  const isRunning = (s) => Boolean(s.running) || runningSessionIds.includes(s.id) || (sessionId === s.id && Boolean(streaming));
-  const isUnread = (s) => !isRunning(s) && sessionId !== s.id && completedUnreadIds.includes(s.id);
-  const busy = visibleSessions.filter((s) => isRunning(s) || isUnread(s));
-  const idle = visibleSessions.filter((s) => !busy.includes(s));
+  const isSessRunning = (s) =>
+    Boolean(s.running) ||
+    runningSessionIds.includes(s.id) ||
+    (sessionId === s.id && Boolean(streaming));
+  const isSessUnread = (s) =>
+    !isSessRunning(s) && sessionId !== s.id && completedUnreadIds.includes(s.id);
+
+  const runningSessions = visibleSessions.filter((s) => isSessRunning(s) || isSessUnread(s));
+  const runningIds = new Set(runningSessions.map((s) => s.id));
+  const idleSessions = visibleSessions.filter((s) => !runningIds.has(s.id));
   // Çok yıldız son görüşmeleri aşağı itmesin: ana listede birkaçı durur, hepsi "Yıldızlı" süzgecindedir.
   const capStars = sbFilter === "all" && !sbSearch;
-  const starred = capStars ? idle.filter((s) => s.starred) : [];
-  const rest = capStars ? idle.filter((s) => !s.starred) : idle;
+  const starred = capStars ? idleSessions.filter((s) => s.starred) : [];
+  const rest = capStars ? idleSessions.filter((s) => !s.starred) : idleSessions;
   const moreStars = starred.length - STARS;
-  const groups = [...(busy.length ? [["Çalışıyor", busy]] : []), ...groupSessions([...starred.slice(0, STARS), ...rest.slice(0, count)])];
+  const idleGroups = groupSessions([...starred.slice(0, STARS), ...rest.slice(0, count)]);
 
-  const row = (s) => {
+  const renderSessionRow = (s) => {
     const active = sessionId === s.id;
-    const archived = archivedIds.includes(s.id);
+    const isRunning = isSessRunning(s);
+    const isCompletedUnread = isSessUnread(s);
+    const isRenaming = renamingId === s.id;
     const title = s.title || "Yeni görüşme";
+    const age = shortAge(s);
+
     return (
-      <li key={s.id} id={`oturum-${s.id}`} className="sb-row" data-active={active || undefined} data-deleting={delPop?.id === s.id || undefined} data-session-running={isRunning(s) ? "true" : "false"}>
-        {renamingId === s.id ? (
-          <RenameField value={renameDraft} onChange={setRenameDraft} onSave={() => commitRenameSession(s)} onCancel={cancelRenameSession} />
+      <div
+        key={s.id}
+        data-session-running={isRunning ? "true" : "false"}
+        aria-current={active ? "page" : undefined}
+        role={isRenaming ? undefined : "button"}
+        tabIndex={isRenaming ? undefined : 0}
+        title={isRenaming ? undefined : title}
+        onKeyDown={(e) => {
+          if (isRenaming || e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          openSession(s.id);
+        }}
+        onClick={() => {
+          if (!isRenaming) openSession(s.id);
+        }}
+        data-deleting={delPop?.id === s.id || undefined}
+        className="sb-row group"
+      >
+        {isRenaming ? (
+          <div
+            className="flex items-center gap-1 flex-1 min-w-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              autoFocus
+              aria-label="Görüşmenin yeni adı"
+              onFocus={(e) => e.target.select()}
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  renameEscRef.current = true;
+                  commitRenameSession(s);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  renameEscRef.current = true;
+                  cancelRenameSession();
+                }
+              }}
+              onBlur={() => {
+                if (renameEscRef.current) {
+                  renameEscRef.current = false;
+                  return;
+                }
+                commitRenameSession(s);
+              }}
+              className="w-full min-w-0 bg-[var(--bg-canvas)] border border-[var(--accent-border)] rounded-md px-2 py-0.5 text-[12.5px] text-[var(--text-primary)] outline-none"
+            />
+          </div>
         ) : (
           <>
-            <button type="button" className="sb-open" aria-current={active ? "page" : undefined} title={title} onClick={() => openSession(s.id)}>
+            <span className="truncate flex-1 min-w-0 flex items-center gap-2">
+              {Boolean(s.starred) && (
+                <Star className="w-3 h-3 fill-current text-[var(--warning)] shrink-0" />
+              )}
               <span className="truncate">{title}</span>
-            </button>
-            <div className="sb-side">
-              <PanelMenu
-                label={`${title}: seçenekler`}
-                items={[
-                  { id: "star", label: s.starred ? "Yıldızı kaldır" : "Yıldızla", icon: Star, onSelect: () => toggleStarSession(s) },
-                  { id: "rename", label: "Yeniden adlandır", icon: Pencil, onSelect: () => setTimeout(() => startRenameSession(s), 0) },
-                  { id: "archive", label: archived ? "Arşivden çıkar" : "Arşivle", icon: archived ? ArchiveRestore : Archive, onSelect: () => toggleArchiveSession?.(s) },
-                  null,
-                  { id: "delete", label: "Sil", icon: Trash2, danger: true, onSelect: () => setTimeout(() => openDelPopover(s, document.getElementById(`oturum-${s.id}`)), 0) },
-                ]}
-              />
-              <span className="sb-state">
-                {isRunning(s) ? (
-                  <Mark state="on" busy label="Çalışıyor" />
-                ) : isUnread(s) ? (
-                  <Mark state="info" label="Yanıt hazır" />
-                ) : (
-                  <span className="sb-age" title={activityMs(s) ? `Son çalışma: ${fullTime(s)}` : undefined}>{shortAge(s)}</span>
-                )}
+            </span>
+
+            {isRunning ? (
+              <span className="shrink-0 group-hover:hidden group-focus-within:hidden">
+                <WorkingDotsIcon />
               </span>
+            ) : isCompletedUnread ? (
+              <span
+                className="w-2 h-2 rounded-full bg-[var(--live)] shrink-0 group-hover:hidden group-focus-within:hidden"
+                title="Yanıt hazır"
+              />
+            ) : age ? (
+              <span
+                className="text-[12px] tabular text-[var(--text-muted)] shrink-0 group-hover:hidden group-focus-within:hidden"
+                title={`Son çalışma: ${fullTime(s)}`}
+              >
+                {age}
+              </span>
+            ) : null}
+
+            <div
+              className={`${
+                delPop?.id === s.id ? "flex" : "hidden group-hover:flex group-focus-within:flex"
+              } items-center gap-0.5 shrink-0`}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleStarSession(s);
+                }}
+                className={`sb-act ${s.starred ? "!text-[var(--warning)]" : ""}`}
+                aria-label={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
+                title={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
+              >
+                <Star className={`w-3.5 h-3.5 ${s.starred ? "fill-current" : ""}`} />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startRenameSession(s);
+                }}
+                className="sb-act"
+                aria-label="Yeniden adlandır"
+                title="Yeniden adlandır"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleArchiveSession?.(s);
+                }}
+                className="sb-act"
+                aria-label={archivedIds.includes(s.id) ? "Arşivden çıkar" : "Arşivle"}
+                title={archivedIds.includes(s.id) ? "Arşivden çıkar" : "Arşivle"}
+              >
+                {archivedIds.includes(s.id) ? (
+                  <ArchiveRestore className="w-3.5 h-3.5" />
+                ) : (
+                  <Archive className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openDelPopover(s, e.currentTarget);
+                }}
+                className="sb-act"
+                data-danger
+                aria-label="Sohbeti sil"
+                title="Sohbeti sil"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
             </div>
           </>
         )}
-      </li>
+      </div>
     );
   };
 
+  const filterCounts = { all: Math.max(0, sessions.length - archivedCount), starred: starredCount, archived: archivedCount };
   const shown = sbOpen || sbPeek;
-  const filters = [
-    { id: "all", label: "Tümü", count: Math.max(0, sessions.length - archivedCount) },
-    { id: "starred", label: "Yıldızlı", count: starredCount },
-    { id: "archived", label: "Arşiv", count: archivedCount },
-  ];
   return (
     <>
       {sbPeek && <button type="button" aria-label="Kenar çubuğunu kapat" tabIndex={-1} className="fixed inset-0 z-30 bg-black/45" onClick={() => setSbOpen(false)} />}
       <motion.aside
         initial={false}
-        animate={{ width: shown ? SIDEBAR_PX : 0, opacity: shown ? 1 : 0 }}
+        animate={{
+          width: shown ? SIDEBAR_PX : 0,
+          opacity: shown ? 1 : 0,
+        }}
         transition={SPRING_SNAPPY}
         aria-label="Görüşmeler"
         inert={!shown}
-        className={`shrink-0 glass-sidebar flex flex-col overflow-hidden select-none ${sbPeek ? "fixed inset-y-0 left-0 z-40 !bg-[var(--bg-sidebar)] shadow-2xl" : "z-20"}`}
+        className={`shrink-0 glass-sidebar flex flex-col overflow-hidden select-none ${
+          sbPeek ? "fixed inset-y-0 left-0 z-40 !bg-[var(--bg-sidebar)] shadow-2xl" : "z-20"
+        }`}
       >
-        <div className="h-[46px] pl-3 pr-2.5 flex items-center justify-between shrink-0">
-          <span className="inline-flex items-center gap-2 text-[14px] font-semibold text-[var(--text-primary)]">
+        <div className="sb-head">
+          <button type="button" onClick={() => openStudio("models")} title="Minus ayarları" className="sb-logo">
             <MinusLogo size={22} />
-            Minus
-          </span>
-          <PanelButton icon={PanelLeft} label="Kenar çubuğunu gizle" onClick={() => setSbOpen(false)} />
-        </div>
-
-        <div className="px-2.5 pb-2 shrink-0">
-          <button type="button" onClick={newChat} className="sb-new">
-            <Plus className="w-4 h-4 opacity-85 shrink-0" aria-hidden="true" />
-            Yeni görüşme
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" aria-hidden="true" />
           </button>
+          <PanelButton icon={PanelLeft} label="Kenar çubuğunu gizle" className="ml-auto" onClick={() => setSbOpen(false)} />
         </div>
 
-        <div className="px-2.5 h-8 flex items-center gap-1 shrink-0">
-          {searching ? (
-            <div className="sb-search">
-              <Search className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <input
-                autoFocus
-                aria-label="Görüşmelerde ara"
-                placeholder="Görüşmelerde ara"
-                value={sbSearch}
-                onChange={(e) => setSbSearch(e.target.value)}
-                onBlur={() => !sbSearch && setSearchOpen(false)}
-                onKeyDown={(e) => {
-                  if (e.key !== "Escape") return;
-                  e.preventDefault();
-                  closeSearch();
-                }}
+        <div className="sb-top">
+          <button type="button" onClick={newChat} className="sb-new">
+            <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Yeni görüşme</span>
+          </button>
+          <div className="sb-find">
+            <Search className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <input
+              data-testid="sidebar-search-input"
+              aria-label="Görüşmelerde ara"
+              value={sbSearch}
+              onChange={(e) => setSbSearch(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setSbSearch("")}
+              placeholder="Görüşmelerde ara"
+            />
+            {sbSearch && <PanelButton icon={X} label="Aramayı temizle" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => setSbSearch("")} />}
+            <div ref={filterPopRef} className="relative">
+              <PanelButton
+                icon={SlidersHorizontal}
+                label="Görüşmeleri süz"
+                data-testid="sidebar-filter-btn"
+                aria-expanded={filterPopOpen}
+                active={sbFilter !== "all" || filterPopOpen}
+                className="!w-7 !h-7"
+                iconClassName="!w-3.5 !h-3.5"
+                onClick={() => setFilterPopOpen((v) => !v)}
               />
-              <PanelButton icon={X} label="Aramayı kapat" iconClassName="!w-3 !h-3" onClick={closeSearch} />
+              <AnimatePresence>
+                {filterPopOpen && (
+                  <motion.div
+                    data-testid="sidebar-filter-popover"
+                    initial={{ opacity: 0, y: -4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -3 }}
+                    transition={{ duration: 0.12 }}
+                    className="panel-menu absolute right-0 top-9 w-[184px]"
+                  >
+                    {FILTERS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={sbFilter === opt.id}
+                        onClick={() => {
+                          setSbFilter(opt.id);
+                          setFilterPopOpen(false);
+                        }}
+                        className="panel-menu-item w-full text-left hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="w-3.5 shrink-0">{sbFilter === opt.id && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" aria-hidden="true" />}</span>
+                        <span className="flex-1">{opt.label}</span>
+                        <span className="text-[12px] tabular text-[var(--text-muted)]">{filterCounts[opt.id]}</span>
+                      </button>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
-          ) : (
-            <>
-              <h2 className="flex-1 min-w-0 pl-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] truncate">
-                {sbFilter === "starred" ? "Yıldızlı görüşmeler" : sbFilter === "archived" ? "Arşiv" : "Görüşmeler"}
-              </h2>
-              <PanelButton icon={Search} label="Görüşmelerde ara" data-testid="sidebar-search-btn" iconClassName="!w-3.5 !h-3.5" onClick={() => setSearchOpen(true)} />
-            </>
-          )}
-          <PanelMenu label="Görüşmeleri süz" icon={ListFilter} active={sbFilter !== "all"} items={filters.map((f) => ({ id: f.id, label: f.label, hint: f.count, checked: sbFilter === f.id, onSelect: () => setSbFilter(f.id) }))} />
+          </div>
         </div>
 
-        <div onScroll={delPop ? closeDelPop : undefined} className="flex-1 overflow-y-auto px-2 pb-2">
-          {groups.map(([name, items]) => (
+        <div onScroll={delPop ? closeDelPop : undefined} className="sb-list">
+          {sbFilter !== "all" && (
+            <div className="sb-filtered">
+              <span>{sbFilter === "starred" ? "Yalnız yıldızlılar" : "Yalnız arşiv"}</span>
+              <button type="button" onClick={() => setSbFilter("all")}>Tümünü göster</button>
+            </div>
+          )}
+
+          {runningSessions.length > 0 && (
+            <section aria-label="Çalışıyor">
+              <h3>Çalışıyor</h3>
+              {runningSessions.map((s) => renderSessionRow(s))}
+            </section>
+          )}
+
+          {idleGroups.map(([name, items]) => (
             <section key={name} aria-label={name}>
-              {(groups.length > 1 || name !== "Bugün") && !(sbFilter === "starred" && name === "Yıldızlı") && <h3 className="sb-head">{name}</h3>}
-              <ul className="space-y-px">{items.map(row)}</ul>
-              {name === "Yıldızlı" && moreStars > 0 && <button type="button" className="sb-more" onClick={() => setSbFilter("starred")}>{moreStars} yıldızlı daha</button>}
+              <h3>{name}</h3>
+              {items.map((s) => renderSessionRow(s))}
+              {name === "Yıldızlı" && moreStars > 0 && (
+                <button type="button" onClick={() => setSbFilter("starred")} className="sb-more">{moreStars} yıldızlı daha</button>
+              )}
             </section>
           ))}
-          {!groups.length && <p className="px-2.5 py-3 text-[12.5px] text-[var(--text-muted)]">{sbSearch ? "Eşleşen görüşme yok" : EMPTY[sbFilter] || EMPTY.all}</p>}
-          {rest.length > count && <button type="button" className="sb-more" onClick={() => setCount((n) => n + STEP)}>{Math.min(STEP, rest.length - count)} görüşme daha</button>}
-          {count > FIRST && rest.length > FIRST && <button type="button" className="sb-more" onClick={() => setCount(FIRST)}>Daha az göster</button>}
+          {(rest.length > count || count > FIRST) && (
+            <button type="button" onClick={() => setCount((n) => (rest.length > n ? n + STEP : FIRST))} className="sb-more">
+              {rest.length > count ? `${Math.min(STEP, rest.length - count)} görüşme daha` : "Daha az göster"}
+            </button>
+          )}
+          {visibleSessions.length === 0 && (
+            <p className="sb-empty">
+              {sbSearch ? "Eşleşen görüşme yok." : sbFilter === "archived" ? "Arşivde görüşme yok." : sbFilter === "starred" ? "Yıldızlı görüşme yok." : "Henüz görüşme yok."}
+            </p>
+          )}
         </div>
 
         <KaggleJobsWidget toast={toast} />
 
-        <div className="px-2 pb-2 pt-1 shrink-0">
-          <button type="button" data-testid="sidebar-settings-btn" onClick={() => openStudio("models")} className="sb-settings" title="Ayarlar (Ctrl+K)">
-            <span className="inline-flex items-center gap-2.5">
-              <Settings className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
-              Ayarlar
-            </span>
-            <span className="inline-flex items-center gap-1.5 min-w-0 text-[12px] font-normal text-[var(--text-muted)]">
-              <Mark state={modelReady ? "on" : "wait"} />
+        <div className="sb-foot">
+          <button type="button" data-testid="sidebar-settings-btn" onClick={() => openStudio("models")} title="Ayarlar (Ctrl+K)">
+            <Settings className="w-4 h-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+            <span>Ayarlar</span>
+            <span className="sb-engine">
+              <StatusDot state={modelReady ? "on" : "warn"} className="w-1.5 h-1.5 shrink-0" />
               <span className="truncate">{activeEngineLabel || (modelReady ? "Hazır" : "Bekliyor")}</span>
             </span>
           </button>
@@ -291,12 +503,12 @@ export default function ChatSidebar({ ctx }) {
                   zIndex: 1200,
                 }}
                 onClick={(e) => e.stopPropagation()}
-                className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] shadow-[var(--shadow-popover)] p-3 text-[12px]"
+                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[var(--shadow-popover)] p-3.5 text-[12px]"
               >
                 <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
                   {delPop.title}
                 </div>
-                <div className="text-[12px] text-[var(--text-muted)] mt-0.5">
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
                   Bu görüşme silinsin mi?
                 </div>
 
@@ -310,7 +522,7 @@ export default function ChatSidebar({ ctx }) {
                     : delPop.fileCount > 0
                       ? `${delPop.fileCount} dosya, ${kb} KB`
                       : delPop.exists
-                        ? "Klasör boş"
+                        ? "Klasör boş (0 dosya)"
                         : "Klasörde dosya yok";
                   return (
                     <button
@@ -340,10 +552,10 @@ export default function ChatSidebar({ ctx }) {
                         {delPop.deleteFiles && <Check className="w-3 h-3 stroke-[3]" />}
                       </span>
                       <span className="min-w-0">
-                        <span className="block text-[12px] font-medium text-[var(--text-primary)] leading-tight">
+                        <span className="block text-[11px] font-medium text-[var(--text-primary)] leading-tight">
                           Dosyaları da sil
                         </span>
-                        <span className="block text-[12px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
+                        <span className="block text-[11px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
                           {sub}
                         </span>
                       </span>
@@ -353,15 +565,15 @@ export default function ChatSidebar({ ctx }) {
 
                 <div className="mt-2.5 grid grid-cols-2 gap-1.5">
                   <button
+                    ref={cancelRef}
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       closeDelPop();
                     }}
-                    ref={cancelRef}
-                    className="h-7 rounded-xl text-[12px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                    className="h-7 rounded-xl text-[11.5px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
                   >
-                    Vazgeç
+                    İptal
                   </button>
                   <button
                     type="button"
@@ -373,7 +585,7 @@ export default function ChatSidebar({ ctx }) {
                       closeDelPop();
                       deleteSession(targetId, withFiles);
                     }}
-                    className="h-7 rounded-xl text-[12px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
+                    className="h-7 rounded-xl text-[11.5px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
                   >
                     {delPop.deleteFiles ? "Hepsini Sil" : "Sil"}
                   </button>

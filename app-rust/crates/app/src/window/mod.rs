@@ -1,11 +1,11 @@
 mod tabs;
 pub use tabs::{
-    default_home_url, native_browser_tabs_json, native_browser_url, native_browser_visible,
+    default_home_url, is_home_url, native_browser_tabs_json, native_browser_url, native_browser_visible,
     send_window_cmd, WindowCmd,
 };
 use tabs::{
     first_tabs, is_main_minus_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
-    set_tab_loading_in_snapshot, short_title_from_url, sync_tabs_snapshot,
+    set_tab_loading_in_snapshot, set_tab_title_in_snapshot, sync_tabs_snapshot,
     update_tab_url_in_snapshot, window_proxy_store, NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
 };
 
@@ -146,14 +146,44 @@ pub(crate) fn is_same_app_origin(nav_url: &str, app_origin: &str) -> bool {
     )
 }
 
+/// Bütün sekmelerin ortak görünümü.
+#[derive(Clone, Copy)]
+struct Look {
+    rect: wry::Rect,
+    light: bool,
+    zoom: u32,
+}
+
+impl Look {
+    fn theme(self) -> wry::Theme {
+        if self.light { wry::Theme::Light } else { wry::Theme::Dark }
+    }
+    /// Sayfa çizilene kadar görünen renk; arayüzün sayfa zeminiyle aynıdır.
+    fn background(self) -> wry::RGBA {
+        if self.light { (248, 248, 245, 255) } else { (10, 11, 13, 255) }
+    }
+}
+
+/// Yalnız etkin sekmeyi gösterir. Başlangıç sayfası gizli kalır, çünkü onu arayüz çizer.
+fn show_active_tab(tabs: &[NativeTab], active_id: u32, visible: bool, rect: wry::Rect) {
+    for tab in tabs {
+        let show = visible && tab.id == active_id && !is_home_url(&tab.url);
+        if show {
+            let _ = tab.webview.set_bounds(rect);
+        }
+        let _ = tab.webview.set_visible(show);
+    }
+}
+
 fn build_child_tab(
     window: &tao::window::Window,
     web_context: &mut wry::WebContext,
     id: u32,
     url: &str,
-    rect: wry::Rect,
     visible: bool,
+    look: Look,
 ) -> Option<NativeTab> {
+    use wry::WebViewBuilderExtWindows;
     let home_url = default_home_url();
     let clean_url = if url.trim().is_empty() || !is_webview_url_allowed(url) {
         home_url.as_str()
@@ -162,8 +192,10 @@ fn build_child_tab(
     };
     let wv = wry::WebViewBuilder::new_with_web_context(web_context)
         .with_url(clean_url)
-        .with_bounds(rect)
-        .with_visible(visible)
+        .with_bounds(look.rect)
+        .with_visible(visible && !is_home_url(clean_url))
+        .with_theme(look.theme())
+        .with_background_color(look.background())
         .with_devtools(is_devtools_enabled())
         .with_initialization_script(COOKIE_CONSENT_AUTO_DISMISS_JS)
         .with_navigation_handler(move |nav_url| {
@@ -184,6 +216,7 @@ fn build_child_tab(
                 }
             }
         })
+        .with_document_title_changed_handler(move |title| set_tab_title_in_snapshot(id, &title))
         .with_new_window_req_handler(|req_url, _features| {
             if !req_url.trim().is_empty() && is_webview_url_allowed(&req_url) {
                 send_window_cmd(WindowCmd::BrowserNewTab(req_url));
@@ -192,11 +225,12 @@ fn build_child_tab(
         })
         .build_as_child(window)
         .ok()?;
+    if look.zoom != 100 {
+        let _ = wv.zoom(f64::from(look.zoom) / 100.0);
+    }
     Some(NativeTab {
         id,
         url: clean_url.to_string(),
-        title: short_title_from_url(clean_url),
-        loading: true,
         webview: wv,
     })
 }
@@ -207,8 +241,8 @@ fn open_first_tabs(
     web_context: &mut wry::WebContext,
     tabs: &mut Vec<NativeTab>,
     next_id: &mut u32,
-    rect: wry::Rect,
     visible: bool,
+    look: Look,
     requested: Option<&str>,
 ) -> u32 {
     let (active_idx, urls) = first_tabs(load_saved_tabs_from_disk(), requested, native_browser_url(), MAX_NATIVE_TABS);
@@ -216,7 +250,7 @@ fn open_first_tabs(
     for (idx, url) in urls.iter().enumerate() {
         let id = *next_id;
         *next_id += 1;
-        if let Some(tab) = build_child_tab(window, web_context, id, url, rect, visible && idx == active_idx) {
+        if let Some(tab) = build_child_tab(window, web_context, id, url, visible && idx == active_idx, look) {
             if idx == active_idx {
                 active = id;
             }
@@ -227,7 +261,7 @@ fn open_first_tabs(
         && let Some(first) = tabs.first()
     {
         active = first.id;
-        let _ = first.webview.set_visible(visible);
+        show_active_tab(tabs, active, visible, look.rect);
     }
     if !tabs.is_empty() {
         sync_tabs_snapshot(active, tabs);
@@ -255,6 +289,7 @@ fn exit_if_loop_stalls() {
 }
 
 pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
+    use wry::WebViewExtWindows;
     use tao::platform::windows::WindowBuilderExtWindows;
     use windows::Win32::UI::WindowsAndMessaging::{SM_CXICON, SM_CXSMICON};
 
@@ -302,6 +337,11 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
             }
             wry::NewWindowResponse::Deny
         })
+        .with_ipc_handler(|req| match req.body().as_str() {
+            "theme:light" => drop(send_window_cmd(WindowCmd::SetTheme { light: true })),
+            "theme:dark" => drop(send_window_cmd(WindowCmd::SetTheme { light: false })),
+            _ => {}
+        })
         .with_on_page_load_handler(move |ev, _| {
             if matches!(ev, wry::PageLoadEvent::Finished)
                 && !initial_focus_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -314,11 +354,15 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
     let mut browser_tabs: Vec<NativeTab> = Vec::new();
     let mut active_tab_id: u32 = 0;
     let mut next_tab_id: u32 = 1;
-    let mut last_rect = wry::Rect {
-        position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(640, 84)),
-        size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(580, 680)),
-    };
     let mut is_browser_visible = false;
+    let mut look = Look {
+        rect: wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(640, 84)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(580, 680)),
+        },
+        light: false,
+        zoom: 100,
+    };
 
     let apply_bounds =
         |_w: &tao::window::Window, wv: &wry::WebView, size: tao::dpi::PhysicalSize<u32>| {
@@ -385,7 +429,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     is_browser_visible = visible;
                     if visible && width > 20 && height > 20 {
-                        last_rect = wry::Rect {
+                        look.rect = wry::Rect {
                             position: wry::dpi::Position::Physical(
                                 wry::dpi::PhysicalPosition::new(x, y),
                             ),
@@ -395,15 +439,9 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                         };
                     }
                     if visible && browser_tabs.is_empty() && width > 20 && height > 20 {
-                        active_tab_id = open_first_tabs(&window, &mut browser_web_context, &mut browser_tabs, &mut next_tab_id, last_rect, true, None);
+                        active_tab_id = open_first_tabs(&window, &mut browser_web_context, &mut browser_tabs, &mut next_tab_id, true, look, None);
                     } else {
-                        for tab in &browser_tabs {
-                            let show_this = visible && tab.id == active_tab_id;
-                            if show_this && width > 20 && height > 20 {
-                                let _ = tab.webview.set_bounds(last_rect);
-                            }
-                            let _ = tab.webview.set_visible(show_this);
-                        }
+                        show_active_tab(&browser_tabs, active_tab_id, visible, look.rect);
                     }
                 }
                 // Kayıtlı sekmeler panel açılınca yüklenir. Ondan önce gelen sayfa onların yanına eklenir; yoksa ya onların
@@ -412,7 +450,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                     let url = if url.trim().is_empty() { default_home_url() } else { url };
                     if is_webview_url_allowed(&url) {
                         active_tab_id =
-                            open_first_tabs(&window, &mut browser_web_context, &mut browser_tabs, &mut next_tab_id, last_rect, is_browser_visible, Some(&url));
+                            open_first_tabs(&window, &mut browser_web_context, &mut browser_tabs, &mut next_tab_id, is_browser_visible, look, Some(&url));
                     }
                 }
                 WindowCmd::BrowserNewTab(target_url) => {
@@ -423,8 +461,8 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                         &mut browser_web_context,
                         id,
                         &target_url,
-                        last_rect,
                         is_browser_visible,
+                        look,
                     ) {
                         while browser_tabs.len() >= MAX_NATIVE_TABS {
                             let evict_idx = browser_tabs
@@ -446,13 +484,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                 WindowCmd::BrowserSwitchTab(id) => {
                     if browser_tabs.iter().any(|t| t.id == id) {
                         active_tab_id = id;
-                        for tab in &browser_tabs {
-                            let show_this = is_browser_visible && tab.id == active_tab_id;
-                            if show_this {
-                                let _ = tab.webview.set_bounds(last_rect);
-                            }
-                            let _ = tab.webview.set_visible(show_this);
-                        }
+                        show_active_tab(&browser_tabs, active_tab_id, is_browser_visible, look.rect);
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
                     }
                 }
@@ -470,8 +502,8 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                                 &mut browser_web_context,
                                 new_id,
                                 "",
-                                last_rect,
                                 is_browser_visible,
+                                look,
                             ) {
                                 active_tab_id = new_id;
                                 browser_tabs.push(tab);
@@ -481,13 +513,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                         } else if active_tab_id == id {
                             let next_idx = pos.min(browser_tabs.len() - 1);
                             active_tab_id = browser_tabs[next_idx].id;
-                            for tab in &browser_tabs {
-                                let show_this = is_browser_visible && tab.id == active_tab_id;
-                                if show_this {
-                                    let _ = tab.webview.set_bounds(last_rect);
-                                }
-                                let _ = tab.webview.set_visible(show_this);
-                            }
+                            show_active_tab(&browser_tabs, active_tab_id, is_browser_visible, look.rect);
                         }
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
                     }
@@ -499,8 +525,8 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                     set_native_browser_url(&target_url);
                     if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == active_tab_id) {
                         tab.url = target_url.clone();
-                        tab.title = short_title_from_url(&target_url);
                         let _ = tab.webview.load_url(&target_url);
+                        show_active_tab(&browser_tabs, active_tab_id, is_browser_visible, look.rect);
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
                     }
                 }
@@ -509,8 +535,8 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                     set_native_browser_url(&home);
                     if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == active_tab_id) {
                         tab.url = home.clone();
-                        tab.title = short_title_from_url(&home);
                         let _ = tab.webview.load_url(&home);
+                        show_active_tab(&browser_tabs, active_tab_id, is_browser_visible, look.rect);
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
                     }
                 }
@@ -550,12 +576,27 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                     if !trimmed.is_empty() && !is_main_minus_ui_url(trimmed) {
                         if let Some(tab) = browser_tabs.iter_mut().find(|t| t.id == id) {
                             tab.url = trimmed.to_string();
-                            tab.title = short_title_from_url(trimmed);
                         }
                         if id == active_tab_id {
                             set_native_browser_url(trimmed);
+                            show_active_tab(&browser_tabs, active_tab_id, is_browser_visible, look.rect);
                         }
                         sync_tabs_snapshot(active_tab_id, &browser_tabs);
+                    }
+                }
+                WindowCmd::BrowserZoom(percent) => {
+                    look.zoom = percent;
+                    for tab in &browser_tabs {
+                        let _ = tab.webview.zoom(f64::from(percent) / 100.0);
+                    }
+                }
+                WindowCmd::SetTheme { light } => {
+                    look.light = light;
+                    window.set_theme(Some(if light { tao::window::Theme::Light } else { tao::window::Theme::Dark }));
+                    let _ = webview.set_background_color(look.background());
+                    for tab in &browser_tabs {
+                        let _ = tab.webview.set_theme(look.theme());
+                        let _ = tab.webview.set_background_color(look.background());
                     }
                 }
                 WindowCmd::FocusWindow => {

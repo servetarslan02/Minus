@@ -219,11 +219,6 @@ pub async fn api_browser_native_layout(Json(body): Json<Value>) -> Json<Value> {
     }))
 }
 
-fn is_home_page(url: &str) -> bool {
-    let home = crate::window::default_home_url();
-    url == home || url.strip_prefix(&home).is_some_and(|rest| rest.starts_with(['?', '#']))
-}
-
 pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
     let ok = match action {
@@ -294,24 +289,8 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
             })
         }
         "zoom" => {
-            let (active_id, tabs) = crate::window::native_browser_tabs_json();
-            let active_url = tabs
-                .iter()
-                .find(|t| t["id"].as_u64() == Some(active_id as u64))
-                .and_then(|t| t["url"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let expected_origin = reqwest::Url::parse(&active_url)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .map(|u| u.origin().ascii_serialization());
-            let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(100).clamp(50, 200);
-            let js = format!("document.documentElement.style.zoom = '{pct}%';");
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
-                tab_id: (active_id != 0).then_some(active_id),
-                expected_origin,
-                script: js,
-            })
+            let pct = body.get("percent").and_then(Value::as_u64).unwrap_or(100).clamp(50, 200) as u32;
+            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserZoom(pct))
         }
         "reader_mode" => {
             let (active_id, tabs) = crate::window::native_browser_tabs_json();
@@ -330,18 +309,20 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
               const ex = document.getElementById(id);
               if (ex) { ex.remove(); return; }
               const txt = (document.querySelector('article, main')?.innerText || document.body?.innerText || '').trim();
+              const light = matchMedia('(prefers-color-scheme: light)').matches;
+              const [bg, fg, line] = light ? ['#f8f8f5', '#16161a', 'rgba(24,24,27,.14)'] : ['#0a0b0d', '#eceef2', 'rgba(255,255,255,.14)'];
               const ov = document.createElement('div');
               ov.id = id;
-              ov.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#12131a;color:#ececf1;overflow-y:auto;padding:40px 24px;font:17px/1.75 Georgia,serif;';
+              ov.style.cssText = `position:fixed;inset:0;z-index:2147483647;background:${bg};color:${fg};overflow-y:auto;padding:40px 24px;font:17px/1.75 Georgia,serif;`;
               const inner = document.createElement('div');
               inner.style.cssText = 'max-width:680px;margin:0 auto;white-space:pre-wrap;';
               const bar = document.createElement('div');
-              bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;padding-bottom:12px;border-bottom:1px solid rgba(255,255,255,0.12);font-family:system-ui,sans-serif;';
+              bar.style.cssText = `display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:24px;padding-bottom:12px;border-bottom:1px solid ${line};font-family:system-ui,sans-serif;`;
               const h = document.createElement('strong');
-              h.textContent = document.title || 'Okuma Modu';
+              h.textContent = document.title || 'Okuma görünümü';
               const btn = document.createElement('button');
               btn.textContent = 'Kapat';
-              btn.style.cssText = 'padding:5px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;';
+              btn.style.cssText = `padding:5px 12px;border-radius:8px;border:1px solid ${line};background:transparent;color:${fg};font:13px system-ui,sans-serif;cursor:pointer;`;
               btn.onclick = () => ov.remove();
               bar.appendChild(h); bar.appendChild(btn);
               const bodyEl = document.createElement('div');
@@ -358,7 +339,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
         }
         "new_tab" => {
             // Adres verilmezse pencere kendi başlangıç sayfasını açar; o sayfa yerel olduğu için adres denetiminden geçmez.
-            let url = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|u| !is_home_page(u)).unwrap_or("").to_string();
+            let url = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|u| !crate::window::is_home_url(u)).unwrap_or("").to_string();
             if !url.is_empty()
                 && let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&url, false).await
             {

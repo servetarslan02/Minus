@@ -19,7 +19,7 @@ function CompactionDivider({ block }) {
     >
       {line}
       <Layers className={`w-3 h-3 shrink-0 ${block.pending ? "animate-pulse text-[var(--accent-text)]" : ""}`} />
-      <span>{block.pending ? "Bağlam özetleniyor…" : `Buradan öncesi model için özetlendi${sizes}`}</span>
+      <span>{block.pending ? "Context özetleniyor…" : `Buradan öncesi model için özetlendi${sizes}`}</span>
       {line}
     </div>
   );

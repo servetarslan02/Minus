@@ -44,7 +44,7 @@ const DOWN = "Model yeniden açılamadı, şu an kapalı.";
 
 /**
  * Güncellemenin ekranda anlatılan hâli: `offer`, `waiting` (süren yanıt beklenir), `refused`, `running`, `done`,
- * `stopped`, `failed`, `none`. Çalışan modele ve sohbete ne olacağı her hâlde `model` satırında yazar.
+ * `stopped`, `failed`, `none`. Güncelleme başlayınca modele ve sohbete ne olduğu `model` satırında yazar.
  */
 export function updateView({ info, job, waiting, lost }, { modelUp = false, cloud = false } = {}) {
   if (job?.active && lost) return { id: "running", mark: "wait", title: "Güncellemenin durumu bilinmiyor", text: "Minus'un sunucusuna ulaşılamıyor. Bağlantı gelince gidişat yeniden görünür.", step: "Yeniden deneniyor", percent: null };
@@ -78,6 +78,5 @@ export function updateView({ info, job, waiting, lost }, { modelUp = false, clou
     text: `${total > 0 ? `${formatBytes(total)} indirilecek. ` : ""}İndirirken durdurabilirsin, inen kısım saklanır.`,
     action: "Güncelle",
     canLater: true,
-    model: modelUp ? { state: "on", text: "Çalışan model güncelleme boyunca kapanır, bitince kendiliğinden açılır. Sohbetlerin durur." } : { state: "off", text: "Şu an çalışan model yok, hemen güncellenebilir." },
   };
 }

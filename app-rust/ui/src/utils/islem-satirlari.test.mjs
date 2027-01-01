@@ -68,7 +68,7 @@ test("yazılan kod önceki ve yeni hâliyle sıralanır, henüz gelmeyen kısım
 test("aynı oturumda işlem satırı, dosya kutusu, genel bakış ve değişiklikler paneli aynı sayıyı verir", async () => {
   const { collectFileChanges } = await import("./fileChanges.js");
   const { default: OverviewPanel } = await import("../components/chat/OverviewPanel.jsx");
-  globalThis.window ??= { innerWidth: 1440 };
+  globalThis.window ??= { innerWidth: 1440, addEventListener() {}, removeEventListener() {} };
   const { default: ReviewPanel } = await import("../components/ReviewPanel.jsx");
   const file = (name, path, fileChanges, extra = {}) => ({ type: "tool", id: `${path}${fileChanges.length}${JSON.stringify(fileChanges)}`, name, args: JSON.stringify({ path }), done: true, result: "", fileChanges, startedAt: 1, ...extra });
   const change = (path, kind, added, removed, snapshot = null) => ({ path: `C:\\p\\${path}`, kind, added, removed, snapshot });

@@ -19,8 +19,8 @@ export default function StartCharacterChat({ character, toast }) {
     }
   };
   return (
-    <Button size="xs" variant="accentSoft" disabled={busy} onClick={start} title={`${character.name} ile yeni sohbet aç`}>
-      <MessageCircle className="w-3.5 h-3.5" /> Sohbet Aç
+    <Button size="sm" variant="accentSoft" disabled={busy} onClick={start} title={`${character.name} ile yeni sohbet aç`}>
+      <MessageCircle className="w-4 h-4" /> Sohbet aç
     </Button>
   );
 }

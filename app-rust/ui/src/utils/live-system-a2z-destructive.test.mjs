@@ -326,10 +326,8 @@ test("A2Z-E: Shell, güvenlik duvarı (403 engeli) ve Hook doğrulayıcıları",
 });
 
 test("A2Z-F: Evrensel araçlar, önbellek, MCP JSON-RPC, Notlar/Loglar traversal koruması ve Kuyruk", async () => {
-  const [tools, schemaEmpty, schemaMissing, cacheStats, skills, mcps, mcpPool, mem, memStart, notes, todos, logs] = await Promise.all([
+  const [tools, cacheStats, skills, mcps, mcpPool, mem, memStart, notes, todos, logs] = await Promise.all([
     fetch(`${BASE_URL}/api/tools`),
-    fetch(`${BASE_URL}/api/tools/schema`),
-    fetch(`${BASE_URL}/api/tools/schema?arac=olmayan.arac`),
     fetch(`${BASE_URL}/api/tools/cache/stats`),
     fetch(`${BASE_URL}/api/skills`),
     fetch(`${BASE_URL}/api/mcps`),
@@ -340,8 +338,6 @@ test("A2Z-F: Evrensel araçlar, önbellek, MCP JSON-RPC, Notlar/Loglar traversal
     fetch(`${BASE_URL}/api/todos`),
     fetch(`${BASE_URL}/api/logs`),
   ]);
-  assert.equal(schemaEmpty.status, 400);
-  assert.equal(schemaMissing.status, 404);
   for (const r of [tools, cacheStats, skills, mcps, mcpPool, mem, memStart, notes, todos, logs]) {
     assert.equal(r.status, 200);
   }

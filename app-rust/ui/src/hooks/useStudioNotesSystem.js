@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { api } from "../api.js";
 import { freeName } from "../utils/chatHelpers.js";
+import { isTodoDone } from "../utils/todos.js";
 
 export function useStudioNotesSystem({ setBusy, toast }) {
   const noteReqRef = useRef(0);
@@ -16,9 +17,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
   const [newTodoText, setNewTodoText] = useState("");
 
   // SYSTEM / LOGS / HOOKS
-  const [psCmd, setPsCmd] = useState(
-    "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 Name, @{N='MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}"
-  );
+  const [psCmd, setPsCmd] = useState("");
   const [psOut, setPsOut] = useState("");
   const [logs, setLogs] = useState([]);
   const [logName, setLogName] = useState("");
@@ -68,14 +67,16 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     if (!noteName.trim()) return toast("Not adı gerekli.", "err");
     setBusy("saveNote", true);
     try {
-      await api("/api/notes", {
+      // Sunucu adın sonuna uzantıyı ekler; listedeki not kaydedilenle aynı adı taşımalı.
+      const { name } = await api("/api/notes", {
         method: "POST",
         body: JSON.stringify({ name: noteName, content: noteContent }),
       });
-      setSavedNote({ name: noteName, content: noteContent });
-      toast(`'${noteName}' kaydedildi.`);
+      setNoteName(name);
+      setSavedNote({ name, content: noteContent });
+      toast(`'${name.replace(/\.(md|txt)$/i, "")}' kaydedildi.`);
       await loadNotes();
-      const d = await api(`/api/notes/${encodeURIComponent(noteName)}`);
+      const d = await api(`/api/notes/${encodeURIComponent(name)}`);
       setNoteVersions(d.versions || []);
     } catch (e) {
       toast(e.message, "err");
@@ -141,20 +142,31 @@ export function useStudioNotesSystem({ setBusy, toast }) {
   const toggleTodo = async (item) => {
     const id = item?.id;
     if (!id) return;
-    const st = String(item.durum ?? item.status ?? "").trim().toLowerCase();
-    const isDone =
-      st === "bitti" ||
-      st === "tamamlandi" ||
-      st === "tamamlandı" ||
-      st === "completed" ||
-      st === "done" ||
-      Boolean(item.done);
-    const nextStatus = isDone ? "bekliyor" : "bitti";
+    const nextStatus = isTodoDone(item) ? "bekliyor" : "bitti";
     try {
       await api("/api/todos/update", {
         method: "POST",
         body: JSON.stringify({ id: String(id), durum: nextStatus }),
       });
+      await loadTodos();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const deleteTodo = async (item) => {
+    try {
+      await api("/api/todos/delete", { method: "POST", body: JSON.stringify({ id: String(item.id) }) });
+      await loadTodos();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const clearDoneTodos = async () => {
+    try {
+      const r = await api("/api/todos/clear", { method: "POST", body: JSON.stringify({ only_completed: true }) });
+      toast(`${r.removed ?? 0} biten iş temizlendi.`);
       await loadTodos();
     } catch (e) {
       toast(e.message, "err");
@@ -209,43 +221,12 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     }
   };
 
-  const runQuickAction = async (kind) => {
-    setBusy(`qa_${kind}`, true);
-    try {
-      if (kind === "health") {
-        const r = await api("/api/health-report");
-        setPsOut(r.output || JSON.stringify(r, null, 2));
-        toast("Sağlık kontrolü tamamlandı.");
-      } else if (kind === "rotate") {
-        const r = await api("/api/maintenance/rotate-logs", {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-        setPsOut(JSON.stringify(r, null, 2));
-        toast("Büyüyen kayıtlar arşive ayrıldı.");
-        loadLogs();
-      } else if (kind === "clean-images") {
-        const r = await api("/api/sessions/clean-images", {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-        setPsOut(JSON.stringify(r, null, 2));
-        toast("Eski görseller temizlendi.");
-      }
-    } catch (e) {
-      setPsOut(`HATA: ${e.message}`);
-      toast(e.message, "err");
-    } finally {
-      setBusy(`qa_${kind}`, false);
-    }
-  };
-
   return {
     notes, noteName, setNoteName, noteContent, setNoteContent,
     todosData, newTodoText, setNewTodoText,
     psCmd, setPsCmd, psOut, setPsOut,
     logs, logName, logQ, setLogQ, logContent,
-    savedNote, newNote, loadNotes, openNote, noteVersions, openNoteVersion, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
-    loadLogs, openLog, runPs, runQuickAction,
+    savedNote, newNote, loadNotes, openNote, noteVersions, openNoteVersion, saveNote, deleteNote, loadTodos, addTodo, toggleTodo, deleteTodo, clearDoneTodos,
+    loadLogs, openLog, runPs,
   };
 }

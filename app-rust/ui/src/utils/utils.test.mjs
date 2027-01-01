@@ -756,7 +756,7 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
   });
   apply([{ type: "context_compacting", before_tokens: 25000 }]);
   assert.deepEqual(messages[1].blocks.at(-1), { type: "compaction", pending: true });
-  assert.equal(notes.at(-1), "Bağlam özetleniyor…");
+  assert.equal(notes.at(-1), "Context özetleniyor…");
   apply([
     { type: "context_compacted", reason: "auto", source: "llm", before_tokens: 25000, after_tokens: 9000 },
     { type: "agent_choice", content: "yeni yanıt" },
@@ -770,7 +770,7 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
   assert.ok(ring.tokUser === 0 && ring.tokAssistant < 50, "özetlenen mesajlar bağlamda sayılmamalı");
 
   apply([{ type: "context_pruned", before_tokens: 25000, after_tokens: 12000 }]);
-  assert.equal(notes.at(-1), "Eski araç çıktıları bağlamdan kaldırıldı, yanıt sürüyor…");
+  assert.equal(notes.at(-1), "Eski araç çıktıları context'ten kaldırıldı, yanıt sürüyor…");
   assert.equal(messages[1].blocks.filter((b) => b.type === "compaction").length, 1, "budama özet ayracı eklemez");
 
   apply([{ type: "context_compacting" }, { type: "stream_stopped", reason: "user_cancelled" }]);

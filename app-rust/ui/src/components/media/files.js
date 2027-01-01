@@ -136,8 +136,10 @@ export const keepPlace = (key, value) => {
 };
 
 /** Dosyayı sağdaki tarayıcı panelinde tam boy açar. */
-export function openInPanel(path) {
-  const url = `${window.location.origin}/?media_viewer=${encodeURIComponent(path)}`;
+export const openInPanel = (path) => openPage(`${window.location.origin}/?media_viewer=${encodeURIComponent(path)}`);
+
+/** Web sayfasını sağdaki tarayıcı panelinde açar. */
+export function openPage(url) {
   window.dispatchEvent(new CustomEvent("minus:open-browser", { detail: { url } }));
   return post("/api/browser/native/action", { action: "navigate", url });
 }

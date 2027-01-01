@@ -10,12 +10,16 @@ import {
   onUserWheel,
 } from "../utils/scrollLatch.js";
 
+/** Sohbet en alttan izlenir; boş sohbetin karşılama ekranı ise baştan görünür. */
+const followTop = (el) => (el.dataset.home ? 0 : el.scrollHeight);
+
 export function useAppTelemetry({
   sbSearch, setStatus, setSessions, setModelsData,
   setSlots, setLiveMetrics, setSessionCtxById,
   setRunningSessionIds, setCompletedUnreadIds, toast,
   activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
-  scrollRef, chatContentRef,
+  scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
+  svcPopOpen, setSvcPopOpen, svcPopRef,
   slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
   setStudioOpen, setCmdOpen,
   newChat, openSession, messages,
@@ -545,7 +549,7 @@ export function useAppTelemetry({
     if (contentEl && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
         if (atBottomRef.current && latch.atBottom) {
-          el.scrollTop = el.scrollHeight;
+          el.scrollTop = followTop(el);
           latch.lastScrollTop = el.scrollTop;
           setShowScrollDown(false);
         } else {
@@ -574,7 +578,7 @@ export function useAppTelemetry({
     const latch = scrollLatchRef.current;
     if (atBottomRef.current && Date.now() >= latch.upwardLockUntil) {
       latch.atBottom = true;
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = followTop(el);
       latch.lastScrollTop = el.scrollTop;
       setShowScrollDown(false);
     } else {
@@ -603,21 +607,31 @@ export function useAppTelemetry({
       }
       // Açık pencere Esc'i kendisi işler; aynı basış arkasındaki ekranı da kapatmasın.
       if (e.key === "Escape" && !e.defaultPrevented) {
+        setModelPopOpen(false);
+        setSvcPopOpen(false);
         setSlashOpen(false);
         setAtOpen(false);
         setPreviewArtifact(null);
+        setStudioOpen(false);
+        setCmdOpen(false);
         setRenamingId(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
-    setSlashOpen, setAtOpen, setPreviewArtifact, setStudioOpen, setCmdOpen, setRenamingId,
+    setModelPopOpen, setSvcPopOpen, setSlashOpen, setAtOpen, setPreviewArtifact, setStudioOpen, setCmdOpen, setRenamingId,
   ]);
 
   useEffect(() => {
-    if (!slashOpen) return;
+    if (!modelPopOpen && !svcPopOpen && !slashOpen) return;
     const onOutsideClick = (e) => {
+      if (modelPopOpen && modelPopRef.current && !modelPopRef.current.contains(e.target)) {
+        setModelPopOpen(false);
+      }
+      if (svcPopOpen && svcPopRef.current && !svcPopRef.current.contains(e.target)) {
+        setSvcPopOpen(false);
+      }
       if (
         slashOpen &&
         slashPopRef.current &&
@@ -631,7 +645,8 @@ export function useAppTelemetry({
     document.addEventListener("mousedown", onOutsideClick);
     return () => document.removeEventListener("mousedown", onOutsideClick);
   }, [
-    slashOpen, slashPopRef, slashBtnRef, inputRef, setSlashOpen,
+    modelPopOpen, svcPopOpen, slashOpen, modelPopRef, svcPopRef, slashPopRef, slashBtnRef, inputRef,
+    setModelPopOpen, setSvcPopOpen, setSlashOpen,
   ]);
 
   useEffect(() => {

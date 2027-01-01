@@ -237,42 +237,6 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
     }
   };
 
-  const fetchSelectedToolSchema = async () => {
-    const tName = selectedTool?.name || selectedTool?.ad || "";
-    const tNs = selectedTool?.ns || selectedTool?.namespace || "";
-    if (!tName) return;
-    const key = tNs ? `${tNs}.${tName}` : tName;
-    setBusy("toolSchema", true);
-    try {
-      const r = await api(`/api/tools/schema?arac=${encodeURIComponent(key)}`);
-      const schema = r.tool || r;
-      setToolRunOut(JSON.stringify(schema, null, 2));
-      const props = schema?.inputSchema?.properties || schema?.sema?.properties;
-      if (props && typeof props === "object") {
-        const sample = {};
-        Object.keys(props).forEach((k) => {
-          sample[k] =
-            props[k]?.default ??
-            (props[k]?.type === "number" || props[k]?.type === "integer"
-              ? 0
-              : props[k]?.type === "boolean"
-                ? false
-                : props[k]?.type === "array"
-                  ? []
-                  : props[k]?.type === "object"
-                    ? {}
-                    : "");
-        });
-        setToolArgsJson(JSON.stringify(sample, null, 2));
-      }
-      toast(`'${key}' şeması yüklendi.`);
-    } catch (e) {
-      toast(e.message, "err");
-    } finally {
-      setBusy("toolSchema", false);
-    }
-  };
-
   const saveMcp = async () => {
     const name = mcpForm.name.trim();
     if (!name) return toast("MCP adı gerekli.", "err");
@@ -393,7 +357,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
     loadModels, selectModel, restartFor,
     setRestartFor,
     saveModelConfig, engineAction,
-    loadConfig, saveConfig, loadTools, runTool, fetchSelectedToolSchema,
+    loadConfig, saveConfig, loadTools, runTool,
     saveMcp, toggleMcpEnabled, confirmAction, deleteMcp, bulkDeleteMcps,
   };
 }

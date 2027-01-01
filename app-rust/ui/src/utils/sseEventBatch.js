@@ -97,7 +97,7 @@ export function createApplyEventBatch({
       } else if (t === "engine_restarting") {
         nextTokenMeta = "Model motoru yeniden başlatılıyor…";
       } else if (t === "context_compacting") {
-        nextTokenMeta = "Bağlam özetleniyor…";
+        nextTokenMeta = "Context özetleniyor…";
       } else if (t === "mcp_init_started") {
         nextTokenMeta = "Araçlar yükleniyor…";
       } else if (t === "stream_stopped") {
@@ -149,11 +149,11 @@ export function createApplyEventBatch({
       } else if (t === "context_compacted") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
-        nextTokenMeta = "Bağlam özetlendi, yanıt sürüyor…";
+        nextTokenMeta = "Context özetlendi, yanıt sürüyor…";
       } else if (t === "context_pruned") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
-        nextTokenMeta = "Eski araç çıktıları bağlamdan kaldırıldı, yanıt sürüyor…";
+        nextTokenMeta = "Eski araç çıktıları context'ten kaldırıldı, yanıt sürüyor…";
       }
     }
     if (sawBrowserEvent) {

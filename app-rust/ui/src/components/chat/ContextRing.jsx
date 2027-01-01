@@ -1,14 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Minimize2 } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
 import { fmtCtx } from "../../api.js";
 import { computeContextRingState } from "../../utils/contextMath.js";
-import Pop from "../Popover.jsx";
-import { Button } from "../ui.jsx";
-
-const tr = (n) => Number(n || 0).toLocaleString("tr-TR");
-const share = (part, whole) => (whole > 0 ? (part / whole) * 100 : 0);
-
-/** Sohbetin modelin belleğinde tuttuğu yer: düğmede yüzde, açılınca neyin ne kadar tuttuğu. */
+import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 export default function ContextRing({
   sessionId,
   streaming,
@@ -22,10 +16,32 @@ export default function ContextRing({
   compacting = false,
   canCompact = false,
 }) {
-  const [told, setTold] = useState(null);
+  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [compactFeedback, setCompactFeedback] = useState(null);
+  const wrapRef = useRef(null);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
-  useEffect(() => setTold(null), [sessionId]);
+
+  useEffect(() => {
+    setCompactFeedback(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!pinned) return;
+    const onDocClick = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setPinned(false);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setPinned(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [pinned]);
 
   const state = computeContextRingState({
     streaming,
@@ -57,66 +73,185 @@ export default function ContextRing({
     isWarn,
     compacted = false,
   } = state;
-  const parts = isStrataExact
+  const statusColor = isDanger ? "var(--danger-text)" : isWarn ? "var(--warning-text)" : "var(--text-secondary)";
+
+  const categories = isStrataExact
     ? [
-        ["Hazır duran", strataCached, "var(--ctx-1)"],
-        ["Yeni okunan", strataReading, "var(--ctx-2)"],
-        ["Yanıt", strataAnswer, "var(--ctx-3)"],
+        { id: "cached", label: "Cache", tokens: strataCached, color: "var(--ctx-1)" },
+        { id: "reading", label: "Yeni okunan", tokens: strataReading, color: "var(--ctx-2)" },
+        { id: "answer", label: "Yanıt", tokens: strataAnswer, color: "var(--ctx-3)" },
       ]
     : [
-        [compacted ? "Özet, kurallar ve araçlar" : "Kurallar ve araçlar", tokSystem, "var(--ctx-4)"],
-        ["Mesajların", tokUser, "var(--ctx-2)"],
-        ["Yanıtlar", tokAssistant, "var(--ctx-1)"],
-        ["Düşünme", tokThink, "var(--ctx-3)"],
-        ["Araç çıktıları", tokTool, "var(--ctx-5)"],
+        { id: "sys", label: compacted ? "Sistem ve özet" : "Sistem ve araçlar", tokens: tokSystem, color: "var(--ctx-4)" },
+        { id: "user", label: "Mesajların", tokens: tokUser, color: "var(--ctx-2)" },
+        { id: "asst", label: "Yanıtlar", tokens: tokAssistant, color: "var(--ctx-1)" },
+        { id: "think", label: "Düşünme", tokens: tokThink, color: "var(--ctx-3)" },
+        { id: "tool", label: "Araç çıktıları", tokens: tokTool, color: "var(--ctx-5)" },
       ];
-  const bar = parts.filter(([, n]) => n > 0).map(([name, n, color]) => <i key={name} style={{ width: `${Math.max(1.5, share(n, activeLimit))}%`, background: color }} />);
-  const level = isDanger ? "full" : isWarn ? "high" : undefined;
-
-  const compact = async () => {
-    const clicked = sessionId;
-    const before = totalUsed;
-    setTold(null);
-    const res = await onCompact();
-    if (sessionIdRef.current !== clicked || !res) return;
-    if (!res.ok) setTold({ tone: "danger", text: res.error || "Sohbet özetlenemedi." });
-    else if (res.compacted) setTold({ text: `${res.removed_items} mesaj özetlendi, ${fmtCtx(before)} yerine ${fmtCtx(Number(res.new_context_len || 0))} yer tutuyor.` });
-    else setTold({ text: res.reason || "Özetlenecek kadar eski mesaj yok." });
-  };
+  const activeCats = categories.filter((c) => c.tokens > 0);
+  const showCard = hovered || pinned;
 
   return (
-    <Pop
-      label="Sohbet belleği"
-      side="top"
-      className="pop-context"
-      trigger={
-        <button type="button" className="dock-btn" title={`Sohbet belleği: ${tr(totalUsed)} / ${fmtCtx(activeLimit)}`} aria-label={`Sohbet belleği %${pct} dolu`}>
-          <span className="ctx-bar hidden @lg:flex" aria-hidden="true">{bar}</span>
-          <span className="tabular" data-level={level}>%{pct}</span>
-        </button>
-      }
+    <div
+      ref={wrapRef}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      className="@2xl:relative shrink-0 select-none"
     >
-      <div className="ctx-head">
-        <h3 className="pop-title">Sohbet belleği</h3>
-        <strong className="tabular" data-level={level}>%{pct}</strong>
-      </div>
-      <span className="ctx-bar" aria-hidden="true">{bar}</span>
-      <dl className="ctx-list">
-        {[...parts, ["Boş", remaining, ""]].map(([name, n, color]) => (
-          <div key={name} data-empty={n <= 0 || undefined}>
-            <dt><i style={{ background: color || "var(--border-strong)" }} aria-hidden="true" />{name}</dt>
-            <dd>{fmtCtx(Math.max(0, n)) || "0"}</dd>
-            <dd>%{share(Math.max(0, n), activeLimit).toFixed(1).replace(".", ",")}</dd>
-          </div>
-        ))}
-      </dl>
-      {told && <p role="status" className="pop-note" data-tone={told.tone}>{told.text}</p>}
-      {onCompact && (
-        <Button variant={pct >= 75 ? "primary" : "secondary"} className="w-full" disabled={streaming || compacting || !canCompact} title="Eski mesajlar modele özet olarak gider, sohbetten silinmez" onClick={compact}>
-          <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
-          {compacting ? "Özetleniyor" : "Eski mesajları özetle"}
-        </Button>
-      )}
-    </Pop>
+      <button type="button" onClick={() => setPinned((p) => !p)} aria-expanded={showCard} className="composer-pill" aria-label={`Context %${pct} dolu`}>
+        <span className="ctx-bar hidden @lg:flex w-11" aria-hidden="true">
+          <span style={{ width: `${Math.max(3, Math.min(100, pct))}%`, background: isDanger ? "var(--danger)" : isWarn ? "var(--warning)" : "var(--live)" }} />
+        </span>
+        <span className="tabular" style={{ color: statusColor }}>%{pct}</span>
+      </button>
+
+      <AnimatePresence>
+        {showCard && (
+          <motion.div
+            key="ctx-popover"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 4 }}
+            transition={SPRING_SNAPPY}
+            className="ctx-pop"
+          >
+           <div className="glass-panel ctx-card">
+            <div className="ctx-head">
+              <h3>Context</h3>
+              <strong style={isDanger || isWarn ? { color: statusColor } : undefined}>%{pct}</strong>
+              <p>{fmtCtx(totalUsed)} / {fmtCtx(activeLimit)} token</p>
+            </div>
+            <div className="ctx-bar" aria-hidden="true">
+              {activeCats.map((c) => <span key={c.id} style={{ width: `${Math.max(1.5, (c.tokens / activeLimit) * 100)}%`, background: c.color }} />)}
+            </div>
+            <dl className="ctx-rows">
+              {[...categories, { id: "free", label: "Boş", tokens: remaining, color: "var(--border-strong)" }].map((c) => (
+                <div key={c.id} data-empty={c.tokens <= 0 || undefined}>
+                  <dt><i style={{ background: c.color }} aria-hidden="true" />{c.label}</dt>
+                  <dd>{c.tokens > 0 ? fmtCtx(c.tokens) : "0"}</dd>
+                  <dd>%{Math.max(0, (c.tokens / activeLimit) * 100).toLocaleString("tr-TR", { maximumFractionDigits: 1 })}</dd>
+                </div>
+              ))}
+            </dl>
+
+            {compactFeedback && (
+              <div
+                role="status"
+                className={`rounded-[10px] px-3 py-2 text-[12.5px] leading-snug ${compactFeedback.tone === "ok" ? "bg-[var(--success-soft)] text-[var(--success-text)]" : compactFeedback.tone === "err" ? "bg-[var(--danger-soft)] text-[var(--danger-text)]" : "bg-[var(--bg-hover)] text-[var(--text-secondary)]"}`}
+              >
+                {compactFeedback.text}
+              </div>
+            )}
+
+            {onCompact && (
+              <button
+                type="button"
+                disabled={streaming || compacting || !canCompact}
+                onClick={async () => {
+                  setPinned(true);
+                  const clickedSid = sessionId;
+                  const beforeTok = totalUsed;
+                  setCompactFeedback(null);
+                  const res = await onCompact();
+                  if (sessionIdRef.current !== clickedSid) return;
+                  if (res?.ok && res.compacted) {
+                    const afterTok = Number(res.new_context_len || 0);
+                    setCompactFeedback({
+                      tone: "ok",
+                      text: `${res.removed_items} mesaj özetlendi, ${fmtCtx(beforeTok)} yerine ${fmtCtx(afterTok)} token.`,
+                    });
+                  } else if (res?.ok) {
+                    setCompactFeedback({
+                      tone: "info",
+                      text: res.reason || "Özetlenecek kadar eski mesaj yok.",
+                    });
+                  } else if (res) {
+                    setCompactFeedback({
+                      tone: "err",
+                      text: res.error || "Sohbet özetlenemedi.",
+                    });
+                  }
+                }}
+                data-primary={pct >= 75 || undefined}
+                className="ctx-compact"
+                title="Eski mesajlar modele özet olarak gider, sohbetten silinmez"
+              >
+                {compacting ? "Özetleniyor" : "Eski mesajları özetle"}
+              </button>
+            )}
+           </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }
+
+export const EFFORT_OPTIONS = [
+  {
+    id: "off",
+    label: "Off",
+    short: "Off",
+    level: 0,
+    fillPct: 0,
+    color: "var(--text-muted)",
+    glow: "none",
+    barBg: "var(--border-strong)",
+    isMax: false,
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    short: "Auto",
+    level: 2,
+    fillPct: 50,
+    color: "var(--accent-text)",
+    glow: "0 0 12px -2px rgba(59, 130, 246, 0.38)",
+    barBg: "linear-gradient(90deg, #3b82f6, #60a5fa)",
+    isMax: false,
+  },
+  {
+    id: "low",
+    label: "Low",
+    short: "Low",
+    level: 1,
+    fillPct: 25,
+    color: "var(--info-text)",
+    glow: "0 0 12px -2px rgba(86, 180, 233, 0.36)",
+    barBg: "linear-gradient(90deg, #56b4e9, #7cc4fa)",
+    isMax: false,
+  },
+  {
+    id: "medium",
+    label: "Medium",
+    short: "Medium",
+    level: 2,
+    fillPct: 50,
+    color: "var(--success-text)",
+    glow: "0 0 13px -2px rgba(52, 211, 153, 0.38)",
+    barBg: "linear-gradient(90deg, #34d399, #56b4e9)",
+    isMax: false,
+  },
+  {
+    id: "high",
+    label: "High",
+    short: "High",
+    level: 3,
+    fillPct: 75,
+    color: "var(--warning-text)",
+    glow: "0 0 14px -2px rgba(240, 180, 76, 0.40)",
+    barBg: "linear-gradient(90deg, #f0b44c, #ee8c58, #e86068)",
+    isMax: false,
+  },
+  {
+    id: "xhigh",
+    label: "X-High",
+    short: "X-High",
+    level: 4,
+    fillPct: 100,
+    color: "var(--ctx-4)",
+    glow: "0 0 18px -2px rgba(155, 138, 251, 0.48)",
+    barBg: "linear-gradient(90deg, #9b8afb, #e879a9, #f0b44c, #56b4e9)",
+    isMax: true,
+  },
+];

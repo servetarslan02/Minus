@@ -216,15 +216,18 @@ pub enum WindowCmd {
     BrowserNewTab(String),
     BrowserSwitchTab(u32),
     BrowserCloseTab(u32),
+    /// Sayfaların yakınlığı, yüzde.
+    BrowserZoom(u32),
     TabNavigated { id: u32, url: String },
+    /// Pencere çerçevesi ve sitelerin renk tercihi Minus'un temasına uyar.
+    SetTheme { light: bool },
     FocusWindow,
 }
 
+/// Sekmenin adı ve yüklenme durumu burada tutulmaz; onların tek yeri `TabSummary` listesidir.
 pub(super) struct NativeTab {
     pub(super) id: u32,
     pub(super) url: String,
-    pub(super) title: String,
-    pub(super) loading: bool,
     pub(super) webview: wry::WebView,
 }
 
@@ -316,17 +319,18 @@ fn native_tabs_snapshot_store() -> &'static Mutex<(u32, Vec<TabSummary>)> {
 
 static NATIVE_BROWSER_VISIBLE: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn short_title_from_url(url: &str) -> String {
-    let low_u = url.trim().to_ascii_lowercase();
+/// Tarayıcının başlangıç sayfası mı. O sayfayı arayüz kendisi çizer; yerel pencere gizli kalır.
+pub fn is_home_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
     let port = crate::server::actual_web_port().unwrap_or(8765);
-    let is_local_home = |prefix: &str| -> bool {
-        low_u
-            .strip_prefix(prefix)
-            .is_some_and(|r| r.is_empty() || r.starts_with('/') || r.starts_with('?') || r.starts_with('#'))
-    };
-    if is_local_home(&format!("http://127.0.0.1:{port}/browser-home"))
-        || is_local_home(&format!("http://localhost:{port}/browser-home"))
-    {
+    ["127.0.0.1", "localhost"].iter().any(|host| {
+        low.strip_prefix(&format!("http://{host}:{port}/browser-home"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    })
+}
+
+pub(super) fn short_title_from_url(url: &str) -> String {
+    if is_home_url(url) {
         return "Yeni Sekme".to_string();
     }
     let trimmed = url.trim();
@@ -372,10 +376,7 @@ pub(super) fn is_main_minus_ui_url(url: &str) -> bool {
     };
     let prefix_ip = format!("http://127.0.0.1:{port}");
     let prefix_lh = format!("http://localhost:{port}");
-    let home_ip = format!("{prefix_ip}/browser-home");
-    let home_lh = format!("{prefix_lh}/browser-home");
-    let is_home = matches_origin(&home_ip) || matches_origin(&home_lh);
-    !is_home && (matches_origin(&prefix_ip) || matches_origin(&prefix_lh))
+    !is_home_url(url) && (matches_origin(&prefix_ip) || matches_origin(&prefix_lh))
 }
 
 pub(super) fn set_native_browser_url(url: &str) {
@@ -398,8 +399,10 @@ pub(super) fn update_tab_url_in_snapshot(tab_id: u32, url: &str) {
         let active_id = g.0;
         is_active = active_id == tab_id;
         if let Some(t) = g.1.iter_mut().find(|x| x.id == tab_id) {
+            if t.url != trimmed {
+                t.title = short_title_from_url(trimmed);
+            }
             t.url = trimmed.to_string();
-            t.title = short_title_from_url(trimmed);
         }
     }
     if is_active {
@@ -414,22 +417,39 @@ pub(super) fn set_tab_loading_in_snapshot(tab_id: u32, loading: bool) {
         }
 }
 
-pub(super) fn sync_tabs_snapshot(active_id: u32, tabs: &[NativeTab]) {
-    let list: Vec<TabSummary> = tabs
+/// Sayfanın kendi adını sekmeye yazar. Ad boşsa ya da başlangıç sayfasıysa adresten türeyen ad kalır.
+pub(super) fn set_tab_title_in_snapshot(tab_id: u32, title: &str) {
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    if title.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = native_tabs_snapshot_store().lock()
+        && let Some(t) = g.1.iter_mut().find(|x| x.id == tab_id)
+        && !is_home_url(&t.url)
+    {
+        t.title = title;
+    }
+}
+
+/// Aynı sayfada kalan sekmenin adını ve yüklenme durumunu korur, adresi değişeni yeniden kurar.
+fn summarize(previous: &[TabSummary], id: u32, url: &str) -> TabSummary {
+    previous
         .iter()
-        .map(|t| TabSummary {
-            id: t.id,
-            url: t.url.clone(),
-            title: t.title.clone(),
-            loading: t.loading,
+        .find(|t| t.id == id && t.url == url)
+        .cloned()
+        .unwrap_or_else(|| TabSummary {
+            id,
+            url: url.to_string(),
+            title: short_title_from_url(url),
+            loading: !is_home_url(url),
         })
-        .collect();
-    let active_url = tabs
-        .iter()
-        .find(|t| t.id == active_id)
-        .map(|t| t.url.clone());
-    save_tabs_to_disk(active_id, &list);
+}
+
+pub(super) fn sync_tabs_snapshot(active_id: u32, tabs: &[NativeTab]) {
+    let active_url = tabs.iter().find(|t| t.id == active_id).map(|t| t.url.clone());
     if let Ok(mut g) = native_tabs_snapshot_store().lock() {
+        let list: Vec<TabSummary> = tabs.iter().map(|t| summarize(&g.1, t.id, &t.url)).collect();
+        save_tabs_to_disk(active_id, &list);
         *g = (active_id, list);
     }
     if let Some(u) = active_url {
@@ -505,10 +525,22 @@ mod tests {
     }
 
     #[test]
+    fn summarize_keeps_title_and_loading_only_while_the_page_is_the_same() {
+        let old = [TabSummary { id: 3, url: "https://a.test/".into(), title: "A sitesi".into(), loading: false }];
+        let same = summarize(&old, 3, "https://a.test/");
+        assert_eq!((same.title.as_str(), same.loading), ("A sitesi", false));
+        let moved = summarize(&old, 3, "https://b.test/");
+        assert_eq!((moved.title.as_str(), moved.loading), ("b.test", true));
+        assert!(!summarize(&old, 4, DEFAULT_HOME_URL).loading);
+    }
+
+    #[test]
     fn short_title_from_url_decodes_utf8_turkish_query() {
         let u = format!("{}{}", "https://duckduckgo", ".com/?q=t%C3%BCrk%C3%A7e+%C3%B6rnek&ia=web");
         assert_eq!(short_title_from_url(&u), "Ara: türkçe örnek");
         assert_eq!(short_title_from_url(DEFAULT_HOME_URL), "Yeni Sekme");
+        assert!(is_home_url(DEFAULT_HOME_URL) && is_home_url("http://localhost:8765/browser-home?x=1"));
+        assert!(!is_home_url("http://127.0.0.1:8765/browser-homes") && !is_home_url("https://example.com/browser-home"));
         let host_url = format!("{}{}", "https://www.", "ornek.local/rehber");
         assert_eq!(short_title_from_url(&host_url), "ornek.local/rehber");
         assert_eq!(short_title_from_url(""), "Yeni Sekme");

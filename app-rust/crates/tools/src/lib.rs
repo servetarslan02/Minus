@@ -25,8 +25,8 @@ pub use builtin_dispatch::{
 };
 pub use cache_store::tool_cache;
 use minus_core::{safe_open_under, safe_resolve_under};
-use minus_memory::{normalize_tr_lower, open_sqlite_ro};
-use serde_json::{json, Value};
+use minus_memory::normalize_tr_lower;
+use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
@@ -151,69 +151,6 @@ pub fn expand_query_terms(root: &Path, query: &str) -> Vec<String> {
     terms
 }
 
-pub fn search_tools(arac_index_db: &Path, ns_filter: &str, search: &str) -> Value {
-    search_tools_with_root(arac_index_db, None, ns_filter, search)
-}
-
-pub fn search_tools_with_root(
-    arac_index_db: &Path,
-    synonym_root: Option<&Path>,
-    ns_filter: &str,
-    search: &str,
-) -> Value {
-    let mut tools = Vec::new();
-    let mut namespaces = Vec::new();
-    let terms = match synonym_root {
-        Some(r) => expand_query_terms(r, search),
-        None if !search.trim().is_empty() => vec![normalize_tr_lower(search.trim())],
-        None => Vec::new(),
-    };
-    if arac_index_db.exists()
-        && let Ok(conn) = open_sqlite_ro(arac_index_db) {
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT ns, COUNT(*) FROM araclar GROUP BY ns ORDER BY ns")
-                && let Ok(rows) = stmt.query_map([], |r| {
-                    Ok(json!({ "ns": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? }))
-                }) {
-                    for row in rows.flatten() {
-                        namespaces.push(row);
-                    }
-                }
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT ns, ad, baslik, aciklama, kategori FROM araclar ORDER BY ns, ad",
-            )
-                && let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    ))
-                }) {
-                    for (ns, ad, baslik, aciklama, kategori) in rows.flatten() {
-                        if !ns_filter.is_empty() && ns != ns_filter {
-                            continue;
-                        }
-                        if !terms.is_empty() {
-                            let hay = normalize_tr_lower(&format!("{ns} {ad} {baslik} {aciklama}"));
-                            if !terms.iter().any(|t| hay.contains(t)) {
-                                continue;
-                            }
-                        }
-                        tools.push(json!({
-                            "ns": ns,
-                            "ad": ad,
-                            "baslik": baslik,
-                            "aciklama": aciklama,
-                            "kategori": kategori
-                        }));
-                    }
-                }
-        }
-    json!({ "tools": tools, "namespaces": namespaces, "token_logs": [], "secim_logs": [] })
-}
-
 pub fn read_text_file_safe(root: &Path, rel: &str) -> Result<String, String> {
     const MAX_SAFE_READ_BYTES: u64 = 16 * 1024 * 1024;
     let file = safe_open_under(root, rel).map_err(|e| e.to_string())?;
@@ -275,88 +212,12 @@ pub mod bridge {
         let union = ta.union(&tb).count() as f64;
         inter / union
     }
-
-    /// `kopru.py` (`takma_esler`): yalnızca tek kelimeli takma adlarda tam eşitlik veya ön-ek.
-    pub fn alias_matches(word: &str, aliases: &[&str]) -> bool {
-        let w = minus_memory::normalize_tr_lower(word.trim());
-        if w.is_empty() || w.contains(' ') {
-            return false;
-        }
-        for a in aliases {
-            let al = minus_memory::normalize_tr_lower(a.trim());
-            if al.is_empty() || al.contains(' ') {
-                continue;
-            }
-            if al == w || al.starts_with(&w) || w.starts_with(&al) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// `arac_yukle` karşılığı: `arac-index.db` içinden tek bir aracın tam metadata kaydını getirir.
-    /// Hem `ns.ad` hem de yalın `ad` biçimini destekler.
-    pub fn get_tool_schema(arac_index_db: &std::path::Path, ns_and_name: &str) -> Option<serde_json::Value> {
-        let key = ns_and_name.trim();
-        if key.is_empty() || !arac_index_db.exists() {
-            return None;
-        }
-        let conn = minus_memory::open_sqlite_ro(arac_index_db).ok()?;
-        let row_mapper = |r: &rusqlite::Row<'_>| {
-            let sema_raw = r.get::<_, Option<String>>(5)?.unwrap_or_default();
-            let sema_val = if !sema_raw.trim().is_empty() {
-                serde_json::from_str::<serde_json::Value>(&sema_raw).ok()
-            } else {
-                None
-            };
-            let mut obj = serde_json::json!({
-                "ns": r.get::<_, String>(0)?,
-                "ad": r.get::<_, String>(1)?,
-                "baslik": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                "aciklama": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                "kategori": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            });
-            if let Some(sv) = sema_val {
-                obj["inputSchema"] = sv.clone();
-                obj["sema"] = sv;
-            }
-            Ok(obj)
-        };
-        if let Some((ns, ad)) = key.split_once('.') {
-            conn.query_row(
-                "SELECT ns, ad, baslik, aciklama, kategori, semajson FROM araclar WHERE ns = ?1 AND ad = ?2 LIMIT 1",
-                [ns, ad],
-                row_mapper,
-            )
-            .or_else(|_| {
-                conn.query_row(
-                    "SELECT ns, ad, baslik, aciklama, kategori, NULL FROM araclar WHERE ns = ?1 AND ad = ?2 LIMIT 1",
-                    [ns, ad],
-                    row_mapper,
-                )
-            })
-            .ok()
-        } else {
-            conn.query_row(
-                "SELECT ns, ad, baslik, aciklama, kategori, semajson FROM araclar WHERE ad = ?1 LIMIT 1",
-                [key],
-                row_mapper,
-            )
-            .or_else(|_| {
-                conn.query_row(
-                    "SELECT ns, ad, baslik, aciklama, kategori, NULL FROM araclar WHERE ad = ?1 LIMIT 1",
-                    [key],
-                    row_mapper,
-                )
-            })
-            .ok()
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn guard_blocks_llama_kill_and_port_18081() {
@@ -427,8 +288,6 @@ mod tests {
     fn bridge_semantic_and_alias_rules() {
         let sim = bridge::semantic_token_similarity("ekran goruntusu al", "ekran goruntusu cek");
         assert!(sim >= bridge::SEMANTIC_CACHE_THRESHOLD);
-        assert!(bridge::alias_matches("browser", &["tarayici", "browser_click"]));
-        assert!(!bridge::alias_matches("browser", &["browser kapat"]));
     }
 
     #[test]
@@ -598,43 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn p2_07_tool_index_never_leaks_across_namespaces() {
-        let tmp = std::env::temp_dir().join(format!("minus_p2_07_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let idx = tmp.join("arac-index.db");
-        let conn = rusqlite::Connection::open(&idx).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE araclar (
-                ns TEXT NOT NULL,
-                ad TEXT NOT NULL,
-                baslik TEXT,
-                aciklama TEXT,
-                kategori TEXT,
-                semajson TEXT
-            );
-            INSERT INTO araclar VALUES ('memory', 'memory_search', 'Hafiza Ara', 'Hafizada ara', 'memory', '{\"type\":\"object\"}');
-            INSERT INTO araclar VALUES ('core', 'read_file', 'Dosya Oku', 'Dosya oku', 'core', '{\"type\":\"object\"}');
-            INSERT INTO araclar VALUES ('notes', 'note_read', 'Not Oku', 'Not oku', 'notes', '{\"type\":\"object\"}');
-            INSERT INTO araclar VALUES ('docs', 'doc_read', 'Dokuman Oku', 'Dokuman oku', 'docs', '{\"type\":\"object\"}');",
-        )
-        .unwrap();
-        drop(conn);
-        let listed = search_tools(&idx, "memory", "");
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(listed["tools"][0]["ad"], json!("memory_search"));
-        assert_eq!(search_tools(&idx, "docs", "")["tools"][0]["ad"], json!("doc_read"));
-        let schema = |name: &str| bridge::get_tool_schema(&idx, name);
-        assert_eq!(schema("memory.memory_search").unwrap()["ns"], json!("memory"));
-        assert_eq!(schema("core.read_file").unwrap()["ad"], json!("read_file"));
-        // Yıkıcı: yanlış ad alanı altında başka ad alanındaki aracı sızdırmamalı
-        assert!(schema("notes.memory_search").is_none());
-        assert!(schema("   ").is_none());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
     fn p2_08_web_search_zero_limit_html_tags_double_decode_empty_href_and_snippet_bleed() {
         // 1. max_results == 0 -> 0 sonuç dönmeli (eskiden 1 dönüyordu)
         let basic_html = r#"<a class="result__a" href="https://example.com">Baslik</a><a class="result__snippet">Ozet</a>"#;
@@ -706,14 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn p2_09_turkish_i_normalization_across_alias_skills_and_todos() {
-        // 1. bridge::alias_matches Türkçe İ/I/ı uyumu
-        assert!(bridge::alias_matches("İSTANBUL", &["istanbul"]));
-        assert!(bridge::alias_matches("İSTANBUL", &["ıstanbul"]));
-        assert!(bridge::alias_matches("IŞIK", &["ışık"]));
-        assert!(bridge::alias_matches("IŞIK", &["işik"]));
-        assert!(bridge::alias_matches("BİR", &["birim"]));
-
+    fn p2_09_turkish_i_normalization_across_skills_and_todos() {
         // 2. search_skills Türkçe İ/I/ı uyumu
         let tmp = std::env::temp_dir().join(format!("minus_p2_09_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

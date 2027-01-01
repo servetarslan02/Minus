@@ -7,70 +7,69 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const readComp = (rel) => fs.readFileSync(path.resolve(__dirname, "../components", rel), "utf8");
 
-test("P2-31.1 NotesTab protects unsaved edits on new note and note switch", () => {
-  const src = readComp("studio/NotesTab.jsx");
-  assert.match(src, /const isDirty = Boolean\(/, "isDirty flag must exist");
-  assert.match(src, /noteName\?\.trim\(\)\s*\|\|\s*noteContent\?\.trim\(\)/, "isDirty must detect unsaved content even without filename");
-  assert.match(src, /(?:window\.confirm\(|confirmAction\([\s\S]*?)"Kaydedilmemiş değişiklikler kaybolacak\. Yeni not açılsın mı\?"/, "New note must confirm when dirty");
-  assert.match(src, /(?:window\.confirm\(|confirmAction\([\s\S]*?)"Kaydedilmemiş değişiklikler kaybolacak\. Başka nota geçilsin mi\?"/, "Note switch must confirm when dirty");
-  assert.match(src, /isDirty \? "Kaydet \*" : "Kaydet"/, "Save button must visually indicate dirty state");
+const CONFIRM = /(?:window\.confirm|confirmAction)\(/;
+/** Adı verilen işlevin gövdesi: bir sonraki aynı girintili const'a kadar. */
+const body = (src, name) => {
+  const at = src.indexOf(`const ${name} = `);
+  assert.ok(at >= 0, `${name} bulunamadı`);
+  const next = src.indexOf("\n  const ", at + 1);
+  return src.slice(at, next < 0 ? undefined : next);
+};
+
+test("P2-31.1 NotesPage protects unsaved edits on new note and note switch", () => {
+  const src = readComp("studio/NotesPage.jsx");
+  assert.match(src, /const isDirty = Boolean\(\(noteName\?\.trim\(\) \|\| noteContent\?\.trim\(\)\)/, "isDirty must detect unsaved content even without filename");
+  assert.match(body(src, "mayLeave"), CONFIRM);
+  assert.ok((src.match(/await mayLeave\(/g) || []).length >= 2, "new note and note switch must both ask");
+  assert.match(src, /isDirty \? ", kaydedilmedi"/, "dirty state must be visible");
 });
 
-test("P2-31.2 V4AutomationTab confirms deletions and reports loadAll failures via Promise.allSettled", () => {
-  const src = readComp("v4/V4AutomationTab.jsx");
-  assert.match(src, /Promise\.allSettled\(/, "loadAll must use Promise.allSettled");
-  assert.doesNotMatch(src, /\.catch\(\(\)\s*=>\s*\(\{\s*tasks:\s*\[\]\s*\}\)\)/, "loadAll must not silently swallow errors as empty tasks");
-  assert.match(src, /Otomasyon verileri yüklenemedi/, "loadAll must report failure to user");
-  assert.match(src, /const deleteTask[\s\S]*?(?:window\.confirm|confirmAction)\(/, "deleteTask must require confirmation");
+test("P2-31.2 SchedulePage confirms deletions and reports load failures via Promise.allSettled", () => {
+  const src = readComp("studio/SchedulePage.jsx");
+  assert.match(src, /Promise\.allSettled\(/);
+  assert.doesNotMatch(src, /\.catch\(\(\)\s*=>\s*\(\{\s*tasks:\s*\[\]\s*\}\)\)/, "errors must not be swallowed as empty tasks");
+  assert.match(src, /Otomasyon verileri yüklenemedi/);
+  assert.match(body(src, "deleteTask"), CONFIRM);
 });
 
-test("P2-31.3 V4CreativeTab confirms character and template deletions", () => {
-  const src = readComp("v4/V4CreativeTab.jsx");
-  assert.match(src, /const deleteCharacter[\s\S]*?(?:window\.confirm|confirmAction)\(/, "deleteCharacter must require confirmation");
-  assert.match(src, /const deleteTemplate[\s\S]*?(?:window\.confirm|confirmAction)\(/, "deleteTemplate must require confirmation");
+test("P2-31.3 character and template deletions are confirmed", () => {
+  assert.match(body(readComp("../hooks/useStoredList.js"), "remove"), CONFIRM);
+  for (const page of ["CharactersPage", "TemplatesPage"]) {
+    const src = readComp(`studio/${page}.jsx`);
+    assert.match(src, /useStoredList\(/, page);
+    assert.doesNotMatch(src, /method: "DELETE"/, `${page} must delete only through useStoredList`);
+  }
 });
 
-test("P2-31.4 SystemTab confirms undo/cache-clear, reports errors, and includes Strata port 18500", () => {
-  const src = readComp("studio/SystemTab.jsx");
-  assert.match(src, /18500/, "QUICK_CMDS must include Strata port 18500");
-  assert.match(src, /const loadCacheStats[\s\S]*?setHistMsg\(/, "loadCacheStats must report errors");
-  assert.match(src, /const loadFileHist[\s\S]*?setHistMsg\(/, "loadFileHist must report errors");
-  assert.match(src, /const clearToolCache[\s\S]*?(?:window\.confirm|confirmAction)\(/, "clearToolCache must confirm");
-  assert.match(src, /const undoFile[\s\S]*?(?:window\.confirm|confirmAction)\(/, "undoFile must confirm");
+test("P2-31.4 undo and cache clear are confirmed, errors are shown, port list includes 18500", () => {
+  assert.match(readComp("studio/ConsolePage.jsx"), /18500/);
+  const files = readComp("studio/FilesPage.jsx");
+  assert.match(files, /\} catch \(e\) \{/);
+  assert.match(files, CONFIRM);
+  const care = readComp("studio/MaintenancePage.jsx");
+  assert.match(care, /job\.ask && !\(await confirmAction\(job\.ask\)\)/);
+  assert.match(care, /ask: \{[\s\S]{0,400}?\/api\/tools\/cache\/clear/, "cache clear must ask");
 });
 
-test("P2-31.6 V4RagTab aborts long-running ingest/archive requests and uses stable search result keys", () => {
-  const src = readComp("v4/V4RagTab.jsx");
-  assert.match(src, /ingestAbortRef\.current\?\.abort\(\)/, "syncFolder/ingestFile must abort previous/unmounted requests");
-  assert.match(src, /archiveAbortRef\.current\?\.abort\(\)/, "archiveSessions must abort previous/unmounted requests");
-  assert.match(src, /const syncFolder[\s\S]*?signal:\s*ctrl\.signal/, "syncFolder must pass AbortSignal");
-  assert.match(src, /const ingestFile[\s\S]*?signal:\s*ctrl\.signal/, "ingestFile must pass AbortSignal");
-  assert.match(src, /const archiveSessions[\s\S]*?signal:\s*ctrl\.signal/, "archiveSessions must pass AbortSignal");
-  assert.doesNotMatch(src, /hits\.map\(\(h,\s*i\)\s*=>\s*\(\s*<div\s+key=\{i\}/, "RAG search hits must not use bare array index key");
+test("P2-31.6 document ingest and archive requests abort, search hits have stable keys", () => {
+  const src = readComp("studio/DocumentAdd.jsx");
+  for (const ref of ["ingestAbortRef", "archiveAbortRef"]) assert.ok((src.match(new RegExp(`${ref}\\.current\\?\\.abort\\(\\)`, "g")) || []).length >= 2, ref);
+  for (const fn of ["syncFolder", "ingestFile", "archiveSessions"]) assert.match(body(src, fn), /signal:\s*ctrl\.signal/, fn);
+  assert.match(readComp("studio/DocumentsPage.jsx"), /key=\{h\.id \?\?/);
 });
 
-test("P2-31.7 ToolsMcpSubTab surfaces resetPoolItem errors and receives toast prop from ToolsTab/StudioModal", () => {
-  const modalSrc = readComp("StudioModal.jsx");
-  const tabSrc = readComp("studio/ToolsTab.jsx");
-  const subSrc = readComp("studio/ToolsMcpSubTab.jsx");
-  assert.match(modalSrc, /<ToolsTab[\s\S]*?toast=\{toast\}/, "StudioModal must pass toast to ToolsTab");
-  assert.match(tabSrc, /<ToolsMcpSubTab[\s\S]*?toast=\{toast\}/, "ToolsTab must pass toast to ToolsMcpSubTab");
-  assert.match(subSrc, /const resetPoolItem[\s\S]*?toast\?\.\(`MCP havuzu sıfırlanamadı/, "resetPoolItem must notify user on error");
+test("P2-31.7 McpPage surfaces pool reset errors", () => {
+  assert.match(readComp("StudioModal.jsx"), /place, go, tick, toast,/, "pages must receive toast");
+  assert.match(body(readComp("studio/McpPage.jsx"), "resetPoolItem"), /catch[\s\S]*toast\?\.\(/);
 });
 
-test("P2-31.8 MemoryTab confirms deleteEdge and reports loadAutoExtractCfg errors", () => {
-  const src = readComp("studio/MemoryTab.jsx");
-  assert.match(src, /const deleteEdge[\s\S]*?(?:window\.confirm|confirmAction)\(/, "deleteEdge must require confirmation");
-  assert.match(src, /const loadAutoExtractCfg[\s\S]*?Otomatik çıkarım ayarı okunamadı/, "loadAutoExtractCfg must surface errors");
+test("P2-31.8 graph edge deletion is confirmed and auto-learn read errors are shown", () => {
+  assert.match(body(readComp("studio/MemoryGraph.jsx"), "deleteEdge"), CONFIRM);
+  assert.match(readComp("studio/MemoryPage.jsx"), /Otomatik çıkarım ayarı okunamadı/);
 });
 
-test("P2-31.9 ToolsTab argsValid accepts only JSON objects or empty string", () => {
-  const src = readComp("studio/ToolsTab.jsx");
-  assert.match(
-    src,
-    /const parsed = JSON\.parse\(toolArgsJson\);\s*return Boolean\(parsed && typeof parsed === "object" && !Array\.isArray\(parsed\)\);/,
-    "argsValid must reject primitives, null, and arrays"
-  );
+test("P2-31.9 tool arguments accept only JSON objects or empty string", () => {
+  assert.match(readComp("studio/ToolsPage.jsx"), /parsed && typeof parsed === "object" && !Array\.isArray\(parsed\) \? parsed : null/);
   const isValidArgs = (raw) => {
     try {
       if (!raw.trim()) return true;

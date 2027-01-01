@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const hooksDir = path.resolve(__dirname, "../hooks");
-const v4Dir = path.resolve(__dirname, "../components/v4");
+const studioDir = path.resolve(__dirname, "../components/studio");
 
 test("useVoiceMic aborts in-flight STT on restart/unmount and guards stale completions", () => {
   const src = fs.readFileSync(path.join(hooksDir, "useVoiceMic.js"), "utf8");
@@ -31,21 +31,21 @@ test("useVoiceMic aborts in-flight STT on restart/unmount and guards stale compl
   );
 });
 
-test("V4CreativeTab cancels speechSynthesis on unmount and on minus:tts-barge-in", () => {
-  const src = fs.readFileSync(path.join(v4Dir, "V4CreativeTab.jsx"), "utf8");
+test("VoicePage cancels speechSynthesis on unmount and on minus:tts-barge-in", () => {
+  const src = fs.readFileSync(path.join(studioDir, "VoicePage.jsx"), "utf8");
   assert.match(
     src,
-    /addEventListener\("minus:tts-barge-in",\s*onBargeIn\)/,
+    /addEventListener\("minus:tts-barge-in",\s*hush\)/,
     "barge-in olayı dinlenmeli"
   );
   assert.match(
     src,
-    /removeEventListener\("minus:tts-barge-in",\s*onBargeIn\)/,
+    /removeEventListener\("minus:tts-barge-in",\s*hush\)/,
     "unmount sırasında barge-in dinleyicisi temizlenmeli"
   );
   assert.match(
     src,
-    /clearTimeout\(reloadTimerRef\.current\);[\s\S]{0,120}window\.speechSynthesis\?\.cancel\(\)/,
+    /clearTimeout\(reloadTimerRef\.current\);\s*hush\(\)/,
     "unmount sırasında speechSynthesis iptal edilmeli"
   );
 });

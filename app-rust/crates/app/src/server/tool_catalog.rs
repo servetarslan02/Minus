@@ -322,9 +322,132 @@ pub(super) fn find_tool(db: &Path, synonym_root: &Path, mcps: &[Value], query: &
     out
 }
 
+/// `name*, lang* (a|b), limit` biçimindeki uzman imzasının form için şeması.
+fn expert_schema(signature: &str) -> Value {
+    let (mut props, mut required, mut depth, mut part) = (serde_json::Map::new(), Vec::new(), 0, String::new());
+    for c in signature.chars().chain([',']) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if c != ',' || depth > 0 {
+            part.push(c);
+            continue;
+        }
+        let text = std::mem::take(&mut part);
+        let name: String = text.trim().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if name.is_empty() {
+            continue;
+        }
+        let rest = &text.trim()[name.len()..];
+        if rest.starts_with('*') {
+            required.push(json!(name));
+        }
+        let kind = match name.as_str() {
+            "limit" | "max_depth" | "skip" | "in_minutes" => "integer",
+            "confidence" | "importance" => "number",
+            "include_history" => "boolean",
+            "args" => "object",
+            _ => "string",
+        };
+        let mut prop = json!({ "type": kind });
+        if let Some((_, inner)) = rest.split_once('(') {
+            let inner = inner.trim_end_matches(')');
+            if inner.contains('|') {
+                prop["enum"] = inner.split('|').map(Value::from).collect();
+            } else {
+                prop["description"] = json!(inner);
+            }
+        }
+        props.insert(name, prop);
+    }
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+/// Araçlar sayfası: modele her turda verilen araçlar, uzman araçlar ve açık MCP sunucularının araçları.
+/// Çekirdek ve uzman kısmı modelin kullandığı tablolardan gelir; ayrı bir kopya tutulmaz.
+pub(super) fn list_for_ui(db: &Path, synonym_root: &Path, mcps: &[Value], ns_filter: &str, search: &str) -> Value {
+    let group = |name: &str| if name.starts_with("memory_") { "memory" } else if name.starts_with("note") { "notes" } else { "core" };
+    let own = |name: &str, desc: &str, schema: Value| {
+        json!({ "ns": group(name), "name": name, "description": desc, "inputSchema": schema, "runnable": tools_dispatch::HTTP_TOOLS.contains(&name) })
+    };
+    // (araç, aramada bakılan metin)
+    let mut all: Vec<(Value, String)> = Vec::new();
+    for tool in builtin_agent_tools_schema().as_array().into_iter().flatten() {
+        let f = &tool["function"];
+        let (name, desc) = (f["name"].as_str().unwrap_or(""), f["description"].as_str().unwrap_or(""));
+        if name != "call_expert_tool" {
+            let words = CORE.iter().find(|(n, _)| *n == name).map_or("", |(_, words)| words);
+            all.push((own(name, desc, f["parameters"].clone()), format!("{name} {desc} {words}")));
+        }
+    }
+    for (name, signature, desc) in EXPERTS {
+        // Açıklamanın son cümlesi yalnızca aramaya yarayan Türkçe sözcüklerdir.
+        let shown = desc.rsplit_once(". ").map_or(*desc, |(text, _)| text);
+        all.push((own(name, shown, expert_schema(signature)), format!("{name} {desc}")));
+    }
+    for t in indexed_tools(db) {
+        let open = t.server == "unity"
+            || mcps.iter().any(|m| super::config_api::mcp_is_enabled(m) && m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&t.server)));
+        if open && !matches!(t.server.as_str(), "core" | "memory" | "notes") {
+            let text = format!("{} {} {}", t.server, t.name, t.desc);
+            all.push((json!({ "ns": t.server, "name": t.name, "description": t.desc, "inputSchema": t.schema, "runnable": true }), text));
+        }
+    }
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for (tool, _) in &all {
+        *counts.entry(tool["ns"].as_str().unwrap_or("").to_string()).or_default() += 1;
+    }
+    let wanted = minus_tools::expand_query_terms(synonym_root, search);
+    let tools: Vec<Value> = all
+        .into_iter()
+        .filter(|(tool, text)| {
+            let text = minus_memory::normalize_tr_lower(text);
+            (ns_filter.is_empty() || tool["ns"] == ns_filter) && (wanted.is_empty() || wanted.iter().any(|w| text.contains(w.as_str())))
+        })
+        .map(|(tool, _)| tool)
+        .collect();
+    json!({ "tools": tools, "namespaces": counts.into_iter().map(|(ns, count)| json!({ "ns": ns, "count": count })).collect::<Vec<_>>() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tools_page_lists_what_the_model_has_with_real_parameters() {
+        let dir = std::env::temp_dir().join(format!("minus_tools_page_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("arac-index.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE TABLE araclar(ns TEXT, ad TEXT, baslik TEXT, aciklama TEXT, semajson TEXT, kategori TEXT, guncelleme REAL, PRIMARY KEY(ns, ad));
+             INSERT INTO araclar(ns, ad, aciklama, semajson) VALUES ('core','read_file','eski kayıt','{}'), ('acik','ping','Ping','{\"type\":\"object\"}'), ('kapali','pong','Pong','{}');",
+        ).unwrap();
+        let mcps = [json!({ "name": "acik", "enable": true }), json!({ "name": "kapali", "enable": false })];
+        let list = |ns: &str, q: &str| list_for_ui(&db, &dir, &mcps, ns, q)["tools"].as_array().unwrap().clone();
+        let named = |tools: &[Value], n: &str| tools.iter().filter(|t| t["name"] == n).cloned().collect::<Vec<_>>();
+
+        let all = list("", "");
+        let read = named(&all, "read_file");
+        assert_eq!(read.len(), 1, "eski kayıt ikinci kez listelenmemeli");
+        assert!(read[0]["inputSchema"]["properties"].get("path").is_some());
+        assert_eq!(read[0]["runnable"], false);
+        assert_eq!(named(&all, "ping").len(), 1);
+        assert!(named(&all, "pong").is_empty(), "kapalı sunucunun aracı listelenmez");
+
+        assert!(list("acik", "").iter().all(|t| t["ns"] == "acik"));
+        assert_eq!(list("", "zamanlanmış görev")[0]["name"], "schedule_task");
+
+        let task = &named(&all, "schedule_task")[0]["inputSchema"];
+        assert_eq!(task["required"], json!(["action"]));
+        assert_eq!(task["properties"]["action"]["enum"][0], "create");
+        assert_eq!(task["properties"]["in_minutes"]["type"], "integer");
+        assert_eq!(task["properties"].as_object().unwrap().len(), 7);
+        assert_eq!(named(&all, "spawn_subagent")[0]["inputSchema"]["required"], json!(["task"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn catalog_returns_ready_to_use_calls_and_repairs_wrong_mcp_calls() {

@@ -7,7 +7,7 @@ function Item({ item, job }) {
   const state = itemState(item, job);
   return (
     <li data-state={state.id}>
-      <span className="pop-text">
+      <span className="upd-name">
         {item.title}
         <small className="tabular">
           {item.installed ? <>{item.installed} <ArrowRight className="inline w-3 h-3" aria-label="yerine" /> {item.offered}</> : `${item.offered}, ilk kez yüklenecek`}
@@ -26,11 +26,11 @@ function Notes({ info }) {
   const link = String(info?.release_url || "").startsWith("https://github.com/") ? info.release_url : "";
   if (!notes.length && !link) return null;
   return (
-    <details className="upd-fold">
-      <summary><ChevronRight className="w-3.5 h-3.5 accordion-chevron" aria-hidden="true" />Neler değişti?</summary>
-      {notes.length > 0 && <ul lang="en">{notes.map((line) => <li key={line}>{line}</li>)}</ul>}
+    <section className="upd-news">
+      <h3>Neler değişiyor?</h3>
+      {notes.length > 0 && <ul lang={info.release_notes_lang || "en"}>{notes.map((line) => <li key={line}>{line}</li>)}</ul>}
       {link && <a href={link} target="_blank" rel="noopener noreferrer">{info.release_tag ? `${info.release_tag} notlarının tümü` : "Notların tümü"} (İngilizce) <ExternalLink className="w-3 h-3" aria-hidden="true" /></a>}
-    </details>
+    </section>
   );
 }
 
@@ -54,6 +54,7 @@ export function StrataUpdateBody({ strata, modelUp = false, cloud = false, onSta
           </div>
         </div>
       )}
+      {view.id === "offer" && <Notes info={info} />}
       {items.length > 0 && view.id !== "done" && <ul className="upd-items">{items.map((item) => <Item key={item.component} item={item} job={job} />)}</ul>}
       {view.model && <p className="upd-model"><Mark state={view.model.state} busy={view.model.busy} /><span>{view.model.text}</span></p>}
       {view.id === "failed" && job.detail && (
@@ -62,7 +63,6 @@ export function StrataUpdateBody({ strata, modelUp = false, cloud = false, onSta
           <pre>{job.detail}</pre>
         </details>
       )}
-      {view.id === "offer" && <Notes info={info} />}
       </div>
       {(view.action || view.canStop || view.modelDown) && (
         <div className="upd-actions">

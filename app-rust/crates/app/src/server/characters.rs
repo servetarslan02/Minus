@@ -67,18 +67,24 @@ fn failed(status: StatusCode, error: String) -> Response {
     (status, Json(json!({ "ok": false, "error": error }))).into_response()
 }
 
-/// Kartla yeni sohbet açar.
-pub(crate) async fn api_character_chat(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<i64>) -> Response {
+/// Sohbete verilebilecek kart; yoksa ya da talimatı boşsa nedeni.
+async fn usable_card(state: &AppState, id: i64) -> Result<CharacterCard, (StatusCode, String)> {
     let data_dir = state.paths.data_dir.clone();
     let cards = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).list()).await.unwrap_or_else(|e| Err(e.to_string()));
-    let card = match cards {
-        Ok(cards) => cards.into_iter().find(|c| c.id == id),
-        Err(e) => return failed(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let Some(card) = card else { return failed(StatusCode::NOT_FOUND, "Karakter bulunamadı.".into()) };
+    let cards = cards.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let card = cards.into_iter().find(|c| c.id == id).ok_or((StatusCode::NOT_FOUND, "Karakter bulunamadı.".to_string()))?;
     if card.system_prompt.trim().is_empty() && card.first_message.trim().is_empty() {
-        return failed(StatusCode::BAD_REQUEST, "Bu kartın talimatı boş; önce karakterin rolünü yaz.".into());
+        return Err((StatusCode::BAD_REQUEST, "Bu kartın talimatı boş; önce karakterin rolünü yaz.".into()));
     }
+    Ok(card)
+}
+
+/// Kartla yeni sohbet açar.
+pub(crate) async fn api_character_chat(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<i64>) -> Response {
+    let card = match usable_card(&state, id).await {
+        Ok(card) => card,
+        Err((status, error)) => return failed(status, error),
+    };
     let created = api_create_session(State(state.clone())).await;
     let bytes = axum::body::to_bytes(created.into_body(), 64 * 1024).await.unwrap_or_default();
     let created: Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -95,7 +101,52 @@ pub(crate) async fn api_character_chat(State(state): State<Arc<AppState>>, AxumP
 pub(super) async fn api_session_character(State(state): State<Arc<AppState>>, AxumPath(sid): AxumPath<String>) -> Json<Value> {
     let db = state.paths.session_db.clone();
     let card = tokio::task::spawn_blocking(move || character_of(&db, &sid)).await.ok().flatten();
-    Json(json!({ "character": card.map(|c| json!({ "name": c.name, "first_message": c.first_message })) }))
+    Json(json!({ "character": card.as_ref().map(shown) }))
+}
+
+fn shown(card: &CharacterCard) -> Value {
+    json!({ "name": card.name, "first_message": card.first_message })
+}
+
+/// Boş sohbetin karakterini değiştirir; `character_id` yoksa karakteri kaldırır. Talimat ilk mesajla gittiği için
+/// yazışma başladıktan sonra değişmez.
+pub(super) async fn api_set_session_character(State(state): State<Arc<AppState>>, AxumPath(sid): AxumPath<String>, Json(body): Json<Value>) -> Response {
+    let card = match body["character_id"].as_i64() {
+        None => None,
+        Some(id) => match usable_card(&state, id).await {
+            Ok(card) => Some(card),
+            Err((status, error)) => return failed(status, error),
+        },
+    };
+    let db = state.paths.session_db.clone();
+    tokio::task::spawn_blocking(move || {
+        let counts = open_sqlite_ro(&db).and_then(|conn| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM sessions WHERE id = ?1), (SELECT count(*) FROM session_items WHERE session_id = ?1)",
+                [&sid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+        });
+        match counts {
+            Ok((0, _)) => return failed(StatusCode::NOT_FOUND, "Sohbet bulunamadı.".into()),
+            Ok((_, 0)) => {}
+            Ok(_) => return failed(StatusCode::CONFLICT, "Yazışma başladıktan sonra karakter değişmez; yeni sohbet aç.".into()),
+            Err(e) => return failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+        let saved = match &card {
+            Some(card) => assign(&db, &sid, card),
+            None => with_db_write(&db, |conn| match has_column(conn)? {
+                true => conn.execute(&format!("UPDATE sessions SET {COLUMN} = '' WHERE id = ?1"), [&sid]).map(|_| ()),
+                false => Ok(()),
+            }),
+        };
+        match saved {
+            Ok(()) => Json(json!({ "ok": true, "character": card.as_ref().map(shown) })).into_response(),
+            Err(e) => failed(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[cfg(test)]
@@ -149,6 +200,28 @@ mod tests {
         let forked = server.post(&format!("sessions/{sid}/fork"), json!({ "up_to_index": 0 })).await.1;
         let fork = forked["id"].as_str().or(forked["session_id"].as_str()).unwrap_or_else(|| panic!("{forked}"));
         assert_eq!(server.get(&format!("sessions/{fork}/character")).await["character"]["name"], "Çağrı");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_chat_changes_its_character_and_a_started_one_does_not() {
+        let (state, dir) = make_test_state("karakter_degis");
+        let server = Server::start(&state).await;
+        let id = server.post("characters", json!({ "name": "Çağrı", "system_prompt": "Korsan gibi konuş." })).await.1["id"].clone();
+        let sid = server.post("sessions", json!({})).await.1["id"].as_str().unwrap().to_string();
+        let path = format!("sessions/{sid}/character");
+        let (status, set) = server.post(&path, json!({ "character_id": id })).await;
+        assert_eq!((status, &set["character"]["name"]), (200, &json!("Çağrı")), "{set}");
+        assert!(character_prompt(&state.paths.session_db, &sid).contains("Korsan"));
+        assert_eq!(server.post(&path, json!({ "character_id": null })).await.0, 200);
+        assert_eq!(character_prompt(&state.paths.session_db, &sid), "");
+        assert!(server.get(&path).await["character"].is_null());
+        assert_eq!(server.post(&path, json!({ "character_id": 99 })).await.0, 404);
+        assert_eq!(server.post("sessions/yok/character", json!({ "character_id": id })).await.0, 404);
+
+        with_db_write(&state.paths.session_db, |c| c.execute("INSERT INTO session_items (session_id, position, item_type, message_json) VALUES (?1, 0, 'message', '{}')", [&sid])).unwrap();
+        assert_eq!(server.post(&path, json!({ "character_id": id })).await.0, 409);
+        assert_eq!(character_prompt(&state.paths.session_db, &sid), "");
         let _ = fs::remove_dir_all(&dir);
     }
 

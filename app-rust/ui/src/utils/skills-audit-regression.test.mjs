@@ -4,7 +4,7 @@ import fs from "node:fs";
 
 const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8");
 
-const skillsTabSrc = read("../components/studio/SkillsTab.jsx");
+const skillsPageSrc = read("../components/studio/SkillsPage.jsx");
 const skillsHookSrc = read("../hooks/useStudioSkillsMemory.js");
 
 test("useStudioSkillsMemory normalizes skill slug, JSON-quotes YAML description, and auto-selects created skill", () => {
@@ -17,22 +17,22 @@ test("useStudioSkillsMemory normalizes skill slug, JSON-quotes YAML description,
   );
 });
 
-test("SkillsTab tracks isDirty, warns before discarding unsaved edits, and displays Kaydedilmedi badge", () => {
+test("SkillsPage tracks isDirty, warns before discarding unsaved edits, and displays Kaydedilmedi badge", () => {
   assert.ok(
-    skillsTabSrc.includes("const isDirty = Boolean("),
-    "SkillsTab must track unsaved edits with isDirty"
+    skillsPageSrc.includes("const isDirty = Boolean("),
+    "SkillsPage must track unsaved edits with isDirty"
   );
   assert.ok(
-    skillsTabSrc.includes("const confirmDiscardIfDirty = async"),
-    "SkillsTab must confirm before discarding unsaved changes"
+    skillsPageSrc.includes("const confirmDiscardIfDirty = async"),
+    "SkillsPage must confirm before discarding unsaved changes"
   );
   assert.ok(
-    !skillsTabSrc.includes("window.confirm(") && skillsTabSrc.includes("confirmAction({"),
-    "SkillsTab must use native Studio confirmAction dialog instead of browser window.confirm"
+    !skillsPageSrc.includes("window.confirm(") && skillsPageSrc.includes("confirmAction({"),
+    "SkillsPage must use native Studio confirmAction dialog instead of browser window.confirm"
   );
   assert.ok(
-    skillsTabSrc.includes("Kaydedilmedi"),
-    "SkillsTab must show Kaydedilmedi badge when dirty"
+    skillsPageSrc.includes("Kaydedilmedi"),
+    "SkillsPage must show Kaydedilmedi badge when dirty"
   );
 });
 

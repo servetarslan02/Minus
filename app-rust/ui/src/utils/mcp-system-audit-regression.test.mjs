@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const studioDir = path.resolve(__dirname, "../components/studio");
 
-test("ToolsMcpSubTab guards pool polling with AbortController, r.ok, and mountedRef", () => {
-  const src = fs.readFileSync(path.join(studioDir, "ToolsMcpSubTab.jsx"), "utf8");
+test("McpPage guards pool polling with AbortController, r.ok, and mountedRef", () => {
+  const src = fs.readFileSync(path.join(studioDir, "McpPage.jsx"), "utf8");
   assert.match(src, /mountedRef\s*=\s*useRef\(true\)/, "mountedRef tanımlı olmalı");
   assert.match(src, /poolAbortRef\s*=\s*useRef\(null\)/, "poolAbortRef tanımlı olmalı");
   assert.match(src, /new AbortController\(\)/, "pool fetch için AbortController oluşturulmalı");
