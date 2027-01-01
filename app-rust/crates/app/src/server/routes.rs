@@ -45,6 +45,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/mcps/{name}", delete(api_mcps_delete))
                 .route("/api/health-report", get(api_health_report))
                 .route("/api/config", get(api_get_config).post(api_post_config))
+                .route("/api/self-review/config", get(chat::self_review::api_self_review_config_get).post(chat::self_review::api_self_review_config_post))
                 .route("/api/tools", get(api_tools))
                 .route("/api/skills", get(api_skills))
                 .route("/api/skills/{name}", post(api_save_skill).delete(api_delete_skill))

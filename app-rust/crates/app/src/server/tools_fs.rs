@@ -184,7 +184,7 @@ pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
     }
 }
 
-fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_write: bool) -> PathBuf {
+pub(super) fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_write: bool) -> PathBuf {
     let target = std::path::PathBuf::from(p_str);
     if target.is_absolute() {
         return target;

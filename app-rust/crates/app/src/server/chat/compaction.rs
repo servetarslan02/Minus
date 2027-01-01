@@ -35,7 +35,7 @@ const FILES_SHARE: u64 = 10;
 const FILES_MAX_CHARS: u64 = 30_000;
 
 /// Uygulamanın tur içinde kullanıcı rolüyle eklediği bildirimler; kullanıcı isteği sayılmazlar.
-const APP_NOTICES: [&str; 5] = ["[Arka Plan İşi", "[TEKRAR UYARISI]", "[DOĞRULAMA BAŞARISIZ", "[SİSTEM]", "[Sistem:"];
+const APP_NOTICES: [&str; 6] = [super::self_review::NOTICE, "[Arka Plan İşi", "[TEKRAR UYARISI]", "[DOĞRULAMA BAŞARISIZ", "[SİSTEM]", "[Sistem:"];
 
 #[derive(Clone, Copy)]
 pub(super) struct CompactionInput<'a> {

@@ -831,6 +831,7 @@ async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
     });
 
     let (base_state, dir) = make_test_state("tool_loop");
+    review_off(&base_state);
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
@@ -1639,6 +1640,11 @@ async fn compaction_engine(overflow: bool, summary_delay: Duration) -> (u16, Req
     (port, requests, server)
 }
 
+/// Tur sayısını sınayan testlerde biten işten sonraki denetim turu kapalıdır; onun testleri `elestiri_testleri` içinde.
+fn review_off(state: &AppState) {
+    fs::write(state.paths.data_dir.join("self-review-config.json"), r#"{"enabled":false}"#).unwrap();
+}
+
 struct LongChat {
     state: Arc<AppState>,
     dir: PathBuf,
@@ -1757,6 +1763,7 @@ async fn restarted_app_sends_the_same_text_the_engine_kept() {
         json!({ "content": "Üçüncü iş bitti." }),
     ];
     let chat = LongChat::with_engine("restart_prefix", 0, scripted_engine(32_768, answers).await).await;
+    review_off(&chat.state);
     chat.send("Klasöre bak").await;
     chat.send("Şimdi ikinci iş").await;
     chat::invalidate_session_prefix_cache(&chat.sid);
@@ -6765,3 +6772,6 @@ mod yukleme_testleri;
 
 #[path = "ofis_testleri.rs"]
 mod ofis_testleri;
+
+#[path = "chat/elestiri_testleri.rs"]
+mod elestiri_testleri;
