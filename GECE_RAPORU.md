@@ -2,10 +2,11 @@
 
 ## Önce bunu oku
 
-- **On sistemin onu da ele alındı ve dalı gönderildi.** Üçü benim tarafımda tamam (bilgi grafı, proxy, MCP), güvenlik de öyle; altısı "kısmen", çünkü son adımları gerçek Windows, telefon ya da model istiyor. Her bölümün "Denenmeyenler" listesi o adımları sayar.
-- **İkinci aşamada öteki sistemlerdeki hatalar düzeltildi:** ayrı `duzeltme-…` dallarında, her biri `main`'de kaldığı gösterilen testlerle. Özeti "İkinci aşama" bölümünde.
+- **On sistemin onu da ele alındı ve dalı gönderildi.** Dördü tamam (bilgi grafı, proxy, MCP, güvenlik); altısı "kısmen", çünkü son adımları gerçek Windows, telefon ya da model istiyor. Her bölümün "Denenmeyenler" listesi o adımları sayar.
+- **İkinci aşamada öteki sistemlerdeki hatalar düzeltildi:** ayrı `duzeltme-…` dallarında, `main`'de kalan testlerle gösterilerek; testi olmayan birkaç düzeltme yerinde belirtildi. Özeti "İkinci aşama" bölümünde.
 - **Bütün dallar yerelde birlikte denendi:** derleniyor, 770 test geçiyor, `main`'de kalmayan hiçbir test kalmıyor. Bu birleşim GitHub'a gönderilmedi. Nasıl birleştirileceği "Birleştirme" bölümünde.
 - **Hiçbiri gerçek Windows'ta, gerçek modelle denenmedi.** Birleştirmeden önce bakılacaklar aşağıda.
+- **Birleştirmeden önce eski zamanlanmış görevlerine bak:** komutlar artık gerçekten çalışıyor ve araç kullanabiliyor. İstemediklerini önce duraklat.
 
 ### Windows'ta ilk bakılacaklar
 
@@ -511,7 +512,7 @@ PDF okuyucular (aynı dosyalar, ms): iki sayfalık rapor 1,9 (`lopdf` 2,1), iki 
 ### Çakışabilecek dosyalar
 `app-rust/Cargo.lock` (12 ve 14 ile), `chat/tool_runner.rs` (12), `tools_cache_api.rs` (14), `v4/extras/library_queue.rs` (7), `server/mod.rs` (5, 12, 14), `memory/src/lib.rs` (5, 7). Her birinde değişen satırlar ayrı işlere ait; ikisi de kalmalı.
 
-## 8. Yedek, temizlik, günlük · `sistem-25-bakim` · kısmen (geri yükleme çalışıyor ama arayüzde düğmesi yok)
+## 25. Yedek, temizlik, günlük · `sistem-25-bakim` · kısmen (geri yükleme çalışıyor ama arayüzde düğmesi yok)
 
 Commit `19bdf4f`.
 
@@ -590,7 +591,7 @@ Invoke-RestMethod http://127.0.0.1:8765/api/maintenance/restore -Method Post -Co
 ### Çakışabilecek dosyalar
 `app-rust/Cargo.toml`, `memory/src/lib.rs`, `app/src/v4/mod.rs`, `app/src/v4/system.rs`, `app/src/server/memory_api.rs`, `app/src/server/sessions.rs`. `tools/src/cache_store.rs` içinde anahtar maskeleyen eski bir kopya kod var; başka sistemin olduğundan dokunulmadı, buradaki `mask_secrets` ile değiştirilebilir.
 
-## 9. Uzaktan erişim ve giriş · `sistem-24-uzaktan` · kısmen (gerçek telefon, tünel ve Windows güvenlik duvarıyla denenmedi)
+## 24. Uzaktan erişim ve giriş · `sistem-24-uzaktan` · kısmen (gerçek telefon, tünel ve Windows güvenlik duvarıyla denenmedi)
 
 Commit `3860be0`.
 
@@ -666,7 +667,8 @@ Bunu açınca anahtarı olan herkes bilgisayarında **komut da çalıştırabili
 `Cargo.lock`, `app/src/server/bg_jobs.rs` (12 numaralı dal bu dosyayı baştan yazdı: çakışırsa **12'ninkini al**), `app/src/server/startup.rs`, `app/src/server/tests.rs`, `app/src/v4/mod.rs`, `app/src/v4/ops_remote.rs`.
 
 Başka sistemlerde kalan, artık işe yaramayan kod: `kaggle_api.rs:951` ve `chat/mod.rs:1305` saklı özeti anahtar diye gönderiyor; yerel istek anahtarsız geçtiği için zararsız, silinebilir. `v4/proxy/compat.rs` içinde uzaktan erişim açıkken bulut vektörünü **senin için de** kapatan bir koşul var (`allow_smart_cloud`; 16 numaralı dalda `allow_cloud`); dışarıdan gelen istek zaten kapıda durduğundan o koşul kaldırılmalı.
-## 10. Beceriler · `sistem-13-beceriler` · kısmen (indirme siteleri canlı denenmedi)
+
+## 13. Beceriler · `sistem-13-beceriler` · kısmen (indirme siteleri canlı denenmedi)
 
 Commit: `c6e34e5`
 
@@ -749,7 +751,7 @@ Aynı makine, Wine, 30 beceri; 60 tekrarın ortancası.
 
 # İkinci aşama: öteki sistemlerdeki hatalar
 
-Kural: yalnız `main`'de kaldığı bir testle gösterilen hata düzeltildi, hiçbir sistem baştan kurulmadı. Gösterilemeyen ya da ürün kararı isteyenler en altta. Bütün dalların tam testinde kalan liste `main` ile aynı, yeni clippy uyarısı yok.
+Hiçbir sistem baştan kurulmadı. Düzeltmeler `main`'de kalan testlerle gösterildi; aynı dosyada düzeltilip ayrı testi yazılmayanlar her bölümde tek tek söyleniyor. Gösterilemeyen ya da ürün kararı isteyenler en altta. Bütün dalların tam testinde kalan liste `main` ile aynı, yeni clippy uyarısı yok.
 
 | Dal | Commit | Ne düzeldi (kısaca) | Yeni test |
 |---|---|---|---|
@@ -848,7 +850,6 @@ Testler gerçek kancaları Node'da çalıştırıyor. Uygulama ayrıca jsdom iç
 - Motor 4 saniye sonra ölürse arayüz bunu göstermiyor. RAM bütçesi o anki boş belleğe göre yazılıyor. HuggingFace'in bağlantı (symlink) klasöründeki modeller listelenmiyor.
 - Kaggle indirmesi 180 saniyede kesiliyor, oysa `uret.py` tek adımda 300 saniyeye izin veriyor.
 - Seslendirme ucu sesi üretiyor ama geri döndürmüyor. Ses sunucusuna başlaması için en az 8 saniye tanınıyor, yavaş diskte yetmeyebilir.
-
 - Konsol, hata veren bir PowerShell komutunu (örneğin olmayan dosyayı silmek) "çıkış kodu 0" diye gösteriyor.
 - Masaüstü denetiminde bir programa gönderilen tuş, o program önde değilse öndeki pencereye gidiyor. Klasör açma, zaten açık olan başka bir Gezgin penceresini "yeni açıldı" sayıyor. Başlığı "İ" ile başlayan pencere bulunamıyor.
 - Disk koruması kapalıyken de motor çalıştıkça saniyede yaklaşık 40 kez süreç listesi alıyor olabilir (`io_guard.rs`); ölçülmedi.
