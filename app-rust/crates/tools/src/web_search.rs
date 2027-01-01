@@ -217,6 +217,7 @@ use std::time::{Duration, Instant};
         if !out.status.success() {
             return Err(match out.status.code() {
                 Some(28) => Failure::Down("zamanında yanıt vermedi".into()),
+                Some(5..=7) => Failure::Down("sunucusuna bağlanılamadı".into()),
                 _ => Failure::Down(format!("bağlanılamadı ({})", String::from_utf8_lossy(&out.stderr).trim().chars().take(120).collect::<String>())),
             });
         }
@@ -250,7 +251,8 @@ use std::time::{Duration, Instant};
             return Err(Failure::Down(format!("HTTP {status}")));
         }
         // Aranan söz sayfada yinelenir; yalnız sınıf adına ya da etiketin başındaki söze bakılır.
-        let words = page.split_whitespace().collect::<Vec<_>>().join(" ").replace("> ", ">");
+        // Başlık da aranan sözdür ("no results at DuckDuckGo").
+        let words = page.rsplit("</title>").next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").replace("> ", ">");
         if words.contains("class=\"no-results") || words.contains("class='no-results") || words.contains(">no results") {
             return Ok(Vec::new());
         }
@@ -523,6 +525,10 @@ impl Cooldown {
         Ok(())
     }
 
+    fn resting(&self, source: Source, now: Instant) -> Option<Failure> {
+        self.list().iter().find(|r| r.source == source && now < r.until).map(|r| r.why.clone())
+    }
+
     fn succeeded(&self, source: Source) {
         self.list().retain(|r| r.source != source);
     }
@@ -593,13 +599,17 @@ fn search_with(cooldown: &Cooldown, list: &[(Source, String)], ask: impl Fn(Sour
     let started = Instant::now();
     let mut failures: Vec<String> = Vec::new();
     let mut soonest: Option<Duration> = None;
+    // Hepsi dinleniyorsa bağlantısı kopmuş olanlar yine denenir: internet geri geldiğinde kullanıcı beklemez. Engelleyen
+    // kaynak ise beklemeden denenmez, engeli uzatırdı.
+    let nobody_ready = list.iter().all(|(s, _)| cooldown.resting(*s, started).is_some());
     for (i, (source, key)) in list.iter().enumerate() {
         let left = TOTAL_LIMIT.saturating_sub(started.elapsed());
         if left < Duration::from_secs(1) {
             break;
         }
         let asked = Instant::now();
-        if let Err((why, wait)) = cooldown.admit(*source, asked) {
+        let retry = nobody_ready && matches!(cooldown.resting(*source, asked), Some(Failure::Down(_)));
+        if !retry && let Err((why, wait)) = cooldown.admit(*source, asked) {
             failures.push(format!("{} {why}", source.name()));
             soonest = Some(soonest.map_or(wait, |s| s.min(wait)));
             continue;
@@ -702,6 +712,17 @@ mod source_tests {
     }
 
     #[test]
+    fn a_search_works_as_soon_as_the_internet_is_back() {
+        let (cooldown, list, online) = (Cooldown::default(), sources(env(&[]), true), RefCell::new(false));
+        let ask = |s: Source, _: &str, _: Duration| if *online.borrow() { Ok(hit(s)) } else { Err(Failure::Down("sunucusuna bağlanılamadı".into())) };
+        for _ in 0..4 {
+            assert!(search_with(&cooldown, &list, ask, "rust", 5).is_err());
+        }
+        *online.borrow_mut() = true;
+        assert_eq!(search_with(&cooldown, &list, ask, "rust", 5).unwrap().source, "DuckDuckGo");
+    }
+
+    #[test]
     fn the_rest_grows_while_the_block_lasts_and_ends_with_a_success() {
         let (c, s, start) = (Cooldown::default(), Source::DuckDuckGo, Instant::now());
         let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
@@ -779,6 +800,7 @@ mod source_tests {
         assert_eq!(read_ddg_page(200, empty, 5), Ok(Vec::new()));
         assert_eq!(read_ddg_page(200, empty_old, 5), Ok(Vec::new()));
         assert_eq!(read_ddg_page(200, changed, 5), Err(Failure::Changed));
+        assert_eq!(read_ddg_page(200, &format!("<head><title>no results at DuckDuckGo</title></head>{changed}"), 5), Err(Failure::Changed));
         assert_eq!(read_ddg_page(200, "", 5), Err(Failure::Changed));
         assert_eq!(read_ddg_page(200, good, 5).unwrap().len(), 1, "engel sözü geçen gerçek sonuç engel sayılmaz");
         assert!(matches!(read_ddg_page(503, "", 5), Err(Failure::Down(_))));
