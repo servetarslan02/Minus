@@ -6,6 +6,7 @@ import { fetchLocal, useFile, useNear } from "./files.js";
 import MediaCard, { FileMenu, MediaError, MediaState } from "./MediaCard.jsx";
 import { basenameOf, detectMediaKind, formatBytes } from "../../utils/media.js";
 import { readSlides, readWorkbook } from "../../utils/office.js";
+import { plainBulletCss, plainSymbolsIn } from "../../utils/wordSymbols.js";
 
 const MAX_BYTES = 40 * 1024 * 1024;
 const ICONS = { docx: FileText, xlsx: FileSpreadsheet, xlsm: FileSpreadsheet, pptx: Presentation };
@@ -31,6 +32,8 @@ function Word({ data, full }) {
         const src = el.getAttribute("src") || el.getAttribute("href") || "";
         if (src && !/^(data|blob):/i.test(src)) el.remove();
       }
+      for (const el of styles.querySelectorAll("style")) el.textContent = plainBulletCss(el.textContent);
+      plainSymbolsIn(page);
       const own = document.createElement("style");
       own.textContent = ".docx-wrapper{background:transparent!important;padding:12px!important;gap:12px}.docx-wrapper>section.docx{box-shadow:0 1px 3px rgba(0,0,0,.25)!important;margin-bottom:12px!important}";
       root.replaceChildren(styles, own, page);
