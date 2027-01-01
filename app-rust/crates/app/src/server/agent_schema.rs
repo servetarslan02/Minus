@@ -889,52 +889,6 @@ pub(super) fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-pub(super) fn strip_html_to_text(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let mut out = String::with_capacity(html.len().min(32768));
-    let mut in_tag = false;
-    let mut skip_end: Option<&str> = None;
-    let mut i = 0usize;
-    let len = html.len();
-    while i < len {
-        if !html.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        if let Some(end_tag) = skip_end {
-            if lower[i..].starts_with(end_tag) {
-                i += end_tag.len();
-                skip_end = None;
-                continue;
-            }
-            let ch = html[i..].chars().next().unwrap_or(' ');
-            i += ch.len_utf8();
-            continue;
-        }
-        if lower[i..].starts_with("<script") {
-            skip_end = Some("</script>");
-            i += 7;
-            continue;
-        }
-        if lower[i..].starts_with("<style") {
-            skip_end = Some("</style>");
-            i += 6;
-            continue;
-        }
-        let ch = html[i..].chars().next().unwrap_or(' ');
-        if ch == '<' {
-            in_tag = true;
-            out.push(' ');
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
-        }
-        i += ch.len_utf8();
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 #[cfg(test)]
 mod skills_module13_tests {
     use super::*;

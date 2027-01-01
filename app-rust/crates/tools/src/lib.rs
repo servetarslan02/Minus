@@ -13,6 +13,7 @@ pub mod search;
 pub mod todos;
 pub mod unity_bridge;
 pub mod verifier;
+pub mod web_page;
 pub mod web_search;
 
 pub use builtin_dispatch::{
