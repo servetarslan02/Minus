@@ -55,18 +55,22 @@ impl ShellWatch {
     }
 
     /// Komuttan sonra çağrılır: değişen ve silinen dosyaların önceki hâlini `history` içine yazar, yollarını döner.
-    pub fn after(&self, root: &Path, turn: &str, history: &FileHistory) -> Vec<PathBuf> {
+    pub fn after(&self, root: &Path, turn: &str, history: &FileHistory, blocked: PathFilter) -> Vec<PathBuf> {
         let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, Folder::Files(files))) = folders.iter().find(|(r, _)| r == root) else {
             return Vec::new();
         };
         let mut changed: Vec<PathBuf> = Vec::new();
+        // Klasörü bir kez listelemek her dosyayı tek tek sormaktan kat kat hızlıdır; listede olmayan (silinmiş
+        // ya da artık yok sayılan) dosyaya ayrıca bakılır.
+        let listed: HashMap<PathBuf, (u64, SystemTime)> =
+            text_files(root, MAX_FILES, Instant::now() + FIRST_SCAN, blocked).unwrap_or_default().into_iter().map(|(p, size, time)| (p, (size, time))).collect();
         for (path, seen) in files {
-            let meta = std::fs::metadata(path).ok();
-            if meta.as_ref().is_some_and(|m| m.len() == seen.size && m.modified().is_ok_and(|t| t == seen.modified)) {
+            let state = listed.get(path).copied().or_else(|| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH))));
+            if state == Some((seen.size, seen.modified)) {
                 continue;
             }
-            let now = meta.and_then(|_| std::fs::read(path).ok());
+            let now = state.and_then(|_| std::fs::read(path).ok());
             // Yalnız dokunulmuş (içeriği aynı) dosya değişmiş sayılmaz. Açılamayan dosya silinmiş değildir.
             if now.as_deref() == Some(&seen.content[..]) || now.is_none() && path.exists() {
                 continue;
@@ -132,7 +136,7 @@ mod tests {
         fs::write(&a, "komut bozdu").unwrap();
         fs::remove_dir_all(dir.join("alt")).unwrap();
         fs::write(&secret, "başka").unwrap();
-        let changed = watch.after(&dir, "tur", &history);
+        let changed = watch.after(&dir, "tur", &history, open());
         assert_eq!(changed, [a.clone(), b.clone()]);
         assert!(history.undo_last_turn(&a).unwrap() && history.undo_last_turn(&b).unwrap());
         assert_eq!(fs::read_to_string(&a).unwrap(), format!("ilk {}", a.display()));
@@ -142,7 +146,7 @@ mod tests {
         fs::write(&c, "elle").unwrap();
         assert!(watch.before(&dir, open()));
         fs::write(&c, "ikinci komut").unwrap();
-        assert_eq!(watch.after(&dir, "tur2", &history), [c.clone()]);
+        assert_eq!(watch.after(&dir, "tur2", &history, open()), [c.clone()]);
         // Kullanıcı sonradan değiştirdiyse geri alma onu ezmez.
         fs::write(&c, "kullanıcı").unwrap();
         assert!(history.undo_last_turn(&c).is_err());
@@ -159,7 +163,7 @@ mod tests {
         assert!(!watch.before(&dir, open()));
         let t = Instant::now();
         assert!(!watch.before(&dir, open()) && t.elapsed() < Duration::from_millis(20));
-        assert!(watch.after(&dir, "", &FileHistory::default()).is_empty());
+        assert!(watch.after(&dir, "", &FileHistory::default(), open()).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

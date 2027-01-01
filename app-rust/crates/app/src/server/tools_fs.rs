@@ -1234,7 +1234,7 @@ pub(super) fn with_shell_history(state: &AppState, sid: Option<&str>, cwd: &Path
     let watched = WATCH.before(&root, protected_path_filter());
     let result = run();
     if watched {
-        WATCH.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history());
+        WATCH.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history(), protected_path_filter());
     }
     result
 }
