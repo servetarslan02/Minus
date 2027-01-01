@@ -546,7 +546,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "powershell",
-                "description": "Runs a PowerShell command for shell work: builds, tests, git, package managers, system commands. Not for reading, searching, listing or editing files; use read_file, search_files, find_files, list_directory, edit_file, write_file. The real exit code is reported. Commands longer than 60 s become a background job automatically and you are notified when they finish.",
+                "description": "Runs a PowerShell command: builds, tests, git, package managers, system commands. Not for reading, searching, listing or editing files; use read_file, search_files, find_files, list_directory, edit_file, write_file. Commands longer than 60 s become a background job automatically and you are notified when they finish.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -562,7 +562,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "run_background_job",
-                "description": "Starts a long-running PowerShell command (dev server, build, download, etc.) in the background and returns a job_id. Recall is enabled automatically on completion.",
+                "description": "Starts a long-running PowerShell command (dev server, build, download) in the background and returns a job_id. You are notified when it finishes.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -618,7 +618,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Reads a text file or PDF. Long files are returned in pages ending with the start_line to continue from. Read whole files instead of many small ranges, and read several files in parallel in one turn.",
+                "description": "Reads a text file, PDF or Word document. Long files are returned in pages ending with the start_line to continue from. Read whole files instead of many small ranges, and read several files in parallel in one turn.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -715,7 +715,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Searches the web via DuckDuckGo.",
+                "description": "Searches the web; returns titles, URLs and snippets. Open a result with web_fetch_content.",
                 "parameters": {
                     "type": "object",
                     "properties": { "query": { "type": "string" } },
@@ -727,7 +727,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_fetch_content",
-                "description": "Fetches clean text content from an HTTP/HTTPS web page.",
+                "description": "Reads a web page or PDF from a URL as clean Markdown text.",
                 "parameters": {
                     "type": "object",
                     "properties": { "url": { "type": "string" } },
@@ -739,12 +739,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "browser_control",
-                "description": "Controls the persistent headless Chrome browser via Playwright MCP (CDP :9222). Workflow: 1) browser_navigate({url}), 2) browser_snapshot({}) to read the inline YAML tree with [ref=e12] ids, 3) act by passing target='e12'. Real tools: browser_navigate({url}), browser_navigate_back({}), browser_snapshot({depth?}), browser_find({text?, regex?}), browser_click({target, element?}), browser_type({target, text, submit?, element?}), browser_fill_form({fields: [{target, name, type, value}]}), browser_select_option({target, values: [...], element?}), browser_hover({target, element?}), browser_press_key({key}), browser_wait_for({text? | textGone? | time?}), browser_take_screenshot({scale: 'css', filename?, fullPage?}), browser_evaluate({function: '() => ...'}), browser_console_messages({level: 'warning'|'info'|'error'}), browser_network_requests({static: false, filter?}), browser_tabs({action: 'list'|'new'|'select'|'close', index?, url?}), browser_resize({width, height}), browser_handle_dialog({accept, promptText?}), browser_mouse_wheel({deltaX, deltaY}), browser_mouse_click_xy({x, y}), browser_close({}). Prefer browser_snapshot over screenshots unless visual verification is needed.",
+                "description": "Controls a Chrome browser. Workflow: browser_navigate({url}), browser_snapshot({}) to read the page as a tree with [ref=e12] ids, then act with target='e12'. Tools: browser_navigate({url}), browser_navigate_back({}), browser_snapshot({depth?}), browser_find({text?, regex?}), browser_click({target, element?}), browser_type({target, text, submit?, element?}), browser_fill_form({fields: [{target, name, type, value}]}), browser_select_option({target, values: [...], element?}), browser_hover({target, element?}), browser_press_key({key}), browser_wait_for({text? | textGone? | time?}), browser_take_screenshot({scale: 'css', filename?, fullPage?}), browser_evaluate({function: '() => ...'}), browser_console_messages({level: 'warning'|'info'|'error'}), browser_network_requests({static: false, filter?}), browser_tabs({action: 'list'|'new'|'select'|'close', index?, url?}), browser_resize({width, height}), browser_handle_dialog({accept, promptText?}), browser_mouse_wheel({deltaX, deltaY}), browser_mouse_click_xy({x, y}), browser_close({}). Prefer browser_snapshot over screenshots unless visual verification is needed.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "description": "Playwright MCP tool name (e.g. browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot, browser_evaluate, browser_tabs)" },
-                        "args": { "type": "object", "description": "JSON arguments matching the tool (e.g. {url}, {target: 'e12'}, {target: 'e5', text: 'hello', submit: true}, {action: 'list'})" }
+                        "tool": { "type": "string", "description": "One of the tools above" },
+                        "args": { "type": "object", "description": "That tool's arguments" }
                     },
                     "required": ["tool"]
                 }
@@ -754,12 +754,12 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "desktop_control",
-                "description": "Controls Windows desktop applications and UI elements via Terminator MCP + native Windows UI Automation bridges. Full-screen screenshot: tool='capture_screenshot', args={} (saves PNG with exact WxH resolution and passes it directly to vision). Region crop/zoom screenshot (no PowerShell needed!): tool='capture_screenshot', args={x, y, width, height} (or args={region: {x, y, width, height}}). Inspect UI elements: tool='get_window_tree' with args={process: 'explorer'} (targets real File Explorer CabinetWClass window, not Taskbar) or args={title: 'Window Title'} — returns interactive elements with both control types/names and exact center=(x, y) pixel coordinates. Open File Explorer: tool='open_application', args={app_name: 'explorer', path?: 'C:\\...'} (opens and focuses a real window). Focus any window: tool='activate_element', args={title: 'Window Title'} (or selector 'Window|...' / 'Pane|...'). OS-level shortcuts: tool='press_key_global', args={key: 'Win+E' | 'Alt+D' | 'Ctrl+L' | 'Enter'}. Click by selector ({process, selector}) or exact screen pixels ({x, y}). Also supports get_applications_and_windows_list, type_into_element, invoke_element, set_value, select_option, scroll_element, press_key, mouse_drag, and execute_sequence.",
+                "description": "Controls Windows desktop apps. Tools: capture_screenshot({}) for the full screen or ({x, y, width, height}) for a region, shown to you directly; get_window_tree({process: 'explorer'}) or ({title: 'Window Title'}) lists elements with names and center=(x, y) pixels; get_applications_and_windows_list({}); open_application({app_name: 'explorer', path?: 'C:\\...'}); activate_element({title: 'Window Title'}) or ({selector: 'Window|...'}) focuses a window; click_element({process, selector}) or ({x, y}); type_into_element({process, selector, text}); invoke_element({process, selector}); set_value, select_option, scroll_element and press_key({process, selector, key}); press_key_global({key: 'Win+E' | 'Ctrl+L' | 'Enter'}) for system shortcuts; mouse_drag; execute_sequence.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "tool": { "type": "string", "description": "Tool name (e.g. capture_screenshot, get_applications_and_windows_list, get_window_tree, open_application, activate_element, click_element, type_into_element, press_key_global)" },
-                        "args": { "type": "object", "description": "Tool arguments (capture_screenshot: {} or {x, y, width, height}; get_window_tree: {process} or {title}; activate_element: {title}; press_key_global: {key}; coordinate click: {x, y}; selector click: {process, selector})" }
+                        "tool": { "type": "string", "description": "One of the tools above" },
+                        "args": { "type": "object", "description": "That tool's arguments" }
                     },
                     "required": ["tool"]
                 }
@@ -769,7 +769,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "rag_search",
-                "description": "Searches the hybrid vector + FTS5 RAG knowledge store.",
+                "description": "Searches the user's own document library (uploaded and added documents) by keywords and meaning.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -814,7 +814,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "find_tool",
-                "description": "Finds expert and MCP tools for a task and returns ready-to-use call_expert_tool calls with their parameters.",
+                "description": "Finds the right tool for a task, including expert and MCP tools, and returns ready-to-use calls with their parameters.",
                 "parameters": {
                     "type": "object",
                     "properties": { "query": { "type": "string" } },
@@ -826,7 +826,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "read_skill",
-                "description": "Reads a 3-tier skill (SKILL.md or references/scripts sub-file).",
+                "description": "Reads a skill guide (SKILL.md), or one of its sub-files with file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -841,7 +841,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "manage_todos",
-                "description": "Manages this session's live on-screen task checklist (Ajan Planı). For work with 3+ real steps, create all steps once with batch_create; the first step starts by itself. When a step is finished, mark it 'done' in the same turn as the next step's first call; the next step then starts by itself, so do not send 'in_progress'. A fully finished plan needs no 'clear'; use action='clear' only to drop a plan that is no longer valid (only_done=true removes only completed tasks).",
+                "description": "This session's on-screen task checklist (Ajan Planı). For work with 3+ real steps, create all steps once with batch_create; the first step starts by itself. When a step is finished, mark it 'done' in the same turn as the next step's first call; the next step then starts by itself, so do not send 'in_progress'. A finished plan needs no 'clear'; use it only to drop a plan that is no longer valid.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -851,7 +851,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
                         "status": { "type": "string", "enum": ["pending", "in_progress", "done"] },
                         "tasks": { "type": "array", "items": { "type": "string" }, "description": "List of task descriptions for batch_create" },
                         "replace": { "type": "boolean", "description": "Reset existing list on batch_create" },
-                        "only_done": { "type": "boolean", "description": "For action='clear': true clears only completed tasks; false (default) clears the entire session plan" }
+                        "only_done": { "type": "boolean", "description": "With clear: remove only completed tasks" }
                     },
                     "required": ["action"]
                 }
@@ -932,3 +932,25 @@ mod skills_module13_tests {
     }
 }
 
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    /// Bu metin her isteğe girer: kısa kalmalı, hiçbir aracın adı da kaybolmamalı.
+    #[test]
+    fn the_tool_list_is_short_and_complete() {
+        let schema = builtin_agent_tools_schema();
+        let text = schema.to_string();
+        assert_eq!(text, builtin_agent_tools_schema().to_string(), "turlar arasında değişirse önbellek düşer");
+        assert_eq!(schema.as_array().unwrap().len(), 22);
+        for name in [
+            "browser_navigate_back", "browser_find", "browser_fill_form", "browser_select_option", "browser_hover", "browser_press_key", "browser_wait_for", "browser_take_screenshot", "browser_evaluate",
+            "browser_console_messages", "browser_network_requests", "browser_tabs", "browser_resize", "browser_handle_dialog", "browser_mouse_wheel", "browser_mouse_click_xy", "browser_close",
+            "capture_screenshot", "get_window_tree", "get_applications_and_windows_list", "open_application", "activate_element", "click_element", "type_into_element", "invoke_element", "set_value",
+            "select_option", "scroll_element", "press_key_global", "mouse_drag", "execute_sequence", "spawn_subagent", "read_session", "note_write", "only_done", "replace_all", "tail_chars",
+        ] {
+            assert!(text.contains(name), "{name} şemadan düşmüş");
+        }
+        assert!(text.chars().count() < 12_000, "{} harf", text.chars().count());
+    }
+}
