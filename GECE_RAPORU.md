@@ -339,6 +339,75 @@ Kaydetme 3 ms yavaşladı: önceki hâl de diske yazılıyor. Wine'da dosya açm
 
 ### Çakışabilecek dosyalar
 `memory/src/notes_skills.rs` ve `extras.rs` (13 ile), `memory/src/lib.rs`, `app/src/server/workspace_api.rs` (11 ile; farklı işlevler), `tools_memory.rs`, `library_queue.rs` (6 ile).
+
+## 12. Zamanlayıcı ve arka plan işleri · `sistem-12-zamanlayici` · kısmen (ekranda geçmiş ve sıradaki zaman görünmüyor, alt ajan önbelleği yalnızca incelendi)
+
+Commit `c21fc02`.
+
+**Karar: zamanlayıcı ve arka plan işleri sökülüp baştan kuruldu.** Cron ayrıştırması artık [croner](https://crates.io/crates/croner) 5.1.3 (MIT) paketinde. Veritabanı aynı dosya; iki sütun eklendi, eski görevler ve geçmiş açılıyor (testi var).
+
+### Ne vardı
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| "Komut" türü görev yalnızca `default` adlı bir kuyruğa satır ekliyordu; o kuyruğu çalıştıran yok. | **Zamanlanmış komut hiç çalışmıyordu**, ekranda "ok" yazıyordu |
+| Her bakış 60 sn + gecikmeyle kayıyor, yalnızca o anki dakika sınanıyordu. Sohbet sıra beklerken ya da uygulama kapalıyken tur atlanıyordu. | Görev o gün hiç çalışmıyordu (notundaki sorun, doğru) |
+| Görevler, bakım ve saat aynı döngüde birbirini bekliyordu. | Uzun bir eşitleme ötekileri geciktiriyordu |
+| "Sağlık" görevi yalnızca dosya boyuna bakıp her zaman "ok" diyordu. | Bozuk veritabanı fark edilmezdi |
+| Araç listesindeki "iptal" yalnızca etiketi değiştiriyordu. Sohbetteki Durdur da PowerShell'i kapatmıyordu. | Komut arkada sürüyordu |
+| Biten işin haberi, tam o anda yazan kullanıcının turunu kesebiliyordu. Uzaktan erişim açıkken ikinci yol 401 alıyordu. Çalışan model yoksa haber kayboluyordu. | Yarım yanıt ya da kayıp haber |
+| Kullanıcı Durdur'a basınca bekleyen haber sohbeti yeniden başlatıyordu. | Durdur tutmuyordu |
+| Süresi dolup arka plana geçen komutlar 8 iş sınırına sayılmıyordu. Biten işi durdurmak sonucunu "killed" yapıyordu. Liste `job_10`, `job_2` diye sıralanıyordu. Kimlikler her açılışta `job_1`'den başlıyordu. | Yanlış iş, yanlış sonuç |
+| Alt ajanın hatası, boş ya da yarım kesilmiş yanıtı başarı sayılıyordu. | Ana model eksik sonucu doğru sanıyordu |
+| Bozuk görev dosyası boş liste görünüyordu. | Görevler silinmiş sanılırdı |
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Kaçan zaman | [Claude Desktop](https://code.claude.com/docs/en/desktop-scheduled-tasks) (kapalı): son 7 günden tek telafi | Tek telafi, gün sınırı yok | Bildirim yok |
+| Nereye yazar | Claude Desktop ve [Open WebUI](https://docs.openwebui.com/features/chat-conversations/chat-features/automations.md): her çalışmaya sohbet. [ChatGPT](https://help.openai.com/en/articles/10291617-tasks-in-chatgpt): istenirse tek sohbet | Görevin adını taşıyan tek sohbet; silinirse yenisi | Çalışma başına sohbet seçeneği yok |
+| En sık | Claude Desktop formu ve ChatGPT: saatte bir | Dakikada bir | |
+| Geçmiş | Claude Desktop ve Open WebUI: ekranda | Son 200 çalışma, çıktısıyla: `GET /api/scheduled-tasks/{id}/runs` | **Ekranı yok** |
+| Diğer | "Şimdi çalıştır", tek seferlik görev, göreve özel izin | Yok | **Üçü de yok**, arayüz ister |
+
+### Ölçüm (aynı makine, Wine, sürüm derlemesi)
+| | `main` | dal |
+|---|---|---|
+| Her gün 09.30 görevi, 1.000 gün, bakışlar 0–2 sn kayarken (benzetim) | 990 kez çalıştı | **1.000** |
+| İş yokken bir bakış, 50 görev | 4,4 ms | 3,6 ms |
+
+İlk yazdığım hâl bir bakışta 131 ms harcıyordu; ölçünce görülüp düzeltildi. Başka ürünle yan yana ölçülmedi.
+
+### Ne değişti
+- `scheduler/src/cron.rs`, `store.rs`: her görevin sıradaki zamanı dosyada durur. Kaçan zamanlar tek çalışmaya iner. Saat geri alınırsa görev donmaz. Uygulama ölürse yarım çalışma "yarıda kaldı" diye kapanır. `tool_queue.rs`: araç listesi, içi aynı.
+- `app/src/server/background.rs`: komut görevi kendi sohbetinde gerçek bir tur olur. Süren sohbeti bekler; model kapalıysa 30 dakika dener, sonra nedenini yazar. Sağlık görevi her veritabanını SQLite'ın `quick_check` denetiminden geçirir.
+- `app/src/server/bg_jobs.rs`: baştan. Her işin tek kilidi ve bir izleyicisi var. Haberler artık HTTP ile değil, doğrudan sohbete gider.
+- `chat/mod.rs`: `api_send_message` içi `start_turn` oldu; kendiliğinden başlayan tur kullanıcıyı kesmek yerine 409 alır. `chat/tool_runner.rs`, `agent_tools_exec.rs`: iptal gerçek süreci kapatır, alt ajan hatası hata olarak döner.
+- Görev oluştururken bilinmeyen tür ve boş komut geri çevrilir. Listede son hata nedeniyle görünür.
+- **Araç şeması ve sistem metni değişmedi.** İş kimliğinin biçimi `job_1` yerine `job_mwux_1` oldu.
+
+### Alt ajan ve önbellek (istediğin gibi düzeltilmedi)
+Bulgu doğru görünüyor. `chat/tool_runner.rs` içindeki alt ajan isteği motora yuva numarası vermiyor ve Strata tek yuvayla açılıyor (`strata_mgr.rs:514`, `parallel=1`). Kodu okuyunca beklenen: istek ana sohbetin yuvasına düşer ve önbelleğini siler. Modelle ölçülmedi. Zamanlanmış komutlar için de aynısı geçerli.
+
+### Test
+581 geçti, 20 kaldı; kalan liste `main` ile aynı. Clippy temiz. Eski kodda ayrıca koşulup kaldığı görülenler: biten işin sonucunun değişmesi, sınıra sayılmayan işler, liste sırası, başarı sayılan alt ajan hatası. Öteki sorunlar kod okunarak bulundu; yeni testleri dalda geçiyor, eski kodda aynı test koşulamıyor çünkü işlevler yok.
+
+Arka plan işlerinin PowerShell isteyen üç testi Wine'da iki tarafta da kalıyor, yani **PowerShell ile durdurma Windows'ta sınanmalı**. Aynı kod `cmd.exe` ile Wine'da sınandı.
+
+croner için bir güvenlik duyurusuna rastlamadım, ama paketin RustSec sayfası açılmadığı için bu kesin değil.
+
+### Windows'ta denenecek
+1. İki dakika sonrasına "komut" görevi kur. Görevin adıyla yeni bir sohbet açılıp yanıt gelmeli.
+2. Görev saatinde Minus kapalı olsun, sonra aç: görev yaklaşık 15 saniye içinde bir kez çalışmalı.
+3. Modele `Start-Sleep 50` çalıştırt ve Durdur'a bas. Görev Yöneticisi'nde `pwsh` kapanmalı.
+4. Uzun bir arka plan işi başlat, biterken başka bir şey yaz: yanıtın kesilmemeli, iş haberi ardından gelmeli.
+
+### Karar vermen gerekenler
+- **Zamanlanmış komutlar artık gerçekten çalışıyor ve araç kullanabiliyor**, başında kimse yokken de. Eskiden kurulmuş komut görevlerin varsa birleştirmeden önce bir bak; istemediklerini duraklat.
+- `default` kuyruğunda eski komutlar birikmiş olabilir (Otomasyon ekranındaki kuyruk). Dokunmadım.
+- Otomasyon ekranına geçmiş, sıradaki zaman ve "şimdi çalıştır" eklensin mi? İlk ikisinin sunucu tarafı hazır.
+
+### Çakışabilecek dosyalar
+`agent_tools_exec.rs` (11 ile, farklı satırlar). 11 birleşince `bg_jobs.rs` içindeki `strip_ps_error_noise` yerine oradaki `PsErrorFilter` kullanılabilir. `app/src/server/mod.rs`, `Cargo.lock` (14 ile). `auth_mw.rs` içindeki iç haber belirteci (`internal_recall_token`) artık kullanılmıyor; 24'ün işi olduğu için silmedim.
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
