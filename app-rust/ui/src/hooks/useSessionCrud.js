@@ -87,7 +87,7 @@ export function useSessionCrud({
       });
     try {
       const d = await api(
-        `/api/sessions/${encodeURIComponent(id)}?limit=2000`,
+        `/api/sessions/${encodeURIComponent(id)}?limit=100000`,
         ctrl ? { signal: ctrl.signal } : {}
       );
       if (openSeqRef.current !== seq || activeSessionRef.current !== id) return;

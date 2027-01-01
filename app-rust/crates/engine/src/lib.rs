@@ -1,14 +1,10 @@
 //! Birleşik çıkarım motoru katmanı (`minus-engine`).
 
-pub mod kv_slot;
-pub mod offload;
 pub mod router;
 pub mod telemetry;
 
-pub use kv_slot::{attach_stream_usage_option, kv_slot_filename, restore_llama_kv_slot, save_llama_kv_slot};
-pub use offload::{plan_offload, HardwareBudget, MtpConfig, OffloadPlan};
-pub use router::{AdmissionController, AdmissionPermit, BackendKind, EngineEndpoint, EngineRouter, RouteDecision, TaskClass};
-pub use telemetry::{ProfileStatsStore, TurnStatRecord, UsageTelemetry};
+pub use router::{AdmissionController, AdmissionPermit, BackendKind, EngineEndpoint, EngineRouter};
+pub use telemetry::{attach_stream_usage_option, ProfileStatsStore, TurnStatRecord, UsageTelemetry};
 
 #[cfg(test)]
 mod tests {
@@ -36,15 +32,6 @@ mod tests {
     }
 
     #[test]
-    fn offload_planner_reserves_headroom_and_enables_mtp_for_qwen4() {
-        let hw = HardwareBudget { vram_total_mib: 24_576, vram_free_mib: 22_000, ram_free_mib: 32_768, cpu_cores: 16 };
-        let plan = plan_offload("Qwen4-35B-A3B-UD-IQ3_S", 14_000, &hw);
-        assert_eq!(plan.model_family, "qwen4");
-        assert!(plan.mtp.enabled);
-        assert_eq!(plan.threads, 12);
-    }
-
-    #[test]
     fn profile_stats_store_records_and_summarizes() {
         let tmp = std::env::temp_dir().join(format!("minus_stats_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -68,17 +55,6 @@ mod tests {
             .unwrap();
         assert_eq!(store.summary(10)["by_model"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn kv_slot_filename_sanitizes_path_traversal() {
-        let f = kv_slot_filename("../bad/id:1");
-        assert!(f.starts_with("slot____bad_id_1_") && f.ends_with(".bin"));
-        // Farklı session_id'ler aynı temizlenmiş öneke düşse bile hash sayesinde çakışmamalı
-        assert_ne!(kv_slot_filename("a/b"), kv_slot_filename("a:b"));
-        let long_a = format!("{}A", "x".repeat(64));
-        let long_b = format!("{}B", "x".repeat(64));
-        assert_ne!(kv_slot_filename(&long_a), kv_slot_filename(&long_b));
     }
 
     #[tokio::test]
@@ -108,35 +84,5 @@ mod tests {
             !ac.should_preempt_low(),
             "iptal edilen high waiter sonrası preempt_low temizlenmeli"
         );
-    }
-
-    #[test]
-    fn offload_planner_handles_cpu_only_and_oom_warning_and_kv_slot_default() {
-        let cpu_hw = HardwareBudget {
-            vram_total_mib: 0,
-            vram_free_mib: 0,
-            ram_free_mib: 8_192,
-            cpu_cores: 8,
-        };
-        let plan = plan_offload("Qwen4-35B-A3B", 20_000, &cpu_hw);
-        assert_eq!(plan.n_gpu_layers, "0");
-        assert!(!plan.flash_attn);
-        assert_eq!(plan.driver_headroom_mib, 0);
-        assert!(
-            plan.notes.iter().any(|n| n.contains("CPU-only")),
-            "CPU-only notu eksik: {:?}",
-            plan.notes
-        );
-        assert!(
-            plan.notes.iter().any(|n| n.contains("Bellek uyarısı")),
-            "OOM bellek uyarısı eksik: {:?}",
-            plan.notes
-        );
-
-        assert_eq!(kv_slot_filename(""), "slot_default.bin");
-        assert_eq!(kv_slot_filename("   "), "slot_default.bin");
-        assert_eq!(kv_slot_filename("...///"), "slot_default.bin");
-        let s1 = kv_slot_filename("sess-1");
-        assert!(s1.starts_with("slot_sess-1_") && s1.ends_with(".bin"));
     }
 }

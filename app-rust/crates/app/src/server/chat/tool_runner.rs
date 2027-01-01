@@ -812,10 +812,13 @@ pub(super) async fn run_round_tools(
                         "content": tm.get("content").cloned().unwrap_or(json!(""))
                     }));
                 }
-                if !tool_image_paths.is_empty()
-                    && let Some(vision_msg) = build_tool_images_user_message(&tool_image_paths) {
+                if !tool_image_paths.is_empty() {
+                    if sees_no_images(request_model) {
+                        append_user_message_merged(messages, NO_VISION_NOTE);
+                    } else if let Some(vision_msg) = build_tool_images_user_message(&tool_image_paths) {
                         messages.push(vision_msg);
                     }
+                }
                 outside_images.retain(|p| allowed_image_roots.iter().any(|root| p.starts_with(root)));
                 if !outside_images.is_empty() {
                     if sees_no_images(request_model) {
@@ -952,6 +955,15 @@ fn is_screen_message(message: &Value) -> bool {
     message["content"][0]["text"].as_str().is_some_and(|t| t.ends_with(SCREEN_NOTE) || t.ends_with(OUTSIDE_NOTE)) && message["content"][1]["type"] == "image_url"
 }
 
+/// Aracın getirdiği resim: ekran, sayfa, dış araç ya da modelin `read_file` ile açtığı dosya.
+fn is_tool_image(message: &Value) -> bool {
+    message["content"][0]["text"].as_str().is_some_and(|t| t.starts_with(minus_memory::TOOL_IMAGE_NOTE)) && message["content"][1]["type"] == "image_url"
+}
+
+pub(super) fn has_tool_images(messages: &[Value]) -> bool {
+    messages.iter().any(is_tool_image)
+}
+
 fn blank_screen(message: &mut Value) {
     message["content"] = json!([{ "type": "text", "text": "[eski araç resmi kaldırıldı]" }]);
 }
@@ -970,15 +982,20 @@ fn drop_old_screens(messages: &mut [Value], ctx_size: u64) {
 
 static BLIND_MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Model yeniden açılırken görsel desteği eklenmiş olabilir.
+pub(super) fn forget_blind_models() {
+    BLIND_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn sees_no_images(model: &str) -> bool {
     BLIND_MODELS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m == model)
 }
 
-/// Motor "görsel okuyamıyorum" dediyse ekran görüntüleri çıkarılır ki iş yazılı araçlarla sürsün. Çıkarılacak görüntü
+/// Motor "görsel okuyamıyorum" dediyse araçların getirdiği resimler çıkarılır ki iş yazılı araçlarla sürsün. Çıkarılacak resim
 /// yoksa `false` döner: o zaman görseli kişi eklemiştir ve hatayı görmelidir.
-pub(super) fn go_on_without_screens(model: &str, messages: &mut Vec<Value>) -> bool {
+pub(super) fn go_on_without_images(model: &str, messages: &mut Vec<Value>) -> bool {
     let mut any = false;
-    for m in messages.iter_mut().filter(|m| is_screen_message(m)) {
+    for m in messages.iter_mut().filter(|m| is_tool_image(m)) {
         blank_screen(m);
         any = true;
     }
@@ -1063,7 +1080,7 @@ mod screen_image_tests {
         assert!(message["content"][3]["text"].as_str().unwrap().contains("1 resim daha var") && message.to_string().len() < 400_000);
 
         let mut messages = vec![message];
-        assert!(go_on_without_screens("kor-mcp", &mut messages) && !serde_json::to_string(&messages).unwrap().contains("image_url"));
+        assert!(go_on_without_images("kor-mcp", &mut messages) && !serde_json::to_string(&messages).unwrap().contains("image_url"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1086,10 +1103,10 @@ mod screen_image_tests {
     #[test]
     fn a_model_without_eyes_goes_on_with_written_tools() {
         let mut messages = vec![json!({ "role": "user", "content": "tıkla" }), shot(1)];
-        assert!(go_on_without_screens("kor-model", &mut messages) && sees_no_images("kor-model") && !sees_no_images("goren"));
+        assert!(go_on_without_images("kor-model", &mut messages) && sees_no_images("kor-model") && !sees_no_images("goren"));
         assert!(!serde_json::to_string(&messages).unwrap().contains("image_url"));
         let mut own = vec![json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:x" } }] })];
-        assert!(!go_on_without_screens("kor-2", &mut own), "kişinin kendi fotoğrafı sessizce atılmaz");
+        assert!(!go_on_without_images("kor-2", &mut own), "kişinin kendi fotoğrafı sessizce atılmaz");
     }
 }
 

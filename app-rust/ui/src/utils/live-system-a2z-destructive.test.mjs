@@ -384,7 +384,6 @@ test("A2Z-G: Tüm v4 alt sistemleri (Proxy, Engine, RAG, Graph, Audio, Automatio
     "/v1/models",
     "/api/monitor",
     "/api/stats",
-    "/api/engine/route",
     "/api/rag/stats",
     "/api/rag/embed/config",
     "/api/scheduled-tasks",
@@ -503,20 +502,13 @@ test("A2Z-H: Kalan tüm uçlar — Upload-Drop, Undo/Revert, Git, Launch-Profile
   assert.equal(gitInject.status, 200);
   assert.equal((await gitInject.json()).ok, false, "İzin dışı git op engellenmeli");
 
-  // 4. /api/agents/launch-profile & /api/engine/offload-plan
+  // 4. /api/agents/launch-profile
   const lpRes = await fetch(`${BASE_URL}/api/agents/launch-profile`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ agent: "claude", lean: true }),
   });
   assert.equal(lpRes.status, 200);
-
-  const offRes = await fetch(`${BASE_URL}/api/engine/offload-plan`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model_size_gb: 14, vram_gb: 12 }),
-  });
-  assert.equal(offRes.status, 200);
 
   // 5. /api/browser/parallel-fetch: boş dizi -> ok:false
   const pfEmpty = await fetch(`${BASE_URL}/api/browser/parallel-fetch`, {

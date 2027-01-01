@@ -847,7 +847,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 });
             }
             if matches!(&outcome.error, Some(stream_round::StreamError::Failed(m)) if m == stream_round::NO_VISION_ERROR)
-                && tool_runner::go_on_without_screens(&request_model, &mut messages)
+                && tool_runner::go_on_without_images(&request_model, &mut messages)
             {
                 continue;
             }
@@ -1415,12 +1415,6 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             }
         });
         push(Bytes::from(format!("data: {ev_usage}\n\n")));
-        if !sent_stopped {
-            push(Bytes::from_static(
-                b"data: {\"type\":\"stream_stopped\",\"reason\":\"completed\"}\n\n",
-            ));
-        }
-        push(Bytes::from_static(b"data: [DONE]\n\n"));
         let final_cp_status = if job_bg.inner.lock().map(|g| g.cancelled).unwrap_or(false) {
             "interrupted"
         } else if had_stream_error || (sent_stopped && full_text.is_empty()) {
@@ -1538,7 +1532,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             let asst_save = saved_text;
             let save_ok = tokio::task::spawn_blocking(move || {
                 if user_msg_persisted_in_db {
-                    let _ = finalize_turn_assistant_message(
+                    let saved = finalize_turn_assistant_message(
                         &db_path,
                         &sid_save,
                         &agent_save,
@@ -1551,6 +1545,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     if let Some((skip, keep_drafts)) = settle {
                         self_review::settle_rows(&db_path, &sid_save, skip, keep_drafts);
                     }
+                    saved
                 } else {
                     save_direct_turn_to_session_db_with_llm_user(
                         &db_path,
@@ -1564,11 +1559,15 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                         &reasoning_save,
                         actual_in as i64,
                         actual_out as i64,
-                    );
+                    )
                 }
             })
             .await
-            .is_ok();
+            .unwrap_or(false);
+            if !save_ok {
+                let ev = json!({ "type": "error", "error": "Yanıt sohbete kaydedilemedi; sohbeti yeniden açınca görünmez. Gerekliyse şimdi kopyala." });
+                push(Bytes::from(format!("data: {ev}\n\n")));
+            }
             if save_ok && !had_stream_error && turn_is_current {
                 snapshot_session_live_messages(&sid_bg, &active_model, &sent_effort, &messages);
                 live_history_saved = true;
@@ -1577,6 +1576,13 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 crate::memory::learn_from_turn(crate::memory::Memory::new(&state_bg.paths), content_bg.clone());
             }
         }
+        // "Bitti" haberi kayıttan sonra gider: o anda yenilenen ya da kapanan pencere yanıtı kaybetmez.
+        if !sent_stopped {
+            push(Bytes::from_static(
+                b"data: {\"type\":\"stream_stopped\",\"reason\":\"completed\"}\n\n",
+            ));
+        }
+        push(Bytes::from_static(b"data: [DONE]\n\n"));
         // Yanıt başlamadan durdurulan ya da hatayla biten turun istemi yalnızca veritabanındadır.
         if turn_is_current && !live_history_saved {
             invalidate_session_prefix_cache(&sid_bg);

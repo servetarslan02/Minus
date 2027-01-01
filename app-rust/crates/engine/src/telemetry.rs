@@ -335,6 +335,15 @@ impl ProfileStatsStore {
     }
 }
 
+/// Akışlı isteğe token sayımını ekletir; istemci kendi seçimini yazdıysa dokunulmaz.
+pub fn attach_stream_usage_option(payload: &mut Value) {
+    if payload.get("stream").and_then(|v| v.as_bool()) == Some(true)
+        && let Some(obj) = payload.as_object_mut() {
+            obj.entry("stream_options")
+                .or_insert_with(|| json!({ "include_usage": true }));
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

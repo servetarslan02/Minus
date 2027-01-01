@@ -61,7 +61,7 @@ export function useAppTelemetry({
   const loadSessions = async (q) => {
     const query = q !== undefined ? q : sbSearchRef.current;
     try {
-      const d = await api(`/api/sessions?limit=90&q=${encodeURIComponent(query ?? "")}`);
+      const d = await api(`/api/sessions?limit=500&q=${encodeURIComponent(query ?? "")}`);
       const list = d.sessions || [];
       setSessions(list);
       setSessionCtxById((prev) =>

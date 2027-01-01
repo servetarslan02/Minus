@@ -190,7 +190,13 @@ pub(super) async fn run_stream_round(request: RoundRequest<'_>, mut progress: Tu
             }
             continue;
         }
-        let event = json!({ "type": "error", "error": error.into_message() });
+        let message = error.into_message();
+        if message == NO_VISION_ERROR && super::tool_runner::has_tool_images(request.messages) {
+            // Aracın getirdiği resim çıkarılıp iş yazıyla sürer; kişiye hata gösterilmez.
+            outcome.error = Some(StreamError::Failed(message));
+            return outcome;
+        }
+        let event = json!({ "type": "error", "error": message });
         push_sse_event(request.job_bg, Bytes::from(format!("data: {event}\n\n")));
         *progress.sent_stopped = true;
         outcome.should_break = true;

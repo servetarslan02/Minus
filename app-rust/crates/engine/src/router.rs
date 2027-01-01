@@ -1,4 +1,4 @@
-//! Çoklu motor yönlendirici (`EngineRouter`), görev sınıfları ve öncelikli kabul/preemption.
+//! Çalışan motorun seçimi (`EngineRouter`) ve öncelikli istek kabulü.
 
 use minus_core::AppPaths;
 use serde::{Deserialize, Serialize};
@@ -30,30 +30,10 @@ pub struct EngineEndpoint {
     pub priority: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskClass {
-    Interactive,
-    DeepReasoning,
-    FastSummary,
-    Embedding,
-    Vision,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RouteDecision {
-    pub endpoint: EngineEndpoint,
-    pub model: String,
-    pub reasoning_effort: String,
-    pub max_tokens: u32,
-}
-
 #[derive(Clone)]
 pub struct EngineRouter {
     pub endpoints: Vec<EngineEndpoint>,
     pub default_model: String,
-    pub fast_model: Option<String>,
-    pub embed_model: Option<String>,
 }
 
 fn parse_endpoint_host_port(base_url: &str) -> Option<(String, u16)> {
@@ -110,14 +90,9 @@ async fn probe_endpoint_health(base_url: &str) -> bool {
         }
     }
     let health_url = format!("{key}/health");
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(300))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let alive = match client.get(&health_url).send().await {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(reqwest::Client::new);
+    let alive = match client.get(&health_url).timeout(Duration::from_millis(300)).send().await {
         Ok(resp) => {
             let code = resp.status().as_u16();
             resp.status().is_success() || code == 401 || code == 403
@@ -148,7 +123,7 @@ impl EngineRouter {
             },
         ];
         endpoints.sort_by_key(|e| e.priority);
-        Self { endpoints, default_model, fast_model: None, embed_model: None }
+        Self { endpoints, default_model }
     }
 
     pub async fn select_active_endpoint(&self, _paths: &AppPaths) -> Option<EngineEndpoint> {
@@ -158,26 +133,6 @@ impl EngineRouter {
             }
         }
         None
-    }
-
-    pub async fn route(&self, paths: &AppPaths, task: TaskClass) -> Option<RouteDecision> {
-        let endpoint = self.select_active_endpoint(paths).await?;
-        let (model, reasoning_effort, max_tokens) = match task {
-            TaskClass::Interactive => (self.default_model.clone(), "high".into(), 8192),
-            TaskClass::DeepReasoning => (self.default_model.clone(), "xhigh".into(), 16384),
-            TaskClass::FastSummary => (
-                self.fast_model.clone().unwrap_or_else(|| self.default_model.clone()),
-                "off".into(),
-                1024,
-            ),
-            TaskClass::Embedding => (
-                self.embed_model.clone().unwrap_or_else(|| self.default_model.clone()),
-                "off".into(),
-                0,
-            ),
-            TaskClass::Vision => (self.default_model.clone(), "medium".into(), 4096),
-        };
-        Some(RouteDecision { endpoint, model, reasoning_effort, max_tokens })
     }
 }
 
@@ -318,8 +273,6 @@ mod tests {
                 priority: 1,
             }],
             default_model: "m".into(),
-            fast_model: None,
-            embed_model: None,
         };
         let paths = AppPaths::from_env();
         assert!(router.select_active_endpoint(&paths).await.is_none());

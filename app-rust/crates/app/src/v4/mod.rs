@@ -35,11 +35,6 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/monitor/replay/{id}", get(proxy::api_monitor_replay))
         .route("/api/stats", get(proxy::api_profile_stats))
         .route("/api/agents/launch-profile", post(proxy::api_agent_launch_profile))
-        // Motor, VRAM planlayıcı & KV-slot
-        .route("/api/engine/route", get(engine::api_engine_route))
-        .route("/api/engine/offload-plan", post(engine::api_engine_offload_plan))
-        .route("/api/engine/kv-slot/save", post(engine::api_kv_slot_save))
-        .route("/api/engine/kv-slot/restore", post(engine::api_kv_slot_restore))
         // Hibrit RAG
         .route("/api/rag/stats", get(rag::api_rag_stats))
         .route("/api/rag/embed/config", get(rag::api_rag_embed_config_get).post(rag::api_rag_embed_config_post))

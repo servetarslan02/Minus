@@ -220,7 +220,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
         || path.starts_with("/api/scheduled-tasks/")
         || path.starts_with("/api/strata/")
         || path.starts_with("/api/maintenance/")
-        || path.starts_with("/api/engine/kv-slot/")
         || path.starts_with("/api/tool-tasks/")
         || path.starts_with("/api/logs/")
         || path.starts_with("/api/unity/")
@@ -495,7 +494,6 @@ mod tests {
         assert!(is_tool_execution_path("/api/models/configure"));
         assert!(is_tool_execution_path("/api/dialog/pick"));
         assert!(is_tool_execution_path("/api/logs/server.log"));
-        assert!(is_tool_execution_path("/api/engine/kv-slot/save"));
         assert!(is_tool_execution_path("/api/notes"));
         assert!(is_tool_execution_path("/api/notes/gizli.md"));
         assert!(is_tool_execution_path("/api/todos/clear"));

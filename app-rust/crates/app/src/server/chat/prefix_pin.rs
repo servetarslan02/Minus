@@ -64,6 +64,7 @@ pub(crate) fn forget() {
 
 /// Yeni açılan Strata hazır olunca ortak öneki arka planda okutur; ilk mesaj soğuk okumayı beklemez.
 pub(crate) fn spawn_warmup(state: Arc<AppState>) {
+    super::tool_runner::forget_blind_models();
     forget();
     tokio::spawn(async move {
         let tools = builtin_agent_tools_schema();

@@ -202,7 +202,7 @@ export default function ChatSidebar({ ctx }) {
         aria-current={active ? "page" : undefined}
         role={isRenaming ? undefined : "button"}
         tabIndex={isRenaming ? undefined : 0}
-        title={isRenaming ? undefined : title}
+        title={isRenaming ? undefined : s.match ? `${title}\n…${s.match}…` : title}
         onKeyDown={(e) => {
           if (isRenaming || e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
           e.preventDefault();

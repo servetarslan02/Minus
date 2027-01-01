@@ -55,8 +55,8 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
     reasoning_text: &str,
     input_tokens: i64,
     output_tokens: i64,
-) {
-    if let Err(e) = with_db_write(session_db, |conn| {
+) -> bool {
+    let saved = with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
         let title_snippet = title_of(user_text);
         tx.execute(
@@ -129,9 +129,12 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
             params![input_tokens, output_tokens, sid],
         )?;
         tx.commit()
-    }) {
+    });
+    if let Err(e) = &saved {
+
         eprintln!("[minus] save_direct_turn_to_session_db hatası (sid={sid}): {e}");
     }
+    saved.is_ok()
 }
 
 pub(super) fn persist_turn_user_message(

@@ -102,10 +102,36 @@ fn estimate_loaded_items_context_len(items: &[Value]) -> i64 {
     total
 }
 
+/// İçinde aranan söz geçen sohbetler ve geçtiği yerin kısa metni. Yalnız kullanıcının ve modelin yazdığına bakılır.
+fn sessions_saying(conn: &rusqlite::Connection, needle: &str) -> rusqlite::Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, text FROM (
+            SELECT session_id, id, CASE WHEN json_valid(message_json) AND json_extract(message_json, '$.role') IN ('user', 'assistant')
+                THEN json_extract(message_json, '$.content') END AS text
+            FROM session_items)
+         WHERE typeof(text) = 'text' AND text != '' ORDER BY id DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut found = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let (sid, text) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+        if found.contains_key(sid) {
+            continue;
+        }
+        let folded = minus_core::fold_tr_lower(text);
+        if let Some(at) = folded.find(needle) {
+            let start = folded[..at].chars().count().saturating_sub(40);
+            let near: String = text.chars().skip(start).take(140).collect();
+            found.insert(sid.to_string(), near.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    Ok(found)
+}
+
 /// Bütün sohbetler içinden aranan metne uyanların son kullanılanları (yıldızlılar önce). Ayrıntılar yalnızca bunlar
 /// için okunur.
 /// Hiç yazılmamış sohbet listeye girmez; ilk mesajı hazırlanan (`running`) girer.
-fn newest_sessions(conn: &rusqlite::Connection, running: &std::collections::HashSet<String>, metrics: &serde_json::Map<String, Value>, needle: &str, limit: usize) -> rusqlite::Result<Vec<String>> {
+fn newest_sessions(conn: &rusqlite::Connection, running: &std::collections::HashSet<String>, metrics: &serde_json::Map<String, Value>, needle: &str, saying: &HashMap<String, String>, limit: usize) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT s.id, COALESCE(s.title, ''), COALESCE(s.working_dir, ''), COALESCE(s.starred, 0),
                 COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0),
@@ -122,7 +148,7 @@ fn newest_sessions(conn: &rusqlite::Connection, running: &std::collections::Hash
         }
         if !needle.is_empty() {
             let (title, dir): (String, String) = (row.get(1)?, row.get(2)?);
-            if ![&title, &dir, &id].iter().any(|s| minus_core::fold_tr_lower(s).contains(needle)) {
+            if !saying.contains_key(&id) && ![&title, &dir, &id].iter().any(|s| minus_core::fold_tr_lower(s).contains(needle)) {
                 continue;
             }
         }
@@ -169,7 +195,10 @@ pub(super) async fn api_list_sessions(
             load_web_metrics(&state.paths.web_metrics_json)
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
-            let wanted = newest_sessions(&conn, &running_ids, &metrics_map, &minus_core::fold_tr_lower(&query), limit.max(0) as usize).unwrap_or_else(|e| {
+            let needle = minus_core::fold_tr_lower(query.trim());
+            // Bir iki harf her sohbette geçer; öylesi yalnız başlıkta aranır.
+            let saying = if needle.chars().count() < 3 { HashMap::new() } else { sessions_saying(&conn, &needle).unwrap_or_default() };
+            let wanted = newest_sessions(&conn, &running_ids, &metrics_map, &needle, &saying, limit.max(0) as usize).unwrap_or_else(|e| {
                 eprintln!("[minus] sohbet listesi okunamadı: {e}");
                 Vec::new()
             });
@@ -245,7 +274,8 @@ pub(super) async fn api_list_sessions(
                         "item_count": item_count,
                         "context_len": ctx_len,
                         "running": is_running,
-                        "branch": branch
+                        "branch": branch,
+                        "match": saying.get(&id)
                     }))
                 };
                 if let Ok(rows) = stmt.query_map(params![wanted], mapper) {
@@ -393,6 +423,21 @@ pub(super) fn strip_heavy_base64_for_ui(val: &mut Value) {
     }
 }
 
+/// Ekranda araç çıktısının başı görünür; uzun sohbet açılırken gerisi taşınmaz.
+fn shorten_tool_output_for_ui(message: &mut Value) {
+    const SHOWN: usize = 4000;
+    if message["role"] != "tool" {
+        return;
+    }
+    for path in ["/content", "/tool_meta/stdout", "/tool_meta/stderr"] {
+        if let Some(Value::String(text)) = message.pointer_mut(path)
+            && let Some((end, _)) = text.char_indices().nth(SHOWN)
+        {
+            text.truncate(end);
+        }
+    }
+}
+
 /// `data:<tür>;base64,<veri>` parçalarını çıkarır, çevresindeki metin kalır.
 fn without_base64_runs(text: &str) -> String {
     const MARK: &str = ";base64,";
@@ -424,7 +469,7 @@ pub(super) async fn api_get_session(
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(300)
-        .clamp(1, 2000);
+        .clamp(1, 100_000);
     let res = tokio::task::spawn_blocking(move || {
     let mut payload = json!({
         "session": Value::Null,
@@ -471,6 +516,7 @@ pub(super) async fn api_get_session(
                         let mut msg = msg_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
                         minus_tools::legacy::upgrade_stored_message(&mut msg);
                         strip_heavy_base64_for_ui(&mut msg);
+                        shorten_tool_output_for_ui(&mut msg);
                         let usage = usage_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
                         let item_id = match r.get_ref(0) {
                             Ok(rusqlite::types::ValueRef::Integer(i)) => json!(i),
@@ -1486,6 +1532,43 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_is_found_by_what_was_said_in_it() {
+        let root = unique_tmp_root("icerik");
+        let db = setup_fork_db(&root);
+        with_db_write(&db, |conn| {
+            conn.execute("INSERT INTO sessions (id, created_at, title) VALUES ('gezi', '2026-01-01T00:00:00Z', 'Plan'), ('arac', '2026-01-01T00:00:00Z', 'Başka')", [])?;
+            let rows = [
+                ("gezi", 0, json!({ "role": "user", "content": "Yazın IĞDIR'a gidip Ağrı Dağı'nı görmek istiyorum" }).to_string()),
+                ("arac", 0, json!({ "role": "tool", "content": "ığdır" }).to_string()),
+                ("arac", 1, "bozuk satır ığdır".to_string()),
+            ];
+            for (sid, pos, message) in rows {
+                conn.execute("INSERT INTO session_items (session_id, position, item_type, message_json) VALUES (?1, ?2, 'message', ?3)", params![sid, pos, message])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let needle = minus_core::fold_tr_lower("ığdır");
+        let saying = sessions_saying(&conn, &needle).unwrap();
+        assert_eq!(saying.keys().collect::<Vec<_>>(), ["gezi"]);
+        assert!(saying["gezi"].contains("IĞDIR'a gidip"));
+        assert_eq!(newest_sessions(&conn, &Default::default(), &serde_json::Map::new(), &needle, &saying, 50).unwrap(), ["gezi"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_tool_output_is_cut_for_the_screen_only() {
+        let mut tool = json!({ "role": "tool", "content": "ş".repeat(9000), "tool_meta": { "stdout": "kısa" } });
+        shorten_tool_output_for_ui(&mut tool);
+        assert_eq!(tool["content"].as_str().unwrap().chars().count(), 4000);
+        assert_eq!(tool["tool_meta"]["stdout"], "kısa");
+        let mut answer = json!({ "role": "assistant", "content": "ş".repeat(9000) });
+        shorten_tool_output_for_ui(&mut answer);
+        assert_eq!(answer["content"].as_str().unwrap().chars().count(), 9000);
+    }
+
+    #[test]
     fn chats_never_written_in_are_not_listed_and_old_ones_go() {
         let root = unique_tmp_root("unused");
         let db = setup_fork_db(&root);
@@ -1497,7 +1580,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&db).unwrap();
         let left: Vec<String> = conn.prepare("SELECT id FROM sessions ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
         assert_eq!(left, ["src-1", "yeni", "yildizli"]);
-        let list = |running: &[&str]| newest_sessions(&conn, &running.iter().map(|s| s.to_string()).collect(), &serde_json::Map::new(), "", 50).unwrap();
+        let list = |running: &[&str]| newest_sessions(&conn, &running.iter().map(|s| s.to_string()).collect(), &serde_json::Map::new(), "", &HashMap::new(), 50).unwrap();
         assert_eq!(list(&[]), ["src-1"]);
         assert!(list(&["yeni"]).contains(&"yeni".to_string()), "ilk mesajı hazırlanan sohbet görünür");
         let _ = fs::remove_dir_all(&root);

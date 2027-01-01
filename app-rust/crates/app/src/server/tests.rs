@@ -1804,6 +1804,50 @@ async fn a_model_that_only_thinks_is_asked_once_for_its_answer() {
     }
 }
 
+fn path_in(messages: &str) -> String {
+    let end = messages.find("resim.png").map_or(0, |i| i + "resim.png".len());
+    let start = messages[..end].rfind("YOL=").map_or(end, |i| i + "YOL=".len());
+    messages[start..end].replace("\\\\", "/")
+}
+
+/// Görsel okuyamayan motor: içinde resim olan isteği geri çevirir.
+async fn blind_engine() -> (u16, Requests, tokio::task::JoinHandle<()>) {
+    let requests = Requests::default();
+    let seen = requests.clone();
+    let models = || async { Json(json!({ "data": [{ "id": "m", "meta": { "n_ctx": 32768 } }] })) };
+    let chat = move |Json(body): Json<Value>| {
+        let text = body["messages"].to_string();
+        seen.lock().unwrap().push(body);
+        let delta = if text.contains("image_url") {
+            return std::future::ready((StatusCode::BAD_REQUEST, "this server was started without the vision encoder").into_response());
+        } else if text.contains("resim göremiyor") {
+            json!({ "content": "Resmi göremedim, yazıyla sürdürdüm." })
+        } else {
+            tool_call("c1", "read_file", json!({ "path": path_in(&text) }))
+        };
+        let body = format!("data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": delta }] }));
+        std::future::ready(([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response())
+    };
+    let app = Router::new().route("/v1/chat/completions", post(chat)).route("/v1/models", get(models));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, requests, server)
+}
+
+#[tokio::test]
+async fn a_model_without_eyes_finishes_the_turn_after_a_tool_image_is_refused() {
+    let chat = LongChat::with_engine("kor-motor", 0, blind_engine().await).await;
+    review_off(&chat.state);
+    let path = chat.dir.join("resim.png");
+    image::RgbImage::from_pixel(32, 32, image::Rgb([9, 9, 200])).save(&path).unwrap();
+    let reply = chat.send(&format!("YOL={} dosyasına bak", path.display())).await;
+    assert!(chat.requests().iter().any(|r| r["messages"].to_string().contains("image_url")), "{reply}");
+    assert!(reply.contains("yazıyla sürdürdüm") && !reply.contains("\"type\":\"error\""), "{reply}");
+}
+
 #[tokio::test]
 async fn old_tool_output_is_pruned_before_a_summary_and_stays_pruned_after_restart() {
     let read = |i: usize| tool_call(&format!("c{i}"), "read_file", json!({ "path": format!("d{i}.txt") }));
@@ -3534,7 +3578,7 @@ async fn real_direct_shell_tools_call_cache_undo_and_attachment_chaos() {
 
 
 #[tokio::test]
-async fn real_engine_offload_capabilities_metrics_library_characters_and_eval() {
+async fn real_capabilities_metrics_library_characters_and_eval() {
     let (state, dir) = make_test_state("engine_caps_eval");
     let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3545,29 +3589,6 @@ async fn real_engine_offload_capabilities_metrics_library_characters_and_eval() 
 
     let client = Client::new();
     let base = format!("http://{addr}");
-
-    // 1. Engine route + offload-plan (0 VRAM sınır durumu dahil)
-    let eroute: Value = client
-        .get(format!("{base}/api/engine/route"))
-        .query(&[("task", "deep_reasoning")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(eroute["ok"], json!(true));
-
-    let oplan: Value = client
-        .post(format!("{base}/api/engine/offload-plan"))
-        .json(&json!({ "model": "Qwen4-35B-A3B", "model_size_mib": 24000, "vram_total_mib": 0, "vram_free_mib": 0, "ram_free_mib": 32768 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(oplan["ok"], json!(true));
 
     // 2. Capabilities, Health, Prometheus /metrics
     let caps: Value = client.get(format!("{base}/api/capabilities")).send().await.unwrap().json().await.unwrap();

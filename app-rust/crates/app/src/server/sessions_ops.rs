@@ -282,8 +282,8 @@ pub(super) async fn api_truncate_session(
         Ok(None) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçerli position veya user_turn_index gerekli" }))).into_response();
         }
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Veritabanı açılamadı" }))).into_response();
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Mesajlar silinemedi: {e}") }))).into_response();
         }
     };
 
