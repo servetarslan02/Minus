@@ -493,6 +493,85 @@ PDF okuyucular (aynı dosyalar, ms): iki sayfalık rapor 1,9 (`lopdf` 2,1), iki 
 
 ### Çakışabilecek dosyalar
 `app-rust/Cargo.lock` (12 ve 14 ile), `chat/tool_runner.rs` (12), `tools_cache_api.rs` (14), `v4/extras/library_queue.rs` (7), `server/mod.rs` (5, 12, 14), `memory/src/lib.rs` (5, 7). Her birinde değişen satırlar ayrı işlere ait; ikisi de kalmalı.
+
+## 8. Yedek, temizlik, günlük · `sistem-25-bakim` · kısmen (geri yükleme çalışıyor ama arayüzde düğmesi yok)
+
+Commit `19bdf4f`.
+
+**Karar: tam yedek, hafıza yedeği, eski sohbet temizliği, görsel temizliği ve günlük arşivi sökülüp baştan kuruldu.** Eski dosya ve önbellek temizliği sağlamdı, sadeleştirilip korundu. Yeni paket yok; SQLite'ın kendi yedekleme arabirimi açıldı (`rusqlite` paketinin `backup` özelliği).
+
+### Ne vardı
+İlk on satır eski kodda test olarak koşuldu ve hepsi kaldı.
+
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| Veritabanı bozuk olsa da "tam yedek" her zaman başarılı diyordu ve eski yedekleri siliyordu. | **Sağlam son yedek gidebiliyordu** |
+| Zamanlanmış işler, şablonlar, karakterler, MCP kayıtları ve `mcps.json` yedeğe girmiyordu. | "Tam" yedek tam değildi |
+| Aynı gün ikinci temizlik, o günkü yedeği yeniden kullanıyordu. | Silinen sohbetlerin **yedeği olmuyordu** |
+| Temizlik sohbetin açılış gününe bakıyordu, son kullanımına ve yıldızına bakmıyordu. | Her gün kullanılan eski sohbet siliniyordu |
+| Silinen ya da temizlenen sohbetin özeti hafızada kalıyordu (notundaki sorun, doğru). | Model silinen sohbeti hatırlıyordu |
+| Eski görsel temizliği sohbetin açılış gününe bakıyordu. | Eski sohbete **az önce** gönderilen görsel siliniyordu |
+| Hafıza yedeği günde tek dosyaydı, ikincisi ilkinin üstüne yazıyordu. | Bozuk hafıza sağlam yedeği eziyordu |
+| Günlük arşivlerinin "son üçü" bütün günlükler için birlikte sayılıyordu. | Denetim kaydının arşivi başka günlük yüzünden siliniyordu |
+| Denetim kaydında `access_token`, `client_secret`, `x-api-key`, GitHub'ın yeni anahtarları ve Slack anahtarları maskelenmiyordu; `disk-usage` gibi sözcükler ise bozuluyordu. | **Sır günlüğe yazılabiliyordu** |
+| Bakımda hata olsa da sonuç "tamam" idi. | Hata görünmüyordu |
+| Yedeği **geri yüklemenin hiçbir yolu yoktu**, yedek okunup denenmiyordu ve kendiliğinden alınmıyordu. | |
+| `minus.log` program açıkken sınırsız büyüyordu, yarıda kalan arşivleme dosyaları klasörde birikiyordu. | |
+| Kopya alınamazsa canlı veritabanı dosyası `-wal` olmadan kopyalanıyordu. SQLite bunu [bozulma nedeni](https://www.sqlite.org/howtocorrupt.html) sayıyor. | |
+| Hiç çağrılmayan "iş bitti bildirimi" ve "biçimlendirici bul" kodları ve testleri. | Silindi |
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Kendiliğinden yedek | [Home Assistant](https://www.home-assistant.io/common-tasks/general/backups/): her gün, son 3; [Open WebUI](https://docs.openwebui.com/tutorials/maintenance/backups.md): yerleşik değil, betikle | Her gün; son 4 ve ayrıca son 4 haftanın birer yedeği | Saati seçilemiyor |
+| Doğrulama | [restic](https://restic.readthedocs.io/en/v0.16.3/060_forget.html): ayrı komutla; Home Assistant ve Open WebUI belgelerinde yok | Her arşiv yazıldıktan sonra geri okunur, veritabanı kopyası denetlenir | |
+| Geri yükleme | Home Assistant: arayüzden, parça parça | Önce yedeğin tamamı denetlenir, bugünkü durum yedeklenir, sonra yerine konur | **Düğme yok, parça seçilemiyor** |
+| Şifreleme ve ikinci yer | Home Assistant ve restic: ikisi de var | Yok | **Yedek aynı diskte ve şifresiz**; disk bozulursa birlikte gider |
+| Tekrarlayan veriyi bir kez saklama | restic | Yok; her yedek tam kopya, zstd ile sıkıştırılmış | Büyük veride yer tutar |
+
+Restic gömülmedi: ayrı bir programdır, parola yönetimi ister ve açık SQLite dosyasını güvenle kopyalamaz; kopya yine bizim kodumuzla alınırdı.
+
+### Ölçüm (aynı makine, Wine, sürüm derlemesi; 123 MB sohbet, 156 MB belge veritabanı, 300 beceri)
+| | `main` | dal |
+|---|---|---|
+| Tam yedek (dalda doğrulama dahil) | 8,0–8,5 sn | **4,7 sn** |
+| Yedek sürerken sohbete yazmanın en uzun beklemesi | 2.750 ms | **48 ms** |
+| İş çıkmayan eski görsel taraması | 1.310 ms | **530 ms** |
+| Yedeğin boyutu | 86 MB | 86 MB |
+
+Wine dosya okumayı pahalılaştırıyor; gerçek Windows'ta iki taraf da daha hızlı, fark farklı çıkar. Geri yüklemenin süresi ölçülmedi.
+
+### Ne değişti
+- `app/src/v4/backup.rs` (yeni): tam yedek, günlük yedek, liste, geri yükleme. Yedek hazırlık klasöründe kurulur, bitince adını alır. Bir dosya alınamazsa `ok: false` ve adı söylenir, kalanlar yine yedeklenir, eski yedeklere dokunulmaz. Eski sürümün yedekleri de geri yüklenebilir.
+- `memory/src/snapshot.rs`, `retention.rs` (yeni), `maintenance.rs`: bütün veritabanı kopyaları tek yoldan alınır ve yazanı bekletmez.
+- `tools/src/audit_and_maintenance.rs`: tek arşivleme yolu (`logs\arsiv`). Açık `minus.log` yerinde boşaltılır, çalışan motorun günlüğüne dokunulmaz. Eski `.1` ve yarım kalmış dosyalar arşive alınır.
+- `app/src/v4/system.rs`, `desktop.rs`, `sessions.rs`, `memory_api.rs`: bunlara bağlandı. Programın açılışta günlüğü `minus.log.1` yapan ikinci yolu kalktı.
+- Yeni adresler: `GET /api/maintenance/backups`, `POST /api/maintenance/restore`. Eski adresler ve alanları duruyor. Araç şeması ve sistem metni değişmedi. Tablo değişikliği yok.
+
+**Yedeğe bilerek girmeyenler:** `auth.json` (giriş ayarı), araç önbelleği, tarayıcı profili, sohbet klasörlerindeki dosyalar ve üretilen resim, ses, video. `mcps.json` ve `cloud-providers.json` içindeki anahtarlar maskelenir; geri yüklerken bugünkü dosyadaki anahtar korunur, o da yoksa `secrets_to_reenter` kaç anahtarın yeniden girileceğini söyler. Veritabanlarının içi maskelenmez.
+
+### Test
+Tam test: 581 geçti, 20 kaldı; kalanlar `main` ile aynı liste. Clippy temiz (`build.rs`'teki iki eski uyarı dışında). On bir kanıt testi eski kodda kaldı, yenisinde geçiyor. Değiştirilen eski testler: `.log.1` dosyası bekleyen üç test artık arşivi denetliyor; silinen iki ölü işlevin satırları ve eski klasör kopyalayıcının, eski arşivleyicinin testleri, yerlerine yenileri yazılarak kalktı.
+
+### Windows'ta denenecek
+1. Ayarlar → Sistem → tam yedek. `data\yedekler\tam-yedek-…` klasöründe `manifest.json` oluşmalı ve içinde `"complete": true` yazmalı.
+2. Sohbet sürerken yedek al; yanıt takılmamalı.
+3. Denemelik bir sohbet aç, yedek al, sohbeti sil, sonra PowerShell'de geri yükle ve Minus'u yeniden başlat (giriş parolası açıksa önce kapat; kapı numaran farklıysa değiştir):
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:18081/api/maintenance/backups | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://127.0.0.1:18081/api/maintenance/restore -Method Post -ContentType application/json -Body '{"backup":"tam-yedek-SAYI"}'
+```
+
+4. `logs\minus.log` 10 MB'ı geçince bakım onu boşaltmalı, arşiv `logs\arsiv` içinde olmalı.
+
+### Karar senin
+- **Geri yükleme düğmesi:** arayüz (26) yasaktı, eklenmedi. Ayarlar → Sistem altına bir liste ve düğme yeterli.
+- **İkinci yer:** yedeği başka diske ya da buluta da kopyalamak ister misin? Şu an tek disk.
+- **24 saat kuralı:** bakım, 24 saati geçen mesajlardaki görselleri sohbetten siliyor (ekran görüntüleri yer tutmasın diye); senin gönderdiğin fotoğraflar da dahil. Davranışı değiştirmedim. Yalnızca araçların ekran görüntülerine inmesini öneririm. Silinmeden önceki hâl artık günlük yedekte kalıyor.
+
+### Çakışabilecek dosyalar
+`app-rust/Cargo.toml`, `memory/src/lib.rs`, `app/src/v4/mod.rs`, `app/src/v4/system.rs`, `app/src/server/memory_api.rs`, `app/src/server/sessions.rs`. `tools/src/cache_store.rs` içinde anahtar maskeleyen eski bir kopya kod var; başka sistemin olduğundan dokunulmadı, buradaki `mask_secrets` ile değiştirilebilir.
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
