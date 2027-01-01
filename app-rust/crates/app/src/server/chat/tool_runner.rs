@@ -206,7 +206,7 @@ async fn run_rag_search_tool(
     })
     .await
     .unwrap_or_default();
-    let out = truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000);
+    let out = crate::server::short_results::documents(&hits);
     ToolExecResult::from_text(out, started.elapsed().as_millis() as u64)
 }
 

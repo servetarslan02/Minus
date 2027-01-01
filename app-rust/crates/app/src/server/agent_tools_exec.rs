@@ -368,8 +368,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             if is_protected_windows_path(&target) {
                 return "Güvenlik engeli: Korumalı sistem veya sır dizini analiz edilemez.".to_string();
             }
-            let v = minus_tools::project_intel::analyze_project(&target);
-            truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000)
+            short_results::project(&minus_tools::project_intel::analyze_project(&target))
         }
         "ast_search" => {
             let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -391,7 +390,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             let target = target.unwrap_or_else(|| session_workspace(state, sid));
             match minus_tools::project_intel::run_ast_grep(&state.paths.root, pat, lang, &target, lim, &is_protected_windows_path) {
-                Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
+                Ok(v) => short_results::code_matches(&v),
                 Err(e) => format!("AST arama hatası: {e}"),
             }
         }
@@ -494,6 +493,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             other,
             args,
         ) {
+            Ok(v) if other == "search_skills" => short_results::skills(&v),
             Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
             Err(e) => format!("Araç hatası ({other}): {e}"),
         },
