@@ -128,7 +128,6 @@ export const OTHER_ITEMS = [
   item("addresses", "endpoints", "API adresleri", "v1 chat completions messages responses mcp"),
   item("remote", "remote-key", "Uzaktan erişim anahtarı", "api key doğrulama"),
   item("remote", "remote-lan", "Yerel ağdan erişim", "lan 0.0.0.0 telefon"),
-  item("remote", "remote-write", "Telefondan yazabilme", "uzaktan mesaj araç izni disable_tools_remote"),
   item("remote", "remote-tunnel", "İnternetten erişim tüneli", "cloudflare tunnel cloudflared"),
   item("requests", "monitor", "Gelen istekler", "izleyici önbellek hız istatistik"),
   item("voice", "voice-services", "Konuşma tanıma ve seslendirme", "whisper stt tts audio.cpp 18082 18083"),

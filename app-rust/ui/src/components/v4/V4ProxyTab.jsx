@@ -144,12 +144,14 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
 
   const updateRemote = async (patch) => {
     setBusy((b) => ({ ...b, remote: true }));
+    const bindLan = patch.bind_lan ?? remote?.bind_lan ?? false;
     try {
       const r = await api("/api/remote/config", {
         method: "POST",
         body: JSON.stringify({
-          enabled: patch.enabled ?? remote?.enabled ?? false,
-          bind_lan: patch.bind_lan ?? remote?.bind_lan ?? false,
+          // Yerel ağ açıkken anahtar hep sorulur; anahtarsız açık ağ hiçbir düğmeden çıkmaz.
+          enabled: bindLan || (patch.enabled ?? remote?.enabled ?? false),
+          bind_lan: bindLan,
           generate_key: !!patch.generate_key,
           ...(patch.disable_tools_remote === undefined ? {} : { disable_tools_remote: patch.disable_tools_remote }),
         }),
@@ -195,8 +197,16 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
       <V4ProxyGatewayRow endpoints={ENDPOINTS} agents={AGENTS} origin={origin} agent={agent} setAgent={setAgent} lean={lean} setLean={setLean} profile={profile} copiedId={copiedId} copyText={copyText} />
 
       <Module id="remote" sub={!remote ? "Okunuyor" : [remote.bind_lan ? "Yerel ağa açık" : "Yalnız bu bilgisayar", remote.enabled ? "anahtar soruluyor" : "anahtar sorulmuyor", remote.disable_tools_remote === false && "yazma izni açık"].filter(Boolean).join(", ")}>
+        {remote?.bind_lan && !remote.enabled && (
+          <Notice tone="warn" action={<Button variant="primary" disabled={busy.remote} onClick={() => updateRemote({ enabled: true, generate_key: !remote.key_count })}>Anahtar sor</Button>}>Yerel ağ şu an anahtarsız açık. Aynı ağdaki biri bu bilgisayara ulaşabilir.</Notice>
+        )}
         <Row id="remote-key" title="Dışarıdan gelene anahtar sor" desc="Bu bilgisayar dışından bağlananlar erişim anahtarını yazmalı.">
-          <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote} onChange={(v) => updateRemote(v ? { enabled: true } : { enabled: false, disable_tools_remote: true })} />
+          <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote} onChange={async (next) => {
+              if (next) return updateRemote({ enabled: true });
+              // Anahtarsız açık ağ bırakılmaz: anahtar sorma kapanınca ağ erişimi de kapanır.
+              const ok = !remote.bind_lan || (await confirmAction({ title: "Yerel ağ da kapanacak", description: "Anahtar sorulmadan yerel ağdan erişim açık kalamaz. Kapatırsan öteki cihazlar artık bağlanamaz.", confirmText: "İkisini de kapat" }));
+              if (ok) updateRemote({ enabled: false, bind_lan: false, disable_tools_remote: true });
+            }} />
         </Row>
         <Row title="Erişim anahtarı" desc={remote?.api_key ? "Anahtar yalnız şimdi görünür, bir yere kaydet." : remote?.key_count ? `${remote.key_count} anahtar geçerli. Gizli tutuldukları için gösterilmez.` : "Henüz anahtar yok."}>
           {remote?.api_key && (
@@ -214,22 +224,16 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
             checked={remote?.bind_lan}
             disabled={busy.remote || !remote}
             onChange={async (next) => {
-              const ok = !next || (await confirmAction({ title: "Yerel ağa aç", description: "Aynı ağdaki cihazlar Minus'a erişebilecek. Anahtar sorma kapalıysa herkes bağlanabilir.", confirmText: "Aç", tone: "danger" }));
-              if (ok) updateRemote({ bind_lan: next });
+              const ok = !next || (await confirmAction({ title: "Yerel ağa aç", description: "Aynı ağdaki cihazlar erişim anahtarıyla Minus'a bağlanabilecek. Anahtar sorma kapalıysa o da açılır.", confirmText: "Aç", tone: "danger" }));
+              if (ok) updateRemote(next ? { bind_lan: true, enabled: true, generate_key: !remote.key_count } : { bind_lan: false });
             }}
           />
         </Row>
-        <Row id="remote-write" title="Telefondan yazabilme" desc={remote?.disable_tools_remote === false ? "Anahtarı olan herkes mesaj yazar ve bu bilgisayarda komut çalıştırabilir." : "Kapalıyken bağlanan cihaz sohbetleri yalnız okur, mesaj yazamaz."}>
-          <Switch
-            label="Telefondan yazabilme"
-            checked={remote?.disable_tools_remote === false}
-            disabled={busy.remote || !remote}
-            onChange={async (next) => {
-              const ok = !next || (await confirmAction({ title: "Telefondan yazmaya izin ver", description: "Erişim anahtarını bilen herkes Minus'a mesaj yazabilir, dosyalarını okuyup değiştirebilir ve bu bilgisayarda komut çalıştırabilir. Anahtarı yalnız kendi cihazlarında kullan. Anahtar sorma da açılır.", confirmText: "İzin ver", tone: "danger" }));
-              if (ok) updateRemote(next ? { enabled: true, disable_tools_remote: false } : { disable_tools_remote: true });
-            }}
-          />
-        </Row>
+        {remote?.disable_tools_remote === false && (
+          <Row id="remote-write" title="Telefondan yazma açık" desc="Bağlanan cihaz bu bilgisayarda komut çalıştırabilir. Güvenli eşleştirme gelene kadar kapat.">
+            <Button variant="danger" disabled={busy.remote} onClick={() => updateRemote({ disable_tools_remote: true })}>Kapat</Button>
+          </Row>
+        )}
         <Row id="remote-tunnel" title="İnternetten erişim" desc="Cloudflare üzerinden geçici bir adres açar.">
           <Button disabled={busy.tunnel} onClick={startTunnel}>{busy.tunnel ? "Açılıyor" : "Adres aç"}</Button>
         </Row>
