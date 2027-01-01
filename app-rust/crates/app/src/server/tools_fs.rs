@@ -309,22 +309,20 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 return Some(read_pdf_text_with_slice(&abs, start_opt, end_opt));
             }
             const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
-            if let Ok(meta) = fs::metadata(&abs)
-                && meta.len() > MAX_FS_READ_BYTES {
-                    return Some(format!(
-                        "Hata: Dosya çok büyük ({:.1} MB > 16 MB sınırı): {}. Belirli bir bölüm için `search_files` veya `read_file` (start_line/end_line) kullanın.",
-                        (meta.len() as f64) / (1024.0 * 1024.0),
-                        shown(&abs)
-                    ));
-                }
             let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             const MAX_READ_CHARS: usize = 64_000;
+            if fs::metadata(&abs).is_ok_and(|meta| meta.len() > MAX_FS_READ_BYTES) {
+                return Some(read_lines_of_big_file(&abs, start_opt.unwrap_or(1).max(1), end_opt, MAX_READ_CHARS));
+            }
             let txt = match fs::read(&abs) {
                 Ok(bytes) => match decode_text_bytes(&bytes) {
                     Some(s) => s,
                     None => return Some(format!("Hata: İkili (binary) dosya metin olarak okunamaz: {}", shown(&abs))),
                 },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(format!("Hata: Dosya yok: {}{}", shown(&abs), similar_paths(&abs, &session_workspace(state, sid))));
+                }
                 Err(e) => return Some(format!("Okuma hatası ({}): {e}", shown(&abs))),
             };
             if start_opt.is_some() || end_opt.is_some() {
@@ -478,10 +476,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             } else {
                 new_text.to_string()
             };
-            let old_line_cnt = old_text.lines().count().max(1);
             let new_line_cnt = effective_new_text.lines().count().max(1);
-            let old_nl_delta = effective_new_text.bytes().filter(|&b| b == b'\n').count() as isize
-                - old_text.bytes().filter(|&b| b == b'\n').count() as isize;
             let affected_spans: &[(usize, usize)] = if replace_all {
                 &match_spans
             } else {
@@ -493,13 +488,14 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 .collect();
             let mut updated = String::with_capacity(existing.len() + effective_new_text.len());
             let mut cursor = 0usize;
+            let mut replacements: Vec<String> = Vec::new();
             for &(s, e) in affected_spans {
                 if s >= cursor && e <= existing.len() && s <= e {
                     updated.push_str(&existing[cursor..s]);
-                    if match_mode == EditMatchMode::LineTrimmed {
-                        updated.push_str(&fit_indentation(&existing[s..e], old_text, &effective_new_text));
-                    } else {
-                        updated.push_str(&effective_new_text);
+                    let replacement = if match_mode == EditMatchMode::LineTrimmed { fit_indentation(&existing[s..e], old_text, &effective_new_text) } else { effective_new_text.clone() };
+                    updated.push_str(&replacement);
+                    if replacements.len() < 3 {
+                        replacements.push(replacement);
                     }
                     cursor = e;
                 }
@@ -514,27 +510,20 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     let syntax_note = hooks::validate_file_syntax(p_str, &updated)
                         .map(|w| format!("\n[UYARI] {w}"))
                         .unwrap_or_default();
-                    let mut diff_body_lines: Vec<String> = Vec::new();
-                    for l in old_text.lines() {
-                        diff_body_lines.push(format!("- {l}"));
-                    }
-                    for l in new_text.lines() {
-                        diff_body_lines.push(format!("+ {l}"));
-                    }
-                    let diff_body = diff_body_lines.join("\n");
-                    const MAX_DIFF_HUNKS: usize = 20;
+                    // Aynı değişiklik birçok yerde yapıldıysa ilk birkaçı gösterilir; hepsinin satırı başlıkta yazar.
+                    const SHOWN_EDITS: usize = 3;
                     let mut hunks: Vec<String> = Vec::new();
-                    for (idx, &orig_ln) in match_lines.iter().take(MAX_DIFF_HUNKS).enumerate() {
-                        let shifted = (orig_ln as isize + (idx as isize) * old_nl_delta).max(1) as usize;
-                        hunks.push(format!(
-                            "@@ -{orig_ln},{old_line_cnt} +{shifted},{new_line_cnt} @@ Satır {orig_ln}\n{diff_body}"
-                        ));
+                    let mut shift = 0isize;
+                    for ((&(start, end), replacement), &line) in affected_spans.iter().zip(&replacements).zip(&match_lines) {
+                        let from = existing[..start].rfind('\n').map_or(0, |i| i + 1);
+                        let to = if existing[..end].ends_with('\n') { end } else { existing[end..].find('\n').map_or(existing.len(), |i| end + i) };
+                        let after = format!("{}{replacement}{}", &existing[from..start], &existing[end..to]);
+                        let new_line = line.saturating_add_signed(shift);
+                        hunks.extend(minus_tools::line_diff::hunks(&existing[from..to], &after, (line, new_line)));
+                        shift += replacement.matches('\n').count() as isize - existing[start..end].matches('\n').count() as isize;
                     }
-                    if match_lines.len() > MAX_DIFF_HUNKS {
-                        hunks.push(format!(
-                            "... (+{} ek değişiklik gizlendi)",
-                            match_lines.len() - MAX_DIFF_HUNKS
-                        ));
+                    if affected_spans.len() > SHOWN_EDITS {
+                        hunks.push(format!("… (+{} yerde aynı değişiklik)", affected_spans.len() - SHOWN_EDITS));
                     }
                     let line_label = if match_lines.len() == 1 {
                         let s = match_lines[0];
@@ -553,9 +542,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                         }
                     };
                     let diff_block = format!(
-                        "\n```diff\n--- {}\n+++ {}\n{}\n```",
-                        shown(&abs),
-                        shown(&abs),
+                        "\n```diff\n{}\n```",
                         hunks.join("\n")
                     );
                     format!(
@@ -863,6 +850,179 @@ mod folder_listing_tests {
                 assert!(!out.contains(secret), "{tool} {secret}: {out}");
             }
         }
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+/// Belleğe alınmayacak kadar büyük dosyanın istenen satırlarını akışla okur.
+fn read_lines_of_big_file(path: &Path, start: usize, end: Option<usize>, max_chars: usize) -> String {
+    use std::io::BufRead;
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return format!("Okuma hatası ({}): {e}", shown(path)),
+    };
+    let size = file.metadata().map_or(0, |m| m.len());
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    if reader.fill_buf().is_ok_and(|head| head[..head.len().min(8_192)].contains(&0)) {
+        return format!("Hata: İkili (binary) ya da UTF-16 dosya bu boyutta ({} MB) metin olarak okunamaz: {}", size >> 20, shown(path));
+    }
+    let end = end.unwrap_or(usize::MAX).max(start);
+    let (mut out, mut chars, mut shown_to, mut total) = (String::new(), 0usize, 0usize, 0usize);
+    let (mut line, mut full) = (Vec::new(), false);
+    // Son satır satır sonu olmadan bitebilir.
+    let mut open_line = false;
+    loop {
+        // Gösterilmeyecek satırlar yalnız sayılır.
+        if total + 1 < start || full || total >= end {
+            let Ok(buffer) = reader.fill_buf() else { break };
+            if buffer.is_empty() {
+                break;
+            }
+            let wanted = if full || total >= end { usize::MAX } else { start - 1 - total };
+            let mut used = buffer.len();
+            let mut seen = 0;
+            for (i, _) in buffer.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+                seen += 1;
+                if seen == wanted {
+                    used = i + 1;
+                    break;
+                }
+            }
+            total += seen;
+            open_line = buffer[used - 1] != b'\n';
+            reader.consume(used);
+            continue;
+        }
+        open_line = false;
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        total += 1;
+        let text = decode_text_bytes(&line).unwrap_or_default();
+        let row = format!("{total}: {}\n", text.trim_end_matches(['\r', '\n']));
+        let length = row.chars().count();
+        if chars + length > max_chars {
+            full = true;
+            if shown_to > 0 {
+                continue;
+            }
+            out.push_str(&truncate_utf8_chars(&row, max_chars));
+        } else {
+            out.push_str(&row);
+        }
+        chars += length;
+        shown_to = total;
+    }
+    total += usize::from(open_line);
+    if shown_to == 0 {
+        return format!("[Satır {start}..{start} / Toplam {total}]\n(istenen başlangıç satırı dosya sonunu aşıyor)");
+    }
+    let more = if shown_to < total.min(end) { format!("\n[KESİLDİ: devamı için start_line={} ver. Aradığın bir şey varsa önce search_files kullan.]", shown_to + 1) } else { String::new() };
+    format!("[Satır {start}..{shown_to} / Toplam {total}]\n{out}{more}")
+}
+
+/// Bulunamayan dosya için öneri: aynı klasörde adı benzeyenler, yoksa çalışma klasöründe aynı adlılar.
+fn similar_paths(missing: &Path, workspace: &Path) -> String {
+    let name = missing.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut close: Vec<(usize, String)> = Vec::new();
+    if let Some(entries) = missing.parent().and_then(|p| fs::read_dir(p).ok()) {
+        for entry in entries.flatten().take(2_000) {
+            let found = entry.file_name().to_string_lossy().to_string();
+            let low = found.to_lowercase();
+            let stem = |s: &str| s.rsplit_once('.').map_or(s.to_string(), |(a, _)| a.to_string());
+            let distance = if stem(&low) == stem(&name) { 1 } else { edit_distance(&low, &name) };
+            if distance <= (name.chars().count() / 4).clamp(1, 4) && !is_protected_windows_path(&entry.path()) {
+                close.push((distance, shown(&entry.path())));
+            }
+        }
+    }
+    close.sort();
+    let mut found: Vec<String> = close.into_iter().take(3).map(|(_, p)| p).collect();
+    if found.is_empty() && !name.is_empty() && workspace.is_dir() {
+        // Ad glob sayılmasın; köşeli parantezli adlar az, onlarda öneri verilmez.
+        let exact = (!name.contains(['*', '?', '[', '{'])).then(|| minus_tools::search::find_files(workspace, Path::new(""), &format!("**/{name}"), 3, protected_path_filter()).ok()).flatten();
+        found = exact.unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(p, _)| p.to_string()).collect();
+    }
+    if found.is_empty() { ". find_files ile ara.".into() } else { format!(". Bunu mu aradın: {}", found.join(", ")) }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (corner + usize::from(ca != *cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod read_and_edit_tests {
+    use super::*;
+
+    #[test]
+    fn a_range_of_a_huge_file_can_be_read() {
+        let (state, root) = super::super::tests::make_test_state("dev_dosya");
+        let file = root.join("dev.log");
+        let mut text: String = (1..=1_100_000).map(|i| format!("kayıt {i} çğ\r\n")).collect();
+        text.push_str("son satır");
+        fs::write(&file, &text).unwrap();
+        assert!(text.len() > 16 * 1024 * 1024);
+        let read = |args: Value| {
+            let mut args = args;
+            args["path"] = json!(file.to_string_lossy());
+            try_exec_fs_tool(&state, "read_file", &args).unwrap()
+        };
+        assert_eq!(read(json!({"start_line": 900_000, "end_line": 900_001})), "[Satır 900000..900001 / Toplam 1100001]\n900000: kayıt 900000 çğ\n900001: kayıt 900001 çğ\n");
+        assert_eq!(read(json!({"start_line": 1_100_001})), "[Satır 1100001..1100001 / Toplam 1100001]\n1100001: son satır\n");
+        let whole = read(json!({}));
+        assert!(whole.starts_with("[Satır 1..") && whole.contains("start_line=") && whole.chars().count() < 65_000);
+        let next: usize = whole.rsplit_once("start_line=").unwrap().1.split(' ').next().unwrap().parse().unwrap();
+        assert!(whole.contains(&format!("\n{}: ", next - 1)) && !whole.contains(&format!("\n{next}: ")));
+        assert!(read(json!({"start_line": 5_000_000})).contains("dosya sonunu aşıyor"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_wrong_name_gets_the_right_one() {
+        let (state, root) = super::super::tests::make_test_state("yanlis_ad");
+        fs::create_dir_all(root.join("src").join("derin")).unwrap();
+        for f in ["src/tools_fs.rs", "src/derin/ayarlar.toml", "src/auth.json"] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let read = |p: &str| try_exec_fs_tool(&state, "read_file", &json!({ "path": root.join(p) })).unwrap();
+        assert!(read("src/tool_fs.rs").contains("tools_fs.rs"), "{}", read("src/tool_fs.rs"));
+        assert!(read("src/tools_fs.ts").contains("tools_fs.rs"));
+        assert!(!read("src/auth.jsn").contains("auth.json"), "sır dosyasının adı önerilmez");
+        assert!(read("src/bambaska_bir_ad.txt").contains("find_files"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_edit_reports_only_what_changed() {
+        let (state, root) = super::super::tests::make_test_state("kisa_fark");
+        let file = root.join("a.rs");
+        let old: String = (0..60).map(|i| format!("    let x{i} = {i};\n")).collect();
+        fs::write(&file, format!("fn a() {{\n{old}}}\n")).unwrap();
+        let edit = |args: Value| {
+            let mut args = args;
+            args["path"] = json!(file.to_string_lossy());
+            try_exec_fs_tool(&state, "edit_file", &args).unwrap()
+        };
+        let out = edit(json!({ "old_text": old, "new_text": old.replace("x7 ", "yedi ") }));
+        assert!(out.contains("@@ -8,3 +8,3 @@ Satır 8\n      let x6 = 6;\n-     let x7 = 7;\n+     let yedi = 7;\n      let x8 = 8;\n```"), "{out}");
+        assert!(out.chars().count() < 400, "{out}");
+        let part = edit(json!({ "old_text": "= 59", "new_text": "= 60" }));
+        assert!(part.contains("-     let x59 = 59;\n+     let x59 = 60;"), "satır içi düzenlemede bütün satır görünür: {part}");
+        let many = edit(json!({ "old_text": "let ", "new_text": "const ", "replace_all": true }));
+        assert!(many.contains("60 değişiklik") && many.matches("@@ -").count() == 3, "{many}");
         let _ = fs::remove_dir_all(root);
     }
 }
