@@ -27,8 +27,8 @@ const QWEN4_GUESS = {
   read: (f) => (f.strata_mtp_mode === "off" ? "off" : sameValue(f.strata_spec, 0) || (f.strata_mtp_mode === "auto" && sameValue(f.strata_spec, 3)) ? "auto" : String(f.strata_spec)),
   write: (v, f) => ({
     ...(v === "off" ? { strata_mtp_mode: "off" } : v === "auto" ? { strata_mtp_mode: "auto", strata_spec: "3" } : { strata_mtp_mode: "on", strata_spec: v }),
-    // dflash2 Qwen4'te açılmaz; seçili kalmışsa düzeltilir.
-    ...(f.strata_drafting === "dflash2" ? { strata_drafting: "auto" } : {}),
+    // Strata dflash2 seçiliyken MTP'yi kapalı saymaz; kapatınca yöntem de bırakılır.
+    ...(v === "off" && f.strata_drafting === "dflash2" ? { strata_drafting: "auto" } : {}),
   }),
 };
 
@@ -56,7 +56,7 @@ export const FIELDS = [
   {
     key: "strata_mtp_mode", page: "engine", group: "Hızlı yazım", label: "Hızlı yazım (MTP)", words: "mtp speculative drafting spec tahmin yöntemi adım başına", type: "choice",
     desc: (_, ctx) => (ctx.qwen4 ? "Bir adımda birkaç kelime parçasını birden tahmin eder. Sayı, adım başına tahmindir. Kapatmak yaklaşık 1 GB ekran kartı belleği açar." : "Birkaç kelimeyi birden tahmin ederek yazar. Kapatmak yaklaşık 1 GB ekran kartı belleği açar."),
-    options: (ctx) => (ctx.qwen4 ? opts(["auto", "Otomatik"], "1", "2", "3", "4", ["off", "Kapalı"]) : opts(["auto", "Otomatik"], ["on", "Açık"], ["off", "Kapalı"])),
+    options: (ctx) => (ctx.qwen4 ? opts(["auto", "Otomatik"], "2", "3", "4", "6", "8", ["off", "Kapalı"]) : opts(["auto", "Otomatik"], ["on", "Açık"], ["off", "Kapalı"])),
     // Qwen4'te tahmin yöntemi, MTP ve adım sayısı aynı şeyi yönetir; üçü tek ayardır.
     join: (ctx) => (ctx.qwen4 ? QWEN4_GUESS : null),
   },
@@ -148,6 +148,8 @@ export function sameValue(a, b) {
   const [x, y] = [String(a ?? "").trim(), String(b ?? "").trim()];
   return x === y || (x !== "" && y !== "" && Number(x) === Number(y));
 }
+/** Profil, bu model için ölçülmüş en hızlı ayarlarda mı? `fastest` sunucudan gelir. */
+export const isFastest = (form, fastest) => Object.entries(fastest || {}).every(([k, v]) => sameValue(form[k], v));
 export const presetOf = (form) => SAMPLING_PRESETS.find((p) => Object.entries(p.set).every(([k, v]) => sameValue(form[k], v)))?.id || "";
 
 export const modelKey = (m) => (m ? String(m.strata_config?.config_path || `${m.id}|${m.path || ""}`).toLowerCase() : "");

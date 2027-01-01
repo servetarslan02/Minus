@@ -608,6 +608,7 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
     out.insert("user_args".into(), json!(user_args));
     out.insert("advanced".into(), strata_settings::advanced(&v));
     out.insert("kv_formats".into(), json!(strata_settings::kv_formats(&v)));
+    out.insert("fastest".into(), strata_settings::fastest(&v));
     out.insert("restart_pending".into(), json!(is_active_strata_config(path) && engine_profile(path, None).is_some_and(|engine| strata_settings::needs_restart(&engine, &v))));
     out.insert("files".into(), Value::Object(files_map));
     Some(Value::Object(out))
@@ -2000,6 +2001,21 @@ pub fn scan_strata_model_path(target_path: &str) -> Value {
     }
 }
 
+fn profile_paths(profiles: &[Value]) -> Vec<String> {
+    profiles.iter().filter_map(|p| p["config_path"].as_str().map(str::to_string)).collect()
+}
+
+/// Yeni eklenen modelin profili en hızlı ayarlarla başlar; önceden var olan profile dokunulmaz.
+fn start_new_profiles_fast(known: &[String]) -> Vec<String> {
+    list_strata_native_configs()
+        .iter()
+        .filter(|p| p["fastest"].is_object())
+        .filter_map(|p| Some((p["config_path"].as_str()?, &p["fastest"])))
+        .filter(|(path, _)| !known.iter().any(|k| k == path))
+        .filter_map(|(path, fastest)| update_strata_native_config(Path::new(path), fastest).err().map(|e| format!("{path}: {e}")))
+        .collect()
+}
+
 /// Strata'nın resmi `setup.py --gguf-dir ... --yes --no-start --output jsonl` akışı ile
 /// yerel model klasöründen (otomatik veya manuel `--gguf-file ROLE=PATH` rol atamalarıyla)
 /// kalıcı Strata profili (`%LOCALAPPDATA%\Strata\install\strata-*.json`) oluşturur.
@@ -2099,6 +2115,7 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
         .env("STRATA_CONTROL_INSTALL", "1")
         .env("STRATA_INSTALL_DIR", &install_dir);
 
+    let known = profile_paths(&list_strata_native_configs());
     match run_command_output_with_timeout(&mut cmd, Duration::from_secs(180)) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -2120,6 +2137,9 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
                     }
                     events.push(ev);
                 }
+            }
+            for error in start_new_profiles_fast(&known) {
+                eprintln!("[strata] yeni profile hızlı ayarlar yazılamadı: {error}");
             }
             let profiles = list_strata_native_configs();
             let ok = out.status.success() && last_error.is_none();

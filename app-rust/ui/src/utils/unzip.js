@@ -7,7 +7,17 @@ const MAX_TOTAL = 300 * MB;
 const MAX_XML = 40 * MB; // bir kerede ağaca dönen XML
 const MAX_PIECE = 16 * MB; // tek satır ya da tek metin
 
+/** Parolalı Office dosyası zip değil, içinde `EncryptedPackage` bulunan eski tür bir kaptır. */
+function notZipReason(data) {
+  const bytes = new Uint8Array(data);
+  if (![0xd0, 0xcf, 0x11, 0xe0].every((b, i) => bytes[i] === b)) return "";
+  const names = new TextDecoder("latin1").decode(bytes).replaceAll("\0", "");
+  return names.includes("EncryptedPackage") ? "Bu dosya parola istiyor; burada açılamıyor." : "Bu dosya eski Office biçiminde; burada açılamıyor.";
+}
+
 export async function openZip(data) {
+  const reason = notZipReason(data);
+  if (reason) throw new Error(reason);
   const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(data);
   let room = MAX_TOTAL;
@@ -77,7 +87,10 @@ export async function openZip(data) {
           const p = m[1] || "";
           [open, close, end, last] = [m[0], `</${p}${root}>`, `</${p}${item}>`, `</${p}${list || root}>`];
           buf = buf.slice(from.index + from[0].length);
-          if (from[0].endsWith("/>")) return false;
+          if (from[0].endsWith("/>")) {
+            buf = last; // boş liste (`<sheetData/>`) eksik dosya değildir
+            return false;
+          }
         }
         const stop = buf.indexOf(last);
         if (stop < 0 && buf.length < MB) return true;

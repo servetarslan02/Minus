@@ -502,6 +502,30 @@ pub(crate) fn apply_advanced(obj: &mut Map<String, Value>, patch: &Value) -> Res
     Ok(())
 }
 
+/// En hızlı okuyan ve yazan ayarlar; anahtarlar ekranın alan adlarıdır. 12 GB'lık kartta yayımlanmış en iyi sonuçtan
+/// (DFlash2, k8v4, büyüyen bellek) ve Strata'nın kendi varsayılanlarından (6 tahmin, 4096 parça) gelir.
+/// 256 MiB'lık pay bu bilgisayarda ölçüldü: sıfırken yazma yavaşlıyor ve beklemeye alınan sohbet karta geri yüklenemiyor.
+/// Yalnızca ölçülen aile (Qwen4) için vardır.
+pub(crate) fn fastest(cfg: &Value) -> Value {
+    if !is_qwen4(cfg) {
+        return Value::Null;
+    }
+    json!({
+        "strata_resource_profile": "performance",
+        "strata_kv": "k8v4",
+        "strata_kv_resident": "0",
+        "strata_kv_grow": true,
+        "strata_vram_elastic": true,
+        "strata_expert_cache": "auto",
+        "strata_vram_reserve": "256",
+        "strata_ram_keep_gib": "1",
+        "strata_prefill": "4096",
+        "strata_drafting": "dflash2",
+        "strata_mtp_mode": "auto",
+        "strata_spec": "6",
+    })
+}
+
 /// Motor bu değişikliği ancak yeniden başlayınca görür mü? Örnekleme ve düşünme düzeyi her istekle gider.
 pub(crate) fn needs_restart(before: &Value, after: &Value) -> bool {
     let engine_part = |cfg: &Value| {
@@ -634,6 +658,27 @@ mod tests {
         let has = |f: &str| args.as_array().unwrap().contains(&json!(f));
         assert!(has("k8v4") && has("131072") && !has("fp16") && !has("65536") && !has("--kv-grow"), "{args}");
         assert!(has("--deterministic"), "Minus'un tanımadığı elle yazılmış bayrak korunur");
+    }
+
+    #[test]
+    fn the_fastest_settings_reach_the_engine_and_leave_the_rest_alone() {
+        let off = Profile::new("en_hizli", json!({ "mtp": false }));
+        let (before, want) = (off.shown(), off.shown()["fastest"].clone());
+        update_strata_native_config(&off.0, &want).unwrap();
+        let (shown, file) = (off.shown(), off.file());
+        for (key, value) in want.as_object().unwrap() {
+            let seen = match key.as_str() {
+                "strata_vram_reserve" => &shown["vram_reserve_mib"],
+                other => &shown[other.trim_start_matches("strata_")],
+            };
+            assert_eq!(seen, value, "{key}");
+        }
+        assert_eq!((&shown["max_context"], &shown["sampling"], &shown["effort"]), (&before["max_context"], &before["sampling"], &before["effort"]));
+        assert_eq!(pinned_value(&file, "--vram-reserve-mib").as_deref(), Some("256"));
+        // Aynı ayarlar yeniden uygulanınca dosyada hiçbir şey değişmez.
+        update_strata_native_config(&off.0, &want).unwrap();
+        assert_eq!(off.file(), file);
+        assert!(fastest(&json!({ "arch": "glimmer" })).is_null(), "ölçülmemiş aileye hız ayarı önerilmez");
     }
 
     #[test]

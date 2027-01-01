@@ -122,7 +122,7 @@ test("Qwen4'te üç tahmin ayarı tektir, başka ailede üçü de durur", () => 
     for (const o of FIELD.strata_mtp_mode.options({ qwen4: true })) {
       const next = { ...from, ...write(o.value, from) };
       assert.equal(read(next), o.value, `${from.strata_mtp_mode} > ${o.value}`);
-      assert.notEqual(next.strata_drafting, "dflash2");
+      assert.equal(next.strata_drafting === "dflash2", from.strata_drafting === "dflash2" && o.value !== "off", o.value);
     }
   }
   assert.equal(read({ ...write("3", {}) }), "3");

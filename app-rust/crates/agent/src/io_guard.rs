@@ -15,13 +15,17 @@ use std::{
 pub const IO_GUARD_MIN_MB_S: u32 = 25;
 pub const IO_GUARD_MAX_MB_S: u32 = 1200;
 pub const IO_GUARD_DEFAULT_MB_S: u32 = 800;
-pub const IO_GUARD_BURST_GRACE_MS: u64 = 5_000;
+/// Bu süre dolana kadar okuma ve yazma sınırsızdır; koruma yalnızca daha uzun süren yüklenmede, disk ısınmışsa devreye girer.
+pub const IO_GUARD_BURST_GRACE_MS: u64 = 6_000;
 const MAX_SINGLE_PAUSE_MS: u64 = 60;
 const MIN_SINGLE_PAUSE_MS: u64 = 20;
 const SAMPLE_INTERVAL_ACTIVE_MS: u64 = 25;
 const SAMPLE_INTERVAL_IDLE_MS: u64 = 200;
 const TREE_KEPT: Duration = Duration::from_secs(1);
 const RATE_WINDOW_MS: u64 = 1200;
+/// Disk, üreticisinin uyarı sıcaklığına bu kadar derece yaklaşınca sıcak sayılır; ancak ikinci değer kadar soğuyunca bırakılır.
+const HOT_MARGIN_C: i32 = 8;
+const COOL_MARGIN_C: i32 = 12;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IoGuardConfig {
@@ -29,16 +33,10 @@ pub struct IoGuardConfig {
     pub enabled: bool,
     #[serde(default = "default_max_mb_s")]
     pub max_mb_s: u32,
-    #[serde(default = "default_low_priority")]
-    pub low_priority: bool,
 }
 
 fn default_max_mb_s() -> u32 {
     IO_GUARD_DEFAULT_MB_S
-}
-
-fn default_low_priority() -> bool {
-    true
 }
 
 impl Default for IoGuardConfig {
@@ -46,7 +44,6 @@ impl Default for IoGuardConfig {
         Self {
             enabled: false,
             max_mb_s: IO_GUARD_DEFAULT_MB_S,
-            low_priority: true,
         }
     }
 }
@@ -62,7 +59,6 @@ impl IoGuardConfig {
 pub struct IoGuardTelemetry {
     pub enabled: bool,
     pub max_mb_s: u32,
-    pub low_priority: bool,
     pub active: bool,
     pub throttling: bool,
     pub read_bytes_s: u64,
@@ -79,6 +75,9 @@ pub struct IoGuardTelemetry {
     pub pause_ms_total: u64,
     pub tracked_pids: Vec<u32>,
     pub engine_names: Vec<String>,
+    /// Motorun okuduğu diskin sıcaklığı ve üreticinin uyarı sınırı; sürücü bildirmiyorsa boş kalır.
+    pub disk_temp_c: Option<i32>,
+    pub disk_limit_c: Option<i32>,
 }
 
 struct IoGuardShared {
@@ -128,7 +127,7 @@ pub fn save_io_guard_config(path: &Path, cfg: &IoGuardConfig) -> Result<(), Stri
     Ok(())
 }
 
-/// Sürekli limit aşımı sayacı (5 sn burst toleransı için saf fonksiyon).
+/// Sürekli limit aşımı sayacı (6 sn sınırsız süre için saf fonksiyon).
 pub fn update_sustained_over_ms(
     sustained_over_ms: u64,
     total_mb_s: f64,
@@ -155,6 +154,11 @@ pub fn engine_disk_bytes(counted: u64, paged: u64, disk: Option<u64>) -> u64 {
         Some(disk) => counted.saturating_add(paged).min(disk),
         None => counted,
     }
+}
+
+/// Frenleme gerekir mi? Disk sıcaklığını bildiriyorsa yalnızca uyarı sınırına yaklaşınca; bildirmiyorsa yük süresi tek ölçüdür.
+pub fn disk_needs_rest(was_hot: bool, heat: Option<(i32, i32)>) -> bool {
+    heat.is_none_or(|(now, limit)| limit - now <= if was_hot { COOL_MARGIN_C } else { HOT_MARGIN_C })
 }
 
 /// Token-bucket frenleme süresi hesabı (birim test edilebilir saf fonksiyon).
@@ -190,7 +194,6 @@ pub fn ensure_io_guard_started_with_ports(
         let initial_telemetry = IoGuardTelemetry {
             enabled: cfg.enabled,
             max_mb_s: cfg.max_mb_s,
-            low_priority: cfg.low_priority,
             ..Default::default()
         };
         Arc::new(IoGuardShared {
@@ -248,7 +251,6 @@ pub fn get_io_guard_status(state: &crate::AppState) -> Value {
             .clone();
         tel.enabled = cfg.enabled;
         tel.max_mb_s = cfg.max_mb_s;
-        tel.low_priority = cfg.low_priority;
         return json!({
             "ok": true,
             "supported": cfg!(windows),
@@ -274,9 +276,6 @@ pub fn update_io_guard_config(state: &crate::AppState, patch: &Value) -> Value {
         if let Some(en) = patch.get("enabled").and_then(|v| v.as_bool()) {
             cfg.enabled = en;
         }
-        if let Some(lp) = patch.get("low_priority").and_then(|v| v.as_bool()) {
-            cfg.low_priority = lp;
-        }
         if let Some(mb) = patch.get("max_mb_s").and_then(clamp_io_guard_max_mb_s) {
             cfg.max_mb_s = mb;
         }
@@ -292,7 +291,6 @@ pub fn update_io_guard_config(state: &crate::AppState, patch: &Value) -> Value {
         let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         tel.enabled = updated.enabled;
         tel.max_mb_s = updated.max_mb_s;
-        tel.low_priority = updated.low_priority;
         if patch
             .get("reset_stats")
             .and_then(|v| v.as_bool())
@@ -320,7 +318,6 @@ fn round2(v: f64) -> f64 {
 fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut prev_counters: HashMap<u32, (u64, u64)> = HashMap::new();
     let mut prev_paged: HashMap<u32, u64> = HashMap::new();
-    let mut deprioritized_pids: HashSet<u32> = HashSet::new();
     let mut rate_window: VecDeque<(Instant, u64, u64, u64)> = VecDeque::new();
     let mut prev_disk: Option<u64> = None;
     let mut debt_bytes: f64 = 0.0;
@@ -335,6 +332,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut cached_ext_roots: Vec<(u32, String)> = Vec::new();
     let mut last_ext_scan: Option<Instant> = None;
     let mut sys_disk = win_io::SystemDiskMonitor::new();
+    let mut hot = false;
     // Bütün süreçleri listelemek pahalıdır; motorun süreç ağacı saniyede bir yenilenir.
     let mut tree: Option<(Instant, Vec<u32>)> = None;
     let (mut tree_all, mut tree_children): (Vec<u32>, Vec<u32>) = Default::default();
@@ -349,6 +347,8 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         }
         let cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (sys_read_mb_s, sys_write_mb_s) = sys_disk.sample();
+        let heat = sys_disk.busiest_heat();
+        hot = disk_needs_rest(hot, heat);
         let snap = shared.supervisor.snapshot();
         let mut root_pids: Vec<u32> = Vec::new();
         let mut engine_names: Vec<String> = Vec::new();
@@ -385,7 +385,6 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             prev_counters.clear();
             prev_paged.clear();
             prev_disk = None;
-            deprioritized_pids.clear();
             rate_window.clear();
             debt_bytes = 0.0;
             sustained_over_ms = 0;
@@ -399,7 +398,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
                 let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
                 tel.enabled = cfg.enabled;
                 tel.max_mb_s = cfg.max_mb_s;
-                tel.low_priority = cfg.low_priority;
+                (tel.disk_temp_c, tel.disk_limit_c) = heat.unzip();
                 tel.active = false;
                 tel.throttling = false;
                 tel.read_bytes_s = (sys_read_mb_s * 1_048_576.0).max(0.0).round() as u64;
@@ -427,20 +426,6 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         let live_set: HashSet<u32> = all_pids.iter().copied().collect();
         prev_counters.retain(|pid, _| live_set.contains(pid));
         prev_paged.retain(|pid, _| live_set.contains(pid));
-        deprioritized_pids.retain(|pid| live_set.contains(pid));
-
-        // Öncelik yönetimi (koruma + low_priority açıkken düşür, kapatılınca normale döndür)
-        if cfg.enabled && cfg.low_priority {
-            for &pid in &all_pids {
-                if deprioritized_pids.insert(pid) {
-                    win_io::set_process_low_priority(pid, true);
-                }
-            }
-        } else if !deprioritized_pids.is_empty() {
-            for pid in deprioritized_pids.drain() {
-                win_io::set_process_low_priority(pid, false);
-            }
-        }
 
         // Tüm süreç ağacının okuma/yazma bayt artışını ölç
         let now = Instant::now();
@@ -498,7 +483,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             let dt_ms = (dt_sec * 1000.0).round() as u64;
             sustained_over_ms =
                 update_sustained_over_ms(sustained_over_ms, total_mb_s, cfg.max_mb_s, dt_ms);
-            if sustained_over_ms >= IO_GUARD_BURST_GRACE_MS {
+            if hot && sustained_over_ms >= IO_GUARD_BURST_GRACE_MS {
                 let (next_debt, pause_ms) =
                     compute_throttle_step(debt_bytes, delta_total, dt_sec, cfg.max_mb_s);
                 debt_bytes = next_debt;
@@ -559,7 +544,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             let mut tel = shared.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             tel.enabled = cfg.enabled;
             tel.max_mb_s = cfg.max_mb_s;
-            tel.low_priority = cfg.low_priority;
+            (tel.disk_temp_c, tel.disk_limit_c) = heat.unzip();
             tel.active = true;
             tel.throttling = throttling;
             tel.read_bytes_s = (disp_read_mb_s * 1_048_576.0).max(0.0).round() as u64;
@@ -601,13 +586,7 @@ mod win_io {
     const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const PROCESS_SET_INFORMATION: u32 = 0x0200;
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
-    const PROCESS_IO_PRIORITY_CLASS: u32 = 33;
-    const IO_PRIORITY_VERY_LOW: u32 = 0;
-    const IO_PRIORITY_NORMAL: u32 = 2;
 
     #[repr(C)]
     struct ProcessEntry32W {
@@ -690,18 +669,15 @@ mod win_io {
         fn CloseHandle(h_object: Handle) -> i32;
         fn GetProcessIoCounters(h_process: Handle, lp_io_counters: *mut IoCounters) -> i32;
         fn K32GetProcessMemoryInfo(h_process: Handle, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
-        fn SetPriorityClass(h_process: Handle, dw_priority_class: u32) -> i32;
         fn GetModuleHandleA(lp_module_name: *const u8) -> Handle;
         fn GetProcAddress(h_module: Handle, lp_proc_name: *const u8) -> *const c_void;
     }
 
     type NtProcessFn = unsafe extern "system" fn(Handle) -> i32;
-    type NtSetInfoFn = unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> i32;
 
     struct NtApi {
         suspend: Option<NtProcessFn>,
         resume: Option<NtProcessFn>,
-        set_info: Option<NtSetInfoFn>,
     }
 
     unsafe impl Send for NtApi {}
@@ -715,12 +691,10 @@ mod win_io {
                 return NtApi {
                     suspend: None,
                     resume: None,
-                    set_info: None,
                 };
             }
             let p_sus = GetProcAddress(ntdll, c"NtSuspendProcess".as_ptr().cast());
             let p_res = GetProcAddress(ntdll, c"NtResumeProcess".as_ptr().cast());
-            let p_set = GetProcAddress(ntdll, c"NtSetInformationProcess".as_ptr().cast());
             NtApi {
                 suspend: if p_sus.is_null() {
                     None
@@ -731,11 +705,6 @@ mod win_io {
                     None
                 } else {
                     Some(std::mem::transmute::<*const c_void, NtProcessFn>(p_res))
-                },
-                set_info: if p_set.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute::<*const c_void, NtSetInfoFn>(p_set))
                 },
             }
         })
@@ -945,35 +914,6 @@ mod win_io {
         }
     }
 
-    pub fn set_process_low_priority(pid: u32, low: bool) {
-        unsafe {
-            let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
-            if h.is_null() {
-                return;
-            }
-            let prio = if low {
-                BELOW_NORMAL_PRIORITY_CLASS
-            } else {
-                NORMAL_PRIORITY_CLASS
-            };
-            let _ = SetPriorityClass(h, prio);
-            if let Some(set_info) = nt_api().set_info {
-                let io_prio: u32 = if low {
-                    IO_PRIORITY_VERY_LOW
-                } else {
-                    IO_PRIORITY_NORMAL
-                };
-                let _ = set_info(
-                    h,
-                    PROCESS_IO_PRIORITY_CLASS,
-                    (&io_prio as *const u32).cast::<c_void>(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
-            CloseHandle(h);
-        }
-    }
-
     pub(crate) fn suspended_pids_marker_path() -> std::path::PathBuf {
         // Testler aynı anda koşar ve kullanıcının açık Minus'unun dosyasına da dokunmamalıdır.
         if cfg!(test) {
@@ -1155,6 +1095,34 @@ mod win_io {
         }
     }
 
+    /// Sürücünün kendi bildirdiği sıcaklık ve uyarı sınırı (StorageDeviceTemperatureProperty); yönetici izni istemez.
+    fn query_disk_heat(drive_handle: Handle) -> Option<(i32, i32)> {
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
+        const FIRST_SENSOR: usize = 24;
+        let query = [STORAGE_DEVICE_TEMPERATURE_PROPERTY, 0, 0];
+        let mut buf = [0u8; 512];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                drive_handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                query.as_ptr().cast::<c_void>(),
+                std::mem::size_of_val(&query) as u32,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < FIRST_SENSOR + 6 {
+            return None;
+        }
+        let at = |i: usize| i32::from(i16::from_ne_bytes([buf[i], buf[i + 1]]));
+        let (now, limit) = (at(FIRST_SENSOR + 2), at(FIRST_SENSOR + 4));
+        ((1..=120).contains(&now) && (40..=120).contains(&limit)).then_some((now, limit))
+    }
+
     /// Tüm sabit yerel sürücülerde (C:, D:, ...) `IOCTL_DISK_PERFORMANCE` üzerinden
     /// Windows Görev Yöneticisi ile uyumlu 1.0 saniyelik kayan pencere fiziksel SSD hızı (MB/s) ölçer.
     pub struct SystemDiskMonitor {
@@ -1162,6 +1130,9 @@ mod win_io {
         samples: std::collections::VecDeque<(std::time::Instant, u64, u64)>,
         last_sample: std::time::Instant,
         cached: (f64, f64),
+        heat: Option<(i32, i32)>,
+        heat_at: Option<std::time::Instant>,
+        heat_bytes: Vec<u64>,
     }
 
     impl SystemDiskMonitor {
@@ -1209,6 +1180,9 @@ mod win_io {
                 samples,
                 last_sample: now,
                 cached: (0.0, 0.0),
+                heat: None,
+                heat_at: None,
+                heat_bytes: Vec::new(),
             }
         }
 
@@ -1227,6 +1201,20 @@ mod win_io {
                 }
             }
             if any { Some((sum_r, sum_w)) } else { None }
+        }
+
+        /// Son iki saniyede en çok çalışan diskin sıcaklığı; yükle ilgisi olmayan sıcak bir disk motoru yavaşlatmaz.
+        pub fn busiest_heat(&mut self) -> Option<(i32, i32)> {
+            if self.heat_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2)) {
+                return self.heat;
+            }
+            self.heat_at = Some(std::time::Instant::now());
+            let bytes: Vec<u64> = self.drive_handles.iter().map(|&h| query_disk_perf_bytes(h).map_or(0, |(r, w)| r.saturating_add(w))).collect();
+            let moved = |i: usize| bytes[i].saturating_sub(self.heat_bytes.get(i).copied().unwrap_or(bytes[i]));
+            let busiest = (0..bytes.len()).rev().max_by_key(|&i| moved(i));
+            self.heat = busiest.and_then(|i| query_disk_heat(self.drive_handles[i]));
+            self.heat_bytes = bytes;
+            self.heat
         }
 
         /// Sabit disklerin başından beri okuyup yazdığı bayt.
@@ -1304,6 +1292,9 @@ mod win_io {
         pub fn total_bytes(&self) -> Option<u64> {
             None
         }
+        pub fn busiest_heat(&mut self) -> Option<(i32, i32)> {
+            None
+        }
     }
     pub fn discover_external_engine_pids(_strata_port: u16, _llama_port: u16) -> Vec<(u32, String)> {
         Vec::new()
@@ -1317,7 +1308,6 @@ mod win_io {
     pub fn paged_bytes(_pid: u32) -> Option<u64> {
         None
     }
-    pub fn set_process_low_priority(_pid: u32, _low: bool) {}
     pub struct SuspendGuard;
     impl SuspendGuard {
         pub fn suspend_pids(_pids: &[u32]) -> Self {
@@ -1357,7 +1347,6 @@ mod tests {
         let low = IoGuardConfig {
             enabled: true,
             max_mb_s: 5,
-            low_priority: true,
         }
         .normalized();
         assert_eq!(low.max_mb_s, IO_GUARD_MIN_MB_S);
@@ -1365,7 +1354,6 @@ mod tests {
         let high = IoGuardConfig {
             enabled: true,
             max_mb_s: 99999,
-            low_priority: false,
         }
         .normalized();
         assert_eq!(high.max_mb_s, IO_GUARD_MAX_MB_S);
@@ -1378,6 +1366,22 @@ mod tests {
         let loaded = load_io_guard_config(&tmp);
         assert_eq!(loaded, low);
         let _ = fs::remove_file(&tmp);
+    }
+
+    /// Eski dosyadaki düşük öncelik alanı motoru sürekli yavaşlatıyordu; artık okunmaz ve dosya yine açılır.
+    #[test]
+    fn old_low_priority_setting_is_ignored() {
+        let cfg: IoGuardConfig = serde_json::from_str(r#"{"enabled":true,"max_mb_s":800,"low_priority":true}"#).unwrap();
+        assert_eq!(cfg, IoGuardConfig { enabled: true, max_mb_s: 800 });
+    }
+
+    #[test]
+    fn a_cool_disk_is_never_slowed() {
+        assert!(!disk_needs_rest(false, Some((71, 84))), "8 saniye tam hız okumadan sonraki gerçek değer");
+        assert!(disk_needs_rest(false, Some((76, 84))));
+        assert!(disk_needs_rest(true, Some((73, 84))), "biraz soğuyunca hemen bırakıp yeniden ısıtmaz");
+        assert!(!disk_needs_rest(true, Some((71, 84))));
+        assert!(disk_needs_rest(false, None), "sıcaklık okunamıyorsa yalnızca süreye bakılır");
     }
 
     #[test]
@@ -1557,24 +1561,21 @@ mod tests {
     }
 
     #[test]
-    fn io_guard_5s_burst_grace_allows_short_bursts_and_throttles_sustained() {
+    fn io_guard_first_six_seconds_are_unlimited() {
         let mut s = 0u64;
-        // 4.5 saniye boyunca 1200 MB/s okuma -> henüz 5 sn eşiğine ulaşmadı (0 fren)
-        for _ in 0..45 {
+        // 5,9 saniye boyunca sınırın üstünde: henüz fren yok
+        for _ in 0..59 {
             s = update_sustained_over_ms(s, 1200.0, 800, 100);
         }
-        assert_eq!(s, 4500);
         assert!(s < IO_GUARD_BURST_GRACE_MS);
 
-        // 0.5 saniye daha devam edince 5 sn eşiği geçilir -> fren devrede
-        for _ in 0..5 {
-            s = update_sustained_over_ms(s, 1200.0, 800, 100);
-        }
+        // 6. saniyede koruma devreye girer
+        s = update_sustained_over_ms(s, 1200.0, 800, 100);
         assert!(s >= IO_GUARD_BURST_GRACE_MS);
 
-        // Limit altına (<= %85) inince sayaç 2x hızla soğur
+        // Yük sınırın altına (<= %85) inince sayaç 2 kat hızla geri sayar
         s = update_sustained_over_ms(s, 400.0, 800, 1500);
-        assert_eq!(s, 2000);
+        assert_eq!(s, 3000);
     }
 
     #[cfg(windows)]

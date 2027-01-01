@@ -112,3 +112,14 @@ test("dallanan sohbette kapalı kartlar kapalı kalır", () => {
   copyFolds("eski", "yeni");
   assert.deepEqual(["eski:2:abc", "yeni:2:abc", "yeni2:2:abc"].map(isClosed), [true, true, false]);
 });
+
+test("boş sayfası olan Excel açılır", async () => {
+  assert.deepEqual((await readWorkbook(await book("<worksheet><sheetData/></worksheet>"))).sheets[0].table.rows, []);
+  await assert.rejects(readWorkbook(await book("<worksheet><sheetData><row>")), /yarım yazılmış/);
+});
+
+test("parolalı dosyaya bozuk denmez", async () => {
+  const { readFileSync } = await import("node:fs");
+  const data = readFileSync(new URL("../../../crates/rag/testdata/parolali.xlsx", import.meta.url));
+  await assert.rejects(readWorkbook(data), /parola istiyor/);
+});
