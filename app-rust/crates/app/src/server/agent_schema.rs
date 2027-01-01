@@ -843,52 +843,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
     ])
 }
 pub(super) fn suggest_matching_skill(skills_dir: &Path, user_text: &str) -> Option<String> {
-    let low = minus_memory::normalize_tr_lower(user_text);
-    if low.starts_with('/') || low.chars().count() < 15 {
-        return None;
-    }
-    const STOP: &[&str] = &[
-        "bir", "ve", "bu", "icin", "ile", "olan", "var", "nasil", "nedir", "daha", "cok",
-        "gibi", "ama", "the", "and", "for", "with", "that", "this", "use", "skill",
-    ];
-    let q_tokens: std::collections::HashSet<String> = low
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .filter(|w| w.chars().count() >= 3 && !STOP.contains(w))
-        .map(ToString::to_string)
-        .collect();
-    if q_tokens.len() < 2 {
-        return None;
-    }
-    let entries = minus_memory::list_skill_catalog_entries(skills_dir);
-    let mut best: Option<(usize, String)> = None;
-    for (name, desc) in entries {
-        let hay = minus_memory::normalize_tr_lower(&format!("{name} {desc}"));
-        let hay_tokens: Vec<&str> = hay
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        let mut hits = 0usize;
-        for t in &q_tokens {
-            let t_chars = t.chars().count();
-            let matched = hay_tokens.iter().any(|h| {
-                if *h == t.as_str() {
-                    return true;
-                }
-                if t_chars >= 4 && h.chars().count() >= 4 {
-                    h.starts_with(t.as_str()) || t.starts_with(*h)
-                } else {
-                    false
-                }
-            });
-            if matched {
-                hits += 1;
-            }
-        }
-        if hits >= 2 && best.as_ref().map(|b| hits > b.0).unwrap_or(true) {
-            best = Some((hits, name));
-        }
-    }
-    best.map(|(_, n)| n)
+    minus_memory::suggest_skill(skills_dir, user_text)
 }
 
 pub(super) fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {

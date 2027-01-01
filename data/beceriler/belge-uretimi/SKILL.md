@@ -1,8 +1,8 @@
 ---
 name: belge-uretimi
-description: PDF, Word (docx), Excel (xlsx) ve PowerPoint (pptx) belgeleri olusturma, duzenleme ve veri cikarma.
+description: "PDF, Word (docx), Excel (xlsx) tablosu ve PowerPoint (pptx) sunumu oluşturma, düzenleme, dönüştürme ve veri çıkarma: rapor, fatura, özgeçmiş, bütçe."
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Belge Uretimi ve Duzenleme

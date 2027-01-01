@@ -2,13 +2,13 @@
 name: test-dongusu
 description: "Yaptığın işin çalıştığını Unity'de doğrulama: konsol, play denemesi, test, görsel kontrol."
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Doğrulama döngüsü
 
 "Bitti" demeden önce şu sırayı uygula; her adımın sonucunu raporda 1 satırla yaz.
-1. `read_console`: hata yok mu? (Input Manager uyarısı bilinen, geçilir.) Script yazan araç cevabındaki `DERLEME HATASI` / `Kopru derledi: hata yok` satırı derlemenin kanıtıdır; `DERLEME HATASI` varken sonraki adıma geçme.
+1. `read_console`: hata yok mu? (Input Manager uyarısı bilinen, geçilir.) Derlemenin kanıtı, `refresh_unity` bittikten sonra konsolda `error CS` satırı olmamasıdır; varken sonraki adıma geçme.
 2. `find_gameobjects` / `manage_components`: istenen nesne ve bileşenler gerçekten sahnede mi?
 3. Play denemesi: `manage_editor` ile Play, birkaç saniye sonra `read_console`, sonra Stop. Çalışma zamanı hatası (NullReference vb.) varsa düzelt.
    Oyuncu girdisini (tıklama, tuş) taklit edemezsin: ekran tıklaması ya da sahte tuş Unity'nin Input System'ine ulaşmaz, bunu deneme. Bunun yerine girdinin tetiklediği metodu `public` yap (`Savur()`, `Zipla()`), Play'deyken `execute_code` ile çağır, sonucu konsoldan ya da nesnenin durumundan (can, konum) oku. Metodu atlayıp sonucu doğrudan yapmak (hasarı elle `Damage` ile vermek) test sayılmaz: test ettiğin kod, oyunun çalıştıracağı kodun kendisi olmalı.

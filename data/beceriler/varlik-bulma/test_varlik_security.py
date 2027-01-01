@@ -1,7 +1,12 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
+from unittest import mock
 
 import varlik
 
@@ -215,6 +220,80 @@ class TestVarlikSecurity(unittest.TestCase):
             self.assertNotIn("token=secret", str(ctx.exception))
         finally:
             urllib.request.urlopen = orig_urlopen
+
+
+class SahteCevap:
+    """urlopen cevabinin yerine gecer; `kopar` ile veri yarida kesilir."""
+
+    def __init__(self, veri, uzunluk=None, kopar=False):
+        self.veri, self.kopar, self.headers = veri, kopar, {} if uzunluk is None else {"Content-Length": str(uzunluk)}
+
+    def read(self, n=-1):
+        if not self.veri and self.kopar:
+            raise ConnectionResetError("koptu")
+        parca, self.veri = (self.veri, b"") if n < 0 else (self.veri[:n], self.veri[n:])
+        return parca
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class TestVarlikIndirme(unittest.TestCase):
+    def sunucu(self, cevaplar):
+        def ac(istek, timeout=None):
+            cevap = next((c for parca, c in cevaplar.items() if parca in istek.full_url), None)
+            if cevap is None:
+                raise urllib.error.HTTPError(istek.full_url, 404, "Not Found", {}, None)
+            return cevap() if callable(cevap) else SahteCevap(cevap)
+        return mock.patch.object(urllib.request, "urlopen", ac)
+
+    def test_opengameart_download_works_end_to_end(self):
+        sayfa = ("<title>Battle &amp; Theme | OpenGameArt.org</title><div class='license-name'>CC0</div>"
+                 "field-name-field-art-files <a href=\"https://opengameart.org/sites/default/files/battle%20a.mp3\">x</a>")
+        with tempfile.TemporaryDirectory() as tmp, self.sunucu({"/content/battle-theme-a": sayfa.encode(), "battle%20a.mp3": b"MP3"}):
+            varlik.oga_indir("battle-theme-a", tmp, [])
+            with open(os.path.join(tmp, "battle-theme-a", "battle a.mp3"), "rb") as f:
+                self.assertEqual(f.read(), b"MP3")
+            with open(os.path.join(tmp, "KAYNAKLAR.md"), encoding="utf-8") as f:
+                self.assertIn("Battle & Theme (opengameart, id=battle-theme-a) - lisans: CC0", f.read())
+            with self.assertRaises(ValueError):
+                varlik.oga_indir("../../user/1", tmp, [])
+
+    def test_failed_download_leaves_no_file_and_keeps_the_old_one(self):
+        durumlar = {
+            "404": {},
+            "koptu": {"a.mp3": lambda: SahteCevap(b"yarim", kopar=True)},
+            "eksik": {"a.mp3": lambda: SahteCevap(b"yarim", uzunluk=100)},
+        }
+        for ad, cevaplar in durumlar.items():
+            with self.subTest(ad), tempfile.TemporaryDirectory() as tmp, self.sunucu(cevaplar):
+                yol = os.path.join(tmp, "x", "a.mp3")
+                with self.assertRaises(SystemExit) as hata:
+                    varlik.kaydet("https://ornek.test/a.mp3", yol)
+                self.assertTrue(str(hata.exception).startswith("HATA: https://ornek.test/a.mp3"))
+                self.assertEqual(os.listdir(os.path.dirname(yol)), [])
+                with open(yol, "wb") as f:
+                    f.write(b"eski")
+                with self.assertRaises(SystemExit):
+                    varlik.kaydet("https://ornek.test/a.mp3", yol)
+                with open(yol, "rb") as f:
+                    self.assertEqual(f.read(), b"eski")
+
+    def test_polyhaven_search_matches_words_in_any_order(self):
+        liste = b'{"barrel_03": {"name": "Barrel 03", "tags": ["rusty", "metal"]}, "crate_01": {"name": "Crate", "tags": ["wood"]}}'
+        with self.sunucu({"assets?t=models": liste}), mock.patch("builtins.print") as yaz:
+            varlik.ph_ara("rusty barrel", [])
+        self.assertIn("id=barrel_03", yaz.call_args_list[0].args[0])
+
+    def test_output_survives_names_outside_the_windows_code_page(self):
+        betik = ("import io, sys; sys.path.insert(0, sys.argv.pop(1)); import varlik; "
+                 "varlik.KAYNAKLAR['kenney'] = (lambda *_: print('\u6728\u306e\u6a3d'), None); varlik.main()")
+        r = subprocess.run([sys.executable, "-c", betik, os.path.dirname(os.path.abspath(varlik.__file__)), "ara", "kenney", "x"],
+                           capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1254", "PYTHONUTF8": "0"}, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.decode("utf-8").strip()), (0, "\u6728\u306e\u6a3d"), r.stderr)
 
 
 if __name__ == "__main__":

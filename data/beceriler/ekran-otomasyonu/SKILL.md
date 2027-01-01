@@ -1,8 +1,8 @@
 ---
 name: ekran-otomasyonu
-description: Windows masaustu uygulamalarini desktop_control (Terminator Rust MCP) ile hizli ve dogru yonetme rehberi.
+description: "Windows masaüstü uygulamalarını desktop_control (Terminator MCP) ile yönetme: pencere açma ve öne getirme, düğmeye tıklama, yazı yazma, kısayol tuşu, ekran görüntüsü."
 metadata:
-  version: "2.0"
+  version: "2.1"
 ---
 
 # Masaustu & Ekran Otomasyonu (`desktop_control` — Terminator MCP)

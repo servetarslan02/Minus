@@ -1,8 +1,8 @@
 ---
 name: dosya-duzenleme
-description: Klasor duzenleme, dosyalari siniflandirma, yinelenen/buyuk dosya bulma, toplu yeniden adlandirma.
+description: Klasör düzenleme (İndirilenler, masaüstü), dosyaları türüne göre sınıflandırma, yinelenen/kopya ve büyük dosya bulma, toplu yeniden adlandırma.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Dosya duzenleme

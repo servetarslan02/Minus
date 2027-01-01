@@ -2,24 +2,24 @@
 name: varlik-bulma
 description: Oyun için telifsiz 3B model, karakter, animasyon, doku, HDRI, ses ve müzik bulma ve indirme (Poly Haven, ambientCG, Freesound, Sketchfab, OpenGameArt, itch.io, Kenney).
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Varlık bulma (oyun)
 
 Komut (`powershell`). Hedef `varliklar/<tür>`: oyun projesi varsa proje klasöründe, yoksa bu sohbetin çalışma klasöründe (komutu orada çalıştır):
 ```
-python ${CLAUDE_SKILL_DIR}/varlik.py ara polyhaven "crate" --tur models
-python ${CLAUDE_SKILL_DIR}/varlik.py indir polyhaven wooden_crate_01 varliklar/modeller
-python ${CLAUDE_SKILL_DIR}/varlik.py ara ambientcg "brick"
-python ${CLAUDE_SKILL_DIR}/varlik.py indir ambientcg Bricks051 varliklar/dokular
-python ${CLAUDE_SKILL_DIR}/varlik.py ara freesound "sword hit"
-python ${CLAUDE_SKILL_DIR}/varlik.py indir freesound 12345 varliklar/sesler
-python ${CLAUDE_SKILL_DIR}/varlik.py ara sketchfab "low poly tree"
-python ${CLAUDE_SKILL_DIR}/varlik.py ara opengameart "battle" --tur muzik
-python ${CLAUDE_SKILL_DIR}/varlik.py indir opengameart battle-theme-a varliklar/muzik
-python ${CLAUDE_SKILL_DIR}/varlik.py ara itch "rigged character"
-python ${CLAUDE_SKILL_DIR}/varlik.py indir itch quaternius/universal-animation-library varliklar/animasyon
+python "${CLAUDE_SKILL_DIR}/varlik.py" ara polyhaven "crate" --tur models
+python "${CLAUDE_SKILL_DIR}/varlik.py" indir polyhaven wooden_crate_01 varliklar/modeller
+python "${CLAUDE_SKILL_DIR}/varlik.py" ara ambientcg "brick"
+python "${CLAUDE_SKILL_DIR}/varlik.py" indir ambientcg Bricks051 varliklar/dokular
+python "${CLAUDE_SKILL_DIR}/varlik.py" ara freesound "sword hit"
+python "${CLAUDE_SKILL_DIR}/varlik.py" indir freesound 12345 varliklar/sesler
+python "${CLAUDE_SKILL_DIR}/varlik.py" ara sketchfab "low poly tree"
+python "${CLAUDE_SKILL_DIR}/varlik.py" ara opengameart "battle" --tur muzik
+python "${CLAUDE_SKILL_DIR}/varlik.py" indir opengameart battle-theme-a varliklar/muzik
+python "${CLAUDE_SKILL_DIR}/varlik.py" ara itch "rigged character"
+python "${CLAUDE_SKILL_DIR}/varlik.py" indir itch quaternius/universal-animation-library varliklar/animasyon
 ```
 
 ## Hangi kaynak

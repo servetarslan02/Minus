@@ -1,10 +1,8 @@
 ---
 name: guvenlik-kontrolu
-description: Guvenlik denetimi - Defender, guvenlik duvari, Windows Update, acilis ogeleri, supheli surecler, portlar.
-context: fork
-allowed-tools: powershell
+description: "Bilgisayarın güvenlik denetimi: virüs ve Defender durumu, güvenlik duvarı, Windows Update, açılış öğeleri, şüpheli süreç ve programlar, açık portlar."
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Guvenlik denetimi (sadece okuma)
@@ -17,7 +15,7 @@ Hicbir ayari degistirme; yalnizca raporla ve oner.
    Get-MpThreatDetection | Select-Object -First 10 InitialDetectionTime,ThreatID,ActionSuccess
    ```
 2. Guvenlik duvari: `Get-NetFirewallProfile | Select-Object Name,Enabled`
-3. Bekleyen guncellemeler (yavas olabilir; timeout 60s):
+3. Bekleyen guncellemeler (yavas olabilir; uzarsa kendiliginden arka plan isine doner):
    ```powershell
    try {
      $s = New-Object -ComObject Microsoft.Update.Session

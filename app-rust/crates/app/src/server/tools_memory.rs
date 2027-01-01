@@ -241,80 +241,8 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
         "read_skill" => {
-            let ad = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !minus_memory::is_valid_skill_name(ad) {
-                return Some(format!("Error: invalid skill name ({ad})"));
-            }
-            let Some(skill_dir) = safe_resolve_under(&state.paths.skills_dir, ad) else {
-                return Some(format!("Error: invalid skill name ({ad})"));
-            };
-            if let Ok(meta) = fs::symlink_metadata(&skill_dir)
-                && meta.file_type().is_symlink()
-            {
-                return Some(format!("Error: symlink skill directory blocked ({ad})"));
-            }
-            let dosya = args.get("file").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !dosya.is_empty() {
-                let Some(sub_path) = safe_resolve_under(&skill_dir, dosya) else {
-                    return Some(format!("Error: invalid sub-file path ({dosya})"));
-                };
-                match fs::symlink_metadata(&sub_path) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Some(format!("Error: symlink sub-file blocked ({dosya})"));
-                    }
-                    Ok(meta) if meta.len() as usize > minus_memory::MAX_SKILL_BYTES => {
-                        return Some(format!("Error: sub-file exceeds {} KB limit ({dosya})", minus_memory::MAX_SKILL_BYTES / 1024));
-                    }
-                    Err(e) => return Some(format!("Error: read failed ({}): {e}", sub_path.display())),
-                    _ => {}
-                }
-                return match fs::read_to_string(&sub_path) {
-                    Ok(txt) => Some(truncate_utf8_chars(&minus_memory::resolve_skill_dir(&txt, &skill_dir), 16000)),
-                    Err(e) => Some(format!("Error: read failed ({}): {e}", sub_path.display())),
-                };
-            }
-            let skill_md = skill_dir.join("SKILL.md");
-            match fs::symlink_metadata(&skill_md) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Some(format!("Error: symlink SKILL.md blocked ({ad})"));
-                }
-                Ok(meta) if meta.len() as usize > minus_memory::MAX_SKILL_BYTES => {
-                    return Some(format!("Error: skill exceeds {} KB limit ({ad})", minus_memory::MAX_SKILL_BYTES / 1024));
-                }
-                Err(e) => return Some(format!("Error: skill not readable ({ad}): {e}")),
-                _ => {}
-            }
-            let mut body = match fs::read_to_string(&skill_md) {
-                Ok(txt) => truncate_utf8_chars(&minus_memory::resolve_skill_dir(&txt, &skill_dir), 16000),
-                Err(e) => return Some(format!("Error: skill not readable ({ad}): {e}")),
-            };
-            let mut sub_files: Vec<String> = Vec::new();
-            for sub in ["references", "scripts"] {
-                let d = skill_dir.join(sub);
-                if let Ok(d_meta) = fs::symlink_metadata(&d)
-                    && d_meta.file_type().is_symlink()
-                {
-                    continue;
-                }
-                if let Ok(entries) = fs::read_dir(&d) {
-                    for e in entries.flatten() {
-                        if let Ok(ft) = e.file_type()
-                            && !ft.is_symlink()
-                            && ft.is_file()
-                        {
-                            sub_files.push(format!("{sub}/{}", e.file_name().to_string_lossy()));
-                        }
-                    }
-                }
-            }
-            if !sub_files.is_empty() {
-                sub_files.sort();
-                body.push_str(&format!(
-                    "\n\n[SUB-FILES: {} — use read_skill(name, file) to inspect]",
-                    sub_files.join(", ")
-                ));
-            }
-            body
+            let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
+            minus_memory::read_skill(&state.paths.skills_dir, arg("name"), arg("file"), 16_000).unwrap_or_else(|e| format!("Error: {e}"))
         }
         "notes_list" => {
             let notes = list_notes(&state.paths.notes_dir);

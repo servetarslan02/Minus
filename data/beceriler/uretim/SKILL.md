@@ -1,24 +1,24 @@
 ---
 name: uretim
-description: Hazırda bulunmayan oyun içeriğini yapay zekâyla üretme (Kaggle ücretsiz GPU; ses efekti ve yeni karakter seslendirmesi önce ElevenLabs) - müzik, görsel, ses efekti, karakterlere ayrı Türkçe seslendirme, 3B model, 3B modele otomatik iskelet, karakter hareketi (animasyon), kısa video.
+description: "Hazırda bulunmayan oyun içeriğini yapay zekâyla üretme (Kaggle ücretsiz GPU; ses efekti ve yeni karakter seslendirmesi önce ElevenLabs): müzik, görsel, ses efekti, karakterlere ayrı Türkçe seslendirme, 3B model, otomatik iskelet, karakter hareketi, kısa video."
 metadata:
-  version: "1.4"
+  version: "1.5"
 ---
 
 # Üretim (Kaggle)
 
 Önce `varlik-bulma` ile hazır, telifsiz varlık ara; uygun yoksa üret. Komut (kabuk), hedef `varliklar/<tür>`: oyun projesi varsa proje klasöründe, yoksa bu sohbetin çalışma klasöründe (komutu orada çalıştır):
 ```
-python ${CLAUDE_SKILL_DIR}/uret.py muzik "calm forest exploration, flute and strings, loopable" --ad orman --sure 60 --adet 2 --hedef varliklar/muzik
-python ${CLAUDE_SKILL_DIR}/uret.py gorsel "stylized goblin warrior, full body, front view, plain white background" --ad goblin --adet 2 --seffaf --hedef varliklar/gorsel
-python ${CLAUDE_SKILL_DIR}/uret.py ses "a sword hitting a metal shield, single impact" --ad kilic-kalkan --sure 2 --adet 3 --hedef varliklar/sesler
-python ${CLAUDE_SKILL_DIR}/uret.py seslendirme --metin varliklar/seslendirme/muhafiz.txt --ad muhafiz --ses Harry --hedef varliklar/seslendirme
-python ${CLAUDE_SKILL_DIR}/uret.py seslendirme --metin varliklar/seslendirme/koylu-2.txt --ad koylu-2 --hedef varliklar/seslendirme
-python ${CLAUDE_SKILL_DIR}/uret.py model3d varliklar/gorsel/goblin-1.png --ad goblin --hedef varliklar/modeller
-python ${CLAUDE_SKILL_DIR}/uret.py iskelet varliklar/modeller/goblin.glb --ad goblin --hedef varliklar/modeller
-python ${CLAUDE_SKILL_DIR}/uret.py hareket "a person swings a sword from low to high, then steps back" --ad kilic-savurma --sure 3 --adet 2 --hedef varliklar/animasyon
-python ${CLAUDE_SKILL_DIR}/uret.py video "slow camera push toward a ruined castle at dusk, fog" --ad acilis --sure 5 --hedef varliklar/video
-python ${CLAUDE_SKILL_DIR}/uret.py kota
+python "${CLAUDE_SKILL_DIR}/uret.py" muzik "calm forest exploration, flute and strings, loopable" --ad orman --sure 60 --adet 2 --hedef varliklar/muzik
+python "${CLAUDE_SKILL_DIR}/uret.py" gorsel "stylized goblin warrior, full body, front view, plain white background" --ad goblin --adet 2 --seffaf --hedef varliklar/gorsel
+python "${CLAUDE_SKILL_DIR}/uret.py" ses "a sword hitting a metal shield, single impact" --ad kilic-kalkan --sure 2 --adet 3 --hedef varliklar/sesler
+python "${CLAUDE_SKILL_DIR}/uret.py" seslendirme --metin varliklar/seslendirme/muhafiz.txt --ad muhafiz --ses Harry --hedef varliklar/seslendirme
+python "${CLAUDE_SKILL_DIR}/uret.py" seslendirme --metin varliklar/seslendirme/koylu-2.txt --ad koylu-2 --hedef varliklar/seslendirme
+python "${CLAUDE_SKILL_DIR}/uret.py" model3d varliklar/gorsel/goblin-1.png --ad goblin --hedef varliklar/modeller
+python "${CLAUDE_SKILL_DIR}/uret.py" iskelet varliklar/modeller/goblin.glb --ad goblin --hedef varliklar/modeller
+python "${CLAUDE_SKILL_DIR}/uret.py" hareket "a person swings a sword from low to high, then steps back" --ad kilic-savurma --sure 3 --adet 2 --hedef varliklar/animasyon
+python "${CLAUDE_SKILL_DIR}/uret.py" video "slow camera push toward a ruined castle at dusk, fog" --ad acilis --sure 5 --hedef varliklar/video
+python "${CLAUDE_SKILL_DIR}/uret.py" kota
 ```
 
 ## Türler

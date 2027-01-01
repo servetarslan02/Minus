@@ -396,91 +396,26 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             }
         }
         "create_skill" => {
-            let raw_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let body = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let slug: String = minus_memory::normalize_tr_lower(raw_name)
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                .collect::<String>()
-                .trim_matches(|c| c == '-' || c == '_')
-                .chars()
-                .take(64)
-                .collect();
-            if slug.is_empty() || !minus_memory::is_valid_skill_name(&slug) || body.is_empty() {
-                return "Hata: create_skill için geçerli name ve content gerekli.".to_string();
+            let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            let written = match minus_memory::create_skill(&state.paths.skills_dir, arg("name"), arg("description"), arg("content")) {
+                Ok(written) => written,
+                Err(e) => return format!("Hata: {e}"),
+            };
+            let path = state.paths.skills_dir.join(&written.name).join("SKILL.md");
+            let indexed = minus_memory::upsert_skill_index(&state.paths.arac_index_db, &written.name, &path, &written.content);
+            if let Err(e) = &indexed {
+                eprintln!("[minus] create_skill index hatası ({}): {e}", written.name);
             }
-            let dir = state.paths.skills_dir.join(&slug);
-            let md_path = dir.join("SKILL.md");
-            let extract_ver = |src: &str| -> Option<(u32, u32)> {
-                let trimmed = src.trim_start_matches('\u{feff}');
-                let rest = trimmed.strip_prefix("---")?;
-                let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
-                let end = rest.find("\n---").or_else(|| rest.find("\r\n---"))?;
-                for line in rest[..end].lines() {
-                    if let Some(v) = line.trim().strip_prefix("version:") {
-                        let v_str = v.trim().trim_matches('"').trim_matches('\'');
-                        if let Some((maj, min)) = v_str.split_once('.')
-                            && let (Ok(maj_n), Ok(min_n)) = (maj.parse::<u32>(), min.parse::<u32>())
-                        {
-                            return Some((maj_n, min_n));
-                        }
-                    }
-                }
-                None
-            };
-            let next_ver = if let Ok(existing) = fs::read_to_string(&md_path) {
-                let (maj, min) = extract_ver(&existing).unwrap_or((1, 0));
-                format!("{maj}.{}", min.saturating_add(1))
-            } else {
-                "1.0".to_string()
-            };
-            let (full_md, effective_ver) = if body.starts_with("---") {
-                let body_ver = extract_ver(body)
-                    .map(|(maj, min)| format!("{maj}.{min}"))
-                    .unwrap_or_else(|| next_ver.clone());
-                (body.to_string(), body_ver)
-            } else {
-                let clean_desc = if desc.is_empty() {
-                    slug.clone()
-                } else {
-                    desc.replace(['\r', '\n'], " ").trim().to_string()
-                };
-                let quoted_desc = serde_json::to_string(&clean_desc).unwrap_or_else(|_| format!("\"{slug}\""));
-                (
-                    format!(
-                        "---\nname: {slug}\ndescription: {quoted_desc}\nmetadata:\n  version: \"{next_ver}\"\n---\n\n{body}\n"
-                    ),
-                    next_ver,
-                )
-            };
-            match save_skill(&state.paths.skills_dir, &slug, &full_md) {
-                Ok(()) => {
-                    let index_synced = match minus_memory::upsert_skill_index(
-                        &state.paths.arac_index_db,
-                        &slug,
-                        &md_path,
-                        &full_md,
-                    ) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("[minus] create_skill index hatası ({slug}): {e}");
-                            false
-                        }
-                    };
-                    let cache_db = tool_cache_db_path(state);
-                    let _ = tool_cache::invalidate_ns(&cache_db, "api_skills");
-                    json!({
-                        "ok": true,
-                        "skill": slug,
-                        "version": effective_ver,
-                        "index_synced": index_synced,
-                        "path": md_path.display().to_string()
-                    })
-                    .to_string()
-                }
-                Err(e) => format!("Beceri yazma hatası: {e}"),
-            }
+            let _ = tool_cache::invalidate_ns(&tool_cache_db_path(state), "api_skills");
+            json!({
+                "ok": true,
+                "skill": written.name,
+                "version": written.version,
+                "updated": written.updated,
+                "index_synced": indexed.is_ok(),
+                "path": path.display().to_string()
+            })
+            .to_string()
         }
         "find_tool" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();

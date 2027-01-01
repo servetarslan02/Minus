@@ -19,10 +19,12 @@ Her indirme hedef klasorun KAYNAKLAR.md dosyasina kaynak + lisans satiri ekler.
 Anahtarlar ortam degiskeninden (Windows kullanici degiskeni): FREESOUND_KEY, SKETCHFAB_TOKEN. Polyhaven ve ambientcg anahtarsiz.
 """
 import html
+import http.client
 import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -46,22 +48,51 @@ def anahtar(ad):
     return k
 
 
-def getir(url, baslik=None, ham=False):
-    ist = urllib.request.Request(url, headers={**UA, **(baslik or {})})
+def baglan(url, baslik=None, ac=None, veri=None):
+    """Adresi acar; hata adres ve nedenle birlikte tek satir yazilir."""
+    ist = urllib.request.Request(url, data=veri, headers={**UA, **(baslik or {})})
     try:
-        with urllib.request.urlopen(ist, timeout=60) as r:
-            veri = r.read()
+        return (ac.open if ac else urllib.request.urlopen)(ist, timeout=60)
     except urllib.error.HTTPError as e:
         sys.exit(f"HATA: {url.split('?')[0]} -> {e.code} {e.reason}")
-    except (urllib.error.URLError, TimeoutError) as e:
+    except OSError as e:
         sys.exit(f"HATA: {url.split('?')[0]} -> baglanti hatasi ({getattr(e, 'reason', e)})")
-    return veri if ham else json.loads(veri)
 
 
-def kaydet(url, dosya, baslik=None):
+def getir(url, baslik=None, ham=False):
+    try:
+        with baglan(url, baslik) as r:
+            veri = r.read()
+        return veri if ham else json.loads(veri)
+    except (OSError, http.client.HTTPException) as e:
+        sys.exit(f"HATA: {url.split('?')[0]} -> baglanti koptu ({e})")
+    except ValueError:
+        sys.exit(f"HATA: {url.split('?')[0]} -> beklenmeyen cevap (JSON degil)")
+
+
+EN_BUYUK_INDIRME = 2 * 1024 * 1024 * 1024
+
+
+def kaydet(url, dosya, baslik=None, ac=None):
+    """Parca parca indirir; dosya ancak tamami inince kendi adini alir, yarim ya da bos dosya kalmaz."""
     os.makedirs(os.path.dirname(dosya), exist_ok=True)
-    with open(dosya, "wb") as f:
-        f.write(getir(url, baslik, ham=True))
+    gecici = dosya + ".indiriliyor"
+    try:
+        with baglan(url, baslik, ac) as r, open(gecici, "wb") as f:
+            beklenen, inen = r.headers.get("Content-Length"), 0
+            while blok := r.read(1 << 20):
+                inen += len(blok)
+                if inen > EN_BUYUK_INDIRME:
+                    sys.exit(f"HATA: {url.split('?')[0]} -> dosya 2 GB'tan buyuk, indirilmedi")
+                f.write(blok)
+        if beklenen and beklenen.isdigit() and inen != int(beklenen):
+            sys.exit(f"HATA: {url.split('?')[0]} -> indirme yarida kesildi ({inen}/{beklenen} bayt)")
+        os.replace(gecici, dosya)
+    except (OSError, http.client.HTTPException) as e:
+        sys.exit(f"HATA: {url.split('?')[0]} -> indirilemedi ({e})")
+    finally:
+        if os.path.exists(gecici):
+            os.remove(gecici)
 
 
 def kaynak_yaz(klasor, kaynak, varlik_id, ad, lisans, url):
@@ -99,11 +130,11 @@ def pozisyonel(args):
 def ph_ara(terim, args):
     tur = secenek(args, "--tur", "models")
     d = getir(f"https://api.polyhaven.com/assets?t={tur}")
-    t = terim.lower()
+    kelimeler = terim.lower().split()
     n = 0
     for i, v in d.items():
         metin = " ".join([i, v.get("name", ""), *v.get("tags", []), *v.get("categories", [])]).lower()
-        if t in metin:
+        if all(k in metin for k in kelimeler):
             print(f'id={i}  "{v.get("name")}"  [{", ".join(v.get("tags", [])[:6])}]  indirme={v.get("download_count", 0)}')
             n += 1
             if n >= 10:
@@ -244,6 +275,8 @@ def ac_indir(vid, hedef, args):
     coz = secenek(args, "--cozunurluk", "1K-JPG")
     vid_ok = guvenli_ad(vid)
     d = getir("https://ambientcg.com/api/v2/full_json?" + urllib.parse.urlencode({"id": vid_ok, "include": "downloadData"}))
+    if not d.get("foundAssets"):
+        sys.exit(f"HATA: ambientCG'de boyle bir varlik yok: {vid_ok}")
     a = d["foundAssets"][0]
     for v in a["downloadFolders"]["default"]["downloadFiletypeCategories"]["zip"]["downloads"]:
         if v["attribute"] == coz:
@@ -350,18 +383,21 @@ def oga_ara(terim, args):
     s = oga_sayfa("/art-search-advanced?" + urllib.parse.urlencode(p))
     bulunan = re.findall(r'class="art-preview-title"><a href="/content/([^"]+)">([^<]*)</a>', s)
     for slug, ad in bulunan[:10]:
-        print(f'id={slug}  "{ad}"')
+        print(f'id={slug}  "{html.unescape(ad)}"')
     print(f"toplam_gosterilen={min(len(bulunan), 10)} (lisansi indirirken kontrol edilir)")
 
 
 def oga_indir(slug, hedef, args):
-    s = oga_sayfa(f"/content/{slug}")
+    slug_ok = guvenli_ad(slug)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", slug_ok):
+        raise ValueError(f"Güvenlik engeli: geçersiz OpenGameArt kimliği: {slug!r}")
+    s = oga_sayfa(f"/content/{slug_ok}")
     lisanslar = re.findall(r"license-name'>([^<]+)<", s)
     uygun = [x for x in lisanslar if x in OGA_LISANS]
     if not uygun:
         sys.exit(f"HATA: lisans oyuna uygun degil ({', '.join(lisanslar) or '?'}). Baska varlik sec.")
     ad = re.search(r"<title>([^|<]+)", s)
-    ad = ad.group(1).strip() if ad else slug
+    ad = html.unescape(ad.group(1).strip()) if ad else slug_ok
     yazar = re.search(r"field-name-author-submitter.*?<a href=\"/users/[^\"]+\">([^<]+)</a>", s, re.S)
     yazar = yazar.group(1) if yazar else "?"
     dosyalar = s.split("field-name-field-art-files", 1)[-1] if "field-name-field-art-files" in s else s
@@ -377,7 +413,7 @@ def oga_indir(slug, hedef, args):
         if dosya.lower().endswith(".zip"):
             guvenli_zip_ac(dosya, os.path.splitext(dosya)[0])
             os.remove(dosya)
-    kaynak_yaz(hedef, "opengameart", slug, ad, uygun[0], f"{OGA}/content/{slug} (yazar: {yazar})")
+    kaynak_yaz(hedef, "opengameart", slug_ok, ad, uygun[0], f"{OGA}/content/{slug_ok} (yazar: {yazar})")
     print(f"indirildi: {k}  ({len(linkler)} dosya)  lisans: {uygun[0]}  yazar: {yazar}")
 
 
@@ -417,14 +453,12 @@ def itch_indir(kimlik, hedef, args):
         raise ValueError(f"Güvenlik engeli: geçersiz itch.io paket adı: {slug!r}")
     sayfa = f"https://{yazar}.itch.io/{slug_ok}"
     ac = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    ac.addheaders = [("User-Agent", "Mozilla/5.0")]
+
+    ua = {"User-Agent": "Mozilla/5.0"}
 
     def al(url, veri=None):
-        try:
-            with ac.open(url, urllib.parse.urlencode(veri).encode() if veri else None, timeout=120) as r:
-                return r.read()
-        except urllib.error.HTTPError as e:
-            sys.exit(f"HATA: {url.split('?')[0]} -> {e.code} {e.reason}")
+        with baglan(url, ua, ac, urllib.parse.urlencode(veri).encode() if veri else None) as r:
+            return r.read()
 
     s = al(sayfa).decode("utf-8", "replace")
     m = re.search(r"<td>Asset license</td><td><a href=\"https://itch\.io/game-assets/([a-z0-9-]+)\">([^<]+)<", s)
@@ -446,19 +480,21 @@ def itch_indir(kimlik, hedef, args):
     if not yuklemeler or not csrf2:
         sys.exit("HATA: ucretsiz dosya yok (yalnizca ucretli surumler olabilir).")
     k = guvenli_yol(hedef, slug_ok)
-    os.makedirs(k, exist_ok=True)
+    inen = []
     for uid, ad in yuklemeler:
         f = json.loads(al(f"{sayfa}/file/{uid}?source=game_download", {"csrf_token": csrf2.group(1)}))
         if "url" not in f:
             print(f"atlandi: {ad} ({f.get('errors') or f})")
             continue
         dosya = guvenli_yol(k, guvenli_ad(re.sub(r'[<>:"/\\|?*]', "_", os.path.basename(ad))))
-        with open(dosya, "wb") as h:
-            h.write(al(f["url"]))
+        kaydet(f["url"], dosya, ua, ac)
         if dosya.lower().endswith(".zip"):
             guvenli_zip_ac(dosya, os.path.splitext(dosya)[0])
             os.remove(dosya)
+        inen.append(ad)
         print(f"indi: {ad}")
+    if not inen:
+        sys.exit("HATA: hicbir dosya inmedi.")
     baslik = re.search(r"<title>([^<]+)</title>", s)
     kaynak_yaz(hedef, "itch.io", kimlik, baslik.group(1).split(" by ")[0].strip() if baslik else slug, lis, f"{sayfa} (yazar: {yazar})")
     print(f"indirildi: {k}  lisans: {lis}  yazar: {yazar}")
@@ -509,17 +545,21 @@ KAYNAKLAR = {
 
 
 def main():
+    # Windows'ta cikti bir dosyaya ya da Minus'a giderken yerel kod sayfasi kullanilir; oradaki disinda harf betigi durdurmasin.
+    for akis in (sys.stdout, sys.stderr):
+        if hasattr(akis, "reconfigure"):
+            akis.reconfigure(encoding="utf-8", errors="replace")
     a = sys.argv[1:]
     p = pozisyonel(a)
     if len(p) < 3 or p[0] not in ("ara", "indir") or p[1] not in KAYNAKLAR:
         sys.exit(__doc__)
     ara, indir = KAYNAKLAR[p[1]]
-    if p[0] == "ara":
-        ara(p[2], a)
-    else:
-        if len(p) < 4:
-            sys.exit("HATA: hedef klasor yok.\n" + __doc__)
-        indir(p[2], p[3], a)
+    if p[0] == "indir" and len(p) < 4:
+        sys.exit("HATA: hedef klasor yok.\n" + __doc__)
+    try:
+        ara(p[2], a) if p[0] == "ara" else indir(p[2], p[3], a)
+    except (ValueError, KeyError, zipfile.BadZipFile) as e:
+        sys.exit(f"HATA: {p[1]} islemi tamamlanamadi ({type(e).__name__}: {e})")
 
 
 if __name__ == "__main__":

@@ -3,8 +3,7 @@ mod schema;
 mod search;
 pub mod sqlite_gate;
 pub use extras::{
-    build_skill_catalog, episodic_run_to_skill, list_episodic_runs, list_skill_catalog_entries,
-    recall_similar_episodic_run, record_episodic_run, resolve_skill_mentions, CharacterCard,
+    episodic_run_to_skill, list_episodic_runs, recall_similar_episodic_run, record_episodic_run, CharacterCard,
     CharacterStore, LibraryStore,
 };
 pub use sqlite_gate::{open_sqlite_wal, with_db_write};
@@ -368,6 +367,7 @@ pub mod context;
 pub mod graph;
 pub mod maintenance;
 pub mod notes_skills;
+pub mod skills;
 pub use context::{build_prompt_context, build_session_start_context};
 pub use graph::{
     delete_memory_edge, memory_edge_stats, query_memory_edges, query_memory_edges_scoped,
@@ -382,9 +382,12 @@ pub use maintenance::{
     retention_find_old_sessions, search_sessions_history,
 };
 pub use notes_skills::{
-    delete_note, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
-    list_notes, list_skills, load_global_summary, read_note, save_global_summary, save_note, save_skill, search_notes,
-    resolve_skill_dir, upsert_skill_index, MAX_SKILL_BYTES,
+    delete_note, list_notes, load_global_summary, read_note, save_global_summary, save_note, search_notes,
+};
+pub use skills::{
+    build_skill_catalog, create_skill, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
+    list_skill_catalog_entries, list_skills, read_skill, resolve_skill_dir, resolve_skill_mentions, save_skill, search_skills,
+    skill_slug, skipped_skills, suggest_skill, upsert_skill_index, MAX_SKILL_BYTES,
 };
 
 /// Testlerin kısa yazımı: genel alan, vektörsüz.

@@ -1,15 +1,12 @@
 //! `library.db` (prompt şablonları & sohbet klasörleri), `characters.db` (karakter kartları)
-//! ve `@skill` katı mention kontratı (kod/e-posta/URL hariç, 32 KB bütçe).
+//! ve epizodik görev kayıtları.
 
 use crate::{open_sqlite_ro, with_db_write};
 use minus_core::now_ms;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub const MAX_TEMPLATE_TITLE_CHARS: usize = 200;
 pub const MAX_TEMPLATE_CATEGORY_CHARS: usize = 64;
@@ -264,234 +261,6 @@ impl CharacterStore {
     }
 }
 
-/// Satır içi `` `...` `` kod parçalarını boşlukla maskeler (fenced dışındaki teknik örnekler `@beceri` tetiklemesin).
-fn strip_inline_code_spans(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '`' {
-            let mut ticks = 0usize;
-            while i + ticks < chars.len() && chars[i + ticks] == '`' {
-                ticks += 1;
-            }
-            let start_body = i + ticks;
-            let mut j = start_body;
-            let mut found_close = None;
-            while j < chars.len() {
-                if chars[j] == '`' {
-                    let mut close_ticks = 0usize;
-                    while j + close_ticks < chars.len() && chars[j + close_ticks] == '`' {
-                        close_ticks += 1;
-                    }
-                    if close_ticks == ticks {
-                        found_close = Some(j + close_ticks);
-                        break;
-                    }
-                    j += close_ticks;
-                } else {
-                    j += 1;
-                }
-            }
-            if let Some(end_idx) = found_close {
-                out.push(' ');
-                i = end_idx;
-            } else {
-                for _ in 0..ticks {
-                    out.push('`');
-                }
-                i = start_body;
-            }
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// `@beceri` mention kontratı: kod bloğu, satır içi backtick, e-posta ve URL dışındaki küçük harf
-/// tam eşleşmeleri `skills_dir/<ad>/SKILL.md` içinden 32.000 UTF-8 bayt bütçesiyle yükler.
-pub fn resolve_skill_mentions(text: &str, skills_dir: &Path) -> Vec<(String, String)> {
-    const MAX_BYTES: usize = 32_000;
-    let mut loaded = Vec::new();
-    let mut used_bytes = 0usize;
-    let mut in_code = false;
-
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
-        let cleaned_line = strip_inline_code_spans(line);
-        for tok in cleaned_line.split_whitespace() {
-            let trimmed_tok = tok.trim_start_matches(|c: char| "([\"'".contains(c));
-            let Some(raw) = trimmed_tok.strip_prefix('@') else { continue };
-            if raw.contains('@') || raw.contains("://") {
-                continue;
-            }
-            let name: String = raw
-                .trim_end_matches(|c: char| ".,;:!?)]\"'".contains(c))
-                .to_string();
-            if name.is_empty()
-                || name != name.to_ascii_lowercase()
-                || !crate::notes_skills::is_valid_skill_name(&name)
-            {
-                continue;
-            }
-            if loaded.iter().any(|(n, _): &(String, String)| n == &name) {
-                continue;
-            }
-            let skill_dir = skills_dir.join(&name);
-            let skill_md = skill_dir.join("SKILL.md");
-            let Some(file_len_u64) =
-                crate::notes_skills::validate_skill_entry(skills_dir, &skill_dir, &skill_md)
-            else {
-                continue;
-            };
-            let file_len = file_len_u64 as usize;
-            if file_len == 0 || used_bytes.saturating_add(file_len) > MAX_BYTES {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&skill_md)
-                && used_bytes.saturating_add(content.len()) <= MAX_BYTES
-            {
-                used_bytes += content.len();
-                let content = crate::notes_skills::resolve_skill_dir(&content, &skill_dir);
-                loaded.push((name, content));
-            }
-        }
-    }
-    loaded
-}
-
-fn extract_catalog_skill_description(content: &str) -> String {
-    let fm = crate::notes_skills::extract_skill_description(content);
-    if !fm.is_empty() {
-        return fm.chars().take(100).collect();
-    }
-    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if l.is_empty() || l == "---" {
-            continue;
-        }
-        let cleaned = l.trim_start_matches('#').trim();
-        if !cleaned.is_empty() {
-            return cleaned.chars().take(100).collect();
-        }
-    }
-    "Kullanılabilir beceri".to_string()
-}
-
-type SkillCatalogFingerprint = Vec<(String, Option<std::time::SystemTime>, u64)>;
-type SkillCatalogCacheEntry = (SkillCatalogFingerprint, Vec<(String, String)>);
-
-fn skill_catalog_cache()
--> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, SkillCatalogCacheEntry>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, SkillCatalogCacheEntry>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Beceri kataloğundaki `(ad, kısa_açıklama)` çiftlerini alfabetik sıralı ve RAM önbellekli döndürür.
-/// Hem üst dizin hem `SKILL.md` için symlink/junction ve `MAX_SKILL_BYTES` doğrulaması uygular.
-pub fn list_skill_catalog_entries(skills_dir: &Path) -> Vec<(String, String)> {
-    let Ok(entries) = fs::read_dir(skills_dir) else {
-        return Vec::new();
-    };
-    let mut fp: SkillCatalogFingerprint = Vec::new();
-    let mut skill_paths: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if !crate::notes_skills::is_valid_skill_name(&name) {
-            continue;
-        }
-        let skill_md = p.join("SKILL.md");
-        let Some(file_len) = crate::notes_skills::validate_skill_entry(skills_dir, &p, &skill_md) else {
-            continue;
-        };
-        let modified = fs::symlink_metadata(&skill_md).ok().and_then(|m| m.modified().ok());
-        fp.push((name.clone(), modified, file_len));
-        skill_paths.push((name, skill_md));
-    }
-    if fp.is_empty() {
-        if let Ok(mut g) = skill_catalog_cache().lock() {
-            g.remove(skills_dir);
-        }
-        return Vec::new();
-    }
-    fp.sort_by(|a, b| a.0.cmp(&b.0));
-
-    if let Ok(g) = skill_catalog_cache().lock()
-        && let Some((cached_fp, cached_skills)) = g.get(skills_dir)
-        && *cached_fp == fp
-    {
-        return cached_skills.clone();
-    }
-
-    skill_paths.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut parsed: Vec<(String, String)> = Vec::with_capacity(skill_paths.len());
-    for (name, skill_md) in skill_paths {
-        let content = match fs::read_to_string(&skill_md) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[minus-skills] '{name}' SKILL.md okunamadı: {e}");
-                continue;
-            }
-        };
-        let desc = extract_catalog_skill_description(&content);
-        parsed.push((name, desc));
-    }
-    if let Ok(mut g) = skill_catalog_cache().lock() {
-        if g.len() >= 16 && !g.contains_key(skills_dir) {
-            g.clear();
-        }
-        g.insert(skills_dir.to_path_buf(), (fp, parsed.clone()));
-    }
-    parsed
-}
-
-/// Progressive Disclosure Beceri Kataloğu:
-/// Tüm becerilerin tam metnini bağlama yüklemek yerine yalnızca alfabetik sıralı
-/// `ad: kısa açıklama` özetini sabit önek (`system_prefix`) bütçesiyle döndürür.
-/// Dosya `(ad, mtime, len)` parmak iziyle RAM'de önbelleklenir; değişiklik yoksa disk okumaz.
-pub fn build_skill_catalog(skills_dir: &Path, max_chars: usize) -> String {
-    let skills = list_skill_catalog_entries(skills_dir);
-    if skills.is_empty() {
-        return String::new();
-    }
-    let total = skills.len();
-    let mut out = String::from("[MINUS BECERİ KATALOĞU — İhtiyaç halinde read_skill ile oku]");
-    let mut shown = 0usize;
-    for (name, desc) in skills {
-        let line = format!("\n- {name}: {desc}");
-        if out.chars().count() + line.chars().count() > max_chars {
-            break;
-        }
-        out.push_str(&line);
-        shown += 1;
-    }
-    let remaining = total.saturating_sub(shown);
-    if remaining > 0 {
-        let footer = format!("\n- ... (+{remaining} beceri daha; search_skills ile ara)");
-        if out.chars().count() + footer.chars().count() <= max_chars {
-            out.push_str(&footer);
-        }
-    }
-    out
-}
-
 /// `episodic_runs` tablosunu `minus-memory.db` içinde idempotent oluşturur.
 fn ensure_episodic_runs_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -664,28 +433,10 @@ pub fn episodic_run_to_skill(
         .map_err(|_| format!("Epizodik kayıt bulunamadı: #{run_id}"))?;
     let tools: Vec<String> = serde_json::from_str(&tools_raw).unwrap_or_default();
 
-    let slug_body: String = crate::normalize_tr_lower(&goal)
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .take(4)
-        .collect::<Vec<_>>()
-        .join("-");
-    let skill_name = if slug_body.is_empty() {
-        format!("gorev-{run_id}")
-    } else {
-        format!("ep-{run_id}-{slug_body}")
-    };
-    if !crate::notes_skills::is_valid_skill_name(&skill_name) {
-        return Err(format!("Geçersiz beceri adı üretildi: {skill_name}"));
-    }
-    let desc: String = goal
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' || c == '"' { ' ' } else { c })
-        .take(120)
-        .collect();
+    let slug = crate::skill_slug(&goal);
+    let slug = slug.split(['-', '_']).filter(|w| !w.is_empty()).take(4).collect::<Vec<_>>().join("-");
+    let skill_name = if slug.is_empty() { format!("gorev-{run_id}") } else { format!("ep-{run_id}-{slug}") };
+    let desc: String = goal.chars().take(200).collect();
     let tools_md = if tools.is_empty() {
         "- (Araç kaydı yok)".to_string()
     } else {
@@ -697,14 +448,14 @@ pub fn episodic_run_to_skill(
             .join("\n")
     };
     let skill_md = format!(
-        "---\nname: {skill_name}\ndescription: \"{desc}\"\n---\n\n# {skill_name}\n\n## Amaç\n{goal}\n\n## Başarılı Araç Akışı\n{tools_md}\n\n## Notlar & Öğrenilenler\n{}\n",
+        "# {skill_name}\n\n## Amaç\n{goal}\n\n## Başarılı Araç Akışı\n{tools_md}\n\n## Notlar & Öğrenilenler\n{}\n",
         if lessons.trim().is_empty() {
             "Benzer görevlerde yukarıdaki araç sırasını izle ve sonucu doğrula."
         } else {
             lessons.trim()
         }
     );
-    crate::notes_skills::save_skill(skills_dir, &skill_name, &skill_md)?;
+    let skill_name = crate::create_skill(skills_dir, &skill_name, &desc, &skill_md)?.name;
     Ok(json!({
         "ok": true,
         "skill_name": skill_name,
@@ -715,6 +466,8 @@ pub fn episodic_run_to_skill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{build_skill_catalog, list_skill_catalog_entries, resolve_skill_mentions};
+    use std::fs;
 
     #[test]
     fn library_characters_and_skill_mentions_work() {
@@ -865,7 +618,7 @@ mod tests {
         // P1 #3: MAX_SKILL_BYTES (512 KB) üstü dosyalar list_skills, katalog ve mention tarafından atlanmalı
         let huge_dir = sdir.join("dev-beceri");
         fs::create_dir_all(&huge_dir).unwrap();
-        let huge_body = "a".repeat(crate::notes_skills::MAX_SKILL_BYTES + 128);
+        let huge_body = "a".repeat(crate::MAX_SKILL_BYTES + 128);
         fs::write(huge_dir.join("SKILL.md"), &huge_body).unwrap();
 
         let listed = crate::list_skills(&sdir);
