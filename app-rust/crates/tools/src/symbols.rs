@@ -1,24 +1,30 @@
-use ignore::WalkBuilder;
+//! Kod zekâsı: dosyadaki tanımlar, bir adın tanımı ve kullanıldığı yerler. Gerçek ayrıştırıcıya (tree-sitter) dayanır.
+//! Yalnızca sorulunca çalışır; arka planda iş parçacığı, zamanlayıcı ya da dosya izleyicisi yoktur.
+use ignore::{WalkBuilder, WalkState};
 use minus_memory::normalize_tr_lower;
-use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Tree};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 4096;
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "ui-dist"];
+/// Bellekte tutulan en çok sembol; yaklaşık 50 MB eder.
+const MAX_CACHED_SYMBOLS: usize = 200_000;
+/// Çok geniş bir klasör (ör. bütün disk) verilirse arama burada kesilir ve eksik olduğu söylenir.
+const SCAN_BUDGET: Duration = Duration::from_secs(10);
+/// Bir dosyanın ayrıştırılması en çok bu kadar sürer; bozuk ya da üretilmiş tek dosya aramayı bekletmez.
+const PARSE_BUDGET: Duration = Duration::from_secs(2);
+const SIGNATURE_CHARS: usize = 140;
+const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "ui-dist", "__pycache__", "venv", "yedekler"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
     Fn,
     Method,
@@ -29,6 +35,7 @@ pub enum SymbolKind {
     Interface,
     Type,
     Const,
+    Macro,
 }
 
 impl SymbolKind {
@@ -43,28 +50,43 @@ impl SymbolKind {
             Self::Interface => "interface",
             Self::Type => "type",
             Self::Const => "const",
+            Self::Macro => "macro",
         }
+    }
+
+    /// İçindeki işlev metot sayılır.
+    fn has_methods(self) -> bool {
+        matches!(self, Self::Struct | Self::Class | Self::Enum | Self::Trait | Self::Interface)
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
     pub kind: SymbolKind,
-    pub file: PathBuf,
+    pub file: Arc<Path>,
     pub line: usize,
     pub end_line: usize,
-    pub parent: Option<String>,
+    /// İçinde bulunduğu tip ya da işlev.
+    pub parent: Option<Arc<str>>,
     pub signature: String,
+    folded: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Reference {
-    pub file: PathBuf,
+    pub file: Arc<Path>,
     pub line: usize,
     pub column: usize,
     pub is_definition: bool,
     pub text: String,
+}
+
+/// `complete` yanlışsa süre dolduğu için bütün dosyalara bakılamamıştır.
+#[derive(Debug)]
+pub struct Found<T> {
+    pub items: Vec<T>,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,20 +102,19 @@ enum Lang {
 
 impl Lang {
     fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "py" | "pyi" => Some(Self::Python),
-            "js" | "mjs" | "cjs" | "jsx" => Some(Self::JavaScript),
-            "ts" | "mts" | "cts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "cs" => Some(Self::CSharp),
-            "go" => Some(Self::Go),
-            _ => None,
-        }
+        Some(match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "rs" => Self::Rust,
+            "py" | "pyi" => Self::Python,
+            "js" | "mjs" | "cjs" | "jsx" => Self::JavaScript,
+            "ts" | "mts" | "cts" => Self::TypeScript,
+            "tsx" => Self::Tsx,
+            "cs" => Self::CSharp,
+            "go" => Self::Go,
+            _ => return None,
+        })
     }
 
-    fn ts_language(self) -> Language {
+    fn grammar(self) -> Language {
         match self {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
@@ -104,1155 +125,452 @@ impl Lang {
             Self::Go => tree_sitter_go::LANGUAGE.into(),
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    size: u64,
-}
-
-#[derive(Clone)]
-struct IndexedSymbol {
-    symbol: Symbol,
-    name_lower: String,
-}
-
-#[derive(Clone)]
-struct CachedFile {
-    stamp: FileStamp,
-    last_used: u64,
-    entries: Arc<Vec<IndexedSymbol>>,
-}
-
-static SYMBOL_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
-static CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
-
-fn cache_store() -> &'static RwLock<HashMap<PathBuf, CachedFile>> {
-    SYMBOL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-fn next_tick() -> u64 {
-    CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-fn file_stamp(path: &Path) -> Result<(FileStamp, bool), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Dosya bilgisi okunamadı ({}): {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Ok((FileStamp { modified: None, size: 0 }, true));
+    fn parse(self, source: &str) -> Result<Tree, String> {
+        let mut parser = Parser::new();
+        parser.set_language(&self.grammar()).map_err(|e| format!("the parser could not be loaded: {e}"))?;
+        let started = Instant::now();
+        let mut too_long = |_: &ParseState| started.elapsed() > PARSE_BUDGET;
+        parser
+            .parse_with_options(&mut |at, _| source.as_bytes().get(at..).unwrap_or_default(), None, Some(ParseOptions::new().progress_callback(&mut too_long)))
+            .ok_or_else(|| "the file takes too long to parse".into())
     }
-    if !meta.is_file() {
-        return Err(format!("Yol normal bir dosya değil: {}", path.display()));
-    }
-    Ok((
-        FileStamp {
-            modified: meta.modified().ok(),
-            size: meta.len(),
+}
+
+fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+    source.get(node.byte_range()).unwrap_or("")
+}
+
+fn named<'t>(node: Node<'t>, field: &str, kind: SymbolKind) -> Vec<(Node<'t>, SymbolKind)> {
+    node.children_by_field_name(field, &mut node.walk()).filter(Node::is_named).map(|n| (n, kind)).collect()
+}
+
+fn is_function_value(node: Node<'_>) -> bool {
+    matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function")
+}
+
+fn is_python_const(name: &str) -> bool {
+    name.len() > 1 && name.chars().any(|c| c.is_ascii_uppercase()) && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Bu düğümün tanımladığı adlar. Bütün dillerin tanım kuralları yalnızca buradadır; özet de kullanım araması da bunu okur.
+fn definitions<'t>(lang: Lang, node: Node<'t>, source: &str) -> Vec<(Node<'t>, SymbolKind)> {
+    use SymbolKind::{Class, Const, Enum, Fn, Interface, Macro, Method, Struct, Trait, Type};
+    let kind = match (lang, node.kind()) {
+        (Lang::Rust, "function_item" | "function_signature_item") => Fn,
+        (Lang::Rust, "struct_item" | "union_item") => Struct,
+        (Lang::Rust, "enum_item") => Enum,
+        (Lang::Rust, "trait_item") => Trait,
+        (Lang::Rust, "type_item" | "associated_type") => Type,
+        (Lang::Rust, "const_item" | "static_item") => Const,
+        (Lang::Rust, "macro_definition") => Macro,
+
+        (Lang::Python, "function_definition") => Fn,
+        (Lang::Python, "class_definition") => Class,
+        (Lang::Python, "assignment") => {
+            let top = node.parent().and_then(|p| p.parent()).is_some_and(|p| p.kind() == "module");
+            return node.child_by_field_name("left").filter(|n| top && n.kind() == "identifier" && is_python_const(text(*n, source))).map(|n| (n, Const)).into_iter().collect();
+        }
+
+        (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, kind) => match kind {
+            "function_declaration" | "generator_function_declaration" | "function_signature" => Fn,
+            "class_declaration" | "abstract_class_declaration" => Class,
+            "method_definition" | "method_signature" | "abstract_method_signature" => Method,
+            "interface_declaration" => Interface,
+            "type_alias_declaration" => Type,
+            "enum_declaration" => Enum,
+            "public_field_definition" | "field_definition" if node.child_by_field_name("value").is_some_and(is_function_value) => {
+                return named(node, if kind == "field_definition" { "property" } else { "name" }, Method);
+            }
+            "variable_declarator" => {
+                let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier") else { return Vec::new() };
+                if node.child_by_field_name("value").is_some_and(is_function_value) {
+                    return vec![(name, Fn)];
+                }
+                let declaration = node.parent();
+                let constant = declaration.and_then(|d| d.child(0)).is_some_and(|word| word.kind() == "const");
+                let top = declaration.and_then(|d| d.parent()).is_some_and(|p| matches!(p.kind(), "program" | "export_statement"));
+                return if constant && top { vec![(name, Const)] } else { Vec::new() };
+            }
+            _ => return Vec::new(),
         },
-        false,
-    ))
-}
 
-fn get_cached_entries(path: &Path, stamp: FileStamp) -> Option<Arc<Vec<IndexedSymbol>>> {
-    let guard = cache_store().read().ok()?;
-    let entry = guard.get(path)?;
-    if entry.stamp == stamp {
-        Some(Arc::clone(&entry.entries))
-    } else {
-        None
-    }
-}
+        (Lang::CSharp, "class_declaration" | "record_declaration") => Class,
+        (Lang::CSharp, "struct_declaration") => Struct,
+        (Lang::CSharp, "interface_declaration") => Interface,
+        (Lang::CSharp, "enum_declaration") => Enum,
+        (Lang::CSharp, "method_declaration" | "constructor_declaration") => Method,
+        (Lang::CSharp, "local_function_statement") => Fn,
+        (Lang::CSharp, "delegate_declaration") => Type,
+        (Lang::CSharp, "variable_declarator") => {
+            let field = node.parent().and_then(|p| p.parent()).filter(|f| f.kind() == "field_declaration");
+            let constant = field.is_some_and(|f| f.children(&mut f.walk()).any(|c| c.kind() == "modifier" && text(c, source) == "const"));
+            return if constant { named(node, "name", Const) } else { Vec::new() };
+        }
 
-fn to_indexed(symbols: Vec<Symbol>) -> Arc<Vec<IndexedSymbol>> {
-    Arc::new(
-        symbols
-            .into_iter()
-            .map(|symbol| {
-                let name_lower = normalize_tr_lower(&symbol.name);
-                IndexedSymbol { symbol, name_lower }
-            })
-            .collect(),
-    )
-}
-
-fn put_cached_batch(items: Vec<(PathBuf, FileStamp, Arc<Vec<IndexedSymbol>>)>) {
-    if items.is_empty() {
-        return;
-    }
-    let Ok(mut guard) = cache_store().write() else {
-        return;
+        (Lang::Go, "function_declaration") => Fn,
+        (Lang::Go, "method_declaration" | "method_elem") => Method,
+        (Lang::Go, "const_spec") => Const,
+        (Lang::Go, "type_alias") => Type,
+        (Lang::Go, "type_spec") => match node.child_by_field_name("type").map(|t| t.kind()) {
+            Some("struct_type") => Struct,
+            Some("interface_type") => Interface,
+            _ => Type,
+        },
+        _ => return Vec::new(),
     };
-    for (path, stamp, entries) in items {
-        let tick = next_tick();
-        if !guard.contains_key(&path) && guard.len() >= MAX_CACHE_ENTRIES {
-            // Üst sınır aşılınca en eski kullanılanların çeyreğini boşalt.
-            let mut order: Vec<(u64, PathBuf)> = guard
-                .iter()
-                .map(|(k, v)| (v.last_used, k.clone()))
-                .collect();
-            order.sort_by_key(|(used, _)| *used);
-            let drop_count = (MAX_CACHE_ENTRIES / 4).max(1);
-            for (_, k) in order.into_iter().take(drop_count) {
-                guard.remove(&k);
+    named(node, "name", kind)
+}
+
+/// `a::b::Foo<T>` ve `&mut Foo` için `Foo`.
+fn bare_type_name(raw: &str) -> Option<Arc<str>> {
+    let name = raw.split('<').next()?.rsplit("::").next()?.trim_start_matches(['&', '*']).trim();
+    let name = name.strip_prefix("mut ").or_else(|| name.strip_prefix("dyn ")).unwrap_or(name).trim();
+    (!name.is_empty()).then(|| name.into())
+}
+
+/// Go'da metodun sahibi, adından önce yazan alıcının tipidir.
+fn go_receiver(node: Node<'_>, source: &str) -> Option<Arc<str>> {
+    let declared = text(node.child_by_field_name("receiver")?, source).trim_matches(['(', ')']).split('[').next()?;
+    bare_type_name(declared.split_whitespace().last()?)
+}
+
+fn one_line(raw: &str, max_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &flat[..cut]),
+        None => flat,
+    }
+}
+
+/// Satır; sıkıştırılmış dosyanın dev satırından yalnızca eşleşmenin çevresi.
+fn around(line: &str, at: usize) -> String {
+    if line.len() <= 4 * SIGNATURE_CHARS {
+        return one_line(line, SIGNATURE_CHARS);
+    }
+    let edge = |i: usize| (0..=i.min(line.len())).rev().find(|i| line.is_char_boundary(*i)).unwrap_or(0);
+    format!("…{}", one_line(&line[edge(at.saturating_sub(SIGNATURE_CHARS / 2))..edge(at + SIGNATURE_CHARS)], SIGNATURE_CHARS))
+}
+
+fn signature(node: Node<'_>, source: &str) -> String {
+    // `const ad = () => {…}` biçiminde gövde değerin içindedir.
+    let body = node.child_by_field_name("body").or_else(|| node.child_by_field_name("value").filter(|v| is_function_value(*v))?.child_by_field_name("body"));
+    let end = body.map_or(node.end_byte(), |b| b.start_byte());
+    one_line(source.get(node.start_byte()..end).unwrap_or("").trim_end().trim_end_matches('{'), SIGNATURE_CHARS)
+}
+
+#[derive(Clone)]
+struct Scope {
+    name: Arc<str>,
+    methods: bool,
+}
+
+/// Ağaç özyinelemesiz gezilir: derin iç içe geçmiş (sıkıştırılmış, üretilmiş) dosya yığını taşırıp programı kapatamaz.
+fn symbols_in(file: &Path, lang: Lang, source: &str) -> Result<Vec<Symbol>, String> {
+    let tree = lang.parse(source)?;
+    let file: Arc<Path> = file.into();
+    let mut out = Vec::new();
+    let mut stack: Vec<(Node<'_>, Option<Scope>)> = vec![(tree.root_node(), None)];
+    while let Some((node, scope)) = stack.pop() {
+        let found = definitions(lang, node, source);
+        let mut inner = scope.clone();
+        for &(name_node, kind) in &found {
+            let name = text(name_node, source).trim();
+            if name.is_empty() {
+                continue;
+            }
+            let receiver = if lang == Lang::Go && node.kind() == "method_declaration" { go_receiver(node, source) } else { None };
+            let kind = if kind == SymbolKind::Fn && scope.as_ref().is_some_and(|s| s.methods) { SymbolKind::Method } else { kind };
+            out.push(Symbol {
+                name: name.into(),
+                kind,
+                file: file.clone(),
+                line: node.start_position().row + 1,
+                end_line: node.end_position().row + 1,
+                parent: receiver.or_else(|| scope.as_ref().map(|s| s.name.clone())),
+                signature: signature(node, source),
+                folded: normalize_tr_lower(name),
+            });
+            if !matches!(kind, SymbolKind::Const | SymbolKind::Type | SymbolKind::Macro) {
+                inner = Some(Scope { name: name.into(), methods: kind.has_methods() });
             }
         }
-        guard.insert(
-            path,
-            CachedFile {
-                stamp,
-                last_used: tick,
-                entries,
-            },
-        );
+        if node.kind() == "impl_item" {
+            inner = node.child_by_field_name("type").and_then(|t| bare_type_name(text(t, source))).map(|name| Scope { name, methods: true });
+        }
+        stack.extend(node.named_children(&mut node.walk()).map(|child| (child, inner.clone())));
     }
-}
-
-fn parse_file_symbols(path: &Path, lang: Lang, source: &str) -> Result<Vec<Symbol>, String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&lang.ts_language())
-        .map_err(|e| format!("Dil yüklenemedi: {e}"))?;
-    let Some(tree) = parser.parse(source, None) else {
-        return Err(format!("Dosya ayrıştırılamadı: {}", path.display()));
-    };
-    let mut out = Vec::new();
-    let mut ctx = ExtractCtx {
-        path,
-        lang,
-        source: source.as_bytes(),
-        out: &mut out,
-    };
-    walk_symbols(tree.root_node(), None, &mut ctx);
     out.sort_by_key(|s| (s.line, s.end_line));
     Ok(out)
 }
 
-struct ExtractCtx<'a> {
-    path: &'a Path,
-    lang: Lang,
-    source: &'a [u8],
-    out: &'a mut Vec<Symbol>,
-}
-
-fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> &'a str {
-    node.utf8_text(source).unwrap_or("")
-}
-
-fn collapse_whitespace(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars + 4));
-    let mut prev_ws = false;
-    let mut count = 0usize;
-    for ch in raw.trim().chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                count += 1;
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            count += 1;
-            prev_ws = false;
-        }
-        if count >= max_chars {
-            out.push('…');
-            break;
-        }
-    }
-    out.trim().to_string()
-}
-
-fn make_signature(node: Node<'_>, source: &[u8]) -> String {
-    let start = node.start_byte();
-    let end = node
-        .child_by_field_name("body")
-        .map(|b| b.start_byte())
-        .unwrap_or_else(|| node.end_byte());
-    let slice = source
-        .get(start..end.max(start))
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .unwrap_or("");
-    let cleaned = slice.trim_end().trim_end_matches('{').trim_end();
-    collapse_whitespace(cleaned, 140)
-}
-
-fn push_symbol(
-    ctx: &mut ExtractCtx<'_>,
-    node: Node<'_>,
-    name: &str,
-    kind: SymbolKind,
-    parent: Option<&str>,
-) {
-    let clean = name.trim();
-    if clean.is_empty() {
-        return;
-    }
-    ctx.out.push(Symbol {
-        name: clean.to_string(),
-        kind,
-        file: ctx.path.to_path_buf(),
-        line: node.start_position().row + 1,
-        end_line: node.end_position().row + 1,
-        parent: parent.map(|s| s.to_string()),
-        signature: make_signature(node, ctx.source),
-    });
-}
-
-fn walk_symbols(node: Node<'_>, parent: Option<&str>, ctx: &mut ExtractCtx<'_>) {
-    match ctx.lang {
-        Lang::Rust => walk_rust(node, parent, ctx),
-        Lang::Python => walk_python(node, parent, ctx),
-        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => walk_js_ts(node, parent, ctx),
-        Lang::CSharp => walk_csharp(node, parent, ctx),
-        Lang::Go => walk_go(node, parent, ctx),
-    }
-}
-
-fn rust_impl_target_name(node: Node<'_>, source: &[u8]) -> Option<String> {
-    let ty = node.child_by_field_name("type")?;
-    let raw = node_text(ty, source).trim();
-    if raw.is_empty() {
-        return None;
-    }
-    // `Foo<T>` -> `Foo`, `a::b::Foo<T>` -> `Foo`
-    let before_gen = raw.split('<').next().unwrap_or(raw).trim();
-    let short = before_gen.rsplit("::").next().unwrap_or(before_gen).trim();
-    if short.is_empty() {
-        None
-    } else {
-        Some(short.to_string())
-    }
-}
-
-fn walk_rust(node: Node<'_>, parent: Option<&str>, ctx: &mut ExtractCtx<'_>) {
+fn is_identifier(node: Node<'_>) -> bool {
     let kind = node.kind();
-    let mut next_parent: Option<String> = None;
-
-    match kind {
-        "function_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let sym_kind = if parent.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Fn
-                };
-                push_symbol(ctx, node, node_text(name_node, ctx.source), sym_kind, parent);
-            }
-            return;
-        }
-        "function_signature_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Method,
-                    parent,
-                );
-            }
-            return;
-        }
-        "struct_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Struct,
-                    parent,
-                );
-            }
-            return;
-        }
-        "enum_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Enum,
-                    parent,
-                );
-            }
-            return;
-        }
-        "trait_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Trait, parent);
-                next_parent = Some(name);
-            }
-        }
-        "type_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Type,
-                    parent,
-                );
-            }
-            return;
-        }
-        "const_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Const,
-                    parent,
-                );
-            }
-            return;
-        }
-        "impl_item" => {
-            next_parent = rust_impl_target_name(node, ctx.source);
-        }
-        _ => {}
-    }
-
-    let child_parent = next_parent.as_deref().or(parent);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_rust(child, child_parent, ctx);
-    }
+    node.child_count() == 0 && (kind.ends_with("identifier") || kind == "shorthand_property_identifier_pattern")
 }
 
-fn is_python_const_name(name: &str) -> bool {
-    name.len() >= 2
-        && name.chars().any(|c| c.is_ascii_uppercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
-
-fn walk_python(node: Node<'_>, parent: Option<&str>, ctx: &mut ExtractCtx<'_>) {
-    let mut next_parent: Option<String> = None;
-    match node.kind() {
-        "class_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Class, parent);
-                next_parent = Some(name);
-            }
-        }
-        "function_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let sym_kind = if parent.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Fn
-                };
-                push_symbol(ctx, node, node_text(name_node, ctx.source), sym_kind, parent);
-            }
-            return;
-        }
-        "assignment" if parent.is_none() => {
-            if let Some(left) = node.child_by_field_name("left")
-                && left.kind() == "identifier"
-            {
-                let name = node_text(left, ctx.source);
-                if is_python_const_name(name) {
-                    push_symbol(ctx, node, name, SymbolKind::Const, None);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let child_parent = next_parent.as_deref().or(parent);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_python(child, child_parent, ctx);
-    }
-}
-
-fn is_js_function_value(node: Node<'_>) -> bool {
-    matches!(
-        node.kind(),
-        "arrow_function" | "function_expression" | "function" | "generator_function"
-    )
-}
-
-fn is_const_lexical(node: Node<'_>, source: &[u8]) -> bool {
-    node.kind() == "lexical_declaration" && node_text(node, source).trim_start().starts_with("const")
-}
-
-fn walk_js_ts(node: Node<'_>, parent: Option<&str>, ctx: &mut ExtractCtx<'_>) {
-    let mut next_parent: Option<String> = None;
-
-    match node.kind() {
-        "function_declaration" | "generator_function_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Fn,
-                    parent,
-                );
-            }
-        }
-        "class_declaration" | "abstract_class_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Class, parent);
-                next_parent = Some(name);
-            }
-        }
-        "method_definition" | "method_signature" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Method,
-                    parent,
-                );
-            }
-        }
-        "public_field_definition" => {
-            if let Some(name_node) = node.child_by_field_name("name")
-                && let Some(val) = node.child_by_field_name("value")
-                && is_js_function_value(val)
-            {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Method,
-                    parent,
-                );
-            }
-        }
-        "interface_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Interface, parent);
-                next_parent = Some(name);
-            }
-        }
-        "type_alias_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Type,
-                    parent,
-                );
-            }
-        }
-        "enum_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Enum,
-                    parent,
-                );
-            }
-        }
-        "variable_declarator" => {
-            if let Some(name_node) = node.child_by_field_name("name")
-                && name_node.kind() == "identifier"
-            {
-                let decl_parent = node.parent();
-                let is_const = decl_parent.is_some_and(|p| is_const_lexical(p, ctx.source));
-                let is_top_level = decl_parent
-                    .and_then(|p| p.parent())
-                    .is_some_and(|gp| matches!(gp.kind(), "program" | "export_statement"));
-                let is_fn = node
-                    .child_by_field_name("value")
-                    .is_some_and(is_js_function_value);
-                if is_fn {
-                    push_symbol(
-                        ctx,
-                        node,
-                        node_text(name_node, ctx.source),
-                        SymbolKind::Fn,
-                        parent,
-                    );
-                } else if is_const && is_top_level {
-                    push_symbol(
-                        ctx,
-                        node,
-                        node_text(name_node, ctx.source),
-                        SymbolKind::Const,
-                        parent,
-                    );
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let child_parent = next_parent.as_deref().or(parent);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_js_ts(child, child_parent, ctx);
-    }
-}
-
-fn walk_csharp(node: Node<'_>, parent: Option<&str>, ctx: &mut ExtractCtx<'_>) {
-    let mut next_parent: Option<String> = None;
-
-    match node.kind() {
-        "class_declaration" | "record_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Class, parent);
-                next_parent = Some(name);
-            }
-        }
-        "struct_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Struct, parent);
-                next_parent = Some(name);
-            }
-        }
-        "interface_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, ctx.source).to_string();
-                push_symbol(ctx, node, &name, SymbolKind::Interface, parent);
-                next_parent = Some(name);
-            }
-        }
-        "enum_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Enum,
-                    parent,
-                );
-            }
-        }
-        "method_declaration" | "constructor_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Method,
-                    parent,
-                );
-            }
-        }
-        "delegate_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Type,
-                    parent,
-                );
-            }
-        }
-        "field_declaration" => {
-            let mut has_const = false;
-            let mut cursor = node.walk();
-            for ch in node.children(&mut cursor) {
-                if ch.kind() == "modifier" && node_text(ch, ctx.source) == "const" {
-                    has_const = true;
-                    break;
-                }
-            }
-            if has_const {
-                let mut c2 = node.walk();
-                for ch in node.children(&mut c2) {
-                    if ch.kind() == "variable_declaration" {
-                        let mut c3 = ch.walk();
-                        for decl in ch.children(&mut c3) {
-                            if decl.kind() == "variable_declarator"
-                                && let Some(name_node) = decl.child_by_field_name("name")
-                            {
-                                push_symbol(
-                                    ctx,
-                                    node,
-                                    node_text(name_node, ctx.source),
-                                    SymbolKind::Const,
-                                    parent,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let child_parent = next_parent.as_deref().or(parent);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_csharp(child, child_parent, ctx);
-    }
-}
-
-fn go_receiver_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
-    let recv = node.child_by_field_name("receiver")?;
-    let mut stack = vec![recv];
-    while let Some(cur) = stack.pop() {
-        if cur.kind() == "type_identifier" {
-            let name = node_text(cur, source).trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-        let mut c = cur.walk();
-        for ch in cur.children(&mut c) {
-            stack.push(ch);
-        }
-    }
-    None
-}
-
-fn walk_go(node: Node<'_>, parent: Option<&str>, ctx: &mut ExtractCtx<'_>) {
-    match node.kind() {
-        "function_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Fn,
-                    parent,
-                );
-            }
-        }
-        "method_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let recv = go_receiver_type_name(node, ctx.source);
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Method,
-                    recv.as_deref().or(parent),
-                );
-            }
-        }
-        "type_spec" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let sym_kind = match node.child_by_field_name("type").map(|t| t.kind()) {
-                    Some("struct_type") => SymbolKind::Struct,
-                    Some("interface_type") => SymbolKind::Interface,
-                    _ => SymbolKind::Type,
-                };
-                push_symbol(ctx, node, node_text(name_node, ctx.source), sym_kind, parent);
-            }
-        }
-        "const_spec" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                push_symbol(
-                    ctx,
-                    node,
-                    node_text(name_node, ctx.source),
-                    SymbolKind::Const,
-                    parent,
-                );
-            }
-        }
-        _ => {}
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_go(child, parent, ctx);
-    }
-}
-
-/// Tek bir dosyadaki sembollerin sıralı listesini döner.
-pub fn outline(file: &Path) -> Result<Vec<Symbol>, String> {
-    if !file.exists() {
-        return Err(format!("Dosya bulunamadı: {}", file.display()));
-    }
-    let Some(lang) = Lang::from_path(file) else {
-        return Err(format!(
-            "Desteklenmeyen dosya uzantısı: {}",
-            file.display()
-        ));
-    };
-    let (stamp, is_symlink) = file_stamp(file)?;
-    if is_symlink {
-        return Err(format!("Sembolik bağ desteklenmiyor: {}", file.display()));
-    }
-    if stamp.size > MAX_FILE_BYTES {
-        return Err(format!(
-            "Dosya 2 MB boyut sınırını aşıyor: {}",
-            file.display()
-        ));
-    }
-    if let Some(cached) = get_cached_entries(file, stamp) {
-        return Ok(cached.iter().map(|e| e.symbol.clone()).collect());
-    }
-    let content = fs::read_to_string(file)
-        .map_err(|e| format!("Dosya okunamadı ({}): {e}", file.display()))?;
-    let symbols = parse_file_symbols(file, lang, &content)?;
-    let indexed = to_indexed(symbols.clone());
-    put_cached_batch(vec![(file.to_path_buf(), stamp, indexed)]);
-    Ok(symbols)
-}
-
-fn should_skip_dir(name: &str) -> bool {
-    SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name))
-}
-
-fn build_walker(root: &Path) -> WalkBuilder {
-    let mut wb = WalkBuilder::new(root);
-    wb.hidden(false)
-        .follow_links(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .require_git(false)
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
-                return false;
-            }
-            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                let name = entry.file_name().to_string_lossy();
-                if should_skip_dir(&name) {
-                    return false;
-                }
-            }
-            true
-        });
-    wb
-}
-
-fn visit_indexed_files<F>(root: &Path, on_file: F) -> Result<(), String>
-where
-    F: Fn(&[IndexedSymbol]) + Sync,
-{
-    if !root.exists() {
-        return Err(format!("Yol bulunamadı: {}", root.display()));
-    }
-    if root.is_file() {
-        let syms = outline(root)?;
-        let indexed = to_indexed(syms);
-        on_file(&indexed);
-        return Ok(());
-    }
-    if !root.is_dir() {
-        return Err(format!("Geçersiz yol: {}", root.display()));
-    }
-
-    let new_cache_entries: Mutex<Vec<(PathBuf, FileStamp, Arc<Vec<IndexedSymbol>>)>> =
-        Mutex::new(Vec::new());
-
-    build_walker(root).build_parallel().run(|| {
-        let new_cache_entries = &new_cache_entries;
-        let on_file = &on_file;
-        Box::new(move |entry_res| {
-            let Ok(entry) = entry_res else {
-                return ignore::WalkState::Continue;
-            };
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-            let path = entry.path();
-            let Some(lang) = Lang::from_path(path) else {
-                return ignore::WalkState::Continue;
-            };
-            let Ok((stamp, is_symlink)) = file_stamp(path) else {
-                return ignore::WalkState::Continue;
-            };
-            if is_symlink || stamp.size > MAX_FILE_BYTES {
-                return ignore::WalkState::Continue;
-            }
-            if let Some(cached) = get_cached_entries(path, stamp) {
-                if !cached.is_empty() {
-                    on_file(&cached);
-                }
-                return ignore::WalkState::Continue;
-            }
-            let Ok(content) = fs::read_to_string(path) else {
-                return ignore::WalkState::Continue;
-            };
-            let Ok(syms) = parse_file_symbols(path, lang, &content) else {
-                return ignore::WalkState::Continue;
-            };
-            let indexed = to_indexed(syms);
-            if !indexed.is_empty() {
-                on_file(&indexed);
-            }
-            if let Ok(mut cg) = new_cache_entries.lock() {
-                cg.push((path.to_path_buf(), stamp, indexed));
-            }
-            ignore::WalkState::Continue
-        })
-    });
-
-    if let Ok(mut cg) = new_cache_entries.lock() {
-        let batch = std::mem::take(&mut *cg);
-        put_cached_batch(batch);
-    }
-    Ok(())
-}
-
-/// Kök altındaki tüm desteklenen dosyaların sembollerini paralel ve önbellekli olarak toplar.
-pub fn list_all_symbols(root: &Path) -> Result<Vec<Symbol>, String> {
-    let collected: Mutex<Vec<Symbol>> = Mutex::new(Vec::new());
-    visit_indexed_files(root, |entries| {
-        if let Ok(mut g) = collected.lock() {
-            g.extend(entries.iter().map(|e| e.symbol.clone()));
-        }
-    })?;
-    let mut all = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-    all.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
-    Ok(all)
-}
-
-/// Kök altında ada göre sembol arar: tam ad önce, sonra ad başı, sonra içinde geçen (büyük/küçük harf duyarsız).
-pub fn find_symbol(root: &Path, name: &str) -> Result<Vec<Symbol>, String> {
-    let query = normalize_tr_lower(name.trim());
-    if query.is_empty() {
-        return Err("Aranacak sembol adı boş olamaz.".to_string());
-    }
-    let ranked: Mutex<Vec<(u8, Symbol)>> = Mutex::new(Vec::new());
-    visit_indexed_files(root, |entries| {
-        let mut local: Vec<(u8, Symbol)> = Vec::new();
-        for entry in entries {
-            let tier = if entry.name_lower == query {
-                0
-            } else if entry.name_lower.starts_with(&query) {
-                1
-            } else if entry.name_lower.contains(&query) {
-                2
-            } else {
-                continue;
-            };
-            local.push((tier, entry.symbol.clone()));
-        }
-        if !local.is_empty()
-            && let Ok(mut g) = ranked.lock()
-        {
-            g.extend(local);
-        }
-    })?;
-    let mut ranked = ranked.into_inner().unwrap_or_else(|e| e.into_inner());
-    ranked.sort_by(|(ta, a), (tb, b)| {
-        ta.cmp(tb)
-            .then_with(|| a.name.len().cmp(&b.name.len()))
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-    });
-    Ok(ranked.into_iter().map(|(_, s)| s).collect())
-}
-
-fn is_comment_or_pure_string(kind: &str) -> bool {
-    matches!(
-        kind,
-        "comment"
-            | "line_comment"
-            | "block_comment"
-            | "string_literal"
-            | "raw_string_literal"
-            | "char_literal"
-            | "byte_string_literal"
-            | "byte_literal"
-            | "string_content"
-            | "string_fragment"
-            | "interpreted_string_literal"
-            | "rune_literal"
-            | "verbatim_string_literal"
-            | "character_literal"
-            | "interpolated_string_text"
-    )
-}
-
-fn is_interpolated_string(kind: &str) -> bool {
-    matches!(
-        kind,
-        "string" | "template_string" | "interpolated_string_expression"
-    )
-}
-
-fn is_identifier_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "identifier"
-            | "type_identifier"
-            | "field_identifier"
-            | "property_identifier"
-            | "shorthand_field_identifier"
-    )
-}
-
-fn is_definition_node(node: Node<'_>, lang: Lang) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    let pkind = parent.kind();
-    if let Some(name_child) = parent.child_by_field_name("name")
-        && name_child.id() == node.id()
-    {
-        return match lang {
-            Lang::Rust => matches!(
-                pkind,
-                "function_item"
-                    | "function_signature_item"
-                    | "struct_item"
-                    | "enum_item"
-                    | "trait_item"
-                    | "type_item"
-                    | "const_item"
-            ),
-            Lang::Python => matches!(pkind, "function_definition" | "class_definition"),
-            Lang::JavaScript | Lang::TypeScript | Lang::Tsx => matches!(
-                pkind,
-                "function_declaration"
-                    | "generator_function_declaration"
-                    | "class_declaration"
-                    | "abstract_class_declaration"
-                    | "method_definition"
-                    | "method_signature"
-                    | "public_field_definition"
-                    | "interface_declaration"
-                    | "type_alias_declaration"
-                    | "enum_declaration"
-                    | "variable_declarator"
-            ),
-            Lang::CSharp => matches!(
-                pkind,
-                "class_declaration"
-                    | "record_declaration"
-                    | "struct_declaration"
-                    | "interface_declaration"
-                    | "enum_declaration"
-                    | "method_declaration"
-                    | "constructor_declaration"
-                    | "delegate_declaration"
-                    | "variable_declarator"
-            ),
-            Lang::Go => matches!(
-                pkind,
-                "function_declaration" | "method_declaration" | "type_spec" | "const_spec"
-            ),
-        };
-    }
-    if lang == Lang::Python
-        && pkind == "assignment"
-        && parent.child_by_field_name("left").is_some_and(|l| l.id() == node.id())
-    {
-        return true;
-    }
-    false
-}
-
-fn collect_refs_in_node(
-    node: Node<'_>,
-    lang: Lang,
-    source: &[u8],
-    lines: &[&str],
-    target_lower: &str,
-    file: &Path,
-    out: &mut Vec<Reference>,
-) {
-    let kind = node.kind();
-    if is_comment_or_pure_string(kind) {
-        return;
-    }
-    if is_interpolated_string(kind) {
-        // Şablon/f-string içinde yalnızca kod yerleştirme bloklarına in.
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if matches!(child.kind(), "template_substitution" | "interpolation") {
-                collect_refs_in_node(child, lang, source, lines, target_lower, file, out);
-            }
-        }
-        return;
-    }
-    if node.child_count() == 0 && is_identifier_kind(kind) {
-        let text = node_text(node, source);
-        if normalize_tr_lower(text) == target_lower {
-            let pos = node.start_position();
-            let line_text = lines.get(pos.row).copied().unwrap_or("").trim();
-            out.push(Reference {
-                file: file.to_path_buf(),
-                line: pos.row + 1,
-                column: pos.column + 1,
-                is_definition: is_definition_node(node, lang),
-                text: collapse_whitespace(line_text, 140),
-            });
-        }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_refs_in_node(child, lang, source, lines, target_lower, file, out);
-    }
-}
-
-fn scan_file_references(
-    path: &Path,
-    lang: Lang,
-    target_lower: &str,
-) -> Result<Vec<Reference>, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| format!("Dosya okunamadı ({}): {e}", path.display()))?;
-    // Ham metinde hiç geçmiyorsa AST ayrıştırmasını atla.
-    if !normalize_tr_lower(&content).contains(target_lower) {
-        return Ok(Vec::new());
-    }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&lang.ts_language())
-        .map_err(|e| format!("Dil yüklenemedi: {e}"))?;
-    let Some(tree) = parser.parse(&content, None) else {
-        return Ok(Vec::new());
-    };
-    let lines: Vec<&str> = content.lines().collect();
+/// Yorum ve metin içinde ayrıştırıcı ad düğümü üretmez; metnin içine yerleştirilmiş kod (`${ad}`) ise sayılır.
+fn references_in(file: &Path, lang: Lang, source: &str, same: &dyn Fn(&str) -> bool) -> Result<Vec<Reference>, String> {
+    let tree = lang.parse(source)?;
+    let file: Arc<Path> = file.into();
+    let mut lines: Option<Vec<&str>> = None;
     let mut out = Vec::new();
-    collect_refs_in_node(
-        tree.root_node(),
-        lang,
-        content.as_bytes(),
-        &lines,
-        target_lower,
-        path,
-        &mut out,
-    );
+    // Üst düğüm yığında taşınır: `Node::parent` her seferinde kökten aradığı için derin dosyada çok yavaştır.
+    let mut stack: Vec<(Node<'_>, Option<Node<'_>>)> = vec![(tree.root_node(), None)];
+    while let Some((node, parent)) = stack.pop() {
+        if !is_identifier(node) {
+            stack.extend(node.named_children(&mut node.walk()).map(|child| (child, Some(node))));
+            continue;
+        }
+        if !same(text(node, source).trim_start_matches('#')) {
+            continue;
+        }
+        let at = node.start_position();
+        let line = lines.get_or_insert_with(|| source.lines().collect()).get(at.row).copied().unwrap_or("");
+        out.push(Reference {
+            file: file.clone(),
+            line: at.row + 1,
+            column: at.column + 1,
+            is_definition: parent.is_some_and(|p| definitions(lang, p, source).iter().any(|(n, _)| n.id() == node.id())),
+            text: around(line, at.column),
+        });
+    }
+    // Aynı satır bir kez yazılır; tanım varsa satır tanımdır.
+    out.sort_by_key(|r| (r.line, !r.is_definition, r.column));
+    out.dedup_by_key(|r| r.line);
     Ok(out)
 }
 
-/// Adın kod içinde kullanıldığı yerleri bulur; yorum ve metin içindekiler sayılmaz, tanımlar işaretlenir.
-pub fn find_references(root: &Path, name: &str) -> Result<Vec<Reference>, String> {
-    let target_lower = normalize_tr_lower(name.trim());
-    if target_lower.is_empty() {
-        return Err("Aranacak ad boş olamaz.".to_string());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    size: u64,
+}
+
+/// Sembolik bağ, klasör ve çok büyük dosya okunmaz.
+fn stamp_of(path: &Path) -> Result<Stamp, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
     }
-    if !root.exists() {
-        return Err(format!("Yol bulunamadı: {}", root.display()));
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{} is larger than 2 MB", path.display()));
     }
-    if root.is_file() {
-        let Some(lang) = Lang::from_path(root) else {
-            return Ok(Vec::new());
-        };
-        let (stamp, is_symlink) = file_stamp(root)?;
-        if is_symlink || stamp.size > MAX_FILE_BYTES {
-            return Ok(Vec::new());
-        }
-        return scan_file_references(root, lang, &target_lower);
-    }
-    if !root.is_dir() {
-        return Err(format!("Geçersiz yol: {}", root.display()));
+    Ok(Stamp { modified: meta.modified().ok(), size: meta.len() })
+}
+
+/// UTF-8 olmayan (eski Windows kodlamalı) dosya da okunur; bozuk harfler ad aramasını engellemez.
+fn read_source(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+struct Cached {
+    stamp: Stamp,
+    used: u64,
+    symbols: Arc<[Symbol]>,
+}
+
+#[derive(Default)]
+struct Cache {
+    files: HashMap<PathBuf, Cached>,
+    symbols: usize,
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn cache() -> MutexGuard<'static, Cache> {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Cache {
+    fn get(&mut self, path: &Path, stamp: Stamp, now: u64) -> Option<Arc<[Symbol]>> {
+        let hit = self.files.get_mut(path).filter(|c| c.stamp == stamp)?;
+        hit.used = now;
+        Some(hit.symbols.clone())
     }
 
-    let collected: Mutex<Vec<Reference>> = Mutex::new(Vec::new());
-    build_walker(root).build_parallel().run(|| {
-        let collected = &collected;
-        let target_lower = target_lower.as_str();
-        Box::new(move |entry_res| {
-            let Ok(entry) = entry_res else {
-                return ignore::WalkState::Continue;
-            };
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
+    /// Yer yoksa bu aramadan önce en son kullanılanlar çıkar. Aynı aramanın dosyaları birbirini çıkarmaz:
+    /// sınırdan büyük projede sığan kısım yine hızlı kalır.
+    fn put(&mut self, path: PathBuf, stamp: Stamp, symbols: Arc<[Symbol]>, now: u64, limit: usize) {
+        if let Some(old) = self.files.remove(&path) {
+            self.symbols -= old.symbols.len();
+        }
+        if self.symbols + symbols.len() > limit {
+            let mut old: Vec<(u64, PathBuf)> = self.files.iter().filter(|(_, c)| c.used < now).map(|(p, c)| (c.used, p.clone())).collect();
+            old.sort_unstable();
+            for (_, p) in old {
+                if self.symbols + symbols.len() <= limit * 3 / 4 {
+                    break;
+                }
+                self.symbols -= self.files.remove(&p).map_or(0, |c| c.symbols.len());
             }
+        }
+        if self.symbols + symbols.len() <= limit {
+            self.symbols += symbols.len();
+            self.files.insert(path, Cached { stamp, used: now, symbols });
+        }
+    }
+}
+
+fn cached_symbols(path: &Path, lang: Lang, now: u64) -> Result<Arc<[Symbol]>, String> {
+    let stamp = stamp_of(path)?;
+    if let Some(hit) = cache().get(path, stamp, now) {
+        return Ok(hit);
+    }
+    let symbols: Arc<[Symbol]> = symbols_in(path, lang, &read_source(path)?)?.into();
+    cache().put(path.into(), stamp, symbols.clone(), now, MAX_CACHED_SYMBOLS);
+    Ok(symbols)
+}
+
+fn tick() -> u64 {
+    CLOCK.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Tek dosyadaki semboller, satır sırasıyla.
+pub fn outline(file: &Path) -> Result<Arc<[Symbol]>, String> {
+    let lang = Lang::from_path(file).ok_or("supported files: .rs .py .js .jsx .ts .tsx .cs .go; use read_file for others")?;
+    cached_symbols(file, lang, tick())
+}
+
+/// Kod dosyalarını paralel gezer. `.gitignore` uygulanır; gizli, üretilmiş ve bağ olan klasörlere girilmez.
+fn scan<T: Send>(root: &Path, blocked: &(dyn Fn(&Path) -> bool + Sync), each: &(dyn Fn(&Path, Lang) -> Vec<T> + Sync)) -> Result<Found<T>, String> {
+    if !root.exists() {
+        return Err(format!("path not found: {}", root.display()));
+    }
+    let (items, complete, started) = (Mutex::new(Vec::new()), AtomicBool::new(true), Instant::now());
+    let mut walk = WalkBuilder::new(root);
+    walk.git_global(false).require_git(false).filter_entry(|entry| {
+        let skip = entry.file_type().is_some_and(|t| t.is_dir()) && SKIP_DIRS.iter().any(|s| entry.file_name().eq_ignore_ascii_case(s));
+        entry.depth() == 0 || !skip
+    });
+    walk.build_parallel().run(|| {
+        Box::new(|entry| {
+            if started.elapsed() > SCAN_BUDGET {
+                complete.store(false, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return WalkState::Continue };
             let path = entry.path();
-            let Some(lang) = Lang::from_path(path) else {
-                return ignore::WalkState::Continue;
-            };
-            let Ok((stamp, is_symlink)) = file_stamp(path) else {
-                return ignore::WalkState::Continue;
-            };
-            if is_symlink || stamp.size > MAX_FILE_BYTES {
-                return ignore::WalkState::Continue;
-            }
-            if let Ok(refs) = scan_file_references(path, lang, target_lower)
-                && !refs.is_empty()
-                && let Ok(mut g) = collected.lock()
+            if entry.file_type().is_some_and(|t| t.is_file())
+                && let Some(lang) = Lang::from_path(path)
+                && !blocked(path)
             {
-                g.extend(refs);
+                let mut found = each(path, lang);
+                if !found.is_empty() {
+                    items.lock().unwrap_or_else(|e| e.into_inner()).append(&mut found);
+                }
             }
-            ignore::WalkState::Continue
+            WalkState::Continue
         })
     });
+    Ok(Found { items: items.into_inner().unwrap_or_else(|e| e.into_inner()), complete: complete.into_inner() })
+}
 
-    let mut refs = collected
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
-    refs.sort_by(|a, b| {
-        b.is_definition
-            .cmp(&a.is_definition)
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.column.cmp(&b.column))
-    });
-    Ok(refs)
+/// Kök altındaki bütün semboller, dosya ve satır sırasıyla.
+pub fn list_all_symbols(root: &Path, blocked: &(dyn Fn(&Path) -> bool + Sync)) -> Result<Found<Symbol>, String> {
+    let now = tick();
+    let mut all = scan(root, blocked, &|path, lang| cached_symbols(path, lang, now).map(|s| s.to_vec()).unwrap_or_default())?;
+    all.items.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+    Ok(all)
+}
+
+/// Aranan ada yakınlık: harfi harfine aynı, harf büyüklüğü farklı, ad başı, ad içi. Küçük olan öndedir.
+pub fn closeness(symbol: &Symbol, name: &str, folded: &str) -> Option<u8> {
+    if symbol.name == name {
+        Some(0)
+    } else if symbol.folded == folded {
+        Some(1)
+    } else if symbol.folded.starts_with(folded) {
+        Some(2)
+    } else {
+        symbol.folded.contains(folded).then_some(3)
+    }
+}
+
+/// Ada göre tanım arar; en yakın olan öndedir.
+pub fn find_symbol(root: &Path, name: &str, blocked: &(dyn Fn(&Path) -> bool + Sync)) -> Result<Found<Symbol>, String> {
+    let name = name.trim();
+    let folded = normalize_tr_lower(name);
+    if folded.is_empty() {
+        return Err("name is empty".into());
+    }
+    let now = tick();
+    let mut found = scan(root, blocked, &|path, lang| {
+        let symbols = cached_symbols(path, lang, now).unwrap_or_else(|_| Arc::new([]));
+        symbols.iter().filter_map(|s| Some((closeness(s, name, &folded)?, s.clone()))).collect()
+    })?;
+    found.items.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then(a.name.len().cmp(&b.name.len())).then_with(|| a.file.cmp(&b.file)).then(a.line.cmp(&b.line)));
+    Ok(Found { items: found.items.into_iter().map(|(_, s)| s).collect(), complete: found.complete })
+}
+
+/// Adın kodda geçtiği yerler, tanımı önde. Harfi harfine aynı ad hiç yoksa harf büyüklüğü önemsenmez.
+pub fn find_references(root: &Path, name: &str, blocked: &(dyn Fn(&Path) -> bool + Sync)) -> Result<Found<Reference>, String> {
+    let name = name.trim().trim_start_matches('#');
+    let folded = normalize_tr_lower(name);
+    if folded.is_empty() {
+        return Err("name is empty".into());
+    }
+    let search = |mentions: &(dyn Fn(&str) -> bool + Sync), same: &(dyn Fn(&str) -> bool + Sync)| {
+        scan(root, blocked, &|path, lang| {
+            let source = stamp_of(path).and_then(|_| read_source(path)).unwrap_or_default();
+            // Adın hiç geçmediği dosya ayrıştırılmaz.
+            if mentions(&source) { references_in(path, lang, &source, same).unwrap_or_default() } else { Vec::new() }
+        })
+    };
+    let mut found = search(&|source| source.contains(name), &|word| word == name)?;
+    if found.items.is_empty() && found.complete {
+        found = search(&|source| normalize_tr_lower(source).contains(&folded), &|word| normalize_tr_lower(word) == folded)?;
+    }
+    found.items.sort_by(|a, b| b.is_definition.cmp(&a.is_definition).then_with(|| a.file.cmp(&b.file)).then(a.line.cmp(&b.line)).then(a.column.cmp(&b.column)));
+    Ok(found)
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let av: Vec<char> = a.chars().collect();
-    let bv: Vec<char> = b.chars().collect();
-    if av.is_empty() {
-        return bv.len();
-    }
-    if bv.is_empty() {
-        return av.len();
-    }
-    let mut prev: Vec<usize> = (0..=bv.len()).collect();
-    let mut curr = vec![0usize; bv.len() + 1];
-    for (i, &ac) in av.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in bv.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ac) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, bc) in b.iter().enumerate() {
+            let replaced = diagonal + usize::from(ac != *bc);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(row[j] + 1).min(diagonal + 1);
         }
-        std::mem::swap(&mut prev, &mut curr);
     }
-    prev[bv.len()]
+    row[b.len()]
 }
 
-/// Bulunamayan sembol için en yakın adları önerir.
-pub fn suggest_symbols(root: &Path, name: &str, count: usize) -> Vec<String> {
-    let query = normalize_tr_lower(name.trim());
-    if query.is_empty() || count == 0 {
-        return Vec::new();
-    }
-    let Ok(all) = list_all_symbols(root) else {
-        return Vec::new();
-    };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut scored: Vec<(usize, usize, String)> = Vec::new();
-    for sym in all {
-        if !seen.insert(sym.name.clone()) {
-            continue;
-        }
-        let lower = normalize_tr_lower(&sym.name);
-        let dist = edit_distance(&query, &lower);
-        let sub_bonus = usize::from(!lower.contains(&query) && !query.contains(&lower));
-        scored.push((sub_bonus, dist, sym.name));
-    }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    scored.into_iter().take(count).map(|(_, _, n)| n).collect()
+/// Bulunamayan ad için yazılışı en yakın tanımlar.
+pub fn suggest_symbols(root: &Path, name: &str, count: usize, blocked: &(dyn Fn(&Path) -> bool + Sync)) -> Vec<String> {
+    let folded = normalize_tr_lower(name.trim());
+    let Ok(all) = list_all_symbols(root, blocked) else { return Vec::new() };
+    let mut seen = HashSet::new();
+    let mut scored: Vec<(usize, &str)> = all.items.iter().filter(|s| seen.insert(s.name.as_str())).map(|s| (edit_distance(&folded, &s.folded), s.name.as_str())).collect();
+    scored.sort_unstable();
+    scored.into_iter().take(count).map(|(_, n)| n.to_string()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+
+    const OPEN: &(dyn Fn(&Path) -> bool + Sync) = &|_| false;
+
+    fn refs_of(root: &Path, name: &str) -> Vec<Reference> {
+        find_references(root, name, OPEN).unwrap().items
+    }
+
+    fn find(root: &Path, name: &str) -> Vec<Symbol> {
+        find_symbol(root, name, OPEN).unwrap().items
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "minus_sym_{tag}_{}_{}",
             std::process::id(),
-            next_tick()
+            tick()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1318,12 +636,12 @@ pub fn top_helper(e: &Engine) -> usize {
         assert_eq!(method.parent.as_deref(), Some("Engine"));
         assert!(method.end_line > method.line);
 
-        let refs = find_references(&dir, "compute_total").unwrap();
+        let refs = refs_of(&dir, "compute_total");
         assert_eq!(refs.len(), 2);
         assert!(refs.iter().any(|r| r.is_definition));
         assert!(refs.iter().any(|r| !r.is_definition));
-        assert!(find_references(&dir, "fake_in_comment").unwrap().is_empty());
-        assert!(find_references(&dir, "fake_in_string").unwrap().is_empty());
+        assert!(refs_of(&dir, "fake_in_comment").is_empty());
+        assert!(refs_of(&dir, "fake_in_string").is_empty());
 
         // Yarım kalmış (sözdizimi bozuk) dosya
         let broken = dir.join("bozuk.rs");
@@ -1369,7 +687,7 @@ def run_worker():
         assert_eq!(method.kind, SymbolKind::Method);
         assert_eq!(method.parent.as_deref(), Some("Worker"));
 
-        let refs = find_references(&dir, "process_item").unwrap();
+        let refs = refs_of(&dir, "process_item");
         assert_eq!(refs.len(), 2);
         assert!(refs.iter().any(|r| r.is_definition));
         assert!(refs.iter().any(|r| !r.is_definition));
@@ -1423,7 +741,7 @@ function callAll(s) {
         assert_eq!(method.kind, SymbolKind::Method);
         assert_eq!(method.parent.as_deref(), Some("Store"));
 
-        let refs = find_references(&dir, "fetchData").unwrap();
+        let refs = refs_of(&dir, "fetchData");
         assert_eq!(refs.len(), 2);
         assert!(refs.iter().any(|r| r.is_definition));
         assert!(refs.iter().any(|r| !r.is_definition));
@@ -1533,7 +851,7 @@ public class Player : IMovable {
             .unwrap();
         assert_eq!(m.kind, SymbolKind::Method);
 
-        let refs = find_references(&dir, "Move").unwrap();
+        let refs = refs_of(&dir, "Move");
         assert!(refs.iter().any(|r| r.is_definition));
         assert!(refs.iter().any(|r| !r.is_definition));
 
@@ -1590,7 +908,7 @@ func main() {
         assert_eq!(m.kind, SymbolKind::Method);
         assert_eq!(m.parent.as_deref(), Some("Server"));
 
-        let refs = find_references(&dir, "Start").unwrap();
+        let refs = refs_of(&dir, "Start");
         assert_eq!(refs.len(), 2);
         assert!(refs.iter().any(|r| r.is_definition));
         assert!(refs.iter().any(|r| !r.is_definition));
@@ -1607,14 +925,14 @@ func main() {
         let dir = make_temp_dir("infra");
 
         // Boş klasör
-        assert!(list_all_symbols(&dir).unwrap().is_empty());
-        assert!(find_symbol(&dir, "anything").unwrap().is_empty());
+        assert!(list_all_symbols(&dir, OPEN).unwrap().items.is_empty());
+        assert!(find(&dir, "anything").is_empty());
 
         // Olmayan yol
         let missing = dir.join("olmayan_yol_xyz");
         assert!(outline(&missing).is_err());
-        assert!(find_symbol(&missing, "x").is_err());
-        assert!(find_references(&missing, "x").is_err());
+        assert!(find_symbol(&missing, "x", OPEN).is_err());
+        assert!(find_references(&missing, "x", OPEN).is_err());
 
         // .gitignore kuralı
         fs::write(dir.join(".gitignore"), "ignored_dir/\n*.gen.rs\n").unwrap();
@@ -1624,22 +942,22 @@ func main() {
         let active = dir.join("active.rs");
         fs::write(&active, "pub fn alpha_one() {}\npub fn alpha_two() {}\npub fn my_alpha_end() {}\n").unwrap();
 
-        let all = list_all_symbols(&dir).unwrap();
+        let all = list_all_symbols(&dir, OPEN).unwrap().items;
         assert!(all.iter().any(|s| s.name == "alpha_one"));
         assert!(!all.iter().any(|s| s.name == "hidden_fn"));
         assert!(!all.iter().any(|s| s.name == "gen_fn"));
 
         // Sıralama: tam ad > ad başı > içinde geçen (büyük/küçük harf duyarsız)
-        let found = find_symbol(&dir, "ALPHA_ONE").unwrap();
+        let found = find(&dir, "ALPHA_ONE");
         assert_eq!(found[0].name, "alpha_one");
-        let found2 = find_symbol(&dir, "alpha").unwrap();
+        let found2 = find(&dir, "alpha");
         assert_eq!(found2.len(), 3);
         assert!(found2[0].name.starts_with("alpha"));
         assert!(found2[1].name.starts_with("alpha"));
         assert_eq!(found2[2].name, "my_alpha_end");
 
         // Yakın ad önerisi
-        let suggestions = suggest_symbols(&dir, "alpha_on", 3);
+        let suggestions = suggest_symbols(&dir, "alpha_on", 3, OPEN);
         assert!(!suggestions.is_empty());
         assert_eq!(suggestions[0], "alpha_one");
 
@@ -1678,12 +996,12 @@ func main() {
             .join("..")
             .join("..");
         let t1 = Instant::now();
-        let r1 = find_symbol(&repo_root, "analyze_project").unwrap();
+        let r1 = find(&repo_root, "analyze_project");
         let first_ms = t1.elapsed().as_millis();
         assert!(!r1.is_empty());
 
         let t2 = Instant::now();
-        let r2 = find_symbol(&repo_root, "analyze_project").unwrap();
+        let r2 = find(&repo_root, "analyze_project");
         let second_ms = t2.elapsed().as_millis();
         assert_eq!(r1.len(), r2.len());
 
@@ -1692,5 +1010,88 @@ func main() {
             outline_ms, first_ms, second_ms
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Özyinelemeli gezinti bu dosyalarda yığını taşırır ve bütün programı kapatırdı.
+    #[test]
+    fn deeply_nested_code_does_not_overflow_the_stack() {
+        let dir = make_temp_dir("derin");
+        let (open, close) = ("[".repeat(20_000), "]".repeat(20_000));
+        fs::write(dir.join("a.min.js"), format!("function derin() {{ return {open}hedef{close}; }}")).unwrap();
+        fs::write(dir.join("b.py"), format!("def toplam():\n    return {}hedef", "hedef + ".repeat(20_000))).unwrap();
+        let (root, done) = (dir.clone(), std::thread::Builder::new().stack_size(512 * 1024));
+        done.spawn(move || {
+            let started = Instant::now();
+            assert_eq!(find(&root, "derin").len(), 1);
+            let uses = refs_of(&root, "hedef");
+            assert_eq!(uses.len(), 2);
+            assert!(uses.iter().all(|r| r.text.contains("hedef") && r.text.chars().count() < 200));
+            assert!(started.elapsed() < SCAN_BUDGET);
+        }).unwrap().join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_forms_templates_and_private_members_count_as_uses() {
+        let dir = make_temp_dir("kisa");
+        fs::write(dir.join("a.js"), "const veri = 1;\nconst o = { veri };\nconst { veri: x } = o;\nconst s = `${veri} veri`;\nclass A { #veri = 2; oku() { return this.#veri; } }\n").unwrap();
+        let lines: Vec<usize> = refs_of(&dir, "veri").iter().map(|r| r.line).collect();
+        assert_eq!(lines, [1, 2, 3, 4, 5]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_that_differs_only_in_case_is_another_name() {
+        let dir = make_temp_dir("harf");
+        fs::write(dir.join("a.rs"), "struct Engine;\nfn f(engine: Engine) { let _ = engine; }\n").unwrap();
+        assert_eq!(refs_of(&dir, "Engine").len(), 2);
+        assert_eq!(refs_of(&dir, "engine").len(), 1);
+        assert_eq!(refs_of(&dir, "ENGINE").len(), 2, "aynısı yoksa harf büyüklüğü önemsenmez");
+        assert_eq!(find(&dir, "engine")[0].name, "Engine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inner_functions_statics_macros_and_old_encodings_are_found() {
+        let dir = make_temp_dir("ic");
+        fs::write(dir.join("a.rs"), "static SAYAC: u8 = 0;\nmacro_rules! yaz { () => {} }\nimpl<T> Kutu<T> {\n    fn dis(&self) {\n        fn ic() {}\n        ic();\n    }\n}\n").unwrap();
+        // Windows-1254 ile yazılmış yorum (ş, ğ) UTF-8 değildir.
+        fs::write(dir.join("b.cs"), b"// \xfe\xf0\npublic class Oyuncu { public void Vur() {} }\n").unwrap();
+        let of = |name: &str| find(&dir, name).first().map(|s| (s.kind.as_str(), s.parent.as_deref().unwrap_or("").to_string()));
+        assert_eq!(of("SAYAC"), Some(("const", String::new())));
+        assert_eq!(of("yaz"), Some(("macro", String::new())));
+        assert_eq!(of("dis"), Some(("method", "Kutu".into())));
+        assert_eq!(of("ic"), Some(("fn", "dis".into())));
+        assert_eq!(of("Vur"), Some(("method", "Oyuncu".into())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_files_never_show_up_not_even_as_a_suggestion() {
+        let dir = make_temp_dir("gizli");
+        fs::write(dir.join("sir.py"), "def gizli_is(): pass\n").unwrap();
+        let blocked: &(dyn Fn(&Path) -> bool + Sync) = &|p| p.ends_with("sir.py");
+        assert!(find_symbol(&dir, "gizli_is", blocked).unwrap().items.is_empty());
+        assert!(find_references(&dir, "gizli_is", blocked).unwrap().items.is_empty());
+        assert!(suggest_symbols(&dir, "gizli", 3, blocked).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_oldest_and_never_its_own_scan() {
+        let one: Arc<[Symbol]> = symbols_in(Path::new("a.rs"), Lang::Rust, "fn a() {}").unwrap().into();
+        let stamp = Stamp { modified: None, size: 1 };
+        let mut cache = Cache::default();
+        for (i, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            cache.put(name.into(), stamp, one.clone(), i as u64, 4);
+        }
+        assert!(cache.get(Path::new("a"), stamp, 10).is_some());
+        cache.put("e".into(), stamp, one.clone(), 11, 4);
+        assert!(cache.files.contains_key(Path::new("a")) && !cache.files.contains_key(Path::new("b")), "yeni kullanılan kalır");
+        for name in ["f", "g", "h", "i", "j"] {
+            cache.put(name.into(), stamp, one.clone(), 11, 4);
+        }
+        assert!(cache.files.contains_key(Path::new("e")) && cache.symbols == cache.files.len() && cache.symbols <= 4);
+        assert!(cache.get(Path::new("e"), Stamp { modified: None, size: 2 }, 12).is_none(), "değişen dosya yeniden okunur");
     }
 }

@@ -25,59 +25,34 @@ pub(super) async fn api_workspace_symbols(
     }
 
     let symbols = tokio::task::spawn_blocking(move || {
-        let all = match minus_tools::symbols::list_all_symbols(&base) {
-            Ok(list) => list,
-            Err(_) => return Vec::new(),
+        use minus_tools::symbols;
+        let blocked = |p: &Path| is_protected_windows_path(p) || is_sensitive_filename(p);
+        let rel = |s: &symbols::Symbol| s.file.strip_prefix(&base).unwrap_or(&s.file).to_string_lossy().replace('\\', "/");
+        let all = match symbols::list_all_symbols(&base, &blocked) {
+            Ok(all) => all.items,
+            Err(e) => {
+                eprintln!("[symbols] {e}");
+                return Vec::new();
+            }
         };
-
-        let mut ranked: Vec<(u8, minus_tools::symbols::Symbol, String)> = Vec::new();
-        for sym in all {
-            if is_protected_windows_path(&sym.file) || is_sensitive_filename(&sym.file) {
-                continue;
-            }
-            let rel = sym
-                .file
-                .strip_prefix(&base)
-                .unwrap_or(&sym.file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if query.is_empty() {
-                ranked.push((0, sym, rel));
-                continue;
-            }
-            let name_lower = minus_memory::normalize_tr_lower(&sym.name);
-            let rel_lower = minus_memory::normalize_tr_lower(&rel);
-            let tier = if name_lower == query {
-                0
-            } else if name_lower.starts_with(&query) {
-                1
-            } else if name_lower.contains(&query) {
-                2
-            } else if rel_lower.contains(&query) {
-                3
-            } else {
-                continue;
-            };
-            ranked.push((tier, sym, rel));
-        }
-
-        if !query.is_empty() {
-            ranked.sort_by(|(ta, a, _), (tb, b, _)| {
-                ta.cmp(tb)
-                    .then_with(|| a.name.len().cmp(&b.name.len()))
-                    .then_with(|| a.file.cmp(&b.file))
-                    .then_with(|| a.line.cmp(&b.line))
-            });
-        }
-
-        ranked
+        let mut ranked: Vec<(u8, symbols::Symbol)> = all
             .into_iter()
+            .filter_map(|s| {
+                let near = if query.is_empty() { Some(0) } else { symbols::closeness(&s, &query_raw, &query) };
+                near.or_else(|| minus_memory::normalize_tr_lower(&rel(&s)).contains(&query).then_some(4)).map(|near| (near, s))
+            })
+            .collect();
+        if !query.is_empty() {
+            ranked.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then(a.name.len().cmp(&b.name.len())));
+        }
+        ranked
+            .iter()
             .take(limit)
-            .map(|(_, s, rel)| {
+            .map(|(_, s)| {
                 json!({
                     "name": s.name,
                     "kind": s.kind.as_str(),
-                    "rel": rel,
+                    "rel": rel(s),
                     "path": s.file.display().to_string(),
                     "line": s.line,
                     "preview": truncate_utf8_chars(&s.signature, 90)
@@ -194,11 +169,7 @@ pub(super) async fn api_workspace_symbol_body(
     let sym_end = tokio::task::spawn_blocking(move || {
         minus_tools::symbols::outline(&canon_for_outline)
             .ok()
-            .and_then(|syms| {
-                syms.into_iter()
-                    .find(|s| s.line == line)
-                    .map(|s| s.end_line)
-            })
+            .and_then(|syms| syms.iter().find(|s| s.line == line).map(|s| s.end_line))
     })
     .await
     .ok()

@@ -159,109 +159,52 @@ pub(super) fn code_matches(found: &Value) -> String {
 }
 
 fn rel_display(path: &Path, base: &Path) -> String {
-    path.strip_prefix(base)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
-pub(super) fn symbol_outline(base: &Path, file: &Path, syms: &[minus_tools::symbols::Symbol]) -> String {
+const CODE_LINES: usize = 50;
+const OUTLINE_LINES: usize = 150;
+
+fn symbol_kind(s: &minus_tools::symbols::Symbol) -> String {
+    s.parent.as_ref().map_or_else(|| s.kind.as_str().into(), |p| format!("{} in {p}", s.kind.as_str()))
+}
+
+/// Yol bir kez yazılır; satır aralığı modele dosyanın hangi parçasını okuyacağını söyler.
+pub(super) fn symbol_outline(base: &Path, file: &Path, syms: &[minus_tools::symbols::Symbol], skip: usize) -> String {
+    let name = rel_display(file, base);
     if syms.is_empty() {
-        return format!("No symbols found in {}.", rel_display(file, base));
+        return format!("No symbols found in {name}.");
     }
-    let total = syms.len();
-    let cap = 50usize;
-    let mut lines: Vec<String> = syms
-        .iter()
-        .take(cap)
-        .map(|s| {
-            let rel = rel_display(&s.file, base);
-            let kind = match &s.parent {
-                Some(p) => format!("{}({p})", s.kind.as_str()),
-                None => s.kind.as_str().to_string(),
-            };
-            format!("{rel}:{}  {kind}  {}", s.line, s.signature)
-        })
-        .collect();
-    if total > cap {
-        lines.push(format!(
-            "(+{} more symbols; use find_symbol(name, path=\"{}\") to narrow the search)",
-            total - cap,
-            rel_display(file, base)
-        ));
+    let mut lines = vec![format!("{name}: {} symbols (lines, kind, signature)", syms.len())];
+    lines.extend(syms.iter().skip(skip).take(OUTLINE_LINES).map(|s| format!("{}-{}  {}  {}", s.line, s.end_line, symbol_kind(s), s.signature)));
+    let shown = skip.saturating_add(OUTLINE_LINES);
+    if syms.len() > shown {
+        lines.push(format!("(+{} more; call again with skip={shown})", syms.len() - shown));
     }
     lines.join("\n")
 }
 
-pub(super) fn symbol_matches(
-    base: &Path,
-    query: &str,
-    syms: &[minus_tools::symbols::Symbol],
-    limit: usize,
-    suggestions: &[String],
-) -> String {
-    if syms.is_empty() {
-        return if suggestions.is_empty() {
-            format!("No symbol matching '{query}'.")
-        } else {
-            format!("No symbol matching '{query}'. Closest: {}", suggestions.join(", "))
-        };
+/// Bulunan satırlar; kesildiyse ya da süre dolduysa bunu ve aramanın nasıl daraltılacağını söyler.
+fn code_lines<T>(found: &minus_tools::symbols::Found<T>, limit: usize, what: &str, query: &str, suggestions: &[String], line: impl Fn(&T) -> String) -> String {
+    let mut lines: Vec<String> = found.items.iter().take(limit.clamp(1, CODE_LINES)).map(line).collect();
+    if found.items.is_empty() {
+        let close = if suggestions.is_empty() { String::new() } else { format!(" Closest names: {}", suggestions.join(", ")) };
+        lines.push(format!("No {what} of '{query}' in code.{close}"));
+    } else if found.items.len() > lines.len() {
+        lines.push(format!("(+{} more; pass a narrower path)", found.items.len() - lines.len()));
     }
-    let cap = limit.clamp(1, 50);
-    let total = syms.len();
-    let mut lines: Vec<String> = syms
-        .iter()
-        .take(cap)
-        .map(|s| {
-            let rel = rel_display(&s.file, base);
-            let kind = match &s.parent {
-                Some(p) => format!("{}({p})", s.kind.as_str()),
-                None => s.kind.as_str().to_string(),
-            };
-            format!("{rel}:{}  {kind}  {}", s.line, s.signature)
-        })
-        .collect();
-    if total > cap {
-        lines.push(format!(
-            "(+{} more matches; pass a narrower path or a more specific name)",
-            total - cap
-        ));
+    if !found.complete {
+        lines.push("(the folder is too large to scan fully; pass a narrower path for a complete answer)".into());
     }
     lines.join("\n")
 }
 
-pub(super) fn symbol_references(
-    base: &Path,
-    query: &str,
-    refs: &[minus_tools::symbols::Reference],
-    limit: usize,
-    suggestions: &[String],
-) -> String {
-    if refs.is_empty() {
-        return if suggestions.is_empty() {
-            format!("No references to '{query}'.")
-        } else {
-            format!("No references to '{query}'. Closest: {}", suggestions.join(", "))
-        };
-    }
-    let cap = limit.clamp(1, 50);
-    let total = refs.len();
-    let mut lines: Vec<String> = refs
-        .iter()
-        .take(cap)
-        .map(|r| {
-            let rel = rel_display(&r.file, base);
-            let kind = if r.is_definition { "def" } else { "ref" };
-            format!("{rel}:{}  {kind}  {}", r.line, r.text)
-        })
-        .collect();
-    if total > cap {
-        lines.push(format!(
-            "(+{} more references; pass a narrower path to limit results)",
-            total - cap
-        ));
-    }
-    lines.join("\n")
+pub(super) fn symbol_matches(base: &Path, query: &str, found: &minus_tools::symbols::Found<minus_tools::symbols::Symbol>, limit: usize, suggestions: &[String]) -> String {
+    code_lines(found, limit, "definition", query, suggestions, |s| format!("{}:{}-{}  {}  {}", rel_display(&s.file, base), s.line, s.end_line, symbol_kind(s), s.signature))
+}
+
+pub(super) fn symbol_references(base: &Path, query: &str, found: &minus_tools::symbols::Found<minus_tools::symbols::Reference>, limit: usize, suggestions: &[String]) -> String {
+    code_lines(found, limit, "use", query, suggestions, |r| format!("{}:{}  {}  {}", rel_display(&r.file, base), r.line, if r.is_definition { "def" } else { "use" }, r.text))
 }
 
 pub(super) fn project(found: &Value) -> String {
@@ -274,11 +217,10 @@ pub(super) fn project(found: &Value) -> String {
     let extensions: Vec<String> = found["extensions"].as_array().into_iter().flatten().map(|e| format!("{} {}", text(e, "ext"), e["count"])).collect();
     let more = |key: &str| if found[key] == true { " (list cut short)" } else { "" };
     let mut out = format!(
-        "{root}\nStack: {}\nFiles: {}{}, {} skipped by .gitignore\nFile types: {}\nTop folders: {}\nManifests: {}{}",
+        "{root}\nStack: {}\nFiles: {}{} (ignored ones not counted)\nFile types: {}\nTop folders: {}\nManifests: {}{}",
         words("tech_stack").join(", "),
         found["total_files_scanned"],
         more("truncated"),
-        found["skipped_by_gitignore"],
         extensions.join(", "),
         words("top_directories").join(", "),
         manifests.join(", "),

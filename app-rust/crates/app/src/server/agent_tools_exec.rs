@@ -442,90 +442,26 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 Err(e) => format!("Error: ast_search: {e}"),
             }
         }
-        "file_outline" => {
-            let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if raw_path.is_empty() {
-                return "Error: file_outline requires 'path'.".to_string();
+        "file_outline" | "find_symbol" | "find_references" => {
+            use minus_tools::symbols;
+            let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let number = |key: &str| args.get(key).and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok());
+            let needs = if name == "file_outline" { "path" } else { "name" };
+            let Some(asked) = arg(needs) else { return format!("Error: {name} requires '{needs}'.") };
+            let workspace = session_workspace(state, sid);
+            let target = arg("path").map_or_else(|| workspace.clone(), |p| workspace.join(p));
+            let blocked = |p: &Path| is_protected_windows_path(p) || is_sensitive_filename(p);
+            if blocked(&target) || has_symlink_component(&target, Some(&workspace)) {
+                return "Güvenlik engeli: Korumalı ya da gizli dosyada kod araması yapılamaz.".to_string();
             }
-            let ws = session_workspace(state, sid);
-            let p = PathBuf::from(raw_path);
-            let target = if p.is_absolute() { p } else { ws.join(p) };
-            if is_protected_windows_path(&target)
-                || is_sensitive_filename(&target)
-                || has_symlink_component(&target, Some(&ws))
-            {
-                return "Güvenlik engeli: Korumalı, hassas veya symlink dosya incelenemez.".to_string();
-            }
-            match minus_tools::symbols::outline(&target) {
-                Ok(syms) => short_results::symbol_outline(&ws, &target, &syms),
-                Err(e) => format!("Error: file_outline: {e}"),
-            }
-        }
-        "find_symbol" => {
-            let sym_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if sym_name.is_empty() {
-                return "Error: find_symbol requires 'name'.".to_string();
-            }
-            let ws = session_workspace(state, sid);
-            let target = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let p = PathBuf::from(s);
-                    if p.is_absolute() { p } else { ws.join(p) }
-                })
-                .unwrap_or_else(|| ws.clone());
-            if is_protected_windows_path(&target) || is_sensitive_filename(&target) {
-                return "Güvenlik engeli: Korumalı sistem veya sır yolunda sembol araması yapılamaz.".to_string();
-            }
-            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            match minus_tools::symbols::find_symbol(&target, sym_name) {
-                Ok(mut syms) => {
-                    syms.retain(|s| !is_protected_windows_path(&s.file) && !is_sensitive_filename(&s.file));
-                    let suggestions = if syms.is_empty() {
-                        minus_tools::symbols::suggest_symbols(&target, sym_name, 3)
-                    } else {
-                        Vec::new()
-                    };
-                    short_results::symbol_matches(&ws, sym_name, &syms, lim, &suggestions)
-                }
-                Err(e) => format!("Error: find_symbol: {e}"),
-            }
-        }
-        "find_references" => {
-            let sym_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if sym_name.is_empty() {
-                return "Error: find_references requires 'name'.".to_string();
-            }
-            let ws = session_workspace(state, sid);
-            let target = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let p = PathBuf::from(s);
-                    if p.is_absolute() { p } else { ws.join(p) }
-                })
-                .unwrap_or_else(|| ws.clone());
-            if is_protected_windows_path(&target) || is_sensitive_filename(&target) {
-                return "Güvenlik engeli: Korumalı sistem veya sır yolunda referans araması yapılamaz.".to_string();
-            }
-            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            match minus_tools::symbols::find_references(&target, sym_name) {
-                Ok(mut refs) => {
-                    refs.retain(|r| !is_protected_windows_path(&r.file) && !is_sensitive_filename(&r.file));
-                    let suggestions = if refs.is_empty() {
-                        minus_tools::symbols::suggest_symbols(&target, sym_name, 3)
-                    } else {
-                        Vec::new()
-                    };
-                    short_results::symbol_references(&ws, sym_name, &refs, lim, &suggestions)
-                }
-                Err(e) => format!("Error: find_references: {e}"),
-            }
+            let limit = number("limit").unwrap_or(50);
+            let closest = |none: bool| if none { symbols::suggest_symbols(&target, asked, 3, &blocked) } else { Vec::new() };
+            let result = match name {
+                "file_outline" => symbols::outline(&target).map(|syms| short_results::symbol_outline(&workspace, &target, &syms, number("skip").unwrap_or(0))),
+                "find_symbol" => symbols::find_symbol(&target, asked, &blocked).map(|f| short_results::symbol_matches(&workspace, asked, &f, limit, &closest(f.items.is_empty()))),
+                _ => symbols::find_references(&target, asked, &blocked).map(|f| short_results::symbol_references(&workspace, asked, &f, limit, &closest(f.items.is_empty()))),
+            };
+            result.unwrap_or_else(|e| format!("Error: {name}: {e}"))
         }
         "create_skill" => {
             let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");

@@ -21,33 +21,14 @@ const SKIP_DIRS: &[&str] = &[
     "venv",
 ];
 
-fn count_root_gitignore_rules(root: &Path) -> usize {
-    const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
-    let gi_path = root.join(".gitignore");
-    if fs::metadata(&gi_path)
-        .map(|m| m.len() > MAX_GITIGNORE_BYTES)
-        .unwrap_or(true)
-    {
-        return 0;
-    }
-    fs::read_to_string(&gi_path)
-        .map(|raw| {
-            raw.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-fn build_project_walker(root: &Path, use_gitignore: bool) -> WalkBuilder {
+fn build_project_walker(root: &Path) -> WalkBuilder {
     let mut wb = WalkBuilder::new(root);
     wb.max_depth(Some(7))
         .hidden(false)
         .follow_links(false)
-        .git_ignore(use_gitignore)
+        .git_ignore(true)
         .git_global(false)
-        .git_exclude(use_gitignore)
+        .git_exclude(true)
         .require_git(false)
         .filter_entry(|entry| {
             if entry.depth() == 0 {
@@ -75,14 +56,13 @@ pub fn analyze_project(root: &Path) -> Value {
     if !root.is_dir() {
         return json!({ "ok": false, "error": format!("Klasör bulunamadı: {}", root.display()) });
     }
-    let gitignore_rules_loaded = count_root_gitignore_rules(root);
     let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut top_dirs: Vec<String> = Vec::new();
     let mut manifests: Vec<String> = Vec::new();
     let mut manifests_truncated = false;
     let mut total_files = 0usize;
 
-    for entry in build_project_walker(root, true).build().flatten() {
+    for entry in build_project_walker(root).build().flatten() {
         if entry.depth() == 0 {
             continue;
         }
@@ -124,21 +104,6 @@ pub fn analyze_project(root: &Path) -> Value {
         }
     }
 
-    let skipped_by_gitignore = if total_files < 4000 {
-        let mut unfiltered_files = 0usize;
-        for entry in build_project_walker(root, false).build().flatten() {
-            if entry.depth() > 0 && entry.file_type().is_some_and(|ft| ft.is_file() && !ft.is_symlink()) {
-                unfiltered_files += 1;
-                if unfiltered_files >= 4000 {
-                    break;
-                }
-            }
-        }
-        unfiltered_files.saturating_sub(total_files)
-    } else {
-        0
-    };
-
     let manifest_names: Vec<String> = manifests
         .iter()
         .filter_map(|m| Path::new(m).file_name().and_then(|n| n.to_str()))
@@ -179,8 +144,6 @@ pub fn analyze_project(root: &Path) -> Value {
         "total_files_scanned": total_files,
         "truncated": total_files >= 4000,
         "manifests_truncated": manifests_truncated,
-        "skipped_by_gitignore": skipped_by_gitignore,
-        "gitignore_rules_loaded": gitignore_rules_loaded,
         "top_directories": top_dirs,
         "manifests": manifests,
         "extensions": top_exts.into_iter().map(|(e, c)| json!({ "ext": e, "count": c })).collect::<Vec<_>>()
@@ -432,7 +395,6 @@ mod tests {
         let res = analyze_project(&tmp);
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["total_files_scanned"], json!(1));
-        assert_eq!(res["skipped_by_gitignore"], json!(2));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -467,7 +429,6 @@ mod tests {
         assert_eq!(res["ok"], json!(true));
         // Sadece çalışma_notu.rs taranmalı (şifreler.bak, nested_junk, app.log ve depth>6 hariç)
         assert_eq!(res["total_files_scanned"], json!(1));
-        assert_eq!(res["skipped_by_gitignore"], json!(3));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -483,7 +444,6 @@ mod tests {
         let res = analyze_project(&tmp);
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["total_files_scanned"], json!(1));
-        assert_eq!(res["skipped_by_gitignore"], json!(1));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -522,7 +482,6 @@ mod tests {
         assert!(stack.iter().any(|v| v == "Node.js / JS / TS"), "PACKAGE.JSON Node olarak tanınmalı: {stack:?}");
         assert!(stack.iter().any(|v| v == "Go"), "Go.Mod Go olarak tanınmalı: {stack:?}");
         assert_eq!(res["manifests_truncated"], json!(false));
-        assert_eq!(res["skipped_by_gitignore"], json!(2), "temp_debug.log ve sub/hidden.secret atlanmalı");
 
         // >20 manifest tavanında manifests_truncated = true
         for i in 0..22 {
