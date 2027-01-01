@@ -405,6 +405,9 @@ pub(super) fn try_exec_fs_tool_with_sid(
             }
         }
         "edit_file" => {
+            if let Some(error) = cleared_text_error(args) {
+                return Some(error);
+            }
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
             // Eksik new_text silme sayılmaz; çağrı yarım gelmiş olabilir.
@@ -589,6 +592,9 @@ pub(super) fn try_exec_fs_tool_with_sid(
             }
         }
         "write_file" => {
+            if let Some(error) = cleared_text_error(args) {
+                return Some(error);
+            }
             let p_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
             if p_str.is_empty() {
                 return Some("Hata: path boş".to_string());
@@ -1325,6 +1331,13 @@ pub(super) fn with_shell_history(state: &AppState, sid: Option<&str>, cwd: &Path
         before.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history(), protected_path_filter());
     }
     result
+}
+
+/// Geçmişte kısaltılmış metnin yer tutucusu dosyaya yazılırsa içerik kaybolur.
+fn cleared_text_error(args: &Value) -> Option<String> {
+    ["content", "old_text", "new_text"].iter().any(|f| args[*f].as_str().is_some_and(minus_agent::context::is_cleared_text)).then(|| {
+        "Hata: bu, geçmişte yer açmak için kısaltılmış bir metnin yer tutucusu; dosyaya dokunulmadı. Önce read_file ile dosyayı oku, sonra gerçek metni yaz.".to_string()
+    })
 }
 
 /// Dosyayı geçmişe kaydederek yazar. Aynı sohbet turundaki düzenlemeler birlikte geri alınabilir.

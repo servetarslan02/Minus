@@ -68,6 +68,28 @@ use serde_json::json;
     }
 
     #[test]
+    fn old_written_text_leaves_the_path_and_what_it_was() {
+        let call = |name: &str, args: Value| json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "1", "type": "function", "function": { "name": name, "arguments": args.to_string() } }] });
+        let args = |m: &Value| serde_json::from_str::<Value>(m["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let long = format!("\n# Başlık \"tırnaklı\"\n{}", "satır ğüş\n".repeat(200));
+        let mut write = call("write_file", json!({ "path": "C:\\iş\\a.md", "content": long }));
+        assert!(clear_old_message(&mut write, 600));
+        let left = args(&write);
+        assert_eq!(left["path"], "C:\\iş\\a.md");
+        let text = left["content"].as_str().unwrap();
+        assert!(is_cleared_text(text) && text.contains("202 satır") && text.contains("# Başlık \"tırnaklı\"") && text.chars().count() < 250, "{text}");
+        let once = write.clone();
+        assert!(!clear_old_message(&mut write, 600) && write == once, "ikinci kez değişmez");
+        let mut edit = call("edit_file", json!({ "path": "a", "old_text": "kısa", "new_text": long, "replace_all": true }));
+        assert!(clear_old_message(&mut edit, 600));
+        assert_eq!((&args(&edit)["old_text"], &args(&edit)["replace_all"]), (&json!("kısa"), &json!(true)));
+        for mut same in [call("write_file", json!({ "path": "a", "content": "kısa" })), call("powershell", json!({ "command": long })), json!({ "role": "assistant", "tool_calls": [{ "function": { "name": "write_file", "arguments": "{bozuk" } }] })] {
+            let before = same.clone();
+            assert!(!clear_old_message(&mut same, 600) && same == before);
+        }
+    }
+
+    #[test]
     fn clear_old_tool_results_leaves_tombstones_and_strips_old_thinking() {
         let big = format!(
             "{}\n[TAM ÇIKTI DOSYAYA KAYDEDİLDİ: C:\\temp\\out.txt (2000 karakter, 50 satır). Detay gerekirse read_file ile okuyabilirsin.]",

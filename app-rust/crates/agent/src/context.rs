@@ -204,6 +204,49 @@ pub fn clear_tool_result(msg: &mut Value, min_chars: usize) -> bool {
     true
 }
 
+/// Yer açarken eski bir mesajdan neler atılır: uzun araç çıktısı ve dosyaya yazılmış uzun metin.
+pub fn clear_old_message(msg: &mut Value, min_chars: usize) -> bool {
+    clear_tool_result(msg, min_chars) || clear_written_text(msg, min_chars)
+}
+
+const WRITTEN_MARK: &str = "[Temizlendi: dosyaya yazılan metin";
+
+/// Eski `write_file` ve `edit_file` çağrılarındaki uzun metnin yerine neyin yazıldığını söyleyen tek satır bırakır:
+/// yol çağrıda durur, metnin şimdiki hâli dosyadadır.
+fn clear_written_text(msg: &mut Value, min_chars: usize) -> bool {
+    let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) else { return false };
+    let mut cleared = false;
+    for call in calls {
+        let fields: &[&str] = match call["function"]["name"].as_str() {
+            Some("write_file") => &["content"],
+            Some("edit_file") => &["old_text", "new_text"],
+            _ => continue,
+        };
+        let Some(mut args) = call["function"]["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else { continue };
+        let mut shorter = false;
+        for field in fields {
+            let Some(text) = args[*field].as_str() else { continue };
+            let chars = text.chars().count();
+            if chars <= min_chars || is_cleared_text(text) {
+                continue;
+            }
+            let first: String = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(80).collect();
+            args[*field] = json!(format!("{WRITTEN_MARK}, {} satır, {chars} krk, ilk satırı: {first} … Dosyanın şimdiki hâlini read_file verir]", text.lines().count()));
+            shorter = true;
+        }
+        if shorter {
+            call["function"]["arguments"] = json!(args.to_string());
+            cleared = true;
+        }
+    }
+    cleared
+}
+
+/// Model, geçmişte gördüğü bu satırı dosya içeriği sanıp yazmaya kalkabilir.
+pub fn is_cleared_text(text: &str) -> bool {
+    text.trim_start().starts_with(WRITTEN_MARK)
+}
+
 /// Kademe 1 Micro-Compaction: LLM çağrısı yapmadan, eski (son `keep_recent` mesajdan önceki)
 /// büyük `tool` sonuçlarını baş+son korumalı kırpar. Önek (system) bozulmaz.
 fn micro_compact_tool_results(

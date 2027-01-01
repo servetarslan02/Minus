@@ -129,7 +129,7 @@ pub(super) fn prune(messages: &[Value], calibration: f64, ctx_size: u64) -> Opti
     let start = usize::from(messages.first().is_some_and(|m| role(m) == "system"));
     let mut pruned = messages.to_vec();
     pruned[start..split].iter_mut().for_each(|m| {
-        clear_tool_result(m, PRUNE_MIN_CHARS);
+        clear_old_message(m, PRUNE_MIN_CHARS);
     });
     let size = |m: &[Value]| calibrated(estimate_messages_tokens(m), calibration);
     let (before, after) = (size(&messages[start..]), size(&pruned[start..]));
