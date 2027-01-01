@@ -5,25 +5,25 @@ use super::*;
 
 /// `call_expert_tool` araçları: ad, parametreler, açıklama (arama için Türkçe anahtar sözcüklerle).
 const EXPERTS: &[(&str, &str, &str)] = &[
-    ("analyze_project", "path", "Detect tech stack, manifests, file distribution. proje analiz teknoloji"),
+    ("analyze_project", "path", "Detect tech stack, languages, manifests, file distribution. proje analiz teknoloji dil"),
     ("ast_search", "pattern*, lang*, path, limit", "Structural code search via ast-grep, e.g. pattern='fn $NAME($$$) { $$$ }', lang='rust'. kod yapı arama"),
-    ("directory_tree", "path*, max_depth", "Recursive folder tree. klasör ağacı"),
+    ("directory_tree", "path*, max_depth", "Recursive folder tree. klasör dizin ağacı yapısı göster"),
     ("create_skill", "name*, description*, content*", "Create or update a skill. beceri oluştur"),
     ("search_skills", "query*, limit", "Search skills by keyword. beceri ara"),
-    ("call_sculta", "tool* (eval|inspect|tx|export), args*", "3D modeling/CAD. 3b model; read_skill sculta first"),
+    ("call_sculta", "tool* (eval|inspect|tx|export), args*", "3D modeling/CAD. 3b model tasarım parça üret; read_skill sculta first"),
     ("list_mcp", "server", "List MCP servers, or one server's tools with parameters. mcp sunucu listele"),
     ("memory_delete", "id*", "Delete a memory record permanently; only when the user asks to forget it. hafıza sil unut"),
     ("memory_update", "id*, content*, category, importance", "Replace a memory record. hafıza güncelle"),
-    ("memory_status", "", "Memory store statistics. hafıza durum"),
-    ("memory_graph_add", "subject*, relation*, object*, confidence", "Add a knowledge-graph edge. hafıza graf ekle"),
-    ("memory_graph_query", "query*, include_history, limit", "Query the knowledge graph. hafıza graf ara"),
+    ("memory_status", "", "Memory store statistics: number of records. hafıza kayıt sayısı kaç durum"),
+    ("memory_graph_add", "subject*, relation*, object*, confidence", "Add a relation (edge) to the knowledge graph. bilgi graf ilişki ekle"),
+    ("memory_graph_query", "query*, include_history, limit", "Query the knowledge graph. bilgi graf ilişki ara sorgula"),
     ("notes_list", "", "List notes. not listele"),
-    ("note_read", "name*", "Read a note. not oku"),
+    ("note_read", "name*", "Read a note. not oku aç göster"),
     ("note_write", "name*, content*", "Write a note. not yaz kaydet"),
-    ("note_search", "query*, limit", "Search notes. not ara"),
-    ("list_sessions", "limit", "List past chat sessions. sohbet oturum listele"),
-    ("read_session", "id*", "Read a past session. sohbet oturum oku"),
-    ("session_search", "query*, limit", "Search past chats. geçmiş sohbet ara"),
+    ("note_search", "query*, limit", "Search notes. not ara bul"),
+    ("list_sessions", "limit", "List past chats (sessions). geçmiş sohbet oturum konuşma listele"),
+    ("read_session", "id*", "Read a past chat session. geçmiş eski sohbet konuşma oturum oku aç göster"),
+    ("session_search", "query*, limit", "Search past chats (sessions). geçmiş eski sohbet konuşma ara bul"),
     ("rag_ingest", "path*, text*", "Add text to the RAG store. belge ekle"),
     ("spawn_subagent", "task*", "Research a question in a separate context with read-only file, document and web tools; returns only the conclusion. task must be self-contained. alt ajan araştır incele"),
     ("open_browser", "url*", "Open a URL or local media file in the side browser. tarayıcı aç göster"),
@@ -168,64 +168,146 @@ pub(super) fn mcp_usage_hint(db: &Path, server: &str, tool: &str) -> String {
     format!("\n[{server} araçları: {}]", names.join(", "))
 }
 
-/// `find_tool`: uzman ve MCP araçlarını puanlayıp en iyi 8 sonucu çağrı biçimiyle verir.
+/// Her turda modele zaten verilen araçlar: ad ve arama sözcükleri. `find_tool` bunları da bulur; yoksa
+/// model "belgelerimde ara" diye sorup elindeki `rag_search` yerine ilgisiz bir araca yönelirdi.
+const CORE: &[(&str, &str)] = &[
+    ("powershell", "run command terminal shell build test git install. komut çalıştır terminal derle kur"),
+    ("run_background_job", "start long running command server in background. arka plan iş başlat sunucu"),
+    ("view_background_job", "background job output status. arka plan iş çıktı durum"),
+    ("list_background_jobs", "list background jobs. arka plan işleri listele"),
+    ("stop_background_job", "stop kill background job. arka plan iş durdur kapat"),
+    ("read_file", "read open file text pdf. dosya oku aç"),
+    ("edit_file", "edit change replace text in file. dosya düzenle değiştir"),
+    ("write_file", "create write file. dosya yaz oluştur"),
+    ("search_files", "search grep text in files code content. dosya içinde metin kod ara"),
+    ("find_files", "find files by name glob. dosya adı bul"),
+    ("list_directory", "list folder directory. klasör listele"),
+    ("web_search", "search web internet news. internet web ara haber güncel"),
+    ("web_fetch_content", "fetch read web page url article. web sayfa içerik getir site oku"),
+    ("browser_control", "browser page click type form fill login. tarayıcı sayfa tıkla düğme buton form doldur"),
+    ("desktop_control", "desktop window app screenshot mouse keyboard. masaüstü pencere uygulama ekran görüntü fare klavye"),
+    ("rag_search", "search documents knowledge base uploaded pdf. belge doküman yüklenen pdf içinde ara bul"),
+    ("memory_search", "search remember user memory fact. hafıza ara hatırla"),
+    ("memory_add", "save remember fact memory. hafıza kaydet ekle hatırla"),
+    ("read_skill", "read open skill guide. beceri oku aç"),
+    ("manage_todos", "todo checklist plan steps. görev listesi plan adım yapılacak"),
+];
+
+const STOP_WORDS: &[&str] = &[
+    "ve", "veya", "ile", "icin", "için", "bir", "bu", "su", "şu", "o", "da", "de", "mi", "mı", "the", "a", "an", "to", "in", "of", "for", "my", "me", "and", "or", "with", "all", "any",
+    "tool", "araç", "arac", "using", "use", "only", "when",
+];
+
+/// Arama sözcükleri: `snake_case` ve `camelCase` ayrılır, ek farkı ilk beş harfle giderilir
+/// (Türkçede ek çözümleyicisine yakın sonuç veren yöntem: Can ve ark., 2008).
+fn terms(text: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(text.len() + 8);
+    let mut before = ' ';
+    for c in text.chars() {
+        if c.is_uppercase() && before.is_lowercase() {
+            spaced.push(' ');
+        }
+        spaced.push(c);
+        before = c;
+    }
+    minus_memory::normalize_tr_lower(&spaced)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2 && !STOP_WORDS.contains(w))
+        .map(|w| w.chars().take(5).collect())
+        .collect()
+}
+
+struct Candidate {
+    line: String,
+    name: String,
+    terms: HashMap<String, f64>,
+    length: f64,
+}
+
+impl Candidate {
+    fn new(server: &str, name: &str, desc: &str, line: String) -> Self {
+        let mut weights: HashMap<String, f64> = HashMap::new();
+        for (text, weight) in [(name, 2.0), (server, 1.0), (desc, 1.0)] {
+            for term in terms(text) {
+                *weights.entry(term).or_default() += weight;
+            }
+        }
+        Self { line, name: name.to_lowercase(), length: weights.values().sum(), terms: weights }
+    }
+}
+
+/// BM25: sık geçen "listele", "ara" gibi sözcükler az, ayırt edici sözcükler çok puan getirir.
+fn rank(candidates: &[Candidate], query: &str, synonyms: &[String]) -> Vec<(f64, usize)> {
+    const K: f64 = 1.2;
+    const B: f64 = 0.6;
+    let count = candidates.len() as f64;
+    let average = candidates.iter().map(|c| c.length).sum::<f64>() / count.max(1.0);
+    let mut wanted: HashMap<String, f64> = HashMap::new();
+    for synonym in synonyms {
+        for term in terms(synonym) {
+            wanted.insert(term, 0.3);
+        }
+    }
+    for term in terms(query) {
+        wanted.insert(term, 1.0);
+    }
+    let rarity: HashMap<&str, f64> = wanted
+        .keys()
+        .map(|t| {
+            let found = candidates.iter().filter(|c| c.terms.contains_key(t)).count() as f64;
+            (t.as_str(), (1.0 + (count - found + 0.5) / (found + 0.5)).ln())
+        })
+        .collect();
+    let exact = query.trim().to_lowercase();
+    let mut scored: Vec<(f64, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let score: f64 = wanted
+                .iter()
+                .filter_map(|(t, weight)| {
+                    let tf = c.terms.get(t)?;
+                    Some(weight * rarity[t.as_str()] * tf * (K + 1.0) / (tf + K * (1.0 - B + B * c.length / average)))
+                })
+                .sum();
+            (if c.name == exact { score + 1000.0 } else { score }, i)
+        })
+        .filter(|(score, _)| *score > 0.0)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored
+}
+
+/// `find_tool`: çekirdek, uzman ve MCP araçlarından işe en uygun olanları çağrı biçimiyle verir.
 pub(super) fn find_tool(db: &Path, synonym_root: &Path, mcps: &[Value], query: &str) -> String {
+    const MAX_HITS: usize = 6;
     let enabled: Vec<String> = mcps
         .iter()
         .filter(|m| super::config_api::mcp_is_enabled(m))
         .filter_map(|m| m.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
-    let words: Vec<String> = minus_memory::normalize_tr_lower(query)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
-        .map(String::from)
+    let mut candidates: Vec<Candidate> = CORE
+        .iter()
+        .map(|(name, desc)| Candidate::new("", name, desc, format!("- {name}: already in your tool list, call it directly")))
         .collect();
-    let synonyms: Vec<String> = minus_tools::expand_query_terms(synonym_root, query).into_iter().skip(1).collect();
-    let score = |name: &str, server: &str, desc: &str| -> i32 {
-        let (n, s, d) = (
-            minus_memory::normalize_tr_lower(name),
-            minus_memory::normalize_tr_lower(server),
-            minus_memory::normalize_tr_lower(desc),
-        );
-        let mut p = 0;
-        for w in &words {
-            // Türkçe eklere dayanıklılık: uzun sözcükte ilk 5 harf kökü yeterli.
-            let stem: String = if w.chars().count() > 6 { w.chars().take(5).collect() } else { w.clone() };
-            p += if n == *w { 8 } else if n.contains(stem.as_str()) { 4 } else { 0 };
-            p += if s == *w { 5 } else { 0 };
-            p += if d.contains(stem.as_str()) { 2 } else { 0 };
-        }
-        p + synonyms.iter().filter(|t| t.chars().count() >= 3 && (n.contains(t.as_str()) || d.contains(t.as_str()))).count().min(2) as i32
-    };
-
-    let mut hits: Vec<(i32, String)> = Vec::new();
-    for (name, sig, desc) in EXPERTS {
-        let p = score(name, "", desc);
-        if p > 0 {
-            hits.push((p + 1, format!("- call_expert_tool(tool=\"{name}\", args={{{sig}}}) — {desc}")));
-        }
-    }
+    candidates.extend(EXPERTS.iter().map(|(name, sig, desc)| Candidate::new("", name, desc, format!("- call_expert_tool(tool=\"{name}\", args={{{sig}}}) — {desc}"))));
     let all = indexed_tools(db);
-    for t in &all {
-        let is_unity = t.server == "unity";
-        if !is_unity && !enabled.iter().any(|e| e.eq_ignore_ascii_case(&t.server)) {
-            continue;
-        }
-        let p = score(&t.name, &t.server, &t.desc);
-        if p > 0 {
-            let call = mcp_call_line(&t.server, &t.name, &t.schema);
-            hits.push((p, format!("- {call} — {}", first_sentence(&t.desc, 140))));
-        }
+    for t in all.iter().filter(|t| t.server == "unity" || enabled.iter().any(|e| e.eq_ignore_ascii_case(&t.server))) {
+        let line = format!("- {} — {}", mcp_call_line(&t.server, &t.name, &t.schema), first_sentence(&t.desc, 140));
+        candidates.push(Candidate::new(&t.server, &t.name, &t.desc, line));
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let synonyms: Vec<String> = minus_tools::expand_query_terms(synonym_root, query).into_iter().skip(1).collect();
+    let hits = rank(&candidates, query, &synonyms);
 
     let mut out = if hits.is_empty() {
         format!("'{query}' için araç bulunamadı.\n")
     } else {
         "En uygun araçlar (* = zorunlu parametre):\n".to_string()
     };
-    for (_, line) in hits.iter().take(8) {
-        out.push_str(line);
+    // En iyi sonucun çok altında kalanlar yalnızca yer kaplar.
+    let floor = hits.first().map_or(0.0, |(best, _)| best * 0.35);
+    for (_, i) in hits.iter().take(MAX_HITS).filter(|(score, _)| *score >= floor) {
+        out.push_str(&candidates[*i].line);
         out.push('\n');
     }
     let servers: Vec<String> = enabled
@@ -269,6 +351,137 @@ mod tests {
         index_mcp_tools(&db, "context7", &tools[..1]);
         assert!(!mcp_usage_hint(&db, "context7", "x").contains("resolve-library-id"), "kaldırılan araç indekste kalmamalı");
         assert!(format_mcp_tool_list("context7", &tools).contains("- query-docs(libraryId*: string"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Soru, beklenen araç. Türkçe ekli, İngilizce ve çekirdek araçları kapsayan sorular.
+    const QUESTIONS: &[(&str, &str)] = &[
+        ("belgelerimde ara", "rag_search"),
+        ("yüklediğim pdf içinde bilgi bul", "rag_search"),
+        ("search my documents", "rag_search"),
+        ("belge deposuna metin ekle", "rag_ingest"),
+        ("notlarımda toplantıyı ara", "note_search"),
+        ("yeni not kaydet", "note_write"),
+        ("notu aç ve oku", "note_read"),
+        ("bütün notları listele", "notes_list"),
+        ("geçmiş sohbetlerde ara", "session_search"),
+        ("eski konuşmayı oku", "read_session"),
+        ("list past chats", "list_sessions"),
+        ("bunu unut, hafızadan sil", "memory_delete"),
+        ("hafıza kaydını düzelt", "memory_update"),
+        ("kaç hafıza kaydı var", "memory_status"),
+        ("bilgi grafında ilişki sorgula", "memory_graph_query"),
+        ("grafa ilişki ekle", "memory_graph_add"),
+        ("klasör ağacını göster", "directory_tree"),
+        ("projenin teknolojilerini analiz et", "analyze_project"),
+        ("detect tech stack", "analyze_project"),
+        ("kodda yapısal arama", "ast_search"),
+        ("beceri oluştur", "create_skill"),
+        ("hangi beceriler var, ara", "search_skills"),
+        ("3b model tasarla", "call_sculta"),
+        ("make a 3d cad part", "call_sculta"),
+        ("mcp sunucularını listele", "list_mcp"),
+        ("alt ajana araştırma yaptır", "spawn_subagent"),
+        ("delegate analysis to a subagent", "spawn_subagent"),
+        ("tarayıcıda siteyi aç göster", "open_browser"),
+        ("internette ara", "web_search"),
+        ("web sayfasının içeriğini getir", "web_fetch_content"),
+        ("dosya içinde metin ara", "search_files"),
+        ("ekran görüntüsü al", "desktop_control"),
+        ("sayfadaki düğmeye tıkla", "browser_control"),
+        ("arka planda sunucu başlat", "run_background_job"),
+        ("github issue oluştur", "create_issue"),
+        ("pull request listesi", "list_pull_requests"),
+        ("kütüphane belgelerini getir", "query-docs"),
+        ("unity sahnesine nesne ekle", "create_gameobject"),
+        ("run a unity test", "run_tests"),
+        ("find_files", "find_files"),
+    ];
+
+    /// Puanlama ve arama sözcükleri bu sorulara bakılarak ayarlanmadı; başarı burada ölçülür.
+    const HELD_OUT: &[(&str, &str)] = &[
+        ("sözleşme belgesindeki maddeyi bul", "rag_search"),
+        ("dün ne konuşmuştuk", "session_search"),
+        ("önceki sohbetin içeriğini göster", "read_session"),
+        ("kullanıcının adını hatırla", "memory_add"),
+        ("yanlış hatırladığın bilgiyi sil", "memory_delete"),
+        ("alışveriş notuma bak", "note_read"),
+        ("not defterinde kelime ara", "note_search"),
+        ("klasör yapısını ağaç olarak çıkar", "directory_tree"),
+        ("depoda hangi diller kullanılmış", "analyze_project"),
+        ("find all functions matching a pattern structurally", "ast_search"),
+        ("yeni bir beceri yaz", "create_skill"),
+        ("bağlı mcp araçlarını göster", "list_mcp"),
+        ("bir youtube videosunu tarayıcıda aç", "open_browser"),
+        ("son dakika haberlerini ara", "web_search"),
+        ("giriş formunu doldur", "browser_control"),
+        ("hesap makinesi uygulamasını aç", "desktop_control"),
+        ("çalışan işi durdur", "stop_background_job"),
+        ("close an issue list on github", "list_issues"),
+        ("unity konsol hatalarını oku", "read_console"),
+        ("küp modeli üret", "call_sculta"),
+        ("remember this preference", "memory_add"),
+        ("rename a variable in a file", "edit_file"),
+        ("adı config olan dosyaları bul", "find_files"),
+        ("yapılacaklar listesi oluştur", "manage_todos"),
+    ];
+
+    fn sample_index(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let db = dir.join("idx.db");
+        with_db_write(&db, |c| {
+            c.execute_batch("CREATE TABLE IF NOT EXISTS araclar(ns TEXT, ad TEXT, baslik TEXT, aciklama TEXT, semajson TEXT, kategori TEXT, guncelleme REAL, PRIMARY KEY(ns, ad))")
+        })
+        .unwrap();
+        let tools = |list: &[(&str, &str)]| -> Vec<Value> { list.iter().map(|(n, d)| json!({ "name": n, "description": d, "inputSchema": {} })).collect() };
+        index_mcp_tools(&db, "github", &tools(&[
+            ("create_issue", "Create a new issue in a GitHub repository"),
+            ("list_issues", "List issues in a GitHub repository"),
+            ("search_issues", "Search for issues and pull requests"),
+            ("list_pull_requests", "List pull requests in a repository"),
+            ("get_file_contents", "Get the contents of a file or directory from a GitHub repository"),
+            ("search_code", "Search code across GitHub repositories"),
+            ("create_pull_request", "Create a new pull request in a GitHub repository"),
+        ]));
+        index_mcp_tools(&db, "context7", &tools(&[
+            ("query-docs", "Retrieves up-to-date documentation and code examples for any library (kütüphane belgeleri)"),
+            ("resolve-library-id", "Resolves a package name to a library ID"),
+        ]));
+        index_mcp_tools(&db, "unity", &tools(&[
+            ("create_gameobject", "Create a GameObject in the active Unity scene. sahne nesne ekle"),
+            ("list_scene", "List objects in the open Unity scene"),
+            ("run_tests", "Run Unity Test Runner tests"),
+            ("read_console", "Read messages from the Unity console"),
+            ("save_scene", "Save the open scene"),
+        ]));
+        db
+    }
+
+    #[test]
+    fn the_right_tool_comes_first() {
+        let dir = env::temp_dir().join(format!("minus_bulma_{}", std::process::id()));
+        let db = sample_index(&dir);
+        let mcps = [json!({"name": "github", "enable": true}), json!({"name": "context7", "enable": true}), json!({"name": "unity", "enable": true})];
+        for (set, questions, need_first, need_top3) in [("ayar", QUESTIONS, 85, 95), ("ayrılmış", HELD_OUT, 60, 75)] {
+        let (mut first, mut top3, mut size, mut wrong) = (0, 0, 0, Vec::new());
+        let started = std::time::Instant::now();
+        for (query, wanted) in questions {
+            let out = find_tool(&db, &dir, &mcps, query);
+            size += out.chars().count();
+            let rank = out.lines().filter(|l| l.starts_with("- ")).position(|l| {
+                let named = l.split("tool=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| l[2..].split(':').next().unwrap_or(""));
+                named == *wanted
+            });
+            first += usize::from(rank == Some(0));
+            top3 += usize::from(rank.is_some_and(|r| r < 3));
+            if rank != Some(0) {
+                wrong.push(format!("{query} → {wanted}: {rank:?}"));
+            }
+        }
+        let n = questions.len();
+        println!("{set} — ilk: {first}/{n}, ilk üç: {top3}/{n}, ortalama {} harf, {:?}\n{}", size / n, started.elapsed() / n as u32, wrong.join("\n"));
+        assert!(first * 100 >= n * need_first && top3 * 100 >= n * need_top3, "{set}: {wrong:#?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
