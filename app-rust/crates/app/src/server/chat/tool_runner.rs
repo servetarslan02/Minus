@@ -190,7 +190,7 @@ fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
     }
 }
 
-async fn run_rag_search_tool(
+pub(super) async fn run_rag_search_tool(
     state: &Arc<AppState>,
     parsed_args: &Value,
     started: std::time::Instant,
@@ -210,7 +210,7 @@ async fn run_rag_search_tool(
     ToolExecResult::from_text(out, started.elapsed().as_millis() as u64)
 }
 
-fn is_network_tool(canon_name: &str) -> bool {
+pub(super) fn is_network_tool(canon_name: &str) -> bool {
     matches!(
         canon_name,
         "web_search"
@@ -255,52 +255,6 @@ impl Drop for ToolTaskGuard {
         if !self.finished {
             crate::v4::system::global_tool_tasks().cancel(&self.id);
         }
-    }
-}
-
-const SUBAGENT_SYSTEM: &str = "Sen izole bir Minus alt-ajanısın. Yalnızca istenen analizi kısa, net ve yapılandırılmış olarak döndür.";
-
-/// Görevi ayrı bir bağlamda modele sorar. Boş ya da sınırda kesilmiş yanıt hatadır; tamammış gibi ana modele gitmez.
-async fn run_subagent(state: &AppState, backend_base: &str, model: &str, use_strata: bool, cloud: Option<&minus_agent::cloud::CloudProviderConfig>, task: &str) -> Result<String, String> {
-    if task.is_empty() {
-        return Err("Alt-ajan hatası: 'task' boş olamaz.".into());
-    }
-    let payload = json!({
-        "model": model,
-        "stream": false,
-        "temperature": 0.3,
-        "max_tokens": 4096,
-        "messages": [
-            { "role": "system", "content": SUBAGENT_SYSTEM },
-            { "role": "user", "content": task }
-        ]
-    });
-    let reply = if let Some(cfg) = cloud {
-        minus_agent::cloud::send_cloud_chat_once(&state.http, cfg, &payload).await.map_err(|e| format!("Alt-ajan hatası: {e}"))?
-    } else {
-        let mut request = state
-            .http
-            .post(format!("{}/v1/chat/completions", backend_base.trim_end_matches('/')))
-            .json(&payload)
-            .timeout(Duration::from_secs(300));
-        if use_strata && let Some(key) = minus_agent::get_strata_api_key() {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().await.map_err(|e| format!("Alt-ajan hatası: {e}"))?;
-        let status = response.status();
-        let text = response.text().await.map_err(|e| format!("Alt-ajan hatası: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Alt-ajan hatası: model HTTP {status} döndü: {}", truncate_utf8_chars(text.trim(), 300)));
-        }
-        serde_json::from_str(&text).map_err(|e| format!("Alt-ajan hatası: modelin yanıtı okunamadı: {e}"))?
-    };
-    let answer = reply.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").trim();
-    let cut = reply.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length");
-    match (answer.is_empty(), cut) {
-        (true, true) => Err("Alt-ajan hatası: yanıt sınırı düşünmeyle doldu, cevap yazılamadı. Görevi daha küçük parçaya bölün.".into()),
-        (true, false) => Err("Alt-ajan hatası: model boş yanıt döndü.".into()),
-        (false, true) => Err(format!("Alt-ajan hatası: yanıt sınırda kesildi, eksik olabilir. Gelen bölüm:\n{answer}")),
-        (false, false) => Ok(answer.to_string()),
     }
 }
 
@@ -529,7 +483,20 @@ pub(super) async fn run_round_tools(
                         }
                         "spawn_subagent" => {
                             let task = parsed_args.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            let answer = run_subagent(state_bg, backend_base, request_model, use_strata, cloud_provider, task).await;
+                            let task_id = tool_task_guard.id.clone();
+                            let progress = move |line: &str| crate::v4::system::global_tool_tasks().append_output(&task_id, line);
+                            let sub = super::subagent::Subagent {
+                                state: state_bg,
+                                session_id,
+                                backend_base,
+                                model: request_model,
+                                use_strata,
+                                cloud: cloud_provider,
+                                ctx_size,
+                                web_enabled,
+                                progress: &progress,
+                            };
+                            let answer = sub.run(task).await;
                             let ms = tool_start.elapsed().as_millis() as u64;
                             answer.map_or_else(|e| ToolExecResult::error_only(e, ms), |text| ToolExecResult::success(text, ms))
                         }
@@ -794,7 +761,7 @@ pub(super) async fn run_round_tools(
 
 /// Harici çıktı içindeki `<untrusted_external_data>` / `</untrusted_external_data>` etiketlerini
 /// büyük/küçük harf ve boşluk varyasyonlarına karşı etkisizleştirir (XML sınır kaçışı koruması).
-fn sanitize_untrusted_boundary_tags(text: &str) -> String {
+pub(super) fn sanitize_untrusted_boundary_tags(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let needle = "untrusted_external_data";
     if !lower.contains(needle) {
@@ -1086,34 +1053,5 @@ mod tests {
         assert_eq!((row("sohbet-a:call_0_0"), row("sohbet-b:call_0_0")), (json!("cancelled"), json!("running")), "aynı çağrı kimliği başka sohbeti etkilemez");
         second.finish(true, "çıktı");
         assert_eq!(row("sohbet-b:call_0_0"), "completed");
-    }
-
-    #[tokio::test]
-    async fn a_subagent_failure_is_an_error_not_an_answer() {
-        let model = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(|Json(body): Json<Value>| async move {
-                let reply = |text: &str, reason: &str| Json(json!({ "choices": [{ "message": { "content": text }, "finish_reason": reason }] })).into_response();
-                match body["messages"][1]["content"].as_str().unwrap() {
-                    "iyi" => reply("sonuç", "stop"),
-                    "kesik" => reply("yarım", "length"),
-                    "dolu" => reply("", "length"),
-                    "boş" => reply("", "stop"),
-                    "bozuk" => "html".into_response(),
-                    _ => (StatusCode::BAD_REQUEST, "bağlam doldu").into_response(),
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, model).await });
-        let (state, dir) = crate::server::tests::make_test_state("subagent");
-        let _dir = crate::server::bg_jobs::tests::TestDirGuard(dir);
-        let ask = |task: &'static str| run_subagent(&state, &base, "m", false, None, task);
-        assert_eq!(ask("iyi").await.unwrap(), "sonuç");
-        for (task, why) in [("kesik", "yarım"), ("dolu", "parçaya"), ("boş", "boş yanıt"), ("bozuk", "okunamadı"), ("başka", "bağlam doldu"), ("", "'task'")] {
-            let error = ask(task).await.unwrap_err();
-            assert!(error.contains(why), "{task}: {error}");
-        }
     }
 }

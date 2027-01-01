@@ -5,6 +5,7 @@ pub(super) mod context_prep;
 mod open_files;
 pub(super) mod prefix_pin;
 mod stream_round;
+mod subagent;
 pub(super) mod tool_runner;
 
 pub(super) use context_prep::{clear_all_session_prefix_caches, invalidate_session_prefix_cache};

@@ -1426,27 +1426,7 @@ pub async fn send_cloud_chat_once(
                 let snippet: String = redact_error_secrets(&raw_body, &cfg.api_key).chars().take(200).collect();
                 format!("Anthropic JSON hatası: {e} ({snippet})")
             })?;
-        let text = val
-            .get("content")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let mut out = json!({ "choices": [{ "message": { "role": "assistant", "content": text } }] });
-        if let Some(u) = val.get("usage") {
-            let prompt_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let completion_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            out["usage"] = json!({
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens.saturating_add(completion_tokens)
-            });
-        }
-        return Ok(out);
+        return Ok(anthropic_reply_to_openai(&val));
     }
 
     let mut clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
@@ -1473,6 +1453,46 @@ pub async fn send_cloud_chat_once(
             format!("{} JSON hatası: {e} ({snippet})", cfg.name)
         })?;
     Ok(val)
+}
+
+/// Anthropic'in tek parça yanıtı; araç çağrıları ve bitiş nedeni de taşınır.
+fn anthropic_reply_to_openai(val: &Value) -> Value {
+    let text = val
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let calls: Vec<Value> = val["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| json!({ "id": b["id"], "type": "function", "function": { "name": b["name"], "arguments": b["input"].to_string() } }))
+        .collect();
+    let finish = match val["stop_reason"].as_str() {
+        Some("max_tokens") => "length",
+        Some("tool_use") => "tool_calls",
+        _ => "stop",
+    };
+    let mut out = json!({ "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": finish }] });
+    if !calls.is_empty() {
+        out["choices"][0]["message"]["tool_calls"] = json!(calls);
+    }
+    if let Some(u) = val.get("usage") {
+        let prompt_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        out["usage"] = json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+        });
+    }
+    out
 }
 
 async fn read_cloud_body_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
@@ -1793,6 +1813,20 @@ mod tests {
         assert_eq!(msgs[1]["role"], "assistant");
         assert_eq!(msgs[1]["content"].as_array().unwrap().len(), 2);
         assert_eq!(msgs[2]["role"], "user");
+    }
+
+    #[test]
+    fn an_anthropic_tool_call_is_not_lost() {
+        let out = anthropic_reply_to_openai(&json!({
+            "content": [{ "type": "text", "text": "bakıyorum" }, { "type": "tool_use", "id": "t1", "name": "read_file", "input": { "path": "ığ.txt" } }],
+            "stop_reason": "tool_use", "usage": { "input_tokens": 3, "output_tokens": 4 }
+        }));
+        assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
+        let call = &out["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "read_file");
+        assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap()["path"], "ığ.txt");
+        assert_eq!(out["usage"]["total_tokens"], 7);
+        assert_eq!(anthropic_reply_to_openai(&json!({ "content": [], "stop_reason": "max_tokens" }))["choices"][0]["finish_reason"], "length");
     }
 
     #[tokio::test]
