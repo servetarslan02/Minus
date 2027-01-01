@@ -19,7 +19,7 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 | 11 | `web_search` | Web | Web araması |
 | 12 | `web_fetch_content` | Web | Web sayfası içeriğini getirme |
 | 13 | `browser_control` | Tarayıcı | Playwright MCP ile kalıcı tarayıcı otomasyonu |
-| 14 | `desktop_control` | Masaüstü | Terminator MCP + yerel Rust Win32 / COM UIA3 / GDI+WIC köprüleri |
+| 14 | `desktop_control` | Masaüstü | Yerel Rust (Win32 SendInput, COM UIA3, GDI); Terminator MCP kuruluysa yalnızca yerelde olmayan araçlar için |
 | 15 | `rag_search` | Bilgi | Yerel belge/bilgi tabanı hibrit araması (FTS5 + vektör) |
 | 16 | `memory_search` | Hafıza | Kalıcı hafızada arama |
 | 17 | `memory_add` | Hafıza | Kalıcı hafızaya kayıt ekleme |
@@ -30,7 +30,7 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 | 22 | `find_files` | Dosya | Ad kalıbıyla dosya bulma |
 
 ### `desktop_control` Yerel Rust Köprüleri (PowerShell'siz)
-- `capture_screenshot`: Win32 GDI `BitBlt` + WIC PNG (`{}` tam ekran, `{ x, y, width, height }` veya `{ region: { x, y, width, height } }` bölgesel kırpma)
+- `capture_screenshot`: Win32 GDI `BitBlt`; öndeki ekran, `monitor: 2`, `title` ya da `{ x, y, width, height }` ile yakın görüntü. Modele en çok ~1280x736 gider, bütün koordinatlar son görüntüye göre 0-1000
 - `get_window_tree`: COM UIA3 (`CabinetWClass`, standart Win32 pencereleri ve UWP/WinUI 3 `CoreWindow` / `DesktopChildSiteBridge` alt pencereleri; `RadioButton`/`Slider` dahil)
 - `open_application("explorer")`: Gerçek `CabinetWClass` penceresi açma ve öne getirme
 - `activate_element`: `EnumWindows` + `AttachThreadInput` + `SetForegroundWindow` ile odaklama

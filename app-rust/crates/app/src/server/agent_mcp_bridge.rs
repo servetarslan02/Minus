@@ -175,7 +175,7 @@ fn is_under_allowed_roots(path: &std::path::Path, root: &std::path::Path) -> boo
     allowed_roots.iter().any(|r| canon_anc.starts_with(r))
 }
 
-fn resolve_safe_mcp_output_path(
+pub(super) fn resolve_safe_mcp_output_path(
     root: &std::path::Path,
     explicit_path: Option<&str>,
     default_file_name: String,
@@ -226,7 +226,7 @@ fn resolve_safe_mcp_output_path(
 /// Köprülerin modele verdiği metnin üst sınırı (karakter).
 const BRIDGE_TEXT_MAX: usize = 14000;
 const MAX_MCP_IMAGE_B64_BYTES: usize = 28 * 1024 * 1024;
-static MCP_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(super) static MCP_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn save_mcp_image_bytes(
     root: &std::path::Path,
@@ -282,111 +282,9 @@ fn is_error_result(val: &Value) -> bool {
     val["isError"] == json!(true)
 }
 
-/// DPI-duyarlı yerel bellek içi Windows tam ekran veya bölge kırpma görüntüsü (Win32 GDI BitBlt + WIC PNG, PowerShell'siz).
-pub(crate) fn capture_desktop_screenshot_native(
-    root: &std::path::Path,
-    explicit_path: Option<&str>,
-) -> Result<std::path::PathBuf, String> {
-    capture_desktop_screenshot_region_native(root, explicit_path, None)
-}
-
-/// İsteğe bağlı `(x, y, w, h)` piksel bölgesiyle yerel GDI BitBlt + WIC PNG ekran yakalama.
-pub(crate) fn capture_desktop_screenshot_region_native(
-    root: &std::path::Path,
-    explicit_path: Option<&str>,
-    region: Option<(i32, i32, i32, i32)>,
-) -> Result<std::path::PathBuf, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = MCP_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("ekran_{ts}_{seq}.png"))?;
-    #[cfg(windows)]
-    {
-        win_native::capture_screen_region_to_png(&out_path, region)?;
-        Ok(out_path)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (out_path, region);
-        Err("Ekran görüntüsü yalnızca Windows'ta desteklenir.".to_string())
-    }
-}
-
-fn extract_screenshot_region(args: &Value) -> Option<(i32, i32, i32, i32)> {
-    let src = args.get("region").filter(|v| v.is_object()).unwrap_or(args);
-    let x = src.get("x").and_then(|v| v.as_i64())? as i32;
-    let y = src.get("y").and_then(|v| v.as_i64())? as i32;
-    let w = src
-        .get("width")
-        .or_else(|| src.get("w"))
-        .and_then(|v| v.as_i64())? as i32;
-    let h = src
-        .get("height")
-        .or_else(|| src.get("h"))
-        .and_then(|v| v.as_i64())? as i32;
-    if w > 0 && h > 0 {
-        Some((x, y, w, h))
-    } else {
-        None
-    }
-}
-
-fn read_png_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut hdr = [0u8; 24];
-    f.read_exact(&mut hdr).ok()?;
-    if &hdr[0..8] != b"\x89PNG\r\n\x1a\n" || &hdr[12..16] != b"IHDR" {
-        return None;
-    }
-    let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-    let h = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-    Some((w, h))
-}
-
-fn format_screenshot_msg(prefix: &str, p: &std::path::Path) -> String {
-    let ps = p.display().to_string();
-    if let Some((w, h)) = read_png_dimensions(p) {
-        format!("{prefix} ({w}x{h} piksel): {ps}\n\n![Ekran Görüntüsü]({ps})")
-    } else {
-        format!("{prefix}: {ps}\n\n![Ekran Görüntüsü]({ps})")
-    }
-}
-
-fn extract_window_title_hint(args: &Value) -> Option<String> {
-    for k in ["title", "window_title", "name"] {
-        if let Some(s) = args.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s.to_string());
-        }
-    }
-    if let Some(sel) = args.get("selector").and_then(|v| v.as_str()).map(str::trim)
-        && !sel.is_empty() {
-            for prefix in ["Window|", "window|", "Pane|", "pane|"] {
-                if let Some(rest) = sel.strip_prefix(prefix) {
-                    let t = rest.trim();
-                    if !t.is_empty() {
-                        return Some(t.to_string());
-                    }
-                }
-            }
-            if let Some(idx) = sel.find("name:") {
-                let after = &sel[idx + 5..];
-                let t = after.split('|').next().unwrap_or("").trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-            if !sel.contains('|') && !sel.contains(':') {
-                return Some(sel.to_string());
-            }
-        }
-    None
-}
-
 #[cfg(windows)]
-mod win_native {
+pub(super) mod win_native {
+    use crate::server::desktop_native::{Area, Element};
     use std::collections::HashSet;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -413,21 +311,22 @@ mod win_native {
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
         UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
         UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-        UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
+        UIA_TreeItemControlTypeId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+        UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_CONTROLTYPE_ID,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MapVirtualKeyW, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow,
-        GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        GetSystemMetrics, GetWindowTextW, IsIconic, GetWindowThreadProcessId, IsWindowVisible,
         SetForegroundWindow, ShowWindowAsync, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
     };
 
     #[derive(Clone, Debug)]
-    pub(super) struct WinInfo {
+    pub(in crate::server) struct WinInfo {
         pub hwnd: HWND,
         pub title: String,
         pub class_name: String,
@@ -459,7 +358,7 @@ mod win_native {
         BOOL(1)
     }
 
-    pub(super) fn list_visible_windows() -> Vec<WinInfo> {
+    pub(in crate::server) fn list_visible_windows() -> Vec<WinInfo> {
         let mut list: Vec<WinInfo> = Vec::new();
         unsafe {
             let _ = EnumWindows(Some(enum_proc), LPARAM(&mut list as *mut Vec<WinInfo> as isize));
@@ -467,11 +366,11 @@ mod win_native {
         list
     }
 
-    pub(super) fn foreground() -> HWND {
+    pub(in crate::server) fn foreground() -> HWND {
         unsafe { GetForegroundWindow() }
     }
 
-    pub(super) fn process_name(pid: u32) -> Option<String> {
+    pub(in crate::server) fn process_name(pid: u32) -> Option<String> {
         let mut path = [0u16; 1024];
         let mut len = path.len() as u32;
         unsafe {
@@ -484,7 +383,7 @@ mod win_native {
         path.rsplit('\\').next().map(str::to_string)
     }
 
-    pub(super) fn force_focus(hwnd: HWND) {
+    pub(in crate::server) fn force_focus(hwnd: HWND) {
         unsafe {
             let fg = GetForegroundWindow();
             let mut fg_pid = 0u32;
@@ -495,7 +394,10 @@ mod win_native {
             };
             let cur_tid = GetCurrentThreadId();
             let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            // Büyütülmüş pencere büyük kalır; yalnız simge durumundaki açılır.
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             if attached {
@@ -550,14 +452,21 @@ mod win_native {
         children
     }
 
-    pub(super) fn read_uia3_tree(win: &WinInfo) -> Result<String, String> {
+    /// Pencerenin ekranda görünen, adı ya da kimliği olan kullanılabilir öğeleri. Özellikler tek çağrıda topluca okunur;
+    /// öğe başına ayrı çağrı, karşı programı her seferinde bekletir.
+    pub(in crate::server) fn read_elements(win: &WinInfo) -> Result<Vec<Element>, String> {
+        const MAX_ELEMENTS: usize = 2000;
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("UIA3 COM başlatılamadı: {e}"))?;
-            let cond = automation
-                .CreateTrueCondition()
-                .map_err(|e| format!("UIA3 koşulu oluşturulamadı: {e}"))?;
+                .map_err(|e| format!("öğe okuyucu başlatılamadı: {e}"))?;
+            let cond = automation.CreateTrueCondition().map_err(|e| format!("öğe koşulu oluşturulamadı: {e}"))?;
+            let cache = automation.CreateCacheRequest().and_then(|c| {
+                for id in [UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId] {
+                    c.AddProperty(id)?;
+                }
+                Ok(c)
+            }).ok();
 
             // UWP / WinUI 3 pencereleri (ApplicationFrameWindow) içeriği CoreWindow / DesktopChildSiteBridge altındadır
             let mut targets = vec![win.hwnd];
@@ -566,78 +475,50 @@ mod win_native {
                     targets.push(ch);
                 }
             }
-
-            let mut lines = Vec::new();
-            lines.push(format!(
-                "Pencere: \"{}\" | Class={} | PID={}",
-                win.title, win.class_name, win.pid
-            ));
+            let mut out = Vec::new();
             let mut seen = HashSet::new();
-            let mut count = 0usize;
-            let mut any_root_ok = false;
+            let mut read_any = false;
             let mut last_err = String::new();
-            for target_hwnd in targets {
-                if count >= 140 {
-                    break;
-                }
-                let root_el = match automation.ElementFromHandle(target_hwnd) {
-                    Ok(el) => el,
+            for target in targets {
+                let found = automation.ElementFromHandle(target).and_then(|root| {
+                    let cached = cache.as_ref().and_then(|c| root.FindAllBuildCache(TreeScope_Descendants, &cond, c).ok());
+                    Ok(match cached {
+                        Some(all) => (all, true),
+                        None => (root.FindAll(TreeScope_Descendants, &cond)?, false),
+                    })
+                });
+                let (all, cached) = match found {
+                    Ok(f) => f,
                     Err(e) => {
-                        last_err = format!("Pencere UIA3 öğesi alınamadı: {e}");
+                        last_err = format!("pencerenin öğeleri okunamadı: {e}");
                         continue;
                     }
                 };
-                let arr = match root_el.FindAll(TreeScope_Descendants, &cond) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        last_err = format!("UIA3 alt öğeler okunamadı: {e}");
-                        continue;
-                    }
-                };
-                any_root_ok = true;
-                let len = arr.Length().unwrap_or(0);
-                for i in 0..len {
-                    if count >= 140 {
+                read_any = true;
+                for i in 0..all.Length().unwrap_or(0) {
+                    if out.len() >= MAX_ELEMENTS {
                         break;
                     }
-                    let Ok(el) = arr.GetElement(i) else { continue };
-                    if el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                    let Ok(el) = all.GetElement(i) else { continue };
+                    let hidden = if cached { el.CachedIsOffscreen() } else { el.CurrentIsOffscreen() };
+                    if hidden.is_ok_and(|b| b.as_bool()) {
                         continue;
                     }
-                    let Ok(ct) = el.CurrentControlType() else { continue };
-                    let Some(ct_label) = control_type_label(ct) else { continue };
-                    let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                    let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
-                    if name.is_empty() && aid.is_empty() {
+                    let Ok(kind) = (if cached { el.CachedControlType() } else { el.CurrentControlType() }) else { continue };
+                    let Some(role) = control_type_label(kind) else { continue };
+                    let name = (if cached { el.CachedName() } else { el.CurrentName() }).map(|b| b.to_string()).unwrap_or_default();
+                    let id = (if cached { el.CachedAutomationId() } else { el.CurrentAutomationId() }).map(|b| b.to_string()).unwrap_or_default();
+                    let Ok(r) = (if cached { el.CachedBoundingRectangle() } else { el.CurrentBoundingRectangle() }) else { continue };
+                    let area = Area { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top };
+                    if (name.is_empty() && id.is_empty()) || area.w <= 1 || area.h <= 1 {
                         continue;
                     }
-                    let Ok(r) = el.CurrentBoundingRectangle() else { continue };
-                    let w = r.right - r.left;
-                    let h = r.bottom - r.top;
-                    if w <= 1 || h <= 1 {
-                        continue;
+                    if seen.insert((role, name.clone(), id.clone(), area.x, area.y)) {
+                        out.push(Element { role, name, id, area });
                     }
-                    let cx = (r.left + r.right) / 2;
-                    let cy = (r.top + r.bottom) / 2;
-                    let key = format!("{ct_label}|{name}|{aid}|{cx}|{cy}");
-                    if !seen.insert(key) {
-                        continue;
-                    }
-                    if aid.is_empty() {
-                        lines.push(format!("[{ct_label}] \"{name}\" | center=({cx}, {cy})"));
-                    } else {
-                        lines.push(format!("[{ct_label}] \"{name}\" | id={aid} | center=({cx}, {cy})"));
-                    }
-                    count += 1;
                 }
             }
-            if !any_root_ok && !last_err.is_empty() {
-                return Err(last_err);
-            }
-            if count == 0 {
-                lines.push("(Etkileşimli alt öğe bulunamadı)".to_string());
-            }
-            Ok(lines.join("\n"))
+            if read_any { Ok(out) } else { Err(last_err) }
         }
     }
 
@@ -645,50 +526,34 @@ mod win_native {
         matches!(vk, 0x5B | 0x5C | 0x21..=0x28 | 0x2D | 0x2E)
     }
 
-    pub(super) fn send_vks(vks: &[u8]) -> Result<(), String> {
-        let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
-        for &vk in vks {
-            let flags = if is_extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk as u16),
-                        wScan: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-        for &vk in vks.iter().rev() {
-            let mut flags = KEYEVENTF_KEYUP;
-            if is_extended_vk(vk) {
-                flags |= KEYEVENTF_EXTENDEDKEY;
+    /// Tuşları sırayla basar, ters sırayla bırakır. Windows bir bölümünü almazsa basılı kalan tuş bırakılır ve hata döner.
+    pub(in crate::server) fn send_vks(vks: &[u8]) -> Result<(), String> {
+        let event = |vk: u8, up: bool| {
+            let mut flags = if is_extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+            if up {
+                flags |= KEYEVENTF_KEYUP;
             }
-            inputs.push(INPUT {
+            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+            INPUT {
                 r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk as u16),
-                        wScan: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+            }
+        };
+        let ups: Vec<INPUT> = vks.iter().rev().map(|&vk| event(vk, true)).collect();
+        let all: Vec<INPUT> = vks.iter().map(|&vk| event(vk, false)).chain(ups.iter().copied()).collect();
+        let size = std::mem::size_of::<INPUT>() as i32;
+        let sent = unsafe { SendInput(&all, size) } as usize;
+        if sent == all.len() {
+            return Ok(());
         }
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            return Err("SendInput başarısız oldu.".to_string());
+        if sent > 0 {
+            unsafe { SendInput(&ups, size) };
         }
-        Ok(())
+        Err("Windows tuşu kabul etmedi; ekran kilitli ya da yönetici onayı açık olabilir.".to_string())
     }
 
     /// BGRA 32-bit piksel tamponunu WIC ile kesin format/stride doğrulamasıyla PNG dosyasına yazar.
-    pub(super) fn encode_bgra_to_png_wic(
+    pub(in crate::server) fn encode_bgra_to_png_wic(
         path: &std::path::Path,
         w: u32,
         h: u32,
@@ -764,14 +629,9 @@ mod win_native {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn capture_screen_to_png(path: &std::path::Path) -> Result<(), String> {
-        capture_screen_region_to_png(path, None)
-    }
-
     const MAX_CAPTURE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
-    pub(super) fn compute_clamped_capture_region(
+    pub(in crate::server) fn compute_clamped_capture_region(
         svx: i32,
         svy: i32,
         svw: i32,
@@ -810,10 +670,8 @@ mod win_native {
         Ok((vx, vy, w, h, buf_bytes))
     }
 
-    pub(super) fn capture_screen_region_to_png(
-        path: &std::path::Path,
-        region: Option<(i32, i32, i32, i32)>,
-    ) -> Result<(), String> {
+    /// Ekranın bir bölümü (BGRA) ile gerçekten okunan dikdörtgen: `(piksel, x, y, w, h)`.
+    pub(in crate::server) fn grab_screen(region: Option<(i32, i32, i32, i32)>) -> Result<(Vec<u8>, i32, i32, i32, i32), String> {
         unsafe {
             let svx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let svy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -865,40 +723,15 @@ mod win_native {
             let _ = ReleaseDC(None, hdc_screen);
 
             if blt_res.is_err() || lines == 0 {
-                return Err("GDI BitBlt/GetDIBits ekran verisi okunamadı.".to_string());
+                return Err("Ekran okunamadı; kilitli ya da yönetici onayı açık olabilir.".to_string());
             }
             // GDI 32bpp alpha baytını 255 (tam opak) yap
             for px in bgra.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
-            encode_bgra_to_png_wic(path, w as u32, h as u32, &bgra)
+            Ok((bgra, vx, vy, w, h))
         }
     }
-}
-
-fn focus_window_by_title_windows(title_hint: &str) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        let ql = minus_core::fold_tr_lower(title_hint);
-        let want_explorer = ql == "explorer"
-            || ql == "explorer.exe"
-            || ql.contains("dosya gezgini")
-            || ql.contains("file explorer");
-        let want_taskbar = ql.contains("görev çubuğu")
-            || ql.contains("gorev cubugu")
-            || ql.contains("taskbar");
-        for w in win_native::list_visible_windows() {
-            let hit = (!w.title.is_empty() && minus_core::fold_tr_lower(&w.title).contains(&ql))
-                || (want_explorer && (w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass"))
-                || (want_taskbar && w.class_name == "Shell_TrayWnd");
-            if hit {
-                win_native::force_focus(w.hwnd);
-                let label = if w.title.is_empty() { w.class_name.as_str() } else { w.title.as_str() };
-                return Ok(format!("{label} (PID={}, Class={})", w.pid, w.class_name));
-            }
-        }
-    }
-    Err(format!("'{title_hint}' başlığıyla eşleşen görünür pencere bulunamadı."))
 }
 
 fn validate_explorer_target_dir(target_dir: Option<&str>) -> Result<String, String> {
@@ -937,45 +770,8 @@ fn explorer_windows() -> Vec<win_native::WinInfo> {
     all
 }
 
-/// Tuş gönderilmeden önce hedef programı öne getirir. Hedef belirtilmemişse öndeki pencere kalır; öne getirilemezse hata
-/// döner, tuş yanlış pencereye gitmez.
 #[cfg(windows)]
-fn focus_key_target(args: &Value) -> Result<(), String> {
-    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let title = text("title").or_else(|| text("window_title")).map(minus_core::fold_tr_lower);
-    let process = text("process").map(|p| minus_core::fold_tr_lower(p).trim_end_matches(".exe").to_string());
-    if title.is_none() && process.is_none() {
-        return Ok(());
-    }
-    let fits = |w: &win_native::WinInfo| {
-        let shown = minus_core::fold_tr_lower(&w.title);
-        let title_fits = title.as_ref().is_none_or(|t| !shown.is_empty() && shown.contains(t.as_str()));
-        title_fits && match process.as_deref() {
-            None => true,
-            // Görev çubuğu da explorer.exe'dir; kastedilen klasör penceresidir.
-            Some("explorer") => matches!(w.class_name.as_str(), "CabinetWClass" | "ExploreWClass"),
-            // Mağaza uygulamalarının penceresi başka bir sürecindir, adı başlıkta geçer.
-            Some(p) => !shown.is_empty() && (win_native::process_name(w.pid).is_some_and(|n| minus_core::fold_tr_lower(&n).trim_end_matches(".exe") == p) || shown.contains(p)),
-        }
-    };
-    let windows = win_native::list_visible_windows();
-    let front = win_native::foreground();
-    if windows.iter().any(|w| w.hwnd == front && fits(w)) {
-        return Ok(());
-    }
-    let wanted = title.as_deref().or(process.as_deref()).unwrap_or_default();
-    let target = windows.iter().find(|w| fits(w)).ok_or_else(|| format!("'{wanted}' penceresi bulunamadı, tuş gönderilmedi."))?;
-    for _ in 0..3 {
-        win_native::force_focus(target.hwnd);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if win_native::foreground() == target.hwnd {
-            return Ok(());
-        }
-    }
-    Err(format!("'{wanted}' penceresi öne getirilemedi, tuş gönderilmedi."))
-}
-
-fn open_explorer_window_windows(target_dir: Option<&str>) -> Result<String, String> {
+pub(super) fn open_explorer_window_windows(target_dir: Option<&str>) -> Result<String, String> {
     let target = validate_explorer_target_dir(target_dir)?;
     #[cfg(windows)]
     let already_open: Vec<_> = explorer_windows().into_iter().map(|w| w.hwnd).collect();
@@ -997,40 +793,6 @@ fn open_explorer_window_windows(target_dir: Option<&str>) -> Result<String, Stri
         }
     }
     Ok(format!("Dosya Gezgini başlatıldı ({target}), pencere yükleniyor."))
-}
-
-fn read_window_tree_windows(process_opt: Option<&str>, title_opt: Option<&str>) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        let proc_s = process_opt.unwrap_or("").trim();
-        let title_s = title_opt.unwrap_or("").trim();
-        let want_explorer =
-            proc_s.eq_ignore_ascii_case("explorer") || proc_s.eq_ignore_ascii_case("explorer.exe");
-        let title_low = minus_core::fold_tr_lower(title_s);
-        let wins = win_native::list_visible_windows();
-        let target = wins.into_iter().find(|w| {
-            if !title_low.is_empty() {
-                return !w.title.is_empty() && minus_core::fold_tr_lower(&w.title).contains(&title_low);
-            }
-            if want_explorer {
-                return w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass";
-            }
-            false
-        });
-        let Some(win) = target else {
-            if want_explorer && title_s.is_empty() {
-                return Ok("Açık Dosya Gezgini (CabinetWClass) penceresi bulunamadı (yalnızca Görev Çubuğu çalışıyor). Önce open_application({ app_name: \"explorer\" }) ile pencere aç.".to_string());
-            }
-            return Err("Hedef pencere bulunamadı.".to_string());
-        };
-        let tree = win_native::read_uia3_tree(&win)?;
-        Ok(truncate_utf8_chars(&tree, 14000))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (process_opt, title_opt);
-        Err("Yalnızca Windows'ta desteklenir.".to_string())
-    }
 }
 
 fn parse_vk_token(tok: &str) -> Option<u8> {
@@ -1077,15 +839,30 @@ fn parse_vk_token(tok: &str) -> Option<u8> {
         "f10" => Some(0x79),
         "f11" => Some(0x7A),
         "f12" => Some(0x7B),
+        "f13" | "f14" | "f15" | "f16" | "f17" | "f18" | "f19" | "f20" | "f21" | "f22" | "f23" | "f24" => Some(0x6F + t[1..].parse::<u8>().ok()?),
+        "printscreen" | "prtsc" | "prtscn" => Some(0x2C),
+        "apps" | "contextmenu" => Some(0x5D),
+        "capslock" => Some(0x14),
+        "plus" => Some(0xBB),
+        "minus" | "-" => Some(0xBD),
+        "comma" | "," => Some(0xBC),
+        "period" | "." => Some(0xBE),
+        "arrowleft" => Some(0x25),
+        "arrowup" => Some(0x26),
+        "arrowright" => Some(0x27),
+        "arrowdown" => Some(0x28),
         _ => None,
     }
 }
 
-fn parse_key_combo_vks(raw: &str) -> Option<Vec<u8>> {
+pub(super) fn parse_key_combo_vks(raw: &str) -> Option<Vec<u8>> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
+    // Sondaki artı tuşun kendisidir: "Ctrl++", "Ctrl+Plus"
+    let plus = s.strip_suffix('+').filter(|rest| rest.is_empty() || rest.ends_with('+')).map(|rest| format!("{rest}plus"));
+    let s = plus.as_deref().unwrap_or(s);
     // {Win}e veya {Ctrl}{Shift}n biçimini + ayrımına çevir
     let mut normalized = String::new();
     let mut in_brace = false;
@@ -1114,22 +891,6 @@ fn parse_key_combo_vks(raw: &str) -> Option<Vec<u8>> {
     if vks.is_empty() { None } else { Some(vks) }
 }
 
-fn send_global_key_windows(key_expr: &str) -> Result<String, String> {
-    let vks = parse_key_combo_vks(key_expr)
-        .ok_or_else(|| format!("Desteklenmeyen tuş ifadesi: {key_expr}"))?;
-    #[cfg(windows)]
-    {
-        win_native::send_vks(&vks)?;
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        Ok(format!("Genel tuş/kısayol gönderildi: {key_expr}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = vks;
-        Err("Yalnızca Windows'ta desteklenir.".to_string())
-    }
-}
-
 /// Masaüstü ve tarayıcı tektir: aynı köprünün çağrıları sırayla yürür.
 struct Bridge {
     ns: &'static str,
@@ -1150,166 +911,37 @@ impl Bridge {
     }
 }
 
+/// Modele gösterilecek ekran ve sayfa görüntülerinin bağlantı adı; `tool_runner.rs` bunları resim olarak ekler.
+pub(super) const SCREEN_IMAGE_LABEL: &str = "Ekran Görüntüsü";
+pub(super) const BROWSER_IMAGE_LABEL: &str = "Tarayıcı Ekran Görüntüsü";
+
 static TERMINATOR: Bridge = Bridge::new("minus:terminator");
 static SCULTA: Bridge = Bridge::new("minus:sculta");
 static PLAYWRIGHT: Bridge = Bridge::new("minus:playwright");
 
-pub(super) fn call_terminator_mcp_persistent(
-    root: &std::path::Path,
-    tool: &str,
-    args: &Value,
-) -> String {
-    let explicit_save = args
-        .get("output_path")
-        .or_else(|| args.get("save_path"))
-        .or_else(|| args.get("path"))
-        .and_then(|v| v.as_str());
-
-    // open_application("explorer") Terminator'da yalnızca Görev Çubuğu döndürür; gerçek Dosya Gezgini penceresi aç ve öne getir.
-    if tool == "open_application" {
-        let app_raw = args
-            .get("app_name")
-            .or_else(|| args.get("name"))
-            .or_else(|| args.get("app"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if matches!(app_raw.as_str(), "explorer" | "explorer.exe" | "dosya gezgini" | "file explorer") {
-            let target_dir = args
-                .get("path")
-                .or_else(|| args.get("target"))
-                .and_then(|v| v.as_str());
-            return match open_explorer_window_windows(target_dir) {
-                Ok(msg) => msg,
-                Err(e) => e,
-            };
-        }
-    }
-
-    // get_window_tree: explorer.exe çoklu-PID (Görev Çubuğu tuzağı) veya başlık hedefli çağrılarda doğrudan yerel UIA ağacını oku.
-    if tool == "get_window_tree" {
-        let proc_s = args.get("process").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-        let title_opt = args
-            .get("title")
-            .or_else(|| args.get("window_title"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let is_explorer = proc_s.eq_ignore_ascii_case("explorer") || proc_s.eq_ignore_ascii_case("explorer.exe");
-        if (is_explorer || title_opt.is_some())
-            && let Ok(tree) = read_window_tree_windows(
-                if proc_s.is_empty() { None } else { Some(proc_s) },
-                title_opt,
-            ) {
-                return tree;
-            }
-    }
-
-    // activate_element: başlık / Window| / Pane| seçicisiyle çağrıldığında pencereyi doğrudan öne getirip odakla.
-    if tool == "activate_element"
-        && let Some(title_hint) = extract_window_title_hint(args)
-            && let Ok(matched) = focus_window_by_title_windows(&title_hint) {
-                return format!("Pencere öne getirildi ve odaklandı: {matched}");
-            }
-
-    // press_key_global, seçicisiz press_key veya explorer.exe press_key:
-    // Terminator'ın odağı Görev Çubuğu'na (PID 3436) kaydırmasını önlemek için OS düzeyinde doğrudan odaklanan pencereye gönder.
-    let no_selector = args
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty();
-    let is_explorer_proc = args
-        .get("process")
-        .and_then(|v| v.as_str())
-        .map(|s| {
-            let t = s.trim();
-            t.eq_ignore_ascii_case("explorer") || t.eq_ignore_ascii_case("explorer.exe")
-        })
-        .unwrap_or(false);
-    if (tool == "press_key_global" || (tool == "press_key" && (no_selector || is_explorer_proc)))
-        && let Some(key_expr) = args
-            .get("key")
-            .or_else(|| args.get("keys"))
-            .or_else(|| args.get("shortcut"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()) {
-        #[cfg(windows)]
-        if let Err(e) = focus_key_target(args) {
-            return format!("Hata: {e}");
-        }
-        if let Ok(msg) = send_global_key_windows(key_expr) {
-            return msg;
-        }
-    }
-
-    // Tam ekran görüntüsü: process verilmediyse veya entire_monitor=true ise doğrudan yerel hızlı çekim yap
-    if tool == "capture_screenshot" {
-        let proc_name = args.get("process").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let entire_mon = match args.get("entire_monitor") {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
-            _ => false,
-        };
-        let region = extract_screenshot_region(args);
-        if region.is_some() || proc_name.is_empty() || entire_mon || proc_name.eq_ignore_ascii_case("explorer") {
-            return match capture_desktop_screenshot_region_native(root, explicit_save, region) {
-                Ok(p) => format_screenshot_msg(
-                    if region.is_some() { "Bölgesel ekran görüntüsü alındı" } else { "Ekran görüntüsü alındı" },
-                    &p,
-                ),
-                Err(e) => format!("Ekran görüntüsü hatası: {e}"),
-            };
-        }
-    }
-
+/// Masaüstü araçlarını Windows üzerinden kendimiz yaparız; yalnızca bizde olmayan bir araç kuruluysa Terminator'a gider.
+pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, tool: &str, args: &Value) -> String {
     let exe_path = root.join("tools").join("terminator").join("terminator-mcp-agent.exe");
-    if !exe_path.is_file() {
-        if tool == "capture_screenshot"
-            && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
-                let ps = p.display().to_string();
-                return format!("Ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})");
-            }
-        return format!("Hata: Terminator MCP kurulu değil ({}).", exe_path.display());
+    if let Some(text) = desktop_native::run(root, tool, args, exe_path.is_file()) {
+        return text;
     }
-    let want_submit = tool == "type_into_element"
-        && (matches!(args.get("submit"), Some(Value::Bool(true)))
-            || matches!(args.get("press_enter"), Some(Value::Bool(true)))
-            || matches!(args.get("submit"), Some(Value::String(s)) if s.eq_ignore_ascii_case("true"))
-            || matches!(args.get("press_enter"), Some(Value::String(s)) if s.eq_ignore_ascii_case("true")));
-    let norm_args = normalize_terminator_args(tool, args);
+    if !exe_path.is_file() {
+        return format!("Hata: '{tool}' yalnızca Windows'ta çalışır.");
+    }
+    let mut norm_args = normalize_terminator_args(tool, args);
+    if let Some(map) = norm_args.as_object_mut() {
+        map.remove("_task_id");
+    }
     let _turn = TERMINATOR.turn();
     let result = TERMINATOR.call(&McpTarget::stdio(&exe_path.to_string_lossy(), &[]), tool, norm_args);
-    let error = match result {
+    let explicit_save = desktop_native::text_arg(args, &["output_path", "save_path", "path"]);
+    match result {
         Ok(val) => {
-            let mut out = truncate_utf8_chars(&mcp_content_text(root, &val, explicit_save, "ekran", "Ekran Görüntüsü"), BRIDGE_TEXT_MAX);
-            if !is_error_result(&val) {
-                if want_submit {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    #[cfg(windows)]
-                    if let Err(e) = focus_key_target(args) {
-                        out.push_str(&format!("\n[submit=true -> {e}]"));
-                        return out;
-                    }
-                    if send_global_key_windows("Enter").is_ok() {
-                        out.push_str("\n[submit=true -> Enter gönderildi]");
-                    }
-                }
-                return out;
-            }
-            out
+            let text = truncate_utf8_chars(&mcp_content_text(root, &val, explicit_save, "ekran", SCREEN_IMAGE_LABEL), BRIDGE_TEXT_MAX);
+            if is_error_result(&val) { format!("Hata: Terminator aracı ({tool}): {text}") } else { text }
         }
-        Err(error) => error,
-    };
-    if tool == "capture_screenshot"
-        && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
-            let ps = p.display().to_string();
-            return format!("Hedef pencere bulunamadı; tam ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})");
-        }
-    format!("Hata: Terminator aracı ({tool}): {error}")
+        Err(error) => format!("Hata: Terminator aracı ({tool}): {error}"),
+    }
 }
 
 pub(super) fn call_sculta_mcp_persistent(
@@ -1331,6 +963,45 @@ pub(super) fn call_sculta_mcp_persistent(
             if is_error_result(&val) { format!("Hata: Sculta aracı ({tool}): {text}") } else { text }
         }
         Err(e) => format!("Hata: Sculta aracı ({tool}): {e}"),
+    }
+}
+
+/// Kod zaten bir işlev mi? `(a + b)` ve `functionName()` işlev değildir, `el => el.value` öyledir.
+fn is_js_function(code: &str) -> bool {
+    let code = code.strip_prefix("async").filter(|r| r.starts_with([' ', '('])).map_or(code, str::trim_start);
+    if code.strip_prefix("function").is_some_and(|r| r.starts_with([' ', '(', '*'])) {
+        return true;
+    }
+    let after_params = if code.starts_with('(') {
+        let mut depth = 0;
+        let close = code.char_indices().find(|(_, c)| {
+            depth += match c { '(' => 1, ')' => -1, _ => 0 };
+            depth == 0
+        });
+        close.map(|(i, _)| &code[i + 1..])
+    } else {
+        Some(code.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')).filter(|r| r.len() < code.len())
+    };
+    after_params.is_some_and(|r| r.trim_start().starts_with("=>"))
+}
+
+/// Playwright bir işlev ister; model çoğu zaman yalnız ifadeyi ya da birkaç satır yazar. Son satırı ifade olan kodun değeri döner.
+fn as_js_function(code: &str) -> String {
+    let c = code.trim();
+    if is_js_function(c) {
+        return c.to_string();
+    }
+    let body = c.trim_end_matches(';').trim_end();
+    let statement = |s: &str| ["const ", "let ", "var ", "if ", "if(", "for ", "for(", "while", "return", "throw ", "try", "}", "function ", "class "].iter().any(|k| s.starts_with(k));
+    if !body.contains(';') && !body.contains('\n') {
+        return if statement(body) { format!("() => {{ {body} }}") } else { format!("() => ({body})") };
+    }
+    let has_return = body.split(|ch: char| !ch.is_alphanumeric() && ch != '_').any(|w| w == "return");
+    match body.rfind(['\n', ';']).map(|i| body.split_at(i + 1)) {
+        Some((head, last)) if !has_return && !last.trim().is_empty() && !statement(last.trim()) && !last.trim().starts_with(['.', ')', ']', '?', ':', '&', '|', '+']) => {
+            format!("() => {{ {head} return ({}); }}", last.trim())
+        }
+        _ => format!("() => {{ {c} }}"),
     }
 }
 
@@ -1423,18 +1094,7 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
                     .or_else(|| map.remove("expression"))
                     .or_else(|| map.remove("script"))
                     && let Some(code) = code_val.as_str() {
-                        let c = code.trim();
-                        let wrapped = if c.starts_with('(')
-                            || c.starts_with("async ")
-                            || c.starts_with("function")
-                        {
-                            c.to_string()
-                        } else if c.contains('\n') || c.contains("return ") || c.ends_with(';') {
-                            format!("() => {{ {c} }}")
-                        } else {
-                            format!("() => ({c})")
-                        };
-                        map.insert("function".to_string(), json!(wrapped));
+                        map.insert("function".to_string(), json!(as_js_function(code)));
                     }
             ("browser_evaluate".to_string(), Value::Object(map))
         }
@@ -1706,6 +1366,27 @@ pub(super) fn reset_playwright() -> usize {
     mcp_client::pool_reset(Some(PLAYWRIGHT.ns))
 }
 
+/// Son sayfa görüntüsünün boyu. Model resimdeki yeri 0-1000 ölçeğinde söyler, Playwright sayfa pikseli ister.
+static PAGE_SHOT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+fn page_points(tool: &str, args: &mut Value, shot: Option<(u32, u32)>) -> Result<(), String> {
+    let fields: &[(&str, bool)] = match tool {
+        "browser_mouse_click_xy" | "browser_mouse_move_xy" => &[("x", true), ("y", false)],
+        "browser_mouse_drag_xy" => &[("startX", true), ("startY", false), ("endX", true), ("endY", false)],
+        _ => return Ok(()),
+    };
+    let (w, h) = shot.ok_or("Hata: koordinatla tıklamadan önce browser_take_screenshot({}) ile sayfanın görünen kısmına bak; koordinat o resme göre 0-1000'dir.")?;
+    for (key, across) in fields {
+        let v = desktop_native::number(args.get(*key)).ok_or_else(|| format!("Hata: {tool} için {key} gerekli."))?;
+        if !(0.0..=1000.0).contains(&v) {
+            return Err(format!("Hata: {key}={v} 0-1000 ölçeğinin dışında; koordinat piksel değildir, son sayfa görüntüsüne göredir."));
+        }
+        let side = if *across { w } else { h } as f64;
+        args[*key] = json!((v * side / 1000.0).min(side - 1.0).round());
+    }
+    Ok(())
+}
+
 pub(super) fn call_playwright_mcp_persistent(
     supervisor: &Arc<ProcessSupervisor>,
     root: &std::path::Path,
@@ -1714,7 +1395,11 @@ pub(super) fn call_playwright_mcp_persistent(
     args: &Value,
 ) -> String {
     let _turn = PLAYWRIGHT.turn();
-    let (norm_tool, norm_args) = normalize_playwright_tool_call(tool, args);
+    let (norm_tool, mut norm_args) = normalize_playwright_tool_call(tool, args);
+    let shot = *PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = page_points(&norm_tool, &mut norm_args, shot) {
+        return e;
+    }
     let out_dir = data_dir.join("veri").join("tarayici");
 
     // Tek oturumlu headless CDP (:9222) garanti et — ayrı masaüstü Chrome penceresi açma!
@@ -1731,7 +1416,7 @@ pub(super) fn call_playwright_mcp_persistent(
         Err(msg) => return msg,
     };
     let run = || PLAYWRIGHT.call(&target, &norm_tool, norm_args.clone()).and_then(|val| {
-        let text = mcp_content_text(root, &val, explicit_save, "tarayici", "Tarayıcı Ekran Görüntüsü");
+        let text = mcp_content_text(root, &val, explicit_save, "tarayici", BROWSER_IMAGE_LABEL);
         if is_error_result(&val) { Err(text) } else { Ok(text) }
     });
     let mut result = run();
@@ -1746,6 +1431,16 @@ pub(super) fn call_playwright_mcp_persistent(
         reset_playwright();
     }
     let error = result.is_err();
+    if let Ok(text) = &result
+        && norm_tool == "browser_take_screenshot"
+    {
+        // Bütün sayfanın ya da tek öğenin resmindeki yer, görünen sayfadaki yer değildir.
+        let of_view = !desktop_native::flag(&norm_args, "fullPage") && norm_args.get("target").is_none();
+        let saved = text.rsplit_once("](").and_then(|(_, rest)| Some(&rest[..rest.rfind(')')?]));
+        *PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner()) = saved.filter(|_| of_view).and_then(|p| image::image_dimensions(p).ok());
+    } else if matches!(norm_tool.as_str(), "browser_resize" | "browser_tabs" | "browser_close") {
+        *PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let text = expand_playwright_snapshot_links(&result.unwrap_or_else(|e| e), &out_dir);
     prune_old_playwright_snapshots(&out_dir);
     let text = truncate_utf8_chars(&text, BRIDGE_TEXT_MAX);
@@ -1842,26 +1537,6 @@ mod desktop_bridge_tests {
     use super::*;
 
     #[test]
-    fn extracts_window_title_from_all_selector_formats() {
-        assert_eq!(
-            extract_window_title_hint(&json!({"title": "Bu bilgisayar"})).as_deref(),
-            Some("Bu bilgisayar")
-        );
-        assert_eq!(
-            extract_window_title_hint(&json!({"selector": "Pane|Görev Çubuğu"})).as_deref(),
-            Some("Görev Çubuğu")
-        );
-        assert_eq!(
-            extract_window_title_hint(&json!({"selector": "Window|Dosya Gezgini"})).as_deref(),
-            Some("Dosya Gezgini")
-        );
-        assert_eq!(
-            extract_window_title_hint(&json!({"selector": "role:Window|name:Minus"})).as_deref(),
-            Some("Minus")
-        );
-    }
-
-    #[test]
     fn parses_key_combos_both_plus_and_brace_syntax() {
         assert_eq!(parse_key_combo_vks("Win+E"), Some(vec![0x5B, b'E']));
         assert_eq!(parse_key_combo_vks("{Win}e"), Some(vec![0x5B, b'E']));
@@ -1870,6 +1545,24 @@ mod desktop_bridge_tests {
         assert_eq!(parse_key_combo_vks("Enter"), Some(vec![0x0D]));
         assert_eq!(parse_key_combo_vks("Escape"), Some(vec![0x1B]));
         assert_eq!(parse_key_combo_vks(""), None);
+        assert_eq!(parse_key_combo_vks("Ctrl++"), Some(vec![0x11, 0xBB]));
+        assert_eq!(parse_key_combo_vks("Ctrl+-"), Some(vec![0x11, 0xBD]));
+        assert_eq!(parse_key_combo_vks("+"), Some(vec![0xBB]));
+        assert_eq!(parse_key_combo_vks("F13"), Some(vec![0x7C]));
+        assert_eq!(parse_key_combo_vks("Ctrl+ArrowLeft"), Some(vec![0x11, 0x25]));
+        assert_eq!(parse_key_combo_vks("merhaba"), None);
+    }
+
+    #[test]
+    fn page_coordinates_follow_the_last_page_picture() {
+        let mut args = json!({ "x": 500, "y": "1000" });
+        page_points("browser_mouse_click_xy", &mut args, Some((1280, 720))).unwrap();
+        assert_eq!(args, json!({ "x": 640.0, "y": 719.0 }));
+        assert!(page_points("browser_mouse_click_xy", &mut json!({ "x": 5, "y": 5 }), None).unwrap_err().contains("browser_take_screenshot"));
+        assert!(page_points("browser_mouse_click_xy", &mut json!({ "x": 1100, "y": 5 }), Some((1280, 720))).unwrap_err().contains("0-1000"));
+        let mut other = json!({ "deltaY": 5000 });
+        page_points("browser_mouse_wheel", &mut other, None).unwrap();
+        assert_eq!(other["deltaY"], 5000);
     }
 
     #[test]
@@ -1894,6 +1587,19 @@ mod desktop_bridge_tests {
         let (t, a) = normalize_playwright_tool_call("browser_eval", &json!({"code": "document.title"}));
         assert_eq!(t, "browser_evaluate");
         assert_eq!(a["function"], "() => (document.title)");
+        for (code, want) in [
+            ("(1 + 2)", "() => ((1 + 2))"),
+            ("functionName()", "() => (functionName())"),
+            ("el => el.value", "el => el.value"),
+            ("(a, b) => a", "(a, b) => a"),
+            ("async () => { await x(); }", "async () => { await x(); }"),
+            ("document.title;", "() => (document.title)"),
+            ("const a = 1; a + 1", "() => { const a = 1; return (a + 1); }"),
+            ("const a = f();\nreturn a;", "() => { const a = f();\nreturn a; }"),
+            ("window.scrollTo(0, 5); document.title", "() => { window.scrollTo(0, 5); return (document.title); }"),
+        ] {
+            assert_eq!(normalize_playwright_tool_call("browser_evaluate", &json!({ "code": code })).1["function"], want, "{code}");
+        }
 
         let (t, a) = normalize_playwright_tool_call("browser_scroll", &json!({"deltaY": 500}));
         assert_eq!(t, "browser_mouse_wheel");
@@ -1949,20 +1655,6 @@ mod desktop_bridge_tests {
         assert!(err_res.is_error);
     }
 
-    #[test]
-    fn native_win32_uia3_bridges_run_cleanly_in_process() {
-        #[cfg(windows)]
-        {
-            let _wins = win_native::list_visible_windows();
-        }
-        let tree_res = read_window_tree_windows(Some("explorer"), None);
-        assert!(tree_res.is_ok(), "tree err: {:?}", tree_res);
-
-        let focus_res = focus_window_by_title_windows("__nonexistent_window_title_12345__");
-        assert!(focus_res.is_err());
-        assert!(focus_res.unwrap_err().contains("bulunamadı"));
-    }
-
     #[cfg(windows)]
     #[test]
     fn native_gdi_wic_png_roundtrip_is_pixel_exact() {
@@ -1992,7 +1684,7 @@ mod desktop_bridge_tests {
             ));
             win_native::encode_bgra_to_png_wic(&tmp_png, w, h, &bgra)
                 .expect("WIC PNG encode başarısız");
-            assert_eq!(read_png_dimensions(&tmp_png), Some((w, h)));
+            assert_eq!(image::image_dimensions(&tmp_png).unwrap(), (w, h));
 
             // WIC decoder ile geri okuyup piksel piksel doğrula
             let wide: Vec<u16> = tmp_png
@@ -2039,39 +1731,10 @@ mod desktop_bridge_tests {
             );
         }
 
-        // Canlı GDI BitBlt + WIC tam ekran yakalama testi
-        let cap_png = std::env::temp_dir().join(format!(
-            "minus_gdi_capture_{}.png",
-            std::process::id()
-        ));
-        win_native::capture_screen_to_png(&cap_png).expect("GDI ekran yakalama başarısız");
-        let dims = read_png_dimensions(&cap_png);
-        let _ = std::fs::remove_file(&cap_png);
-        let (sw, sh) = dims.expect("Yakalanan PNG geçerli boyut taşımıyor");
-        assert!(sw > 0 && sh > 0, "Geçersiz ekran boyutu: {sw}x{sh}");
-
-        // Bölgesel kırpma argüman ayrıştırma ve canlı GDI kırpma testi
-        assert_eq!(
-            extract_screenshot_region(&json!({"x": 10, "y": 20, "width": 160, "height": 120})),
-            Some((10, 20, 160, 120))
-        );
-        assert_eq!(
-            extract_screenshot_region(&json!({"region": {"x": 0, "y": 0, "w": 80, "h": 60}})),
-            Some((0, 0, 80, 60))
-        );
-        assert_eq!(extract_screenshot_region(&json!({})), None);
-
-        let cw = (sw as i32).min(160);
-        let ch = (sh as i32).min(120);
-        let crop_png = std::env::temp_dir().join(format!(
-            "minus_gdi_crop_{}.png",
-            std::process::id()
-        ));
-        win_native::capture_screen_region_to_png(&crop_png, Some((0, 0, cw, ch)))
-            .expect("GDI bölgesel kırpma başarısız");
-        let crop_dims = read_png_dimensions(&crop_png);
-        let _ = std::fs::remove_file(&crop_png);
-        assert_eq!(crop_dims, Some((cw as u32, ch as u32)));
+        let (all, _, _, sw, sh) = win_native::grab_screen(None).expect("ekran okunamadı");
+        assert_eq!(all.len(), (sw * sh * 4) as usize);
+        let (part, x, y, w, h) = win_native::grab_screen(Some((3, 5, 160, 120))).unwrap();
+        assert_eq!((x, y, w, h, part.len()), (3, 5, 160, 120, 160 * 120 * 4));
     }
 
     #[test]

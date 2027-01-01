@@ -375,6 +375,10 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             if let Err(reason) = guard::check_tool_arguments(tool, &t_args) {
                 return format!("Güvenlik engeli: {reason}");
             }
+            let mut t_args = t_args;
+            if let (Some(map), Some(id)) = (t_args.as_object_mut(), args.get("_task_id")) {
+                map.insert("_task_id".to_string(), id.clone());
+            }
             call_terminator_mcp_persistent(&state.paths.root, tool, &t_args)
         }
         "analyze_project" => {
