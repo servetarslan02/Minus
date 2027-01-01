@@ -8,6 +8,7 @@ import {
   Check,
   Trash2,
 } from "lucide-react";
+import StartCharacterChat from "./StartCharacterChat.jsx";
 import { api } from "../../api.js";
 import { Panel, Badge, Button } from "../ui.jsx";
 import V4AudioPipelineCard from "./V4AudioPipelineCard.jsx";
@@ -333,6 +334,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
                     )}
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
+                    {c.id && <StartCharacterChat character={c} toast={toast} />}
                     <button
                       type="button"
                       title="Sistem talimatını kopyala"

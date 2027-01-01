@@ -70,6 +70,7 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/library/templates/{id}", delete(extras::api_library_delete))
         .route("/api/characters", get(extras::api_characters_list).post(extras::api_characters_upsert))
         .route("/api/characters/{id}", delete(extras::api_characters_delete))
+        .route("/api/characters/{id}/chat", post(crate::server::characters::api_character_chat))
         .route("/api/queue/{sid}", get(extras::api_queue_list).post(extras::api_queue_enqueue))
         .route("/api/queue/{sid}/pop", post(extras::api_queue_pop))
         .route("/api/queue/{sid}/{item_id}", delete(extras::api_queue_delete))

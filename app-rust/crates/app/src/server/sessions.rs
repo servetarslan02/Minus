@@ -1024,6 +1024,7 @@ fn fork_session_in_db(
             "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, ?4, ?5)",
             params![new_sid, fork_title, orig_wd, orig_policy, orig_origin],
         )?;
+        characters::copy_character(&tx, clean_sid, new_sid)?;
 
         let rows: Vec<ForkRow> = {
             let mut stmt = tx.prepare(

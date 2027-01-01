@@ -177,6 +177,7 @@ async fn session_info(state: &Arc<AppState>, sid: &str, history: &[Value]) -> St
     let folder = session_sandbox_dir(root, sid).unwrap_or_else(|| root.join("calismalar").join("genel"));
     let line = format!("Session folder: `{}`", folder.display());
     let known = history_mentions(history, &line);
+    let (session_db, chat) = (state.paths.session_db.clone(), sid.to_string());
     let (memory_db, workspace) = (state.paths.memory_db.clone(), root.to_string_lossy().to_string());
     tokio::task::spawn_blocking(move || {
         // Klasör ilk mesajda hazır olur; yoksa model boş klasör yerine başka sohbetlerinkine bakıyor.
@@ -186,7 +187,8 @@ async fn session_info(state: &Arc<AppState>, sid: &str, history: &[Value]) -> St
         if known {
             return String::new();
         }
-        format!("{line}\n{}", build_session_start_context(&memory_db, &workspace))
+        let character = characters::character_prompt(&session_db, &chat);
+        [line, build_session_start_context(&memory_db, &workspace), character].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")
     })
     .await
     .unwrap_or_default()
@@ -356,6 +358,27 @@ pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_character_is_written_once_and_the_shared_prompt_stays_the_same() {
+        let (state, dir) = crate::server::tests::make_test_state("karakter_istem");
+        let db = state.paths.session_db.clone();
+        with_db_write(&db, |c| c.execute_batch("INSERT INTO sessions (id) VALUES ('kart'), ('duz');")).unwrap();
+        let card = minus_memory::CharacterCard { id: 1, name: "Çağrı".into(), system_prompt: "Korsan gibi konuş.".into(), first_message: "Hoş geldin!".into(), tags: String::new() };
+        characters::assign(&db, "kart", &card).unwrap();
+        let first = prepare_chat_context(&state, "kart", "selam", "", "m", true).await;
+        let plain = prepare_chat_context(&state, "duz", "selam", "", "m", true).await;
+        assert_eq!(first.messages[0], plain.messages[0], "ortak sistem istemi karakterden etkilenmez");
+        assert!(first.llm_user_text.contains("Korsan gibi konuş.") && !plain.llm_user_text.contains("character_card"), "{}", first.llm_user_text);
+        assert_eq!(minus_agent::own_user_text(&first.llm_user_text), "selam", "kart kullanıcının sözü sayılmaz");
+
+        let said = json!({ "role": "user", "content": first.llm_user_text }).to_string();
+        with_db_write(&db, |c| c.execute("INSERT INTO session_items (session_id, position, item_type, message_json) VALUES ('kart', 0, 'message', ?1)", [&said])).unwrap();
+        let second = prepare_chat_context(&state, "kart", "devam et", "", "m", true).await;
+        assert!(!second.llm_user_text.contains("character_card"), "{}", second.llm_user_text);
+        assert!(second.messages[1]["content"].as_str().unwrap().contains("Korsan gibi konuş."));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn live_history_survives_until_the_model_changes() {
