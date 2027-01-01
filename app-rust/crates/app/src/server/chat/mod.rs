@@ -765,8 +765,11 @@ pub(super) async fn api_send_message(
                 if !turn_mutated_paths.is_empty() {
                     // Yazması başarılı olup artık yerinde olmayan dosyayı sonraki bir adım silmiş ya da taşımıştır.
                     let paths_for_verify: Vec<PathBuf> = turn_mutated_paths.iter().filter(|p| p.exists()).cloned().collect();
+                    let job_verify = job_bg.clone();
                     let report = tokio::task::spawn_blocking(move || {
-                        minus_tools::verifier::verify_turn_artifacts(&paths_for_verify)
+                        // Derleyici sürerken "durdur" basılırsa beklenmez.
+                        let cancelled = || job_verify.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+                        minus_tools::verifier::verify_turn_artifacts(&paths_for_verify, &cancelled)
                     })
                     .await
                     .unwrap_or_else(|_| minus_tools::verifier::VerificationReport::empty());
@@ -776,6 +779,7 @@ pub(super) async fn api_send_message(
                             "passed": report.passed,
                             "checked": report.checked,
                             "failed": report.failed,
+                            "unchecked": report.unchecked,
                             "attempt": verification_retries + 1,
                             "details": report.items,
                         });
