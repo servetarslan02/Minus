@@ -64,6 +64,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/local-media", get(api_local_media))
                 .route("/api/preview", get(api_preview_page).post(api_preview_create))
                 .route("/api/reveal-file", post(api_reveal_file))
+                .route("/api/open-file", post(api_open_file))
                 // 100 MB'lık dosya base64 ile 134 MB olur; genel gövde sınırı bu uca yetmez.
                 .route("/api/upload-drop", post(api_upload_drop).layer(axum::extract::DefaultBodyLimit::max(141 * 1024 * 1024)))
                 .route("/api/undo/revert-files", post(api_undo_revert_files))

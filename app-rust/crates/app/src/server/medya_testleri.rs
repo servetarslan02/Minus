@@ -1,6 +1,7 @@
 //! Sohbette gösterilen dosyaların sunucu ucu: akış, aralık, önbellek, model parçaları, sohbet klasörü.
 
 use super::*;
+use std::net::SocketAddr;
 use reqwest::{header as h, RequestBuilder, StatusCode as Code};
 
 struct Site {
@@ -14,7 +15,7 @@ impl Site {
         let (state, root) = make_test_state(name);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, build_api_router(state)).await.unwrap() });
+        let server = tokio::spawn(async move { axum::serve(listener, build_api_router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
         Self { root, base, server }
     }
     fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> String {
@@ -121,4 +122,27 @@ async fn a_written_page_runs_in_its_own_closed_box() {
     assert!(page.text().await.unwrap().contains("çalıştı"));
     assert_eq!(Client::new().get(&url).query(&[("id", "yok")]).send().await.unwrap().status(), Code::NOT_FOUND);
     assert_eq!(Client::new().post(&url).json(&json!({ "html": " " })).send().await.unwrap().status(), Code::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn only_harmless_files_open_outside_and_only_from_this_pc() {
+    let site = Site::start("medya_disarida").await;
+    let ask = |path: String| Client::new().post(format!("{}/api/open-file", site.base)).json(&json!({ "path": path }));
+    for name in ["teklif şablonu.docx", "bütçe.xlsx", "rapor.pdf", "ses.mp3", "parça.stl", "not.txt"] {
+        let path = site.write(&format!("medya/{name}"), "x");
+        assert_eq!(ask(path).send().await.unwrap().status(), Code::OK, "{name}");
+        assert!(super::media_api::LAUNCHED.lock().unwrap().iter().any(|p| p.ends_with(name)), "{name}");
+    }
+    let before = super::media_api::LAUNCHED.lock().unwrap().len();
+    for name in ["kur.exe", "kur.bat", "kur.cmd", "kur.ps1", "kur.js", "kur.vbs", "kur.hta", "kısayol.lnk", "kısayol.url", "makro.xlsm", "makro.docm", "sayfa.html", "çizim.svg", "rapor.pdf.exe", "kur.msi", "kur.scr", "kur.py", "uzantısız"] {
+        let path = site.write(&format!("medya/{name}"), "x");
+        assert_eq!(ask(path).send().await.unwrap().status(), Code::FORBIDDEN, "{name}");
+    }
+    let film = site.write("medya/film.mp4", "x");
+    for (head, value) in [("host", "minus.example.com"), ("host", "192.168.1.20:8765"), ("x-forwarded-for", "203.0.113.5"), ("cf-connecting-ip", "203.0.113.5")] {
+        assert_eq!(ask(film.clone()).header(head, value).send().await.unwrap().status(), Code::FORBIDDEN, "{head}: {value}");
+    }
+    assert!(ask(format!("{film}:gizli.pdf")).send().await.unwrap().status().is_client_error(), "gizli akış");
+    assert!(ask("medya/yok.pdf".into()).send().await.unwrap().status().is_client_error());
+    assert_eq!(super::media_api::LAUNCHED.lock().unwrap().len(), before);
 }

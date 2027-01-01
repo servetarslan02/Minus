@@ -707,7 +707,7 @@ pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspa
     Ok(format!("http://127.0.0.1:{web_port}/?media_viewer={encoded}"))
 }
 
-fn open_url_without_shell(target_url: &str) -> Result<(), String> {
+pub(super) fn open_url_without_shell(target_url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;

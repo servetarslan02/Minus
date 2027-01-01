@@ -246,6 +246,7 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/local-media"
             | "/api/local-image"
             | "/api/reveal-file"
+            | "/api/open-file"
             | "/api/health-report"
             | "/api/dialog/pick"
             | "/api/audio/control"

@@ -8,6 +8,7 @@ use super::workspace_api::{has_symlink_component, is_sensitive_filename, is_unde
 use super::tools_fs::{is_protected_windows_path, sandbox_category_for_file};
 use super::*;
 use std::io::SeekFrom;
+use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_MEDIA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -55,6 +56,66 @@ pub(super) fn media_type(ext: &str) -> Option<(&'static str, &'static str)> {
 
 pub(super) fn ext_of(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// Kendi programında açılabilen türler (arayüzde `opensOutside`). Açılınca betik ya da makro çalıştırabilenler
+/// (html, svg, xlsm, js, bat, ps1, lnk, exe…) bilerek yoktur; listede olmayan her tür geri çevrilir.
+fn opens_outside(ext: &str) -> bool {
+    match media_type(ext) {
+        Some((_, "image")) => ext != "svg",
+        Some((_, "office")) => ext != "xlsm",
+        Some((_, "audio" | "video" | "3d" | "pdf" | "table")) => true,
+        _ => matches!(ext, "txt" | "log" | "md"),
+    }
+}
+
+/// İstek bu bilgisayardaki uygulamadan mı geliyor? Ağdaki cihaz `Host` başlığını uydurabilir, bu yüzden bağlantının
+/// adresine de bakılır; tünel ise yerel bağlantı gibi görünür ama iletim başlığı ekler.
+fn from_this_pc(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(crate::v4::auth_mw::extract_host_only).unwrap_or_default();
+    peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
+        && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+        && !["x-forwarded-for", "x-forwarded-host", "forwarded", "cf-connecting-ip", "x-real-ip"].iter().any(|h| headers.contains_key(*h))
+}
+
+/// Dosyayı Windows'ta o türe bağlı programla açar.
+pub(super) async fn api_open_file(State(state): State<Arc<AppState>>, peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let fail = |(status, why): Refusal| (status, Json(json!({ "ok": false, "error": why }))).into_response();
+    if !from_this_pc(peer.map(|p| p.0.0), &headers) {
+        return fail(refuse(StatusCode::FORBIDDEN, "Dosya yalnız Minus'un çalıştığı bilgisayardan kendi programında açılır."));
+    }
+    let raw = body["path"].as_str().unwrap_or_default().to_string();
+    let opened = tokio::task::spawn_blocking(move || {
+        let file = locate(&state.paths.root, None, &raw)?;
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.contains(':') || !opens_outside(&ext_of(&file)) {
+            return Err(refuse(StatusCode::FORBIDDEN, "Bu tür kendi programında açılmaz; klasöründe gösterebilirim."));
+        }
+        let shown = tools_fs::shown(&file);
+        launch(&shown).map_err(|e| {
+            let why = if e.contains("kod: 31") { "Bu tür için Windows'ta seçili bir program yok.".to_string() } else { format!("Açılamadı: {e}") };
+            (StatusCode::INTERNAL_SERVER_ERROR, why)
+        })
+    })
+    .await;
+    match opened {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(refusal)) => fail(refusal),
+        Err(e) => fail((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+#[cfg(not(test))]
+fn launch(path: &str) -> Result<(), String> {
+    super::agent_tools_exec::open_url_without_shell(path)
+}
+/// Sınamada program açılmaz; açılacak dosya yazılır.
+#[cfg(test)]
+pub(super) static LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(test)]
+fn launch(path: &str) -> Result<(), String> {
+    LAUNCHED.lock().unwrap().push(path.to_string());
+    Ok(())
 }
 
 type Refusal = (StatusCode, String);
