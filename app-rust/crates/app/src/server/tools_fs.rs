@@ -28,7 +28,6 @@ pub(crate) fn is_forbidden_path_form(path: &Path) -> bool {
 }
 
 pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
-    use std::path::Component;
     if is_forbidden_path_form(path) {
         return true;
     }
