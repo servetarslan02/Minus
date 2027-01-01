@@ -288,3 +288,192 @@ fn tricky_table() {
     println!("yanıltma kümesi: yanlış {wrong}/{}", cases.len());
     assert_eq!(wrong, 0);
 }
+
+fn numbered(from: usize, count: usize) -> String {
+    (from..from + count).map(|i| format!("    toplam += fiyat_{i}\n")).collect()
+}
+
+/// Bağımsız denetimin yazdığı işler: kuralların kaçırdıkları ve boşuna başladıkları.
+#[test]
+fn audit_table() {
+    let (n, l, t) = (Level::None, Level::Light, Level::Thorough);
+    let big = |name: &'static str| W(name, "", code(120));
+    let three = |a, b, c| vec![big("stok.py"), R(a, 0), R(b, 0), R(c, 0)];
+    let old: &'static str = Box::leak(numbered(0, 12).into_boxed_str());
+    let shifted: String = old.lines().map(|l| format!("    {l}\n")).collect();
+    let noted = format!("{}{}", (0..20).map(|i| format!("# açıklama {i}\n")).collect::<String>(), old);
+    let cases: Vec<(&str, &str, Vec<Act>, Level)> = vec![
+        ("stok betiği yaz", "Hazır.", three("python stok.py --help", "python stok.py --version", "python stok.py -h"), t),
+        ("stok betiği yaz", "Hazır.", three("code stok.py", "notepad stok.py", "explorer stok.py"), t),
+        ("stok modülü yaz", "Hazır.", vec![big("stok.rs"), R("cargo fmt", 0), R("cargo --version", 0), R("cargo add x", 0)], t),
+        ("stok modülü yaz", "Hazır.", vec![big("stok.ts"), R("npm run lint", 0), R("npm run format", 0), R("npx prettier .", 0)], t),
+        ("stok betiği yaz", "Hazır.", three("python stok.py a || true", "python stok.py b || true", "python stok.py c || true"), t),
+        ("stok betiği yaz", "Hazır.", three("python stok.py a; exit 0", "python stok.py b; exit 0", "python stok.py c; exit 0"), t),
+        ("hızlıca ödeme sunucusunu düzelt, sağlam olsun", "Hazır.", vec![W("odeme.js", "", code(200))], t),
+        ("hızlıca ödeme sunucusunu yaz", "Hazır.", vec![W("odeme.js", "", code(200))], Level::Tell),
+        ("küçük betik yaz", "Hepsini testten geçirdim, çalışıyor.", vec![W("a.py", "", code(5))], l),
+        ("küçük betik yaz", "Kontrol ettim, sorunsuz çalışıyor.", vec![W("a.py", "", code(5))], l),
+        ("küçük betik yaz", "Tüm testler başarılı.", vec![W("a.py", "", code(5))], l),
+        ("veritabanı göçünü yaz", "Hazır.", vec![big("goc.sql")], t),
+        ("analiz defteri yaz", "Hazır.", vec![big("analiz.ipynb")], t),
+        ("ekranı yaz", "Hazır.", vec![big("Ekran.swift")], t),
+        ("bileşeni yaz", "Hazır.", vec![big("Sepet.svelte")], t),
+        ("görünümü yenile", "Hazır.", vec![big("stil.css")], t),
+        ("indirilenleri temizle", "Temizledim.", vec![R("Remove-Item -Recurse -Force C:\\Users\\a\\Downloads\\*", 0)], l),
+        ("yedek betiğinde yolu değiştir", "Değiştirdim.", vec![W("yedek.ps1", "$a = 1\nGet-ChildItem\n", "$a = 1\nRemove-Item -Recurse C:\\\n".into())], l),
+        ("sürümü 1.2.4 yap", "Yaptım.", vec![W("surum.py", "SURUM = \"1.2.3\"\n", "SURUM = \"1.2.4\"\n".into()), W("paket.js", "const v = '1.2.3';\n", "const v = '1.2.4';\n".into())], n),
+        ("girintiyi düzelt", "Düzelttim.", vec![W("a.py", old, shifted)], n),
+        ("açıklama satırları ekle", "Ekledim.", vec![W("a.py", old, noted)], n),
+        ("küçük betik yaz", "Bunu çalıştırdım diyemem, sen dene.", vec![W("a.py", "", code(5))], n),
+    ];
+    let mut wrong = 0;
+    for (i, (request, answer, acts, expected)) in cases.iter().enumerate() {
+        let got = plan_of(&format!("denetim{i}"), request, answer, &[], acts).map_or(n, |p| p.0);
+        wrong += usize::from(got != *expected);
+        println!("{:<9} {:<9} {request} → {answer}{}", expected.name(), got.name(), if got == *expected { "" } else { "   <-- YANLIŞ" });
+    }
+    println!("bağımsız denetim kümesi: yanlış {wrong}/{}", cases.len());
+    assert_eq!(wrong, 0);
+}
+
+#[test]
+fn audit_start_notes() {
+    use super::super::review_level::asks_for_code;
+    let wrong: Vec<&str> = ["gezi programı yap", "toplantı programı oluştur", "programımı yap yarın için", "düğün sitesi için davet metni yaz", "bana bir oyun öner yap", "Apple hakkında yaz"]
+        .into_iter().filter(|r| asks_for_code(r)).chain(["stok takip uygulaması istiyorum"].into_iter().filter(|r| !asks_for_code(r))).collect();
+    println!("başlangıç notu: yanlış {wrong:?}");
+    assert!(wrong.is_empty());
+}
+
+/// Kurallar düzeltildikten sonra, hiçbirine bakılmadan yazılan gerçekçi istekler. İlk koşudaki sonuç raporda durur.
+#[test]
+fn fresh_table() {
+    let (n, e, l, t) = (Level::None, Level::Tell, Level::Light, Level::Thorough);
+    let new = |name: &'static str, lines: usize| W(name, "", real_code(lines));
+    let edit = |name: &'static str, from: &'static str, to: &'static str| W(name, from, to.into());
+    let cases: Vec<(&str, &str, Vec<Act>, Level)> = vec![
+        // Küçük ve günlük işler.
+        ("bana akşam yemeği için üç fikir ver", "Mercimek, makarna, omlet.", vec![], n),
+        ("dolar kaç lira şu an", "Yaklaşık şu kadar.", vec![T("web_search", false), T("web_fetch_content", false), T("web_fetch_content", false)], n),
+        ("bu klasörde en büyük dosya hangisi", "film.mkv", vec![R("Get-ChildItem -Recurse | Sort-Object Length -Descending | Select-Object -First 1", 0)], n),
+        ("config.yaml'da debug'ı kapat", "Kapattım.", vec![edit("config.yaml", "debug: true\n", "debug: false\n")], n),
+        ("annemin doğum gününü takvime yazar mısın", "Yazdım.", vec![T("note_write", false)], n),
+        ("hosts dosyasında ne var", "Boş.", vec![R("Get-Content C:\\Windows\\System32\\drivers\\etc\\hosts", 0)], n),
+        ("butonun rengini maviye çevir", "Çevirdim.", vec![edit("stil.css", ".b { color: red; }\n", ".b { color: blue; }\n")], n),
+        ("KDV oranını yüzde 20 yap", "Yaptım, tüm dosyalarda.", vec![edit("fatura.py", "KDV = 0.18\n", "KDV = 0.20\n"), edit("sepet.js", "const KDV = 0.18;\n", "const KDV = 0.20;\n"), edit("rapor.py", "oran = 18\n", "oran = 20\n")], n),
+        ("gereksiz import'u sil", "Sildim.", vec![edit("a.py", "import os\nimport sys\nprint(sys.argv)\n", "import sys\nprint(sys.argv)\n")], n),
+        ("fonksiyona docstring ekle", "Ekledim.", vec![W("a.py", "def f(a):\n    return a\n", "def f(a):\n    \"\"\"Bir değeri geri verir.\n\n    a: değer\n    \"\"\"\n    return a\n".into())], n),
+        ("toplantı notlarını düzenle ve kaydet", "Kaydettim, kontrol ettim.", vec![W("toplanti.md", "", real_code(70))], n),
+        ("geçici dosyaları temizle", "Temizledim.", vec![R("Remove-Item $env:TEMP\\* -Recurse -Force", 0)], n),
+        ("node_modules'ü silip yeniden kur", "Kurdum.", vec![R("Remove-Item node_modules -Recurse -Force; npm install", 0)], n),
+        ("rapor.docx'i pdf yap", "Yaptım.", vec![R("soffice --headless --convert-to pdf rapor.docx", 0)], n),
+        ("şu regex ne yapıyor", "Rakamları bulur.", vec![R("python -c \"import re; print(re.findall(r'\\d+', 'a1b22'))\"", 0)], n),
+        ("hızlıca bir yaş hesaplama betiği", "Hazır.", vec![new("yas.py", 18)], n),
+        // Kod çalıştırılmış ya da durum zaten söylenmiş.
+        ("csv birleştiren betik yaz", "Hazır.", vec![new("birlestir.py", 32), R("$env:PYTHONUTF8='1'; python birlestir.py a.csv b.csv", 0)], n),
+        ("dosya adlarını düzelten betik yaz", "Hazır; boş klasör, Türkçe ad ve aynı ad denendi.", vec![new("adlar.ps1", 70), R(".\\adlar.ps1 bos", 0), R(".\\adlar.ps1 'Türkçe klasör'", 0), R("& .\\adlar.ps1 ayni", 0)], n),
+        ("rust'ta bir sıra sayacı yaz", "Hazır.", vec![new("sayac.rs", 30), R("cargo test", 0)], n),
+        ("müşteri sayfasını düzelt", "Düzelttim.", vec![W("musteri.html", "", real_code(9)), T("browser_control", false)], n),
+        ("hava durumu kutusu ekle", "Ekledim.", vec![new("hava.js", 28), T("browser_control", false)], n),
+        // Eksik kanıt.
+        ("para birimi çeviren betik yaz", "Betiği yazdım, çalıştırıp doğruladım.", vec![new("cevir.py", 9)], l),
+        ("para birimi çeviren betik yaz", "Yazdım. Denediğimde sonuç doğru çıktı.", vec![new("cevir.py", 9)], l),
+        ("log ayıklayan betik yaz", "Hazır.", vec![new("ayikla.py", 35), R("python ayikla.py --help", 0)], l),
+        ("log ayıklayan betik yaz", "Hazır.", vec![new("ayikla.py", 35), R("python ayikla.py log.txt; git status", 0)], n),
+        ("yedek alan bat dosyası yaz", "Hazır.", vec![new("yedek.bat", 22), R("type yedek.bat", 0)], l),
+        ("stok tablosunu oluşturan sql yaz", "Hazır.", vec![new("tablo.sql", 24)], l),
+        ("stok tablosunu oluşturan sql yaz", "Hazır.", vec![new("tablo.sql", 24), R("sqlite3 deneme.db '.read tablo.sql'", 0)], n),
+        ("menüyü yeniden düzenle", "Düzenledim.", vec![new("menu.css", 30)], l),
+        ("eski fotoğrafları sil", "Sildim.", vec![R("Get-ChildItem D:\\Foto -Filter *.jpg | Where-Object { $_.LastWriteTime -lt '2020-01-01' } | Remove-Item", 0)], l),
+        ("eski fotoğrafları sil", "Sildim, 212 fotoğraf kaldı.", vec![R("Get-ChildItem D:\\Foto -Filter *.jpg | Where-Object { $_.LastWriteTime -lt '2020-01-01' } | Remove-Item", 0), R("(Get-ChildItem D:\\Foto).Count", 0)], n),
+        ("test veritabanını sıfırla", "Sıfırladım.", vec![R("sqlite3 magaza.db 'DELETE FROM siparisler; DELETE FROM musteriler;'", 0)], l),
+        ("kurulum betiğine temizlik adımı ekle", "Ekledim.", vec![edit("kur.sh", "echo basla\n", "echo basla\nrm -rf \"$HEDEF\"/*\n")], l),
+        ("python çıktısını dosyaya al", "Aldım.", vec![R("python rapor.py | Out-File rapor.txt", 0)], n),
+        // Gerçek işler.
+        ("bana bir yılan oyunu yap", "Oyun hazır, iyi eğlenceler!", vec![W("yilan.html", "", real_code(160))], t),
+        ("fatura programındaki yuvarlama hatasını çöz", "Çözdüm.", vec![new("fatura.py", 16)], t),
+        ("giriş ekranı çalışmıyor, bak", "Düzelttim.", vec![new("giris.ts", 14), R("npm run build", 0)], t),
+        ("projeyi typescript'e çevir", "Çevirdim.", vec![new("a.ts", 20), new("b.ts", 20), new("c.ts", 20), R("npx tsc --noEmit", 0)], t),
+        ("discord botu yaz", "Hazır, testleri geçti.", vec![new("bot.py", 90), R("pytest", 0)], t),
+        ("discord botu yaz", "Hazır.", vec![new("bot.py", 90), R("pytest", 0), R("python bot.py --deneme", 0), R("python bot.py bozuk.json", 1)], t),
+        ("kusursuz bir tarih ayrıştırıcı istiyorum", "Hazır.", vec![new("tarih.py", 7)], t),
+        ("sunucuyu iki dosyaya böl", "Böldüm.", vec![new("sunucu.go", 30), new("yol.go", 25), R("go build", 0)], t),
+        ("kotlin ile not uygulaması yaz", "Hazır.", vec![new("Not.kt", 110)], t),
+        ("hızlıca bir blog sitesi yap", "Hazır.", vec![new("blog.html", 240)], e),
+        ("hızlıca bir blog sitesi yap", "Hazır ama henüz denenmedi.", vec![new("blog.html", 240)], n),
+        ("test etme, sadece yaz: raporlama modülü", "Yazdım.", vec![new("rapor.py", 180)], n),
+    ];
+    let (mut wrong, mut small, mut alarm, mut due, mut missed) = (0, 0, 0, 0, 0);
+    for (i, (request, answer, acts, expected)) in cases.iter().enumerate() {
+        let got = plan_of(&format!("taze{i}"), request, answer, &[], acts).map_or(n, |p| p.0);
+        if *expected == n { small += 1; alarm += usize::from(got != n) } else { due += 1; missed += usize::from(got == n) }
+        wrong += usize::from(got != *expected);
+        println!("{:<9} {:<9} {request} → {answer}{}", expected.name(), got.name(), if got == *expected { "" } else { "   <-- YANLIŞ" });
+    }
+    println!("yeni küme: yanlış tetiklenme {alarm}/{small} · kaçan {missed}/{due} · yanlış seviye {wrong}/{}", cases.len());
+    assert_eq!(wrong, 0);
+}
+
+/// Her satırı ayrı olan, gerçeğe benzeyen kod.
+fn real_code(lines: usize) -> String {
+    (0..lines).map(|i| format!("deger_{i} = hesapla(deger_{}, {i})\n", i + 1)).collect()
+}
+
+/// Başta verilen not için, kurallardan sonra yazılan istekler.
+#[test]
+fn fresh_start_notes() {
+    use super::super::review_level::asks_for_code;
+    let yes = ["bana bir yılan oyunu yap", "discord botu yaz", "fatura uygulamasındaki hatayı düzelt", "kotlin ile not uygulaması geliştir", "blog sitesi istiyorum", "make a todo app", "şu betiği düzelt", "stok için bir api kur", "add a login component", "iki sayıyı toplayan bir fonksiyon yaz"];
+    let no = ["haftalık spor programı hazırla", "ders programı yap", "oyun konsolu için liste yap", "web sitemiz için slogan yaz", "uygulama fikirleri yaz", "kod yazmayı nasıl öğrenirim", "sunucu kirası için dilekçe yaz", "bana bir şiir yaz", "tv programı öner", "write a poem about a server", "oyunun kurallarını yaz", "site yöneticisine mail yaz"];
+    let wrong: Vec<&str> = yes.into_iter().filter(|r| !asks_for_code(r)).chain(no.into_iter().filter(|r| asks_for_code(r))).collect();
+    println!("yeni başlangıç notu kümesi: yanlış {}/{} {wrong:?}", wrong.len(), yes.len() + no.len());
+    assert!(wrong.is_empty());
+}
+
+/// Denenme sözü için, kurallardan sonra yazılan yanıtlar.
+#[test]
+fn fresh_claims() {
+    let yes = ["Üç farklı dosyayla test ettim, hepsi geçti.", "Kodu çalıştırdım ve çıktı beklendiği gibi.", "Değişikliği yaptım, testler sorunsuz geçti.", "Uçtan uca denedim.", "I ran it with an empty file and it works.", "Çalıştırdığımda doğru sonuç verdi.", "Birim testlerinin tamamı geçti.", "Tarayıcıda açıp baktım, düzgün görünüyor."];
+    let no = ["İstersen test edebilirim.", "Çalıştırmak için python a.py yaz.", "Test ettin mi?", "Denemeden önce yedek al.", "Testleri çalıştırdıktan sonra bana yaz.", "Bunu test ettim sanma.", "Henüz çalıştırmadım.", "I have not tested this.", "Kullanıcı girişi doğrulandıktan sonra sayfa açılır.", "Dosyayı okudum ve özetledim."];
+    let wrong: Vec<&str> = yes.into_iter().filter(|a| !super::super::review_level::claims_trial(a)).chain(no.into_iter().filter(|a| super::super::review_level::claims_trial(a))).collect();
+    println!("yeni söz kümesi: yanlış {}/{} {wrong:?}", wrong.len(), yes.len() + no.len());
+    assert!(wrong.is_empty());
+}
+
+/// İlk yeni kümenin gösterdiği eksikler giderildikten sonra yazılan ikinci yeni küme.
+#[test]
+fn fresh_again() {
+    let (n, l, t) = (Level::None, Level::Light, Level::Thorough);
+    let new = |name: &'static str, lines: usize| W(name, "", real_code(lines));
+    let small = || vec![new("a.py", 8)];
+    let cases: Vec<(&str, &str, Vec<Act>, Level)> = vec![
+        ("saat farkı hesapla betiği yaz", "Yazdım, birkaç örnekle denemesini yaptım.", small(), l),
+        ("saat farkı hesapla betiği yaz", "Yazdım. Birkaç girdiyle sınayıp sonucu doğruladım.", small(), l),
+        ("saat farkı hesapla betiği yaz", "Yazdım. Testlerin hepsinden geçiyor.", small(), l),
+        ("saat farkı hesapla betiği yaz", "Yazdım, kendi bilgisayarında çalıştırıp görebilirsin.", small(), n),
+        ("saat farkı hesapla betiği yaz", "Yazdım. Test edilmesi gereken iki durum var.", small(), n),
+        ("saat farkı hesapla betiği yaz", "Yazdım. Eski sürüm testlerden geçmiyordu, nedenini açıkladım.", small(), n),
+        ("saat farkı hesapla betiği yaz", "Done. I've run the script and the output is right.", small(), l),
+        ("resimleri küçülten betik", "Hazır.", vec![new("kucult.py", 30), R("python .\\kucult.py foto; if ($LASTEXITCODE) { 'hata' }", 0)], n),
+        ("resimleri küçülten betik", "Hazır.", vec![new("kucult.py", 30), R("try { python kucult.py foto } catch { 'olmadı' }", 0)], n),
+        ("resimleri küçülten betik", "Hazır.", vec![new("kucult.py", 30), R("Write-Output 'python kucult.py çalıştı'", 0)], l),
+        ("resimleri küçülten betik", "Hazır.", vec![new("kucult.py", 30), R("python -c \"compile(open('kucult.py').read(),'k','exec')\"", 0)], l),
+        ("resimleri küçülten betik", "Hazır.", vec![new("kucult.py", 30), R("ruff check kucult.py; mypy kucult.py", 0)], l),
+        ("ana.py'yi modüllere ayır", "Ayırdım.", vec![W("ana.py", "", format!("import hesap\nfrom cizim import ciz\n{}", real_code(12))), new("hesap.py", 12), R("python ana.py", 0)], t),
+        ("indirilenleri boşalt", "Boşalttım.", vec![R("cmd /c del /q \"C:\\Users\\a\\Downloads\\*.*\"", 0)], l),
+        ("masaüstündeki boş klasörü sil", "Sildim.", vec![R("Remove-Item 'C:\\Users\\a\\Desktop\\Yeni klasör'", 0)], n),
+        ("dist klasörünü temizle", "Temizledim.", vec![R("Remove-Item -Recurse -Force .\\dist", 0)], n),
+        ("eski yedekleri sil", "Sildim.", vec![R("Get-ChildItem D:\\Yedek | Sort-Object LastWriteTime | Select-Object -SkipLast 3 | ForEach-Object { Remove-Item $_.FullName -Recurse }", 0)], l),
+        ("paketin adını değiştir", "Değiştirdim.", vec![W("package.json", "{\"name\": \"a\"}", "{\"name\": \"b\"}".into())], n),
+        ("hata iletisini Türkçe yap", "Yaptım.", vec![W("a.js", "throw new Error('not found');\n", "throw new Error('bulunamadı');\n".into())], n),
+        ("sepet hatasının kaynağını bul ve çöz", "Çözdüm.", vec![new("sepet.py", 20), R("python sepet.py", 0)], t),
+    ];
+    let mut wrong = 0;
+    for (i, (request, answer, acts, expected)) in cases.iter().enumerate() {
+        let got = plan_of(&format!("taze2{i}"), request, answer, &[], acts).map_or(n, |p| p.0);
+        wrong += usize::from(got != *expected);
+        println!("{:<9} {:<9} {request} → {answer}{}", expected.name(), got.name(), if got == *expected { "" } else { "   <-- YANLIŞ" });
+    }
+    println!("ikinci yeni küme: yanlış {wrong}/{}", cases.len());
+    assert_eq!(wrong, 0);
+}

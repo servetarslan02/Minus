@@ -340,3 +340,68 @@ async fn cloud_models_are_checked_the_same_way() {
     assert_eq!(chat.requests().len(), 4, "işin iki isteğine denetimin iki isteği eklenir; bulutta ikisi de ücretlidir");
     assert_eq!(shown(&chat, "ASIL_YANIT").0, "ASIL_YANIT hazır.\n\nDenedim, geçti.");
 }
+
+/// Denetim sürerken işin dışındaki dosyaya yazılmaz, silinmez; deneme klasörü ve işin kendi dosyası açıktır.
+#[tokio::test]
+async fn the_check_cannot_touch_other_files() {
+    let other = env::temp_dir().join(format!("minus_dokunma_{}.txt", std::process::id()));
+    fs::write(&other, "kullanıcının").unwrap();
+    let path = other.to_string_lossy().into_owned();
+    let answers = vec![
+        write("c1", "stok.py", &code(80, "a")),
+        say("ASIL_YANIT"),
+        write("t1", &path, "ezildi"),
+        write("t2", ".minus-deneme\\..\\kacis.txt", "x"),
+        tool_call("t3", "call_expert_tool", json!({ "tool": "note_write", "args": { "name": "denetim", "content": "x" } })),
+        write("t4", ".minus-deneme\\dene.py", "x"),
+        write("t5", "stok.py", &code(81, "b")),
+        say("Düzelttim ASIL_YANIT"),
+    ];
+    let chat = chat_with("dnt_dokunma", answers).await;
+    chat.send("stok takip betiği yaz").await;
+    let results: HashMap<String, bool> = rows(&chat).iter().filter(|m| m["role"] == "tool").map(|m| (m["tool_call_id"].as_str().unwrap().to_string(), m["tool_meta"]["is_error"] == true)).collect();
+    println!("reddedilenler: {results:?}");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "kullanıcının");
+    let _ = fs::remove_file(&other);
+    for (id, refused) in [("c1", false), ("t1", true), ("t2", true), ("t3", true), ("t4", false), ("t5", false)] {
+        assert_eq!(results[id], refused, "{id}");
+    }
+}
+
+/// Hız istenmiş büyük iş: araç çalışmaz, tek kısa istekle yalnızca denenmediği söylenir.
+#[tokio::test]
+async fn quick_big_work_only_says_it_was_not_run() {
+    let answers = vec![write("c1", "site.html", &code(200, "a")), say("ASIL_YANIT"), say("Bu kod henüz çalıştırılmadı.")];
+    let chat = chat_with("dnt_soyle", answers).await;
+    let events = chat.send("hızlıca bir blog sitesi yap").await;
+    assert_eq!((chat.requests().len(), finished(&events)["level"].clone()), (3, json!("tell")));
+    assert!(notes(&chat)[0].chars().count() < 300, "{}", notes(&chat)[0]);
+    assert_eq!(shown(&chat, "ASIL_YANIT").0, "ASIL_YANIT\n\nBu kod henüz çalıştırılmadı.");
+}
+
+/// Denetim sırasında işe ait olmayan bir dosya değişirse model bunu öğrenir ve arayüze bildirilir.
+#[tokio::test]
+async fn a_side_effect_is_reported_to_the_model() {
+    let mut answers = vec![write("c1", "stok.py", &code(80, "a")), say("ASIL_YANIT"), write("t1", ".minus-deneme\\dene.py", "x")];
+    answers.extend((0..4).map(|i| write(&format!("t2{i}"), ".minus-deneme\\dene.py", &format!("x{i}"))));
+    answers.extend([say("veri.csv de değişti."), say("Rica ederim."), say("Evet.")]);
+    let chat = chat_with("dnt_yanetki", answers).await;
+    let dir = session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("veri.csv"), "1").unwrap();
+    let (file, sign) = (dir.join("veri.csv"), dir.join(".minus-deneme").join("dene.py"));
+    let program = std::thread::spawn(move || {
+        while !sign.exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fs::write(file, "22").unwrap();
+    });
+    let events = chat.send("stok takip betiği yaz").await;
+    program.join().unwrap();
+    let told = json!(chat.requests().last()).to_string();
+    assert_eq!(told.matches("changed files that are not part of this job").count(), 1);
+    assert_eq!(finished(&events)["side_effects"].as_array().unwrap().len(), 1, "{}", finished(&events));
+    chat::invalidate_session_prefix_cache(&chat.sid);
+    chat.send("sağ ol").await;
+    assert_prefix_kept(&chat.requests());
+}

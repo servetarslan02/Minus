@@ -4,6 +4,9 @@ pub(super) mod compaction;
 pub(super) mod context_prep;
 mod open_files;
 pub(super) mod prefix_pin;
+mod code_read;
+mod command_read;
+mod review_guard;
 mod review_level;
 pub(super) mod self_review;
 mod stream_round;
@@ -542,6 +545,8 @@ pub(super) async fn api_send_message(
         let review_on = self_review::enabled(&state_bg.paths.data_dir);
         let mut turn_log = self_review::TurnLog::default();
         let mut review: Option<self_review::Review> = None;
+        let mut review_changed: Vec<String> = Vec::new();
+        let mut guard: Option<(review_guard::Guard, Option<review_guard::Watch>)> = None;
         let mut work_noted = self_review::start_note(&state_bg.paths.data_dir, &content_bg).is_some();
         // Araç çalışmış bir turda yalnızca son bölümün metni ayrıca kaydedilir; ondan önce yazılıp kullanıcının gördüğü
         // metinler araç geçmişiyle birlikte saklanır.
@@ -798,7 +803,7 @@ pub(super) async fn api_send_message(
                 break;
             }
             let round_text = outcome.round_text;
-            let calls_to_run = outcome.calls_to_run;
+            let mut calls_to_run = outcome.calls_to_run;
             total_tool_calls = total_tool_calls.saturating_add(calls_to_run.len() as u32);
             if calls_to_run.is_empty() {
                 let pending_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
@@ -867,12 +872,18 @@ pub(super) async fn api_send_message(
                         let open = plan.iter().filter(|t| t["durum"] != "bitti").filter_map(|t| t["aciklama"].as_str().map(String::from)).collect::<Vec<_>>();
                         let trials = self_review::trial_dir(&st, &sid);
                         let check = log.plan(&request, &answer, &open, &failed_checks, &trials);
+                        let guard = check.is_some().then(|| {
+                            let folder = session_workspace(&st, Some(&sid));
+                            // Kendi çalışma klasörü olmayan sohbet Minus'un klasöründedir; orada sürekli yazılır, izlenmez.
+                            let watch = (folder != st.paths.root).then(|| review_guard::Watch::start(&folder, &log.own_files(&folder)));
+                            (review_guard::Guard::new(trials.clone(), folder), watch)
+                        });
                         let trials = (!trials.exists()).then_some(trials);
-                        (log, check, trials)
+                        (log, check, trials, guard)
                     })
                     .await;
-                    let (log, check, trials) = planned.unwrap_or_default();
-                    turn_log = log;
+                    let (log, check, trials, new_guard) = planned.unwrap_or_default();
+                    (turn_log, guard) = (log, new_guard);
                     if let Some((level, note)) = check {
                         review = Some(self_review::Review {
                             level,
@@ -918,6 +929,24 @@ pub(super) async fn api_send_message(
                 .map(|(cid, name, args, _)| (cid.clone(), name.clone(), args.clone()))
                 .collect();
             let prev_hist_len = db_tool_history.len();
+            // Denetim, kullanıcının öteki dosyalarına ve hesaplarına dokunamaz.
+            if let Some((g, watch)) = guard.take() {
+                let (log, st, sid, mut calls) = (std::mem::take(&mut turn_log), state_bg.clone(), sid_bg.clone(), calls_to_run.clone());
+                let checked = tokio::task::spawn_blocking(move || {
+                    for (_, tool, args, refused) in calls.iter_mut().filter(|c| c.3.is_none()) {
+                        *refused = g.check(tool, args, self_review::write_target(&st, &sid, tool, args), &log).err();
+                    }
+                    (g, log, calls)
+                })
+                .await;
+                if let Ok((g, log, calls)) = checked {
+                    (guard, turn_log, calls_to_run) = (Some((g, watch)), log, calls);
+                }
+            }
+            // Kalkan çökerse denetim kalkansız sürmez.
+            if review.is_some() && guard.is_none() {
+                calls_to_run.iter_mut().for_each(|c| c.3 = Some(format!("{} denetim kalkanı çalışmadı", self_review::REFUSED)));
+            }
             let before_tools = if review_on {
                 let (st, sid, calls) = (state_bg.clone(), sid_bg.clone(), round_call_snapshot.clone());
                 tokio::task::spawn_blocking(move || self_review::look_before(&st, &sid, &calls)).await.unwrap_or_default()
@@ -983,6 +1012,23 @@ pub(super) async fn api_send_message(
                     }
                 }
                 ProgressVerdict::Stop(reason) => forced_finish = Some(reason),
+            }
+            // Çalıştırılan program işe ait olmayan bir dosyayı değiştirdiyse model bunu kullanıcıya söyler.
+            if let Some((_, slot)) = guard.as_mut()
+                && let Some(mut watch) = slot.take()
+            {
+                let own = turn_log.own_files(&session_workspace(&state_bg, Some(&sid_bg)));
+                let (watch, changed) = tokio::task::spawn_blocking(move || { let changed = watch.changed(&own); (watch, changed) }).await.map_or((None, Vec::new()), |(w, c)| (Some(w), c));
+                *slot = watch;
+                if !changed.is_empty() {
+                    let note = self_review::side_effect_note(&changed);
+                    for list in [&mut messages, &mut db_tool_history] {
+                        if let Some(Value::String(c)) = list.iter_mut().rev().find(|m| m["role"] == "tool").and_then(|m| m.get_mut("content")) {
+                            c.push_str(&note);
+                        }
+                    }
+                    review_changed.extend(changed);
+                }
             }
             // İş, isteğin sözünden anlaşılmayan gerçek bir kod işine dönüştüyse deneme notu bir kez burada verilir.
             if review_on && !work_noted && review.is_none() && round_call_snapshot.iter().any(|(_, tool, _)| matches!(tool.as_str(), "write_file" | "edit_file")) {
@@ -1124,6 +1170,7 @@ pub(super) async fn api_send_message(
                 "phase": "finished",
                 "level": r.level.name(),
                 "untested_claim": turn_log.claim_is_empty(&final_round_text),
+                "side_effects": review_changed,
                 "new_files": turn_log.new_files_since(r.mark),
                 "completed": !had_stream_error && !final_round_text.trim().is_empty() && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled,
                 "tool_calls": tool_calls,
