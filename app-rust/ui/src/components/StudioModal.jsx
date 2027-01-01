@@ -160,7 +160,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
         {/* LEFT NAV SIDEBAR — Saf Antigravity Obsidian */}
         <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col select-none">
           <div className="h-[52px] px-4 flex items-center gap-2.5 border-b border-[var(--border-subtle)] shrink-0">
-            <MinusLogo size={24} className="rounded-[7px] shrink-0" />
+            <MinusLogo size={24} />
             <div className="min-w-0">
               <div className="text-[13.5px] font-semibold leading-snug truncate text-[var(--text-primary)]">
                 Ayarlar

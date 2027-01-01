@@ -1,52 +1,24 @@
-import React, { useEffect, useId, useState } from "react";
+import React, { useId } from "react";
 import { motion } from "framer-motion";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
-function useDocumentTheme() {
-  const [theme, setTheme] = useState(() =>
-    typeof document !== "undefined" &&
-    document.documentElement.getAttribute("data-theme") === "light"
-      ? "light"
-      : "dark"
-  );
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const sync = () => {
-      setTheme(
-        document.documentElement.getAttribute("data-theme") === "light"
-          ? "light"
-          : "dark"
-      );
-    };
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    return () => obs.disconnect();
-  }, []);
-  return theme;
-}
-
-export function MinusLogo({ size = 28, active = false, className = "" }) {
-  const theme = useDocumentTheme();
-  const src =
-    theme === "light"
-      ? "/assets/minus-logo-light.png?v=6"
-      : "/assets/minus-logo.png?v=6";
+/** Zeminsiz logo: harf temanın yazı rengini alır. Zeminli hâli assets/minus-logo.svg. */
+export function MinusLogo({ size = 28, className = "" }) {
   return (
-    <img
-      src={src}
-      alt="Minus"
-      draggable={false}
-      title="Minus"
+    <svg
+      viewBox="32 32 192 192"
+      width={size}
+      height={size}
+      role="img"
       aria-label="Minus"
-      style={{ width: size, height: size }}
-      className={`shrink-0 object-contain select-none block bg-transparent border-0 shadow-none ${
-        active ? "animate-pulse" : ""
-      } ${className}`}
-    />
+      className={`shrink-0 select-none block text-[var(--text-primary)] ${className}`}
+    >
+      <path
+        d="M40 36L116 83.5L116 124L76 99L76 124L40 124ZM40 164L76 164L76 197.5L40 220ZM216 36L140 83.5L140 124L180 99L180 124L216 124ZM216 164L180 164L180 197.5L216 220Z"
+        fill="currentColor"
+      />
+      <path d="M40 132H216V156H40Z" fill="#00df9e" />
+    </svg>
   );
 }
 

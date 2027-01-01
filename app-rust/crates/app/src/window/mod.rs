@@ -9,7 +9,16 @@ use tabs::{
     update_tab_url_in_snapshot, window_proxy_store, NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
 };
 
-const ICON_RGBA_48: &[u8] = include_bytes!("../minus-icon-48.rgba");
+/// EXE'ye gömülü logoyu (build.rs, kaynak 1) Windows'un istediği boyda okur; ekran ölçeği ne olursa olsun net kalır.
+fn exe_icon(
+    metric: windows::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX,
+) -> Option<tao::window::Icon> {
+    use tao::platform::windows::IconExtWindows;
+    // SAFETY: GetSystemMetrics yalnızca bir sayı döndürür, ön koşulu yoktur.
+    let px = unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(metric) };
+    let px = u32::try_from(px).ok().filter(|p| *p > 0)?;
+    tao::window::Icon::from_resource(1, Some(tao::dpi::PhysicalSize::new(px, px))).ok()
+}
 
 pub(crate) fn build_webview2_flags(enable_cdp: bool) -> String {
     let mut flags: Vec<&str> = Vec::with_capacity(14);
@@ -246,16 +255,18 @@ fn exit_if_loop_stalls() {
 }
 
 pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
+    use tao::platform::windows::WindowBuilderExtWindows;
+    use windows::Win32::UI::WindowsAndMessaging::{SM_CXICON, SM_CXSMICON};
+
     let event_loop = tao::event_loop::EventLoopBuilder::<WindowCmd>::with_user_event().build();
     if let Ok(mut g) = window_proxy_store().lock() {
         *g = Some(event_loop.create_proxy());
     }
 
-    let app_icon = tao::window::Icon::from_rgba(ICON_RGBA_48.to_vec(), 48, 48).ok();
-
     let window = tao::window::WindowBuilder::new()
         .with_title(crate::desktop::WINDOW_TITLE)
-        .with_window_icon(app_icon)
+        .with_window_icon(exe_icon(SM_CXSMICON))
+        .with_taskbar_icon(exe_icon(SM_CXICON))
         .with_inner_size(tao::dpi::LogicalSize::new(1240.0, 760.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 520.0))
         .with_maximized(true)

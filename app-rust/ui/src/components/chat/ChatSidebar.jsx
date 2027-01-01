@@ -411,7 +411,7 @@ export default function ChatSidebar({ ctx }) {
             title="Minus · Modeller & Stüdyo"
             className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-[var(--bg-hover)] transition cursor-pointer"
           >
-            <MinusLogo size={22} className="rounded-[7px]" />
+            <MinusLogo size={22} />
             <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
           </button>
 

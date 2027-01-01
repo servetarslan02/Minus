@@ -10,7 +10,7 @@ export default function ChatWelcome({ ctx }) {
     <div className="my-auto w-full max-w-[680px] mx-auto py-12 px-2 flex flex-col items-start text-left select-none">
       {/* Sade, yüksek kaliteli başlık */}
       <div className="flex items-center gap-3 mb-5">
-        <MinusLogo size={38} className="rounded-[11px] border border-[var(--border)]" />
+        <MinusLogo size={38} />
         <div className="flex flex-col">
           <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
             <span>{greeting}</span>
