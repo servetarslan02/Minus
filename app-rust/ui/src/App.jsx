@@ -419,6 +419,9 @@ export default function App() {
     };
   }, [dragOver]);
   const [studioOpen, setStudioOpen] = useState(false);
+  // Stüdyo ilk açılıştan sonra bellekte kalır; Esc ya da dışarı tıklama yazılmış notu ve ayarı silmez.
+  const [studioMounted, setStudioMounted] = useState(studioOpen);
+  if (studioOpen && !studioMounted) setStudioMounted(true);
   const [studioTab, setStudioTab] = useState("models");
 
   // Merkezi slot & canlı okuma/yazma metrikleri (tek polling döngüsü)
@@ -658,7 +661,7 @@ export default function App() {
   } = useAttachments({
 
     sessionId, activeSessionRef, setSessionId, setSessionCtxById, loadSessions, setQueuedItems,
-    setAttachUrl, attachedDocs, setAttachedDocs,
+    attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
     atOpen, atQuery, setAtFiles, setAtOpen, setAtIdx, setAtQuery,
     setInput, inputRef, compactingRef, modelLoadingRef,
     onEnqueuedDuringBusy: () => {
@@ -670,7 +673,7 @@ export default function App() {
 
   const { toggleMic } = useVoiceMic({
     listening, setListening,
-    streamingRef, inputTextRef, sendMessageRef,
+    streamingRef, inputTextRef, sendMessageRef, activeSessionRef, setInput,
     sendMessage, enqueuePrompt, toast,
   });
   const today = localDateStr();
@@ -1045,7 +1048,7 @@ export default function App() {
         }}
       >
       <Suspense fallback={null}>
-        {studioOpen && (
+        {studioMounted && (
           <StudioModal
             open={studioOpen}
             initialTab={studioTab}

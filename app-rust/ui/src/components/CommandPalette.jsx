@@ -96,7 +96,7 @@ export default function CommandPalette({
         icon: FolderArchive,
         run: async () => {
           try {
-            const r = await api("/api/maintenance/backup-all", { method: "POST", body: "{}" });
+            const r = await api("/api/maintenance/backup-all", { method: "POST", timeoutMs: 0, body: "{}" });
             toast?.(r.ok ? `Tam yedek alındı (${r.files_copied} dosya).` : r.error, r.ok ? "ok" : "err");
           } catch (e) {
             toast?.(e.message, "err");

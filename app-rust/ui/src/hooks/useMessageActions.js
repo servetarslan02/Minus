@@ -15,10 +15,16 @@ function parseValidDbPosition(val) {
   return null;
 }
 
+/** Mesajın gerçekten gönderilen parçaları; bu oturumda yazılmamış eski mesajda yalnız metin vardır. */
+function sentParts(msg) {
+  const { text, docs = [], image = "" } = msg?.sent || { text: String(msg?.content || "") };
+  return { text, attachments: { docs, image } };
+}
+
 export function useMessageActions({
   sessionId, activeSessionRef, messages, setMessages, setInput, setEditingIdx, setEditDraft,
   editDraft, streaming, streamingRef, inputRef, sendMessageRef, toast,
-  askConfirm, loadSessions, setSessionCtxById,
+  askConfirm, loadSessions, setSessionCtxById, setAttachUrl, setAttachedDocs,
 }) {
   const actionInFlightRef = useRef(false);
 
@@ -63,7 +69,7 @@ export function useMessageActions({
   const startEditMessage = (idx) => {
     if (streaming || streamingRef?.current || actionInFlightRef.current) return;
     setEditingIdx(idx);
-    setEditDraft(String(messages[idx]?.content || ""));
+    setEditDraft(sentParts(messages[idx]).text);
   };
 
   const cancelEditMessage = () => {
@@ -99,7 +105,12 @@ export function useMessageActions({
       setMessages(messages.slice(0, idx));
       setEditingIdx(null);
       setEditDraft("");
-      setInput(String(msg.content || ""));
+      const { text, attachments } = sentParts(msg);
+      setInput(text);
+      if (msg.sent) {
+        setAttachedDocs(attachments.docs);
+        setAttachUrl(attachments.image);
+      }
       inputRef.current?.focus();
       toast("Mesaj geri alındı ve kutuya taşındı.");
       loadSessions();
@@ -124,7 +135,7 @@ export function useMessageActions({
       const kept = messages.slice(0, idx);
       setEditingIdx(null);
       setEditDraft("");
-      await sendMessageRef.current(nextText, kept);
+      await sendMessageRef.current(nextText, kept, { attachments: sentParts(messages[idx]).attachments });
     } catch (e) {
       toast(e.message, "err");
     } finally {
@@ -145,8 +156,8 @@ export function useMessageActions({
       toast("Bu yanıt sıkıştırma öncesi bir tura ait olduğu için yeniden üretilemiyor.", "err");
       return;
     }
-    const promptText = String(messages[prevUserIdx].content || "");
-    if (!promptText) return;
+    const { text: promptText, attachments } = sentParts(messages[prevUserIdx]);
+    if (!promptText && !attachments.image && !attachments.docs.length) return;
     const reqSid = activeSessionRef ? activeSessionRef.current : sessionId;
     actionInFlightRef.current = true;
     try {
@@ -157,7 +168,7 @@ export function useMessageActions({
       const kept = messages.slice(0, prevUserIdx);
       setEditingIdx(null);
       setEditDraft("");
-      await sendMessageRef.current(promptText, kept);
+      await sendMessageRef.current(promptText, kept, { attachments });
     } catch (e) {
       toast(e.message, "err");
     } finally {

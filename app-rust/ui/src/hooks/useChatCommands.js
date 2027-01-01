@@ -21,7 +21,7 @@ export function useChatCommands({
     toast("Bağlam özetleniyor…", "info");
     const targetSid = sessionId;
     try {
-      const res = await api(`/api/sessions/${encodeURIComponent(targetSid)}/compact`, { method: "POST" });
+      const res = await api(`/api/sessions/${encodeURIComponent(targetSid)}/compact`, { method: "POST", timeoutMs: 0 });
       if (res?.ok && res.compacted) {
         const nextCtx = Number(res.new_context_len || 0);
         if (nextCtx > 0) {
@@ -79,7 +79,9 @@ export function useChatCommands({
         toast(`Geçersiz efor seviyesi: "${arg}". Geçerli değerler: ${order.join(", ")}`, "err");
         return true;
       }
-      const next = arg ? arg : order[(order.indexOf(effort) + 1) % order.length];
+      // Sunucunun en üst düzeyi xhigh'dır; "max" onu seçer. Sıradaki düzeye geçerken iki kez sayılmaz.
+      const levels = order.filter((level) => level !== "max");
+      const next = arg === "max" ? "xhigh" : arg || levels[(levels.indexOf(effort) + 1) % levels.length];
       setEffort(next);
       toast(`Düşünme eforu: ${next}`, "ok");
       return true;

@@ -1,3 +1,17 @@
+/** Türkçe duyarlı arama anahtarı: "IŞIK", "ışık" ve "İstanbul", "istanbul" eşleşir. */
+export function foldTr(text) {
+  return String(text ?? "").toLowerCase().replace(/\u0307/g, "").replace(/ı/g, "i");
+}
+
+/** `yeni-not.md` doluysa `yeni-not-2.md`, o da doluysa `yeni-not-3.md`… */
+export function freeName(wanted, taken) {
+  const used = new Set((taken || []).map(foldTr));
+  const [, stem, ext] = /^(.*?)(\.[^.]*)?$/.exec(wanted);
+  let name = wanted;
+  for (let n = 2; used.has(foldTr(name)); n++) name = `${stem}-${n}${ext || ""}`;
+  return name;
+}
+
 // Yardımcı: Asistan mesajına kronolojik blok ekle (sıra asla bozulmaz)
 export function appendBlock(blocks, type, chunk) {
   if (!chunk) return blocks;
@@ -187,6 +201,8 @@ export function summarizeToolArgs(args) {
   return s.slice(0, 72);
 }
 
+const PLACEHOLDER_CALL_ID = /^call_\d+_t?\d+$/;
+
 export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resultDelta, result, stdout, stderr, exitCode, isError, durationMs, cached, offloadedPath, done, partial }) {
   const next = [...(blocks || [])];
   const lowerName = String(name || "").toLowerCase();
@@ -199,10 +215,15 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
   if (id) {
     idx = next.findIndex((b) => b.type === "tool" && b.id && b.id === id);
   }
+  if (idx < 0 && id && name && !PLACEHOLDER_CALL_ID.test(id)) {
+    // Akış, gerçek kimlik gelene kadar `call_<tur>_<sıra>` yazar; çağrılar sırayla kesinleşir.
+    idx = next.findIndex((b) => b.type === "tool" && !b.done && b.name === name && PLACEHOLDER_CALL_ID.test(b.id));
+  }
   if (idx < 0 && name) {
     for (let i = next.length - 1; i >= 0; i--) {
       const b = next[i];
-      if (b.type === "tool" && !b.done && b.name === name) {
+      // Kimlikleri farklı iki çağrı, adları aynı olsa da ayrı karttır.
+      if (b.type === "tool" && !b.done && b.name === name && (!id || !b.id)) {
         idx = i;
         break;
       }

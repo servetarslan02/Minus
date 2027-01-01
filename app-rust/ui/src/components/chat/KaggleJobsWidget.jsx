@@ -83,6 +83,7 @@ export default function KaggleJobsWidget({ toast }) {
     try {
       const res = await api("/api/kaggle/resume", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({ kind }),
       });
       if (res?.ok) {

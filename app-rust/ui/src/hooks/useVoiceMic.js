@@ -3,7 +3,7 @@ import { api } from "../api.js";
 
 export function useVoiceMic({
   listening, setListening,
-  streamingRef, inputTextRef, sendMessageRef,
+  streamingRef, inputTextRef, sendMessageRef, activeSessionRef, setInput,
   sendMessage, enqueuePrompt, toast,
 }) {
   const mediaRecRef = useRef(null);
@@ -132,6 +132,7 @@ export function useVoiceMic({
     } catch {}
 
     const myGen = ++startGenRef.current;
+    const spokenIn = activeSessionRef?.current ?? null;
     discardOnStopRef.current = false;
     if (sttAbortRef.current) {
       try { sttAbortRef.current.abort(); } catch {}
@@ -180,6 +181,7 @@ export function useVoiceMic({
           sttAbortRef.current = ctrl;
           const r = await api("/api/audio/stt", {
             method: "POST",
+            timeoutMs: 0,
             signal: ctrl.signal,
             body: JSON.stringify({
               audio_base64: enc.base64,
@@ -195,13 +197,19 @@ export function useVoiceMic({
             if (txt) {
               const prevText = String(inputTextRef.current || "").trim();
               const finalText = prevText ? `${prevText} ${txt}` : txt;
+              if ((activeSessionRef?.current ?? null) !== spokenIn) {
+                // Konuşma başka sohbette başladı; açık olan sohbete kendiliğinden gönderilmez.
+                setInput?.(finalText);
+                toast("Sohbet değişti; konuşman metin kutusuna yazıldı.", "info");
+                return;
+              }
               toast(`Gönderiliyor (${r.engine || "stt"}): "${txt.slice(0, 60)}"`);
               if (streamingRef.current) {
                 enqueuePrompt(finalText);
               } else if (sendMessageRef?.current) {
-                sendMessageRef.current(finalText);
+                sendMessageRef.current(finalText, undefined, { fromComposer: true });
               } else {
-                sendMessage(finalText);
+                sendMessage(finalText, undefined, { fromComposer: true });
               }
             } else {
               toast("Konuşma algılanmadı.", "info");

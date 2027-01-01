@@ -28,6 +28,7 @@ export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels
     try {
       const r = await api("/api/models/configure", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({
           id: m.in_ini || m.id,
           path: m.path,

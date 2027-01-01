@@ -126,7 +126,7 @@ export default function SystemTab({
   const backupAll = async () => {
     setHistMsg("Tam yedek (zstd sıkıştırılmış) alınıyor…");
     try {
-      const r = await api("/api/maintenance/backup-all", { method: "POST", body: "{}" });
+      const r = await api("/api/maintenance/backup-all", { method: "POST", timeoutMs: 0, body: "{}" });
       setHistMsg(
         r.ok
           ? `Tam yedek alındı (${r.files_copied} dosya, zstd: ${Math.round((r.total_bytes || 0) / 1024)} KB, silinen eski: ${r.old_backups_removed ?? 0}): ${r.backup_dir}`
@@ -140,7 +140,7 @@ export default function SystemTab({
   const runAutoClean = async () => {
     setHistMsg("Oto bakım ve temizlik çalışıyor…");
     try {
-      const r = await api("/api/maintenance/auto-clean", { method: "POST", body: "{}" });
+      const r = await api("/api/maintenance/auto-clean", { method: "POST", timeoutMs: 0, body: "{}" });
       setHistMsg(
         r.ok
           ? `Bakım tamamlandı: geçici dosya=${r.temp_files_removed}, tarayıcı önbelleği=${r.cdp_cache_mb_freed} MB, günlük arşivi=${r.logs_archived}, veritabanı düzenlemesi=${r.wal_checkpointed}`

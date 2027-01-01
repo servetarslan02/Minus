@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { api } from "../api.js";
+import { freeName } from "../utils/chatHelpers.js";
 
 export function useStudioNotesSystem({ setBusy, toast }) {
   const noteReqRef = useRef(0);
@@ -8,6 +9,8 @@ export function useStudioNotesSystem({ setBusy, toast }) {
   const [notes, setNotes] = useState([]);
   const [noteName, setNoteName] = useState("");
   const [noteContent, setNoteContent] = useState("");
+  // Diskteki hâl; sekme kapanıp açılsa da kaydedilmemiş değişiklik buradan anlaşılır.
+  const [savedNote, setSavedNote] = useState({ name: "", content: "" });
   const [todosData, setTodosData] = useState({ todos: [], web_todos: [] });
   const [newTodoText, setNewTodoText] = useState("");
 
@@ -40,6 +43,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
       if (noteReqRef.current !== reqId) return;
       setNoteName(d.name);
       setNoteContent(d.content || "");
+      setSavedNote({ name: d.name, content: d.content || "" });
     } catch (e) {
       if (noteReqRef.current === reqId) toast(e.message, "err");
     }
@@ -53,6 +57,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
         method: "POST",
         body: JSON.stringify({ name: noteName, content: noteContent }),
       });
+      setSavedNote({ name: noteName, content: noteContent });
       toast(`'${noteName}' kaydedildi.`);
       await loadNotes();
     } catch (e) {
@@ -60,6 +65,13 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     } finally {
       setBusy("saveNote", false);
     }
+  };
+
+  const newNote = () => {
+    const name = freeName("yeni-not.md", notes.map((n) => (typeof n === "string" ? n : n.name || "")));
+    setNoteName(name);
+    setNoteContent("");
+    setSavedNote({ name, content: "" });
   };
 
   const deleteNote = async (name) => {
@@ -71,6 +83,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
       if (noteName === target) {
         setNoteName("");
         setNoteContent("");
+        setSavedNote({ name: "", content: "" });
       }
       toast(`'${target}' silindi.`);
       await loadNotes();
@@ -164,7 +177,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     setBusy("ps", true);
     setPsOut("Çalıştırılıyor…");
     try {
-      const r = await api("/api/shell", { method: "POST", body: JSON.stringify({ command: psCmd }) });
+      const r = await api("/api/shell", { method: "POST", timeoutMs: 0, body: JSON.stringify({ command: psCmd }) });
       setPsOut(
         `[exit ${r.returncode ?? "?"} · ${r.duration_ms ?? 0} ms]\n${r.stdout || ""}${
           r.stderr ? "\n" + r.stderr : ""
@@ -213,7 +226,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     todosData, newTodoText, setNewTodoText,
     psCmd, setPsCmd, psOut, setPsOut,
     logs, logName, logQ, setLogQ, logContent,
-    loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
+    savedNote, newNote, loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, runPs, runQuickAction,
   };
 }

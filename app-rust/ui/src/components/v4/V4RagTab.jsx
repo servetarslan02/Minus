@@ -178,6 +178,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
     try {
       const r = await api("/api/rag/sync-folder", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({ path: folderPath.trim() }),
         signal: ctrl.signal,
       });
@@ -248,6 +249,7 @@ export default function V4RagTab({ toast, refreshTick, onStatusChange }) {
     try {
       const r = await api("/api/rag/archive-sessions", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({ limit: 50 }),
         signal: ctrl.signal,
       });

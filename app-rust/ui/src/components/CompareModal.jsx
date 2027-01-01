@@ -105,6 +105,7 @@ export default function CompareModal({ open, onClose, activeModel, theme = "dark
     try {
       const res = await api("/api/chat/compare", {
         method: "POST",
+        timeoutMs: 0,
         signal: controller.signal,
         body: JSON.stringify({
           prompt: clean,

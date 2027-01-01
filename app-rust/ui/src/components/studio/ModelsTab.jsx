@@ -404,6 +404,7 @@ export default function ModelsTab({
     try {
       const res = await api("/api/dialog/pick", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({
           mode,
           title,
@@ -443,6 +444,7 @@ export default function ModelsTab({
     try {
       const res = await api("/api/models/configure", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({
           id: modelObj.id,
           strata_config_path: cfgObj.config_path,
@@ -508,6 +510,7 @@ export default function ModelsTab({
     try {
       const res = await api("/api/strata/scan", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({ path: target }),
       });
       if (!res?.ok) {
@@ -562,6 +565,7 @@ export default function ModelsTab({
       }
       const res = await api("/api/strata/adopt", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify(payload),
       });
       if (!res?.ok) {
