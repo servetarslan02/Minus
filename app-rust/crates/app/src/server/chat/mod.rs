@@ -46,11 +46,13 @@ fn default_reasoning_effort(state: &AppState, model: &str) -> String {
         Some(section) => section.get("reasoning-effort").cloned(),
         None => minus_agent::find_strata_config_for_model(model).and_then(|c| c["effort"].as_str().map(str::to_string)),
     };
-    shown
+    let common = || ini.get("*")?.get("reasoning-effort").cloned();
+    [shown, read_reasoning_effort_from_yaml(&state.paths.qwen_yaml, model), common()]
+        .into_iter()
+        .flatten()
         .map(|level| level.trim().to_ascii_lowercase())
         .map(|level| if level == "none" { "off".into() } else { level })
-        .filter(|level| matches!(level.as_str(), "off" | "low" | "medium" | "high" | "xhigh"))
-        .or_else(|| read_reasoning_effort_from_yaml(&state.paths.qwen_yaml, model))
+        .find(|level| matches!(level.as_str(), "off" | "low" | "medium" | "high" | "xhigh"))
         .unwrap_or_else(|| "high".to_string())
 }
 

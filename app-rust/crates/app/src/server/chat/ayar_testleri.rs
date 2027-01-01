@@ -100,3 +100,14 @@ async fn parallel_requests_share_the_llama_context() {
     server.abort();
     let _ = fs::remove_dir_all(dir);
 }
+
+/// Ekran, modelde düzey yoksa `[*]` bölümündekini gösterir (useStudioCore.js:96); düzeysiz tur da onu kullanmalı.
+#[tokio::test]
+async fn genel_duzey_modelde_duzey_yokken_kullanilir() {
+    let (port, requests, server) = engine(json!({ "data": [] })).await;
+    let (state, dir) = state_with("denetim_genel", port, "[*]\nreasoning-effort = low\n[yerel]\nmodel = a.gguf\n", YAML);
+    send(&state, json!({ "content": "selam" })).await;
+    assert_eq!(requests.lock().unwrap()[0]["reasoning_effort"], "low");
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}

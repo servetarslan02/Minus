@@ -21,8 +21,25 @@ const MANAGED: [(&str, &[&str]); 11] = [
     ("--spec-min-p", &["strata_spec_min_p", "spec_min_p"]),
 ];
 
-/// Motorun tanıdığı sohbet belleği biçimleri (`--kv`), Glimmer'ınkiler dahil.
-const KV_FORMATS: [&str; 11] = ["auto", "fp16", "bf16", "int8", "fp8", "k8v4", "q8_0", "q5_0", "q4_1", "q4_0", "nvfp4"];
+/// Motorun tahmin penceresi (`--spec`): 2'den azını ve 8'den çoğunu görünce açılmadan çıkar.
+const SPEC_RANGE: std::ops::RangeInclusive<u64> = 2..=8;
+/// Ekran kartı payını kişinin Minus'ta seçtiğini gösterir; eski sürümler her kayıtta 512'yi kendiliğinden sabitliyordu.
+const RESERVE_CHOSEN: &str = "minus_vram_reserve_chosen";
+
+pub(crate) fn is_glimmer(cfg: &Value) -> bool {
+    ["arch", "family"].iter().any(|key| cfg[*key].as_str().is_some_and(|v| v.to_ascii_lowercase().contains("glimmer")))
+}
+
+/// Motorun kabul ettiği sohbet belleği biçimleri (`--kv`). Glimmer motoru ayrıdır, tanımadığı biçimde açılmaz.
+pub(crate) fn kv_formats(cfg: &Value) -> &'static [&'static str] {
+    if is_glimmer(cfg) {
+        &["auto", "fp16", "q8_0", "q5_0", "q4_1", "q4_0", "nvfp4"]
+    } else if is_qwen4(cfg) {
+        &["int8", "fp8", "k8v4", "q4_0", "fp16"]
+    } else {
+        &["int8", "fp8", "k8v4", "q4_0", "fp16", "bf16"]
+    }
+}
 
 pub(crate) fn is_qwen4(cfg: &Value) -> bool {
     let exe = cfg["exe"].as_str().unwrap_or("").replace('\\', "/").to_ascii_lowercase();
@@ -77,11 +94,55 @@ fn set_pinned(obj: &mut Map<String, Value>, name: &str, values: Option<Vec<Value
     }
 }
 
+/// Ekran her kayıtta bütün değerleri yollar. Ekranda zaten görünen değer ayıklanır: yoksa kurulumun ve Strata'nın
+/// kendi seçtiği sayılar, kişi seçmiş gibi sabitlenir. Kalan seçenek sözcükleri küçük harfe çevrilir.
+pub(crate) fn changed_only(patch: &Value, shown: &Value) -> Value {
+    let Some(mut form) = patch.as_object().cloned() else { return patch.clone() };
+    // Aynı ayarın iki adı birden geldiyse Strata'ya özel olan geçerlidir (`parallel` llama.cpp alanıdır).
+    for key in patch.as_object().into_iter().flat_map(Map::keys) {
+        if let Some(plain) = key.strip_prefix("strata_") {
+            form.remove(if plain == "vram_reserve" { "vram_reserve_mib" } else { plain });
+        }
+    }
+    for (key, twin) in [("ctx-size", "max_context"), ("reasoning-effort", "effort")] {
+        if form.contains_key(key) {
+            form.remove(twin);
+        }
+    }
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), |s| s.trim().to_string());
+    form.retain(|key, value| {
+        let free_text = matches!(key.as_str(), "strata_aliases" | "aliases" | "strata_extra_args");
+        let name = match key.as_str() {
+            "ctx-size" => "max_context",
+            "reasoning-effort" => "effort",
+            "strata_vram_reserve" => "vram_reserve_mib",
+            "batchMtp" => "batch_mtp",
+            other => other.strip_prefix("strata_").unwrap_or(other),
+        };
+        let old = shown.get(name).filter(|v| !v.is_object()).or_else(|| shown["advanced"].get(name));
+        if !free_text && value.is_string() {
+            *value = json!(text(value).to_ascii_lowercase());
+        }
+        let Some(old) = old else { return true };
+        let (new, old) = (text(value), text(old));
+        let same_number = || matches!((new.parse::<f64>(), old.parse::<f64>()), (Ok(a), Ok(b)) if a == b);
+        new != old && !same_number()
+    });
+    Value::Object(form)
+}
+
 /// Minus'tan değişen ayar, profilde elle sabitlenmiş ya da Strata'nın ölçtüğü eski değere yenilmesin.
 pub(crate) fn release_old_pins(obj: &mut Map<String, Value>, before: &Value, patch: &Value) {
     let min_p = ["strata_spec_min_p", "spec_min_p"].iter().find_map(|key| patch.get(*key)?.as_str().map(str::trim));
-    if let Some(min_p) = min_p.filter(|p| !p.is_empty() && *p != spec_min_p(before)) {
+    if let Some(min_p) = min_p.filter(|p| !p.is_empty()) {
         set_pinned(obj, "--spec-min-p", Some(vec![json!(min_p)]));
+    }
+    if patch.get("strata_vram_reserve").or_else(|| patch.get("vram_reserve_mib")).is_some() {
+        obj.insert(RESERVE_CHOSEN.into(), json!(true));
+    }
+    // Strata, sabitlenmemiş 4096'yı 12 GB ve üstü kartta Otomatik'e çevirir.
+    if is_qwen4(before) && ["strata_prefill", "prefill"].iter().any(|key| patch.get(*key).is_some_and(|v| v == "4096" || v == 4096)) {
+        set_pinned(obj, "--prefill", Some(vec![json!("4096")]));
     }
     let (args, pins) = (groups(obj.get("args")), groups(obj.get("user_args")));
     for (name, keys) in MANAGED {
@@ -99,12 +160,21 @@ fn is_half_default(value: &str) -> bool {
 /// Kaydedilmiş ama başlatıcının okumadığı değerleri okuduğu yere de yazar. Eski sürümün profilleri de açılırken
 /// düzelsin diye her başlatmadan önce çalışır.
 pub(crate) fn align(obj: &mut Map<String, Value>) {
+    let cfg = Value::Object(obj.clone());
     for (key, field) in [("vision_tokens", "max_tokens"), ("vision_min_tokens", "min_tokens")] {
         if let Some(tokens) = obj.get(key).filter(|v| v.as_u64().is_some()).cloned()
             && let Some(vision) = obj.get_mut("vision").and_then(Value::as_object_mut)
+            // Resim okuyucunun bölümünde başka bir sayı varsa onu Strata sonradan yazmıştır. 300 kurulumun eski varsayılanıdır.
+            && (!vision.contains_key(field) || (field == "max_tokens" && vision[field] == 300)) && !vision.contains_key("image_token_budget")
         {
             vision.insert(field.into(), tokens);
         }
+    }
+    if is_qwen4(&cfg) && !cfg.get(RESERVE_CHOSEN).is_some_and(|v| v == true) && pinned_value(&cfg, "--vram-reserve-mib").as_deref() == Some("512") {
+        set_pinned(obj, "--vram-reserve-mib", None);
+    }
+    if !is_glimmer(&cfg) {
+        heal_spec(obj);
     }
     let args = groups(obj.get("args"));
     let pinned = |name: &str| groups(obj.get("user_args")).iter().any(|g| flag(g) == name);
@@ -119,6 +189,43 @@ pub(crate) fn align(obj: &mut Map<String, Value>) {
     if let Some(min_p) = min_p.filter(|p| !min_p_pinned && !measured && !is_half_default(p)) {
         set_pinned(obj, "--spec-min-p", Some(vec![json!(min_p)]));
     }
+}
+
+/// Motorun açılmadan çıkacağı `--spec` değerlerini kabul ettiği aralığa getirir.
+fn heal_spec(obj: &mut Map<String, Value>) {
+    let fit = |text: &str| text.parse::<u64>().ok().filter(|n| !SPEC_RANGE.contains(n)).map(|n| n.clamp(*SPEC_RANGE.start(), *SPEC_RANGE.end()));
+    for key in ["args", "args_written", "user_args"] {
+        for word in 1..obj.get(key).and_then(Value::as_array).map_or(0, Vec::len) {
+            if obj[key][word - 1] == "--spec" && let Some(n) = obj[key][word].as_str().and_then(fit) {
+                obj[key][word] = json!(n.to_string());
+            }
+        }
+    }
+    match obj.get("qwen4_mtp_spec").and_then(Value::as_u64) {
+        Some(0) => { obj.remove("qwen4_mtp_spec"); }
+        Some(n) if !SPEC_RANGE.contains(&n) => { obj.insert("qwen4_mtp_spec".into(), json!(n.clamp(*SPEC_RANGE.start(), *SPEC_RANGE.end()))); }
+        _ => {}
+    }
+}
+
+/// Resim başına parça sayısını resim okuyucunun baktığı yere yazar; `image_token_budget` varsa Strata önce ona bakar.
+pub(crate) fn set_image_tokens(obj: &mut Map<String, Value>, field: &str, tokens: u64) {
+    if let Some(vision) = obj.get_mut("vision").and_then(Value::as_object_mut) {
+        vision.insert(field.into(), json!(tokens));
+        if field == "max_tokens" && vision.contains_key("image_token_budget") {
+            vision.insert("image_token_budget".into(), json!(tokens));
+        }
+    }
+}
+
+/// Resim okuyucunun gerçekte kullanacağı sayı.
+pub(crate) fn image_tokens(cfg: &Value) -> u64 {
+    let section = &cfg["vision"];
+    section["image_token_budget"].as_u64()
+        // Motor kurulumun eski varsayılanı 300'ü 1024 sayar.
+        .or_else(|| section["max_tokens"].as_u64().filter(|n| *n != 300))
+        .or_else(|| cfg["vision_tokens"].as_u64())
+        .unwrap_or(1024)
 }
 
 /// Eşiğin motorda geçerli değeri: elle sabitlenen, ölçülen, profil anahtarı, bayrak.
@@ -144,27 +251,99 @@ pub(crate) fn drafting(cfg: &Value) -> String {
     }
 }
 
-/// Adım başına tahmin. Qwen4'te hızlı yazım açıkken motor 0'ı kabul etmez, 3 kullanır.
-pub(crate) fn spec(cfg: &Value) -> String {
-    let steps = pinned_value(cfg, "--spec")
-        .or_else(|| cfg["qwen4_mtp_spec"].as_u64().map(|n| n.to_string()))
+fn guessing_is_off(cfg: &Value) -> bool {
+    cfg["mtp"] == false && (is_qwen4(cfg) || cfg["drafting"] == "off")
+}
+
+/// Profilde yazan adım sayısı, tahmin kapalıyken de.
+fn stored_spec(cfg: &Value) -> String {
+    pinned_value(cfg, "--spec")
+        .or_else(|| cfg["qwen4_mtp_spec"].as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
         .or_else(|| groups(cfg.get("args")).iter().find(|g| flag(g) == "--spec").and_then(|g| g.get(1)?.as_str().map(str::to_string)))
-        .unwrap_or_else(|| "3".into());
-    if steps == "0" && is_qwen4(cfg) && cfg["mtp"] != false { "3".into() } else { steps }
+        .filter(|n| n != "0")
+        .unwrap_or_else(|| "3".into())
+}
+
+/// Adım başına tahmin. Motorun 0'ı yoktur; kapalı olan tahminin kendisidir ve ekranda 0 görünür.
+pub(crate) fn spec(cfg: &Value) -> String {
+    if guessing_is_off(cfg) { "0".into() } else { stored_spec(cfg) }
+}
+
+/// Tahmini yöneten üç ekran ayarı (yöntem, hızlı yazım, adım sayısı) aynı anahtarlara yazar. `patch` yalnızca değişenleri taşır.
+pub(crate) fn apply_guessing(obj: &mut Map<String, Value>, before: &Value, patch: &Value) {
+    let text = |keys: [&str; 2]| keys.iter().find_map(|k| patch.get(*k)).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).filter(|v| !v.is_empty() && v != "null");
+    let (drafting, mode, steps) = (text(["strata_drafting", "drafting"]), text(["strata_mtp_mode", "mtp_mode"]), text(["strata_spec", "spec"]));
+    let qwen4 = is_qwen4(before);
+    if let Some(steps) = steps.as_deref().and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0) {
+        // Motorun en küçük penceresi 2'dir; 1 yazan eski ekran da modeli açabilmeli.
+        let steps = steps.clamp(*SPEC_RANGE.start(), *SPEC_RANGE.end()).to_string();
+        // Elle sabitlenen sayı, Strata'nın karta göre seçtiğinin yerine geçer; yalnızca sayı değişince sabitlenir.
+        if steps != stored_spec(before) {
+            for key in ["args", "args_written"] {
+                if obj.get(key).is_some_and(Value::is_array) {
+                    let mut list = groups(obj.get(key));
+                    list.retain(|g| flag(g) != "--spec");
+                    list.push(vec![json!("--spec"), json!(steps)]);
+                    obj.insert(key.into(), Value::Array(list.concat()));
+                }
+            }
+            set_pinned(obj, "--spec", Some(vec![json!(steps)]));
+            obj.insert("qwen4_mtp_spec".into(), json!(steps.parse::<u64>().unwrap_or(3)));
+        }
+    }
+    match mode.as_deref() {
+        Some("off") => {
+            obj.insert("mtp".into(), json!(false));
+            obj.remove("qwen4_mtp_mode");
+        }
+        Some("on") => {
+            obj.insert("mtp".into(), json!(true));
+            obj.insert("qwen4_mtp_mode".into(), json!("on"));
+        }
+        Some(_) => {
+            obj.remove("mtp");
+            obj.remove("qwen4_mtp_mode");
+        }
+        None => {}
+    }
+    match drafting.as_deref() {
+        Some("auto") => { obj.remove("drafting"); }
+        Some(name @ ("mtp" | "dflash2" | "off")) => { obj.insert("drafting".into(), json!(name)); }
+        _ => {}
+    }
+    if steps.as_deref() == Some("0") || (qwen4 && drafting.as_deref() == Some("off")) {
+        obj.insert("mtp".into(), json!(false));
+        obj.remove("qwen4_mtp_mode");
+        if !qwen4 {
+            obj.insert("drafting".into(), json!("off"));
+        }
+    } else if mode.is_none() && guessing_is_off(before) && (steps.is_some() || drafting.is_some()) {
+        obj.remove("mtp");
+        if !qwen4 && drafting.is_none() {
+            obj.remove("drafting");
+        }
+    }
 }
 
 /// Motorun başlarken reddedeceği değer profile hiç yazılmaz. Dönen metin ekranda görünür.
 /// `shown` profilin özetidir: form her kayıtta bütün değerleri yollar, zaten kayıtlı olan değer sorgulanmaz.
 pub fn validate_strata_patch(patch: &Value, shown: Option<&Value>) -> Result<(), String> {
+    let patch = &shown.map_or_else(|| patch.clone(), |shown| changed_only(patch, shown));
     let text = |keys: [&str; 2]| {
         let value = keys.iter().find_map(|k| patch.get(*k))?;
         let value = value.as_str().map_or_else(|| value.to_string(), |s| s.trim().to_string());
-        let kept = shown.is_some_and(|s| s[keys[1]] == value.as_str());
-        (!value.is_empty() && value != "null" && !kept).then(|| value.to_ascii_lowercase())
+        (!value.is_empty() && value != "null").then(|| value.to_ascii_lowercase())
     };
     let whole = |v: &str, max: u64| v.parse::<u64>().is_ok_and(|n| n <= max);
-    if let Some(kv) = text(["strata_kv", "kv"]).filter(|v| !KV_FORMATS.contains(&v.as_str())) {
-        return Err(format!("Sohbet belleği biçimi bilinmiyor: {kv}"));
+    // Özeti olmayan model llama.cpp'nindir; formunda Strata alanları varsayılan değerleriyle durur.
+    if let Some(shown) = shown {
+        let formats: Vec<&str> = shown["kv_formats"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if let Some(kv) = text(["strata_kv", "kv"]).filter(|v| !formats.contains(&v.as_str())) {
+            return Err(format!("Bu model {kv} sohbet belleği biçimiyle açılmaz. Seçenekler: {}.", formats.join(", ")));
+        }
+    }
+    if shown.is_some() && text(["ctx-size", "max_context"]).is_some_and(|v| !v.parse::<u64>().is_ok_and(|n| (1024..=1_048_576).contains(&n))) {
+        return Err("Bağlam uzunluğu 1024 ile 1048576 arasında bir tam sayı olmalı.".into());
     }
     if text(["strata_expert_cache", "expert_cache"]).is_some_and(|v| v != "auto" && !whole(&v, 1_048_576)) {
         return Err("Ekran kartındaki uzman katmanlar: auto ya da bir sayı yazın.".into());
@@ -192,7 +371,7 @@ pub fn validate_strata_patch(patch: &Value, shown: Option<&Value>) -> Result<(),
         (["strata_vision_min_tokens", "vision_min_tokens"], 16_384, "En az görsel ayrıntısı"),
         (["strata_idle_unload_s", "idle_unload_s"], 86_400, "Boştayken belleği boşalt"),
         (["strata_engine_silence_s", "engine_silence_s"], 86_400, "Sessiz kalırsa durdur"),
-        (["strata_spec", "spec"], 64, "Adım başına tahmin"),
+        (["strata_spec", "spec"], *SPEC_RANGE.end(), "Adım başına tahmin"),
         (["strata_parallel", "parallel"], 64, "Aynı anda yanıtlanan istek"),
     ];
     for (keys, max, label) in counts {
@@ -250,6 +429,8 @@ pub(crate) fn advanced(cfg: &Value) -> Value {
     let recovery = match &cfg["reasoning_loop_recovery"] {
         Value::Bool(true) => "recover",
         Value::String(mode) if mode == "stop" || mode == "recover" => mode,
+        // Anahtar yokken Strata Qwen4'te düşünmeyi cevaba geçirir, ötekilerde karışmaz.
+        Value::Null if is_qwen4(cfg) => "recover",
         _ => "off",
     };
     json!({
@@ -272,7 +453,7 @@ pub(crate) fn apply_advanced(obj: &mut Map<String, Value>, patch: &Value) -> Res
         if keep { obj.remove("answer_room"); } else { obj.insert("answer_room".into(), json!(false)); }
     }
     match text("strata_loop_recovery").as_deref() {
-        Some("off") => { obj.remove("reasoning_loop_recovery"); }
+        Some("off") => { obj.insert("reasoning_loop_recovery".into(), json!(false)); }
         Some(mode @ ("stop" | "recover")) => { obj.insert("reasoning_loop_recovery".into(), json!(mode)); }
         _ => {}
     }
@@ -326,7 +507,7 @@ pub(crate) fn needs_restart(before: &Value, after: &Value) -> bool {
     let engine_part = |cfg: &Value| {
         let mut cfg = cfg.clone();
         if let Some(obj) = cfg.as_object_mut() {
-            for key in ["sampling", "effort", "thinking", "reasoning_effort", "ui_thinking_written", "args", "args_written", "user_args"] {
+            for key in ["sampling", "effort", "thinking", "reasoning_effort", "ui_thinking_written", "args", "args_written", "user_args", RESERVE_CHOSEN] {
                 obj.remove(key);
             }
         }
@@ -340,6 +521,10 @@ pub(crate) fn needs_restart(before: &Value, after: &Value) -> bool {
     };
     engine_part(before) != engine_part(after) || sorted(before) != sorted(after)
 }
+
+#[cfg(test)]
+#[path = "strata_kayit_testleri.rs"]
+mod kayit_testleri;
 
 #[cfg(test)]
 mod tests {
@@ -480,7 +665,7 @@ mod tests {
     fn strata_options_without_a_screen_can_be_managed() {
         let p = Profile::new("gelismis", json!({ "user_args": ["--prompt-cache", "12"] }));
         let shown = p.shown()["advanced"].clone();
-        assert_eq!(shown, json!({ "answer_room": true, "loop_recovery": "off", "repeat_stop_tokens": "256", "level_at_end": false,
+        assert_eq!(shown, json!({ "answer_room": true, "loop_recovery": "recover", "repeat_stop_tokens": "256", "level_at_end": false,
             "deterministic": false, "chat_cache_mib": "auto", "chat_cache_slots": "4", "extra_args": "--prompt-cache 12" }));
         let all = json!({ "strata_answer_room": false, "strata_loop_recovery": "stop", "strata_repeat_stop_tokens": "64", "strata_level_at_end": true,
             "strata_deterministic": true, "strata_chat_cache_mib": "4096", "strata_chat_cache_slots": "8", "strata_extra_args": "--prompt-cache-every 8192 --prompt-cache-tail" });
@@ -496,7 +681,7 @@ mod tests {
         assert!(!line.contains("--prompt-cache 12"));
         p.save(json!({}));
         assert_eq!(p.shown()["advanced"]["extra_args"], "--prompt-cache-every 8192 --prompt-cache-tail", "gönderilmeyen seçenek korunur");
-        p.save(json!({ "strata_answer_room": true, "strata_loop_recovery": "off", "strata_repeat_stop_tokens": "256", "strata_level_at_end": false,
+        p.save(json!({ "strata_answer_room": true, "strata_loop_recovery": "recover", "strata_repeat_stop_tokens": "256", "strata_level_at_end": false,
             "strata_deterministic": false, "strata_chat_cache_mib": "auto", "strata_chat_cache_slots": "4", "strata_extra_args": "--prompt-cache 12" }));
         assert_eq!(p.shown()["advanced"], shown, "her seçenek eski hâline döner");
         for bad in ["--native C:\\\\x.gguf", "--port 80", "--kv int8", "--dump-logits x", "rm -rf", "--conversation-spill-dir C:\\\\x", "--A"] {
@@ -519,7 +704,7 @@ mod tests {
 
     #[test]
     fn saving_another_setting_does_not_shrink_the_ram_budget() {
-        let p = Profile::new("ram", json!({}));
+        let p = Profile::new("ram", json!({ "env": { "STRATA_RAM_KEEP_GIB": "2" } }));
         let budget = |p: &Profile| effective_args(&p.file()).iter().skip_while(|a| *a != "--resident-budget-gib").nth(1).cloned();
         let ram = |avail: f64, more: Value| {
             let mut patch = json!({ "strata_ram_keep_gib": "4", "_test_total_ram_gib": 15.71, "_test_avail_ram_gib": avail });
