@@ -146,7 +146,7 @@ mod tests {
         fs::write(&c, "elle").unwrap();
         assert!(watch.before(&dir, open()));
         fs::write(&c, "ikinci komut").unwrap();
-        assert_eq!(watch.after(&dir, "tur2", &history, open()), [c.clone()]);
+        assert_eq!(watch.after(&dir, "tur2", &history, open()), std::slice::from_ref(&c));
         // Kullanıcı sonradan değiştirdiyse geri alma onu ezmez.
         fs::write(&c, "kullanıcı").unwrap();
         assert!(history.undo_last_turn(&c).is_err());
