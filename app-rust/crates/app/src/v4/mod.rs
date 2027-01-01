@@ -65,6 +65,7 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/maintenance/backup-all", post(backup::api_maintenance_backup_all))
         .route("/api/maintenance/backups", get(backup::api_maintenance_backups))
         .route("/api/maintenance/restore", post(backup::api_maintenance_restore))
+        .route("/api/maintenance/restore/preview", post(backup::api_maintenance_restore_preview))
         .route("/api/maintenance/auto-clean", post(system::api_maintenance_auto_clean))
         // Ek v4 rotaları (arşiv/dosya RAG, kütüphane, karakterler, kuyruk, ses, CDP, araştırma, YouTube, MCP import, Battle)
         .route("/api/rag/archive-sessions", post(extras::api_rag_archive_sessions))

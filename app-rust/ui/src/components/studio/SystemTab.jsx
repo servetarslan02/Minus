@@ -16,6 +16,7 @@ import { api } from "../../api.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { EmptyState } from "./StudioPrimitives.jsx";
 import SystemHistorySubTab from "./SystemHistorySubTab.jsx";
+import BackupsSubTab from "./BackupsSubTab.jsx";
 
 const QUICK_CMDS = [
   {
@@ -59,6 +60,8 @@ export default function SystemTab({
   const [fileHist, setFileHist] = useState([]);
   const [snapshotCount, setSnapshotCount] = useState(0);
   const [histMsg, setHistMsg] = useState("");
+  const [backupMsg, setBackupMsg] = useState("");
+  const [backupsTaken, setBackupsTaken] = useState(0);
   const [cacheStats, setCacheStats] = useState(null);
 
   const loadCacheStats = async () => {
@@ -124,16 +127,19 @@ export default function SystemTab({
   };
 
   const backupAll = async () => {
-    setHistMsg("Tam yedek (zstd sıkıştırılmış) alınıyor…");
+    setSysSub("backups");
+    setBackupMsg("Tam yedek (zstd sıkıştırılmış) alınıyor…");
     try {
-      const r = await api("/api/maintenance/backup-all", { method: "POST", body: "{}" });
-      setHistMsg(
+      const r = await api("/api/maintenance/backup-all", { method: "POST", timeoutMs: 0, body: "{}" });
+      setBackupMsg(
         r.ok
           ? `Tam yedek alındı (${r.files_copied} dosya, zstd: ${Math.round((r.total_bytes || 0) / 1024)} KB, silinen eski: ${r.old_backups_removed ?? 0}): ${r.backup_dir}`
           : r.error || "Hata"
       );
     } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
+      setBackupMsg(`Hata: ${e.message}`);
+    } finally {
+      setBackupsTaken((n) => n + 1);
     }
   };
 
@@ -198,6 +204,7 @@ export default function SystemTab({
             { value: "console", label: "Konsol & Bakım" },
             { value: "logs", label: `Sistem Logları (${logs.length})` },
             { value: "history", label: `Dosya Geçmişi (${fileHist.length})` },
+            { value: "backups", label: "Yedekler" },
           ]}
         />
         <div className="flex flex-wrap items-center gap-1.5">
@@ -234,10 +241,7 @@ export default function SystemTab({
           <Button
             size="xs"
             variant="accentSoft"
-            onClick={() => {
-              setSysSub("history");
-              backupAll();
-            }}
+            onClick={backupAll}
             className="!h-8 !rounded-xl"
           >
             <FolderArchive className="w-3.5 h-3.5" />
@@ -261,6 +265,8 @@ export default function SystemTab({
           undoFile={undoFile}
         />
       )}
+
+      {sysSub === "backups" && <BackupsSubTab backupAll={backupAll} message={backupMsg} refreshKey={backupsTaken} />}
 
       {/* View 1: PowerShell Terminal */}
       {sysSub === "console" && (
