@@ -320,7 +320,7 @@ pub fn run_ast_grep(
 fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_matches: usize, blocked: &dyn Fn(&Path) -> bool) -> Result<Value, String> {
     let pat = pattern.trim();
     if pat.is_empty() {
-        return Err("AST pattern gerekli (ör. 'fn $NAME($$$)').".into());
+        return Err("AST pattern gerekli (ör. 'fn $NAME($$$) { $$$ }').".into());
     }
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Çalışma alanı kökü çözülemedi ({}): {e}", root.display()))?;
@@ -356,7 +356,7 @@ fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_
     }
     let Some((sg_exe, sg_trust_root)) = found else {
         let fallback = root.join("tools").join("ast-grep").join(candidates[candidates.len() - 1]);
-        return Err(format!("ast-grep ikilisi bulunamadı: {}", fallback.display()));
+        return Err(format!("ast-grep kurulu değil ({}). Bunun yerine search_files kullan.", fallback.display()));
     };
     let sg_meta = fs::symlink_metadata(&sg_exe)
         .map_err(|e| format!("ast-grep meta verisi okunamadı: {e}"))?;
@@ -441,6 +441,10 @@ fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_
     let mut parsed = parse_ast_grep_stdout(&stdout_bytes, stdout_truncated)?;
     parsed.retain(|m| m.get("file").and_then(|v| v.as_str()).is_some_and(|f| !blocked(Path::new(f))));
     let total = parsed.len();
+    // Bozuk desen hiçbir şeyle eşleşmez; "sonuç yok" demek kodda bulunmadığını söylemek olurdu.
+    if total == 0 && String::from_utf8_lossy(&stderr_bytes).contains("ERROR node") {
+        return Err(format!("pattern bu dilde geçerli bir kod parçası değil: {pat}. Tam bir yapı yaz (ör. 'fn $NAME($$$) {{ $$$ }}', '$A.unwrap()') ya da search_files kullan."));
+    }
     let compact: Vec<Value> = parsed
         .into_iter()
         .take(max_matches.clamp(1, 50))
@@ -511,6 +515,10 @@ mod tests {
         for lang in ["js", ""] {
             assert_eq!(run(lang)["total_matches"], json!(1));
             assert!(run(lang).get("note").is_none());
+        }
+        for broken in ["fn (", "foo bar baz("] {
+            let found = run_ast_grep(&root_dir, broken, "js", &dir, 10, &blocked);
+            assert!(found.as_ref().is_err_and(|e| e.contains("geçerli bir kod")), "{broken}: {found:?}");
         }
         let wrong = run("ts");
         assert_eq!(wrong["total_matches"], json!(1));
