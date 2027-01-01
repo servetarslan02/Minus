@@ -1,0 +1,310 @@
+/* Sohbetteki işlem satırları, kod ve fark görünümü. Yeşil çubuk (logodaki eksi) yalnız şu an süren işi gösterir. */
+:root,
+[data-theme="dark"] {
+  --live: #34d399;
+  --live-text: #6ee7b7;
+  --diff-add: rgba(46, 160, 67, 0.17);
+  --diff-add-edge: #2ea043;
+  --diff-add-text: #56d364;
+  --diff-del: rgba(248, 81, 73, 0.15);
+  --diff-del-edge: #da3633;
+  --diff-del-text: #ff7b72;
+}
+[data-theme="light"] {
+  --live: #0d9468;
+  --live-text: #0a7552;
+  --diff-add: #e6ffec;
+  --diff-add-edge: #2da44e;
+  --diff-add-text: #1a7f37;
+  --diff-del: #ffebe9;
+  --diff-del-edge: #cf222e;
+  --diff-del-text: #cf222e;
+}
+
+.activity {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+.activity-list {
+  margin-left: 6px;
+  padding-left: 9px;
+  border-left: 1px solid var(--border);
+}
+.activity-row {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.activity-row:hover {
+  background: var(--bg-hover);
+}
+.activity-row:focus-visible {
+  outline-offset: -2px;
+}
+.activity-icon,
+.activity-chevron {
+  color: var(--text-muted);
+}
+.activity-chevron {
+  transition: transform 120ms ease;
+}
+.activity-verb {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+.activity-target {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+.activity-head .activity-target {
+  color: var(--text-muted);
+}
+.activity-meta {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.activity-run[data-state="running"] > .activity-row {
+  position: relative;
+}
+.activity-run[data-state="running"] > .activity-row::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--live);
+  animation: activityLive 1.6s ease-in-out infinite;
+}
+.activity-run[data-state="running"] > .activity-row .activity-icon {
+  color: var(--live);
+}
+.activity-run[data-state="failed"] > .activity-row .activity-icon {
+  color: var(--danger);
+}
+@keyframes activityLive {
+  50% {
+    opacity: 0.35;
+  }
+}
+/* Açılırken yükseklik ölçmeden büyür (affectUI tool-call-card'dan uyarlandı, MIT: licenses/affectui.txt). */
+.activity-reveal {
+  display: grid;
+  animation: activityReveal 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.activity-reveal > * {
+  min-height: 0;
+  min-width: 0;
+}
+@keyframes activityReveal {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+  to {
+    grid-template-rows: 1fr;
+  }
+}
+.activity-body {
+  margin: 2px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-code);
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 19px;
+  color: var(--text-secondary);
+}
+.activity-body {
+  position: relative;
+}
+.activity-copy {
+  position: absolute;
+  z-index: 1;
+  top: 3px;
+  right: 3px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  font-family: var(--font-sans);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.activity-body:hover > .activity-copy,
+.activity-copy:focus-within {
+  opacity: 1;
+}
+.activity-command {
+  display: flex;
+  gap: 8px;
+  padding: 7px 12px;
+}
+.activity-command .code-view {
+  padding: 0;
+}
+.activity-command .code-row {
+  padding: 0;
+}
+.activity-prompt {
+  flex-shrink: 0;
+  color: var(--live);
+  user-select: none;
+}
+.activity-args {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 1px 14px;
+  padding: 7px 12px;
+}
+.activity-args dt {
+  color: var(--text-muted);
+}
+.activity-args dd {
+  margin: 0;
+  max-height: 152px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.activity-empty {
+  padding: 7px 12px;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+}
+.activity-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 1px 4px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-sans);
+}
+.activity-foot:empty {
+  display: none;
+}
+.activity-action {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.activity-action:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.code-view {
+  padding: 6px 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 19px;
+}
+.code-rows-wide {
+  min-width: 100%;
+  width: max-content;
+}
+.code-row {
+  display: flex;
+  min-width: 100%;
+  padding-right: 14px;
+  border-left: 2px solid transparent;
+}
+.code-row[data-type="add"] {
+  background: var(--diff-add);
+  border-left-color: var(--diff-add-edge);
+}
+.code-row[data-type="del"] {
+  background: var(--diff-del);
+  border-left-color: var(--diff-del-edge);
+}
+.code-row[data-type="wait"] {
+  opacity: 0.45;
+}
+.code-num {
+  flex-shrink: 0;
+  box-sizing: content-box;
+  padding: 0 10px 0 8px;
+  text-align: right;
+  user-select: none;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.code-sign {
+  flex-shrink: 0;
+  width: 2.5ch;
+  padding-left: 0.5ch;
+  user-select: none;
+}
+.code-row[data-type="add"] > .code-sign {
+  color: var(--diff-add-text);
+}
+.code-row[data-type="del"] > .code-sign {
+  color: var(--diff-del-text);
+}
+.code-text {
+  white-space: pre;
+  tab-size: 4;
+}
+.code-wrap {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.code-more {
+  display: block;
+  position: sticky;
+  left: 0;
+  width: 100%;
+  padding: 4px 12px;
+  text-align: left;
+  font-family: var(--font-sans);
+  color: var(--text-muted);
+}
+.code-more-btn {
+  cursor: pointer;
+  color: var(--accent-text);
+}
+.code-more-btn:hover {
+  text-decoration: underline;
+}
+.code-caret {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  border-radius: 1px;
+  background: var(--live);
+  animation: activityLive 1s step-end infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-reveal,
+  .code-caret,
+  .activity-run[data-state="running"] > .activity-row::before {
+    animation: none;
+  }
+}

@@ -232,6 +232,7 @@ export function createApplyEventBatch({
             durationMs: ev.duration_ms !== undefined ? ev.duration_ms : undefined,
             cached: ev.cached !== undefined ? !!ev.cached : undefined,
             offloadedPath: ev.offloaded_path || "",
+            fileChanges: Array.isArray(ev.file_changes) ? ev.file_changes : undefined,
             done: true,
             partial: false,
           });
