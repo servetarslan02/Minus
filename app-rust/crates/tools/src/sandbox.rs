@@ -366,10 +366,17 @@ impl FileHistory {
 
     /// Araç dışında (bir komutla) değişmiş dosyaların önceki içeriğini tek kayıtta saklar.
     pub fn record_outside_edits(&self, turn: &str, edits: &[OutsideEdit]) {
+        // Yol çözmek her klasör adımı için diske gider; aynı klasör bir kez çözülür. Öğeler bağlantı değildir.
+        let mut folders: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut key = |path: &Path| {
+            let folder = path.parent()?;
+            let folder = folders.entry(folder.to_path_buf()).or_insert_with(|| resolve_normalized_path(folder));
+            Some(folder.join(path.file_name()?))
+        };
         let packed: Vec<_> = edits
             .iter()
             .filter(|(_, before, _)| before.len() as u64 <= FILE_HISTORY_MAX_BYTES)
-            .filter_map(|(path, before, now)| Some((resolve_normalized_path(path), zstd::bulk::compress(before, 3).ok()?, *now)))
+            .filter_map(|(path, before, now)| Some((key(path)?, zstd::bulk::compress(before, 3).ok()?, *now)))
             .collect();
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         for (key, compressed, now) in packed {
