@@ -72,7 +72,7 @@ fn head_tail_lines(s: &str, budget: usize, tail_heavy: bool) -> String {
 
 /// `[Satır a..b / Toplam N]` başlığını okur.
 fn parse_header(raw: &str) -> Option<(usize, usize)> {
-    let rest = raw.strip_prefix("[Satır ")?;
+    let rest = raw.strip_prefix("[Satır ").or_else(|| raw.strip_prefix("[PDF Satır "))?;
     let (range, rest) = rest.split_once(" / Toplam ")?;
     let start = range.split("..").next()?.trim().parse().ok()?;
     let total = rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
@@ -154,5 +154,13 @@ mod tests {
         assert!(out.contains("SON_HATA") && out.contains("satır atlandı") && out.contains("TAM ÇIKTI DOSYAYA KAYDEDİLDİ"));
         assert!(std::fs::read_to_string(&p).unwrap().contains("crate_1000"));
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_long_pdf_continues_from_the_right_line() {
+        let raw = format!("[PDF Satır 101..900 / Toplam 900]\n{}", (101..=900).map(|i| format!("{i}: pdf satırı\n")).collect::<String>());
+        let (out, _) = fit_tool_output("read_file", "c", &raw, 2_000);
+        let last = out.lines().rfind(|l| l.ends_with("pdf satırı")).unwrap().split(':').next().unwrap().parse::<usize>().unwrap();
+        assert!(out.contains(&format!("start_line={} ver", last + 1)), "{}", &out[out.len() - 150..]);
     }
 }

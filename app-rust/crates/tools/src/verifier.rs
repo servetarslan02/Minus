@@ -57,28 +57,20 @@ impl VerificationReport {
     }
 }
 
-/// Dosya içeriğinde string/yorum farkındalıklı temel süslü parantez (`{ }`) dengesini kontrol eder.
+/// CSS'te süslü parantez (`{ }`) dengesini string ve yorumları atlayarak kontrol eder. CSS'te `//` yorum değildir;
+/// `url(https://…)` içinde geçer.
 fn check_balanced_braces(content: &str) -> Option<String> {
     let mut brace_depth: i64 = 0;
     let bytes = content.as_bytes();
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
-    let mut in_backtick = false;
-    let mut in_line_comment = false;
     let mut in_block_comment = false;
 
     while i < bytes.len() {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
 
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
         if in_block_comment {
             if b == b'*' && next == Some(b'/') {
                 in_block_comment = false;
@@ -110,23 +102,7 @@ fn check_balanced_braces(content: &str) -> Option<String> {
             i += 1;
             continue;
         }
-        if in_backtick {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'`' {
-                in_backtick = false;
-            }
-            i += 1;
-            continue;
-        }
 
-        if b == b'/' && next == Some(b'/') {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
         if b == b'/' && next == Some(b'*') {
             in_block_comment = true;
             i += 2;
@@ -135,7 +111,6 @@ fn check_balanced_braces(content: &str) -> Option<String> {
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
-            b'`' => in_backtick = true,
             b'{' => brace_depth += 1,
             b'}' => {
                 brace_depth -= 1;
@@ -192,7 +167,8 @@ fn check_basic_toml(content: &str) -> Option<String> {
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if t.starts_with('[') && !t.contains(']') {
+        // `["a",` başlık değil, satırlara bölünmüş dizinin parçasıdır.
+        if t.len() > 1 && t.starts_with('[') && !t.contains([']', ',']) {
             return Some(format!(
                 "Satır {}: kapatılmamış TOML bölüm başlığı ('[').",
                 idx + 1
@@ -250,7 +226,8 @@ fn check_node_js_syntax(path: &Path) -> Option<String> {
 
 fn check_python_syntax(path: &Path) -> Option<String> {
     let mut cmd = Command::new("python");
-    cmd.args(["-m", "py_compile"])
+    // `py_compile` kullanıcının klasörüne `__pycache__` bırakırdı.
+    cmd.args(["-c", "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')"])
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -275,8 +252,8 @@ fn check_python_syntax(path: &Path) -> Option<String> {
                     let _ = std::io::Read::read_to_end(&mut se, &mut err_buf);
                 }
                 let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
-                let first = msg.lines().last().unwrap_or("Python sözdizimi hatası").trim();
-                return Some(first.chars().take(240).collect());
+                // Python kurulu değilse Windows'un yönlendiricisi de hata koduyla döner; o bir sözdizimi hatası değildir.
+                return msg.lines().last().filter(|l| l.contains("Error: ")).map(|l| l.trim().chars().take(240).collect());
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -311,7 +288,9 @@ fn verify_single_file(path: &Path) -> VerificationItem {
             message: "Yol normal bir dosya değil.".to_string(),
         };
     }
-    if meta.len() == 0 {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let empty_by_design = matches!(name.as_str(), "__init__.py" | "py.typed" | ".nojekyll") || name.ends_with("keep") || name.ends_with("ignore");
+    if meta.len() == 0 && !empty_by_design {
         return VerificationItem {
             path: display,
             ok: false,
@@ -374,16 +353,6 @@ fn verify_single_file(path: &Path) -> VerificationItem {
 
     // 2) Ek uzantı doğrulamaları
     match ext.as_str() {
-        "json" => {
-            if let Err(e) = serde_json::from_str::<Value>(clean) {
-                return VerificationItem {
-                    path: display,
-                    ok: false,
-                    check: "json_parse".to_string(),
-                    message: format!("JSON ayrıştırma hatası: {e}"),
-                };
-            }
-        }
         "yaml" | "yml" => {
             if let Some(err) = check_basic_yaml(clean) {
                 return VerificationItem {
@@ -566,5 +535,30 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0], root.join("src/app.json"));
         assert_eq!(paths[1], root.join("ui/main.jsx"));
+    }
+
+    #[test]
+    fn valid_files_are_not_reported_as_broken() {
+        let dir = std::env::temp_dir().join(format!("minus_verifier_gecerli_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".vscode")).unwrap();
+        for (name, text) in [
+            ("__init__.py", ""),
+            (".gitkeep", ""),
+            ("tsconfig.json", "{\n  // yorum\n  \"strict\": true,\n}"),
+            (".vscode/settings.json", "{ /* yorum */ \"a\": 1 }"),
+            ("stil.css", "a { background: url(https://x.test/a.png); }\nb { color: red }"),
+            ("ayar.toml", "x = [\n  [\"a\",\n   \"b\"],\n]\n"),
+        ] {
+            let file = dir.join(name);
+            fs::write(&file, text).unwrap();
+            let item = verify_single_file(&file);
+            assert!(item.ok, "{name}: {}", item.message);
+        }
+        for (name, text) in [("b.css", "a { color: red"), ("b.toml", "[bolum\nx = 1"), ("b.json", "{,}"), ("b.py", "")] {
+            fs::write(dir.join(name), text).unwrap();
+            assert!(!verify_single_file(&dir.join(name)).ok, "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
