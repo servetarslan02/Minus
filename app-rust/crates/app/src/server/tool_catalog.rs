@@ -22,10 +22,10 @@ const EXPERTS: &[(&str, &str, &str)] = &[
     ("note_write", "name*, content*", "Write a note. not yaz kaydet"),
     ("note_search", "query*, limit", "Search notes. not ara"),
     ("list_sessions", "limit", "List past chat sessions. sohbet oturum listele"),
-    ("read_session", "id*", "Read a past session. sohbet oturum oku"),
+    ("read_session", "id*, skip", "Read a past session. sohbet oturum oku"),
     ("session_search", "query*, limit", "Search past chats. geçmiş sohbet ara"),
     ("rag_ingest", "path*, text*", "Add text to the RAG store. belge ekle"),
-    ("spawn_subagent", "task*", "Run an isolated analysis without tools; task must contain all needed text. alt ajan"),
+    ("spawn_subagent", "task* - read-only research in a separate context, returns only the conclusion", "Run an isolated analysis without tools; task must contain all needed text. alt ajan"),
     ("open_browser", "url*", "Open a URL or local media file in the side browser. tarayıcı aç göster"),
 ];
 
