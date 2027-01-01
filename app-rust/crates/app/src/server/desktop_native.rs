@@ -239,36 +239,6 @@ pub(super) fn is_shell_app(name: &str) -> bool {
     matches!(low, "cmd" | "wt" | "pwsh" | "bash" | "wsl") || ["powershell", "terminal", "komut istemi", "command prompt"].iter().any(|s| low.contains(s))
 }
 
-/// Yazılanın komut olarak çalışabileceği yer. Buraya yazı, yapıştırma ve Enter gitmez: `powershell` aracının denetimi
-/// atlanmış olurdu. `inside`, odaktaki ya da farenin altındaki öğeden pencereye kadar sınıf adlarıdır.
-pub(super) fn command_place(process: &str, class: &str, inside: &[String], has_combo: bool) -> Option<&'static str> {
-    let low = process.to_ascii_lowercase();
-    let process = low.trim_end_matches(".exe");
-    let shells = ["cmd", "powershell", "powershell_ise", "pwsh", "windowsterminal", "conhost", "openconsole", "mintty", "wsl", "bash", "alacritty", "wezterm-gui"];
-    if matches!(class, "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "PseudoConsoleWindow" | "mintty") || shells.contains(&process) {
-        return Some("komut satırı");
-    }
-    match process {
-        "searchhost" | "searchapp" | "searchui" | "startmenuexperiencehost" => Some("Başlat araması"),
-        // Explorer'ın silme onayı ve özellikler pencereleri de bu sınıftandır; Çalıştır kutusunu açılır listesi ayırır.
-        "explorer" | "taskmgr" if class == "#32770" => has_combo.then_some("Çalıştır kutusu"),
-        // Adres çubuğuna yazılan ad program olarak çalışır. Dosya listesi (yeniden adlandırma) ve klasör ağacı serbesttir.
-        "explorer" if !inside.iter().any(|c| c == "SHELLDLL_DefView" || c == "SysTreeView32") => Some("Dosya Gezgini'nin adres çubuğu"),
-        _ => None,
-    }
-}
-
-/// Komut yerinde de basılabilen tuşlar: kapatma ve gezinme. Yazı, yapıştırma ve Enter bunların dışındadır.
-pub(super) fn harmless_keys(vks: &[u8]) -> bool {
-    matches!(vks, [0x12, 0x73] | [0x12, 0x09]) || vks.iter().all(|k| matches!(k, 0x1B | 0x09 | 0x10 | 0x21..=0x28))
-}
-
-/// Çalıştır, Başlat ve arama açan kısayollar: Win, Win+R, Win+S, Win+Q, Win+X, Ctrl+Esc.
-pub(super) fn opens_launcher(vks: &[u8]) -> bool {
-    let win = vks.iter().any(|k| matches!(k, 0x5B | 0x5C));
-    (win && vks.iter().all(|k| matches!(k, 0x5B | 0x5C | 0x10 | 0x11 | 0x12 | b'R' | b'S' | b'Q' | b'X')) && !matches!(vks, [_, 0x10, b'S'])) || (vks.contains(&0x11) && vks.contains(&0x1B) && !vks.contains(&0x10))
-}
-
 /// Çok kullanılan yerleşik programların Türkçe ve İngilizce adları.
 pub(super) fn app_names(name: &str) -> Vec<String> {
     const SAME: &[&[&str]] = &[
@@ -401,24 +371,6 @@ mod tests {
         let err = pick_element(&all, &parse_selector("Button|Sil"), view).unwrap_err();
         assert!(err.contains("(311, 21)") && err.contains("(411, 21)"), "{err}");
         assert!(pick_element(&all, &parse_selector("Yok"), view).is_err());
-    }
-
-    #[test]
-    fn places_that_run_what_is_typed_are_known() {
-        let at = |process: &str, class: &str, inside: &[&str], combo: bool| command_place(process, class, &inside.iter().map(|c| c.to_string()).collect::<Vec<_>>(), combo);
-        assert!(at("WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS", &[], false).is_some());
-        assert!(at("powershell_ise.exe", "HwndWrapper", &[], false).is_some());
-        assert!(at("explorer.exe", "#32770", &["Edit", "ComboBox", "#32770"], true).is_some(), "Çalıştır");
-        assert!(at("explorer.exe", "#32770", &["Button", "#32770"], false).is_none(), "silme onayı");
-        assert!(at("SearchHost.exe", "Windows.UI.Core.CoreWindow", &[], false).is_some());
-        assert!(at("explorer.exe", "CabinetWClass", &["Edit", "ComboBox", "Address Band Root", "CabinetWClass"], false).is_some());
-        assert!(at("explorer.exe", "CabinetWClass", &[], false).is_some(), "odak bilinmiyorsa izin verilmez");
-        assert!(at("explorer.exe", "CabinetWClass", &["Edit", "DirectUIHWND", "SHELLDLL_DefView", "CabinetWClass"], false).is_none(), "yeniden adlandırma");
-        assert!(at("notepad.exe", "Notepad", &["Edit", "Notepad"], false).is_none());
-        assert!(harmless_keys(&[0x1B]) && harmless_keys(&[0x12, 0x73]) && !harmless_keys(&[0x0D]) && !harmless_keys(&[0x11, b'V']) && !harmless_keys(&[0x10, 0x2D]) && !harmless_keys(b"A"));
-        for (keys, opens) in [(&[0x5B][..], true), (&[0x5B, b'R'], true), (&[0x11, 0x1B], true), (&[0x5B, b'X'], true), (&[0x5B, b'E'], false), (&[0x5B, 0x10, b'S'], false), (&[0x11, b'S'], false), (&[0x11, 0x10, 0x1B], false), (&[0x1B], false)] {
-            assert_eq!(opens_launcher(keys), opens, "{keys:x?}");
-        }
     }
 
     #[test]
