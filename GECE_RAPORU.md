@@ -649,6 +649,86 @@ Bunu açınca anahtarı olan herkes bilgisayarında **komut da çalıştırabili
 `Cargo.lock`, `app/src/server/bg_jobs.rs` (12 numaralı dal bu dosyayı baştan yazdı: çakışırsa **12'ninkini al**), `app/src/server/startup.rs`, `app/src/server/tests.rs`, `app/src/v4/mod.rs`, `app/src/v4/ops_remote.rs`.
 
 Başka sistemlerde kalan, artık işe yaramayan kod: `kaggle_api.rs:951` ve `chat/mod.rs:1305` saklı özeti anahtar diye gönderiyor; yerel istek anahtarsız geçtiği için zararsız, silinebilir. `v4/proxy/compat.rs` içinde uzaktan erişim açıkken bulut vektörünü **senin için de** kapatan bir koşul var (`allow_smart_cloud`; 16 numaralı dalda `allow_cloud`); dışarıdan gelen istek zaten kapıda durduğundan o koşul kaldırılmalı.
+## 10. Beceriler · `sistem-13-beceriler` · kısmen (indirme siteleri canlı denenmedi)
+
+Commit: `c6e34e5`
+
+**Karar:** Beceri deposu söküldü, `memory/src/skills.rs` olarak yeniden yazıldı. Dosya biçimi aynı (`SKILL.md`, açık [Agent Skills](https://agentskills.io/specification) biçimi), eski beceriler olduğu gibi açılır. Hazır bir arama kitaplığı bağlanmadı: 30 kısa dosya için ayrı bir dizin, dosyadan kopuk ikinci bir kaynak demekti. YAML için depoda zaten olan `serde-saphyr` 3.2.0 kullanıldı; yeni kutu yok.
+
+### Ne vardı
+
+| Bulgu | Sonucu |
+|---|---|
+| `search_skills` sorguyu tek parça arıyordu ve Türkçe harfe duyarlıydı | "docker log" ya da "güvenlik" hiçbir şey bulmuyordu |
+| Öneri, ekli ve aksanlı sözcüğü tanımıyordu | 47 günlük cümlenin 17'sinde öneri yok ya da yanlış |
+| `create_skill` var olan beceriyi eziyordu; açıklama verilmezse ada indiriyordu | Eski metin, açıklama ve lisans gibi alanlar kayboluyordu |
+| "Güvenlik Ölçümü" adı `g-venlik-l-m` oluyordu, `2.3.4` sürümü `1.1`'e düşüyordu, bildirilen sürüm dosyaya yazılmıyordu | Yanlış ad ve sürüm |
+| Silme kalıcıydı, dosyası açıksa klasör yarım kalabiliyordu | Geri dönüş yok |
+| `@kodlama'yı` ve `@Kodlama` tanınmıyor, 32 KB'ı aşan beceri sessizce atlanıyordu | Kullanıcı beceriyi çağırdığını sanıyordu |
+| `read_skill` 16.000 karakterde kesip devamını söylemiyordu; yalnızca `references` ve `scripts` klasörlerini listeliyordu | `uret.py`, `varlik.py` ve `sablonlar/` modele hiç görünmüyordu |
+| Açıklama YAML olarak okunmuyor (çok satırlı olan `>` görünüyordu), katalogda 100 karakterde kesiliyordu | 30 becerinin 18'inin tanımı yarımdı |
+| `varlik.py` OpenGameArt indirmesi her zaman çöküyordu (`slug_ok` tanımsız). Yarıda kalan indirme boş ya da eksik dosya bırakıyordu | Müzik indirme çalışmıyordu |
+| Beceri metinleri olmayan araçları (`arac_yardim`, `mcp_cagir`, `add_memory`, `search_tool`, `add_tool`, `unity_ac.ps1`) ve **olmayan bir C# denetimini** (`KOD GONDERILMEDI`, `DERLEME HATASI`) anlatıyordu | Model, derlenmemiş Unity kodunu "derlendi" sanabilirdi |
+| `python ${CLAUDE_SKILL_DIR}/...` tırnaksızdı | Klasör yolunda boşluk varsa komut çalışmaz |
+| `windows-bakim` bütün TEMP klasörünü siliyordu | Çalışan kurulumların dosyaları da gidebilirdi |
+
+### Karşılaştırma
+
+| Konu | Onlar | Minus (yeni) | Eksik |
+|---|---|---|---|
+| Biçim | [Agent Skills](https://agentskills.io/specification): `name`, `description` (en fazla 1024), `metadata`, `allowed-tools` | Hepsi okunur ve korunur; geçersiz YAML'da açıklama kurtarılır | `allowed-tools` uygulanmaz, yalnızca saklanır |
+| Katalog | [Claude Code](https://code.claude.com/docs/en/skills): açıklama 1536 karakterde kesilir. [OpenClaw](https://docs.openclaw.ai/skills) (MIT): önce açıklamalar kısalır, sonra beceri düşer | OpenClaw'daki sıra, 6000 karakter bütçe | Yok |
+| Arama | OpenClaw: `skills_search` | Sıralı, Türkçe ek ve harfe dayanıklı | Anlam (vektör) araması yok |
+| Öneri | İkisinde de model katalogdan seçer | Katalog ve her mesajda yerel öneri | Yok |
+| Canlı değişiklik | Dosya izleyici | Her çağrıda tarih ve boyut bakılır, izleyici gerekmez | Yok |
+| Geri alma | OpenClaw: kitaplık sürümleri | Beceri başına 30 sürüm; silinen 90 gün | Ekranda düğme yok |
+| Alt ajanda çalıştırma, kabuk yerleştirme | Claude Code: `context: fork`, `` !`komut` `` | Yok | Bilerek eklenmedi: kabuk yerleştirme, indirilen becerinin sormadan komut çalıştırması demek |
+| Çoklu kök, mağaza | OpenClaw: proje, kişisel, ClawHub | Tek klasör | Yok |
+
+### Ölçüm
+
+Aynı makine, Wine, 30 beceri; 60 tekrarın ortancası.
+
+| | main | dal |
+|---|---|---|
+| Liste, katalog, öneri, arama (her biri) | 70–72 ms | 18–19 ms |
+| `@beceri` çağrısı | 2,2 ms | 1,4 ms |
+| Doğru öneri, 47 cümle | 30 (4 yanlış) | 45 (1 yanlış) |
+| Doğru öneri, sonradan yazılan 22 yeni cümle | 6 (2 yanlış) | 14 (3 yanlış) |
+| Cümleyle arama, ilk beşte, 47 + 22 cümle | 0 | 68 |
+| İlgisiz 20 cümlede yanlış öneri | 0 | 0 |
+
+İlk 47 cümleyi açıklamaları düzeltmeden önce ben yazdım, açıklamaları onları bilerek düzelttim; gerçeğe yakın olan ikinci satırdır. Yalnızca kodla (eski metinlerle) sonuç 40/47 ve 8/22. Modelin doğru beceriyi seçme oranı gerçek modelle ölçülmedi.
+
+### Ne değişti
+
+- `memory/src/skills.rs`: depo, arama, öneri, `@ad`, okuma, yazma, geçmiş. Eski kod `notes_skills.rs`, `extras.rs`, `builtin_dispatch.rs`, `agent_tools_exec.rs`, `agent_schema.rs` ve `tools_memory.rs` içinden silindi.
+- Üzerine yazılan ve silinen beceri `data/veri/beceri-gecmisi/<ad>/` altında kalır. Geri almak için dosyayı ya da klasörü geri kopyala.
+- `GET /api/skills` cevabına `skipped` eklendi: kullanılamayan klasör ve nedeni. `create_skill` cevabına `updated` eklendi. Araç şemaları aynı.
+- **Sistem metni değişti:** katalogdaki açıklamalar artık kesilmiyor, 3395 yerine 4907 karakter.
+- 25 beceri metni düzeltildi; açıklamalar Türkçe harflerle ve ne zaman kullanılacağını söyleyerek yeniden yazıldı.
+- `varlik.py`: OpenGameArt düzeldi; dosya tamamı inmeden adını almaz; Windows kod sayfasında olmayan harf betiği durdurmaz; Poly Haven araması sözcük sırasına bakmaz.
+
+### Test
+
+575 geçti, 20 kaldı; kalan liste `main` ile aynı. Clippy temiz. 13 yeni Rust testi, 4 yeni Python testi. 15 kanıt testi ve 4 Python testi eski kodda kaldı, yenisinde geçiyor. Biri, depodaki bütün becerilerin geçerli olduğunu ve silinen araç adlarını anmadığını sürekli denetler.
+
+### Denenmedi, Windows'ta denenecek
+
+1. `varlik.py` gerçek sitelere karşı denenmedi (bu ortamdan erişim yok): `python "data/beceriler/varlik-bulma/varlik.py" indir opengameart battle-theme-a deneme`.
+2. "Bilgisayarım neden yavaş" yaz; model `sistem-durumu` becerisini açmalı.
+3. `@kodlama'yı kullan` yaz; beceri yüklenmeli.
+4. Unity açıkken hatalı bir C# script yazdır; model `read_console` ile hatayı bulmalı.
+5. `uret.py` koduna dokunulmadı (Kaggle sistemi); yalnızca okundu.
+
+### Karar senin
+
+- `arac-index.db` içindeki `beceriler` ve `beceri_fts` tablolarına yazılıyor ama hiçbir yer okumuyor. Var olan testler ve `index_synced` alanı beklediği için bıraktım; kaldırılmasını öneririm.
+- Silme ekranı "diskten kalıcı olarak silinecek" diyor. Artık 90 gün geri alınabiliyor; metin arayüz sistemine ait.
+
+### Çakışabilecek dosyalar
+
+`memory/src/notes_skills.rs`, `memory/src/lib.rs` ve `extras.rs` (07 ile: 07 notları, bu dal becerileri çıkardı; ikisi birleşince `notes_skills.rs` boş kalır ve silinir), `agent_tools_exec.rs` (11, 12), `tools_memory.rs` (05, 07), `.gitignore` (bir satır).
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
