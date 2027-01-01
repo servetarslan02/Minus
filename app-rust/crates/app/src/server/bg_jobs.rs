@@ -621,15 +621,17 @@ pub(super) mod tests {
     #[cfg(windows)]
     #[test]
     fn stopping_a_job_kills_the_whole_process_tree() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Ayrı adres: boşalan portu aynı anda koşan başka bir testin sunucusu alamaz.
+        let host = "127.0.0.77";
+        let port = std::net::TcpListener::bind((host, 0)).unwrap().local_addr().unwrap().port();
         let _serial = crate::server::tests::bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         kill_all_bg_jobs();
         let (state, _dir) = crate::server::tests::make_test_state("bg_tree");
-        let script = format!("python -m http.server {port} --bind 127.0.0.1");
+        let script = format!("python -m http.server {port} --bind {host}");
         let started = try_exec_bg_job_tool(&state, "run_background_job", &json!({ "command": script, "cwd": std::env::temp_dir() })).unwrap();
         let id = serde_json::from_str::<Value>(&started).unwrap()["job_id"].as_str().unwrap_or_else(|| panic!("{started}")).to_string();
         let up = |want: bool| (0..100).any(|_| {
-            let ok = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() == want;
+            let ok = std::net::TcpStream::connect((host, port)).is_ok() == want;
             if !ok { std::thread::sleep(Duration::from_millis(100)); }
             ok
         });

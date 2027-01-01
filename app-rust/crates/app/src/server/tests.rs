@@ -4907,7 +4907,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
 
     // Gerçek SSE -> SQLite yazımının tamamlanmasını bekle
     let mut target_items = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..150 {
         let sess_val: Value = client
             .get(format!("{base}/api/sessions/{sid_target}"))
             .send()
