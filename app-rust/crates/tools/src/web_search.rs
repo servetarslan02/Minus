@@ -185,7 +185,7 @@ use std::time::{Duration, Instant};
     const HTTP_STATUS_MARKER: &str = "\n__MINUS_HTTP_STATUS__:";
 
     /// Gövde ile `curl`ün sona yazdığı HTTP durum kodunu ayırır.
-    fn split_status(raw: &str) -> Result<(&str, u16), Failure> {
+    pub(crate) fn split_status(raw: &str) -> Result<(&str, u16), Failure> {
         let (body, code) = raw.rsplit_once(HTTP_STATUS_MARKER).ok_or(Failure::Changed)?;
         Ok((body, code.trim().parse().map_err(|_| Failure::Changed)?))
     }
@@ -226,7 +226,11 @@ use std::time::{Duration, Instant};
     /// `curl` ile sıkı HTTPS/boyut/yönlendirme sınırlarıyla DuckDuckGo HTML POST araması yapar.
     fn search_ddg(query: &str, max_results: usize, limit: Duration) -> Result<Vec<Value>, Failure> {
         let raw = curl(&["--data-raw", &build_ddg_form_body(query), "https://html.duckduckgo.com/html/"], "", limit)?;
-        let (body, status) = split_status(&raw)?;
+        read_ddg_answer(&raw, max_results)
+    }
+
+    pub(crate) fn read_ddg_answer(raw: &str, max_results: usize) -> Result<Vec<Value>, Failure> {
+        let (body, status) = split_status(raw)?;
         read_ddg_page(status, body, max_results)
     }
 
