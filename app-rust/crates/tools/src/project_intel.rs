@@ -1,3 +1,4 @@
+use ignore::WalkBuilder;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -20,214 +21,34 @@ const SKIP_DIRS: &[&str] = &[
     "venv",
 ];
 
-struct GitignoreRule {
-    pattern: String,
-    negated: bool,
-    dir_prefix: String,
-}
-
-/// `.gitignore` kurallarını yükler (dizin, dosya adı, `*.uzantı`, `**/`, `!negation`, genel `*` glob ve göreli yol kalıpları).
-fn load_gitignore_rules_for(dir: &Path, dir_prefix: &str) -> Vec<GitignoreRule> {
-    const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
-    let gi_path = dir.join(".gitignore");
-    if fs::metadata(&gi_path).map(|m| m.len() > MAX_GITIGNORE_BYTES).unwrap_or(true) {
-        return Vec::new();
-    }
-    let Ok(raw) = fs::read_to_string(&gi_path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let (negated, body) = match l.strip_prefix('!') {
-                Some(rest) => (true, rest.trim()),
-                None => (false, l),
-            };
-            let mut s = body.replace('\\', "/");
-            while let Some(rest) = s.strip_prefix("**/") {
-                s = rest.to_string();
+fn build_project_walker(root: &Path) -> WalkBuilder {
+    let mut wb = WalkBuilder::new(root);
+    wb.max_depth(Some(7))
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
             }
-            let cleaned = s.trim_start_matches('/').trim_end_matches('/').to_string();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(GitignoreRule {
-                    pattern: cleaned,
-                    negated,
-                    dir_prefix: dir_prefix.to_string(),
-                })
+            if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+                return false;
             }
-        })
-        .collect()
-}
-
-fn load_gitignore_rules(root: &Path) -> Vec<GitignoreRule> {
-    load_gitignore_rules_for(root, "")
-}
-
-/// Basit `*` ve `?` joker karakter eşleştiricisi (case-insensitive ASCII).
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn rule_matches(name: &str, rel_path: &str, rule: &str) -> bool {
-    if rule.contains('/') {
-        if rule.contains('*') || rule.contains('?') {
-            glob_match(rule, rel_path)
-        } else {
-            rel_path.eq_ignore_ascii_case(rule)
-                || rel_path
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}/", rule.to_ascii_lowercase()))
-        }
-    } else if rule.contains('*') || rule.contains('?') {
-        glob_match(rule, name)
-    } else {
-        name.eq_ignore_ascii_case(rule)
-    }
-}
-
-fn matches_gitignore(name: &str, rel_path: &str, rules: &[GitignoreRule]) -> bool {
-    let mut ignored = false;
-    for r in rules {
-        let local_rel = if r.dir_prefix.is_empty() {
-            rel_path
-        } else if let Some(rest) = rel_path.strip_prefix(&format!("{}/", r.dir_prefix)) {
-            rest
-        } else {
-            continue;
-        };
-        if rule_matches(name, local_rel, &r.pattern) {
-            ignored = !r.negated;
-        }
-    }
-    ignored
-}
-
-#[derive(Default)]
-struct ProjectWalkState {
-    ext_counts: BTreeMap<String, usize>,
-    top_dirs: Vec<String>,
-    manifests: Vec<String>,
-    manifests_truncated: bool,
-    total_files: usize,
-    skipped_gitignore: usize,
-}
-
-fn walk_project_stats(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    rules: &[GitignoreRule],
-    state: &mut ProjectWalkState,
-) {
-    if depth > 6 || state.total_files >= 4000 {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    // Alt dizinlerdeki yerel `.gitignore` kurallarını da kapsama ekle.
-    let sub_rules: Option<Vec<GitignoreRule>> = if depth > 0 {
-        let rel_dir = dir
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let extra = load_gitignore_rules_for(dir, &rel_dir);
-        if extra.is_empty() {
-            None
-        } else {
-            let mut combined: Vec<GitignoreRule> = rules
-                .iter()
-                .map(|r| GitignoreRule {
-                    pattern: r.pattern.clone(),
-                    negated: r.negated,
-                    dir_prefix: r.dir_prefix.clone(),
-                })
-                .collect();
-            combined.extend(extra);
-            Some(combined)
-        }
-    } else {
-        None
-    };
-    let active_rules: &[GitignoreRule] = sub_rules.as_deref().unwrap_or(rules);
-
-    for ent in rd.flatten() {
-        let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') && name != ".github" {
-            continue;
-        }
-        let path = ent.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| name.clone());
-        if matches_gitignore(&name, &rel, active_rules) {
-            state.skipped_gitignore += 1;
-            continue;
-        }
-        if meta.is_dir() {
-            if SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                continue;
+            let name = entry.file_name().to_string_lossy();
+            if name.starts_with('.') && name != ".github" {
+                return false;
             }
-            if depth == 0 {
-                state.top_dirs.push(name);
-            }
-            walk_project_stats(root, &path, depth + 1, active_rules, state);
-        } else if meta.is_file() {
-            state.total_files += 1;
-            let low = name.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "requirements.txt"
-            ) || low.ends_with(".csproj")
-                || low.ends_with(".sln")
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name))
             {
-                if state.manifests.len() < 20 {
-                    state.manifests.push(path.to_string_lossy().to_string());
-                } else {
-                    state.manifests_truncated = true;
-                }
+                return false;
             }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("other")
-                .to_ascii_lowercase();
-            *state.ext_counts.entry(ext).or_insert(0) += 1;
-        }
-    }
+            true
+        });
+    wb
 }
 
 /// Çalışma klasörünü tarayıp teknoloji yığını, dosya dağılımı ve manifest özetini çıkarır (0 ek VRAM).
@@ -235,17 +56,53 @@ pub fn analyze_project(root: &Path) -> Value {
     if !root.is_dir() {
         return json!({ "ok": false, "error": format!("Klasör bulunamadı: {}", root.display()) });
     }
-    let rules = load_gitignore_rules(root);
-    let mut state = ProjectWalkState::default();
-    walk_project_stats(root, root, 0, &rules, &mut state);
-    let ProjectWalkState {
-        ext_counts,
-        mut top_dirs,
-        manifests,
-        manifests_truncated,
-        total_files,
-        skipped_gitignore,
-    } = state;
+    let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut top_dirs: Vec<String> = Vec::new();
+    let mut manifests: Vec<String> = Vec::new();
+    let mut manifests_truncated = false;
+    let mut total_files = 0usize;
+
+    for entry in build_project_walker(root).build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if entry.depth() == 1 {
+                top_dirs.push(entry.file_name().to_string_lossy().to_string());
+            }
+        } else if ft.is_file() {
+            if total_files >= 4000 {
+                break;
+            }
+            total_files += 1;
+            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "requirements.txt"
+            ) || low.ends_with(".csproj")
+                || low.ends_with(".sln")
+            {
+                if manifests.len() < 20 {
+                    manifests.push(path.to_string_lossy().to_string());
+                } else {
+                    manifests_truncated = true;
+                }
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("other")
+                .to_ascii_lowercase();
+            *ext_counts.entry(ext).or_insert(0) += 1;
+        }
+    }
 
     let manifest_names: Vec<String> = manifests
         .iter()
@@ -287,8 +144,6 @@ pub fn analyze_project(root: &Path) -> Value {
         "total_files_scanned": total_files,
         "truncated": total_files >= 4000,
         "manifests_truncated": manifests_truncated,
-        "skipped_by_gitignore": skipped_gitignore,
-        "gitignore_rules_loaded": rules.len(),
         "top_directories": top_dirs,
         "manifests": manifests,
         "extensions": top_exts.into_iter().map(|(e, c)| json!({ "ext": e, "count": c })).collect::<Vec<_>>()
@@ -540,7 +395,6 @@ mod tests {
         let res = analyze_project(&tmp);
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["total_files_scanned"], json!(1));
-        assert_eq!(res["skipped_by_gitignore"], json!(2));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -575,7 +429,6 @@ mod tests {
         assert_eq!(res["ok"], json!(true));
         // Sadece çalışma_notu.rs taranmalı (şifreler.bak, nested_junk, app.log ve depth>6 hariç)
         assert_eq!(res["total_files_scanned"], json!(1));
-        assert_eq!(res["skipped_by_gitignore"], json!(3));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -591,7 +444,6 @@ mod tests {
         let res = analyze_project(&tmp);
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["total_files_scanned"], json!(1));
-        assert_eq!(res["skipped_by_gitignore"], json!(1));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -630,7 +482,6 @@ mod tests {
         assert!(stack.iter().any(|v| v == "Node.js / JS / TS"), "PACKAGE.JSON Node olarak tanınmalı: {stack:?}");
         assert!(stack.iter().any(|v| v == "Go"), "Go.Mod Go olarak tanınmalı: {stack:?}");
         assert_eq!(res["manifests_truncated"], json!(false));
-        assert_eq!(res["skipped_by_gitignore"], json!(2), "temp_debug.log ve sub/hidden.secret atlanmalı");
 
         // >20 manifest tavanında manifests_truncated = true
         for i in 0..22 {

@@ -6076,6 +6076,24 @@ async fn regression_m20_code_intel_git_and_symbols_guards() {
     fs::write(src_dir.join("tasarım.rs"), "pub fn hesapla_oran() -> u32 { 42 }\n").unwrap();
     fs::write(data_dir.join("auth.json"), r#"{"api_keys":["SECRET_M20"]}"#).unwrap();
 
+    // Kod araçları: tanım, kullanım ve dosya özeti; gizli dosya ne sonuçta ne öneride çıkar.
+    let src = src_dir.display().to_string();
+    fs::write(src_dir.join("kullan.rs"), "fn f() { let _ = hesapla_oran(); }\n").unwrap();
+    let run = |tool: &str, args: Value| execute_agent_tool(&state, tool, &args).combined;
+    let found = run("find_symbol", json!({ "name": "hesapla_oran", "path": src }));
+    assert!(found.contains("tasarım.rs:1-1  fn  pub fn hesapla_oran() -> u32"), "{found}");
+    let uses = run("find_references", json!({ "name": "hesapla_oran", "path": src }));
+    assert!(uses.contains("  def  ") && uses.contains("kullan.rs:1  use  "), "{uses}");
+    let near = run("find_symbol", json!({ "name": "hesapla_oram", "path": src }));
+    assert!(near.contains("Closest names: hesapla_oran"), "{near}");
+    let outline = run("file_outline", json!({ "path": src_dir.join("tasarım.rs").display().to_string() }));
+    assert!(outline.contains("1 symbols") && outline.contains("1-1  fn  "), "{outline}");
+    for tool in ["file_outline", "find_symbol", "find_references"] {
+        let refused = run(tool, json!({ "name": "x", "path": r"C:\Windows" }));
+        assert!(refused.contains("Güvenlik engeli"), "{tool}: {refused}");
+        assert!(run(tool, json!({})).contains("requires"), "{tool}");
+    }
+
     // P0-1: analyze_project ve ast_search korumalı yolları reddetmeli
     let ap_win = execute_agent_tool(&state, "analyze_project", &json!({ "path": r"C:\Windows" }));
     assert!(ap_win.combined.contains("Güvenlik engeli"), "analyze_project C:\\Windows engellemeli: {}", ap_win.combined);

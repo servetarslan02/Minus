@@ -442,6 +442,27 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 Err(e) => format!("Error: ast_search: {e}"),
             }
         }
+        "file_outline" | "find_symbol" | "find_references" => {
+            use minus_tools::symbols;
+            let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let number = |key: &str| args.get(key).and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok());
+            let needs = if name == "file_outline" { "path" } else { "name" };
+            let Some(asked) = arg(needs) else { return format!("Error: {name} requires '{needs}'.") };
+            let workspace = session_workspace(state, sid);
+            let target = arg("path").map_or_else(|| workspace.clone(), |p| workspace.join(p));
+            let blocked = |p: &Path| is_protected_windows_path(p) || is_sensitive_filename(p);
+            if blocked(&target) || has_symlink_component(&target, Some(&workspace)) {
+                return "Güvenlik engeli: Korumalı ya da gizli dosyada kod araması yapılamaz.".to_string();
+            }
+            let limit = number("limit").unwrap_or(50);
+            let closest = |none: bool| if none { symbols::suggest_symbols(&target, asked, 3, &blocked) } else { Vec::new() };
+            let result = match name {
+                "file_outline" => symbols::outline(&target).map(|syms| short_results::symbol_outline(&workspace, &target, &syms, number("skip").unwrap_or(0))),
+                "find_symbol" => symbols::find_symbol(&target, asked, &blocked).map(|f| short_results::symbol_matches(&workspace, asked, &f, limit, &closest(f.items.is_empty()))),
+                _ => symbols::find_references(&target, asked, &blocked).map(|f| short_results::symbol_references(&workspace, asked, &f, limit, &closest(f.items.is_empty()))),
+            };
+            result.unwrap_or_else(|e| format!("Error: {name}: {e}"))
+        }
         "create_skill" => {
             let arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
             let written = match minus_memory::create_skill(&state.paths.skills_dir, arg("name"), arg("description"), arg("content")) {

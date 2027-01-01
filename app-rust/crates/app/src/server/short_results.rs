@@ -158,6 +158,55 @@ pub(super) fn code_matches(found: &Value) -> String {
     out + &join(rows.iter().map(|m| format!("{}:{}: {}", text(m, "file"), m["line"], text(m, "text"))).collect(), 10_000, "No match. A pattern has to be a whole construct: a function needs its body, as in fn $NAME($$$) { $$$ }. Use search_files for plain text.")
 }
 
+fn rel_display(path: &Path, base: &Path) -> String {
+    path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+const CODE_LINES: usize = 50;
+const OUTLINE_LINES: usize = 150;
+
+fn symbol_kind(s: &minus_tools::symbols::Symbol) -> String {
+    s.parent.as_ref().map_or_else(|| s.kind.as_str().into(), |p| format!("{} in {p}", s.kind.as_str()))
+}
+
+/// Yol bir kez yazılır; satır aralığı modele dosyanın hangi parçasını okuyacağını söyler.
+pub(super) fn symbol_outline(base: &Path, file: &Path, syms: &[minus_tools::symbols::Symbol], skip: usize) -> String {
+    let name = rel_display(file, base);
+    if syms.is_empty() {
+        return format!("No symbols found in {name}.");
+    }
+    let mut lines = vec![format!("{name}: {} symbols (lines, kind, signature)", syms.len())];
+    lines.extend(syms.iter().skip(skip).take(OUTLINE_LINES).map(|s| format!("{}-{}  {}  {}", s.line, s.end_line, symbol_kind(s), s.signature)));
+    let shown = skip.saturating_add(OUTLINE_LINES);
+    if syms.len() > shown {
+        lines.push(format!("(+{} more; call again with skip={shown})", syms.len() - shown));
+    }
+    lines.join("\n")
+}
+
+/// Bulunan satırlar; kesildiyse ya da süre dolduysa bunu ve aramanın nasıl daraltılacağını söyler.
+fn code_lines<T>(found: &minus_tools::symbols::Found<T>, limit: usize, what: &str, query: &str, suggestions: &[String], line: impl Fn(&T) -> String) -> String {
+    let mut lines: Vec<String> = found.items.iter().take(limit.clamp(1, CODE_LINES)).map(line).collect();
+    if found.items.is_empty() {
+        let close = if suggestions.is_empty() { String::new() } else { format!(" Closest names: {}", suggestions.join(", ")) };
+        lines.push(format!("No {what} of '{query}' in code.{close}"));
+    } else if found.items.len() > lines.len() {
+        lines.push(format!("(+{} more; pass a narrower path)", found.items.len() - lines.len()));
+    }
+    if !found.complete {
+        lines.push("(the folder is too large to scan fully; pass a narrower path for a complete answer)".into());
+    }
+    lines.join("\n")
+}
+
+pub(super) fn symbol_matches(base: &Path, query: &str, found: &minus_tools::symbols::Found<minus_tools::symbols::Symbol>, limit: usize, suggestions: &[String]) -> String {
+    code_lines(found, limit, "definition", query, suggestions, |s| format!("{}:{}-{}  {}  {}", rel_display(&s.file, base), s.line, s.end_line, symbol_kind(s), s.signature))
+}
+
+pub(super) fn symbol_references(base: &Path, query: &str, found: &minus_tools::symbols::Found<minus_tools::symbols::Reference>, limit: usize, suggestions: &[String]) -> String {
+    code_lines(found, limit, "use", query, suggestions, |r| format!("{}:{}  {}  {}", rel_display(&r.file, base), r.line, if r.is_definition { "def" } else { "use" }, r.text))
+}
+
 pub(super) fn project(found: &Value) -> String {
     if found["ok"] != true {
         return format!("Error: {}", text(found, "error"));
@@ -168,11 +217,10 @@ pub(super) fn project(found: &Value) -> String {
     let extensions: Vec<String> = found["extensions"].as_array().into_iter().flatten().map(|e| format!("{} {}", text(e, "ext"), e["count"])).collect();
     let more = |key: &str| if found[key] == true { " (list cut short)" } else { "" };
     let mut out = format!(
-        "{root}\nStack: {}\nFiles: {}{}, {} skipped by .gitignore\nFile types: {}\nTop folders: {}\nManifests: {}{}",
+        "{root}\nStack: {}\nFiles: {}{} (ignored ones not counted)\nFile types: {}\nTop folders: {}\nManifests: {}{}",
         words("tech_stack").join(", "),
         found["total_files_scanned"],
         more("truncated"),
-        found["skipped_by_gitignore"],
         extensions.join(", "),
         words("top_directories").join(", "),
         manifests.join(", "),
