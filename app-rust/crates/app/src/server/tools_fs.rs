@@ -1869,9 +1869,45 @@ fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> Strin
             if timed_out {
                 t.push_str("[UYARI: 15 sn sınırına ulaşıldı; sonuçlar kısmi.]\n");
             }
+            if let Some(hint) = code_hint(&t, query, &base, &workspace) {
+                t.push_str(&hint);
+            }
             t
         }
     }
+}
+
+/// Aranan şey bir kod adıysa tanımının tam satır aralığı, tek dosyadaki işlev listesiyse kısa yolu.
+fn code_hint(found: &str, query: &str, base: &Path, workspace: &Path) -> Option<String> {
+    const DEFINES: &[&str] = &["fn", "def", "class", "struct", "enum", "trait", "interface", "function", "func", "type", "record"];
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let asked = words(query);
+    if asked.len() != 1 || asked[0] != query {
+        let lists_code = asked.iter().any(|w| DEFINES.contains(&w.as_str())) && base.is_file();
+        return (lists_code && minus_tools::symbols::outline(base).is_ok())
+            .then(|| "[Hint: file_outline (call_expert_tool) lists this file's functions and classes with their line ranges in one call.]\n".to_string());
+    }
+    let mut file: Option<&str> = None;
+    let mut files: Vec<&str> = Vec::new();
+    for line in found.lines() {
+        match line.split_once(':').filter(|(n, _)| n.trim().parse::<u64>().is_ok()) {
+            Some((_, text)) => {
+                let defines = words(text).windows(2).any(|w| w[1] == query && DEFINES.contains(&w[0].as_str()));
+                if let Some(f) = file.filter(|f| defines && !files.contains(f)) {
+                    files.push(f);
+                }
+            }
+            None => file = Some(line.trim()),
+        }
+    }
+    let mut out = String::new();
+    for name in files.into_iter().take(3) {
+        let symbols = minus_tools::symbols::outline(&workspace.join(name)).unwrap_or_default();
+        for s in symbols.iter().filter(|s| *s.name == *query) {
+            out.push_str(&format!("[Definition: {name}:{}-{}  {}]\n", s.line, s.end_line, s.signature));
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn search_documents_in_dir(

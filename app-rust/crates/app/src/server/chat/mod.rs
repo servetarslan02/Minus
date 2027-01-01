@@ -539,6 +539,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let mut completed_rounds: u32 = 0;
         let mut consecutive_overflow_retries: u8 = 0;
         let mut text_loop_nudges: u8 = 0;
+        let mut silence_returned = false;
         // Motor bağlamın taştığını bildirdiyse sonraki tur, doluluğa bakmadan sıkıştırmayla başlar.
         let mut force_compact: Option<&'static str> = None;
         let mut last_persisted_ctx: u64 = est_tokens;
@@ -873,6 +874,13 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     for recall_txt in pending_recalls {
                         append_user_message_merged(&mut messages, &recall_txt);
                     }
+                    continue;
+                }
+                // Yalnız düşünüp duran model kullanıcıyı yanıtsız bırakmaz: bir kez geri döner.
+                let cancelled = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+                if round_text.trim().is_empty() && !silence_returned && !cancelled && review.is_none() && returned_draft.is_none() && round + 1 < max_agent_rounds {
+                    silence_returned = true;
+                    append_user_message_merged(&mut messages, "[SİSTEM]: Son adımında ne araç çağırdın ne de yanıt yazdın. İş bitmediyse gereken aracı çağır; bittiyse sonucu kullanıcıya yaz.");
                     continue;
                 }
                 let mut failed_checks: Vec<String> = Vec::new();

@@ -1788,6 +1788,22 @@ async fn restarted_app_sends_the_same_text_the_engine_kept() {
     }
 }
 
+/// Model araçtan sonra yalnız düşünüp durursa bir kez geri döner; yine susarsa tur biter, döngüye girmez.
+#[tokio::test]
+async fn a_model_that_only_thinks_is_asked_once_for_its_answer() {
+    let silent = json!({ "reasoning_content": "Ekrana bakmalıyım." });
+    for (last, answered) in [(json!({ "content": "Sayfa hazır." }), true), (silent.clone(), false)] {
+        let answers = vec![tool_call("c1", "list_directory", json!({ "path": "." })), silent.clone(), last];
+        let chat = LongChat::with_engine("sessiz", 0, scripted_engine(32_768, answers).await).await;
+        review_off(&chat.state);
+        let reply = chat.send("Klasöre bak").await;
+        let requests = chat.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2]["messages"].to_string().contains("ne de yanıt yazdın"));
+        assert_eq!(format!("{reply:?}").contains("Sayfa hazır."), answered);
+    }
+}
+
 #[tokio::test]
 async fn old_tool_output_is_pruned_before_a_summary_and_stays_pruned_after_restart() {
     let read = |i: usize| tool_call(&format!("c{i}"), "read_file", json!({ "path": format!("d{i}.txt") }));
@@ -6082,6 +6098,10 @@ async fn regression_m20_code_intel_git_and_symbols_guards() {
     let run = |tool: &str, args: Value| execute_agent_tool(&state, tool, &args).combined;
     let found = run("find_symbol", json!({ "name": "hesapla_oran", "path": src }));
     assert!(found.contains("tasarım.rs:1-1  fn  pub fn hesapla_oran() -> u32"), "{found}");
+    let searched = run("search_files", json!({ "query": "hesapla_oran", "path": src }));
+    assert!(searched.contains("[Definition: ") && searched.contains(":1-1  pub fn hesapla_oran() -> u32]"), "{searched}");
+    let listed = run("search_files", json!({ "query": "fn \\w+", "regex": true, "path": src_dir.join("tasarım.rs") }));
+    assert!(listed.contains("file_outline"), "{listed}");
     let uses = run("find_references", json!({ "name": "hesapla_oran", "path": src }));
     assert!(uses.contains("  def  ") && uses.contains("kullan.rs:1  use  "), "{uses}");
     let near = run("find_symbol", json!({ "name": "hesapla_oram", "path": src }));
