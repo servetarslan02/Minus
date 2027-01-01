@@ -88,12 +88,32 @@ use serde_json::{Map, Value};
             || (low.contains(" karakter:") && low.contains(':'))
     }
 
+    /// PowerShell 7 hatası kimlik satırı taşımaz, tek satırdır: `Get-Item: Cannot find path …`. Çıkış kodu, hata son
+    /// komutta değilse 0 kalır; bu satır tanınmazsa başarısız adım başarı sayılır.
+    fn is_ps7_error_line(line: &str) -> bool {
+        // Başlık gibi duran `Content-Type: …` satırları hata sanılmasın diye yalnız PowerShell'in kendi fiilleri sayılır.
+        const VERBS: &[&str] = &[
+            "Add", "Clear", "Compare", "Compress", "Connect", "ConvertFrom", "ConvertTo", "Copy", "Disable", "Enable", "Expand", "Export",
+            "Find", "ForEach", "Format", "Get", "Import", "Install", "Invoke", "Join", "Measure", "Move", "New", "Out", "Push", "Read",
+            "Receive", "Register", "Remove", "Rename", "Resolve", "Restart", "Save", "Select", "Send", "Set", "Sort", "Split", "Start",
+            "Stop", "Test", "Uninstall", "Unregister", "Update", "Wait", "Where", "Write",
+        ];
+        const KINDS: &[&str] = &["ParserError", "RuntimeException", "InvalidArgument", "InvalidOperation", "MethodInvocationException"];
+        let Some((head, message)) = line.split_once(':') else { return false };
+        let cmdlet = head.split_once('-').is_some_and(|(verb, noun)| {
+            VERBS.contains(&verb) && noun.starts_with(|c: char| c.is_ascii_uppercase()) && noun.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        cmdlet || KINDS.contains(&head) || message.contains("is not recognized as a name of a cmdlet")
+    }
+
     /// PowerShell'in (İngilizce ve Türkçe) konum, `CategoryInfo` ve `FullyQualifiedErrorId` satırlarını ayıklar.
     /// Parça parça gelen çıktıda da çalışır: karar her zaman bütün satıra bakılarak verilir, satır sonları korunur.
     #[derive(Default)]
     pub struct PsErrorFilter {
         /// Satır sonu henüz gelmemiş parça.
         pending: String,
+        /// Süren satırın bütünü; parça parça gösterilmiş olsa da karar tamamına bakılarak verilir.
+        raw: String,
         /// Bu satırın başı verildi; kalanı olduğu gibi geçer.
         mid_line: bool,
         last: String,
@@ -113,11 +133,16 @@ use serde_json::{Map, Value};
             let mut rest = chunk;
             while let Some(end) = rest.find('\n') {
                 self.pending.push_str(&rest[..end]);
+                self.raw.push_str(&rest[..end]);
+                self.judge_raw();
                 rest = &rest[end + 1..];
                 let line = std::mem::take(&mut self.pending);
                 self.line(line.trim_end(), &mut out);
             }
             self.pending.push_str(rest);
+            if self.raw.len() < 1000 {
+                self.raw.push_str(rest);
+            }
             // `Parola: ` gibi satır sonu olmayan istemler beklemeden görünür.
             let start = self.pending.trim_start();
             let maybe_noise = ["+", "At ", "Sat", "sat"].iter().any(|p| start.starts_with(p) || p.starts_with(start));
@@ -141,6 +166,7 @@ use serde_json::{Map, Value};
         /// Akış bitti: bekleyen son satır ve tekrar sayısı.
         pub fn finish(&mut self) -> String {
             let mut out = String::new();
+            self.judge_raw();
             if !self.pending.is_empty() {
                 let line = std::mem::take(&mut self.pending);
                 self.line(line.trim_end(), &mut out);
@@ -150,6 +176,10 @@ use serde_json::{Map, Value};
             }
             self.repeats = 0;
             out
+        }
+
+        fn judge_raw(&mut self) {
+            self.cmdlet_error |= is_ps7_error_line(&std::mem::take(&mut self.raw));
         }
 
         fn close_line(&mut self, out: &mut String) {
@@ -638,6 +668,20 @@ use serde_json::{Map, Value};
             let mut prompt = PsErrorFilter::default();
             assert_eq!(prompt.push("Parola: "), "Parola: ");
             let mut native = PsErrorFilter::default();
+            // PowerShell 7'nin gerçek çıktısı: kimlik satırı yok, çıkış kodu da 0.
+            for (text, failed) in [
+                ("Get-Item: Cannot find path '/yok' because it does not exist.\n", true),
+                ("yok-boyle: The term 'yok-boyle' is not recognized as a name of a cmdlet, function, script file, or executable program.\n", true),
+                ("ParserError: \nLine |\n", true),
+                ("RuntimeException: Attempted to divide by zero.\n", true),
+                ("warning: unused import: `a`\nContent-Type: text/html\nRe-run: no\nx86-64: ok\nerror: could not compile\n", false),
+            ] {
+                let mut whole = PsErrorFilter::default();
+                whole.push(text);
+                let mut pieces = PsErrorFilter::default();
+                text.split_inclusive(' ').for_each(|p| drop(pieces.push(p)));
+                assert_eq!((whole.cmdlet_error, pieces.cmdlet_error), (failed, failed), "{text}");
+            }
             native.push("cargo : x\n    + FullyQualifiedErrorId : NativeCommandError\n");
             assert!(!native.cmdlet_error);
         }

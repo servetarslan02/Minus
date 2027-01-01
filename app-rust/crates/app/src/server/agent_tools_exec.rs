@@ -50,6 +50,9 @@ fn execute_agent_tool_impl(
         if let Err(reason) = guard::check_command(cmd_str) {
             return ToolExecResult::error_only(format!("Güvenlik engeli: {reason}"), started.elapsed().as_millis() as u64);
         }
+        if let Some(error) = super::shell_host::too_long(cmd_str) {
+            return ToolExecResult::error_only(error, started.elapsed().as_millis() as u64);
+        }
         let cwd = match resolve_command_cwd(state, sid, args) {
             Ok(p) => p,
             Err(reason) => return ToolExecResult::error_only(reason, started.elapsed().as_millis() as u64),

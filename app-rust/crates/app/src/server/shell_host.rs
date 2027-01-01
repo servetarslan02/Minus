@@ -19,6 +19,12 @@ pub(crate) fn has_pwsh() -> bool {
     })
 }
 
+/// Windows bir komut satırında 32.767 harften fazlasını kabul etmez; model anlamsız bir sistem hatası yerine yolu görür.
+pub(crate) fn too_long(script: &str) -> Option<String> {
+    let length = script.encode_utf16().count() + script.matches('"').count();
+    (length > 31_000).then(|| format!("Error: the command is too long ({length} characters, Windows allows about 31000). Save it with write_file as a .ps1 file and run that file."))
+}
+
 fn hide_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -55,6 +61,10 @@ pub(crate) fn command(script: &str, cwd: &Path, sid: Option<&str>) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if pwsh {
+        // PowerShell 7 hatalarını `PlainText` ayarında bile renk kodlarıyla yazar; kodlar modele gürültü olarak gider.
+        cmd.env("TERM", "dumb");
+    }
     if let Some(s) = sid.filter(|v| !v.trim().is_empty()) {
         cmd.env("MINUS_SESSION_ID", s);
     }
@@ -74,6 +84,12 @@ mod tests {
             .output()
             .unwrap();
         (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn a_command_windows_cannot_start_names_the_way_out() {
+        assert!(too_long(&"x".repeat(30_000)).is_none());
+        assert!(too_long(&"ğ\"".repeat(11_000)).is_some_and(|e| e.contains("write_file")));
     }
 
     #[test]

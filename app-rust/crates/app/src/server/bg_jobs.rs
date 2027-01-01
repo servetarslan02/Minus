@@ -18,6 +18,10 @@ const RECALL_OUTPUT_CHARS: usize = 4000;
 const POLL: Duration = Duration::from_millis(100);
 /// Süreç çıktıktan sonra borularda kalan çıktının beklenme süresi. Alt süreç boruyu açık tutabilir, o yüzden sınırlıdır.
 const DRAIN: Duration = Duration::from_secs(2);
+/// Yeni işin ilk sonucu: hemen çöken komut "çalışıyor" görünmesin, sunucunun yazdığı adres ayrı çağrı istemesin.
+const FIRST_LOOK: Duration = Duration::from_secs(3);
+/// Çıktı bu kadar susunca ilk bakış biter.
+const FIRST_LOOK_QUIET: Duration = Duration::from_millis(600);
 const MAX_HELD_LINE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,8 @@ struct JobState {
     status: Status,
     exit_code: Option<i32>,
     finished_ms: Option<i64>,
+    /// Bitmiş hâlini model bir araç sonucunda gördü; aynı haber ikinci kez gönderilmez.
+    reported: bool,
     child: Option<Child>,
     /// İşin bütün süreçlerini birlikte durdurmak için.
     processes: Option<Job>,
@@ -96,7 +102,7 @@ impl BgJob {
             started_ms,
             session_id: sid.map(String::from),
             output,
-            state: Mutex::new(JobState { status: Status::Running, exit_code: None, finished_ms: None, child: Some(child), processes }),
+            state: Mutex::new(JobState { status: Status::Running, exit_code: None, finished_ms: None, reported: false, child: Some(child), processes }),
             finished: Condvar::new(),
         });
         {
@@ -114,9 +120,13 @@ impl BgJob {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if watched.finish(exit, exited_ms)
+                && !locked(&watched.state).reported
                 && let (Some(state), Some(sid), Some(runtime)) = (state, watched.session_id.as_deref(), runtime)
             {
                 deliver_recall(&state, &runtime, sid, watched.recall_message());
+                if locked(&watched.state).reported {
+                    watched.forget_recall();
+                }
             }
         });
         job
@@ -198,12 +208,61 @@ impl BgJob {
         map
     }
 
+    fn recall_title(&self) -> String {
+        format!("[Arka Plan İşi Tamamlandı: {}]", self.id)
+    }
+
+    fn forget_recall(&self) {
+        let Some(sid) = &self.session_id else { return };
+        let title = self.recall_title();
+        let mut all = locked(&BG_RECALLS);
+        if let Some(pending) = all.get_mut(sid) {
+            pending.retain(|m| !m.starts_with(&title));
+            if pending.is_empty() {
+                all.remove(sid);
+            }
+        }
+    }
+
+    /// İş ya biter ya da ilk çıktısını verip susar; ikisi de olmazsa `FIRST_LOOK` sonunda döner.
+    fn first_look(&self) {
+        let deadline = Instant::now() + FIRST_LOOK;
+        let (mut length, mut since) = (0, Instant::now());
+        while Instant::now() < deadline && self.is_running() {
+            let now = locked(&self.output).len();
+            if now != length {
+                (length, since) = (now, Instant::now());
+            } else if length > 0 && since.elapsed() >= FIRST_LOOK_QUIET {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// Modele giden görünüm. Komutu model zaten yazdı, yinelenmez.
+    fn report(&self, sid: Option<&str>, tail_chars: usize) -> Map<String, Value> {
+        if sid.is_some() && sid == self.session_id.as_deref() {
+            let over = {
+                let mut s = locked(&self.state);
+                s.reported |= s.status != Status::Running;
+                s.reported
+            };
+            if over {
+                self.forget_recall();
+            }
+        }
+        let mut report = self.summary();
+        report.remove("command");
+        report.insert("output".to_string(), json!(self.output_tail(tail_chars)));
+        report
+    }
+
     fn recall_message(&self) -> String {
         let s = self.summary();
         let code = s["exit_code"].as_i64().map_or_else(|| "yok".to_string(), |c| c.to_string());
         format!(
-            "[Arka Plan İşi Tamamlandı: {}] durum={}, çıkış={code}, süre={}ms\nKomut: {}\nÇıktı:\n{}",
-            self.id,
+            "{} durum={}, çıkış={code}, süre={}ms\nKomut: {}\nÇıktı:\n{}",
+            self.recall_title(),
             s["status"].as_str().unwrap_or_default(),
             s["elapsed_ms"],
             self.command,
@@ -417,6 +476,9 @@ pub(super) fn promote_child_to_bg_job(
 fn start_job(state_arc: Option<&Arc<AppState>>, state: &AppState, sid: Option<&str>, args: &Value) -> Result<Arc<BgJob>, String> {
     let command = text_arg(args, &["command", "cmd"]).ok_or("command gerekli")?;
     guard::check_command(command).map_err(|reason| format!("Güvenlik engeli: {reason}"))?;
+    if let Some(error) = super::shell_host::too_long(command) {
+        return Err(error);
+    }
     let cwd = resolve_command_cwd(state, sid, args)?;
     // Sayım ile kayıt arasında başka iş açılmasın.
     static STARTING: Mutex<()> = Mutex::new(());
@@ -449,17 +511,26 @@ fn job_arg(args: &Value) -> Result<Arc<BgJob>, String> {
 
 fn start_report(state_arc: Option<&Arc<AppState>>, state: &AppState, sid: Option<&str>, args: &Value) -> Result<Value, String> {
     let job = start_job(state_arc, state, sid, args)?;
-    Ok(json!({ "ok": true, "job_id": job.id, "pid": job.pid, "status": "running", "recall": state_arc.is_some() && sid.is_some(), "cwd": job.cwd, "command": job.command }))
+    let mut report = first_report(&job, sid);
+    report.insert("recall".to_string(), json!(state_arc.is_some() && sid.is_some()));
+    if report["ok"] == false { Err(Value::Object(report).to_string()) } else { Ok(Value::Object(report)) }
 }
 
-fn view_report(args: &Value) -> Result<Value, String> {
+/// Başlatılan işin ilk hâli; hemen hatayla çıkan iş başarısız başlatmadır.
+fn first_report(job: &BgJob, sid: Option<&str>) -> Map<String, Value> {
+    job.first_look();
+    let mut report = job.report(sid, RECALL_OUTPUT_CHARS);
+    report.insert("ok".to_string(), json!(report["status"] != "failed"));
+    report
+}
+
+fn view_report(sid: Option<&str>, args: &Value) -> Result<Value, String> {
     let job = job_arg(args)?;
     let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
     let tail_chars = args.get("tail_chars").and_then(Value::as_u64).unwrap_or(8000).clamp(500, 32_000) as usize;
     drop(job.finished.wait_timeout_while(locked(&job.state), Duration::from_millis(wait_ms), |s| s.status == Status::Running));
-    let mut report = job.summary();
+    let mut report = job.report(sid, tail_chars);
     report.insert("ok".to_string(), json!(true));
-    report.insert("output".to_string(), json!(job.output_tail(tail_chars)));
     Ok(Value::Object(report))
 }
 
@@ -494,12 +565,12 @@ pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -
 pub(super) fn run_bg_job_tool(state_arc: Option<&Arc<AppState>>, state: &AppState, sid: Option<&str>, name: &str, args: &Value) -> Option<Result<String, String>> {
     let report = match name {
         "run_background_job" => start_report(state_arc, state, sid, args),
-        "view_background_job" => view_report(args),
+        "view_background_job" => view_report(sid, args),
         "list_background_jobs" => Ok(list_report()),
         "stop_background_job" | "kill_background_job" => stop_report(args),
         _ => return None,
     };
-    Some(report.map(|v| v.to_string()).map_err(|e| json!({ "ok": false, "error": e }).to_string()))
+    Some(report.map(|v| v.to_string()).map_err(|e| if e.starts_with('{') { e } else { json!({ "ok": false, "error": e }).to_string() }))
 }
 
 #[cfg(test)]
@@ -579,7 +650,7 @@ pub(super) mod tests {
     }
 
     fn wait_done(job: &BgJob) -> Value {
-        view_report(&json!({ "job_id": job.id, "wait_ms": 10_000 })).unwrap()
+        view_report(None, &json!({ "job_id": job.id, "wait_ms": 10_000 })).unwrap()
     }
 
     const LONG: &str = "ping -n 60 127.0.0.1 > nul";
@@ -645,6 +716,46 @@ pub(super) mod tests {
         let started = Instant::now();
         assert_eq!(wait_done(&job)["status"], "done");
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_start_report_tells_what_happened_first() {
+        let _serial = locked(bg_job_test_lock());
+        let started = Instant::now();
+        let crashed = first_report(&run_cmd("echo port dolu& exit /b 4"), None);
+        assert_eq!((&crashed["ok"], &crashed["status"], &crashed["exit_code"]), (&json!(false), &json!("failed"), &json!(4)), "{crashed:?}");
+        assert!(crashed["output"].as_str().unwrap().contains("port dolu"));
+        assert!(started.elapsed() < Duration::from_secs(2), "biten iş beklenmez: {:?}", started.elapsed());
+        let server = run_cmd(&format!("echo http://localhost:5173& {LONG}"));
+        let up = first_report(&server, None);
+        assert_eq!((&up["ok"], &up["status"]), (&json!(true), &json!("running")));
+        assert!(up["output"].as_str().unwrap().contains("localhost:5173"), "adres için ikinci çağrı gerekmesin: {up:?}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        server.stop();
+    }
+
+    /// Modelin sonucunu gördüğü iş, tur sonunda aynı çıktıyla bir tur daha açtırmamalı.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_the_model_has_seen_is_not_sent_again() {
+        let _serial = locked(bg_job_test_lock());
+        let (state, _dir, requests) = app_with_model("bg_gorulen", Duration::from_secs(3), "tamam").await;
+        let sid = new_session(&state).await;
+        let track = |script: &str| {
+            let child = Command::new("cmd.exe").args(["/d", "/c", script]).stdin(std::process::Stdio::null()).spawn().unwrap();
+            BgJob::track(Some(&state), Some(&sid), script, Path::new("."), child, Arc::default(), Vec::new(), now_ms())
+        };
+        // Sohbette yanıt sürüyor: haber tur sonunu bekler.
+        let _turn = start_turn(&state, &sid, &json!({ "content": "soru" }), TurnStart::ReplaceActive).await;
+        let (seen, unseen) = (track("ping -n 2 127.0.0.1 > nul"), track("ping -n 2 127.0.0.1 > nul"));
+        let id = seen.id.clone();
+        let view_sid = sid.clone();
+        let report = tokio::task::spawn_blocking(move || view_report(Some(&view_sid), &json!({ "job_id": id, "wait_ms": 10_000 })).unwrap()).await.unwrap();
+        assert_eq!(report["status"], "done");
+        assert!(report.get("command").is_none(), "modelin kendi komutu geri gönderilmez");
+        let told = |job: &BgJob| locked(&requests).iter().any(|r| r["messages"].to_string().contains(&job.recall_title()));
+        eventually("görülmeyen işin haberi modele gitti", || told(&unseen)).await;
+        assert!(!told(&seen), "aynı sonuç ikinci kez gönderildi");
     }
 
     #[test]

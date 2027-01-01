@@ -244,7 +244,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
         : resultDelta
         ? (prev.result || "") + resultDelta
         : prev.result;
-    const bgMatch = String(nextResult || "").match(/"job_id"\s*:\s*"(job_\d+)"|arka plan işine \((job_\d+)\)/i);
+    const bgMatch = String(nextResult || "").match(/"job_id"\s*:\s*"(job_\w+)"|arka plan işine \((job_\w+)\)/i);
     const nextBgJobId = (bgMatch && (bgMatch[1] || bgMatch[2])) || prev.bgJobId || "";
     next[idx] = {
       ...prev,
@@ -274,7 +274,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
     };
   } else {
     const initResult = result !== undefined ? result : "";
-    const bgMatch = String(initResult || "").match(/"job_id"\s*:\s*"(job_\d+)"|arka plan işine \((job_\d+)\)/i);
+    const bgMatch = String(initResult || "").match(/"job_id"\s*:\s*"(job_\w+)"|arka plan işine \((job_\w+)\)/i);
     const initBgJobId = (bgMatch && (bgMatch[1] || bgMatch[2])) || "";
     next.push({
       type: "tool",
