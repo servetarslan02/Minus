@@ -10,6 +10,7 @@ import { basenameOf, detectMediaKind } from "../../utils/media.js";
 
 const Model3DViewer = lazy(() => import("../Model3DViewer.jsx"));
 const DataTableCard = lazy(() => import("../DataTableCard.jsx"));
+const PdfView = lazy(() => import("./PdfView.jsx"));
 
 const MAX_TEXT_BYTES = 1024 * 1024;
 
@@ -46,7 +47,7 @@ function UnknownFile({ path, alt, ext }) {
   );
 }
 
-const WAIT = { "3d": ["Model açılıyor", 360], table: ["Tablo okunuyor", 240], json: ["Dosya okunuyor", 160] };
+const WAIT = { "3d": ["Model açılıyor", 360], pdf: ["PDF açılıyor", 560], table: ["Tablo okunuyor", 240], json: ["Dosya okunuyor", 160] };
 
 /** Yerel bir dosyayı türüne uygun görüntüleyiciyle gösterir. */
 const LocalFile = React.memo(function LocalFile({ path, alt = "", theme, full = false }) {
@@ -56,7 +57,7 @@ const LocalFile = React.memo(function LocalFile({ path, alt = "", theme, full = 
   if (kind === "audio") return <AudioView {...props} />;
   if (kind === "video") return <VideoView {...props} />;
   if (kind === "text") return <div className="media-block" data-full={full || undefined}><TextFile {...props} theme={theme} ext={ext} /></div>;
-  const View = { "3d": Model3DViewer, table: DataTableCard, json: DataTableCard }[kind];
+  const View = { "3d": Model3DViewer, pdf: PdfView, table: DataTableCard, json: DataTableCard }[kind];
   if (!View) return <div className="media-block"><UnknownFile path={path} alt={alt} ext={ext} /></div>;
   const [title, height] = WAIT[kind];
   return (
