@@ -6762,3 +6762,6 @@ mod motor_testleri;
 
 #[path = "yukleme_testleri.rs"]
 mod yukleme_testleri;
+
+#[path = "ofis_testleri.rs"]
+mod ofis_testleri;

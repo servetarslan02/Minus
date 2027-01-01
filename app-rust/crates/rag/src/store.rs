@@ -2,6 +2,7 @@
 
 use crate::{
     embeddings::{embed_from, embed_sources, mask_private_keys, EmbedRole, EmbedSource},
+    extractors::is_document,
     load_embed_config, schema, text, EmbedConfig,
 };
 use minus_core::now_ms;
@@ -69,7 +70,8 @@ pub fn plain_path(path: &Path) -> String {
 /// Uzantısı kod ya da ayar dosyası olan belgede `#` başlık değil, yorumdur.
 fn is_code(path: &str) -> bool {
     let extension = path.rsplit_once('.').map_or("", |(_, e)| e);
-    !path.contains("://") && !matches!(extension.to_ascii_lowercase().as_str(), "" | "md" | "markdown" | "txt" | "html" | "htm" | "pdf" | "docx" | "csv")
+    let extension = extension.to_ascii_lowercase();
+    !path.contains("://") && !is_document(&extension) && !matches!(extension.as_str(), "" | "md" | "markdown" | "txt" | "html" | "htm" | "csv")
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

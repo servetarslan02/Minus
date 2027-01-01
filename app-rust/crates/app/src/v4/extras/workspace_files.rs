@@ -1,7 +1,7 @@
 use axum::{extract::{Query, State}, Json};
 use minus_agent::AppState;
 use minus_core::now_ms;
-use minus_rag::{decode_text, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic};
+use minus_rag::{decode_text, extract_document, extract_image_ocr_windows, is_document};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -226,8 +226,7 @@ pub async fn api_workspace_file_read(
         }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let extracted = match ext.as_str() {
-            "pdf" => extract_pdf_text_basic(&p),
-            "docx" => extract_docx_text(&p),
+            ext if is_document(ext) => extract_document(&p),
             "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&p),
             _ => std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| decode_text(&b).ok_or_else(|| "Dosya metin değil.".to_string())),
         };
@@ -399,8 +398,7 @@ pub async fn api_chat_extract_attachment(
             .unwrap_or("")
             .to_ascii_lowercase();
         let extracted = match ext.as_str() {
-            "pdf" => extract_pdf_text_basic(&tmp_path),
-            "docx" => extract_docx_text(&tmp_path),
+            ext if is_document(ext) => extract_document(&tmp_path),
             "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&tmp_path),
             _ => decode_attached_text(&bytes),
         };
