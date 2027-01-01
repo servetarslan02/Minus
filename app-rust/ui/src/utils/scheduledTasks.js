@@ -1,6 +1,6 @@
 /** Zamanlanmış görevlerin ekrandaki metinleri. */
 
-const KINDS = { prompt: "Komut", rag_sync: "Belge eşitleme", health: "Sağlık denetimi" };
+const KINDS = { prompt: "Model işi", rag_sync: "Belge eşitleme", health: "Sağlık denetimi" };
 const LAST_DATE = 8.64e15;
 
 export function kindLabel(kind) {

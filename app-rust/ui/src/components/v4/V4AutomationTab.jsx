@@ -12,7 +12,7 @@ const KINDS = {
   rag_sync: { label: "Belgeleri güncelle", field: "Klasör", hint: "Boşsa notlar klasörü" },
   health: { label: "Sağlık kontrolü", field: "Not", hint: "İsteğe bağlı" },
 };
-const NEW_TASK = { name: "", every: "day", time: "09:00", day: "1", cron: "", action_kind: "prompt", prompt: "" };
+const NEW_TASK = { name: "", every: "day", time: "09:00", day: "1", cron: "", at: "", action_kind: "prompt", prompt: "" };
 
 /** `part`: "schedule" sayfanın kendisi, "git" ve "import" başka sayfalara yerleşen bölümler. */
 export default function V4AutomationTab({ part = "schedule", toast, onStatusChange }) {
@@ -59,7 +59,8 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
   const createTask = async () => {
     if (!taskForm.name.trim()) return toast?.("Görev adı gerekli.", "err");
     const sched = cronOf(taskForm);
-    if (sched.split(/\s+/).filter(Boolean).length !== 5) {
+    if (taskForm.every === "once" && !sched) return toast?.("Gün ve saat seç.", "err");
+    if (taskForm.every === "cron" && sched.split(" ").filter(Boolean).length !== 5) {
       return toast?.("Cron ifadesi beş bölümden oluşmalı, örneğin 0 9 * * *", "err");
     }
     const rawVal = taskForm.prompt.trim();
@@ -253,6 +254,7 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
           </Field>
           <Field label="Ne sıklıkla" span={taskForm.every === "week" ? 2 : 3}>
             <select value={taskForm.every} onChange={(e) => setPlan({ every: e.target.value })} className="ui-input">
+              <option value="once">Bir kez</option>
               <option value="day">Her gün</option>
               <option value="workday">Hafta içi</option>
               <option value="week">Haftada bir</option>
@@ -267,13 +269,18 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
               </select>
             </Field>
           )}
+          {taskForm.every === "once" && (
+            <Field label="Gün ve saat" span={2}>
+              <input type="datetime-local" value={taskForm.at} onChange={(e) => setPlan({ at: e.target.value })} className="ui-input" />
+            </Field>
+          )}
           {taskForm.every === "cron" ? (
             <Field label="Cron" span={2}>
               <input value={taskForm.cron} onChange={(e) => setPlan({ cron: e.target.value })} placeholder="0 9 * * *" className="ui-input font-mono" />
             </Field>
           ) : (
-            taskForm.every !== "hour" && (
-              <Field label="Saat" span={taskForm.every === "week" ? 2 : 2}>
+            !["hour", "once"].includes(taskForm.every) && (
+              <Field label="Saat" span={2}>
                 <input type="time" value={taskForm.time} onChange={(e) => setPlan({ time: e.target.value })} className="ui-input" />
               </Field>
             )

@@ -16,6 +16,11 @@ pub(super) fn execute_agent_tool_with_ctx(
             Ok(cwd) => tools_fs::with_shell_history(state_arc, sid, &cwd, run),
             Err(_) => run(),
         },
+        "schedule_task" => {
+            let started = std::time::Instant::now();
+            let text = tools_schedule::schedule_task(state_arc, args);
+            ToolExecResult::from_text(text, started.elapsed().as_millis() as u64)
+        }
         _ => run(),
     }
 }
@@ -234,6 +239,26 @@ fn execute_agent_tool_impl(
     ToolExecResult::from_text(txt, started.elapsed().as_millis() as u64)
 }
 
+/// Sculta'nın yazacağı dosyalar (`out`, `path`, `paths`) yalnızca adla verildiyse sohbetin klasörüne konur; yoksa
+/// Minus'un kendi klasörüne düşer ve model onları arar. Sonuçta tam yol görünür.
+fn sculta_files_in_chat(state: &AppState, sid: Option<&str>, mut args: Value) -> Value {
+    let fix = |v: &mut Value| {
+        let Some(path) = v.as_str().map(str::trim).filter(|p| !p.is_empty()).map(|p| resolve_fs_tool_path(state, sid, p, true)) else { return };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        *v = json!(path.display().to_string());
+    };
+    for key in ["out", "path", "paths"] {
+        match args.get_mut(key) {
+            Some(Value::Array(items)) => items.iter_mut().for_each(fix),
+            Some(one) => fix(one),
+            None => {}
+        }
+    }
+    args
+}
+
 pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name: &str, args: &Value) -> String {
     if let Some(res) = try_exec_fs_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_memory_tool(state, name, args) { return res; }
@@ -338,7 +363,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 return "Error: 'tool' name is required (eval, inspect, tx, export).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-            call_sculta_mcp_persistent(&state.paths.root, tool, &t_args)
+            let text = call_sculta_mcp_persistent(&state.paths.root, tool, &sculta_files_in_chat(state, sid, t_args));
+            if text.starts_with("Hata:") { text + &tool_catalog::mcp_usage_hint(&state.paths.arac_index_db, "sculta", tool) } else { text }
         }
         "desktop_control" => {
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -853,5 +879,21 @@ mod command_wait_tests {
         let started = std::time::Instant::now();
         assert!(wait_for_command(&mut long, soon(20_000), "s:durdur").is_err());
         assert!(started.elapsed() < Duration::from_secs(5) && long.try_wait().unwrap().is_some(), "süreç hâlâ çalışıyor");
+    }
+}
+
+#[cfg(test)]
+mod sculta_tests {
+    use super::*;
+
+    #[test]
+    fn plain_model_names_land_in_the_chat_folder() {
+        let (state, _dir) = crate::server::tests::make_test_state("sculta_klasor");
+        let sid = "sculta-sohbeti";
+        let folder = session_workspace(&state, Some(sid));
+        let full = env::temp_dir().join("yol.png").display().to_string();
+        let args = sculta_files_in_chat(&state, Some(sid), json!({ "code": "x", "out": ["kutu.glb", full.clone()], "path": "a.stl", "scene": true }));
+        assert!(Path::new(args["out"][0].as_str().unwrap()).starts_with(&folder) && Path::new(args["path"].as_str().unwrap()).starts_with(&folder), "{args}");
+        assert!(args["out"][1] == full.as_str() && args["scene"] == true && args["code"] == "x");
     }
 }

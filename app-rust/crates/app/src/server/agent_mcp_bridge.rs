@@ -1321,7 +1321,9 @@ pub(super) fn call_sculta_mcp_persistent(
     if !cli.is_file() {
         return format!("Hata: sculta-3d kurulu değil ({}).", cli.display());
     }
-    let explicit_save = args.get("output_path").or_else(|| args.get("path")).and_then(|v| v.as_str());
+    // Önizleme PNG'si zaten istenen yere yazılır; gösterilen görsel de o dosyadır, ikinci kopya açılmaz.
+    let named = ["out", "path", "paths"].into_iter().filter_map(|k| args.get(k)).flat_map(|v| v.as_array().map_or_else(|| vec![v], |a| a.iter().collect()));
+    let explicit_save = named.filter_map(Value::as_str).find(|p| p.to_ascii_lowercase().ends_with(".png") && is_under_allowed_roots(std::path::Path::new(p), root));
     let _turn = SCULTA.turn();
     match SCULTA.call(&McpTarget::stdio(&find_node_exe(), &[&cli.to_string_lossy()]), tool, args.clone()) {
         Ok(val) => {

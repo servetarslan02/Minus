@@ -2,7 +2,8 @@
 const DAYS = ["Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi"];
 export const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0].map((n) => ({ value: String(n), label: DAYS[n] }));
 
-export function cronOf({ every, time = "09:00", day = "1", cron = "" }) {
+export function cronOf({ every, time = "09:00", day = "1", cron = "", at = "" }) {
+  if (every === "once") return at ? `@${at.slice(0, 16)}` : "";
   const [h, m] = time.split(":").map((x) => Number(x) || 0);
   if (every === "hour") return `${m} * * * *`;
   if (every === "day") return `${m} ${h} * * *`;
@@ -12,6 +13,8 @@ export function cronOf({ every, time = "09:00", day = "1", cron = "" }) {
 }
 
 export function cronText(cron) {
+  const once = /^@(\d{4}-\d\d-\d\dT\d\d:\d\d)$/.exec(String(cron || "").trim());
+  if (once) return `Bir kez, ${new Date(once[1]).toLocaleString("tr-TR", { dateStyle: "medium", timeStyle: "short" })}`;
   const parts = String(cron || "").trim().split(/\s+/);
   const [m, h, dom, mon, dow] = parts;
   const num = (s) => /^\d{1,2}$/.test(s);

@@ -6274,14 +6274,11 @@ async fn p1_security_regressions_paket_22_to_27() {
         .unwrap();
     assert_eq!(r_mem_big.status(), StatusCode::BAD_REQUEST);
 
-    // 5. /api/local-image & /api/local-media: outside root & .json rejected with 403
-    let r_img_out = client
-        .get(format!("{base}/api/local-image"))
-        .query(&[("path", outside.join("secret.png").to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_img_out.status(), StatusCode::FORBIDDEN);
+    // 5. /api/local-image & /api/local-media: bilgisayarın her yerindeki resim gösterilir; korunan klasör ve .json 403
+    let image = |path: String| client.get(format!("{base}/api/local-image")).query(&[("path", path)]);
+    let outside_image = outside.join("secret.png").to_string_lossy().into_owned();
+    assert_eq!(image(outside_image).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(image("C:\\Windows\\System32\\config\\x.png".into()).send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
     let r_media_json = client
         .get(format!("{base}/api/local-media"))
@@ -6291,17 +6288,17 @@ async fn p1_security_regressions_paket_22_to_27() {
         .unwrap();
     assert_eq!(r_media_json.status(), StatusCode::FORBIDDEN);
 
-    // 5b. /api/file: tablo kartı çalışma alanındaki CSV'yi mutlak yolla okur; dışarısı 400, gizli dosyalar 403
+    // 5b. /api/file: tablo kartı bilgisayarın her yerindeki CSV'yi mutlak yolla okur; gizli dosyalar hiçbir yazılışla okunmaz
     let table = state.paths.root.join("tablo.csv");
     std::fs::write(&table, "a;b\n1;2\n").unwrap();
     std::fs::write(state.paths.root.join("auth.json"), "{}").unwrap();
-    std::fs::write(outside.join("disari.csv"), "x").unwrap();
+    std::fs::write(outside.join("disari.csv"), "a;b\n1;2\n").unwrap();
     for (path, want) in [
         (table.to_string_lossy().into_owned(), StatusCode::OK),
         ("tablo.csv".to_string(), StatusCode::OK),
         ("auth.json".to_string(), StatusCode::FORBIDDEN),
-        (state.paths.root.join("auth.json").to_string_lossy().into_owned(), StatusCode::FORBIDDEN),
-        (outside.join("disari.csv").to_string_lossy().into_owned(), StatusCode::BAD_REQUEST),
+        (state.paths.root.join("auth.json").to_string_lossy().into_owned(), StatusCode::BAD_REQUEST),
+        (outside.join("disari.csv").to_string_lossy().into_owned(), StatusCode::OK),
     ] {
         let r = client.get(format!("{base}/api/file")).query(&[("path", &path)]).send().await.unwrap();
         assert_eq!(r.status(), want, "{path}");

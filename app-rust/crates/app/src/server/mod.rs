@@ -116,6 +116,7 @@ mod skills_api;
 pub(crate) mod tools_fs;
 pub(crate) use tools_fs::is_protected_windows_path;
 mod tools_memory;
+mod tools_schedule;
 mod workspace_api;
 mod lifecycle;
 mod media_api;

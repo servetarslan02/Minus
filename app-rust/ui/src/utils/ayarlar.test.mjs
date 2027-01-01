@@ -86,6 +86,8 @@ test("zamanlama: sıklık ve saat cron ifadesine döner, ifade okunur yazılır"
   assert.equal(cronText("5 9 * * 1-5"), "Hafta içi 09:05");
   assert.equal(cronText(cronOf({ every: "week", time: "18:30", day: "0" })), "Her Pazar 18:30");
   assert.equal(cronText("*/7 2 1 * *"), "*/7 2 1 * *");
+  assert.equal(cronOf({ every: "once", at: "2027-01-05T09:30" }), "@2027-01-05T09:30");
+  assert.match(cronText("@2027-01-05T09:30"), /^Bir kez, .*2027.*09:30$/);
 });
 
 test("motor değişince yalnız onun ayarları görünür, ötekinin yazılmış değeri durur", () => {

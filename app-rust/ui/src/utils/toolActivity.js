@@ -17,6 +17,7 @@ const TOOLS = {
   list_background_jobs: ["job", "Arka plan işlerine bakılıyor", "Arka plan işlerine bakıldı", "kez işlere bakıldı"],
   stop_background_job: ["job", "İş durduruluyor", "İş durduruldu", "iş durduruldu"],
   spawn_subagent: ["agent", "Yardımcı çalışıyor", "Yardımcı bitirdi", "yardımcı çalıştı"],
+  schedule_task: ["plan", "Zamanlayıcı ayarlanıyor", "Zamanlayıcı ayarlandı", "zamanlama"],
   web_search: ["web", "Web'de aranıyor", "Web'de arandı", "web araması"],
   web_fetch_content: ["web", "Sayfa okunuyor", "Sayfa okundu", "sayfa okundu"],
   browser_control: ["web", "Tarayıcıda", "Tarayıcıda", "tarayıcı adımı"],

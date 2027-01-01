@@ -1013,6 +1013,9 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 .collect();
             let prev_hist_len = db_tool_history.len();
             // Denetim, kullanıcının öteki dosyalarına ve hesaplarına dokunamaz.
+            for (_, tool, args, refused) in calls_to_run.iter_mut().filter(|c| c.3.is_none()) {
+                *refused = tools_schedule::windows_task_refusal(tool, args, &content_bg);
+            }
             if let Some((g, watch)) = guard.take() {
                 let (log, st, sid, mut calls) = (std::mem::take(&mut turn_log), state_bg.clone(), sid_bg.clone(), calls_to_run.clone());
                 let checked = tokio::task::spawn_blocking(move || {
