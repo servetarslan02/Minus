@@ -153,7 +153,7 @@ export function useMessageActions({
       }
     }
     if (prevUserIdx < 0) {
-      toast("Bu yanıt sıkıştırma öncesi bir tura ait olduğu için yeniden üretilemiyor.", "err");
+      toast("Bu yanıt özetlenen bölümde kaldığı için yeniden üretilemez.", "err");
       return;
     }
     const { text: promptText, attachments } = sentParts(messages[prevUserIdx]);

@@ -408,7 +408,7 @@ export function useSessionCrud({
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast("Sohbet Markdown olarak indirildi.");
+    toast("Sohbet dosyaya kaydedildi.");
   };
 
   return { newChat, openSession, deleteSession, requestDeleteSession, toggleStarSession, startRenameSession, cancelRenameSession, commitRenameSession, exportChatMarkdown };

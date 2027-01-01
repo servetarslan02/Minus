@@ -13,14 +13,14 @@ export const PanelButton = React.forwardRef(function PanelButton({ icon: Icon, l
 });
 
 /** Düğmeye bağlı menü. `items`: `{ id, label, icon?, hint?, checked?, danger?, disabled?, onSelect }`; `null` ayraçtır. */
-export function PanelMenu({ label = "Seçenekler", icon = MoreHorizontal, active = false, items }) {
+export function PanelMenu({ label = "Seçenekler", icon = MoreHorizontal, active = false, side = "bottom", align = "end", testId, items }) {
   return (
     <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild>
-        <PanelButton icon={icon} label={label} active={active} />
+        <PanelButton icon={icon} label={label} active={active} data-testid={testId} />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content align="end" sideOffset={4} collisionPadding={8} className="panel-menu">
+        <DropdownMenu.Content side={side} align={align} sideOffset={4} collisionPadding={8} className="panel-menu">
           {items.map((it, i) => {
             if (!it) return <DropdownMenu.Separator key={`ayraç${i}`} className="panel-menu-line" />;
             const Item = it.checked === undefined ? DropdownMenu.Item : DropdownMenu.CheckboxItem;

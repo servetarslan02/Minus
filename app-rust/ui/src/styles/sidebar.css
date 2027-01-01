@@ -166,3 +166,67 @@
 .sb-settings:hover {
   background: var(--bg-hover);
 }
+.sb-more {
+  width: 100%;
+  height: 32px;
+  margin-top: 4px;
+  padding: 0 10px;
+  border-radius: 9px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sb-more:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.sb-jobs {
+  flex-shrink: 0;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.sb-jobs-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.sb-jobs-head > button:first-child {
+  display: flex;
+  height: 32px;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border-radius: 9px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.sb-jobs-head > button:first-child:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.sb-jobs-head small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.sb-jobs ul {
+  max-height: 190px;
+  overflow-y: auto;
+}
+.sb-jobs li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 2px 5px 9px;
+}
+.sb-jobs li .panel-btn {
+  width: 26px;
+  height: 26px;
+}
+.sb-jobs li .panel-btn + .panel-btn {
+  margin-left: -8px;
+}

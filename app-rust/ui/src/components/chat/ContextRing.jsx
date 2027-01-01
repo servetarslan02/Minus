@@ -1,9 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import { Minimize2 } from "lucide-react";
 import { fmtCtx } from "../../api.js";
 import { computeContextRingState } from "../../utils/contextMath.js";
-import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
+import Pop from "../Popover.jsx";
+import { Button } from "../ui.jsx";
+
+const tr = (n) => Number(n || 0).toLocaleString("tr-TR");
+const share = (part, whole) => (whole > 0 ? (part / whole) * 100 : 0);
+
+/** Sohbetin modelin belleğinde tuttuğu yer: düğmede yüzde, açılınca neyin ne kadar tuttuğu. */
 export default function ContextRing({
   sessionId,
   streaming,
@@ -17,32 +22,10 @@ export default function ContextRing({
   compacting = false,
   canCompact = false,
 }) {
-  const [hovered, setHovered] = useState(false);
-  const [pinned, setPinned] = useState(false);
-  const [compactFeedback, setCompactFeedback] = useState(null);
-  const wrapRef = useRef(null);
+  const [told, setTold] = useState(null);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
-
-  useEffect(() => {
-    setCompactFeedback(null);
-  }, [sessionId]);
-
-  useEffect(() => {
-    if (!pinned) return;
-    const onDocClick = (e) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target)) setPinned(false);
-    };
-    const onKey = (e) => {
-      if (e.key === "Escape") setPinned(false);
-    };
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [pinned]);
+  useEffect(() => setTold(null), [sessionId]);
 
   const state = computeContextRingState({
     streaming,
@@ -74,291 +57,66 @@ export default function ContextRing({
     isWarn,
     compacted = false,
   } = state;
-  const statusColor = isDanger ? "var(--danger-text)" : isWarn ? "var(--warning-text)" : "var(--text-secondary)";
-
-  const categories = isStrataExact
+  const parts = isStrataExact
     ? [
-        { id: "cached", label: "Önbellek (Cached)", tokens: strataCached, color: "#34d399" },
-        { id: "reading", label: "Okunan (Reading)", tokens: strataReading, color: "#56b4e9" },
-        { id: "answer", label: "Yanıt (Answer)", tokens: strataAnswer, color: "#f0b44c" },
+        ["Hazır duran", strataCached, "var(--ctx-1)"],
+        ["Yeni okunan", strataReading, "var(--ctx-2)"],
+        ["Yanıt", strataAnswer, "var(--ctx-3)"],
       ]
     : [
-        { id: "sys", label: compacted ? "Sistem, Araçlar & Özet" : "Sistem & Araç Şeması", tokens: tokSystem, color: "#9b8afb" },
-        { id: "user", label: "Kullanıcı Mesajları", tokens: tokUser, color: "#56b4e9" },
-        { id: "asst", label: "Asistan Yanıtları", tokens: tokAssistant, color: "#34d399" },
-        { id: "think", label: "Düşünme (Reasoning)", tokens: tokThink, color: "#f0b44c" },
-        { id: "tool", label: "Araç Çıktıları", tokens: tokTool, color: "#e86068" },
+        [compacted ? "Özet, kurallar ve araçlar" : "Kurallar ve araçlar", tokSystem, "var(--ctx-4)"],
+        ["Mesajların", tokUser, "var(--ctx-2)"],
+        ["Yanıtlar", tokAssistant, "var(--ctx-1)"],
+        ["Düşünme", tokThink, "var(--ctx-3)"],
+        ["Araç çıktıları", tokTool, "var(--ctx-5)"],
       ];
-  const activeCats = categories.filter((c) => c.tokens > 0);
-  const showCard = hovered || pinned;
+  const bar = parts.filter(([, n]) => n > 0).map(([name, n, color]) => <i key={name} style={{ width: `${Math.max(1.5, share(n, activeLimit))}%`, background: color }} />);
+  const level = isDanger ? "full" : isWarn ? "high" : undefined;
+
+  const compact = async () => {
+    const clicked = sessionId;
+    const before = totalUsed;
+    setTold(null);
+    const res = await onCompact();
+    if (sessionIdRef.current !== clicked || !res) return;
+    if (!res.ok) setTold({ tone: "danger", text: res.error || "Sohbet özetlenemedi." });
+    else if (res.compacted) setTold({ text: `${res.removed_items} mesaj özetlendi, ${fmtCtx(before)} yerine ${fmtCtx(Number(res.new_context_len || 0))} yer tutuyor.` });
+    else setTold({ text: res.reason || "Özetlenecek kadar eski mesaj yok." });
+  };
 
   return (
-    <div
-      ref={wrapRef}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className="@2xl:relative shrink-0 select-none"
+    <Pop
+      label="Sohbet belleği"
+      side="top"
+      className="pop-context"
+      trigger={
+        <button type="button" className="dock-btn" title={`Sohbet belleği: ${tr(totalUsed)} / ${fmtCtx(activeLimit)}`} aria-label={`Sohbet belleği %${pct} dolu`}>
+          <span className="ctx-bar hidden @lg:flex" aria-hidden="true">{bar}</span>
+          <span className="tabular" data-level={level}>%{pct}</span>
+        </button>
+      }
     >
-      {/* Yatay mini çok-renkli bağlam çubuğu tetikleyicisi */}
-      <button
-        type="button"
-        onClick={() => setPinned((p) => !p)}
-        style={{
-          boxShadow: "var(--surface-highlight)",
-          borderColor: pinned
-            ? "var(--border-strong)"
-            : isDanger
-              ? "var(--danger-border)"
-              : isWarn
-                ? "var(--warning-border)"
-                : undefined,
-        }}
-        className="h-8 px-2.5 rounded-lg border border-[var(--border)] hover:border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-hover)] flex items-center gap-2 transition cursor-pointer"
-        aria-label={`Context %${pct}`}
-      >
-        <div className="hidden @lg:flex w-12 h-1.5 rounded-full bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] overflow-hidden">
-          {activeCats.map((c) => {
-            const w = Math.max(2, (c.tokens / activeLimit) * 100);
-            return (
-              <div
-                key={c.id}
-                style={{ width: `${w}%`, backgroundColor: c.color }}
-                className="h-full first:rounded-l-full last:rounded-r-full"
-              />
-            );
-          })}
-        </div>
-        <span
-          className="text-[12px] font-mono font-semibold tabular leading-none"
-          style={{ color: statusColor }}
-        >
-          %{pct}
-        </span>
-      </button>
-
-      {/* Claude Code /context tarzı detaylı dağılım kartı */}
-      <AnimatePresence>
-        {showCard && (
-          <motion.div
-            key="ctx-popover"
-            initial={{ opacity: 0, y: 6, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 4, scale: 0.96 }}
-            transition={SPRING_SNAPPY}
-            className="glass-panel absolute bottom-full right-0 mb-2.5 w-[312px] max-w-full p-3.5 rounded-2xl z-50 space-y-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <div className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                  Context
-                </div>
-                <div className="text-[12px] font-mono tabular text-[var(--text-muted)] mt-0.5">
-                  {totalUsed.toLocaleString()} / {fmtCtx(activeLimit)} token
-                </div>
-              </div>
-              <span
-                className="text-[15px] font-mono font-bold tabular"
-                style={{ color: isDanger ? "var(--danger)" : isWarn ? "var(--warning)" : "var(--text-primary)" }}
-              >
-                %{pct}
-              </span>
-            </div>
-
-            {/* Çok renkli segmentli doluluk çubuğu */}
-            <div className="h-2.5 w-full rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] overflow-hidden flex gap-[1px] p-[1px]">
-              {activeCats.map((c) => {
-                const w = Math.max(1.5, (c.tokens / activeLimit) * 100);
-                return (
-                  <motion.div
-                    key={c.id}
-                    initial={{ width: 0 }}
-                    animate={{ width: `${w}%` }}
-                    transition={{ duration: 0.3, ease: EASE_OUT_EXPO }}
-                    style={{ backgroundColor: c.color }}
-                    className="h-full first:rounded-l-full last:rounded-r-full"
-                    title={`${c.label}: ${c.tokens.toLocaleString()} tok`}
-                  />
-                );
-              })}
-            </div>
-
-            {/* Kategori bazlı harcama listesi */}
-            <div className="space-y-1.5">
-              {categories.map((c) => {
-                const catPct = activeLimit > 0 ? ((c.tokens / activeLimit) * 100).toFixed(1) : "0.0";
-                const empty = c.tokens <= 0;
-                return (
-                  <div
-                    key={c.id}
-                    className={`flex items-center justify-between gap-2 text-[12px] ${
-                      empty ? "opacity-45" : ""
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="w-2 h-2 rounded-[3px] shrink-0"
-                        style={{ backgroundColor: c.color }}
-                      />
-                      <span className="text-[var(--text-secondary)] truncate">{c.label}</span>
-                    </div>
-                    <div className="flex items-center gap-2 font-mono tabular shrink-0">
-                      <span className="text-[var(--text-primary)] font-medium">
-                        {c.tokens > 0 ? fmtCtx(c.tokens) : "0"}
-                      </span>
-                      <span className="text-[12px] text-[var(--text-muted)] w-10 text-right">
-                        %{catPct}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-
-              <div className="flex items-center justify-between gap-2 text-[12px] pt-1.5 border-t border-[var(--border-subtle)]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="w-2 h-2 rounded-[3px] bg-[var(--bg-canvas)] border border-[var(--border-strong)] shrink-0" />
-                  <span className="text-[var(--text-muted)]">Boş Alan</span>
-                </div>
-                <div className="flex items-center gap-2 font-mono tabular shrink-0">
-                  <span className="text-[var(--text-secondary)] font-medium">{fmtCtx(remaining)}</span>
-                  <span className="text-[12px] text-[var(--text-muted)] w-10 text-right">
-                    %{activeLimit > 0 ? Math.max(0, 100 - (totalUsed / activeLimit) * 100).toFixed(1) : "0.0"}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {compactFeedback && (
-              <div
-                className={`px-2.5 py-2 rounded-xl border text-[12px] leading-snug ${
-                  compactFeedback.tone === "ok"
-                    ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success-text)]"
-                    : compactFeedback.tone === "err"
-                    ? "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger-text)]"
-                    : "bg-[var(--bg-hover)] border-[var(--border)] text-[var(--text-secondary)]"
-                }`}
-              >
-                {compactFeedback.text}
-              </div>
-            )}
-
-            {onCompact && (
-              <button
-                type="button"
-                disabled={streaming || compacting || !canCompact}
-                onClick={async () => {
-                  setPinned(true);
-                  const clickedSid = sessionId;
-                  const beforeTok = totalUsed;
-                  setCompactFeedback(null);
-                  const res = await onCompact();
-                  if (sessionIdRef.current !== clickedSid) return;
-                  if (res?.ok && res.compacted) {
-                    const afterTok = Number(res.new_context_len || 0);
-                    setCompactFeedback({
-                      tone: "ok",
-                      text: `✓ Sıkıştırıldı: ${res.removed_items} mesaj özetlendi (${fmtCtx(beforeTok)} → ${fmtCtx(afterTok)}).`,
-                    });
-                  } else if (res?.ok) {
-                    setCompactFeedback({
-                      tone: "info",
-                      text: res.reason || "Sıkıştırılacak yeterli eski mesaj yok.",
-                    });
-                  } else if (res) {
-                    setCompactFeedback({
-                      tone: "err",
-                      text: `✕ ${res.error || "Bağlam sıkıştırılamadı."}`,
-                    });
-                  }
-                }}
-                className={`w-full h-8 px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-[12px] font-semibold transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                  pct >= 75
-                    ? "glass-btn-accent"
-                    : "glass-btn text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-                title="Eski mesajları modele özet olarak gönderir, sohbet geçmişi silinmez"
-              >
-                <Minimize2 className="w-3.5 h-3.5" />
-                {compacting
-                  ? "Sıkıştırılıyor…"
-                  : pct >= 75
-                  ? `Context'i Sıkıştır (%${pct})`
-                  : "Context'i Sıkıştır"}
-              </button>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
+      <div className="ctx-head">
+        <h3 className="pop-title">Sohbet belleği</h3>
+        <strong className="tabular" data-level={level}>%{pct}</strong>
+      </div>
+      <span className="ctx-bar" aria-hidden="true">{bar}</span>
+      <dl className="ctx-list">
+        {[...parts, ["Boş", remaining, ""]].map(([name, n, color]) => (
+          <div key={name} data-empty={n <= 0 || undefined}>
+            <dt><i style={{ background: color || "var(--border-strong)" }} aria-hidden="true" />{name}</dt>
+            <dd>{fmtCtx(Math.max(0, n)) || "0"}</dd>
+            <dd>%{share(Math.max(0, n), activeLimit).toFixed(1).replace(".", ",")}</dd>
+          </div>
+        ))}
+      </dl>
+      {told && <p role="status" className="pop-note" data-tone={told.tone}>{told.text}</p>}
+      {onCompact && (
+        <Button variant={pct >= 75 ? "primary" : "secondary"} className="w-full" disabled={streaming || compacting || !canCompact} title="Eski mesajlar modele özet olarak gider, sohbetten silinmez" onClick={compact}>
+          <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
+          {compacting ? "Özetleniyor" : "Eski mesajları özetle"}
+        </Button>
+      )}
+    </Pop>
   );
 }
-
-export const EFFORT_OPTIONS = [
-  {
-    id: "off",
-    label: "Off",
-    short: "Off",
-    level: 0,
-    fillPct: 0,
-    color: "var(--text-muted)",
-    glow: "none",
-    barBg: "var(--border-strong)",
-    isMax: false,
-  },
-  {
-    id: "auto",
-    label: "Auto",
-    short: "Auto",
-    level: 2,
-    fillPct: 50,
-    color: "#3b82f6",
-    glow: "0 0 12px -2px rgba(59, 130, 246, 0.38)",
-    barBg: "linear-gradient(90deg, #3b82f6, #60a5fa)",
-    isMax: false,
-  },
-  {
-    id: "low",
-    label: "Low",
-    short: "Low",
-    level: 1,
-    fillPct: 25,
-    color: "#56b4e9",
-    glow: "0 0 12px -2px rgba(86, 180, 233, 0.36)",
-    barBg: "linear-gradient(90deg, #56b4e9, #7cc4fa)",
-    isMax: false,
-  },
-  {
-    id: "medium",
-    label: "Medium",
-    short: "Medium",
-    level: 2,
-    fillPct: 50,
-    color: "#34d399",
-    glow: "0 0 13px -2px rgba(52, 211, 153, 0.38)",
-    barBg: "linear-gradient(90deg, #34d399, #56b4e9)",
-    isMax: false,
-  },
-  {
-    id: "high",
-    label: "High",
-    short: "High",
-    level: 3,
-    fillPct: 75,
-    color: "#f0b44c",
-    glow: "0 0 14px -2px rgba(240, 180, 76, 0.40)",
-    barBg: "linear-gradient(90deg, #f0b44c, #ee8c58, #e86068)",
-    isMax: false,
-  },
-  {
-    id: "xhigh",
-    label: "X-High",
-    short: "X-High",
-    level: 4,
-    fillPct: 100,
-    color: "#9b8afb",
-    glow: "0 0 18px -2px rgba(155, 138, 251, 0.48)",
-    barBg: "linear-gradient(90deg, #9b8afb, #e879a9, #f0b44c, #56b4e9)",
-    isMax: true,
-  },
-];
-
-// Claude Code tarzı yatay kademeli efor çubuğu ve xhigh prizma ışıltı efekti

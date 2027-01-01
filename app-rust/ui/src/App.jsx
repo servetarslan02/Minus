@@ -33,7 +33,6 @@ class UiErrorBoundary extends React.Component {
 }
 import { BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { registerConfirmHandler } from "./utils/confirmDialog.js";
-import { AnimatePresence, motion } from "framer-motion";
 import LiveErrorBanner from "./components/LiveErrorBanner.jsx";
 import CompareModal from "./components/CompareModal.jsx";
 import ReviewPanel from "./components/ReviewPanel.jsx";
@@ -362,8 +361,6 @@ export default function App() {
     inputTextRef.current = input;
   }, [input]);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const modelPopRef = useRef(null);
-  const svcPopRef = useRef(null);
   const slashPopRef = useRef(null);
   const slashBtnRef = useRef(null);
   const [latestCheckpoint, setLatestCheckpoint] = useState(null);
@@ -394,8 +391,6 @@ export default function App() {
   const [runningSessionIds, setRunningSessionIds] = useState([]);
   const [completedUnreadIds, setCompletedUnreadIds] = useState([]);
   const [tokenMeta, setTokenMeta] = useState("");
-  const [modelPopOpen, setModelPopOpen] = useState(false);
-  const [svcPopOpen, setSvcPopOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const slashNavByKeyRef = useRef(false);
@@ -565,8 +560,7 @@ export default function App() {
     setSlots, setLiveMetrics, setSessionCtxById,
     setRunningSessionIds, setCompletedUnreadIds, toast,
     activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
-    scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
-    svcPopOpen, setSvcPopOpen, svcPopRef,
+    scrollRef, chatContentRef,
     slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
     setStudioOpen, setCmdOpen,
     newChat: () => newChatRef.current?.(),
@@ -580,6 +574,7 @@ export default function App() {
 
   const strataUpdate = useStrataUpdate({
     toast,
+    streaming,
     onChanged: () => {
       refreshStatus();
       loadModels();
@@ -595,7 +590,7 @@ export default function App() {
     sessionId, setSessionId, sessions, setSessions,
     messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
     setTokenMeta, streaming, setStreaming, setEditingIdx, setEditDraft,
-    setRenamingId, setRenameDraft, setModelPopOpen, setSvcPopOpen, setModelSwitching,
+    setRenamingId, setRenameDraft, setModelSwitching,
     setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
     abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
     resetTurnMetrics, loadSessions, loadModels, refreshStatus,
@@ -658,7 +653,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ only_completed: false, session_id: reqSid || undefined }),
       });
-      toast("Ajan planı temizlendi.");
+      toast("Plan temizlendi.");
     } catch (e) {
       if ((activeSessionRef.current || sessionId) === reqSid) {
         setTodos(prevTodos);
@@ -724,6 +719,7 @@ export default function App() {
     modelSwitching ||
     (!cloudActive && (
       status?.services?.model_loading ||
+      strataUpdate.active ||
       strataStarting ||
       strataNotReady ||
       (!status && !modelUp)
@@ -760,7 +756,7 @@ export default function App() {
         const nextContent = qRes?.item?.content;
         if (nextContent) {
           setQueuedItems((prev) => prev.filter((it) => it.id !== qRes.item.id));
-          toast("Kuyruktaki mesaj otomatik gönderiliyor…");
+          toast("Sıradaki mesaj gönderiliyor.");
           setTimeout(() => {
             try {
               if (
@@ -786,7 +782,7 @@ export default function App() {
                     if (activeSessionRef.current === targetSid) {
                       setInput((prev) => prev || nextContent);
                     }
-                    toast("Kuyruk mesajı geri yüklenemedi, metin kutusuna taşındı.", "err");
+                    toast("Mesaj gönderilemedi, metin kutusuna geri kondu.", "err");
                   });
               }
             } finally {
@@ -849,7 +845,7 @@ export default function App() {
         toast(res?.error || "Dallandırma başarısız.", "err");
       }
     } catch (e) {
-      toast(`Dallandırma hatası: ${e.message}`, "err");
+      toast(`Sohbet dalı açılamadı: ${e.message}`, "err");
     }
   };
 
@@ -886,43 +882,26 @@ export default function App() {
     archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort, fileRef,
     filteredCommands, greeting, input, inputRef, listening, liveMetrics, llamaUp, messages, modelLoading,
-    modelPopOpen, modelPopRef, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
+    modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
     renameDraft, renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId,
     sessions, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setBrowserOpen, setCmdOpen,
-    setEditDraft, setInput, setModelPopOpen, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
-    setSbSearch, setSlashIdx, setSlashOpen, setSvcPopOpen, setTheme, showScrollDown, slashIdx,
-    slashNavByKeyRef, slashOpen, slashPopRef, slots, starredCount, status, strataUp, streaming,
-    svcPopOpen, svcPopRef, theme, tokenMeta, visibleSessions,
+    setEditDraft, setInput, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
+    setSbSearch, setSlashIdx, setSlashOpen, setTheme, showScrollDown, slashIdx,
+    slashNavByKeyRef, slashOpen, slashPopRef, slots, starredCount, status, strataUp, strataUpdating: strataUpdate.active, showStrataUpdate: strataUpdate.show, streaming,
+    theme, tokenMeta, visibleSessions,
   }), [
     actions,
     activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
     archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort,
     filteredCommands, greeting, input, listening, liveMetrics, llamaUp, messages, modelLoading,
-    modelPopOpen, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
+    modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
     renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions, setSbOpen,
-    showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, streaming, svcPopOpen,
+    showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, strataUpdate.active, strataUpdate.show, streaming,
     theme, tokenMeta, visibleSessions,
   ]);
   return (
-    <div className="flex h-screen w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
-      <AnimatePresence>
-        {(modelPopOpen || svcPopOpen) && (
-          <motion.div
-            key="popover-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.14 }}
-            className="fixed inset-0 z-10"
-            onClick={() => {
-              setModelPopOpen(false);
-              setSvcPopOpen(false);
-            }}
-          />
-        )}
-      </AnimatePresence>
-
+    <div className="flex h-dvh w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
       {/* ================= SIDEBAR ================= */}
       <ChatSidebar ctx={ctx} />
 
@@ -945,13 +924,13 @@ export default function App() {
           const files = Array.from(e.dataTransfer?.files || []);
           for (const f of files) attachAnyFile(f);
         }}
-        className={`flex-1 flex-col min-w-0 h-screen relative ${layout.chatVisible ? "flex" : "hidden"}`}
+        className={`flex-1 flex-col min-w-0 h-dvh relative ${layout.chatVisible ? "flex" : "hidden"}`}
       >
         <ChatTopBar ctx={ctx} />
         <LiveErrorBanner
           onSendErrorToAgent={(report) => {
             setInput(report);
-            toast("Canlı hata raporu mesaj kutusuna eklendi — Enter ile gönderebilirsin.");
+            toast("Hata mesaj kutusuna yazıldı, Enter ile gönderebilirsin.");
             setTimeout(() => inputRef.current?.focus(), 40);
           }}
         />
@@ -1152,7 +1131,10 @@ export default function App() {
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
       <StrataUpdateToast
         strata={strataUpdate}
-        visible={studioOpen ? strataUpdate.opened : strataUpdate.wanted || strataUpdate.opened}
+        modelUp={strataUp}
+        cloud={cloudActive}
+        onStartModel={() => quickSvc("strata", "start")}
+        visible={!studioOpen && strataUpdate.wanted}
         rightOffset={layout.chatVisible && !studioOpen ? layout.paneWidth : 0}
       />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />

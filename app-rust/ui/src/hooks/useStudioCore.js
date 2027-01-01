@@ -1,4 +1,4 @@
-import { ENGINE, engineOf } from "../utils/engines.js";
+import { engineOf } from "../utils/engines.js";
 import { useMemo, useRef, useState } from "react";
 import { api } from "../api.js";
 import { applyEdits, modelKey, sameValue, savedForm } from "../utils/modelSettings.js";
@@ -9,17 +9,15 @@ const idOf = (v) => String(v || "").trim().toLowerCase();
 /** Ayarlar açılınca gösterilecek model: çalışan, başlayan, seçili olan, sonra hazır olan ilk model. */
 function firstModel(d) {
   const models = d.models || [];
-  const isReady = (m) => Boolean(m) && ENGINE[engineOf(m)].ready;
   const path = (p) => idOf(p).replace(/\\/g, "/");
-  const named = (id) => id && models.find((m) => [idOf(m.id), idOf(m.strata_config?.model_name)].some((x) => x && (x === id || x === `strata-${id}` || `strata-${x}` === id)));
+  const named = (id) => id && models.find((m) => [idOf(m.id), idOf(m.in_ini), idOf(m.strata_config?.model_name)].some((x) => x && (x === id || x === `strata-${id}` || `strata-${x}` === id)));
   return (
     models.find((m) => m.active_strata) ||
     models.find((m) => m.starting_strata) ||
     (d.active_strata_config_path && models.find((m) => path(m.strata_config?.config_path) === path(d.active_strata_config_path))) ||
     named(idOf(d.active_strata_model_id)) ||
     named(idOf(d.active?.model)) ||
-    models.find((m) => isReady(m) && m.has_strata_config) ||
-    models.find(isReady) ||
+    models.find((m) => m.has_strata_config) ||
     models[0] ||
     null
   );
@@ -81,7 +79,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
       if (reqId !== modelsReqSeqRef.current) return;
       setModelsData(d);
       setSelectedKey((key) => (d.models?.some((m) => modelKey(m) === key) ? key : modelKey(firstModel(d))));
-      if (announce) toast(`${(d.models || []).length} model tarandı.`);
+      if (announce) toast(`${(d.models || []).length} model bulundu.`);
     } catch (e) {
       if (reqId === modelsReqSeqRef.current) toast(e.message, "err");
     } finally {
@@ -124,9 +122,17 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
   const engineAction = async (action, model = selectedModel) => {
     setBusy("engine", true);
     try {
-      const payload = { action, model: "" };
-      if (model?.strata_config?.config_path) payload.config_path = model.strata_config.config_path;
-      const r = await api("/api/strata/server", { method: "POST", body: JSON.stringify(payload) });
+      let r;
+      if (engineOf(model) === "llama") {
+        // llama.cpp modeli, modeller.ini kaydı etkinleştirilerek açılır; durdurma sunucunun tamamınadır.
+        r = action === "stop"
+          ? await api("/api/models/server", { method: "POST", body: JSON.stringify({ action }) })
+          : await api("/api/models/configure", { method: "POST", timeoutMs: 0, body: JSON.stringify({ id: model.in_ini || model.id, path: model.path, mmproj: model.ini_config?.mmproj || model.suggested_mmproj || "", activate: true }) });
+      } else {
+        const payload = { action, model: "" };
+        if (model?.strata_config?.config_path) payload.config_path = model.strata_config.config_path;
+        r = await api("/api/strata/server", { method: "POST", body: JSON.stringify(payload) });
+      }
       if (r.ok === false) toast(r.output || r.error || "İşlem yapılamadı.", "err");
       else toast(r.output || { start: "Model başlatıldı.", stop: "Model durduruldu.", restart: "Model yeniden başlatıldı." }[action]);
       onRefreshStatus?.();
@@ -151,7 +157,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
       setYamlRaw(refresh("yaml"));
       setKurallar(refresh("kurallar"));
       setTarayiciAyar(refresh("ayar"));
-      if (announce) toast("Yapılandırma dosyaları yenilendi.");
+      if (announce) toast("Ayar dosyaları yeniden okundu.");
     } catch (e) {
       toast(e.message, "err");
     } finally {
@@ -190,7 +196,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
       const list = m.mcps || [];
       setMcps(list);
       setSelectedMcps((prev) => prev.filter((name) => list.some((x) => x.name === name)));
-      if (announce) toast(`${(d.tools || []).length} araç · ${list.length} MCP tarandı.`);
+      if (announce) toast(`${(d.tools || []).length} araç, ${list.length} MCP sunucusu bulundu.`);
     } catch (e) {
       if (reqId === toolsReqSeqRef.current) toast(e.message, "err");
     } finally {
@@ -206,7 +212,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
     try {
       parsedArgs = toolArgsJson.trim() ? JSON.parse(toolArgsJson) : {};
     } catch {
-      toast("Geçersiz JSON parametreleri.", "err");
+      toast("Parametreler geçerli JSON değil.", "err");
       return;
     }
     setBusy("runTool", true);
@@ -293,8 +299,8 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
 
   const deleteMcp = async (name) => {
     const ok = await confirmAction({
-      title: "MCP Sunucusunu Sil",
-      description: `"${name}" MCP sunucusu yapılandırmadan kaldırılacak.`,
+      title: "MCP sunucusunu sil",
+      description: `"${name}" sunucusu Minus'tan kaldırılacak.`,
       confirmText: "Sil",
       tone: "danger",
       icon: "mcp",
@@ -314,9 +320,9 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
   const bulkDeleteMcps = async () => {
     if (!selectedMcps.length) return;
     const ok = await confirmAction({
-      title: `${selectedMcps.length} MCP Sunucusunu Sil`,
+      title: `${selectedMcps.length} MCP sunucusunu sil`,
       description: "Seçili tüm MCP sunucuları kalıcı olarak kaldırılacak.",
-      confirmText: "Tümünü Sil",
+      confirmText: "Hepsini sil",
       tone: "danger",
       icon: "mcp",
     });
@@ -363,7 +369,7 @@ export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onE
           enable: nextEnabled,
         }),
       });
-      toast(`MCP '${name}' ${nextEnabled ? "etkinleştirildi" : "pasifleştirildi"}.`);
+      toast(`MCP '${name}' ${nextEnabled ? "açıldı" : "kapatıldı"}.`);
       await loadTools();
       onRefreshStatus?.();
     } catch (e) {

@@ -1,20 +1,22 @@
+import { modelTitle } from "../utils/pickModels.js";
 import { api } from "../api.js";
 
-export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels, refreshStatus, toast }) {
+export function useModelControl({ setModelSwitching, loadModels, refreshStatus, toast }) {
   const quickSvc = async (type, action) => {
     const map = {
       llama: "/api/models/server",
       strata: "/api/strata/server",
     };
     if (!map[type]) return;
-    toast(`${type}: ${action}…`);
+    const name = { llama: "llama.cpp", strata: "Strata" }[type];
+    toast(`${name} ${action === "stop" ? "durduruluyor" : "başlatılıyor"}.`, "info");
     try {
       const r = await api(map[type], {
         method: "POST",
         body: JSON.stringify({ action }),
       });
       if (r.ok === false) toast(r.output || r.error || "Başarısız", "err");
-      else toast(r.output || `${type} (${action}) tamamlandı.`);
+      else toast(r.output || `${name} ${action === "stop" ? "durdu" : "başladı"}.`);
       refreshStatus();
       loadModels();
     } catch (e) {
@@ -23,7 +25,6 @@ export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels
   };
 
   const activateModel = async (m) => {
-    setModelPopOpen(false);
     setModelSwitching?.(true);
     try {
       const r = await api("/api/models/configure", {
@@ -38,11 +39,11 @@ export function useModelControl({ setModelPopOpen, setModelSwitching, loadModels
         }),
       });
       if (r?.load_error) {
-        toast(`Model yükleme hatası: ${r.load_error}`, "err");
+        toast(`Model yüklenemedi: ${r.load_error}`, "err");
       } else if (r?.note) {
         toast(r.note);
       } else {
-        toast(`Aktif model: ${m.in_ini || m.id}`);
+        toast(`${modelTitle(m)} kullanılıyor.`);
       }
       await refreshStatus();
       loadModels();

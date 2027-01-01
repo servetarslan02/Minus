@@ -5,6 +5,8 @@ import { Button } from "../ui.jsx";
 import { confirmAction } from "../../utils/confirmDialog.js";
 import { FIELD, SAMPLING_PRESETS, enginePreview, fieldsFor, modelKey, presetOf } from "../../utils/modelSettings.js";
 import { ENGINES, engineOf } from "../../utils/engines.js";
+import { updateView } from "../../utils/strataUpdate.js";
+import { StrataUpdateBody } from "../StrataUpdatePanel.jsx";
 import { Choices, Group, Module, Notice, Output, Range, Row, Switch, ValueInput } from "./kit.jsx";
 import { PathField, roleName } from "./AddModel.jsx";
 import { engineState, modelTitle, shortCtx } from "./ModelsPage.jsx";
@@ -124,7 +126,7 @@ function ModelFiles({ model, running, toast, onReloadModels, onRefreshStatus }) 
   );
 }
 
-/** Modeli çalıştıracak motor. Hazır olmayan motor görünür ama seçilemez; motor modelin dosyalarıyla belirlenir. */
+/** Modeli çalıştıracak motor. Motoru modelin dosyaları belirler; öteki motor görünür ama seçilemez. */
 function EnginePicker({ engine }) {
   return (
     <section aria-label="Motor">
@@ -134,13 +136,13 @@ function EnginePicker({ engine }) {
           const on = e.id === engine;
           const Icon = e.ready ? Zap : Cog;
           return (
-            <button key={e.id} type="button" role="radio" aria-checked={on} disabled={!e.ready} className="set-engine-card">
+            <button key={e.id} type="button" role="radio" aria-checked={on} disabled={!on} className="set-engine-card">
               <span>
                 <Icon className="w-4 h-4" aria-hidden="true" />
                 <b>{e.name}</b>
-                {on ? <CircleCheck className="w-4 h-4" aria-hidden="true" /> : !e.ready && <Lock className="w-3.5 h-3.5" aria-hidden="true" />}
+                {on ? <CircleCheck className="w-4 h-4" aria-hidden="true" /> : <Lock className="w-3.5 h-3.5" aria-hidden="true" />}
               </span>
-              <small>{on ? "Bu model bununla çalışıyor" : e.note}</small>
+              <small>{on ? "Bu model bununla çalışıyor" : e.note || "Motor değiştirme henüz yok"}</small>
             </button>
           );
         })}
@@ -158,9 +160,9 @@ function shownValue(key, form, ctx) {
 const low = (v) => String(v).toLocaleLowerCase("tr");
 const SUMMARY = {
   answers: (f, v) => [`${shortCtx(f["ctx-size"])} bağlam`, `düşünme ${low(v("reasoning-effort"))}`],
-  engine: (f, v) => [v("strata_resource_profile"), `ekran kartında ${v("strata_vram_reserve")} MiB boş`],
+  engine: (f, v, llama) => llama ? [`katman ${f["n-gpu-layers"]}`, `sohbet belleği ${f["cache-type-k"]}`] : [v("strata_resource_profile"), `ekran kartında ${v("strata_vram_reserve")} MiB boş`],
   sampling: (f) => [SAMPLING_PRESETS.find((p) => p.id === presetOf(f))?.label || "Özel", `yaratıcılık ${Number(f.temp || 0).toFixed(2)}`],
-  server: (f, v) => [Number(f.strata_idle_unload_s) ? `${v("strata_idle_unload_s")} boşta kalınca kapanır` : "Boşta kapanmaz", `aynı anda ${v("strata_parallel")} istek`],
+  server: (f, v, llama) => llama ? [`aynı anda ${f.parallel} istek`] : [Number(f.strata_idle_unload_s) ? `${v("strata_idle_unload_s")} boşta kalınca kapanır` : "Boşta kapanmaz", `aynı anda ${v("strata_parallel")} istek`],
 };
 
 /** Modelin penceresi: motoru ve bütün ayarları, açılıp kapanan kartlarda. */
@@ -168,7 +170,8 @@ export default function ModelSettings({ status, modelsData, selectedModel, model
   const engine = engineState(status, modelsData);
   if (!selectedModel) return modelsData && <Notice action={<Button onClick={() => openAdd("")}>Model ekle</Button>}>Bu ayarlar bir modele ait ve henüz model yok.</Notice>;
   const cfg = selectedModel.strata_config;
-  const ready = Boolean(selectedModel.has_strata_config && cfg);
+  const llama = engineOf(selectedModel) === "llama";
+  const ready = llama || Boolean(selectedModel.has_strata_config && cfg);
   const family = `${selectedModel.id || ""} ${selectedModel.name || ""} ${cfg?.arch || ""}`;
   const ctx = { glimmer: /glimmer/i.test(family), qwen4: !/glimmer/i.test(family) && /qwen4/i.test(family) };
   const fields = fieldsFor(engineOf(selectedModel));
@@ -184,7 +187,7 @@ export default function ModelSettings({ status, modelsData, selectedModel, model
         const groups = [...new Set(own.map((f) => f.group))];
         const changed = own.filter((f) => f.key in modelDraft).length;
         return (
-          <Module key={page} id={page} sub={SUMMARY[page](modelForm, (k) => shownValue(k, modelForm, ctx)).join(", ")} badge={changed > 0 && <span className="set-tag" data-tone="warn">{changed} değişti</span>}>
+          <Module key={page} id={page} sub={SUMMARY[page](modelForm, (k) => shownValue(k, modelForm, ctx), llama).join(", ")} badge={changed > 0 && <span className="set-tag" data-tone="warn">{changed} değişti</span>}>
             {page === "sampling" && (
               <Row id="preset" title="Ne için kullanacaksın?" desc="Aşağıdaki değerleri birlikte değiştirir.">
                 <Choices label="Hazır örnekleme ayarı" value={presetOf(modelForm)} disabled={!ready} onChange={(id) => editModel(SAMPLING_PRESETS.find((p) => p.id === id).set)} options={SAMPLING_PRESETS.map((p) => ({ value: p.id, label: p.label, title: p.desc }))} />
@@ -210,32 +213,26 @@ export default function ModelSettings({ status, modelsData, selectedModel, model
           </Module>
         );
       })}
-      {ready && <ModelFiles key={modelKey(selectedModel)} model={selectedModel} running={engine.isLive(selectedModel)} toast={toast} onReloadModels={onReloadModels} onRefreshStatus={onRefreshStatus} />}
+      {ready && !llama && <ModelFiles key={modelKey(selectedModel)} model={selectedModel} running={engine.isLive(selectedModel)} toast={toast} onReloadModels={onReloadModels} onRefreshStatus={onRefreshStatus} />}
     </>
   );
 }
 
 /** Motorun penceresi: bütün modelleri için geçerli olanlar. */
-export function EngineSettings({ status, modelsData, selectedModel, modelForm, strataUpdate, toast }) {
+export function EngineSettings({ status, modelsData, selectedModel, modelForm, strataUpdate, toast, engineAction }) {
   const engine = engineState(status, modelsData);
-  const { info, active, hasUpdate } = strataUpdate;
+  const update = updateView(strataUpdate, { modelUp: engine.up });
   const ready = Boolean(selectedModel?.strata_config);
   return (
     <>
       <h3 className="set-label">Bütün Strata modelleri için geçerli</h3>
-      <SsdCard toast={toast} />
-      <Module id="engine-version" sub={active ? "Güncelleniyor" : hasUpdate ? `${info.items.length} güncelleme var` : info ? "Güncel" : "Henüz denetlenmedi"}>
-        {(hasUpdate ? info.items : []).map((x) => (
-          <Row key={x.component} title={x.title} desc={x.installed ? `${x.installed} yüklü, ${x.offered} çıktı` : `${x.offered} yüklenecek`} />
-        ))}
-        <Row id="engine-update" title={active ? "Güncelleme sürüyor" : hasUpdate ? "Yeni sürüme geç" : "Güncelleme"} desc={hasUpdate || active ? "Çalışan model kapanır, bitince yeniden açılır." : info ? "Yüklü sürüm en yenisi." : "Strata'nın yeni sürümü aranır."}>
-          {hasUpdate || active ? (
-            <Button variant="primary" onClick={strataUpdate.open}>{active ? "Gidişatı göster" : "Güncelle"}</Button>
-          ) : (
-            <Button disabled={strataUpdate.checking} onClick={() => strataUpdate.check(true)}><RefreshCw className={`w-3.5 h-3.5 ${strataUpdate.checking ? "animate-spin" : ""}`} /> {strataUpdate.checking ? "Aranıyor" : "Güncelleme ara"}</Button>
-          )}
-        </Row>
+      <Module id="engine-version" sub={update.id === "none" && !strataUpdate.info ? "Henüz denetlenmedi" : update.id === "none" ? "Güncel" : update.title} badge={update.id === "offer" && <span className="set-tag" data-tone="info">Yeni</span>}>
+        <div data-setting="engine-update">
+          <StrataUpdateBody strata={strataUpdate} modelUp={engine.kind === "strata" && engine.up} cloud={Boolean(status?.active?.cloud_provider)} onStartModel={() => engineAction("start")} />
+          {update.id === "none" && <div className="upd-actions"><Button disabled={strataUpdate.checking} onClick={() => strataUpdate.check(true)}><RefreshCw className={`w-3.5 h-3.5 ${strataUpdate.checking ? "animate-spin" : ""}`} aria-hidden="true" /> {strataUpdate.checking ? "Aranıyor" : "Güncelleme ara"}</Button></div>}
+        </div>
       </Module>
+      <SsdCard toast={toast} />
       {ready && (
         <Module id="command" sub={`${modelTitle(selectedModel)} bu ayarlarla böyle başlar`}>
           <div data-setting="engine-command" className="pt-1">

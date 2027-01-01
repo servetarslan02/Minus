@@ -167,7 +167,7 @@ export function useVoiceMic({
         setListening(false);
         if (chunks.length === 0) return;
         const blob = new Blob(chunks, { type: mr.mimeType || "audio/webm" });
-        toast("Ses yazıya çevriliyor…", "info");
+        toast("Konuşman yazıya çevriliyor.", "info");
         let ctrl = null;
         try {
           const enc = await blobToWavBase64(blob);
@@ -203,7 +203,7 @@ export function useVoiceMic({
                 toast("Sohbet değişti; konuşman metin kutusuna yazıldı.", "info");
                 return;
               }
-              toast(`Gönderiliyor (${r.engine || "stt"}): "${txt.slice(0, 60)}"`);
+              toast(`Gönderiliyor: "${txt.slice(0, 60)}"`);
               if (streamingRef.current) {
                 enqueuePrompt(finalText);
               } else if (sendMessageRef?.current) {
@@ -221,7 +221,7 @@ export function useVoiceMic({
           if (e?.name === "AbortError" || !mountedRef.current || startGenRef.current !== myGen) {
             return;
           }
-          toast(`STT hatası: ${e.message}`, "err");
+          toast(`Konuşma yazıya çevrilemedi: ${e.message}`, "err");
         } finally {
           if (ctrl && sttAbortRef.current === ctrl) {
             sttAbortRef.current = null;
@@ -287,7 +287,7 @@ export function useVoiceMic({
 
       mr.start();
       setListening(true);
-      toast("Dinleniyor… konuşmayı bitirdiğinde otomatik gönderilecek.");
+      toast("Dinleniyor. Konuşman bitince gönderilecek.");
     } catch (e) {
       if (stream) {
         stream.getTracks().forEach((tr) => tr.stop());
