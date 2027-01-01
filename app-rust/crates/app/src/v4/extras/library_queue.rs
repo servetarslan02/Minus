@@ -5,9 +5,8 @@ use axum::{
     Json,
 };
 use minus_agent::{AppState, GenerationRunStore};
-use minus_core::now_ms;
 use minus_memory::{CharacterStore, LibraryStore};
-use minus_rag::{chunk_text_smart, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic, embed_texts, EmbedRole, index_conversation_archive_async, RagStore};
+use minus_rag::{decode_text, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic, RagStore, MAX_DOCUMENT_BYTES};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 
@@ -38,12 +37,10 @@ pub async fn api_rag_archive_sessions(
     };
     let limit = (body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize).clamp(1, 500);
     let rag = RagStore::new(&state.paths.data_dir);
-    Json(index_conversation_archive_async(&rag, &state.paths.session_db, limit).await)
+    Json(rag.archive_conversations(&state.paths.session_db, limit).await)
 }
 
 const MAX_RAG_PLAIN_TEXT_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_RAG_BINARY_DOC_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_CHUNKS_PER_INGEST: usize = 500;
 
 fn has_symlink_ancestor(p: &std::path::Path, stop_at: &std::path::Path) -> bool {
     let mut cur = p;
@@ -67,7 +64,7 @@ fn has_symlink_ancestor(p: &std::path::Path, stop_at: &std::path::Path) -> bool 
 fn validate_and_extract_rag_ingest_file(
     raw_path: &str,
     workspace_root: &std::path::Path,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, i64), String> {
     let canon_root = std::fs::canonicalize(workspace_root)
         .map_err(|e| format!("Çalışma alanı kökü çözülemedi: {e}"))?;
     let raw_pb = PathBuf::from(raw_path);
@@ -100,7 +97,7 @@ fn validate_and_extract_rag_ingest_file(
         .unwrap_or("")
         .to_ascii_lowercase();
     let limit = match ext.as_str() {
-        "docx" | "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "webp" => MAX_RAG_BINARY_DOC_BYTES,
+        "docx" | "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "webp" => MAX_DOCUMENT_BYTES,
         _ => MAX_RAG_PLAIN_TEXT_BYTES,
     };
     if meta.len() > limit {
@@ -122,10 +119,11 @@ fn validate_and_extract_rag_ingest_file(
             if buf.len() as u64 > limit {
                 return Err("Dosya okuma sırasında boyut sınırını aştı.".to_string());
             }
-            String::from_utf8(buf).map_err(|e| format!("UTF-8 okuma hatası: {e}"))
+            decode_text(&buf).ok_or_else(|| "Dosya metin değil; yalnızca metin, PDF, Word ve resim dosyaları eklenebilir.".to_string())
         }
     }?;
-    Ok((ext, text))
+    let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+    Ok((minus_rag::plain_path(&canon), text, mtime_ms))
 }
 
 pub async fn api_rag_ingest_file(
@@ -144,25 +142,17 @@ pub async fn api_rag_ingest_file(
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match extracted {
-        Ok((ext, text)) => {
-            let mut chunks = chunk_text_smart(&text, 900, 120);
-            if chunks.len() > MAX_CHUNKS_PER_INGEST {
-                chunks.truncate(MAX_CHUNKS_PER_INGEST);
-            }
-            let embedded = embed_texts(&state.paths.data_dir, EmbedRole::Document, &chunks).await;
-    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
-    let vecs = embedded.map(|e| e.vectors);
-            let data_dir = state.paths.data_dir.clone();
-            let path_for_db = path_str.clone();
-            let ext_for_db = ext.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let rag = RagStore::new(&data_dir);
-                rag.ingest_text(&path_for_db, &ext_for_db, &text, now_ms(), vecs.as_deref())
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-            match res {
-                Ok(n) => Json(json!({ "ok": true, "path": path_str, "chunks_added": n, "embedding_mode": mode })),
+        Ok((file, text, mtime_ms)) => {
+            let rag = RagStore::new(&state.paths.data_dir);
+            match rag.ingest(&file, "file", &text, mtime_ms).await {
+                Ok(done) => {
+                    // Aynı dosya eskiden yazıldığı gibi (ör. göreli yolla) kaydediliyordu; ikinci kopya kalmasın.
+                    if done.path != path_str {
+                        let old = path_str.clone();
+                        let _ = tokio::task::spawn_blocking(move || rag.forget(&old)).await;
+                    }
+                    Json(json!({ "ok": true, "path": path_str, "chunks_added": done.chunks, "embedding_mode": done.mode }))
+                }
                 Err(e) => Json(json!({ "ok": false, "error": e })),
             }
         }
@@ -423,8 +413,8 @@ mod tests {
         // 4) Normal küçük metin dosyası geçmeli
         let ok_file = tmp.join("notes.md");
         std::fs::write(&ok_file, "# Güvenli not").unwrap();
-        let (ext, txt) = validate_and_extract_rag_ingest_file(&ok_file.to_string_lossy(), &tmp).unwrap();
-        assert_eq!(ext, "md");
+        let (name, txt, mtime_ms) = validate_and_extract_rag_ingest_file(&ok_file.to_string_lossy(), &tmp).unwrap();
+        assert!(name.ends_with("notes.md") && !name.starts_with(r"\\?\") && mtime_ms > 0, "{name}");
         assert!(txt.contains("Güvenli not"));
 
         let _ = std::fs::remove_dir_all(&tmp);

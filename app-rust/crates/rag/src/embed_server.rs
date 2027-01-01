@@ -24,6 +24,8 @@ pub struct EmbedConfig {
     pub provider: String,
     pub api_url: String,
     pub api_key: String,
+    /// Anahtarın verildiği yer (`google` ya da alan adı); başka adrese gönderilmez.
+    pub api_key_for: String,
     pub model: String,
     pub cf_account_id: String,
     pub cf_api_token: String,
@@ -36,11 +38,44 @@ impl Default for EmbedConfig {
             provider: "auto".to_string(),
             api_url: GEMINI_EMBED_URL.to_string(),
             api_key: String::new(),
+            api_key_for: String::new(),
             model: DEFAULT_GEMINI_EMBED_MODEL.to_string(),
             cf_account_id: String::new(),
             cf_api_token: String::new(),
             cf_model: DEFAULT_CLOUDFLARE_EMBED_MODEL.to_string(),
         }
+    }
+}
+
+impl EmbedConfig {
+    /// Seçili sağlayıcının `api_key`'i göndereceği yer.
+    fn destination(&self) -> Option<String> {
+        match self.provider.trim().to_ascii_lowercase().as_str() {
+            "auto" | "gemini" | "" => Some("google".into()),
+            "cloud" => reqwest::Url::parse(self.api_url.trim()).ok()?.host_str().map(str::to_ascii_lowercase),
+            _ => None,
+        }
+    }
+
+    /// Anahtar, seçili sağlayıcı için kaydedildiyse kendisi; değilse boş.
+    pub fn usable_key(&self) -> &str {
+        let destination = self.destination();
+        let allowed = self.api_key_for.is_empty() || destination.is_none() || destination.as_deref() == Some(self.api_key_for.as_str());
+        if allowed { self.api_key.trim() } else { "" }
+    }
+
+    /// Ayar değişmeden önce ve sonra çağrılır: sahibi yazılmamış anahtarı, o an kullanıldığı yere bağlar.
+    pub fn bind_key(&mut self) {
+        if self.api_key.trim().is_empty() {
+            self.api_key_for.clear();
+        } else if self.api_key_for.is_empty() {
+            self.api_key_for = self.destination().unwrap_or_default();
+        }
+    }
+
+    pub fn set_key(&mut self, key: &str) {
+        self.api_key = key.trim().to_string();
+        self.api_key_for.clear();
     }
 }
 
@@ -72,7 +107,7 @@ pub fn discover_gemini_keys(cfg: &EmbedConfig) -> Vec<String> {
         }
     };
     if matches!(cfg.provider.trim().to_ascii_lowercase().as_str(), "auto" | "gemini" | "") {
-        push_unique(cfg.api_key.clone());
+        push_unique(cfg.usable_key().to_string());
     }
     if let Some(k) = user_env("MINUS_GEMINI_KEY") {
         push_unique(k);
@@ -127,7 +162,11 @@ pub fn load_embed_config(data_dir: &Path) -> EmbedConfig {
         Ok(s) => match serde_json::from_str::<EmbedConfig>(&s) {
             Ok(cfg) => cfg,
             Err(_) => {
-                // Bozuk yapılandırmada fail-closed: bulut/yerel gömme kapalı
+                // Bozuk ayar üstüne yazılmadan saklanır; içindeki anahtarlar elle kurtarılabilir.
+                let copy = data_dir.join("embed-config.json.bozuk");
+                if !copy.exists() {
+                    let _ = fs::copy(&p, copy);
+                }
                 EmbedConfig {
                     provider: "disabled".to_string(),
                     ..Default::default()
@@ -324,7 +363,12 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
         &DEFAULT_EMBED_PORT.to_string(),
         "-ngl",
         "0",
+        // Parça tek seferde işlenir; varsayılan 512 belirteçlik yığın uzun parçayı reddediyordu.
         "-c",
+        "8192",
+        "-b",
+        "2048",
+        "-ub",
         "2048",
         "--no-webui",
     ])

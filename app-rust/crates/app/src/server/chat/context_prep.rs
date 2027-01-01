@@ -127,19 +127,24 @@ fn history_mentions(messages: &[Value], needle: &str) -> bool {
     })
 }
 
-fn rag_context(data_dir: &Path, query: &str) -> String {
-    let mut block = String::new();
-    for hit in RagStore::new(data_dir).search_fast_fts(query, 2).into_iter().filter(|h| h.score >= 1.5) {
-        let snippet = truncate_utf8_chars(hit.content.trim(), 400);
-        block.push_str(&format!("\n- [{}] {snippet}", hit.doc_path));
-    }
-    if block.is_empty() { block } else { format!("[MINUS RAG — İLGİLİ BELGELER]{block}") }
+fn rag_context(rag: &RagStore, query: &str, vectors: &[minus_memory::QueryVector]) -> String {
+    let hits = rag.search(query, vectors, 2, minus_memory::Relevance::Strict).unwrap_or_else(|e| {
+        eprintln!("[minus-chat] belge araması başarısız: {e}");
+        Vec::new()
+    });
+    let lines: String = hits.iter().map(|hit| format!("\n- [{}] {}", hit.doc_path, truncate_utf8_chars(hit.content.trim(), 400))).collect();
+    if lines.is_empty() { lines } else { format!("[MINUS RAG — İLGİLİ BELGELER]{lines}") }
 }
+
+/// Belge aramasının vektör için bekleyeceği en uzun süre. Hafıza aynı soruyu az önce sorduysa yanıt zaten bellektedir.
+const RAG_VECTOR_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Mesaja göre değişen bağlam: çağrılan beceriler, açık görev listesi ve (`recall` ise) hafıza, belge ve benzer iş kayıtları.
 async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: bool) -> String {
     let safe_query = minus_browser::redact_sensitive_text(content);
     let vector = if recall { crate::memory::query_vector(&crate::memory::Memory::new(&state.paths), &safe_query).await } else { None };
+    let rag = RagStore::new(&state.paths.data_dir);
+    let rag_vectors = if recall { tokio::time::timeout(RAG_VECTOR_PATIENCE, rag.query_vectors(&safe_query)).await.unwrap_or_default() } else { Vec::new() };
     let todos_path = session_todos_path(state, Some(sid));
     let paths = state.paths.clone();
     let content = content.to_string();
@@ -157,7 +162,7 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
         }
         parts.extend(mentions.into_iter().map(|(name, text)| format!("[YÜKLENEN @SKILL: {name}]\n{text}")));
         if recall {
-            parts.push(rag_context(&paths.data_dir, &content));
+            parts.push(rag_context(&rag, &content, &rag_vectors));
             parts.push(minus_memory::recall_similar_episodic_run(&paths.memory_db, &workspace, &content).unwrap_or_default());
         }
         parts.push(todos::format_plan_context(&todos::load_todos(&todos_path)));
@@ -270,7 +275,7 @@ pub(super) async fn prepare_chat_context(
 ) -> PreparedChat {
     let system = load_system_prompt(state).await;
     let history = load_history(state, sid, active_model).await;
-    let recall = should_inject_auto_context(content, !history.is_empty());
+    let recall = worth_recalling(content);
     let mut info = session_info(state, sid, &history).await;
     if !web_enabled {
         info = format!("{info}\n{WEB_DISABLED_NOTE}");
@@ -290,67 +295,10 @@ pub(super) async fn prepare_chat_context(
     PreparedChat { messages, llm_user_text, est_tokens, backend }
 }
 
-/// Aktif bir sohbetteki kısa/zamirli takip mesajlarında (`bu tasarımına kaç puan verirsin`,
-/// `neyi aradın anlamadım`, `onu puanla dedim`) ilgisiz eski RAG belgelerinin ve hafıza
-/// kayıtlarının enjekte edilmesini engeller.
-pub(super) fn should_inject_auto_context(prompt: &str, has_history: bool) -> bool {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') {
-        return false;
-    }
-    let lower = trimmed.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
-    // Kullanıcı açıkça geçmiş hafıza/not/belge arıyorsa kısa mesajlarda bile (≥6 krk) izin ver
-    const EXPLICIT_RECALL: &[&str] = &[
-        "hafiza", "notlar", "notum", "belge", "eski sohbet",
-        "daha önce", "daha once", "hatirliyor", "kaydettiğim",
-        "kaydettigim", "rag", "api key", "anahtar",
-    ];
-    if trimmed.chars().count() >= 6 && EXPLICIT_RECALL.iter().any(|k| lower.contains(k)) {
-        return true;
-    }
-    if trimmed.chars().count() < 15 {
-        return false;
-    }
-    if !has_history {
-        return true;
-    }
-
-    const GENERIC_FOLLOWUP_WORDS: &[&str] = &[
-        "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "su", "şunu", "sunu",
-        "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu", "olur", "olsun",
-        "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye",
-        "nerede", "kim", "kimi", "kaç", "kac", "daha", "çok", "cok", "gibi", "kadar",
-        "ama", "fakat", "lakin", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
-        "sen", "ben", "biz", "siz", "senin", "benim", "bizim", "sizin", "seninle",
-        "dedim", "dedin", "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once",
-        "sonra", "değil", "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim",
-        "aradın", "aradin", "kafan", "gitti", "puan", "puanla", "verirsin", "ver",
-        "hakkında", "hakkinda", "ilgili", "bak", "bakalım", "bakalim", "yap", "düzelt",
-        "duzelt", "değiştir", "degistir", "göster", "goster", "getir", "aç", "ac",
-        "kapat", "sil", "kaldır", "kaldir", "devam", "burada", "buradaki", "önceki",
-        "onceki", "yukarıdaki", "yukaridaki", "diye", "sana", "bana", "zaten", "sadece",
-        "lütfen", "lutfen", "işte", "iste", "hani", "falan", "filan", "edebilir",
-        "misin", "musun", "ekle", "yazsana", "baksana", "the", "and",
-        "for", "with", "that", "this", "from", "what", "how", "why", "who", "can",
-        "not", "score", "rate",
-    ];
-    const GENERIC_FOLLOWUP_STEMS: &[&str] = &[
-        "bunlar", "sunlar", "şunlar", "onlar", "tekrar", "yeniden", "duzelt", "düzelt",
-        "degistir", "değiştir", "goster", "göster", "ozetle", "özetle", "acikla", "açıkla",
-        "kontrol", "burada", "orada",
-    ];
-
-    let specific_tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| {
-            w.chars().count() >= 4
-                && !GENERIC_FOLLOWUP_WORDS.contains(w)
-                && !GENERIC_FOLLOWUP_STEMS.iter().any(|stem| w.starts_with(stem))
-        })
-        .collect();
-
-    // Kısa/orta takip mesajında en az 2 özgül içerik kelimesi yoksa aktif sohbet akışını bozma
-    !(trimmed.chars().count() <= 100 && specific_tokens.len() < 2)
+/// Mesaj geçmişte aranacak kadar söz taşıyor mu? Neyin ilgili olduğuna burada değil, her kaynağın kendi aramasında karar verilir.
+fn worth_recalling(prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    !prompt.starts_with('/') && prompt.chars().count() >= 12
 }
 
 #[cfg(test)]
@@ -372,28 +320,63 @@ mod tests {
         assert!(live_history(sid, "m1").is_none());
     }
 
-    #[test]
-    fn skips_auto_context_on_short_deictic_followups_in_active_chat() {
-        assert!(!should_inject_auto_context("bu tasarımına kaç puan verirsin", true));
-        assert!(!should_inject_auto_context("neyi aradın anlamadım", true));
-        assert!(!should_inject_auto_context("onu puanla dedim senin kafan nereye gitti", true));
-        assert!(!should_inject_auto_context("hayır yine kafan gitti f1 aracını diyorum puanla diye", true));
-        // Türkçe çekimli takip zamirleri/fiilleri bağlam kirliliği yaratmamalı
-        assert!(!should_inject_auto_context("bunları tekrardan kontrol edebilir misin", true));
-        assert!(!should_inject_auto_context("onları yeniden özetle baksana", true));
+    const FOLLOW_UPS: [&str; 8] = [
+        "bu tasarımına kaç puan verirsin",
+        "neyi aradın anlamadım",
+        "onu puanla dedim senin kafan nereye gitti",
+        "hayır yine kafan gitti f1 aracını diyorum puanla diye",
+        "bunları tekrardan kontrol edebilir misin",
+        "onları yeniden özetle baksana",
+        "tamam devam et lütfen",
+        "bu paragrafı biraz daha kısalt",
+    ];
+
+    fn library(name: &str) -> (RagStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("minus_ctx_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rag = RagStore::new(&dir);
+        for (path, text) in [
+            ("kombi.md", "# Kombi bakımı\n\nKombi basıncı 1,5 bar olmalı. Basınç düşerse doldurma vanası açılır ve kazan suyu tamamlanır."),
+            ("arayuz.md", "# Arayüz raporu\n\nMinus web arayüzünün tasarım raporu: kenar çubuğu daraltıldı, renkler yeniden seçildi, kontrol edildi."),
+            ("rust.md", "# Rust notları\n\nDerleme hatalarını çözmek için önce cargo check çalıştırılır. Sonra testler koşulur."),
+            ("gezi.md", "# Gezi planı\n\nKapadokya gezisi için balon turu sabah erken saatte yapılıyor, otel merkezde."),
+            ("butce.md", "# Bütçe\n\nAylık market harcaması hedefi aşıldı, tekrar gözden geçirilecek."),
+        ] {
+            rag.ingest_text(path, "api", text, 0).unwrap();
+        }
+        (rag, dir)
     }
 
     #[test]
-    fn allows_auto_context_on_fresh_chat_or_explicit_recall_or_domain_query() {
-        assert!(should_inject_auto_context("bu tasarımına kaç puan verirsin", false));
-        assert!(should_inject_auto_context("eski notlarımdaki arayüz raporunu bul", true));
-        assert!(should_inject_auto_context("ESKİ SOHBET içinde ne demiştik?", true));
-        assert!(should_inject_auto_context("KAYDETTİĞİM ayarları göster", true));
-        assert!(should_inject_auto_context("Minus Web Arayüzü tasarım raporunu incele", true));
-        // Kısa açık hatırlatma sorguları (<15 krk) artık engellenmemeli
-        assert!(should_inject_auto_context("notlarımı aç", true));
-        assert!(should_inject_auto_context("API key nerede", true));
-        assert!(!should_inject_auto_context("/yardim", false));
-        assert!(!should_inject_auto_context("kısa mesaj", false));
+    fn follow_ups_bring_no_unrelated_document() {
+        let (rag, dir) = library("takip");
+        for text in FOLLOW_UPS {
+            assert_eq!(rag_context(&rag, text, &[]), "", "{text}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_question_about_a_document_brings_it_in_any_chat() {
+        let (rag, dir) = library("soru");
+        for (text, path) in [("kombinin basıncı kaç olmalı", "kombi.md"), ("Minus web arayüzü tasarım raporunu incele", "arayuz.md"), ("KAPADOKYA GEZİSİ ne zaman", "gezi.md")] {
+            let found = rag_context(&rag, text, &[]);
+            assert!(found.contains(path), "{text}: {found}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commands_and_very_short_messages_are_not_looked_up() {
+        assert!(!worth_recalling("/yardim komutları") && !worth_recalling("  kısa söz  "));
+        assert!(worth_recalling("notlarımı aç") && worth_recalling("API key nerede"));
+    }
+
+    #[test]
+    fn follow_ups_suggest_no_skill() {
+        let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/beceriler");
+        for text in FOLLOW_UPS {
+            assert_eq!(suggest_matching_skill(&skills, text), None, "{text}");
+        }
     }
 }

@@ -801,6 +801,11 @@ pub(super) async fn api_delete_session(
     chat::invalidate_session_prefix_cache(&sid);
     crate::server::bg_jobs::clear_pending_bg_recalls(&sid);
     {
+        // Silinen sohbet belge aramasında da bulunmamalı.
+        let (data_dir, doc) = (state.paths.data_dir.clone(), minus_rag::conversation_path(&sid));
+        let _ = tokio::task::spawn_blocking(move || RagStore::new(&data_dir).forget(&doc)).await;
+    }
+    {
         let _g = state.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = load_web_metrics(&state.paths.web_metrics_json);
         if m.remove(&sid).is_some() {
@@ -1500,7 +1505,17 @@ mod tests {
         assert!(delete_session_from_db(&empty_db, "src-1").is_err());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn a_deleted_chat_is_gone_from_document_search() {
+        let (state, dir) = crate::server::tests::make_test_state("sohbet_belge");
+        let rag = RagStore::new(&state.paths.data_dir);
+        for id in ["giden", "kalan"] {
+            rag.ingest_text(&minus_rag::conversation_path(id), "conversation", "OpalArsiv konuşuldu", 0).unwrap();
+        }
+        api_delete_session(State(state.clone()), AxumPath("giden".to_string()), Query(HashMap::new())).await;
+        let left: Vec<String> = rag.search_hybrid("OpalArsiv", None, 5).into_iter().map(|h| h.doc_path).collect();
+        assert_eq!(left, [minus_rag::conversation_path("kalan")]);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
-
-
-

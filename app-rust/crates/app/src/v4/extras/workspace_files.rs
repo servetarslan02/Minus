@@ -1,7 +1,7 @@
 use axum::{extract::{Query, State}, Json};
 use minus_agent::AppState;
 use minus_core::now_ms;
-use minus_rag::{extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic};
+use minus_rag::{decode_text, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -229,7 +229,7 @@ pub async fn api_workspace_file_read(
             "pdf" => extract_pdf_text_basic(&p),
             "docx" => extract_docx_text(&p),
             "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&p),
-            _ => std::fs::read_to_string(&p).map_err(|e| e.to_string()),
+            _ => std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| decode_text(&b).ok_or_else(|| "Dosya metin değil.".to_string())),
         };
         match extracted {
             Ok(raw) => {
@@ -402,8 +402,7 @@ pub async fn api_chat_extract_attachment(
             "pdf" => extract_pdf_text_basic(&tmp_path),
             "docx" => extract_docx_text(&tmp_path),
             "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&tmp_path),
-            _ => std::fs::read_to_string(&tmp_path)
-                .or_else(|_| Ok(String::from_utf8_lossy(&bytes).into_owned())),
+            _ => Ok(decode_text(&bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())),
         };
         match extracted {
             Ok(raw_text) => {

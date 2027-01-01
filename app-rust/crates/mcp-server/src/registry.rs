@@ -293,7 +293,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("minus_mcp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let rag = RagStore::new(&tmp);
-        rag.ingest_text("a.md", "file", "Minus Rust MCP sunucusu çalışıyor.", 0, None)
+        rag.ingest_text("a.md", "file", "Minus Rust MCP sunucusu çalışıyor.", 0)
             .unwrap();
 
         let list_resp = handle_mcp_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), &tmp.join("m.db"), &tmp, &rag);

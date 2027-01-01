@@ -4,10 +4,11 @@
 use axum::{extract::State, Json};
 use minus_agent::AppState;
 use minus_core::{now_ms, port_open};
+use minus_memory::Relevance;
 use minus_rag::{
-    chunk_text_smart, discover_cloudflare_accounts, discover_gemini_keys, embed_texts, EmbedRole,
+    discover_cloudflare_accounts, discover_gemini_keys,
     find_local_embedding_gguf, load_embed_config, save_embed_config, start_embedding_server,
-    test_cloud_embeddings, EmbedConfig, RagStore, DEFAULT_EMBED_PORT,
+    test_cloud_embeddings, EmbedConfig, RagStore, DEFAULT_EMBED_PORT, WORDS_ONLY,
 };
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
@@ -43,7 +44,7 @@ pub async fn api_rag_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "embed_provider": cfg.provider,
             "embed_api_model": cfg.model,
             "embed_cf_model": cfg.cf_model,
-            "embed_has_key": !cfg.api_key.trim().is_empty(),
+            "embed_has_key": !cfg.usable_key().is_empty(),
             "gemini_env_keys_count": gem_keys,
             "cloudflare_env_ready": cf_ready
         })
@@ -62,8 +63,8 @@ pub async fn api_rag_embed_config_get(State(state): State<Arc<AppState>>) -> Jso
         "provider": cfg.provider,
         "api_url": cfg.api_url,
         "model": cfg.model,
-        "has_api_key": !cfg.api_key.trim().is_empty(),
-        "api_key_masked": mask_key(&cfg.api_key),
+        "has_api_key": !cfg.usable_key().is_empty(),
+        "api_key_masked": mask_key(cfg.usable_key()),
         "cf_model": cfg.cf_model,
         "cf_account_id_masked": mask_key(&cfg.cf_account_id),
         "has_cf_token": !cfg.cf_api_token.trim().is_empty(),
@@ -77,6 +78,7 @@ pub async fn api_rag_embed_config_post(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let mut cfg: EmbedConfig = load_embed_config(&state.paths.data_dir);
+    cfg.bind_key();
     if let Some(p) = body.get("provider").and_then(|v| v.as_str()) {
         let norm = match p.trim().to_ascii_lowercase().as_str() {
             "auto" => "auto",
@@ -115,10 +117,10 @@ pub async fn api_rag_embed_config_post(
             cfg.cf_model = cm.trim().to_string();
         }
     if body.get("clear_api_key").and_then(|v| v.as_bool()) == Some(true) {
-        cfg.api_key.clear();
+        cfg.set_key("");
     } else if let Some(k) = body.get("api_key").and_then(|v| v.as_str())
         && !k.trim().is_empty() {
-            cfg.api_key = k.trim().to_string();
+            cfg.set_key(k);
         }
     if let Some(acc) = body.get("cf_account_id").and_then(|v| v.as_str())
         && !acc.trim().is_empty() {
@@ -134,14 +136,15 @@ pub async fn api_rag_embed_config_post(
         && !tok.trim().is_empty() {
             cfg.cf_api_token = tok.trim().to_string();
         }
+    cfg.bind_key();
     match save_embed_config(&state.paths.data_dir, &cfg) {
         Ok(()) => Json(json!({
             "ok": true,
             "provider": cfg.provider,
             "api_url": cfg.api_url,
             "model": cfg.model,
-            "has_api_key": !cfg.api_key.trim().is_empty(),
-            "api_key_masked": mask_key(&cfg.api_key),
+            "has_api_key": !cfg.usable_key().is_empty(),
+            "api_key_masked": mask_key(cfg.usable_key()),
             "cf_model": cfg.cf_model,
             "cf_account_id_masked": mask_key(&cfg.cf_account_id),
             "has_cf_token": !cfg.cf_api_token.trim().is_empty(),
@@ -195,31 +198,13 @@ pub async fn api_rag_ingest(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     const MAX_INGEST_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_CHUNKS: usize = 500;
-    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("inline.md");
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
     if text.len() > MAX_INGEST_BYTES {
         return Json(json!({ "ok": false, "error": "Metin 2 MB RAG ingest sınırını aşıyor." }));
     }
-    let mut chunks = chunk_text_smart(text, 900, 120);
-    if chunks.len() > MAX_CHUNKS {
-        chunks.truncate(MAX_CHUNKS);
-    }
-    let embedded = embed_texts(&state.paths.data_dir, EmbedRole::Document, &chunks).await;
-    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
-    let neural_vecs = embedded.map(|e| e.vectors);
-    let dim = neural_vecs.as_ref().and_then(|v| v.first()).map(|x| x.len()).unwrap_or(128);
-    let data_dir = state.paths.data_dir.clone();
-    let path_owned = path.to_string();
-    let text_owned = text.to_string();
-    let res = tokio::task::spawn_blocking(move || {
-        let rag = RagStore::new(&data_dir);
-        rag.ingest_text(&path_owned, "api", &text_owned, now_ms(), neural_vecs.as_deref())
-    })
-    .await
-    .unwrap_or_else(|e| Err(e.to_string()));
-    match res {
-        Ok(n) => Json(json!({ "ok": true, "chunks_added": n, "embedding_mode": mode, "embedding_dim": dim })),
+    match RagStore::new(&state.paths.data_dir).ingest(path, "api", text, now_ms()).await {
+        Ok(done) => Json(json!({ "ok": true, "path": done.path, "chunks_added": done.chunks, "embedding_mode": done.mode, "embedding_dim": done.dim })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
@@ -230,24 +215,19 @@ pub async fn api_rag_search(
 ) -> Json<Value> {
     let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
     let limit = (body.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize).clamp(1, 50);
-    let embedded = if q.trim().is_empty() { None } else { embed_texts(&state.paths.data_dir, EmbedRole::Query, &[q.to_string()]).await };
-    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
-    let q_emb = embedded.and_then(|mut e| e.vectors.pop());
-    let dim = q_emb.as_ref().map(|v| v.len()).unwrap_or(128);
-    let data_dir = state.paths.data_dir.clone();
-    let q_owned = q.to_string();
-    let hits = tokio::task::spawn_blocking(move || {
-        let rag = RagStore::new(&data_dir);
-        rag.search_hybrid(&q_owned, q_emb.as_deref(), limit)
+    let rag = RagStore::new(&state.paths.data_dir);
+    let vectors = rag.query_vectors(q).await;
+    let query = q.to_string();
+    let found = tokio::task::spawn_blocking(move || {
+        let (mode, dim) = if vectors.is_empty() { (WORDS_ONLY, 0) } else { rag.vector_mode(None)? };
+        Ok::<_, String>((rag.search(&query, &vectors, limit, Relevance::Loose)?, mode, dim))
     })
     .await
-    .unwrap_or_default();
-    Json(json!({
-        "ok": true,
-        "embedding_mode": mode,
-        "embedding_dim": dim,
-        "hits": hits
-    }))
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match found {
+        Ok((hits, mode, dim)) => Json(json!({ "ok": true, "embedding_mode": mode, "embedding_dim": dim, "hits": hits })),
+        Err(e) => Json(json!({ "ok": false, "error": e, "hits": [] })),
+    }
 }
 
 pub async fn api_rag_sync_folder(

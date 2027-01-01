@@ -1,440 +1,224 @@
-//! Belge çıkarıcılar (saf Rust DOCX/ZIP + `lopdf` FlateDecode PDF + Windows OCR yedeği) ve `conversation_archive` indeksleyici.
+//! Dosyadan metin: PDF (`pdf_oxide`), DOCX (`zip` + `quick-xml`) ve her kodlamadaki düz metin.
 
-use crate::RagStore;
-use minus_core::now_ms;
-use minus_memory::open_sqlite_ro;
-use serde_json::{json, Value};
-use std::{io::Read, path::Path};
+use quick_xml::events::{BytesStart, Event};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
-const MAX_EXTRACTOR_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
+/// PDF, DOCX ve resim için en büyük dosya.
+pub const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_XML_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const PDF_PATIENCE: Duration = Duration::from_secs(120);
 
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let ent = &after[..semi];
-            let decoded: Option<char> = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some(' '),
-                s if s.starts_with("#x") || s.starts_with("#X") => {
-                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
-                }
-                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
+fn read_document(path: &Path, kind: &str) -> Result<Vec<u8>, String> {
+    let size = fs::metadata(path).map_err(|e| format!("{kind} okunamadı ({}): {e}", path.display()))?.len();
+    if size == 0 {
+        return Err(format!("{kind} dosyası boş (0 bayt): {}", path.display()));
     }
-    out.push_str(rest);
-    out
+    if size > MAX_DOCUMENT_BYTES {
+        return Err(format!("{kind} boyutu 32 MB sınırını aşıyor ({size} bayt): {}", path.display()));
+    }
+    fs::read(path).map_err(|e| format!("{kind} okunamadı ({}): {e}", path.display()))
 }
 
-fn docx_xml_to_plain_text(xml: &str) -> String {
-    const MAX_TAG_BUF_BYTES: usize = 64;
-    let mut out = String::with_capacity(xml.len() / 2);
-    let mut in_tag = false;
-    let mut tag_buf = String::with_capacity(MAX_TAG_BUF_BYTES);
-    for ch in xml.chars() {
-        if in_tag {
-            if ch == '>' {
-                in_tag = false;
-                let t = tag_buf.trim();
-                let name = t
-                    .trim_start_matches('/')
-                    .split(|c: char| c.is_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("");
-                if matches!(name, "w:p" | "w:br" | "w:cr" | "w:tr") {
-                    if !out.ends_with('\n') && !out.is_empty() {
-                        out.push('\n');
-                    }
-                } else if name == "w:tab" || name == "w:tc" {
-                    out.push('\t');
-                }
-                tag_buf.clear();
-            } else if tag_buf.len() + ch.len_utf8() <= MAX_TAG_BUF_BYTES {
-                tag_buf.push(ch);
-            }
-        } else if ch == '<' {
-            in_tag = true;
-            tag_buf.clear();
-        } else {
-            out.push(ch);
-        }
+/// UTF-8, UTF-16 ve eski Türkçe Windows (1254) dosyalarını çözer; metin değilse `None`.
+pub fn decode_text(bytes: &[u8]) -> Option<String> {
+    if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes) {
+        return Some(encoding.decode_without_bom_handling(&bytes[mark..]).0.into_owned());
     }
-    let decoded = decode_xml_entities(&out);
-    decoded
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let head = &bytes[..bytes.len().min(4096)];
+    if head.contains(&0) {
+        // İşaretsiz UTF-16'da Latin harflerinin bir baytı hep sıfırdır.
+        let zeros = |from: usize| head.iter().skip(from).step_by(2).filter(|b| **b == 0).count() * 10 / (head.len() / 2).max(1);
+        let encoding = match (zeros(0), zeros(1)) {
+            (0..=1, 5..) => encoding_rs::UTF_16LE,
+            (5.., 0..=1) => encoding_rs::UTF_16BE,
+            _ => return None,
+        };
+        return Some(encoding.decode_without_bom_handling(bytes).0.into_owned());
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_string()),
+        Err(_) if head.iter().filter(|b| **b < 9 || (14..32).contains(*b)).count() * 50 > head.len() => None,
+        Err(_) => Some(encoding_rs::WINDOWS_1254.decode_without_bom_handling(bytes).0.into_owned()),
+    }
 }
 
-/// `.docx` dosyasından `word/document.xml` içeriğini saf Rust `zip` ile (sıfır alt-süreç, zip-bomb korumalı) çıkarır.
+/// Word belgesinin metni: gövde, tablolar, üst ve alt bilgi, dipnotlar. Başlıklar Markdown başlığı olur, silinmiş metin alınmaz.
 pub fn extract_docx_text(path: &Path) -> Result<String, String> {
-    if !path.is_file() {
-        return Err(format!("DOCX bulunamadı: {}", path.display()));
-    }
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        return Err(format!("DOCX dosyası boş (0 bayt): {}", path.display()));
-    }
-    if meta.len() > MAX_EXTRACTOR_FILE_BYTES {
-        return Err(format!(
-            "DOCX boyutu 32 MB sınırını aşıyor ({} bayt): {}",
-            meta.len(),
-            path.display()
-        ));
-    }
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Geçersiz DOCX/ZIP arşivi ({}): {e}", path.display()))?;
-    let entry = archive
-        .by_name("word/document.xml")
-        .map_err(|e| format!("DOCX içinde word/document.xml yok ({}): {e}", path.display()))?;
-    if entry.size() > MAX_DOCX_XML_BYTES {
-        return Err(format!(
-            "DOCX XML zip-bomb sınırı (16 MB) aşıldı: {}",
-            path.display()
-        ));
-    }
-    let mut limited = entry.take(MAX_DOCX_XML_BYTES + 1);
-    let mut xml_bytes = Vec::new();
-    limited.read_to_end(&mut xml_bytes).map_err(|e| e.to_string())?;
-    if (xml_bytes.len() as u64) > MAX_DOCX_XML_BYTES {
-        return Err(format!(
-            "DOCX XML açılmış boyutu 16 MB sınırını aştı: {}",
-            path.display()
-        ));
-    }
-    let xml = String::from_utf8_lossy(&xml_bytes);
-    let txt = docx_xml_to_plain_text(&xml);
-    if txt.trim().is_empty() {
-        return Err(format!("DOCX boş metin döndü: {}", path.display()));
-    }
-    Ok(txt)
-}
-
-const MAX_PDF_PAGES: usize = 500;
-const MAX_PDF_EXTRACTED_CHARS: usize = 16 * 1024 * 1024;
-
-fn extract_pdf_literal_fallback(bytes: &[u8]) -> String {
-    let raw = String::from_utf8_lossy(bytes);
-    let mut texts = Vec::new();
-    let mut total_chars = 0usize;
-    let mut in_paren = false;
-    let mut cur = String::new();
-    let mut escaped = false;
-    for c in raw.chars() {
-        if total_chars >= MAX_PDF_EXTRACTED_CHARS {
-            break;
-        }
-        if in_paren {
-            if escaped {
-                cur.push(c);
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == ')' {
-                in_paren = false;
-                let t = cur.trim();
-                if t.len() >= 3 && t.chars().any(|ch| ch.is_alphabetic()) {
-                    let remaining = MAX_PDF_EXTRACTED_CHARS.saturating_sub(total_chars);
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take_str: String = t.chars().take(remaining).collect();
-                    total_chars += take_str.len() + 1;
-                    texts.push(take_str);
-                }
-                cur.clear();
-            } else if (c.is_alphanumeric() || c.is_whitespace() || ".,:;!?-_/'\"".contains(c))
-                && cur.len() < 64 * 1024
-            {
-                cur.push(c);
-            }
-        } else if c == '(' {
-            in_paren = true;
-            cur.clear();
-        }
-    }
-    texts.join(" ")
-}
-
-/// PDF dosyasından saf Rust `lopdf` ile (`FlateDecode` sıkıştırılmış akışlar ve çoklu sayfa dahil) metin çıkarır;
-/// bozuk PDF'te temel parantez yedeğine düşer, taranmış/boş PDF'te açık OCR uyarısı döner.
-pub fn extract_pdf_text_basic(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        return Err(format!("PDF dosyası boş (0 bayt): {}", path.display()));
-    }
-    if meta.len() > MAX_EXTRACTOR_FILE_BYTES {
-        return Err(format!(
-            "PDF boyutu 32 MB sınırını aşıyor ({} bayt): {}",
-            meta.len(),
-            path.display()
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if !bytes.starts_with(b"%PDF") {
-        return Err(format!("Geçerli PDF başlığı yok: {}", path.display()));
-    }
-
-    let mut extracted_pages: Vec<String> = Vec::new();
-    let mut total_chars = 0usize;
-    if let Ok(doc) = lopdf::Document::load_mem(&bytes) {
-        let mut page_nums: Vec<u32> = doc.get_pages().keys().copied().collect();
-        page_nums.sort_unstable();
-        for pno in page_nums.into_iter().take(MAX_PDF_PAGES) {
-            if total_chars >= MAX_PDF_EXTRACTED_CHARS {
-                break;
-            }
-            if let Ok(t) = doc.extract_text(&[pno]) {
-                let cleaned = t.trim();
-                if !cleaned.is_empty() {
-                    let remaining = MAX_PDF_EXTRACTED_CHARS.saturating_sub(total_chars);
-                    let page_text: String = if cleaned.len() > remaining {
-                        cleaned.chars().take(remaining).collect()
-                    } else {
-                        cleaned.to_string()
-                    };
-                    total_chars += page_text.len();
-                    extracted_pages.push(page_text);
-                }
-            }
-        }
-    }
-
-    let joined = if !extracted_pages.is_empty() {
-        extracted_pages.join("\n\n")
-    } else {
-        extract_pdf_literal_fallback(&bytes)
+    let bytes = read_document(path, "DOCX")?;
+    let bad = |e: String| format!("DOCX açılamadı ({}): {e}", path.display());
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
+    let mut extra: Vec<String> = archive
+        .file_names()
+        .flatten()
+        .filter(|n| ["header", "footer", "footnotes", "endnotes", "comments"].iter().any(|part| n.strip_prefix("word/").is_some_and(|f| f.starts_with(part) && f.ends_with(".xml"))))
+        .map(|n| n.into_owned())
+        .collect();
+    extra.sort();
+    let mut left = MAX_XML_BYTES;
+    let mut read = |name: &str| -> Result<String, String> {
+        let entry = archive.by_name(name).map_err(|e| bad(format!("{name}: {e}")))?;
+        let mut xml = Vec::new();
+        entry.take(left + 1).read_to_end(&mut xml).map_err(|e| bad(e.to_string()))?;
+        left = left.checked_sub(xml.len() as u64).ok_or_else(|| bad("açılmış boyutu 64 MB sınırını aşıyor".into()))?;
+        word_text(&xml).map_err(&bad)
     };
-    if joined.trim().len() < 16 {
-        return Err(format!(
-            "PDF metin katmanı boş veya taranmış (sayfa 1+): {} — Vision/Windows OCR gerekli.",
-            path.display()
-        ));
+    let mut parts = vec![read("word/document.xml")?];
+    for name in &extra {
+        // Her sayfa türünün üst bilgisi ayrı dosyadadır, çoğu birbirinin aynısıdır.
+        let text = read(name)?;
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
     }
-    Ok(joined)
+    let text = parts.join("\n\n").trim().to_string();
+    if text.is_empty() { Err(format!("DOCX içinde metin yok: {}", path.display())) } else { Ok(text) }
 }
 
-const MAX_CONVERSATION_INDEX_SESSIONS: usize = 10_000;
-
-fn extract_parts_text(parts: &[Value], out: &mut Vec<String>) {
-    for part in parts {
-        if let Some(s) = part.as_str() {
-            let t = s.trim();
-            if !t.is_empty() {
-                out.push(t.to_string());
+fn word_text(xml: &[u8]) -> Result<String, String> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let attribute = |tag: &BytesStart, name: &str| tag.attributes().flatten().find(|a| a.key.as_ref() == name).map(|a| a.value.into_owned());
+    let (mut out, mut line, mut cells): (String, String, Vec<String>) = Default::default();
+    let (mut in_text, mut skipping, mut table_depth, mut heading) = (false, 0usize, 0usize, 0usize);
+    loop {
+        let event = reader.read_event().map_err(|e| format!("XML bozuk: {e}"))?;
+        // Metin kutuları dosyada iki kez durur; eski sürümler için olan `Fallback` kopyası atlanır.
+        if skipping > 0 {
+            match &event {
+                Event::Start(t) if t.name().as_ref() == "mc:Fallback" => skipping += 1,
+                Event::End(t) if t.name().as_ref() == "mc:Fallback" => skipping -= 1,
+                Event::Eof => break,
+                _ => {}
             }
-        } else if let Some(obj) = part.as_object() {
-            for key in ["text", "content", "caption"] {
-                if let Some(s) = obj.get(key).and_then(|x| x.as_str()) {
-                    let t = s.trim();
-                    if !t.is_empty() {
-                        out.push(t.to_string());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn extract_message_text(v: &Value) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(c) = v.get("content") {
-        if let Some(s) = c.as_str() {
-            let t = s.trim();
-            if !t.is_empty() {
-                parts.push(t.to_string());
-            }
-        } else if let Some(arr) = c.as_array() {
-            extract_parts_text(arr, &mut parts);
-        }
-    }
-    if parts.is_empty()
-        && let Some(arr) = v.get("multi_content").and_then(|x| x.as_array())
-    {
-        extract_parts_text(arr, &mut parts);
-    }
-    parts.join("\n")
-}
-
-/// Geçmiş sohbetleri (`web-session.db`) `rag.db` içine `conversation_archive` olarak indeksler.
-pub fn index_conversation_archive(rag: &RagStore, session_db: &Path, limit_sessions: usize) -> Value {
-    if !session_db.exists() {
-        return json!({ "ok": false, "error": "web-session.db bulunamadı" });
-    }
-    if limit_sessions == 0 {
-        return json!({ "ok": true, "sessions_indexed": 0, "chunks_added": 0 });
-    }
-    let safe_limit = limit_sessions.min(MAX_CONVERSATION_INDEX_SESSIONS) as i64;
-    let Ok(conn) = open_sqlite_ro(session_db) else {
-        return json!({ "ok": false, "error": "web-session.db açılamadı" });
-    };
-    let mut sessions_indexed = 0usize;
-    let mut chunks_added = 0usize;
-
-    let mut sids: Vec<(String, String)> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, COALESCE(title, id) FROM sessions ORDER BY created_at DESC LIMIT ?1",
-    )
-        && let Ok(rows) = stmt.query_map([safe_limit], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten() {
-                sids.push(row);
-            }
-        }
-
-    for (sid, title) in sids {
-        let mut lines = vec![format!("# Sohbet: {title} ({sid})")];
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT message_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
-        )
-            && let Ok(rows) = stmt.query_map([&sid], |r| r.get::<_, Option<String>>(0)) {
-                for raw in rows.flatten().flatten() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
-                        if matches!(role, "user" | "assistant") {
-                            let text = extract_message_text(&v);
-                            if !text.is_empty() {
-                                lines.push(format!("[{role}]: {text}"));
-                            }
-                        }
-                    }
-                }
-            }
-        if lines.len() > 1 {
-            let doc_key = format!("conversation://{sid}");
-            if let Ok(added) = rag.ingest_text(&doc_key, "conversation", &lines.join("\n\n"), now_ms(), None) {
-                sessions_indexed += 1;
-                chunks_added += added;
-            }
-        }
-    }
-
-    json!({
-        "ok": true,
-        "sessions_indexed": sessions_indexed,
-        "chunks_added": chunks_added
-    })
-}
-
-/// Geçmiş sohbetleri yapılandırılmış embedding kaynağıyla (Gemini / Cloudflare / yerel GGUF / FTS5) indeksler.
-pub async fn index_conversation_archive_async(
-    rag: &RagStore,
-    session_db: &Path,
-    limit_sessions: usize,
-) -> Value {
-    if !session_db.exists() {
-        return json!({ "ok": false, "error": "web-session.db bulunamadı" });
-    }
-    if limit_sessions == 0 {
-        return json!({
-            "ok": true,
-            "sessions_indexed": 0,
-            "chunks_added": 0,
-            "embedding_mode": "fts5_hash"
-        });
-    }
-    let safe_limit = limit_sessions.min(MAX_CONVERSATION_INDEX_SESSIONS) as i64;
-    let data_dir = rag
-        .db_path()
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or_else(|| Path::new("."));
-    let cfg = crate::load_embed_config(data_dir);
-    let embed_sig = RagStore::embed_sig_for_config(&cfg);
-    let mut docs: Vec<(String, String)> = Vec::new();
-    if let Ok(conn) = open_sqlite_ro(session_db) {
-        let mut sids: Vec<(String, String)> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, COALESCE(title, id) FROM sessions ORDER BY created_at DESC LIMIT ?1",
-        )
-            && let Ok(rows) = stmt.query_map([safe_limit], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    sids.push(row);
-                }
-            }
-        for (sid, title) in sids {
-            let mut lines = vec![format!("# Sohbet: {title} ({sid})")];
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT message_json FROM session_items WHERE session_id = ?1 ORDER BY position ASC",
-            )
-                && let Ok(rows) = stmt.query_map([&sid], |r| r.get::<_, Option<String>>(0)) {
-                    for raw in rows.flatten().flatten() {
-                        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                            let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
-                            if matches!(role, "user" | "assistant")
-                                && let Some(c) = v.get("content").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
-                                    lines.push(format!("[{role}]: {}", c.trim()));
-                                }
-                        }
-                    }
-                }
-            if lines.len() > 1 {
-                docs.push((format!("conversation://{sid}"), lines.join("\n\n")));
-            }
-        }
-    }
-
-    let mut sessions_indexed = 0usize;
-    let mut chunks_added = 0usize;
-    let mut last_mode: &str = "fts5_hash";
-    for (doc_key, body) in docs {
-        if rag.unchanged_doc_matches_sig(&doc_key, &body, &embed_sig) {
             continue;
         }
-        let chunks = crate::chunk_text_smart(&body, 900, 120);
-        let embedded = crate::embed_texts(data_dir, crate::EmbedRole::Document, &chunks).await;
-        let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
-        let vecs = embedded.map(|e| e.vectors);
-        if mode != "none" {
-            last_mode = mode;
+        match &event {
+            Event::Start(t) | Event::Empty(t) => match t.name().as_ref() {
+                "mc:Fallback" if matches!(event, Event::Start(_)) => skipping = 1,
+                "w:t" => in_text = matches!(event, Event::Start(_)),
+                "w:tab" if !line.is_empty() => line.push(' '),
+                "w:br" | "w:cr" => line.push(if table_depth > 0 { ' ' } else { '\n' }),
+                "w:noBreakHyphen" => line.push('-'),
+                "w:tbl" => table_depth += 1,
+                "w:tr" if table_depth == 1 => cells.clear(),
+                "w:pStyle" => {
+                    let style = attribute(t, "w:val").unwrap_or_default().to_lowercase();
+                    let level = style.trim_start_matches(|c: char| !c.is_ascii_digit());
+                    if ["heading", "balk", "başlık"].iter().any(|name| style.starts_with(name)) {
+                        heading = level.parse().unwrap_or(1).clamp(1, 6);
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(t) if in_text => line.push_str(t),
+            Event::GeneralRef(r) if in_text => match r.resolve_char_ref() {
+                Ok(Some(c)) => line.push(c),
+                _ => line.push_str(quick_xml::escape::resolve_predefined_entity(r).unwrap_or("")),
+            },
+            Event::CData(t) if in_text => line.push_str(t),
+            Event::End(t) => match t.name().as_ref() {
+                "w:t" => in_text = false,
+                "w:p" if table_depth > 0 => line.push(' '),
+                "w:p" => {
+                    let text = std::mem::take(&mut line);
+                    if !text.trim().is_empty() {
+                        out.push_str(if out.is_empty() { "" } else { "\n\n" });
+                        if heading > 0 {
+                            out.push_str(&"#".repeat(heading));
+                            out.push(' ');
+                        }
+                        out.push_str(text.trim());
+                    }
+                    heading = 0;
+                }
+                "w:tc" if table_depth == 1 => cells.push(std::mem::take(&mut line).split_whitespace().collect::<Vec<_>>().join(" ")),
+                "w:tr" if table_depth == 1 => {
+                    if cells.iter().any(|c| !c.is_empty()) {
+                        out.push('\n');
+                        out.push_str(&cells.join(" | "));
+                    }
+                    cells.clear();
+                }
+                "w:tbl" => {
+                    table_depth = table_depth.saturating_sub(1);
+                    if table_depth == 0 {
+                        heading = 0;
+                        out.push('\n');
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
         }
-        let mark_sig = vecs.is_some() || cfg.provider == "disabled";
-        if let Ok(added) = rag.ingest_text_with_sig(
-            &doc_key,
-            "conversation",
-            &body,
-            now_ms(),
-            vecs.as_deref(),
-            if mark_sig { Some(embed_sig.as_str()) } else { None },
-        ) {
-            sessions_indexed += 1;
-            chunks_added += added;
+        if out.len() > MAX_TEXT_BYTES {
+            return Err("metni 16 MB sınırını aşıyor".into());
         }
     }
-    json!({
-        "ok": true,
-        "sessions_indexed": sessions_indexed,
-        "chunks_added": chunks_added,
-        "embedding_mode": last_mode
-    })
+    Ok(out.trim().to_string())
+}
+
+/// PDF metni. Parola isteyen, metin katmanı olmayan (taranmış) ve okunamayan dosya açık bir hatadır.
+pub fn extract_pdf_text_basic(path: &Path) -> Result<String, String> {
+    let bytes = read_document(path, "PDF")?;
+    // Başlık dosyanın ilk 1 KB'ı içinde herhangi bir yerde olabilir.
+    if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+        return Err(format!("Geçerli PDF başlığı yok: {}", path.display()));
+    }
+    // Bozuk dosyada takılan ya da çöken okuyucu uygulamayı etkilemesin diye ayrı iş parçacığında çalışır.
+    let (send, receive) = mpsc::channel();
+    let work = std::thread::Builder::new().name("pdf".into()).stack_size(32 * 1024 * 1024).spawn(move || send.send(pdf_text(bytes)));
+    work.map_err(|e| e.to_string())?;
+    let text = match receive.recv_timeout(PDF_PATIENCE + Duration::from_secs(30)) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("okuma çok uzun sürdü".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("dosya bozuk".into()),
+    };
+    text.map_err(|e| format!("PDF okunamadı ({}): {e}", path.display()))
+}
+
+fn pdf_text(bytes: Vec<u8>) -> Result<String, String> {
+    let started = Instant::now();
+    let document = pdf_oxide::PdfDocument::from_bytes(bytes).map_err(|e| e.to_string())?;
+    if document.is_encrypted() && !document.authenticate(b"").unwrap_or(false) {
+        return Err("parola ile korunuyor; parolasız bir kopyasını ekleyin".into());
+    }
+    let pages = document.page_count().map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    let (mut read, mut failed) = (0, 0);
+    for page in 0..pages {
+        if started.elapsed() > PDF_PATIENCE || out.len() > MAX_TEXT_BYTES {
+            break;
+        }
+        read += 1;
+        match document.extract_text(page) {
+            Ok(text) if !text.trim().is_empty() => {
+                out.push_str(if out.is_empty() { "" } else { "\n\n" });
+                out.push_str(text.trim());
+            }
+            Ok(_) => {}
+            Err(_) => failed += 1,
+        }
+    }
+    let letters = out.chars().filter(|c| c.is_alphanumeric()).count();
+    if letters < 16 {
+        let why = if failed > 0 { format!("{failed} sayfa çözülemedi") } else { "metin katmanı yok, taranmış olabilir; sayfaları resim olarak ekleyin".into() };
+        return Err(why);
+    }
+    if failed > 0 || read < pages {
+        out.push_str(&format!("\n\n[Bu belgenin {pages} sayfasından {} tanesi okunabildi.]", read - failed));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
-mod extractor_tests {
+mod tests {
     use super::*;
     use std::io::Write;
 
@@ -463,104 +247,104 @@ mod extractor_tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    #[test]
-    fn pure_rust_lopdf_extracts_flatedecode_compressed_pdf_streams() {
-        use lopdf::{dictionary, Document, Object, Stream};
-        let tmp = std::env::temp_dir().join(format!("minus_pdf_flate_{}.pdf", std::process::id()));
-        let mut doc = Document::with_version("1.5");
-        let pages_id = doc.new_object_id();
-        let font_id = doc.add_object(dictionary! {
-            "Type" => "Font",
-            "Subtype" => "Type1",
-            "BaseFont" => "Helvetica",
-        });
-        let resources_id = doc.add_object(dictionary! {
-            "Font" => dictionary! { "F1" => font_id },
-        });
-        let mut content = Stream::new(
-            dictionary! {},
-            b"BT /F1 12 Tf 72 720 Td (Minus Hybrid RAG FlateDecode Compressed PDF 2026 - repeating payload for zlib compression: alpha beta gamma delta epsilon alpha beta gamma delta epsilon alpha beta gamma delta epsilon) Tj ET".to_vec(),
-        );
-        // Gerçek FlateDecode (zlib) sıkıştırma uygula: ham baytta düz metin artık görünmez!
-        content.compress().unwrap();
-        let content_id = doc.add_object(content);
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "Contents" => content_id,
-            "Resources" => resources_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-        });
-        doc.objects.insert(
-            pages_id,
-            Object::Dictionary(dictionary! {
-                "Type" => "Pages",
-                "Kids" => vec![page_id.into()],
-                "Count" => 1,
-            }),
-        );
-        let catalog_id = doc.add_object(dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        });
-        doc.trailer.set("Root", catalog_id);
-        doc.compress();
-        doc.save(&tmp).unwrap();
-
-        // Ham baytların gerçekten sıkıştırıldığını (eski basit okuyucunun bunu okuyamayacağını) doğrula
-        let raw_bytes = std::fs::read(&tmp).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&raw_bytes).contains("FlateDecode Compressed PDF 2026"),
-            "Test PDF akışı gerçekten FlateDecode ile sıkıştırılmış olmalı"
-        );
-
-        let extracted = extract_pdf_text_basic(&tmp).expect("lopdf FlateDecode PDF'i çözmeli");
-        assert!(
-            extracted.contains("Minus Hybrid RAG FlateDecode Compressed PDF 2026"),
-            "Çıkarılan metin beklenen cümleyi içermeli: {extracted}"
-        );
-        let _ = std::fs::remove_file(&tmp);
+    fn sample(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name)
     }
 
-    #[test]
-    fn pdf_literal_fallback_enforces_max_extracted_chars() {
-        let chunk = format!("({}) ", "Abcdefghij".repeat(500));
-        let huge_pdf = format!("%PDF-1.4\n{}", chunk.repeat(4000));
-        let extracted = extract_pdf_literal_fallback(huge_pdf.as_bytes());
-        assert!(extracted.len() <= MAX_PDF_EXTRACTED_CHARS + 16);
+    fn temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("minus_cikar_{}_{name}", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        path
     }
 
-    #[test]
-    fn p15_06_08_docx_tag_buf_bounded_and_conversation_limit_safe() {
-        // P15-6: 200 KB kapanmayan sahte XML etiketi bellek patlatmadan temiz işlenmeli
-        let hostile = format!("<w:p><w:t>Merhaba</w:t></w:p><unclosed_{}", "a".repeat(200_000));
-        let plain = docx_xml_to_plain_text(&hostile);
-        assert_eq!(plain, "Merhaba");
-
-        // P15-8: limit_sessions = 0 erken dönmeli; usize::MAX i64 taşması (LIMIT -1) yaratmamalı
-        let dir = std::env::temp_dir().join(format!("minus_p15_conv_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let rag = RagStore::new(&dir);
-        let sdb = dir.join("web-session.db");
-        {
-            let conn = rusqlite::Connection::open(&sdb).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
-                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, position INTEGER, message_json TEXT);
-                 INSERT INTO sessions VALUES ('s1', 'Test', '2026-01-01 00:00:00');
-                 INSERT INTO session_items (session_id, position, message_json) VALUES ('s1', 1, '{\"role\":\"user\",\"content\":\"Selam\"}');",
-            )
-            .unwrap();
+    fn docx(name: &str, parts: &[(&str, String)]) -> std::path::PathBuf {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (part, xml) in parts {
+            zip.start_file(*part, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
         }
-        let r0 = index_conversation_archive(&rag, &sdb, 0);
-        assert_eq!(r0["ok"], json!(true));
-        assert_eq!(r0["sessions_indexed"], json!(0));
+        temp(name, zip.finish().unwrap().get_ref())
+    }
 
-        let rmax = index_conversation_archive(&rag, &sdb, usize::MAX);
-        assert_eq!(rmax["ok"], json!(true));
-        assert_eq!(rmax["sessions_indexed"], json!(1));
+    #[test]
+    fn word_headings_tables_and_notes_are_read_but_deleted_text_is_not() {
+        let body = r#"<w:document><w:body>
+            <w:p><w:pPr><w:pStyle w:val="Balk2"/></w:pPr><w:r><w:t>Kazan dairesi</w:t></w:r></w:p>
+            <w:p><w:r><w:t xml:space="preserve">Basınç </w:t></w:r><w:r><w:t>1,5&#160;bar</w:t></w:r><w:del><w:r><w:delText>SILINMIS</w:delText></w:r></w:del><w:r><w:instrText>HYPERLINK "http://gizli"</w:instrText></w:r></w:p>
+            <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Kalem</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Tutar</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:p><w:r><w:t>Boru</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>55.000</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+            <mc:AlternateContent><mc:Choice><w:p><w:r><w:t>KUTU</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>KUTU</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>
+            </w:body></w:document>"#;
+        let note = |text: &str| format!("<w:x><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:x>");
+        let path = docx("tam.docx", &[("word/document.xml", body.into()), ("word/footnotes.xml", note("dipnot metni")), ("word/header1.xml", note("üst bilgi")), ("word/header2.xml", note("üst bilgi"))]);
+        let text = extract_docx_text(&path).unwrap();
+        assert!(text.starts_with("## Kazan dairesi\n\nBasınç 1,5\u{a0}bar"), "{text}");
+        assert!(text.contains("Kalem | Tutar\nBoru | 55.000"), "{text}");
+        assert!(text.contains("dipnot metni") && text.matches("üst bilgi").count() == 1 && text.matches("KUTU").count() == 1, "{text}");
+        assert!(!text.contains("SILINMIS") && !text.contains("gizli"), "{text}");
+        let _ = fs::remove_file(path);
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn broken_or_empty_word_files_are_errors() {
+        for (name, body) in [("yarim.docx", "<w:document><w:p><w:t>Merhaba</w:t></w:q>"), ("bos.docx", "<w:document/>")] {
+            let path = docx(name, &[("word/document.xml", body.into())]);
+            assert!(extract_docx_text(&path).is_err(), "{name}");
+            let _ = fs::remove_file(path);
+        }
+        for bytes in [&b""[..], b"zip degil"] {
+            let path = temp("kotu.docx", bytes);
+            assert!(extract_docx_text(&path).is_err() && extract_pdf_text_basic(&path).is_err());
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn a_word_file_that_unpacks_too_big_is_refused() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        let block = vec![b' '; 1024 * 1024];
+        for _ in 0..=MAX_XML_BYTES / 1024 / 1024 {
+            zip.write_all(&block).unwrap();
+        }
+        let path = temp("bomba.docx", zip.finish().unwrap().get_ref());
+        assert!(extract_docx_text(&path).unwrap_err().contains("64 MB"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn pdf_keeps_turkish_letters_and_table_rows() {
+        let text = extract_pdf_text_basic(&sample("rapor.pdf")).unwrap();
+        assert!(text.contains("Isıtma Sistemi Raporu") && text.contains("İstanbul'daki ığdır ve şırnak"), "{text}");
+        assert!(text.lines().any(|l| l.contains("Kazan") && l.contains("90.000")), "tablo satırı bölündü: {text}");
+    }
+
+    #[test]
+    fn password_scan_and_broken_pdfs_say_why() {
+        assert!(extract_pdf_text_basic(&sample("parolali.pdf")).unwrap_err().contains("parola"));
+        assert!(extract_pdf_text_basic(&sample("taranmis.pdf")).unwrap_err().contains("taranmış"));
+        let path = temp("cop.pdf", b"%PDF-1.7\n1 0 obj << /Type /Catalog (metin gibi gorunen cop veri) >>");
+        assert!(extract_pdf_text_basic(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_pdf_cut_off_at_the_end_is_still_read() {
+        let bytes = fs::read(sample("rapor.pdf")).unwrap();
+        let path = temp("kesik.pdf", &bytes[..bytes.len() - 400]);
+        assert!(extract_pdf_text_basic(&path).unwrap().contains("Kazan"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn text_in_old_and_wide_encodings_is_decoded() {
+        let text = "Şırnak'ta ığdır çayı için ölçüm";
+        let (windows, ..) = encoding_rs::WINDOWS_1254.encode(text);
+        let wide = |mark: &[u8], bytes: fn(u16) -> [u8; 2]| [mark, &text.encode_utf16().flat_map(bytes).collect::<Vec<u8>>()].concat();
+        for bytes in [text.as_bytes().to_vec(), windows.to_vec(), [b"\xef\xbb\xbf", text.as_bytes()].concat(), wide(b"\xff\xfe", u16::to_le_bytes), wide(b"", u16::to_le_bytes), wide(b"", u16::to_be_bytes)] {
+            assert_eq!(decode_text(&bytes).as_deref(), Some(text));
+        }
+        assert!(decode_text(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\x01\x02\xff\xfe\x03").is_none());
+        assert_eq!(decode_text(b"").as_deref(), Some(""));
     }
 }
