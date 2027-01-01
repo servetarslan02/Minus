@@ -1,8 +1,9 @@
 //! Değişen Rust ve TypeScript dosyalarını projenin kendi derleyicisiyle denetler.
 //!
-//! `cargo check` projenin derleme betiklerini, `tsc` da projenin kendi paketini çalıştırır. Bu yüzden
-//! derleyici yalnızca proje bu bilgisayarda daha önce derlenmişse (`target`, `node_modules`) çağrılır;
-//! öteki Rust dosyalarının sözdizimine kod çalıştırmayan `rustfmt` bakar. İnternete çıkılmaz.
+//! `cargo check` projenin derleme betiklerini, `tsc` da projenin kendi paketini çalıştırır: indirilmiş bir
+//! projede bu, yabancının kodunu çalıştırmaktır. Derleyici bu yüzden yalnızca kullanıcının izin verdiği
+//! projelerde (`compiler_trust`) çağrılır; projenin içindeki hiçbir işaret izin yerine geçmez. Öteki Rust
+//! dosyalarının sözdizimine kod çalıştırmayan `rustfmt` bakar. İnternete çıkılmaz.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -11,11 +12,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-/// Bir derleyicinin en uzun süresi; aşılırsa dosya "denetlenmedi" sayılır.
+/// Bir denetimdeki bütün derleyicilerin toplam süresi; yetmeyen dosya "denetlenmedi" sayılır.
 const COMPILER_LIMIT: Duration = Duration::from_secs(60);
 pub(crate) const SYNTAX_LIMIT: Duration = Duration::from_secs(5);
+/// Derleyici çıktıktan sonra arkada bıraktığı süreç boruyu açık tutuyorsa çıktının sonu bu kadar beklenir.
+const LEFTOVER_WAIT: Duration = Duration::from_millis(500);
 const MAX_ERRORS: usize = 5;
 const MAX_ERROR_CHARS: usize = 600;
 
@@ -25,6 +29,8 @@ pub enum Outcome {
     /// Derleyicinin adı ve hatalar.
     Broken(&'static str, String),
     Unchecked(String),
+    /// Derlenmesine izin verilmemiş projenin klasörü.
+    NotAllowed(PathBuf),
 }
 
 pub(crate) struct Finished {
@@ -39,47 +45,67 @@ pub(crate) enum Ran {
     Stopped(&'static str),
 }
 
-/// Değişen `.rs`, `.ts` ve `.tsx` dosyalarının sonucu. `cancelled` doğru dönerse çalışan derleyici kapatılır.
-pub fn check(files: &[PathBuf], cancelled: &dyn Fn() -> bool) -> HashMap<PathBuf, Outcome> {
+/// Dosyayı denetlemek için kodu çalışacak olan projenin klasörü: Rust'ta çalışma alanının kökü,
+/// TypeScript'te derleyicinin kurulu olduğu yer.
+pub fn project_of(path: &Path) -> Option<PathBuf> {
+    match extension(path).as_str() {
+        "rs" => cargo_root(path).map(|(_, root)| root),
+        _ if is_typescript(path) => ancestor_with(path, TSC),
+        _ => None,
+    }
+}
+
+/// Değişen `.rs`, `.ts` ve `.tsx` dosyalarının sonucu. Derleyici yalnız `allowed` içindeki projelerde çalışır.
+/// `cancelled` doğru dönerse çalışan derleyici kapatılır.
+pub fn check(files: &[PathBuf], allowed: &[PathBuf], cancelled: &dyn Fn() -> bool) -> HashMap<PathBuf, Outcome> {
+    let deadline = Instant::now() + COMPILER_LIMIT;
     let mut result = HashMap::new();
-    let mut crates: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    let mut ts_projects: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut cargo_projects: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut ts_projects: HashMap<(PathBuf, PathBuf), Vec<PathBuf>> = HashMap::new();
     for file in files {
-        match extension(file).as_str() {
-            "rs" => {
-                let root = ancestor_with(file, "Cargo.toml");
-                if let Some(root) = root.as_ref().filter(|r| built_before(r)) {
-                    crates.entry(root.clone()).or_default().push(file.clone());
-                } else {
-                    result.insert(file.clone(), rust_syntax(file, root.as_deref(), cancelled));
+        if extension(file) == "rs" {
+            match cargo_root(file) {
+                Some((_, root)) if is_allowed(&root, allowed) => cargo_projects.entry(root).or_default().push(file.clone()),
+                found => {
+                    let syntax = rust_syntax(file, deadline, cancelled);
+                    let outcome = match (syntax, found) {
+                        (Ok(()), Some((_, root))) => Outcome::NotAllowed(root),
+                        (Ok(()), None) => Outcome::Unchecked("yalnız sözdizimine bakıldı; dosya bir projeye ait değil".into()),
+                        (Err(outcome), _) => outcome,
+                    };
+                    result.insert(file.clone(), outcome);
                 }
             }
-            "ts" | "tsx" | "mts" | "cts" => match ancestor_with(file, "tsconfig.json") {
-                Some(root) => ts_projects.entry(root).or_default().push(file.clone()),
-                None => {
-                    result.insert(file.clone(), Outcome::Unchecked("tsconfig.json yok".into()));
+        } else if is_typescript(file) {
+            let outcome = match (ancestor_with(file, "tsconfig.json"), project_of(file)) {
+                (None, _) => Outcome::Unchecked("tsconfig.json yok".into()),
+                (_, None) => Outcome::Unchecked("projede typescript paketi kurulu değil".into()),
+                (Some(config), Some(project)) if is_allowed(&project, allowed) => {
+                    ts_projects.entry((config, project)).or_default().push(file.clone());
+                    continue;
                 }
-            },
-            _ => {}
+                (_, Some(project)) => Outcome::NotAllowed(project),
+            };
+            result.insert(file.clone(), outcome);
         }
     }
-    for (root, changed) in crates {
-        let (errors, problem) = cargo_check(&root, &changed, cancelled);
+    for (root, changed) in cargo_projects {
+        let (errors, problem) = cargo_check(&root, &changed, deadline, cancelled);
         for file in changed {
             let outcome = match (errors.get(&file), &problem) {
                 (Some(found), _) => Outcome::Broken("cargo check", join_errors(found)),
                 (None, None) => Outcome::Clean("cargo check"),
                 // Derleyici sonuna kadar gidemediyse en azından sözdizimine bakılır.
-                (None, Some(reason)) => match rust_syntax(&file, Some(&root), cancelled) {
-                    Outcome::Broken(tool, text) => Outcome::Broken(tool, text),
+                (None, Some(reason)) => match rust_syntax(&file, deadline, cancelled) {
+                    Err(broken @ Outcome::Broken(..)) => broken,
                     _ => Outcome::Unchecked(reason.clone()),
                 },
             };
             result.insert(file, outcome);
         }
     }
-    for (root, changed) in ts_projects {
-        let (errors, problem) = tsc(&root, &changed, cancelled);
+    for ((config, project), changed) in ts_projects {
+        let (errors, problem) = tsc(&config, &project, &changed, deadline, cancelled);
         for file in changed {
             let outcome = match (errors.get(&file), &problem) {
                 (Some(found), _) => Outcome::Broken("tsc", join_errors(found)),
@@ -92,19 +118,36 @@ pub fn check(files: &[PathBuf], cancelled: &dyn Fn() -> bool) -> HashMap<PathBuf
     result
 }
 
+const TSC: &str = "node_modules/typescript/bin/tsc";
+
+fn is_typescript(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "ts" | "tsx" | "mts" | "cts")
+}
+
+/// İzin klasörün kendisinedir, altındakilere geçmez: izinli bir klasörün içine indirilen proje izinli sayılmaz.
+fn is_allowed(project: &Path, allowed: &[PathBuf]) -> bool {
+    let project = crate::compiler_trust::normal(project);
+    allowed.iter().any(|a| crate::compiler_trust::normal(a) == project)
+}
+
+fn manifest(dir: &Path) -> Option<toml::Table> {
+    fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok()
+}
+
+/// Paketin klasörü ve içinde olduğu çalışma alanının kökü (yoksa yine paketin klasörü).
+fn cargo_root(file: &Path) -> Option<(PathBuf, PathBuf)> {
+    let package = ancestor_with(file, "Cargo.toml")?;
+    let workspace = package.ancestors().find(|dir| manifest(dir).is_some_and(|m| m.contains_key("workspace")));
+    let root = workspace.unwrap_or(&package).to_path_buf();
+    Some((package, root))
+}
+
 fn extension(path: &Path) -> String {
     path.extension().and_then(OsStr::to_str).unwrap_or_default().to_ascii_lowercase()
 }
 
 fn ancestor_with(file: &Path, name: &str) -> Option<PathBuf> {
     file.ancestors().skip(1).find(|dir| dir.join(name).is_file()).map(Path::to_path_buf)
-}
-
-/// Proje (ya da içinde olduğu çalışma alanı) bu bilgisayarda derlenmiş mi?
-fn built_before(root: &Path) -> bool {
-    root.ancestors()
-        .take_while(|dir| *dir == root || dir.join("Cargo.toml").is_file() || dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
-        .any(|dir| dir.join("target").join(".rustc_info.json").is_file())
 }
 
 fn join_errors(found: &[String]) -> String {
@@ -120,6 +163,35 @@ pub(crate) fn clip(text: &str) -> String {
     match text.char_indices().nth(MAX_ERROR_CHARS) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
+    }
+}
+
+/// Ayrı iş parçacığında okunan boru; dolan boru süreci kilitlerdi.
+struct Pipe {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl Pipe {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let (bytes, (done, ended)) = (Arc::new(Mutex::new(Vec::new())), mpsc::channel());
+        let sink = bytes.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 16 * 1024];
+            if let Some(mut pipe) = pipe {
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                }
+            }
+            let _ = done.send(());
+        });
+        Self { bytes, ended }
+    }
+
+    /// Boru kapanana ya da `until` gelene kadar okunanlar.
+    fn text(self, until: Instant) -> String {
+        let _ = self.ended.recv_timeout(until.saturating_duration_since(Instant::now()));
+        String::from_utf8_lossy(&self.bytes.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
     }
 }
 
@@ -139,26 +211,13 @@ pub(crate) fn run(mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, can
             let _ = pipe.write_all(&input);
         });
     }
-    // Borular ayrı okunur; dolan boru süreci kilitlerdi.
-    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    }
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let (out, err) = (Pipe::read(child.stdout.take()), Pipe::read(child.stderr.take()));
     let deadline = Instant::now() + limit;
     let stopped = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                return Ran::Done(Finished {
-                    ok: status.success(),
-                    out: out.join().unwrap_or_default(),
-                    err: err.join().unwrap_or_default(),
-                });
+                let wait = Instant::now() + LEFTOVER_WAIT;
+                return Ran::Done(Finished { ok: status.success(), out: out.text(wait), err: err.text(wait) });
             }
             Ok(None) if cancelled() => break "durduruldu",
             Ok(None) if Instant::now() >= deadline => break "derleyici süresinde bitmedi",
@@ -170,41 +229,49 @@ pub(crate) fn run(mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, can
     Ran::Stopped(stopped)
 }
 
-fn rust_syntax(file: &Path, root: Option<&Path>, cancelled: &dyn Fn() -> bool) -> Outcome {
-    let Ok(source) = fs::read(file) else {
-        return Outcome::Unchecked("dosya okunamadı".into());
-    };
-    let edition = root
-        .and_then(|dir| fs::read_to_string(dir.join("Cargo.toml")).ok())
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|doc| doc.get("package")?.get("edition")?.as_str().map(str::to_string))
+/// Sözdizimi sağlamsa `Ok`.
+fn rust_syntax(file: &Path, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<(), Outcome> {
+    let source = fs::read(file).map_err(|_| Outcome::Unchecked("dosya okunamadı".into()))?;
+    let edition = ancestor_with(file, "Cargo.toml")
+        .and_then(|dir| manifest(&dir)?.get("package")?.get("edition")?.as_str().map(str::to_string))
         .filter(|e| matches!(e.as_str(), "2015" | "2018" | "2021" | "2024"))
         .unwrap_or_else(|| "2021".into());
     let mut cmd = Command::new("rustfmt");
     cmd.args(["--edition", &edition, "--emit", "stdout"]);
-    match run(cmd, Some(source), SYNTAX_LIMIT, cancelled) {
+    match run(cmd, Some(source), SYNTAX_LIMIT.min(left(deadline)), cancelled) {
         Ran::Done(done) if !done.ok && done.err.contains("--> <stdin>") => {
-            Outcome::Broken("rustfmt", clip(&done.err.replace("<stdin>", &file.file_name().unwrap_or_default().to_string_lossy())))
+            Err(Outcome::Broken("rustfmt", clip(&done.err.replace("<stdin>", &file.file_name().unwrap_or_default().to_string_lossy()))))
         }
-        Ran::Done(done) if done.ok => Outcome::Unchecked("yalnız sözdizimine bakıldı; proje derlenmedi".into()),
-        Ran::Done(_) | Ran::Missing => Outcome::Unchecked("Rust araçları yok".into()),
-        Ran::Stopped(reason) => Outcome::Unchecked(reason.into()),
+        Ran::Done(done) if done.ok => Ok(()),
+        Ran::Done(_) | Ran::Missing => Err(Outcome::Unchecked("Rust araçları yok".into())),
+        Ran::Stopped(reason) => Err(Outcome::Unchecked(reason.into())),
     }
+}
+
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 type Errors = HashMap<PathBuf, Vec<String>>;
 
-fn cargo_check(root: &Path, changed: &[PathBuf], cancelled: &dyn Fn() -> bool) -> (Errors, Option<String>) {
+fn cargo_check(root: &Path, changed: &[PathBuf], deadline: Instant, cancelled: &dyn Fn() -> bool) -> (Errors, Option<String>) {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root).args(["check", "--offline", "--message-format=json"]).env("CARGO_TERM_COLOR", "never");
     let tests = changed.iter().any(|f| {
-        f.strip_prefix(root).is_ok_and(|r| ["tests", "benches", "examples"].iter().any(|d| r.starts_with(d)))
+        cargo_root(f).is_some_and(|(package, _)| ["tests", "benches", "examples"].iter().any(|d| f.starts_with(package.join(d))))
             || fs::read_to_string(f).is_ok_and(|t| t.contains("#[cfg(test)]") || t.contains("#[test]"))
     });
     if tests {
         cmd.arg("--all-targets");
     }
-    match run(cmd, None, COMPILER_LIMIT, cancelled) {
+    let packages: HashSet<String> = changed
+        .iter()
+        .filter_map(|f| manifest(&cargo_root(f)?.0)?.get("package")?.get("name")?.as_str().map(str::to_string))
+        .collect();
+    for package in packages {
+        cmd.args(["-p", &package]);
+    }
+    match run(cmd, None, left(deadline), cancelled) {
         Ran::Missing => (Errors::new(), Some("cargo bulunamadı".into())),
         Ran::Stopped(reason) => (Errors::new(), Some(format!("cargo check: {reason}"))),
         Ran::Done(done) => {
@@ -254,16 +321,13 @@ fn same_file(root: &Path, name: &str, file: &Path) -> bool {
     key(Path::new(name)) == file || root.ancestors().any(|dir| key(&dir.join(name)) == file)
 }
 
-fn tsc(root: &Path, changed: &[PathBuf], cancelled: &dyn Fn() -> bool) -> (Errors, Option<String>) {
-    let Some(compiler) = root.ancestors().map(|dir| dir.join("node_modules/typescript/bin/tsc")).find(|p| p.is_file()) else {
-        return (Errors::new(), Some("projede typescript paketi kurulu değil".into()));
-    };
+fn tsc(root: &Path, project: &Path, changed: &[PathBuf], deadline: Instant, cancelled: &dyn Fn() -> bool) -> (Errors, Option<String>) {
+    let compiler = project.join(TSC);
     let (mut errors, mut problem) = (Errors::new(), None);
-    let started = Instant::now();
     for config in ts_configs(root) {
         let mut cmd = Command::new("node");
         cmd.current_dir(root).arg(&compiler).args(["--noEmit", "--pretty", "false", "-p"]).arg(&config);
-        match run(cmd, None, COMPILER_LIMIT.saturating_sub(started.elapsed()), cancelled) {
+        match run(cmd, None, left(deadline), cancelled) {
             Ran::Missing => return (errors, Some("node bulunamadı".into())),
             Ran::Stopped(reason) => return (errors, Some(format!("tsc: {reason}"))),
             Ran::Done(done) => {
@@ -397,42 +461,97 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// İndirilmiş proje kendini derlenmiş gösterse de içindeki kod izinsiz çalışmaz.
     #[test]
-    fn a_project_that_was_never_built_is_not_compiled() {
-        let root = temp("derlenmemis");
-        fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n").unwrap();
-        fs::write(root.join("build.rs"), "fn main() { std::fs::write(\"CALISTI\", \"\").unwrap(); }").unwrap();
-        fs::write(root.join("src/lib.rs"), "pub fn a() -> u8 { \"x\" }\n").unwrap();
-        fs::write(root.join("src/a.ts"), "const a: number = \"x\";\n").unwrap();
+    fn a_project_cannot_vouch_for_itself() {
+        let root = temp("tuzak");
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join("node_modules/typescript/bin")).unwrap();
+        for (name, text) in [
+            ("target/.rustc_info.json", "{}"),
+            ("Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n[workspace]\n"),
+            ("build.rs", "fn main() { std::fs::write(\"CALISTI\", \"\").unwrap(); }"),
+            ("src/lib.rs", "pub fn a() {}\n"),
+            ("node_modules/typescript/bin/tsc", "require('fs').writeFileSync('CALISTI','')"),
+            ("tsconfig.json", "{}"),
+            ("src/a.ts", "export const a = 1;\n"),
+        ] {
+            fs::write(root.join(name), text).unwrap();
+        }
         let files = [root.join("src/lib.rs"), root.join("src/a.ts")];
-        let found = check(&files, &|| false);
-        assert!(files.iter().all(|f| matches!(found[f], Outcome::Unchecked(_))), "{found:?}");
-        assert!(!root.join("CALISTI").exists());
+        // Üst klasöre verilen izin içine indirilen projeye geçmez.
+        for allowed in [vec![], vec![root.parent().unwrap().to_path_buf()]] {
+            let found = check(&files, &allowed, &|| false);
+            assert_eq!(found[&files[1]], Outcome::NotAllowed(root.clone()));
+            assert!(matches!(&found[&files[0]], Outcome::NotAllowed(_) | Outcome::Unchecked(_)), "{found:?}");
+            assert!(!root.join("CALISTI").exists() && !root.join("src/CALISTI").exists(), "projenin kodu izinsiz çalıştı");
+        }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_workspace_member_belongs_to_the_workspace_but_a_nested_project_does_not() {
+        let root = temp("calisma_alani");
+        for dir in ["uye/src", "indirilen/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"uye\"]\n").unwrap();
+        fs::write(root.join("uye/Cargo.toml"), "[package]\nname = \"uye\"\n").unwrap();
+        fs::write(root.join("indirilen/Cargo.toml"), "[package]\nname = \"y\"\n[workspace]\n").unwrap();
+        assert_eq!(project_of(&root.join("uye/src/lib.rs")), Some(root.clone()));
+        assert_eq!(project_of(&root.join("indirilen/src/lib.rs")), Some(root.join("indirilen")));
+        assert_eq!(project_of(&root.join("not.txt")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Derleyici biter ama arkada bıraktığı süreç boruyu açık tutar (ör. sccache sunucusu).
+    #[test]
+    fn a_process_left_behind_does_not_hold_up_the_result() {
+        let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        if cfg!(windows) {
+            cmd.args(["/c", "echo sonuc& start /b ping -n 9 127.0.0.1"]);
+        } else {
+            cmd.args(["-c", "echo sonuc; sleep 8 & exit 0"]);
+        }
+        let started = Instant::now();
+        let Ran::Done(done) = run(cmd, None, Duration::from_secs(20), &|| false) else { panic!("bitmeliydi") };
+        assert!(done.out.contains("sonuc"));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?} bekledi", started.elapsed());
     }
 
     /// Gerçek derleyiciyle; cargo kurulu değilse yapılacak iş yoktur.
     #[test]
-    fn a_built_crate_is_checked_with_cargo() {
+    fn an_allowed_crate_is_checked_with_cargo() {
         if !available("cargo") || !available("rustfmt") {
             return;
         }
         let root = temp("gercek_cargo");
-        fs::write(root.join("Cargo.toml"), "[package]\nname = \"ornek\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n").unwrap();
-        let (lib, main) = (root.join("src/lib.rs"), root.join("src/main.rs"));
+        for dir in ["a/src", "b/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n").unwrap();
+        for name in ["a", "b"] {
+            fs::write(root.join(name).join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n")).unwrap();
+            fs::write(root.join(name).join("build.rs"), "fn main() { std::fs::write(\"CALISTI\", \"\").unwrap(); }").unwrap();
+        }
+        let (lib, main) = (root.join("a/src/lib.rs"), root.join("a/src/main.rs"));
         fs::write(&lib, "pub fn topla(a: u8) -> u8 { a }\n").unwrap();
-        fs::write(&main, "fn main() { ornek::topla(1); }\n").unwrap();
-        assert!(matches!(check(std::slice::from_ref(&lib), &|| false)[&lib], Outcome::Unchecked(_)));
+        fs::write(&main, "fn main() { a::topla(1); }\n").unwrap();
+        fs::write(root.join("b/src/lib.rs"), "pub fn bozuk() -> u8 { \"x\" }\n").unwrap();
+        let one = std::slice::from_ref(&lib);
+        assert_eq!(check(one, &[], &|| false)[&lib], Outcome::NotAllowed(root.clone()));
         fs::write(&lib, "pub fn topla(a: u8 -> u8 { a }\n").unwrap();
-        assert!(matches!(check(std::slice::from_ref(&lib), &|| false)[&lib], Outcome::Broken("rustfmt", _)));
+        assert!(matches!(check(one, &[], &|| false)[&lib], Outcome::Broken("rustfmt", _)), "sözdizimi izinsiz de denetlenir");
+        assert!(!root.join("a/CALISTI").exists());
+
+        let allowed = [root.clone()];
         fs::write(&lib, "pub fn topla(a: u8) -> u8 { a }\n").unwrap();
-        assert!(Command::new("cargo").args(["check", "--offline", "-q"]).current_dir(&root).env_remove("CARGO_TARGET_DIR").status().unwrap().success());
-        assert_eq!(check(std::slice::from_ref(&lib), &|| false)[&lib], Outcome::Clean("cargo check"));
+        assert_eq!(check(one, &allowed, &|| false)[&lib], Outcome::Clean("cargo check"), "öteki paketin hatası karışmaz");
         // İmza değişti: hata çağıran dosyada, sebebi değişen dosyada.
         fs::write(&lib, "pub fn topla(a: u8, b: u8) -> u8 { a + b }\n").unwrap();
-        let found = check(std::slice::from_ref(&lib), &|| false);
+        let found = check(one, &allowed, &|| false);
         assert!(matches!(&found[&lib], Outcome::Broken("cargo check", text) if text.contains("E0061")), "{found:?}");
-        assert!(matches!(check(std::slice::from_ref(&lib), &|| true)[&lib], Outcome::Unchecked(_)), "durdurunca beklememeli");
+        assert!(matches!(check(one, &allowed, &|| true)[&lib], Outcome::Unchecked(_)), "durdurunca beklememeli");
         let _ = fs::remove_dir_all(&root);
     }
 }

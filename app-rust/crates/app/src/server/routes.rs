@@ -83,6 +83,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/hooks/check-code", post(api_hooks_check_code))
                 .route("/api/hooks/check-shell", post(api_hooks_check_shell))
                 .route("/api/shell", post(api_shell))
+                .route("/api/workspace/compiler-trust", get(api_compiler_trust_get).post(api_compiler_trust_post))
                 .route("/api/tools/schema", get(api_tools_schema))
                 .route("/api/tools/call", post(api_tools_call))
                 .route("/api/tools/cache/stats", get(api_tools_cache_stats))

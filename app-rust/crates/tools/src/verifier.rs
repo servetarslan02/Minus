@@ -30,6 +30,9 @@ pub struct VerificationReport {
     /// Denetlenemeyen dosyalar; `checked` sayısına girmez.
     #[serde(default)]
     pub unchecked: usize,
+    /// Derlenmesine kullanıcı izin verirse denetlenebilecek projeler.
+    #[serde(default)]
+    pub needs_permission: Vec<PathBuf>,
     pub items: Vec<VerificationItem>,
 }
 
@@ -40,6 +43,7 @@ impl VerificationReport {
             checked: 0,
             failed: 0,
             unchecked: 0,
+            needs_permission: Vec::new(),
             items: Vec::new(),
         }
     }
@@ -318,6 +322,7 @@ fn item_from(path: String, outcome: Outcome) -> VerificationItem {
         Outcome::Clean(tool) => (true, tool.to_string(), "Doğrulandı.".to_string()),
         Outcome::Broken(tool, errors) => (false, tool.to_string(), errors),
         Outcome::Unchecked(reason) => (true, UNCHECKED.to_string(), format!("Denetlenmedi: {reason}.")),
+        Outcome::NotAllowed(_) => (true, UNCHECKED.to_string(), "Denetlenmedi: bu projenin derlenmesine izin verilmedi.".to_string()),
     };
     VerificationItem { path, ok, check, message }
 }
@@ -325,7 +330,8 @@ fn item_from(path: String, outcome: Outcome) -> VerificationItem {
 const UNCHECKED: &str = "unchecked";
 
 /// Tur boyunca dokunulan dosya yollarını tekilleştirip deterministik doğrulamadan geçirir.
-pub fn verify_turn_artifacts(paths: &[PathBuf], cancelled: &dyn Fn() -> bool) -> VerificationReport {
+/// Derleyici yalnız `allowed` içindeki projelerde çalışır.
+pub fn verify_turn_artifacts(paths: &[PathBuf], allowed: &[PathBuf], cancelled: &dyn Fn() -> bool) -> VerificationReport {
     let mut seen: HashSet<String> = HashSet::new();
     let paths: Vec<PathBuf> = paths
         .iter()
@@ -335,7 +341,10 @@ pub fn verify_turn_artifacts(paths: &[PathBuf], cancelled: &dyn Fn() -> bool) ->
         })
         .cloned()
         .collect();
-    let compiled = crate::project_check::check(&paths, cancelled);
+    let compiled = crate::project_check::check(&paths, allowed, cancelled);
+    let mut needs_permission: Vec<PathBuf> = compiled.values().filter_map(|o| if let Outcome::NotAllowed(p) = o { Some(p.clone()) } else { None }).collect();
+    needs_permission.sort();
+    needs_permission.dedup();
     let items: Vec<VerificationItem> = paths
         .iter()
         .map(|p| {
@@ -353,6 +362,7 @@ pub fn verify_turn_artifacts(paths: &[PathBuf], cancelled: &dyn Fn() -> bool) ->
         checked: items.len() - unchecked,
         failed,
         unchecked,
+        needs_permission,
         items,
     }
 }
@@ -438,7 +448,7 @@ mod tests {
             ok_json.clone(),
             ok_js.clone(),
             ok_json.clone(), // duplicate should be deduplicated
-        ], &|| false);
+        ], &[], &|| false);
         assert!(!rep.passed);
         assert_eq!(rep.checked, 6);
         assert_eq!(rep.failed, 4);
@@ -447,7 +457,7 @@ mod tests {
         assert!(fb.contains("bad.json"));
         assert!(fb.contains("bad.js"));
 
-        let ok_rep = verify_turn_artifacts(&[ok_json, ok_js], &|| false);
+        let ok_rep = verify_turn_artifacts(&[ok_json, ok_js], &[], &|| false);
         assert!(ok_rep.passed);
         assert_eq!(ok_rep.checked, 2);
         assert_eq!(ok_rep.failed, 0);
@@ -504,12 +514,12 @@ mod tests {
                 fs::write(dir.join(name), text).unwrap();
                 dir.join(name)
             });
-        let report = verify_turn_artifacts(&files, &|| false);
+        let report = verify_turn_artifacts(&files, &[], &|| false);
         assert!(report.passed && report.failed == 0);
         assert_eq!((report.checked, report.unchecked), (1, 3), "{:?}", report.items);
         assert!(report.items[0].message.starts_with("Denetlenmedi"));
         fs::write(dir.join("iki.toml"), "a = 1\na = 2\n").unwrap();
-        assert!(!verify_turn_artifacts(&[dir.join("iki.toml")], &|| false).passed);
+        assert!(!verify_turn_artifacts(&[dir.join("iki.toml")], &[], &|| false).passed);
         let _ = fs::remove_dir_all(&dir);
     }
 }
