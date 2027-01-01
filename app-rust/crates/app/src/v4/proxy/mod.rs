@@ -2,91 +2,116 @@
 //! canlı `ApiMonitor`, `profile_stats.db` ve `minus start`.
 
 mod compat;
-pub use compat::{v1_embeddings, v1_messages, v1_messages_lean, v1_responses, v1_responses_lean};
+mod relay;
+#[cfg(test)]
+mod relay_tests;
+pub use compat::{v1_embeddings, v1_messages, v1_messages_count_tokens, v1_messages_lean, v1_responses, v1_responses_lean};
 
 use axum::{
-    body::Body,
-    extract::{Path as AxumPath, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{rejection::JsonRejection, Path as AxumPath, Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     Json,
 };
-use bytes::Bytes;
-use futures_util::StreamExt;
-use minus_agent::{get_strata_api_key, AppState};
-use minus_core::{now_ms, port_open, read_active_model_from_yaml};
-use minus_engine::{
-    attach_stream_usage_option, EngineRouter, ProfileStatsStore, TurnStatRecord, UsageTelemetry,
-};
-use minus_proxy::{build_agent_launch_profile, ApiMonitor, ApiTraceEntry};
+use minus_agent::AppState;
+use minus_core::read_active_model_from_yaml;
+use minus_engine::{ProfileStatsStore, UsageTelemetry};
+use minus_proxy::{build_agent_launch_profile, ApiMonitor, ProxyError};
+use relay::{error_response, fetch, stream, Engine, Exchange, Outcome, Reply};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    convert::Infallible,
+    path::Path,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
 
 pub fn global_api_monitor() -> &'static Arc<ApiMonitor> {
     static MON: OnceLock<Arc<ApiMonitor>> = OnceLock::new();
     MON.get_or_init(|| ApiMonitor::new(200))
 }
 
-pub(super) async fn active_backend_base_async(state: &Arc<AppState>) -> (String, String, Option<String>) {
-    let paths = state.paths.clone();
-    let fallback = ("llama.cpp".to_string(), state.paths.llama_base(), None);
-    let paths_init = paths.clone();
-    let Ok(router) = tokio::task::spawn_blocking(move || {
-        let (active_model, _, _) = read_active_model_from_yaml(&paths_init.qwen_yaml);
-        EngineRouter::from_paths(&paths_init, active_model, get_strata_api_key())
-    })
-    .await
-    else {
-        return fallback;
-    };
-    if let Some(ep) = router.select_active_endpoint(&paths).await {
-        return (ep.name, ep.base_url, ep.api_key);
-    }
-    let paths_fb = paths.clone();
-    tokio::task::spawn_blocking(move || {
-        if port_open(paths_fb.strata_port) {
-            ("strata".into(), paths_fb.strata_base(), get_strata_api_key())
-        } else {
-            ("llama.cpp".into(), paths_fb.llama_base(), None)
-        }
-    })
-    .await
-    .unwrap_or(fallback)
+/// İstekteki model adının bu makinede neye karşılık geldiği.
+#[derive(Clone, Debug)]
+struct RequestContext {
+    /// Motora giden ad.
+    model: String,
+    /// İstemcinin sorduğu ad; yanıtta aynısı yazılır.
+    shown: String,
 }
 
-pub(super) fn sse_response(rx: mpsc::Receiver<Result<Bytes, Infallible>>) -> Response {
-    let stream = futures_util::stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("X-Accel-Buffering", "no")
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+/// Claude Code ve Codex yan işlerde kendi bulut modellerinin adını gönderir; yerel motor bu adları tanımaz.
+fn is_cloud_model_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.rsplit('/').next().unwrap_or(&name);
+    ["claude-", "gpt-", "chatgpt-", "codex-", "o1", "o3", "o4", "gemini-"].iter().any(|p| name.starts_with(p)) && !name.starts_with("gpt-oss")
+}
+
+fn request_context(yaml: &Path, requested: Option<&str>) -> Result<RequestContext, ProxyError> {
+    let requested = requested.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(name) = requested {
+        validate_proxy_model_name(name).map_err(ProxyError::bad_request)?;
+    }
+    let active = || read_active_model_from_yaml(yaml).0;
+    let model = match requested {
+        Some(name) if is_cloud_model_name(name) && minus_agent::find_strata_config_for_model(name).is_none() => active(),
+        Some(name) => name.to_string(),
+        None => active(),
+    };
+    Ok(RequestContext { shown: requested.map_or_else(|| model.clone(), str::to_string), model })
+}
+
+/// Motora gidecek gövdenin son hâli: gerçek model adı, istemcinin yazmadığı örnekleme ayarları, akış ölçümü ve düşük bağlam.
+fn prepare(chat: &mut Value, context: &RequestContext, lean: bool) {
+    const SAMPLING: [&str; 9] =
+        ["temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "penalty_last_n", "seed"];
+    chat["model"] = json!(context.model);
+    let config = minus_agent::find_strata_config_for_model(&context.model);
+    if let Some(sampling) = config.as_ref().and_then(|c| c["sampling"].as_object()) {
+        for key in SAMPLING {
+            if let Some(value) = sampling.get(key).filter(|v| chat.get(key).is_none_or(Value::is_null) && (key != "penalty_last_n" || v.as_u64() != Some(0))) {
+                chat[key] = value.clone();
+            }
+        }
+    }
+    if lean {
+        apply_lean_proxy_optimization(chat);
+    }
+    minus_engine::attach_stream_usage_option(chat);
+}
+
+/// Aynı kayıt hem OpenAI hem Anthropic istemcisinin beklediği alanları taşır. Anthropic, bilinmeyen yayın tarihi için
+/// 1970'i kabul eder.
+fn model_entry(id: &str, context: u64, created: u64) -> Value {
+    json!({
+        "id": id, "object": "model", "created": created, "owned_by": "minus",
+        "type": "model", "display_name": id, "created_at": "1970-01-01T00:00:00Z", "context_length": context, "max_input_tokens": context
+    })
+}
+
+async fn active_model_entry(state: &Arc<AppState>) -> Value {
+    let yaml = state.paths.qwen_yaml.clone();
+    tokio::task::spawn_blocking(move || {
+        let (model, _, context) = read_active_model_from_yaml(&yaml);
+        // Ayar dosyasının tarihi: her istekte değişen bir tarih istemcinin model önbelleğini boşa düşürür.
+        let created = std::fs::metadata(&yaml).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        model_entry(&model, context, created)
+    })
+    .await
+    .unwrap_or_else(|_| model_entry("", 0, 0))
 }
 
 pub async fn v1_models(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
-        .await
-        .unwrap_or_else(|_| (String::new(), String::new(), 0));
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": active_model,
-            "object": "model",
-            "created": now_ms() / 1000,
-            "owned_by": "minus"
-        }]
-    }))
+    let entry = active_model_entry(&state).await;
+    Json(json!({ "object": "list", "first_id": entry["id"], "last_id": entry["id"], "has_more": false, "data": [entry] }))
+}
+
+pub async fn v1_model(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
+    let entry = active_model_entry(&state).await;
+    if entry["id"] == id.as_str() {
+        return Json(entry).into_response();
+    }
+    let error = ProxyError::new(404, format!("Model bulunamadı: {id}"));
+    error_response(&error, error.openai_body())
 }
 
 pub(super) fn header_requests_lean(headers: &HeaderMap) -> bool {
@@ -128,280 +153,59 @@ pub(super) fn apply_lean_proxy_optimization(body: &mut Value) {
     }
 }
 
-pub async fn v1_chat_completions(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn v1_chat_completions(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Result<Json<Value>, JsonRejection>) -> Response {
     let lean = header_requests_lean(&headers);
-    v1_chat_completions_inner(state, headers, body, lean).await
+    chat_completions(state, headers, body, lean).await
 }
 
-pub async fn v1_chat_completions_lean(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    v1_chat_completions_inner(state, headers, body, true).await
+pub async fn v1_chat_completions_lean(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Result<Json<Value>, JsonRejection>) -> Response {
+    chat_completions(state, headers, body, true).await
 }
 
-async fn v1_chat_completions_inner(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    mut body: Value,
-    lean: bool,
-) -> Response {
-    let t0 = Instant::now();
-    let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
-        .await
-        .unwrap_or_else(|_| (String::new(), String::new(), 0));
-    let explicit_model = body.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-    if let Some(m) = explicit_model
-        && let Err(msg) = validate_proxy_model_name(m)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": msg, "type": "invalid_request_error" } })),
-        )
-            .into_response();
+async fn chat_completions(state: Arc<AppState>, headers: HeaderMap, body: Result<Json<Value>, JsonRejection>, lean: bool) -> Response {
+    let wants_stream = body.as_ref().is_ok_and(|b| b.0.get("stream").and_then(Value::as_bool) == Some(true));
+    let label = format!("openai_chat{}{}", if wants_stream { "_sse" } else { "" }, if lean { "_lean" } else { "" });
+    let mut exchange = Exchange::new(&state, &label, if lean { "/lean/v1/chat/completions" } else { "/v1/chat/completions" }, &headers);
+    let fail = |exchange: Exchange, error: ProxyError| {
+        exchange.record_failure(&error);
+        error_response(&error, error.openai_body())
+    };
+    let mut body = match body {
+        Ok(Json(body)) if body.is_object() => body,
+        Ok(_) => return fail(exchange, ProxyError::bad_request("Gövde bir JSON nesnesi olmalı.")),
+        Err(e) => return fail(exchange, ProxyError::new(e.status().as_u16(), e.body_text())),
+    };
+    let yaml = state.paths.qwen_yaml.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let context = request_context(&yaml, body.get("model").and_then(Value::as_str))?;
+        prepare(&mut body, &context, lean);
+        Ok((body, context))
+    });
+    let (body, context) = match prepared.await.unwrap_or_else(|e| Err(ProxyError::new(500, format!("İstek hazırlanamadı: {e}")))) {
+        Ok(prepared) => prepared,
+        Err(error) => return fail(exchange, error),
+    };
+    let engine = Engine::active(&state).await;
+    exchange.model = context.model;
+    exchange.backend = engine.name.clone();
+    let call = engine.post("/v1/chat/completions", &body);
+    exchange.request = Some(body);
+    if wants_stream {
+        return match stream(call, Reply::same(), exchange).await {
+            Ok(response) => response,
+            Err(failed) => fail(failed.1, failed.0),
+        };
     }
-    let model = explicit_model.unwrap_or(&active_model).to_string();
-    let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let client_name = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("openai-client")
-        .to_string();
-
-    if explicit_model.is_none() {
-        body["model"] = json!(model);
-    }
-    if lean {
-        apply_lean_proxy_optimization(&mut body);
-    }
-    attach_stream_usage_option(&mut body);
-    let ep_label = if lean { "/lean/v1/chat/completions" } else { "/v1/chat/completions" };
-    let proto_sse = if lean { "openai_chat_sse_lean" } else { "openai_chat_sse" };
-    let proto_sync = if lean { "openai_chat_lean" } else { "openai_chat" };
-    let (backend_name, base_url, api_key) = active_backend_base_async(&state).await;
-    let base_trimmed = base_url.trim_end_matches('/');
-    let mut req = state
-        .http
-        .post(format!("{base_trimmed}/v1/chat/completions"))
-        .json(&body)
-        .timeout(Duration::from_secs(1800));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
-    }
-
-    match req.send().await {
-        Ok(resp) if is_stream && resp.status().is_success() => {
-            let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-            let data_dir = state.paths.data_dir.clone();
-            tokio::spawn(async move {
-                let mut stream = resp.bytes_stream();
-                let mut raw_buf: Vec<u8> = Vec::new();
-                let mut telem = UsageTelemetry::default();
-                let mut stream_err: Option<String> = None;
-                let mut client_disconnected = false;
-                const MAX_SSE_LINE_BUF: usize = 2 * 1024 * 1024;
-                while let Some(item) = stream.next().await {
-                    let chunk = match item {
-                        Ok(c) => c,
-                        Err(e) => {
-                            stream_err = Some(e.to_string());
-                            break;
-                        }
-                    };
-                    if raw_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF {
-                        stream_err = Some("SSE satır tampon sınırı aşıldı".to_string());
-                        break;
-                    }
-                    raw_buf.extend_from_slice(&chunk);
-                    while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
-                            && d != "[DONE]"
-                                && let Ok(v) = serde_json::from_str::<Value>(d) {
-                                    telem.ingest_chunk(&v);
-                                }
-                    }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        client_disconnected = true;
-                        break;
-                    }
-                }
-                if !raw_buf.is_empty() {
-                    let line = String::from_utf8_lossy(&raw_buf);
-                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
-                        && d != "[DONE]"
-                            && let Ok(v) = serde_json::from_str::<Value>(d) {
-                                telem.ingest_chunk(&v);
-                            }
-                }
-                let rec = TurnStatRecord {
-                    session_id: "proxy-sse".into(),
-                    model: model.clone(),
-                    backend: backend_name,
-                    prompt_tokens: telem.prompt_tokens,
-                    cached_tokens: telem.cached_tokens,
-                    completion_tokens: telem.completion_tokens,
-                    ttft_ms: telem.ttft_ms,
-                    decode_tps: telem.decode_tps,
-                    cache_hit_pct: telem.cache_hit_pct(),
-                    tool_calls: 0,
-                    tool_healed: 0,
-                    tool_errors: 0,
-                    client: client_name.clone(),
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = ProfileStatsStore::new(&data_dir).record(&rec) {
-                        eprintln!("[minus] profile_stats kayıt hatası (proxy sse): {e}");
-                    }
-                })
-                .await;
-                let sse_status = if stream_err.is_some() {
-                    502
-                } else if client_disconnected {
-                    499
-                } else {
-                    200
-                };
-                global_api_monitor().record(ApiTraceEntry {
-                    id: ApiMonitor::next_id("sse"),
-                    ts_ms: now_ms(),
-                    protocol: proto_sse.into(),
-                    endpoint: ep_label.into(),
-                    client: client_name,
-                    model,
-                    status: sse_status,
-                    prompt_tokens: telem.prompt_tokens,
-                    cached_tokens: telem.cached_tokens,
-                    completion_tokens: telem.completion_tokens,
-                    cache_hit_pct: telem.cache_hit_pct(),
-                    ttft_ms: telem.ttft_ms,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                    healed_tools: 0,
-                    error: stream_err.or_else(|| client_disconnected.then(|| "client_disconnected".to_string())),
-                    replay_payload: Some(redact_proxy_value(&body)),
-                });
-            });
-            sse_response(rx)
+    match fetch(call).await {
+        Ok(value) => {
+            let mut usage = UsageTelemetry::default();
+            usage.ingest_chunk(&value);
+            let tool_calls = value.pointer("/choices/0/message/tool_calls").and_then(Value::as_array).map_or(0, |c| c.len() as u32);
+            exchange.record(Outcome { usage, tool_calls, ..Default::default() });
+            Json(value).into_response()
         }
-        Ok(resp) => {
-            let status = resp.status();
-            let raw = read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
-            let mut telem = UsageTelemetry::default();
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                telem.ingest_chunk(&v);
-            }
-            let rec = TurnStatRecord {
-                session_id: "proxy".into(),
-                model: model.clone(),
-                backend: backend_name,
-                prompt_tokens: telem.prompt_tokens,
-                cached_tokens: telem.cached_tokens,
-                completion_tokens: telem.completion_tokens,
-                ttft_ms: telem.ttft_ms,
-                decode_tps: telem.decode_tps,
-                cache_hit_pct: telem.cache_hit_pct(),
-                tool_calls: 0,
-                tool_healed: 0,
-                tool_errors: 0,
-                client: client_name.clone(),
-            };
-            let stats_dir = state.paths.data_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = ProfileStatsStore::new(&stats_dir).record(&rec) {
-                    eprintln!("[minus] profile_stats kayıt hatası (proxy sync): {e}");
-                }
-            })
-            .await;
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("req"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: status.as_u16(),
-                prompt_tokens: telem.prompt_tokens,
-                cached_tokens: telem.cached_tokens,
-                completion_tokens: telem.completion_tokens,
-                cache_hit_pct: telem.cache_hit_pct(),
-                ttft_ms: telem.ttft_ms,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: if status.is_success() { None } else { Some(raw.chars().take(200).collect()) },
-                replay_payload: Some(redact_proxy_value(&body)),
-            });
-            (status, [(header::CONTENT_TYPE, "application/json")], raw).into_response()
-        }
-        Err(e) => {
-            let err_str = e.to_string();
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("err"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: 502,
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: Some(err_str.chars().take(200).collect()),
-                replay_payload: Some(redact_proxy_value(&body)),
-            });
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": { "message": err_str, "type": "proxy_error" } })),
-            )
-                .into_response()
-        }
+        Err(error) => fail(exchange, error),
     }
-}
-
-fn redact_proxy_value(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(minus_browser::redact_sensitive_text(s)),
-        Value::Array(arr) => Value::Array(arr.iter().map(redact_proxy_value).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, val) in map {
-                let kl = k.to_ascii_lowercase();
-                if matches!(kl.as_str(), "api_key" | "apikey" | "authorization" | "token" | "secret" | "password") {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                } else {
-                    out.insert(k.clone(), redact_proxy_value(val));
-                }
-            }
-            Value::Object(out)
-        }
-        _ => v.clone(),
-    }
-}
-
-async fn read_proxy_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> String {
-    let mut buf: Vec<u8> = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= max_bytes {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub async fn api_monitor(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
@@ -433,14 +237,14 @@ pub async fn api_agent_launch_profile(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
+    let (active_model, _, context) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
         .await
         .unwrap_or_else(|_| (String::new(), String::new(), 0));
     let agent = body.get("agent").and_then(|v| v.as_str()).unwrap_or("claude");
     let model = body.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&active_model);
     let lean = body.get("lean").and_then(|v| v.as_bool()).unwrap_or(false);
     let active_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
-    match build_agent_launch_profile(agent, active_port, model, lean) {
+    match build_agent_launch_profile(agent, active_port, model, lean, Some(context)) {
         Ok(p) => Json(json!({ "ok": true, "profile": p })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }

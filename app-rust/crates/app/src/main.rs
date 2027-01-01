@@ -167,7 +167,7 @@ fn start_agent(args: &[String]) -> ExitCode {
         }
     };
     let config = ModelConfig::load(&paths.qwen_yaml);
-    let profile = match build_agent_launch_profile(&agent, port, config.active_model(), lean) {
+    let profile = match build_agent_launch_profile(&agent, port, config.active_model(), lean, config.context_size(config.active_model())) {
         Ok(profile) => profile,
         Err(e) => {
             eprintln!("[minus start] Hata: {e}");

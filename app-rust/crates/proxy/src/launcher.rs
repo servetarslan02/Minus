@@ -13,11 +13,14 @@ pub struct AgentLaunchProfile {
     pub notes: String,
 }
 
+/// `context`: modelin açık olduğu bağlam boyu. Claude Code tanımadığı modelde bağlamı çok büyük varsayar ve sohbeti
+/// zamanında sıkıştırmaz.
 pub fn build_agent_launch_profile(
     agent: &str,
     minus_port: u16,
     model: &str,
     lean: bool,
+    context: Option<u64>,
 ) -> Result<AgentLaunchProfile, String> {
     if minus_port == 0 {
         return Err("Geçersiz proxy portu: 0".into());
@@ -51,7 +54,20 @@ pub fn build_agent_launch_profile(
         "claude" | "claude-code" => {
             env.insert("ANTHROPIC_BASE_URL".into(), base_http);
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), "minus-local".into());
-            env.insert("ANTHROPIC_MODEL".into(), model.into());
+            // Claude Code yan işleri (başlık, özet, alt ajan) kendi model adlarıyla gönderir; hepsi yerel modele yönlenir.
+            for name in [
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                "CLAUDE_CODE_SUBAGENT_MODEL",
+            ] {
+                env.insert(name.into(), model.into());
+            }
+            if let Some(context) = context.filter(|c| *c > 0) {
+                env.insert("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), context.to_string());
+            }
             env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
             let mut a = Vec::new();
             if lean {
@@ -69,11 +85,20 @@ pub fn build_agent_launch_profile(
             )
         }
         "codex" => {
+            // Codex sağlayıcıyı ortam değişkeninden değil ayarından okur; `-c` yalnızca bu oturumu etkiler.
+            let mut args = vec!["--model".into(), model.into()];
+            for (name, value) in [("name", "Minus"), ("base_url", base_v1.as_str()), ("wire_api", "responses"), ("env_key", "OPENAI_API_KEY")] {
+                args.extend(["-c".into(), format!("model_providers.minus.{name}={value}")]);
+            }
+            args.extend(["-c".into(), "model_provider=minus".into()]);
+            if let Some(context) = context.filter(|c| *c > 0) {
+                args.extend(["-c".into(), format!("model_context_window={context}")]);
+            }
             env.insert("OPENAI_BASE_URL".into(), base_v1);
             env.insert("OPENAI_API_KEY".into(), "minus-local".into());
             (
                 "codex".into(),
-                vec!["--model".into(), model.into()],
+                args,
                 if lean {
                     "OpenAI /lean/v1/responses üzerinden düşük bağlam (max 4096 çıktı + eski araç budama) ile bağlanır.".into()
                 } else {
@@ -173,15 +198,52 @@ mod tests {
     #[test]
     fn launcher_blocks_smart_quotes_control_chars_and_flag_injection() {
         for agent in ["claude", "codex", "opencode", "aider", "gemini", "hermes", "cursor"] {
-            assert!(build_agent_launch_profile(agent, 8765, "--exec=calc", false).is_err(), "{agent} --exec");
-            assert!(build_agent_launch_profile(agent, 8765, "qwen --exec=calc", false).is_err(), "{agent} embedded flag");
-            assert!(build_agent_launch_profile(agent, 8765, "qwen\u{2019};calc", false).is_err(), "{agent} U+2019");
-            assert!(build_agent_launch_profile(agent, 8765, "qwen\u{FF07};calc", false).is_err(), "{agent} fullwidth quote");
-            assert!(build_agent_launch_profile(agent, 8765, "qwen`ncalc", false).is_err(), "{agent} backtick");
-            assert!(build_agent_launch_profile(agent, 8765, "qwen\0bad", false).is_err(), "{agent} NUL");
-            assert!(build_agent_launch_profile(agent, 8765, "", false).is_err(), "{agent} empty");
-            assert!(build_agent_launch_profile(agent, 8765, "qwen3:32b", false).is_ok(), "{agent} valid");
+            assert!(build_agent_launch_profile(agent, 8765, "--exec=calc", false, None).is_err(), "{agent} --exec");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen --exec=calc", false, None).is_err(), "{agent} embedded flag");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen\u{2019};calc", false, None).is_err(), "{agent} U+2019");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen\u{FF07};calc", false, None).is_err(), "{agent} fullwidth quote");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen`ncalc", false, None).is_err(), "{agent} backtick");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen\0bad", false, None).is_err(), "{agent} NUL");
+            assert!(build_agent_launch_profile(agent, 8765, "", false, None).is_err(), "{agent} empty");
+            assert!(build_agent_launch_profile(agent, 8765, "qwen3:32b", false, None).is_ok(), "{agent} valid");
         }
-        assert!(build_agent_launch_profile("aider", 8765, "openai/gpt-4o", true).is_ok());
+        assert!(build_agent_launch_profile("aider", 8765, "openai/gpt-4o", true, None).is_ok());
+    }
+
+    #[test]
+    fn launch_profile_generates_session_scoped_commands() {
+        let local_root = format!("{}:8765", concat!("http", "://127.0.0.1"));
+        let claude_lean = build_agent_launch_profile("claude", 8765, "qwen4", true, None).unwrap();
+        assert_eq!(claude_lean.env["ANTHROPIC_BASE_URL"], format!("{local_root}/lean"));
+        assert_eq!(claude_lean.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4096");
+        assert!(claude_lean.args.contains(&"--max-turns".to_string()));
+
+        let claude_std = build_agent_launch_profile("claude", 8765, "qwen4", false, None).unwrap();
+        assert_eq!(claude_std.env["ANTHROPIC_BASE_URL"], local_root);
+
+        let codex = build_agent_launch_profile("codex", 8765, "qwen4", false, None).unwrap();
+        assert_eq!(codex.env["OPENAI_BASE_URL"], format!("{local_root}/v1"));
+
+        let codex_lean = build_agent_launch_profile("codex", 8765, "qwen4", true, None).unwrap();
+        assert_eq!(codex_lean.env["OPENAI_BASE_URL"], format!("{local_root}/lean/v1"));
+
+        let aider_lean = build_agent_launch_profile("aider", 8765, "qwen4", true, None).unwrap();
+        assert_eq!(aider_lean.env["OPENAI_API_BASE"], format!("{local_root}/lean/v1"));
+        assert!(aider_lean.args.contains(&"--map-tokens".to_string()));
+
+        let spaced = build_agent_launch_profile("codex", 8765, "Qwen4 35B", false, None).unwrap();
+        assert!(spaced.powershell_command.contains("'Qwen4 35B'"));
+    }
+
+    #[test]
+    fn claude_and_codex_learn_the_real_context_and_provider() {
+        let claude = build_agent_launch_profile("claude", 8765, "qwen4", false, Some(65536)).unwrap();
+        assert_eq!(claude.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "qwen4", "yan işler de yerel modele gitmeli");
+        assert_eq!(claude.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "65536");
+        let codex = build_agent_launch_profile("codex", 8765, "qwen4", true, Some(65536)).unwrap();
+        for setting in ["model_provider=minus", "model_providers.minus.base_url=http://127.0.0.1:8765/lean/v1", "model_providers.minus.wire_api=responses", "model_context_window=65536"] {
+            assert!(codex.args.iter().any(|a| a == setting), "{setting}: {:?}", codex.args);
+        }
+        assert!(codex.powershell_command.contains("'model_provider=minus'"));
     }
 }

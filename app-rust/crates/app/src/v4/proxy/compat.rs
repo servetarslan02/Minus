@@ -1,729 +1,234 @@
+//! Başka protokol konuşan istemciler: Anthropic Messages (Claude Code), OpenAI Responses (Codex) ve gömme vektörleri.
+
 use super::{
-    active_backend_base_async, apply_lean_proxy_optimization, global_api_monitor,
-    header_requests_lean, sse_response,
+    header_requests_lean, prepare,
+    relay::{error_response, fetch, stream, Engine, Exchange, Outcome, Reply},
+    request_context, RequestContext,
 };
 use axum::{
-    extract::State,
-    http::{header, HeaderMap, StatusCode},
+    extract::{rejection::JsonRejection, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     Json,
 };
-use bytes::Bytes;
-use futures_util::StreamExt;
-use minus_agent::AppState;
-use minus_core::{now_ms, port_open, read_active_model_from_yaml};
-use minus_engine::{attach_stream_usage_option, ProfileStatsStore, TurnStatRecord, UsageTelemetry};
+use base64::Engine as _;
+use minus_agent::{estimate_messages_tokens, AppState};
+use minus_core::port_open;
+use minus_engine::UsageTelemetry;
 use minus_proxy::{
-    anthropic_to_openai_request, chat_to_responses_output, openai_to_anthropic_response,
-    responses_to_chat_request, AnthropicSseState, ApiMonitor, ApiTraceEntry, ResponsesSseState,
+    anthropic_to_chat, chat_to_anthropic, chat_to_responses, offered_tools, responses_to_chat, AnthropicReply, EngineStream, ProxyError, ReplyWriter, ResponsesReply,
+    ToolMap,
 };
 use serde_json::{json, Value};
-use std::{
-    convert::Infallible,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tokio::sync::mpsc;
-pub async fn v1_responses(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+use std::sync::Arc;
+
+type Body = Result<Json<Value>, JsonRejection>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Protocol {
+    Messages,
+    Responses,
+}
+
+impl Protocol {
+    fn error(self, error: &ProxyError) -> Response {
+        error_response(error, if self == Self::Messages { error.anthropic_body() } else { error.openai_body() })
+    }
+}
+
+pub async fn v1_messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
     let lean = header_requests_lean(&headers);
-    v1_responses_inner(state, headers, body, lean).await
+    translated(Protocol::Messages, state, headers, body, lean).await
 }
 
-pub async fn v1_responses_lean(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    v1_responses_inner(state, headers, body, true).await
+pub async fn v1_messages_lean(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
+    translated(Protocol::Messages, state, headers, body, true).await
 }
 
-async fn v1_responses_inner(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    body: Value,
-    lean: bool,
-) -> Response {
-    let t0 = Instant::now();
-    let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
-        .await
-        .unwrap_or_else(|_| (String::new(), String::new(), 0));
-    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut chat_req = responses_to_chat_request(&body, &active_model);
-    chat_req["stream"] = json!(want_stream);
-    if lean {
-        apply_lean_proxy_optimization(&mut chat_req);
-    }
-    attach_stream_usage_option(&mut chat_req);
-    let model = chat_req["model"].as_str().unwrap_or(&active_model).to_string();
-    let client_name = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("codex-responses")
-        .to_string();
-    let ep_label = if lean { "/lean/v1/responses" } else { "/v1/responses" };
-    let proto_sse = if lean { "openai_responses_sse_lean" } else { "openai_responses_sse" };
-    let proto_sync = if lean { "openai_responses_lean" } else { "openai_responses" };
-
-    let (backend_name, base_url, api_key) = active_backend_base_async(&state).await;
-    let base_trimmed = base_url.trim_end_matches('/');
-    let mut req = state
-        .http
-        .post(format!("{base_trimmed}/v1/chat/completions"))
-        .json(&chat_req)
-        .timeout(Duration::from_secs(1800));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
-    }
-
-    match req.send().await {
-        Ok(resp) if want_stream && resp.status().is_success() => {
-            let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-            let data_dir = state.paths.data_dir.clone();
-            tokio::spawn(async move {
-                let mut stream = resp.bytes_stream();
-                let mut raw_buf: Vec<u8> = Vec::new();
-                let mut sse = ResponsesSseState::new(model.clone());
-                let mut telem = UsageTelemetry::default();
-                let mut stream_err: Option<String> = None;
-                let mut client_disconnected = false;
-                const MAX_SSE_LINE_BUF: usize = 2 * 1024 * 1024;
-                'outer: while let Some(item) = stream.next().await {
-                    let chunk = match item {
-                        Ok(c) => c,
-                        Err(e) => {
-                            stream_err = Some(e.to_string());
-                            break;
-                        }
-                    };
-                    if raw_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF {
-                        stream_err = Some("SSE satır tampon sınırı aşıldı".to_string());
-                        break;
-                    }
-                    raw_buf.extend_from_slice(&chunk);
-                    while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
-                            && d != "[DONE]"
-                            && let Ok(v) = serde_json::from_str::<Value>(d)
-                        {
-                            telem.ingest_chunk(&v);
-                            let frame = sse.push_openai_chunk(&v);
-                            if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                                client_disconnected = true;
-                                stream_err = Some("client_disconnected".to_string());
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-                if stream_err.is_none() && !raw_buf.is_empty() {
-                    let line = String::from_utf8_lossy(&raw_buf);
-                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
-                        && d != "[DONE]"
-                        && let Ok(v) = serde_json::from_str::<Value>(d)
-                    {
-                        telem.ingest_chunk(&v);
-                        let frame = sse.push_openai_chunk(&v);
-                        if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                            client_disconnected = true;
-                            stream_err = Some("client_disconnected".to_string());
-                        }
-                    }
-                }
-                let end_frame = sse.finish();
-                if !client_disconnected {
-                    let _ = tx.send(Ok(Bytes::from(end_frame))).await;
-                }
-                let healed_tools = sse.healed_tools;
-                let rec = TurnStatRecord {
-                    session_id: "proxy-responses-sse".into(),
-                    model: model.clone(),
-                    backend: backend_name,
-                    prompt_tokens: telem.prompt_tokens,
-                    cached_tokens: telem.cached_tokens,
-                    completion_tokens: telem.completion_tokens,
-                    ttft_ms: telem.ttft_ms,
-                    decode_tps: telem.decode_tps,
-                    cache_hit_pct: telem.cache_hit_pct(),
-                    tool_calls: 0,
-                    tool_healed: healed_tools,
-                    tool_errors: 0,
-                    client: client_name.clone(),
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = ProfileStatsStore::new(&data_dir).record(&rec) {
-                        eprintln!("[minus] profile_stats kayıt hatası (responses sse): {e}");
-                    }
-                })
-                .await;
-                global_api_monitor().record(ApiTraceEntry {
-                    id: ApiMonitor::next_id("resp_sse"),
-                    ts_ms: now_ms(),
-                    protocol: proto_sse.into(),
-                    endpoint: ep_label.into(),
-                    client: client_name,
-                    model,
-                    status: if client_disconnected { 499 } else if stream_err.is_some() { 502 } else { 200 },
-                    prompt_tokens: telem.prompt_tokens,
-                    cached_tokens: telem.cached_tokens,
-                    completion_tokens: telem.completion_tokens,
-                    cache_hit_pct: telem.cache_hit_pct(),
-                    ttft_ms: telem.ttft_ms,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                    healed_tools,
-                    error: stream_err,
-                    replay_payload: Some(super::redact_proxy_value(&body)),
-                });
-            });
-            sse_response(rx)
-        }
-        Ok(resp) if resp.status().is_success() => {
-            let val = match resp.json::<Value>().await {
-                Ok(v) => v,
-                Err(e) => {
-                    let err_str = format!("upstream geçersiz JSON: {e}");
-                    global_api_monitor().record(ApiTraceEntry {
-                        id: ApiMonitor::next_id("resp_err"),
-                        ts_ms: now_ms(),
-                        protocol: proto_sync.into(),
-                        endpoint: ep_label.into(),
-                        client: client_name,
-                        model,
-                        status: 502,
-                        prompt_tokens: 0,
-                        cached_tokens: 0,
-                        completion_tokens: 0,
-                        cache_hit_pct: 0.0,
-                        ttft_ms: 0.0,
-                        duration_ms: t0.elapsed().as_millis() as u64,
-                        healed_tools: 0,
-                        error: Some(err_str.chars().take(200).collect()),
-                        replay_payload: Some(super::redact_proxy_value(&body)),
-                    });
-                    return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err_str }))).into_response();
-                }
-            };
-            let mut telem = UsageTelemetry::default();
-            telem.ingest_chunk(&val);
-            let (out, healed) = chat_to_responses_output(&val, &model);
-            let rec = TurnStatRecord {
-                session_id: "proxy-responses".into(),
-                model: model.clone(),
-                backend: backend_name,
-                prompt_tokens: telem.prompt_tokens,
-                cached_tokens: telem.cached_tokens,
-                completion_tokens: telem.completion_tokens,
-                ttft_ms: telem.ttft_ms,
-                decode_tps: telem.decode_tps,
-                cache_hit_pct: telem.cache_hit_pct(),
-                tool_calls: 0,
-                tool_healed: healed,
-                tool_errors: 0,
-                client: client_name.clone(),
-            };
-            let stats_dir = state.paths.data_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = ProfileStatsStore::new(&stats_dir).record(&rec) {
-                    eprintln!("[minus] profile_stats kayıt hatası (responses sync): {e}");
-                }
-            })
-            .await;
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("resp"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: 200,
-                prompt_tokens: telem.prompt_tokens,
-                cached_tokens: telem.cached_tokens,
-                completion_tokens: telem.completion_tokens,
-                cache_hit_pct: telem.cache_hit_pct(),
-                ttft_ms: telem.ttft_ms,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: healed,
-                error: None,
-                replay_payload: Some(super::redact_proxy_value(&body)),
-            });
-            Json(out).into_response()
-        }
-        Ok(resp) => {
-            let code = resp.status();
-            let txt = super::read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("resp_err"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: code.as_u16(),
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: Some(txt.chars().take(200).collect()),
-                replay_payload: Some(super::redact_proxy_value(&body)),
-            });
-            (code, Json(json!({ "error": txt }))).into_response()
-        }
-        Err(e) => {
-            let err_str = e.to_string();
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("resp_err"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: 502,
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: Some(err_str.chars().take(200).collect()),
-                replay_payload: Some(super::redact_proxy_value(&body)),
-            });
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err_str }))).into_response()
-        }
-    }
-}
-
-pub async fn v1_messages(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn v1_responses(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
     let lean = header_requests_lean(&headers);
-    v1_messages_inner(state, headers, body, lean).await
+    translated(Protocol::Responses, state, headers, body, lean).await
 }
 
-pub async fn v1_messages_lean(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    v1_messages_inner(state, headers, body, true).await
+pub async fn v1_responses_lean(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
+    translated(Protocol::Responses, state, headers, body, true).await
 }
 
-async fn v1_messages_inner(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    body: Value,
-    lean: bool,
-) -> Response {
-    let t0 = Instant::now();
-    let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (active_model, _, _) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
-        .await
-        .unwrap_or_else(|_| (String::new(), String::new(), 0));
-    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut chat_req = anthropic_to_openai_request(&body, &active_model);
-    chat_req["stream"] = json!(want_stream);
-    if lean {
-        apply_lean_proxy_optimization(&mut chat_req);
+/// İstemcinin gönderdiği belge (PDF, metin) yerel olarak okunur. Dosya okuyucular yol ister; içerik geçici dosyadan geçer.
+fn read_document(media: &str, data: &str) -> Option<String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
+    if media.starts_with("text/") || media == "application/json" {
+        return String::from_utf8(bytes).ok();
     }
-    attach_stream_usage_option(&mut chat_req);
-    let model = chat_req["model"].as_str().unwrap_or(&active_model).to_string();
-    let client_name = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("anthropic-client")
-        .to_string();
-    let ep_label = if lean { "/lean/v1/messages" } else { "/v1/messages" };
-    let proto_sse = if lean { "anthropic_messages_sse_lean" } else { "anthropic_messages_sse" };
-    let proto_sync = if lean { "anthropic_messages_lean" } else { "anthropic_messages" };
-
-    let (backend_name, base_url, api_key) = active_backend_base_async(&state).await;
-    let base_trimmed = base_url.trim_end_matches('/');
-    let mut req = state
-        .http
-        .post(format!("{base_trimmed}/v1/chat/completions"))
-        .json(&chat_req)
-        .timeout(Duration::from_secs(1800));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
+    if media != "application/pdf" {
+        return None;
     }
-
-    match req.send().await {
-        Ok(resp) if want_stream && resp.status().is_success() => {
-            let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-            let data_dir = state.paths.data_dir.clone();
-            tokio::spawn(async move {
-                let mut stream = resp.bytes_stream();
-                let mut raw_buf: Vec<u8> = Vec::new();
-                let mut sse = AnthropicSseState::new(model.clone());
-                let mut telem = UsageTelemetry::default();
-                let mut stream_err: Option<String> = None;
-                let mut client_disconnected = false;
-                const MAX_SSE_LINE_BUF: usize = 2 * 1024 * 1024;
-                'outer: while let Some(item) = stream.next().await {
-                    let chunk = match item {
-                        Ok(c) => c,
-                        Err(e) => {
-                            stream_err = Some(e.to_string());
-                            break;
-                        }
-                    };
-                    if raw_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF {
-                        stream_err = Some("SSE satır tampon sınırı aşıldı".to_string());
-                        break;
-                    }
-                    raw_buf.extend_from_slice(&chunk);
-                    while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
-                            && d != "[DONE]"
-                            && let Ok(v) = serde_json::from_str::<Value>(d)
-                        {
-                            telem.ingest_chunk(&v);
-                            let frame = sse.push_openai_chunk(&v);
-                            if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                                client_disconnected = true;
-                                stream_err = Some("client_disconnected".to_string());
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-                if stream_err.is_none() && !raw_buf.is_empty() {
-                    let line = String::from_utf8_lossy(&raw_buf);
-                    if let Some(d) = line.trim().strip_prefix("data:").map(str::trim)
-                        && d != "[DONE]"
-                        && let Ok(v) = serde_json::from_str::<Value>(d)
-                    {
-                        telem.ingest_chunk(&v);
-                        let frame = sse.push_openai_chunk(&v);
-                        if !frame.is_empty() && tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                            client_disconnected = true;
-                            stream_err = Some("client_disconnected".to_string());
-                        }
-                    }
-                }
-                let end_frame = sse.finish();
-                if !client_disconnected {
-                    let _ = tx.send(Ok(Bytes::from(end_frame))).await;
-                }
-                let healed_tools = sse.healed_tools;
-                let rec = TurnStatRecord {
-                    session_id: "proxy-messages-sse".into(),
-                    model: model.clone(),
-                    backend: backend_name,
-                    prompt_tokens: telem.prompt_tokens,
-                    cached_tokens: telem.cached_tokens,
-                    completion_tokens: telem.completion_tokens,
-                    ttft_ms: telem.ttft_ms,
-                    decode_tps: telem.decode_tps,
-                    cache_hit_pct: telem.cache_hit_pct(),
-                    tool_calls: 0,
-                    tool_healed: healed_tools,
-                    tool_errors: 0,
-                    client: client_name.clone(),
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = ProfileStatsStore::new(&data_dir).record(&rec) {
-                        eprintln!("[minus] profile_stats kayıt hatası (messages sse): {e}");
-                    }
-                })
-                .await;
-                global_api_monitor().record(ApiTraceEntry {
-                    id: ApiMonitor::next_id("msg_sse"),
-                    ts_ms: now_ms(),
-                    protocol: proto_sse.into(),
-                    endpoint: ep_label.into(),
-                    client: client_name,
-                    model,
-                    status: if client_disconnected { 499 } else if stream_err.is_some() { 502 } else { 200 },
-                    prompt_tokens: telem.prompt_tokens,
-                    cached_tokens: telem.cached_tokens,
-                    completion_tokens: telem.completion_tokens,
-                    cache_hit_pct: telem.cache_hit_pct(),
-                    ttft_ms: telem.ttft_ms,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                    healed_tools,
-                    error: stream_err,
-                    replay_payload: Some(super::redact_proxy_value(&body)),
-                });
-            });
-            sse_response(rx)
-        }
-        Ok(resp) if resp.status().is_success() => {
-            let val = match resp.json::<Value>().await {
-                Ok(v) => v,
-                Err(e) => {
-                    let err_str = format!("upstream geçersiz JSON: {e}");
-                    global_api_monitor().record(ApiTraceEntry {
-                        id: ApiMonitor::next_id("msg_err"),
-                        ts_ms: now_ms(),
-                        protocol: proto_sync.into(),
-                        endpoint: ep_label.into(),
-                        client: client_name,
-                        model,
-                        status: 502,
-                        prompt_tokens: 0,
-                        cached_tokens: 0,
-                        completion_tokens: 0,
-                        cache_hit_pct: 0.0,
-                        ttft_ms: 0.0,
-                        duration_ms: t0.elapsed().as_millis() as u64,
-                        healed_tools: 0,
-                        error: Some(err_str.chars().take(200).collect()),
-                        replay_payload: Some(super::redact_proxy_value(&body)),
-                    });
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "type": "error", "error": { "message": err_str } })),
-                    )
-                        .into_response();
-                }
-            };
-            let mut telem = UsageTelemetry::default();
-            telem.ingest_chunk(&val);
-            let (out, healed) = openai_to_anthropic_response(&val, &model);
-            let rec = TurnStatRecord {
-                session_id: "proxy-messages".into(),
-                model: model.clone(),
-                backend: backend_name,
-                prompt_tokens: telem.prompt_tokens,
-                cached_tokens: telem.cached_tokens,
-                completion_tokens: telem.completion_tokens,
-                ttft_ms: telem.ttft_ms,
-                decode_tps: telem.decode_tps,
-                cache_hit_pct: telem.cache_hit_pct(),
-                tool_calls: 0,
-                tool_healed: healed,
-                tool_errors: 0,
-                client: client_name.clone(),
-            };
-            let stats_dir = state.paths.data_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = ProfileStatsStore::new(&stats_dir).record(&rec) {
-                    eprintln!("[minus] profile_stats kayıt hatası (messages sync): {e}");
-                }
-            })
-            .await;
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("msg"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: 200,
-                prompt_tokens: telem.prompt_tokens,
-                cached_tokens: telem.cached_tokens,
-                completion_tokens: telem.completion_tokens,
-                cache_hit_pct: telem.cache_hit_pct(),
-                ttft_ms: telem.ttft_ms,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: healed,
-                error: None,
-                replay_payload: Some(super::redact_proxy_value(&body)),
-            });
-            Json(out).into_response()
-        }
-        Ok(resp) => {
-            let code = resp.status();
-            let txt = super::read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("msg_err"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: code.as_u16(),
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: Some(txt.chars().take(200).collect()),
-                replay_payload: Some(super::redact_proxy_value(&body)),
-            });
-            (code, Json(json!({ "type": "error", "error": { "message": txt } }))).into_response()
-        }
-        Err(e) => {
-            let err_str = e.to_string();
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("msg_err"),
-                ts_ms: now_ms(),
-                protocol: proto_sync.into(),
-                endpoint: ep_label.into(),
-                client: client_name,
-                model,
-                status: 502,
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: Some(err_str.chars().take(200).collect()),
-                replay_payload: Some(super::redact_proxy_value(&body)),
-            });
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "type": "error", "error": { "message": err_str } })),
-            )
-                .into_response()
-        }
-    }
+    let path = std::env::temp_dir().join(format!("{}.pdf", minus_proxy::ApiMonitor::next_id("minus-belge")));
+    let text = std::fs::write(&path, bytes).ok().and_then(|()| minus_rag::extract_pdf_text_basic(&path).ok());
+    let _ = std::fs::remove_file(&path);
+    text.filter(|t| !t.trim().is_empty())
 }
 
-pub async fn v1_embeddings(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let t0 = Instant::now();
-    let inputs: Vec<String> = match body.get("input") {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect(),
-        _ => Vec::new(),
+struct Translated {
+    chat: Value,
+    tools: ToolMap,
+    request: Value,
+    context: RequestContext,
+}
+
+/// Çeviri belge açabilir ve modelin ayar dosyasını okur; bu yüzden ayrı iş parçacığında yapılır.
+async fn translate(protocol: Protocol, state: &Arc<AppState>, request: Value, lean: bool) -> Result<Translated, ProxyError> {
+    let yaml = state.paths.qwen_yaml.clone();
+    tokio::task::spawn_blocking(move || {
+        let context = request_context(&yaml, request.get("model").and_then(Value::as_str))?;
+        let (mut chat, tools) = match protocol {
+            Protocol::Messages => (anthropic_to_chat(&request, &context.model, &read_document)?, ToolMap::default()),
+            Protocol::Responses => responses_to_chat(&request, &context.model, &read_document)?,
+        };
+        prepare(&mut chat, &context, lean);
+        Ok(Translated { chat, tools, request, context })
+    })
+    .await
+    .unwrap_or_else(|e| Err(ProxyError::new(500, format!("İstek çevrilemedi: {e}"))))
+}
+
+async fn translated(protocol: Protocol, state: Arc<AppState>, headers: HeaderMap, body: Body, lean: bool) -> Response {
+    let (name, path) = if protocol == Protocol::Messages { ("anthropic_messages", "/v1/messages") } else { ("openai_responses", "/v1/responses") };
+    let wants_stream = body.as_ref().is_ok_and(|b| b.0.get("stream").and_then(Value::as_bool) == Some(true));
+    let label = format!("{name}{}{}", if wants_stream { "_sse" } else { "" }, if lean { "_lean" } else { "" });
+    let mut exchange = Exchange::new(&state, &label, &format!("{}{path}", if lean { "/lean" } else { "" }), &headers);
+    let fail = |exchange: Exchange, error: ProxyError| {
+        exchange.record_failure(&error);
+        protocol.error(&error)
     };
-    let model_label = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("auto")
-        .to_string();
-
-    let allow_smart_cloud = !{
-        let cfg = crate::v4::auth_mw::global_auth_config()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        cfg.enabled && cfg.disable_tools_remote
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(e) => return fail(exchange, ProxyError::new(e.status().as_u16(), e.body_text())),
     };
-    if !inputs.is_empty()
-        && allow_smart_cloud
+    let Translated { chat, tools, request, context } = match translate(protocol, &state, request, lean).await {
+        Ok(done) => done,
+        Err(error) => return fail(exchange, error),
+    };
+    let engine = Engine::active(&state).await;
+    exchange.model = context.model;
+    exchange.backend = engine.name.clone();
+    let offered = offered_tools(&chat);
+    let call = engine.post("/v1/chat/completions", &chat);
+
+    if wants_stream {
+        let writer: Box<dyn ReplyWriter> = match protocol {
+            Protocol::Messages => {
+                let mut writer = AnthropicReply::new(&context.shown);
+                writer.expected_input = estimated_tokens(&chat);
+                Box::new(writer)
+            }
+            Protocol::Responses => Box::new(ResponsesReply::new(&context.shown, &request, tools)),
+        };
+        exchange.request = Some(request);
+        let reply = Reply::Translated { engine: Box::new(EngineStream::new(offered)), writer };
+        return match stream(call, reply, exchange).await {
+            Ok(response) => response,
+            Err(failed) => fail(failed.1, failed.0),
+        };
+    }
+
+    let value = match fetch(call).await {
+        Ok(value) => value,
+        Err(error) => {
+            exchange.request = Some(request);
+            return fail(exchange, error);
+        }
+    };
+    let (out, healed) = match protocol {
+        Protocol::Messages => chat_to_anthropic(&value, &context.shown, offered),
+        Protocol::Responses => chat_to_responses(&value, &context.shown, &request, tools, offered),
+    };
+    exchange.request = Some(request);
+    let mut usage = UsageTelemetry::default();
+    usage.ingest_chunk(&value);
+    let items = out.get(if protocol == Protocol::Messages { "content" } else { "output" }).and_then(Value::as_array);
+    let tool_calls = items.map_or(0, |i| i.iter().filter(|b| matches!(b["type"].as_str(), Some("tool_use" | "function_call" | "custom_tool_call"))).count() as u32);
+    exchange.record(Outcome { usage, tool_calls, healed, failure: None });
+    Json(out).into_response()
+}
+
+/// İletilerin ve araç şemalarının tahmini boyu; motor gerçek sayıyı yanıtın sonunda verir.
+fn estimated_tokens(chat: &Value) -> u64 {
+    let messages = chat["messages"].as_array().map_or(0, |m| estimate_messages_tokens(m));
+    let tools = chat.get("tools").map_or(0, |t| estimate_messages_tokens(&[json!({ "role": "system", "content": t.to_string() })]));
+    messages + tools
+}
+
+/// Claude Code sohbeti ne zaman sıkıştıracağına bu sayıyla karar verir.
+pub async fn v1_messages_count_tokens(State(state): State<Arc<AppState>>, body: Body) -> Response {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(e) => return Protocol::Messages.error(&ProxyError::new(e.status().as_u16(), e.body_text())),
+    };
+    match translate(Protocol::Messages, &state, request, false).await {
+        Ok(done) => Json(json!({ "input_tokens": estimated_tokens(&done.chat) })).into_response(),
+        Err(error) => Protocol::Messages.error(&error),
+    }
+}
+
+pub async fn v1_embeddings(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
+    let mut exchange = Exchange::new(&state, "embeddings", "/v1/embeddings", &headers);
+    let fail = |exchange: Exchange, error: ProxyError| {
+        exchange.record_failure(&error);
+        error_response(&error, error.openai_body())
+    };
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(e) => return fail(exchange, ProxyError::new(e.status().as_u16(), e.body_text())),
+    };
+    let model = body.get("model").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("auto").to_string();
+    exchange.model = model.clone();
+    // Sayı dizisi (jeton kimlikleri) yerel gömme modelinde çözülemez; eksik sonuç yerine motora bırakılır.
+    let inputs: Option<Vec<String>> = match body.get("input") {
+        Some(Value::String(text)) => Some(vec![text.clone()]),
+        Some(Value::Array(items)) => items.iter().map(|x| x.as_str().map(String::from)).collect(),
+        _ => None,
+    };
+    if inputs.as_ref().is_none_or(Vec::is_empty) && !body.get("input").is_some_and(Value::is_array) {
+        return fail(exchange, ProxyError::bad_request("input: metin ya da metin dizisi olmalı"));
+    }
+    let as_base64 = match body.get("encoding_format").and_then(Value::as_str) {
+        Some("base64") => true,
+        Some("float") | None => false,
+        Some(other) => return fail(exchange, ProxyError::bad_request(format!("encoding_format desteklenmiyor: {other}"))),
+    };
+    let allow_cloud = {
+        let config = crate::v4::auth_mw::global_auth_config().read().unwrap_or_else(|e| e.into_inner());
+        !(config.enabled && config.disable_tools_remote)
+    };
+    if let Some(inputs) = inputs.filter(|i| allow_cloud && !i.is_empty())
         && let Some(embedded) = minus_rag::embed_texts(&state.paths.data_dir, minus_rag::EmbedRole::Document, &inputs).await
+        && embedded.vectors.len() == inputs.len()
     {
-        let (mode, vecs) = (embedded.source.label(), embedded.vectors);
-        let data: Vec<Value> = vecs
-            .into_iter()
-            .enumerate()
-            .map(|(i, emb)| {
-                json!({
-                    "object": "embedding",
-                    "index": i,
-                    "embedding": emb
-                })
-            })
-            .collect();
-        global_api_monitor().record(ApiTraceEntry {
-            id: ApiMonitor::next_id("emb"),
-            ts_ms: now_ms(),
-            protocol: format!("embeddings_{mode}"),
-            endpoint: "/v1/embeddings".into(),
-            client: "embeddings".into(),
-            model: model_label.clone(),
-            status: 200,
-            prompt_tokens: 0,
-            cached_tokens: 0,
-            completion_tokens: 0,
-            cache_hit_pct: 0.0,
-            ttft_ms: 0.0,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            healed_tools: 0,
-            error: None,
-            replay_payload: None,
-        });
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "object": "list",
-                "data": data,
-                "model": model_label,
-                "provider_mode": mode
-            })),
-        )
-            .into_response();
+        let mode = embedded.source.label();
+        let data: Vec<Value> = embedded.vectors.into_iter().enumerate().map(|(index, vector)| {
+            let vector = if as_base64 {
+                json!(base64::engine::general_purpose::STANDARD.encode(vector.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
+            } else {
+                json!(vector)
+            };
+            json!({ "object": "embedding", "index": index, "embedding": vector })
+        }).collect();
+        let tokens = estimate_messages_tokens(&[json!({ "role": "user", "content": inputs.join("\n") })]);
+        exchange.protocol = format!("embeddings_{mode}");
+        exchange.record(Outcome::default());
+        return Json(json!({ "object": "list", "data": data, "model": model, "provider_mode": mode, "usage": { "prompt_tokens": tokens, "total_tokens": tokens } })).into_response();
     }
 
-    let embed_up = tokio::task::spawn_blocking(|| port_open(minus_rag::DEFAULT_EMBED_PORT))
-        .await
-        .unwrap_or(false);
-    let (base_url, api_key) = if embed_up {
-        (minus_rag::embed_base_url(), None)
-    } else {
-        let (_b, u, k) = active_backend_base_async(&state).await;
-        (u, k)
-    };
-    let base_trimmed = base_url.trim_end_matches('/');
-    let mut req = state
-        .http
-        .post(format!("{base_trimmed}/v1/embeddings"))
-        .json(&body)
-        .timeout(Duration::from_secs(300));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
-    }
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let txt = super::read_proxy_body_bounded(resp, 16 * 1024 * 1024).await;
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("emb"),
-                ts_ms: now_ms(),
-                protocol: "embeddings_proxy".into(),
-                endpoint: "/v1/embeddings".into(),
-                client: "embeddings".into(),
-                model: model_label,
-                status: status.as_u16(),
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: if status.is_success() { None } else { Some(txt.chars().take(200).collect()) },
-                replay_payload: None,
-            });
-            (status, [(header::CONTENT_TYPE, "application/json")], txt).into_response()
+    exchange.protocol = "embeddings_proxy".into();
+    let local = tokio::task::spawn_blocking(|| port_open(minus_rag::DEFAULT_EMBED_PORT)).await.unwrap_or(false);
+    let engine = if local { Engine { name: "embed".into(), base_url: minus_rag::embed_base_url(), api_key: None } } else { Engine::active(&state).await };
+    exchange.backend = engine.name.clone();
+    match fetch(engine.post("/v1/embeddings", &body)).await {
+        Ok(value) => {
+            exchange.record(Outcome::default());
+            Json(value).into_response()
         }
-        Err(e) => {
-            let err_str = e.to_string();
-            global_api_monitor().record(ApiTraceEntry {
-                id: ApiMonitor::next_id("emb_err"),
-                ts_ms: now_ms(),
-                protocol: "embeddings_proxy".into(),
-                endpoint: "/v1/embeddings".into(),
-                client: "embeddings".into(),
-                model: model_label,
-                status: 502,
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                cache_hit_pct: 0.0,
-                ttft_ms: 0.0,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                healed_tools: 0,
-                error: Some(err_str.chars().take(200).collect()),
-                replay_payload: None,
-            });
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err_str }))).into_response()
-        }
+        Err(error) => fail(exchange, error),
     }
 }
-
