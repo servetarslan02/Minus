@@ -33,20 +33,37 @@ fn sanitize_audio_lang(raw: Option<&str>) -> String {
     }
 }
 
+/// Whisper sessizlikte bu kalıpları uydurur. Metnin tamamı kalıpsa atılır; kişinin gerçekten söylediği bir cümlenin
+/// yanında geçiyorsa metne dokunulmaz.
 fn is_stt_silence_hallucination(text: &str) -> bool {
-    // Türkçe 'İ'.to_lowercase() 'i\u{0307}' ürettiği için birleştirici noktayı temizle
-    let lower: String = text
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|&c| c != '\u{0307}')
-        .collect();
-    lower.contains("izlediğiniz için teşekkür")
-        || lower.contains("izlediginiz icin tesekkur")
-        || lower.contains("abone olmayı unutmayın")
-        || lower.contains("abone olmayi unutmayin")
-        || lower == "altyazı m.k."
-        || lower == "altyazi m.k."
+    const PHRASES: &[&str] = &[
+        "izlediginiz icin tesekkurler",
+        "izlediginiz icin tesekkur ederim",
+        "izlediginiz icin tesekkur ederiz",
+        "izlediginiz icin cok tesekkur ederim",
+        "izlediginiz icin cok tesekkur ederiz",
+        "abone olmayi unutmayin",
+        "kanalima abone olmayi unutmayin",
+        "kanalimiza abone olmayi unutmayin",
+        "videoyu begenmeyi ve abone olmayi unutmayin",
+        "altyazi m k",
+    ];
+    // "M.K." içindeki noktalar cümle sonu değildir; önce birleştirilir.
+    let ascii = |c: char| match c {
+        'ş' => 's',
+        'ç' => 'c',
+        'ğ' => 'g',
+        'ü' => 'u',
+        'ö' => 'o',
+        c => c,
+    };
+    let folded = minus_core::fold_tr_lower(text).chars().map(ascii).collect::<String>().replace("m.k.", "m k");
+    let mut sentences = folded
+        .split(['.', '!', '?', '\n'])
+        .map(|s| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .peekable();
+    sentences.peek().is_some() && sentences.all(|s| PHRASES.contains(&s.as_str()))
 }
 
 pub async fn api_audio_tts(
@@ -501,6 +518,11 @@ mod tests {
         assert!(is_stt_silence_hallucination("Abone olmayı unutmayın!"));
         assert!(is_stt_silence_hallucination("Altyazı M.K."));
         assert!(!is_stt_silence_hallucination("Bugün hava çok güzel."));
+        assert!(is_stt_silence_hallucination("İZLEDİĞİNİZ İÇİN TEŞEKKÜRLER. Abone olmayı unutmayın."));
+        assert!(!is_stt_silence_hallucination(""));
+        // Kişinin dikte ettiği metnin içinde kalıp geçebilir.
+        assert!(!is_stt_silence_hallucination("Yarınki sunumu bitirdim, izlediğiniz için teşekkür ederim diye kapatacağım."));
+        assert!(!is_stt_silence_hallucination("Videonun son cümlesini yaz. İzlediğiniz için teşekkürler."));
     }
 
     #[test]
