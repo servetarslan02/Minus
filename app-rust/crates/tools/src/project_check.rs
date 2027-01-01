@@ -419,10 +419,6 @@ mod tests {
         dir
     }
 
-    fn available(tool: &str) -> bool {
-        Command::new(tool).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-    }
-
     #[test]
     fn a_cargo_error_is_tied_to_the_changed_definition() {
         let root = temp("cargo_json");
@@ -519,12 +515,26 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "{:?} bekledi", started.elapsed());
     }
 
-    /// Gerçek derleyiciyle; cargo kurulu değilse yapılacak iş yoktur.
     #[test]
+    #[ignore = "atlandı: gerçek node ister; `cargo test -p minus-tools -- --ignored` ile koşulur"]
+    fn an_allowed_typescript_project_runs_its_own_compiler() {
+        let root = temp("gercek_node");
+        fs::create_dir_all(root.join("node_modules/typescript/bin")).unwrap();
+        fs::write(root.join(TSC), "require('fs').writeFileSync('CALISTI', ''); console.log('src/a.ts(1,7): error TS2322: olmaz'); process.exit(2)").unwrap();
+        fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        let file = root.join("src/a.ts");
+        fs::write(&file, "const a: number = 'x';\n").unwrap();
+        let one = std::slice::from_ref(&file);
+        assert_eq!(check(one, &[], &|| false)[&file], Outcome::NotAllowed(root.clone()));
+        assert!(!root.join("CALISTI").exists());
+        assert!(matches!(&check(one, &[root.clone()], &|| false)[&file], Outcome::Broken("tsc", text) if text.contains("TS2322")));
+        assert!(root.join("CALISTI").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "atlandı: gerçek cargo ve rustfmt ister; `cargo test -p minus-tools -- --ignored` ile koşulur"]
     fn an_allowed_crate_is_checked_with_cargo() {
-        if !available("cargo") || !available("rustfmt") {
-            return;
-        }
         let root = temp("gercek_cargo");
         for dir in ["a/src", "b/src"] {
             fs::create_dir_all(root.join(dir)).unwrap();
