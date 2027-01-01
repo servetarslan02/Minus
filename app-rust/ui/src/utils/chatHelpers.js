@@ -204,7 +204,7 @@ export function summarizeToolArgs(args) {
 // Sunucunun kendi yazdığı geçici kimlik. Gerçek kimlikler de `call_<zaman>_<sıra>` olabilir; tur ve sıra sayısı kısadır.
 const PLACEHOLDER_CALL_ID = /^call_\d{1,4}_t?\d{1,3}$/;
 
-export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resultDelta, result, stdout, stderr, exitCode, isError, durationMs, cached, offloadedPath, fileChanges, done, partial }) {
+export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resultDelta, result, stdout, stderr, exitCode, isError, durationMs, cached, offloadedPath, fileChanges, aborted, done, partial }) {
   const next = [...(blocks || [])];
   const lowerName = String(name || "").toLowerCase();
   const isBg =
@@ -270,6 +270,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
       cached: cached !== undefined ? !!cached : prev.cached,
       offloadedPath: offloadedPath !== undefined ? offloadedPath : prev.offloadedPath,
       fileChanges: fileChanges !== undefined ? fileChanges : prev.fileChanges,
+      aborted: aborted ?? prev.aborted,
       done: done !== undefined ? done : prev.done,
       partial: partial !== undefined ? partial : prev.partial,
       endedAt: done ? now : prev.endedAt,
@@ -294,6 +295,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
       cached: !!cached,
       offloadedPath: offloadedPath || "",
       fileChanges,
+      aborted,
       done: !!done,
       partial: !!partial,
       startedAt: now,

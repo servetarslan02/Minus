@@ -24,6 +24,9 @@ test("gerçek kimliği geç gelen çağrı ikinci kart açmaz", () => {
 test("durdurulan yanıtın aracı çalışıyor görünmez", () => {
   const [stopped, finished] = settleToolBlocks([{ type: "tool", done: false, partial: true }, { type: "tool", done: true }]);
   assert.deepEqual([stopped.done, stopped.partial, stopped.aborted, finished.aborted], [true, false, true, undefined]);
+  // Yeniden açılan sohbette bilgi sunucunun kaydından gelir.
+  const call = upsertToolBlock([], { id: "a", name: "powershell", argsReplace: "{}" });
+  for (const before of [call, []]) assert.equal(upsertToolBlock(before, { id: "a", name: "powershell", result: "x", aborted: true, done: true })[0].aborted, true);
 });
 
 test("aradaki düşünme ve boş metin aynı işi bölmez, çevresindeki düşünme dışarıda kalır", () => {
