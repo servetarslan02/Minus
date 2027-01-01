@@ -155,7 +155,7 @@ pub(super) fn code_matches(found: &Value) -> String {
     if !text(found, "note").is_empty() {
         out.push_str(&format!("({})\n", text(found, "note")));
     }
-    out + &join(rows.iter().map(|m| format!("{}:{}: {}", text(m, "file"), m["line"], text(m, "text"))).collect(), 10_000, "No match.")
+    out + &join(rows.iter().map(|m| format!("{}:{}: {}", text(m, "file"), m["line"], text(m, "text"))).collect(), 10_000, "No match. A pattern has to be a whole construct: a function needs its body, as in fn $NAME($$$) { $$$ }. Use search_files for plain text.")
 }
 
 pub(super) fn project(found: &Value) -> String {

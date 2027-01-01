@@ -309,7 +309,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                             meta.len()
                         )
                     }
-                    Err(e) => format!("Görsel okuma hatası ({}): {e}", shown(&abs)),
+                    Err(e) => format!("Okuma hatası (görsel, {}): {e}", shown(&abs)),
                 });
             }
             if is_document(&abs) {
@@ -703,7 +703,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
             }
             if !abs.is_dir() {
-                format!("Dizin bulunamadı: {}", shown(&abs))
+                format!("Hata: Klasör bulunamadı: {}. find_files ile ara.", shown(&abs))
             } else {
                 directory_tree(&abs, max_depth)
             }

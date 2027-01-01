@@ -195,7 +195,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 return Some("Error: id is required. Find it with memory_search.".to_string());
             };
             match minus_memory::delete_memory(&state.paths.memory_db, id) {
-                Ok(removed) if removed.is_empty() => format!("No memory with id={id}. Find the right id with memory_search."),
+                Ok(removed) if removed.is_empty() => format!("Error: no memory with id={id}. Find the right id with memory_search."),
                 Ok(removed) => {
                     let report = format!("Deleted permanently (id={id}): {}", removed[0]);
                     crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), removed);
@@ -312,6 +312,9 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             if sid.is_empty() {
                 return Some("Kayıtlı oturum bulunamadı.".to_string());
             }
+            if !session_exists_in_db(&state.paths.session_db, &sid) {
+                return Some(format!("Error: no chat with id={sid}. Get the id from list_sessions or session_search."));
+            }
             // Bir sayfaya sığacak kadarı ve geçilenler okunur; daha eskisi varsa sayfa bunu söyler.
             let skip = args.get("skip").and_then(|v| v.as_u64()).unwrap_or(0).min(100_000) as usize;
             let window = skip + 60;
@@ -402,7 +405,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                                 format!("Görev güncellendi: {id}. Kalan adımlar:\n{}", todos::render_for_model(&open))
                             }
                         }
-                        Ok(false) => format!("Görev bulunamadı: {id}"),
+                        Ok(false) => no_such_step(&todos_path, id),
                         Err(e) => format!("Error: {e}"),
                     }
                 }
@@ -413,7 +416,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     }
                     match todos::delete_todo(&todos_path, id) {
                         Ok(true) => format!("Görev silindi: {id} (kalan: {})", todos::load_todos(&todos_path).len()),
-                        Ok(false) => format!("Görev bulunamadı: {id}"),
+                        Ok(false) => no_such_step(&todos_path, id),
                         Err(e) => format!("Error: {e}"),
                     }
                 }
@@ -454,6 +457,12 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
 }
 
 /// `note_read`: uzun notu satır satır sayfalar, `version` verilirse önceki hâlini okur.
+/// Model adımı yeniden listelemesin diye geçerli adımlar hatanın içinde verilir.
+fn no_such_step(todos_path: &Path, id: &str) -> String {
+    let items = todos::load_todos(todos_path);
+    format!("Error: no step with id={id}. {}", if items.is_empty() { "The plan is empty.".to_string() } else { format!("Current steps:\n{}", todos::render_for_model(&items)) })
+}
+
 fn read_note_page(notes_dir: &Path, args: &Value) -> String {
     const PAGE_CHARS: usize = 32_000;
     let name = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("");
