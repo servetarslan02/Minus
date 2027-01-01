@@ -388,11 +388,9 @@ test("A2Z-G: Tüm v4 alt sistemleri (Proxy, Engine, RAG, Graph, Audio, Automatio
     "/api/rag/embed/config",
     "/api/scheduled-tasks",
     "/api/tool-tasks",
-    "/api/research/runs",
     "/api/library/templates",
     "/api/characters",
     "/api/audio/status",
-    "/api/browser/live/state",
     "/api/browser/native/state",
     "/api/memory/graph",
     "/api/memory/auto-extract/config",
@@ -510,15 +508,6 @@ test("A2Z-H: Kalan tüm uçlar — Upload-Drop, Undo/Revert, Git, Launch-Profile
   });
   assert.equal(lpRes.status, 200);
 
-  // 5. /api/browser/parallel-fetch: boş dizi -> ok:false
-  const pfEmpty = await fetch(`${BASE_URL}/api/browser/parallel-fetch`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ urls: [] }),
-  });
-  assert.equal(pfEmpty.status, 200);
-  assert.equal((await pfEmpty.json()).ok, false);
-
   // 6. /api/sessions/{id}/send (boş mesaj) + /stream (var olmayan oturum) -> 500 olmadan dönmeli
   const sendEmpty = await fetch(`${BASE_URL}/api/sessions/nonexistent-sid/send`, {
     method: "POST",
@@ -628,19 +617,6 @@ test("A2Z-I: Son düzeltmeler — Kuyruk/Yönlendirme stresi, 4 MB Range OOM tav
   try {
     if (upLongJ.path && fs.existsSync(upLongJ.path)) fs.unlinkSync(upLongJ.path);
   } catch {}
-
-  // 4. /api/browser/parallel-fetch -> file:// şeması reddedilmeli
-  const ssrfFile = await fetch(`${BASE_URL}/api/browser/parallel-fetch`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ urls: ["file:///C:/Windows/win.ini", "ftp://example.com/a"] }),
-  });
-  assert.equal(ssrfFile.status, 200);
-  const ssrfJ = await ssrfFile.json();
-  assert.ok(
-    ssrfJ.ok === false || (Array.isArray(ssrfJ.pages) && ssrfJ.pages.length === 2 && ssrfJ.pages.every((p) => p.ok === false)),
-    "file:// ve ftp:// şemaları reddedilmeli"
-  );
 
   // 5. ChatComposer tek-buton & enqueuePrompt sözleşme doğrulaması
   const composerSrc = fs.readFileSync(

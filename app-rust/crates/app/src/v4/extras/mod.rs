@@ -11,11 +11,8 @@ pub mod workspace_files;
 
 pub use audio::{api_audio_stt, api_audio_stt_status, api_audio_tts, api_audio_tts_stream_sentences};
 pub use browser_live::{
-    api_browser_live_action, api_browser_live_frame, api_browser_live_start, api_browser_live_state,
-    api_browser_live_stop, api_browser_native_action, api_browser_native_extract,
-    api_browser_native_layout, api_browser_native_rag_save, api_browser_native_state,
-    api_browser_parallel_fetch, api_cdp_open, api_cdp_tabs, parallel_fetch_pages,
-    record_live_browser_action,
+    api_browser_native_action, api_browser_native_extract, api_browser_native_layout, api_browser_native_rag_save,
+    api_browser_native_state, record_live_browser_action,
 };
 pub use library_queue::{
     api_characters_delete, api_characters_list, api_characters_upsert, api_library_add,
@@ -28,7 +25,7 @@ pub use memory_graph::{
     memory_learning_enabled,
 };
 pub use research_battle::{
-    api_battle_compare, api_mcp_import, api_research_run, api_youtube_transcript,
+    api_battle_compare, api_mcp_import, api_youtube_transcript,
 };
 pub use workspace_files::{
     api_chat_extract_attachment, api_workspace_file_read, api_workspace_files,

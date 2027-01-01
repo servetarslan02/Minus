@@ -3,55 +3,16 @@ use minus_agent::{
     cloud::{get_active_cloud_provider, send_cloud_chat_once},
     get_strata_api_key, AppState,
 };
-use minus_browser::{execute_deep_research, fetch_youtube_transcript, ResearchStore, WebAccessPolicy};
+use minus_browser::fetch_youtube_transcript;
 use minus_core::{port_open, read_active_model_from_yaml};
 use minus_mcp_server::{import_mcp_config, McpRegistryStore};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-pub async fn api_research_run(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    const MAX_RESEARCH_QUERY_CHARS: usize = 2000;
-    const MAX_RESEARCH_URLS: usize = 10;
-    let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let urls: Vec<String> = body
-        .get("urls")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .take(MAX_RESEARCH_URLS)
-                .collect()
-        })
-        .unwrap_or_default();
-    if query.is_empty() {
-        return Json(json!({ "ok": false, "error": "Araştırma sorgusu gerekli." }));
-    }
-    if query.chars().count() > MAX_RESEARCH_QUERY_CHARS {
-        return Json(json!({
-            "ok": false,
-            "error": format!("Araştırma sorgusu en fazla {MAX_RESEARCH_QUERY_CHARS} karakter olabilir.")
-        }));
-    }
-    let data_dir = state.paths.data_dir.clone();
-    let store = match tokio::task::spawn_blocking(move || ResearchStore::new(&data_dir)).await {
-        Ok(s) => s,
-        Err(e) => return Json(json!({ "ok": false, "error": format!("Araştırma deposu açılamadı: {e}") })),
-    };
-    let pol = WebAccessPolicy::for_public_web();
-    Json(execute_deep_research(&state.http, &store, &query, &urls, &pol).await)
-}
-
-pub async fn api_youtube_transcript(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    match fetch_youtube_transcript(&state.http, url).await {
-        Ok(v) => Json(v),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
+pub async fn api_youtube_transcript(Json(body): Json<Value>) -> Json<Value> {
+    Json(match fetch_youtube_transcript(body["url"].as_str().unwrap_or("")).await {
+        Ok(t) => json!({ "ok": true, "video_id": t.video_id, "title": t.title, "author": t.author, "language": t.language, "transcript": t.text }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
 }
 
 pub async fn api_mcp_import(

@@ -310,31 +310,6 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 return "Hata: tool adı gerekli (ör. browser_navigate, browser_snapshot).".to_string();
             }
             let mut t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-            if tool == "parallel_fetch" {
-                let urls: Vec<String> = t_args
-                    .get("urls")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                if urls.is_empty() {
-                    return "Hata: parallel_fetch için 'urls' dizisi gerekli.".to_string();
-                }
-                let web_pol = minus_browser::WebAccessPolicy::for_public_web();
-                if let Some((u, err)) = urls.iter().find_map(|u| web_pol.check_url(u).err().map(|e| (u, e))) {
-                    return format!("Güvenlik engeli (parallel_fetch SSRF): '{u}' -> {err}");
-                }
-                let pages = run_async_from_sync(async move {
-                    crate::v4::extras::parallel_fetch_pages(&urls).await
-                });
-                let pages = match pages {
-                    Ok(pages) => pages,
-                    Err(e) => return format!("Error: parallel_fetch could not run: {e}"),
-                };
-                return truncate_utf8_chars(
-                    &serde_json::to_string_pretty(&json!({ "ok": true, "pages": pages })).unwrap_or_default(),
-                    12000,
-                );
-            }
             // Playwright MCP güvenlik gereği `file://` protokolünü engeller; güvenli yerel medya yollarını
             // Minus'un yerel medya görüntüleyicisine (http://127.0.0.1:<port>/?media_viewer=...) çevir.
             if matches!(tool, "browser_navigate" | "navigate")
@@ -646,27 +621,6 @@ pub(super) fn decode_ps_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8], eof:
     out
 }
 
-fn run_async_from_sync<F, T>(fut: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        return Ok(tokio::task::block_in_place(|| handle.block_on(fut)));
-    }
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(rt.block_on(fut))
-    })
-    .join()
-    .unwrap_or_else(|_| Err("background thread stopped unexpectedly".to_string()))
-}
-
 pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspace_root: &Path) -> Result<String, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
@@ -877,14 +831,6 @@ mod create_skill_module13_tests {
         }
         out.push_str(&decode_ps_utf8_streaming(&mut pending, &[], true));
         assert_eq!(out, s);
-
-        // Must not panic even when called from a current_thread runtime
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let val = rt.block_on(async { run_async_from_sync(async { 42usize }) });
-        assert_eq!(val, Ok(42));
     }
 
     #[test]

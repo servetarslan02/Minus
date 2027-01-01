@@ -99,6 +99,11 @@ pub(crate) async fn fetch_web_page(args: &Value) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Hata: Geçerli bir http:// veya https:// URL gerekli.".to_string());
     }
+    // Video sayfasında okunacak metin yoktur; modele videoda konuşulanlar verilir.
+    if minus_browser::youtube_video_id(url).is_some() {
+        let video = minus_browser::fetch_youtube_transcript(url).await.map_err(|e| format!("Hata: Videonun yazısı alınamadı. {e}"))?;
+        return Ok(format!("# {}\nKanal: {} | Altyazı: {}\n\n{}", video.title, video.author, video.language, video.text));
+    }
     let page = fetch_public_web_hop_by_hop(url, &minus_browser::WebAccessPolicy::for_public_web()).await?;
     let status = page.status;
     let text = tokio::task::spawn_blocking(move || read_web_body(&page)).await.map_err(|e| format!("Sayfa okunamadı: {e}"))??;
@@ -257,7 +262,6 @@ pub(super) fn is_network_tool(canon_name: &str) -> bool {
             | "web_fetch_content"
             | "browser_control"
             | "open_browser"
-            | "parallel_fetch"
     )
 }
 

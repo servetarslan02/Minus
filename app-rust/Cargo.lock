@@ -2201,9 +2201,7 @@ name = "minus-browser"
 version = "1.1.0"
 dependencies = [
  "minus-core",
- "minus-memory",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "tokio",

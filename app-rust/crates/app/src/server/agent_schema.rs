@@ -739,7 +739,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "web_fetch_content",
-                "description": "Reads a web page or PDF from a URL as clean Markdown text.",
+                "description": "Reads a web page, PDF or YouTube transcript from a URL as clean Markdown text.",
                 "parameters": {
                     "type": "object",
                     "properties": { "url": { "type": "string" } },

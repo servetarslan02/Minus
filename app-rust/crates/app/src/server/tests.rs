@@ -2604,7 +2604,7 @@ async fn disabled_mcp_blocks_builtin_fallback_and_pool_http_endpoints_survive_ha
 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn browser_parallel_fetch_policy_and_rag_save_work_cleanly() {
+async fn browser_rag_save_works_cleanly() {
     let (state, dir) = make_test_state("browser_sys");
     let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2614,31 +2614,6 @@ async fn browser_parallel_fetch_policy_and_rag_save_work_cleanly() {
     });
     let client = Client::new();
     let base = format!("http://{addr}");
-
-    let empty_pf: Value = client
-        .post(format!("{base}/api/browser/parallel-fetch"))
-        .json(&json!({ "urls": [] }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(empty_pf["ok"], json!(false));
-
-    let evil_pf: Value = client
-        .post(format!("{base}/api/browser/parallel-fetch"))
-        .json(&json!({ "urls": ["file:///C:/Windows/win.ini", "javascript:alert(1)"] }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(evil_pf["ok"], json!(true));
-    let pages = evil_pf["pages"].as_array().unwrap();
-    assert_eq!(pages.len(), 2);
-    assert!(pages.iter().all(|p| p["ok"] == json!(false)));
 
     let empty_rag: Value = client
         .post(format!("{base}/api/browser/native/rag-save"))
@@ -2686,73 +2661,6 @@ async fn browser_parallel_fetch_policy_and_rag_save_work_cleanly() {
             .any(|h| h["doc_path"].as_str() == Some("https://docs.rs/axum/latest")),
         "rag-save ile kaydedilen sayfa RAG aramasında bulunmalı: {rag_hit}"
     );
-
-    // 3. Gerçek mock HTTP sunucusuna karşı paralel çekim + 5 URL sınırı + 500 hata + HTML->Markdown
-    let mock_router = axum::Router::new()
-        .route(
-            "/ok",
-            axum::routing::get(|| async {
-                axum::response::Html("<h1>Axum Test</h1><script>evil()</script><p>Paralel içerik doğrulandı</p>")
-            }),
-        )
-        .route(
-            "/err",
-            axum::routing::get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
-        );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    let mock_srv = tokio::spawn(async move {
-        let _ = axum::serve(mock_listener, mock_router).await;
-    });
-    let real_pf: Value = client
-        .post(format!("{base}/api/browser/parallel-fetch"))
-        .json(&json!({
-            "urls": [
-                format!("http://{mock_addr}/ok"),
-                format!("http://{mock_addr}/err"),
-                "file:///C:/Windows/win.ini",
-                format!("http://{mock_addr}/ok?x=2"),
-                format!("http://{mock_addr}/ok?x=3"),
-                format!("http://{mock_addr}/ok?x=4"),
-                format!("http://{mock_addr}/ok?x=5")
-            ]
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(real_pf["ok"], json!(true));
-    assert_eq!(real_pf["count"], json!(5), "En fazla 5 URL sınırı uygulanmalı");
-    let real_pages = real_pf["pages"].as_array().unwrap();
-    let ok_page = real_pages
-        .iter()
-        .find(|p| p["url"].as_str().unwrap_or("").ends_with("/ok"))
-        .expect("/ok sayfası dönmeli");
-    assert_eq!(ok_page["ok"], json!(true));
-    assert_eq!(ok_page["status"], json!(200));
-    let md = ok_page["markdown"].as_str().unwrap_or("");
-    assert!(md.contains("# Axum Test") && md.contains("Paralel içerik doğrulandı") && !md.contains("evil()"));
-    let err_page = real_pages
-        .iter()
-        .find(|p| p["url"].as_str().unwrap_or("").ends_with("/err"))
-        .expect("/err sayfası dönmeli");
-    assert_eq!(err_page["ok"], json!(false));
-    assert_eq!(err_page["status"], json!(500));
-
-    // 4. agent_tools_exec üzerinden parallel_fetch yönlendirmesi de SSRF politikasını zorlamalı
-    let agent_pf = execute_agent_tool(
-        &state,
-        "browser_control",
-        &json!({ "tool": "parallel_fetch", "args": { "urls": [format!("http://{mock_addr}/ok")] } }),
-    );
-    assert!(
-        agent_pf.combined.contains("SSRF koruması"),
-        "agent_tools_exec parallel_fetch 127.0.0.1'i SSRF ile engellemeli: {:?}",
-        agent_pf.combined
-    );
-    mock_srv.abort();
 
     let st: Value = client
         .get(format!("{base}/api/browser/native/state"))
@@ -6463,18 +6371,6 @@ async fn p1_security_regressions_paket_22_to_27() {
         .await
         .unwrap();
     assert_eq!(r_tts_big["ok"], json!(false));
-
-    // 9. /api/research/run >2000 chars rejected
-    let r_res_big: Value = client
-        .post(format!("{base}/api/research/run"))
-        .json(&json!({ "query": "q".repeat(2001) }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(r_res_big["ok"], json!(false));
 
     // 10. unity write tool without approval rejected
     let unity_err = tools_dispatch::dispatch_universal_tool(

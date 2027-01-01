@@ -1,66 +1,12 @@
 use axum::{
-    extract::{Query, State},
+    extract::State,
     Json,
 };
 use minus_agent::AppState;
-use minus_browser::{
-    cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_ensure_page_target_for_url,
-    cdp_list_tabs, cdp_open_tab, cdp_set_viewport, html_to_markdown, is_safe_browser_navigation_url,
-    launch_cdp_browser, read_response_text_limited, redact_json_value, redact_sensitive_text,
-    WebAccessPolicy,
-};
+use minus_browser::{cdp_ensure_page_target_for_url, is_safe_browser_navigation_url_async, redact_json_value, redact_sensitive_text};
 use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Duration};
-fn validate_cdp_port(port: u16) -> Result<u16, String> {
-    if (9222..=9299).contains(&port) {
-        Ok(port)
-    } else {
-        Err(format!("Geçersiz CDP portu ({port}): yalnızca 9222-9299 aralığına izin verilir."))
-    }
-}
-
-pub async fn api_cdp_tabs(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Json<Value> {
-    let port = q
-        .get("port")
-        .or_else(|| q.get("cdp_port"))
-        .and_then(|v| v.parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(9222);
-    if let Err(e) = validate_cdp_port(port) {
-        return Json(json!({ "ok": false, "port": port, "error": e }));
-    }
-    match cdp_list_tabs(&state.http, port).await {
-        Ok(v) => Json(json!({ "ok": true, "port": port, "tabs": v })),
-        Err(e) => Json(json!({ "ok": false, "port": port, "error": e })),
-    }
-}
-
-pub async fn api_cdp_open(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let port = body
-        .get("cdp_port")
-        .or_else(|| body.get("port"))
-        .and_then(|v| v.as_u64())
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(9222);
-    if let Err(e) = validate_cdp_port(port) {
-        return Json(json!({ "ok": false, "port": port, "error": e }));
-    }
-    let pol = WebAccessPolicy::for_public_web();
-    match cdp_open_tab(&state.http, port, url, &pol).await {
-        Ok(v) => Json(json!({ "ok": true, "port": port, "tab": v })),
-        Err(e) => Json(json!({ "ok": false, "port": port, "error": e })),
-    }
-}
-
+use std::sync::Arc;
 const LIVE_CDP_PORT: u16 = 9222;
 
 fn live_browser_actions_store() -> &'static std::sync::Mutex<Vec<Value>> {
@@ -100,81 +46,6 @@ fn list_live_browser_actions() -> Vec<Value> {
         .lock()
         .map(|g| g.iter().rev().cloned().collect())
         .unwrap_or_default()
-}
-
-fn last_browser_viewport_store() -> &'static std::sync::Mutex<(u32, u32)> {
-    static VP: std::sync::OnceLock<std::sync::Mutex<(u32, u32)>> = std::sync::OnceLock::new();
-    VP.get_or_init(|| std::sync::Mutex::new((0, 0)))
-}
-
-pub async fn api_browser_live_start(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let initially_open = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-        .await
-        .unwrap_or(false);
-    if !initially_open {
-        let sup = state.supervisor.clone();
-        let profile_dir = state.paths.data_dir.join("veri").join("cdp-profile");
-        let launch_res = tokio::task::spawn_blocking(move || {
-            launch_cdp_browser(&sup, &profile_dir, LIVE_CDP_PORT)
-        })
-        .await
-        .unwrap_or_else(|e| json!({ "ok": false, "error": format!("Başlatma hatası: {e}") }));
-        if launch_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Json(launch_res);
-        }
-        for _ in 0..30 {
-            let ready = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-                .await
-                .unwrap_or(false);
-            if ready {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-    let is_open = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-        .await
-        .unwrap_or(false);
-    if !is_open {
-        return Json(json!({ "ok": false, "running": false, "error": "CDP tarayıcı portu (9222) açılamadı." }));
-    }
-    if let Ok(mut vp) = last_browser_viewport_store().lock() {
-        *vp = (0, 0);
-    }
-    let tab = cdp_ensure_page_target(&state.http, LIVE_CDP_PORT).await.ok();
-    if let Some(ref t) = tab {
-        let cur_url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        let ws_url = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if !ws_url.is_empty()
-            && (cur_url.is_empty() || cur_url == "about:blank" || cur_url.starts_with("edge://newtab") || cur_url.starts_with("chrome://newtab"))
-        {
-            let _ = tokio::task::spawn_blocking(move || {
-                cdp_dispatch_action(&ws_url, "navigate", &json!({ "url": "https://www.google.com" }))
-            })
-            .await;
-        }
-    }
-    Json(json!({
-        "ok": true,
-        "running": true,
-        "cdp_port": LIVE_CDP_PORT,
-        "tab": tab
-    }))
-}
-
-pub async fn api_browser_live_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let sup = state.supervisor.clone();
-    let (stopped, running) = tokio::task::spawn_blocking(move || {
-        let s = sup.stop_child("cdp-browser");
-        let r = port_open(LIVE_CDP_PORT);
-        (s, r)
-    })
-    .await
-    .unwrap_or((false, false));
-    if let Ok(mut vp) = last_browser_viewport_store().lock() {
-        *vp = (0, 0);
-    }
-    Json(json!({ "ok": true, "running": running, "stopped": stopped }))
 }
 
 /// Unsloth tarzı yerel 60 FPS gömülü child WebView2 yerleşim kontrolü.
@@ -219,6 +90,13 @@ pub async fn api_browser_native_layout(Json(body): Json<Value>) -> Json<Value> {
     }))
 }
 
+/// `localhost:3000` ya da `127.0.0.1:5173/sayfa` gibi, şemasız yazılmış yerel adres mi?
+fn is_this_computer(typed: &str) -> bool {
+    let host = typed.split(['/', '?', '#']).next().unwrap_or("");
+    let (name, port) = host.split_once(':').unwrap_or((host, "80"));
+    (name == "localhost" || name == "127.0.0.1") && port.parse::<u16>().is_ok()
+}
+
 pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
     let ok = match action {
@@ -238,6 +116,9 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
             let engine = body.get("engine").and_then(|v| v.as_str()).unwrap_or("ddg");
             let target = if lower_raw.starts_with("http://") || lower_raw.starts_with("https://") {
                 raw.to_string()
+            } else if is_this_computer(&lower_raw) {
+                // Geliştirme sunucuları https konuşmaz.
+                format!("http://{raw}")
             } else if let Some(q) = raw.strip_prefix("!g ") {
                 format!("https://www.google.com/search?q={}", percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC))
             } else if let Some(q) = raw.strip_prefix("!ddg ") {
@@ -257,7 +138,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
                     _ => format!("https://duckduckgo.com/?q={enc}"),
                 }
             };
-            if let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&target, false).await {
+            if let Err(e) = is_safe_browser_navigation_url_async(&target).await {
                 return Json(json!({ "ok": false, "error": e }));
             }
             record_live_browser_action("native:navigate", &json!({ "url": target }));
@@ -341,7 +222,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
             // Adres verilmezse pencere kendi başlangıç sayfasını açar; o sayfa yerel olduğu için adres denetiminden geçmez.
             let url = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|u| !crate::window::is_home_url(u)).unwrap_or("").to_string();
             if !url.is_empty()
-                && let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&url, false).await
+                && let Err(e) = is_safe_browser_navigation_url_async(&url).await
             {
                 return Json(json!({ "ok": false, "error": e }));
             }
@@ -424,214 +305,6 @@ pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> J
     }
 }
 
-async fn resolve_and_validate_parallel_fetch_url(
-    raw: &str,
-) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
-    resolve_and_validate_parallel_fetch_url_with_mode(raw, cfg!(test)).await
-}
-
-async fn resolve_and_validate_parallel_fetch_url_with_mode(
-    raw: &str,
-    allow_ephemeral_test_loopback: bool,
-) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
-    is_safe_browser_navigation_url(raw)?;
-    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "Geçersiz URL biçimi.".to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Geçersiz URL: alan adı boş.".to_string())?;
-    let clean = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let is_loopback = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
-            }
-        };
-        let is_minus_port = matches!(port, 8765 | 18081 | 18082 | 18084 | 18500)
-            || (9222..=9299).contains(&port)
-            || crate::server::actual_web_port() == Some(port);
-        if minus_browser::is_private_or_metadata_ip(ip)
-            && (!allow_ephemeral_test_loopback || !is_loopback || is_minus_port)
-        {
-            return Err(format!("SSRF koruması: loopback/özel LAN/metadata IP engellendi: {ip}"));
-        }
-        return Ok(None);
-    }
-    if clean == "localhost"
-        || clean.ends_with(".localhost")
-        || clean == "metadata.google.internal"
-        || clean.ends_with(".internal")
-    {
-        return Err(format!("SSRF koruması: yerel/özel alan adı engellendi: {clean}"));
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((clean.as_str(), port))
-        .await
-        .map_err(|_| format!("SSRF koruması: alan adı DNS üzerinden çözümlenemedi: {clean}"))?
-        .collect();
-    if resolved.is_empty() {
-        return Err(format!("SSRF koruması: alan adı için IP adresi bulunamadı: {clean}"));
-    }
-    for sa in &resolved {
-        if minus_browser::is_private_or_metadata_ip(sa.ip()) {
-            return Err(format!(
-                "SSRF koruması: alan adı özel/yerel IP adresine ({}) çözülüyor: {clean}",
-                sa.ip()
-            ));
-        }
-    }
-    Ok(Some((clean, resolved)))
-}
-
-pub const MAX_PARALLEL_FETCH_URLS: usize = 5;
-
-fn shared_no_redirect_http_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(12))
-                .build()
-                .map_err(|e| format!("HTTP istemcisi hatası: {e}"))
-        })
-        .as_ref()
-        .map_err(|e| e.clone())
-}
-
-/// Görsel tarayıcı sekmesini bozmadan en fazla 5 URL'yi DNS-pinning + hop-by-hop yönlendirme doğrulamasıyla paralel çekip temiz Markdown özeti döner.
-pub async fn parallel_fetch_pages(urls: &[String]) -> Vec<Value> {
-    let mut join = tokio::task::JoinSet::new();
-    for raw in urls.iter().take(MAX_PARALLEL_FETCH_URLS) {
-        let u = raw.trim().to_string();
-        join.spawn(async move {
-            let mut current = u.clone();
-            let mut final_resp = None;
-            let mut cached_pinned: Option<(String, Vec<std::net::SocketAddr>, reqwest::Client)> = None;
-            for _ in 0..=3 {
-                let pinned = match resolve_and_validate_parallel_fetch_url(&current).await {
-                    Ok(p) => p,
-                    Err(err) => return json!({ "url": u, "ok": false, "error": err }),
-                };
-                let client_ref: &reqwest::Client = if let Some((host, addrs)) = pinned {
-                    let reused = cached_pinned.take().filter(|(ch, ca, _)| ch == &host && ca == &addrs);
-                    let entry = if let Some(entry) = reused {
-                        entry
-                    } else {
-                        let mut builder = reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .timeout(Duration::from_secs(12));
-                        if !addrs.is_empty() {
-                            builder = builder.resolve_to_addrs(&host, &addrs);
-                        }
-                        let built = match builder.build() {
-                            Ok(c) => c,
-                            Err(e) => {
-                                return json!({ "url": u, "ok": false, "error": format!("HTTP istemcisi hatası: {e}") });
-                            }
-                        };
-                        (host, addrs, built)
-                    };
-                    &cached_pinned.insert(entry).2
-                } else {
-                    match shared_no_redirect_http_client() {
-                        Ok(c) => c,
-                        Err(e) => return json!({ "url": u, "ok": false, "error": e }),
-                    }
-                };
-                match client_ref.get(&current).timeout(Duration::from_secs(12)).send().await {
-                    Ok(resp) => {
-                        if resp.status().is_redirection() {
-                            let Some(loc) = resp
-                                .headers()
-                                .get(reqwest::header::LOCATION)
-                                .and_then(|v| v.to_str().ok())
-                            else {
-                                return json!({ "url": u, "ok": false, "error": "Yönlendirme hedefi (Location) boş." });
-                            };
-                            match resp.url().join(loc) {
-                                Ok(next) => {
-                                    current = next.to_string();
-                                    continue;
-                                }
-                                Err(e) => {
-                                    return json!({ "url": u, "ok": false, "error": format!("Geçersiz yönlendirme URL'si: {e}") });
-                                }
-                            }
-                        }
-                        final_resp = Some(resp);
-                        break;
-                    }
-                    Err(e) => return json!({ "url": u, "ok": false, "error": format!("{e}") }),
-                }
-            }
-            let Some(resp) = final_resp else {
-                return json!({ "url": u, "ok": false, "error": "Çok fazla yönlendirme (maksimum 3)." });
-            };
-            let status = resp.status().as_u16();
-            match read_response_text_limited(resp, 2 * 1024 * 1024).await {
-                Ok(body) => {
-                    let md: String = redact_sensitive_text(&html_to_markdown(&body))
-                        .chars()
-                        .take(3500)
-                        .collect();
-                    json!({ "url": u, "ok": status < 400, "status": status, "markdown": md })
-                }
-                Err(e) => json!({ "url": u, "ok": false, "status": status, "error": format!("Yanıt gövdesi okunamadı: {e}") }),
-            }
-        });
-    }
-    let mut out = Vec::new();
-    while let Some(res) = join.join_next().await {
-        if let Ok(v) = res {
-            out.push(v);
-        }
-    }
-    out
-}
-
-pub async fn api_browser_parallel_fetch(
-    State(_state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let urls: Vec<String> = body
-        .get("urls")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                .filter(|u| !u.is_empty())
-                .take(20)
-                .collect()
-        })
-        .unwrap_or_default();
-    if urls.is_empty() {
-        return Json(json!({ "ok": false, "error": "urls array is required" }));
-    }
-    let truncated = urls.len() > MAX_PARALLEL_FETCH_URLS;
-    let skipped_urls: Vec<&str> = urls
-        .iter()
-        .skip(MAX_PARALLEL_FETCH_URLS)
-        .map(String::as_str)
-        .collect();
-    let pages = parallel_fetch_pages(&urls).await;
-    Json(json!({
-        "ok": true,
-        "count": pages.len(),
-        "max_urls": MAX_PARALLEL_FETCH_URLS,
-        "truncated": truncated,
-        "skipped_count": skipped_urls.len(),
-        "skipped_urls": skipped_urls,
-        "pages": pages
-    }))
-}
-
 pub async fn api_browser_native_rag_save(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -669,186 +342,6 @@ pub async fn api_browser_native_rag_save(
     }
 }
 
-pub async fn api_browser_live_state(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let running = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-        .await
-        .unwrap_or(false);
-    if !running {
-        return Json(json!({
-            "ok": true,
-            "running": false,
-            "cdp_port": LIVE_CDP_PORT,
-            "url": "",
-            "title": "",
-            "tabs": [],
-            "actions": list_live_browser_actions()
-        }));
-    }
-    let tabs = cdp_list_tabs(&state.http, LIVE_CDP_PORT)
-        .await
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    let page_tabs: Vec<Value> = tabs
-        .into_iter()
-        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-        .collect();
-    let active = page_tabs.first();
-    let url = active
-        .and_then(|t| t.get("url"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let title = active
-        .and_then(|t| t.get("title"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    Json(json!({
-        "ok": true,
-        "running": true,
-        "cdp_port": LIVE_CDP_PORT,
-        "url": url,
-        "title": title,
-        "tabs": page_tabs,
-        "actions": list_live_browser_actions()
-    }))
-}
-
-pub async fn api_browser_live_frame(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
-    let running = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-        .await
-        .unwrap_or(false);
-    if !running {
-        return Json(json!({ "ok": false, "running": false }));
-    }
-    let req_w = q
-        .get("w")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(640)
-        .clamp(360, 1920);
-    let req_h = q
-        .get("h")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(820)
-        .clamp(400, 1440);
-    let active_url = crate::window::native_browser_url();
-    let target = match cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
-        Ok(t) => t,
-        Err(e) => return Json(json!({ "ok": false, "running": true, "error": e })),
-    };
-    let ws_url = target
-        .get("webSocketDebuggerUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let url = target.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let title = target.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if ws_url.is_empty() {
-        return Json(json!({ "ok": false, "running": true, "error": "webSocketDebuggerUrl bulunamadı." }));
-    }
-    let needs_resize = last_browser_viewport_store()
-        .lock()
-        .map(|mut vp| {
-            if *vp != (req_w, req_h) {
-                *vp = (req_w, req_h);
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-    let frame_res = tokio::task::spawn_blocking(move || {
-        if needs_resize && cdp_set_viewport(&ws_url, req_w, req_h, 2.0).is_err()
-            && let Ok(mut vp) = last_browser_viewport_store().lock()
-        {
-            *vp = (0, 0);
-        }
-        cdp_capture_jpeg(&ws_url, 92)
-    })
-    .await;
-    match frame_res {
-        Ok(Ok(b64)) => Json(json!({
-            "ok": true,
-            "running": true,
-            "url": url,
-            "title": title,
-            "width": req_w,
-            "height": req_h,
-            "mime": "image/jpeg",
-            "frame_b64": b64
-        })),
-        Ok(Err(e)) => Json(json!({ "ok": false, "running": true, "url": url, "title": title, "error": e })),
-        Err(e) => Json(json!({ "ok": false, "running": true, "error": e.to_string() })),
-    }
-}
-
-pub async fn api_browser_live_action(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let action = body
-        .get("action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if action.is_empty() {
-        return Json(json!({ "ok": false, "error": "action gerekli." }));
-    }
-    let initially_open = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-        .await
-        .unwrap_or(false);
-    if !initially_open {
-        let profile_dir = state.paths.data_dir.join("veri").join("cdp-profile");
-        let sup = state.supervisor.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            launch_cdp_browser(&sup, &profile_dir, LIVE_CDP_PORT)
-        })
-        .await;
-        for _ in 0..25 {
-            let ready = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
-                .await
-                .unwrap_or(false);
-            if ready {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-    let active_url = crate::window::native_browser_url();
-    let target = match cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
-        Ok(t) => t,
-        Err(e) => return Json(json!({ "ok": false, "error": e })),
-    };
-    let ws_url = target
-        .get("webSocketDebuggerUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if ws_url.is_empty() {
-        return Json(json!({ "ok": false, "error": "webSocketDebuggerUrl bulunamadı." }));
-    }
-    if matches!(action.as_str(), "navigate" | "new_tab")
-        && let Some(u) = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-        && let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(u, false).await
-    {
-        return Json(json!({ "ok": false, "error": e }));
-    }
-    let act_clone = action.clone();
-    let body_clone = body.clone();
-    let res = tokio::task::spawn_blocking(move || cdp_dispatch_action(&ws_url, &act_clone, &body_clone)).await;
-    record_live_browser_action(&format!("user:{action}"), &body);
-    match res {
-        Ok(Ok(val)) => Json(json!({ "ok": true, "action": action, "result": val })),
-        Ok(Err(e)) => Json(json!({ "ok": false, "action": action, "error": e })),
-        Err(e) => Json(json!({ "ok": false, "action": action, "error": e.to_string() })),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,28 +358,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_fetch_validator_and_action_redaction_block_ssrf_and_leaks() {
-        let lan = concat!("ht", "tp://10.0.0.5/admin");
-        let loopback_web = concat!("ht", "tp://127.0.0.1:18081/api/health");
-        let loopback_dyn = concat!("ht", "tp://127.0.0.1:54321/internal");
-        let loopback_v6 = concat!("ht", "tp://[::1]:8080/secret");
-        let meta_ip = concat!("ht", "tp://169.254.169.254/latest/meta-data");
-        let meta = concat!("ht", "tp://metadata.google.internal/computeMetadata/v1/");
-        let local_name = concat!("ht", "tp://sub.localhost/secret");
-        let unresolvable = concat!("ht", "tps://nonexistent.invalid/page");
+    async fn the_address_bar_opens_local_servers_but_not_minus_or_the_home_network() {
+        let go = async |url: &str| api_browser_native_action(Json(json!({ "action": "navigate", "url": url }))).await.0["ok"] == true;
+        for url in ["localhost:3000", "127.0.0.1:5173/sayfa?a=1", "http://localhost:3000/"] {
+            assert!(go(url).await, "{url}");
+        }
+        for url in ["http://127.0.0.1:18081/api/health", "localhost:9222/json", "127.0.0.1:8765/api/status", "http://10.0.0.5/admin", "http://169.254.169.254/latest/meta-data", "http://metadata.google.internal/", "https://nonexistent.invalid/page", "file:///C:/Windows/win.ini"] {
+            assert!(!go(url).await, "{url}");
+        }
+        assert!(!is_this_computer("localhost nedir") && !is_this_computer("localhost.evil.com:80"));
+    }
 
-        // Üretim modu (allow_ephemeral_test_loopback = false) tüm loopback + LAN + metadata IP'lerini engellemeli
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(lan, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(loopback_web, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(loopback_dyn, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(loopback_v6, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(meta_ip, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(meta, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(local_name, false).await.is_err());
-        assert!(resolve_and_validate_parallel_fetch_url_with_mode(unresolvable, false).await.is_err());
-        // Test modunda bile Minus'un kendi portları engellenmeli
-        assert!(resolve_and_validate_parallel_fetch_url(loopback_web).await.is_err());
-
+    #[test]
+    fn recorded_actions_hide_typed_text_and_keys() {
         let typed = sanitize_recorded_browser_args(
             "browser_type",
             &json!({ "ref": "3", "text": "SuperSecretPass!2026" }),

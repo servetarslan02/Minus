@@ -195,7 +195,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/chat/extract-attachment"
             | "/api/tool-tasks"
             | "/api/web-search"
-            | "/api/research/run"
             | "/mcp"
     ) || path.starts_with("/api/file/")
         || path.starts_with("/api/monitor/")

@@ -7,7 +7,6 @@ use axum::{
 use minus_agent::AppState;
 use super::auth_mw::Caller;
 use minus_auth::{start_cloudflare_tunnel, RemoteAuthConfig};
-use minus_browser::{launch_cdp_browser, ResearchStore};
 use minus_eval::run_core_eval_suite;
 use minus_mcp_server::handle_mcp_jsonrpc_full;
 use minus_rag::RagStore;
@@ -15,43 +14,6 @@ use minus_tools::sandbox::run_git_readonly;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::{path::PathBuf, sync::Arc};
-pub async fn api_browser_cdp_start(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let port = body
-        .get("cdp_port")
-        .or_else(|| body.get("port"))
-        .and_then(|v| v.as_u64())
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(9222);
-    if !(9222..=9299).contains(&port) {
-        return Json(json!({
-            "ok": false,
-            "port": port,
-            "error": format!("Geçersiz CDP portu ({port}): yalnızca 9222-9299 aralığına izin verilir.")
-        }));
-    }
-    let profile_dir = state.paths.data_dir.join("veri").join("cdp-profile");
-    let sup = state.supervisor.clone();
-    let res = tokio::task::spawn_blocking(move || launch_cdp_browser(&sup, &profile_dir, port))
-        .await
-        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-    Json(res)
-}
-
-pub async fn api_research_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let data_dir = state.paths.data_dir.clone();
-    let runs = tokio::task::spawn_blocking(move || {
-        let store = ResearchStore::new(&data_dir);
-        store.list_runs(30)
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "ok": true, "runs": runs }))
-}
-
 fn redact_git_url_creds(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;

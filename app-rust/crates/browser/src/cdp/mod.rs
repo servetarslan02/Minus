@@ -1,10 +1,9 @@
 //! CDP HTTP sekme kontrolü, YouTube transkript çıkarıcı ve çok kaynaklı Derin Araştırma orkestratörü.
 
 mod agent_tools;
-mod research;
+mod youtube;
 pub use agent_tools::cdp_run_agent_tool;
-pub use research::{execute_deep_research, fetch_youtube_transcript, xml_captions_to_text};
-use crate::WebAccessPolicy;
+pub use youtube::{fetch_youtube_transcript, youtube_video_id};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
@@ -404,11 +403,6 @@ fn select_page_target(tabs: &[Value], preferred_url: Option<&str>) -> Option<Val
         .or_else(|| only(eligible.iter().collect()))
 }
 
-/// Çalışan CDP tarayıcıda aktif `page` sekmesini döner (Minus UI :8765 sekmesini ASLA seçmez!).
-pub async fn cdp_ensure_page_target(http: &Client, cdp_port: u16) -> Result<Value, String> {
-    cdp_ensure_page_target_for_url(http, cdp_port, None).await
-}
-
 /// Tercih edilen aktif sekme URL'sine göre eşleşen CDP `page` hedefini döner.
 pub async fn cdp_ensure_page_target_for_url(
     http: &Client,
@@ -424,35 +418,8 @@ pub async fn cdp_ensure_page_target_for_url(
     Err("Sağ tarayıcı sekmesi henüz açık değil ya da etkin sekme ayırt edilemedi; sayfa yükleniyorsa birazdan yeniden dene.".to_string())
 }
 
-pub fn cdp_set_viewport(ws_url: &str, width: u32, height: u32, dpr: f64) -> Result<(), String> {
-    let _ = cdp_ws_command(
-        ws_url,
-        "Emulation.setDeviceMetricsOverride",
-        json!({
-            "width": width.clamp(360, 1920),
-            "height": height.clamp(400, 1440),
-            "deviceScaleFactor": dpr.clamp(1.0, 2.0),
-            "mobile": false
-        }),
-    )?;
-    Ok(())
-}
-
-/// Aktif CDP sekmesinden keskin JPEG ekran görüntüsü (base64) yakalar.
-pub fn cdp_capture_jpeg(ws_url: &str, quality: u8) -> Result<String, String> {
-    let res = cdp_ws_command(
-        ws_url,
-        "Page.captureScreenshot",
-        json!({ "format": "jpeg", "quality": quality.clamp(30, 95) }),
-    )?;
-    res.get("data")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
-        .ok_or_else(|| "CDP ekran görüntüsü boş döndü.".to_string())
-}
-
 /// Kullanıcı müdahalesi eylemlerini doğrudan CDP üzerinden aktif sekmeye uygular.
-pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Result<Value, String> {
+fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Result<Value, String> {
     match action {
         "navigate" => {
             let mut url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -567,7 +534,7 @@ pub fn cdp_dispatch_action(ws_url: &str, action: &str, payload: &Value) -> Resul
 }
 
 /// Çalışan CDP tarayıcıdaki açık sekmeleri listeler (`http://127.0.0.1:{port}/json/list`).
-pub async fn cdp_list_tabs(http: &Client, cdp_port: u16) -> Result<Value, String> {
+async fn cdp_list_tabs(http: &Client, cdp_port: u16) -> Result<Value, String> {
     const MAX_CDP_LIST_BYTES: usize = 4 * 1024 * 1024;
     let resp = http
         .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
@@ -587,35 +554,6 @@ pub async fn cdp_list_tabs(http: &Client, cdp_port: u16) -> Result<Value, String
         return Err("CDP sekme listesi yanıtı boyut sınırını aştı.".into());
     }
     serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())
-}
-
-fn percent_encode_query_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 16);
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// CDP tarayıcıda yeni bir URL sekmesi açar (`PUT /json/new?{encoded_url}`).
-pub async fn cdp_open_tab(http: &Client, cdp_port: u16, url: &str, policy: &WebAccessPolicy) -> Result<Value, String> {
-    crate::is_safe_browser_navigation_url(url)?;
-    policy.check_url_and_resolve(url).await?;
-    let encoded = percent_encode_query_component(url.trim());
-    let resp = http
-        .put(format!("http://127.0.0.1:{cdp_port}/json/new?{encoded}"))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("CDP yeni sekme açılamadı: HTTP {}", resp.status()));
-    }
-    resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

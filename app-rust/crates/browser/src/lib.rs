@@ -1,14 +1,12 @@
-//! Tarayıcı otomasyonu & Derin Araştırma (`minus-browser`):
-//! - Temiz `html_to_markdown` (<script>/<style> atlama, başlık/bağlantı/kod koruma)
+//! Tarayıcı otomasyonu (`minus-browser`):
+//! - YouTube altyazısı
 //! - Alan adı erişim politikası (`WebAccessPolicy`)
 //! - Node.js gerektirmeyen CDP Edge/Chrome başlatıcı (`launch_cdp_browser`)
-//! - Çok kaynaklı Derin Araştırma deposu (`research_runs.db`) + PII/gizli anahtar redaksiyonu
+//! - Kişisel bilgi ve gizli anahtar gizleme
 
 pub mod cdp;
 pub use cdp::{
-    cdp_capture_jpeg, cdp_dispatch_action, cdp_ensure_page_target, cdp_ensure_page_target_for_url,
-    cdp_list_tabs, cdp_open_tab, cdp_run_agent_tool, cdp_set_viewport, cdp_ws_command,
-    execute_deep_research, fetch_youtube_transcript, xml_captions_to_text,
+    cdp_ensure_page_target_for_url, cdp_run_agent_tool, cdp_ws_command, fetch_youtube_transcript, youtube_video_id,
 };
 
 /// Yanıt gövdesini bellek taşmasına (OOM) karşı bayt sınırı altında akışlı olarak okur.
@@ -34,9 +32,7 @@ pub async fn read_response_text_limited(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-use minus_core::{now_ms, ProcessSupervisor};
-use minus_memory::{open_sqlite_ro, with_db_write};
-use rusqlite::params;
+use minus_core::ProcessSupervisor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -363,27 +359,6 @@ pub fn is_private_or_metadata_ip(ip: std::net::IpAddr) -> bool {
     is_forbidden_ip(ip)
 }
 
-fn strip_html_comments(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        if let Some(end) = rest[start + 4..].find("-->") {
-            rest = &rest[start + 4 + end + 3..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Önündeki ve arkasındaki metni ayıran öğeler; ayrılmazsa komşu kutuların sözcükleri birbirine yapışır.
-const BLOCK_TAGS: &[&str] = &[
-    "br", "li", "tr", "div", "section", "article", "header", "footer", "main", "nav", "aside", "ul", "ol", "dl", "dt", "dd", "table",
-    "blockquote", "pre", "hr", "h4", "h5", "h6", "form", "figure", "figcaption", "option", "address", "details", "summary",
-];
-
 /// Varlıkları tek geçişte çözer: `&amp;lt;` ekranda `&lt;` görünür, `<` değil.
 fn decode_html_entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -424,224 +399,6 @@ fn decode_html_entities(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
-}
-
-/// `<script>`, `<style>`, `<noscript>`, `<svg>`, `<iframe>` ve HTML yorumlarını atlayıp temel Markdown metni çıkarır.
-pub fn html_to_markdown(html: &str) -> String {
-    let mut cleaned = strip_html_comments(html);
-    for tag in ["script", "style", "noscript", "svg", "iframe", "template"] {
-        cleaned = strip_tag_block(&cleaned, tag);
-    }
-    cleaned = strip_hidden_elements(&cleaned);
-
-    let mut out = String::with_capacity(cleaned.len() / 2);
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-    for c in cleaned.chars() {
-        if c == '<' {
-            in_tag = true;
-            tag_buf.clear();
-            continue;
-        }
-        if in_tag {
-            if c == '>' {
-                in_tag = false;
-                let t = tag_buf.trim().to_ascii_lowercase();
-                if t == "h1" || t.starts_with("h1 ") {
-                    out.push_str("\n# ");
-                } else if t == "h2" || t.starts_with("h2 ") {
-                    out.push_str("\n## ");
-                } else if t == "h3" || t.starts_with("h3 ") {
-                    out.push_str("\n### ");
-                } else if t == "li" || t.starts_with("li ") {
-                    out.push_str("- ");
-                } else if matches!(t.as_str(), "/h1" | "/h2" | "/h3" | "/p") {
-                    out.push_str("\n\n");
-                } else if matches!(t.as_str(), "/td" | "/th") {
-                    out.push_str(" | ");
-                } else {
-                    let name = t.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
-                    if BLOCK_TAGS.contains(&name) {
-                        out.push('\n');
-                    }
-                }
-            } else {
-                tag_buf.push(c);
-            }
-            continue;
-        }
-        out.push(c);
-    }
-
-    decode_html_entities(&out)
-        .lines()
-        .map(|l| l.trim_end().trim_end_matches(" |"))
-        .filter(|l| !l.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn strip_tag_block(html: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close_prefix = format!("</{tag}");
-    let low = html.to_ascii_lowercase();
-    let mut out = String::with_capacity(html.len());
-    let mut idx = 0;
-    while let Some(rel) = low[idx..].find(&open) {
-        let start = idx + rel;
-        let after_open = start + open.len();
-        let valid_boundary = low
-            .as_bytes()
-            .get(after_open)
-            .map(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
-            .unwrap_or(false);
-        if !valid_boundary {
-            out.push_str(&html[idx..after_open]);
-            idx = after_open;
-            continue;
-        }
-        out.push_str(&html[idx..start]);
-        if let Some(gt_rel) = low[start..].find('>')
-            && low[start..start + gt_rel].trim_end().ends_with('/') {
-                idx = start + gt_rel + 1;
-                continue;
-            }
-        // `</script>` yanında `</script >` veya `</script\n>` biçimli kapanışları da yakala
-        let mut scan = after_open;
-        let mut closed_at = None;
-        while let Some(end_rel) = low[scan..].find(&close_prefix) {
-            let c_start = scan + end_rel;
-            let after_close = c_start + close_prefix.len();
-            if let Some(gt_rel) = low[after_close..].find('>')
-                && low[after_close..after_close + gt_rel]
-                    .bytes()
-                    .all(|b| b.is_ascii_whitespace())
-                {
-                    closed_at = Some(after_close + gt_rel + 1);
-                    break;
-                }
-            scan = after_close;
-        }
-        if let Some(end_idx) = closed_at {
-            idx = end_idx;
-        } else {
-            return out;
-        }
-    }
-    out.push_str(&html[idx..]);
-    out
-}
-
-fn is_hidden_opening_tag(attrs_lower: &str) -> bool {
-    let compact: String = attrs_lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("display:none")
-        || compact.contains("visibility:hidden")
-        || compact.contains("aria-hidden=\"true\"")
-        || compact.contains("aria-hidden='true'")
-        || compact.contains("aria-hidden=true")
-    {
-        return true;
-    }
-    // Bağımsız `hidden` özniteliği (ör. `<div hidden>`); `type="hidden"` ya da `class="hidden md:block"` sayılmaz.
-    let mut quote = None;
-    let mut name = String::new();
-    let mut in_value = false;
-    for c in attrs_lower.chars().chain([' ']) {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    (quote, in_value) = (None, false);
-                }
-            }
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c.is_whitespace() || c == '/' || c == '=' => {
-                if !in_value && name == "hidden" {
-                    return true;
-                }
-                in_value = c == '=' || (in_value && name.is_empty());
-                name.clear();
-            }
-            None => name.push(c),
-        }
-    }
-    false
-}
-
-/// Kapanışı olmayan öğeler; gizli olsalar da arkalarındaki sayfa atlanmaz.
-const VOID_TAGS: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
-
-fn strip_hidden_elements(html: &str) -> String {
-    let low = html.to_ascii_lowercase();
-    let mut out = String::with_capacity(html.len());
-    let mut idx = 0usize;
-    while let Some(rel) = low[idx..].find('<') {
-        let start = idx + rel;
-        out.push_str(&html[idx..start]);
-        let Some(gt_rel) = low[start..].find('>') else {
-            out.push_str(&html[start..]);
-            return out;
-        };
-        let tag_end = start + gt_rel + 1;
-        let inner = &low[start + 1..start + gt_rel];
-        let trimmed = inner.trim_start();
-        if trimmed.starts_with('/') || trimmed.starts_with('!') {
-            out.push_str(&html[start..tag_end]);
-            idx = tag_end;
-            continue;
-        }
-        let tag_name_end = trimmed
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(trimmed.len());
-        let tag_name = &trimmed[..tag_name_end];
-        let attrs = &trimmed[tag_name_end..];
-        if !tag_name.is_empty() && is_hidden_opening_tag(attrs) {
-            if inner.trim_end().ends_with('/') || VOID_TAGS.contains(&tag_name) {
-                idx = tag_end;
-                continue;
-            }
-            // Eşleşen kapanış etiketini (iç içe aynı etiketleri sayarak) bul
-            let open_pat = format!("<{tag_name}");
-            let close_pat = format!("</{tag_name}");
-            let mut depth = 1usize;
-            let mut scan = tag_end;
-            while depth > 0 && scan < low.len() {
-                let next_open = low[scan..].find(&open_pat).map(|r| scan + r);
-                let next_close = low[scan..].find(&close_pat).map(|r| scan + r);
-                match (next_open, next_close) {
-                    (Some(o), Some(c)) if o < c => {
-                        let after = o + open_pat.len();
-                        let valid = low
-                            .as_bytes()
-                            .get(after)
-                            .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'));
-                        if valid {
-                            depth += 1;
-                        }
-                        scan = after;
-                    }
-                    (_, Some(c)) => {
-                        if let Some(c_gt) = low[c..].find('>') {
-                            depth -= 1;
-                            scan = c + c_gt + 1;
-                        } else {
-                            scan = low.len();
-                            break;
-                        }
-                    }
-                    _ => {
-                        scan = low.len();
-                        break;
-                    }
-                }
-            }
-            idx = scan;
-            continue;
-        }
-        out.push_str(&html[start..tag_end]);
-        idx = tag_end;
-    }
-    out.push_str(&html[idx..]);
     out
 }
 
@@ -1101,108 +858,9 @@ pub fn launch_cdp_browser(
     })
 }
 
-/// `research_runs.db` — çok kaynaklı derin araştırma oturumları ve alıntı deposu.
-#[derive(Clone, Debug)]
-pub struct ResearchStore {
-    db_path: PathBuf,
-}
-
-impl ResearchStore {
-    pub fn new(data_dir: &Path) -> Self {
-        let db_path = data_dir.join("veri").join("research_runs.db");
-        let _ = Self::ensure_schema(&db_path);
-        Self { db_path }
-    }
-
-    fn ensure_schema(path: &Path) -> Result<(), String> {
-        with_db_write(path, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS research_runs (
-                    id TEXT PRIMARY KEY,
-                    query TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    report_md TEXT NOT NULL DEFAULT '',
-                    citations_json TEXT NOT NULL DEFAULT '[]',
-                    created_at_ms INTEGER NOT NULL
-                );",
-            )
-        })
-    }
-
-    pub fn save_run(
-        &self,
-        id: &str,
-        query: &str,
-        status: &str,
-        report_md: &str,
-        citations: &Value,
-    ) -> Result<(), String> {
-        Self::ensure_schema(&self.db_path)?;
-        let safe_query = redact_sensitive_text(query);
-        let safe_report = redact_sensitive_text(report_md);
-        let safe_citations = redact_json_value(citations);
-        let cit_str = serde_json::to_string(&safe_citations).unwrap_or_else(|_| "[]".into());
-        with_db_write(&self.db_path, |conn| {
-            conn.execute(
-                "INSERT INTO research_runs (id, query, status, report_md, citations_json, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET status = excluded.status, report_md = excluded.report_md, citations_json = excluded.citations_json",
-                params![id, safe_query, status, safe_report, cit_str, now_ms()],
-            )?;
-            let _ = conn.execute(
-                "DELETE FROM research_runs WHERE id NOT IN (
-                    SELECT id FROM research_runs ORDER BY created_at_ms DESC LIMIT 200
-                )",
-                [],
-            );
-            Ok(())
-        })
-    }
-
-    pub fn list_runs(&self, limit: usize) -> Vec<Value> {
-        if !self.db_path.exists() {
-            return Vec::new();
-        }
-        let Ok(conn) = open_sqlite_ro(&self.db_path) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let safe_limit = limit.min(10_000) as i64;
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, query, status, report_md, citations_json, created_at_ms
-             FROM research_runs ORDER BY created_at_ms DESC LIMIT ?1",
-        )
-            && let Ok(rows) = stmt.query_map(params![safe_limit], |r| {
-                let c_raw: String = r.get(4)?;
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "query": r.get::<_, String>(1)?,
-                    "status": r.get::<_, String>(2)?,
-                    "report_md": r.get::<_, String>(3)?,
-                    "citations": serde_json::from_str::<Value>(&c_raw).unwrap_or(json!([])),
-                    "created_at_ms": r.get::<_, i64>(5)?,
-                }))
-            }) {
-                for row in rows.flatten() {
-                    out.push(row);
-                }
-            }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn html_to_markdown_strips_scripts_and_preserves_headings() {
-        let html = "<html><head><style>body{color:red}</style></head><body><h1>Başlık</h1><script>alert(1)</script><p>Merhaba dünya</p></body></html>";
-        let md = html_to_markdown(html);
-        assert!(md.contains("# Başlık"));
-        assert!(md.contains("Merhaba dünya"));
-        assert!(!md.contains("alert(1)"));
-    }
 
     #[test]
     fn web_policy_and_redaction_work() {
@@ -1236,13 +894,6 @@ mod tests {
         assert!(pol.check_url(&format!("{h}172.16.0.5/admin")).is_err());
         assert!(pol.check_url(&format!("{h}[::1]:8000/")).is_err());
         assert!(pol.check_url(&format!("{f}/C:/Windows/win.ini")).is_err());
-    }
-
-    #[test]
-    fn xml_captions_keep_line_breaks_and_decode_entities() {
-        let xml = r#"<?xml version="1.0" encoding="utf-8"?><transcript><text start="0" dur="2">Merhaba Minus test</text><text start="2" dur="2">Altyazi &amp; &#39;calisiyor&#39;</text></transcript>"#;
-        let out = xml_captions_to_text(xml);
-        assert_eq!(out, "Merhaba Minus test\nAltyazi & 'calisiyor'");
     }
 
     #[test]
@@ -1280,36 +931,10 @@ mod tests {
         assert!(is_safe_browser_navigation_url("http://2130706433:18081/").is_err());
         assert!(is_safe_browser_navigation_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(is_safe_browser_navigation_url("https://docs.rs/axum").is_ok());
-
-        // strip_tag_block `<scripture>` gibi farklı etiketleri yutmamalı
-        let md = html_to_markdown("<p>Metin <scripture>kutsal</scripture> <script>evil()</script></p>");
-        assert!(md.contains("kutsal"), "scripture etiketi korunmalı: {md}");
-        assert!(!md.contains("evil()"), "script içeriği temizlenmeli: {md}");
-
-        // ResearchStore query ve report_md alanlarının ikisini de redakte etmeli
-        let tmp = std::env::temp_dir().join(format!("minus_res_test_{}", now_ms()));
-        let store = ResearchStore::new(&tmp);
-        let sk_dummy = concat!("sk-", "secret999");
-        let aws_dummy = concat!("AKIA", "IOSFODNN7EXAMPLE");
-        store
-            .save_run(
-                "r1",
-                &format!("Ara {sk_dummy} ve user@example.com"),
-                "completed",
-                &format!("Rapor {aws_dummy}"),
-                &json!([]),
-            )
-            .unwrap();
-        let runs = store.list_runs(5);
-        assert_eq!(runs.len(), 1);
-        assert!(!runs[0]["query"].as_str().unwrap().contains(sk_dummy));
-        assert!(!runs[0]["query"].as_str().unwrap().contains("user@example.com"));
-        assert!(!runs[0]["report_md"].as_str().unwrap().contains(aws_dummy));
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn m17_audit_port_8765_markdown_url_redaction_and_citations() {
+    fn m17_audit_port_8765_and_url_redaction() {
         let local_base = concat!("ht", "tp://127.0.0.1:8765");
         let local_host = concat!("ht", "tp://localhost:8765");
         assert_eq!(is_safe_browser_navigation_url(&format!("{local_base}/browser-home")), Ok(()));
@@ -1318,36 +943,16 @@ mod tests {
         assert!(is_safe_browser_navigation_url(&format!("{local_base}/api/status")).is_err());
         assert!(is_safe_browser_navigation_url(&format!("{local_host}/api/sessions")).is_err());
 
-        let html = "<!-- gizli yorum --><H1>Üst</H1><svg><text>svg_noise</text></svg><iframe src=x>if_noise</iframe><P>Ali&#39;nin<BR>notu</P>";
-        let md = html_to_markdown(html);
-        assert!(md.contains("# Üst"), "md={md}");
-        assert!(md.contains("Ali'nin"), "md={md}");
-        assert!(!md.contains("gizli yorum") && !md.contains("svg_noise") && !md.contains("if_noise"));
-
         let sample_url = concat!("ht", "tps://docs.rs/api?api_key=mySecretKey99&page=2&token=tok12345");
         let red = redact_sensitive_text(&format!("Kaynak: {sample_url}\napi_key:\tsecretTabVal"));
         assert!(!red.contains("mySecretKey99"), "red={red}");
         assert!(!red.contains("tok12345"), "red={red}");
         assert!(!red.contains("secretTabVal"), "red={red}");
         assert!(red.contains("page=2"), "red={red}");
-
-        let tmp = std::env::temp_dir().join(format!("minus_res_cit_{}", now_ms()));
-        let store = ResearchStore::new(&tmp);
-        let cit_url = concat!("ht", "tps://docs.rs/x?api_key=leak98765");
-        store
-            .save_run("cit1", "test", "completed", "ok", &json!([{ "url": cit_url, "ok": true }]))
-            .unwrap();
-        let runs = store.list_runs(5);
-        let cit_arr = runs[0]["citations"].as_array().expect("citations valid JSON array olmalı");
-        assert_eq!(cit_arr.len(), 1, "redaksiyon JSON dizisini bozmamalı");
-        let saved_url = cit_arr[0]["url"].as_str().unwrap_or("");
-        assert!(!saved_url.contains("leak98765"), "saved_url={saved_url}");
-        assert!(saved_url.contains("api_key=[REDACTED]"), "saved_url={saved_url}");
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn browser_p1_regressions_ports_ssrf_hidden_html_and_redaction() {
+    fn browser_p1_regressions_ports_ssrf_and_redaction() {
         // 1. 18083 (AudioCpp TTS) korunmalı
         assert!(is_safe_browser_navigation_url("http://127.0.0.1:18083/tts").is_err());
 
@@ -1357,23 +962,7 @@ mod tests {
         assert!(is_safe_browser_navigation_url("http://127.0.0.1:8765/browser-home/%2e%2e/api/status").is_err());
         assert!(is_safe_browser_navigation_url("http://127%2e0%2e0%2e1:8765/").is_err());
 
-        // 3. html_to_markdown gizli öğeleri ve <template> bloklarını temizlemeli
-        let html = r#"
-            <h1>Başlık</h1>
-            <div style="display: none">GİZLİ_PROMPT_ENJEKSİYONU</div>
-            <span style="visibility:hidden">GİZLİ_2</span>
-            <p hidden>GİZLİ_3</p>
-            <div aria-hidden="true">GİZLİ_4</div>
-            <template><p>GİZLİ_5</p></template>
-            <p>Görünür metin</p>
-        "#;
-        let md = html_to_markdown(html);
-        assert!(md.contains("Başlık") && md.contains("Görünür metin"), "md={md}");
-        for hidden in ["GİZLİ_PROMPT", "GİZLİ_2", "GİZLİ_3", "GİZLİ_4", "GİZLİ_5"] {
-            assert!(!md.contains(hidden), "gizli içerik sızdı ({hidden}): {md}");
-        }
-
-        // 4. redact_json_value hassas anahtar adlarını redakte etmeli ve "Asia"/"Asian" bozulmamalı
+        // 3. redact_json_value hassas anahtar adlarını redakte etmeli ve "Asia"/"Asian" bozulmamalı
         let j = json!({
             "api_key": "short123",
             "password": "pw",
@@ -1388,16 +977,9 @@ mod tests {
     }
 
     #[test]
-    fn p16_spaced_closing_script_tr_redaction_fragment_phone_and_cdp_port_ready() {
+    fn p16_tr_redaction_fragment_phone_and_cdp_port_ready() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-
-        // P16-2: boşluklu kapanış etiketi `</script >` ve `</STYLE \t>` tam temizlenmeli
-        let html = "<p>Önce</p><script>steal()</script ><style >body{display:none}</style \n><p>Sonra</p>";
-        let md = html_to_markdown(html);
-        assert!(md.contains("Önce") && md.contains("Sonra"), "md={md}");
-        assert!(!md.contains("steal()"), "spaced script kapanışı sızdı: {md}");
-        assert!(!md.contains("display:none"), "spaced style kapanışı sızdı: {md}");
 
         // P16-3: Türkçe `ŞİFRE`/`şifre`, URL `#fragment` ve 3 tokenlı boşluklu telefon
         let frag_url = format!("{}://docs.rs/oauth#access_token=fragTok99&state=ok", "https");
@@ -1438,30 +1020,4 @@ mod tests {
         let _ = cdp_srv.join();
     }
 
-    #[test]
-    fn hidden_form_fields_and_icons_do_not_cut_the_page() {
-        for tag in [
-            r#"<input type="hidden" name="csrf" value="x">"#,
-            r#"<input type=hidden name=csrf>"#,
-            r#"<img src="a.png" aria-hidden="true">"#,
-            r#"<br hidden>"#,
-            r#"<nav class="hidden md:flex">Menü</nav>"#,
-        ] {
-            let md = html_to_markdown(&format!("<h1>Başlık</h1>{tag}<p>Asıl metin</p>"));
-            assert!(md.contains("Başlık") && md.contains("Asıl metin"), "{tag} -> {md}");
-        }
-        let md = html_to_markdown("<div class=\"a b\" hidden>GİZLİ</div><div id=x hidden=\"\">GİZLİ</div><p>Açık</p>");
-        assert_eq!(md, "Açık");
-    }
-
-    #[test]
-    fn neighbouring_boxes_and_cells_stay_apart() {
-        let md = html_to_markdown("<table><tr><th>Ürün</th><th>Fiyat</th></tr><tr><td>Kalem</td><td>12</td></tr></table><div>bir</div><div>iki</div>");
-        assert_eq!(md, "Ürün | Fiyat\nKalem | 12\nbir\niki");
-    }
-
-    #[test]
-    fn entities_are_decoded_exactly_once() {
-        assert_eq!(html_to_markdown("<p>&amp;lt;b&amp;gt; &#8217;tek&#x2019; &copy &amp; A&B &#0; ğ&nbsp;ş</p>"), "&lt;b&gt; ’tek’ &copy & A&B &#0; ğ ş");
-    }
 }
