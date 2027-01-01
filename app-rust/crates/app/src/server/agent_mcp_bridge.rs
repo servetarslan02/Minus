@@ -1503,7 +1503,7 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
         return text.to_string();
     }
     let canon_out = fs::canonicalize(out_dir).ok();
-    const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024;
+    const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
     let mut out = String::with_capacity(text.len() + 1024);
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1541,8 +1541,13 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
                     let mut buf = Vec::new();
                     if f.take(MAX_SNAPSHOT_BYTES).read_to_end(&mut buf).is_ok() {
                         let content = String::from_utf8_lossy(&buf);
-                        out.push_str(&truncate_utf8_chars(&content, 10000));
+                        let (shown, note) = snapshot_outline::fit_snapshot(&content, 10_000);
+                        out.push_str(shown.trim_end());
                         out.push('\n');
+                        if let Some(note) = note {
+                            out.push_str(&note);
+                            out.push('\n');
+                        }
                         continue;
                     }
                 }
