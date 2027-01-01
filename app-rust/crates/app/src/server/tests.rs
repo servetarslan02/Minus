@@ -3742,7 +3742,7 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     // 15. rag_ingest (uzman) + rag_search (çekirdek) — gerçek SQLite FTS5 doğrulaması
     let rag = minus_rag::RagStore::new(&state.paths.data_dir);
     let n_chunks = rag
-        .ingest_text("test_44.md", "agent", "Minus 44 arac tam dogrulama kuantum_anahtar_8842.", now_ms(), None)
+        .ingest_text("test_44.md", "agent", "Minus 44 arac tam dogrulama kuantum_anahtar_8842.", now_ms())
         .unwrap();
     assert!(n_chunks >= 1);
     let hits = rag.search_hybrid("kuantum_anahtar_8842", None, 5);

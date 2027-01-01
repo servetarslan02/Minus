@@ -674,30 +674,14 @@ pub async fn api_browser_native_rag_save(
         return Json(json!({ "ok": false, "error": "Kaydedilecek sayfa metni boş." }));
     }
     const MAX_NATIVE_RAG_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_NATIVE_RAG_CHUNKS: usize = 500;
     if text.len() > MAX_NATIVE_RAG_BYTES {
         return Json(json!({ "ok": false, "error": "Sayfa metni 2 MB RAG kayıt sınırını aşıyor." }));
     }
     let doc_path = if url.is_empty() { format!("web/{title}") } else { url.clone() };
     let raw_full = if title.is_empty() { text } else { format!("# {title}\nKaynak: {url}\n\n{text}") };
     let full_text = redact_sensitive_text(&raw_full);
-    let mut chunks = minus_rag::chunk_text_smart(&full_text, 750, 100);
-    if chunks.len() > MAX_NATIVE_RAG_CHUNKS {
-        chunks.truncate(MAX_NATIVE_RAG_CHUNKS);
-    }
-    let embedded = minus_rag::embed_texts(&state.paths.data_dir, minus_rag::EmbedRole::Document, &chunks).await;
-    let mode = embedded.as_ref().map_or("fts5_hash", |e| e.source.label());
-    let vecs = embedded.map(|e| e.vectors);
-    let data_dir = state.paths.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let store = minus_rag::RagStore::new(&data_dir);
-        store.ingest_text(&doc_path, "web", &full_text, now_ms(), vecs.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r);
-    match res {
-        Ok(n) => Json(json!({ "ok": true, "chunks_added": n, "embedding_mode": mode, "url": url })),
+    match minus_rag::RagStore::new(&state.paths.data_dir).ingest(&doc_path, "web", &full_text, now_ms()).await {
+        Ok(done) => Json(json!({ "ok": true, "chunks_added": done.chunks, "embedding_mode": done.mode, "url": url })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }

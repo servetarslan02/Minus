@@ -13,6 +13,7 @@ data/kurallar.md
 data/auth.json
 data/cloud-providers.json
 data/embed-config.json
+data/embed-config.json.*
 data/memory-extract-config.json
 data/tarayici-ayar.json
 data/io_guard.json

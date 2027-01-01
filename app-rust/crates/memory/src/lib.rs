@@ -374,7 +374,7 @@ pub use graph::{
     upsert_memory_edge, upsert_memory_edge_scoped,
 };
 pub use search::{
-    duplicate_of, memories_changed_since, memories_without_vector, search_memories, MemoryChanges, set_memory_vector, vectors_complete, MemoryQuery, QueryVector, Relevance,
+    duplicate_of, memories_changed_since, memories_without_vector, search_memories, MemoryChanges, set_memory_vector, similarity_floor, vectors_complete, MemoryQuery, QueryVector, Relevance,
 };
 pub use maintenance::{
     backup_memory_db, clean_old_images, compute_memory_quality_score, consolidate_memories, prune_old_memories,

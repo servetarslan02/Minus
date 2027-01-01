@@ -197,16 +197,13 @@ async fn run_rag_search_tool(
 ) -> ToolExecResult {
     let q = parsed_args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let lim = parsed_args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-    let embedded = if q.trim().is_empty() { None } else { embed_texts(&state.paths.data_dir, EmbedRole::Query, &[minus_browser::redact_sensitive_text(&q)]).await };
-    let q_emb = embedded.and_then(|mut e| e.vectors.pop());
-    let data_dir = state.paths.data_dir.clone();
-    let hits = tokio::task::spawn_blocking(move || {
-        let rag = RagStore::new(&data_dir);
-        rag.search_hybrid(&q, q_emb.as_deref(), lim)
-    })
-    .await
-    .unwrap_or_default();
-    let out = truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000);
+    let rag = RagStore::new(&state.paths.data_dir);
+    let vectors = rag.query_vectors(&minus_browser::redact_sensitive_text(&q)).await;
+    let found = tokio::task::spawn_blocking(move || rag.search(&q, &vectors, lim, minus_memory::Relevance::Loose)).await.unwrap_or_else(|e| Err(e.to_string()));
+    let out = match found {
+        Ok(hits) => truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000),
+        Err(e) => return ToolExecResult::error_only(e, started.elapsed().as_millis() as u64),
+    };
     ToolExecResult::from_text(out, started.elapsed().as_millis() as u64)
 }
 
@@ -446,24 +443,10 @@ pub(super) async fn run_round_tools(
                             run_rag_search_tool(state_bg, &parsed_args, tool_start).await
                         }
                         "rag_ingest" => {
-                            let path = parsed_args.get("path").and_then(|v| v.as_str()).unwrap_or("note.md").to_string();
-                            let text = parsed_args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let chunks = chunk_text_smart(&text, 900, 120);
-                            let safe_chunks: Vec<String> = chunks
-                                .iter()
-                                .map(|c| minus_browser::redact_sensitive_text(c))
-                                .collect();
-                            let vecs = embed_texts(&state_bg.paths.data_dir, EmbedRole::Document, &safe_chunks).await.map(|e| e.vectors);
-                            let data_dir = state_bg.paths.data_dir.clone();
-                            let path_c = path.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                let rag = RagStore::new(&data_dir);
-                                rag.ingest_text(&path_c, "agent", &text, now_ms(), vecs.as_deref())
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()));
-                            let out = match res {
-                                Ok(n) => format!("RAG'a eklendi: {path} ({n} parça)"),
+                            let text_of = |key: &str| parsed_args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                            let saved = RagStore::new(&state_bg.paths.data_dir).ingest(text_of("path"), "agent", text_of("text"), now_ms()).await;
+                            let out = match saved {
+                                Ok(done) => format!("RAG'a eklendi: {} ({} parça)", done.path, done.chunks),
                                 Err(e) => format!("RAG hatası: {e}"),
                             };
                             ToolExecResult::from_text(out, tool_start.elapsed().as_millis() as u64)
@@ -581,20 +564,10 @@ pub(super) async fn run_round_tools(
                         let Some(raw_res) = raw_res_opt else {
                             break;
                         };
-                        if !raw_res.is_error && !raw_res.cached {
-                            if let Some((c_ns, ref c_key, _)) = cache_spec {
-                                let _ = tool_cache::put_cached(
-                                    &cache_db,
-                                    c_key,
-                                    &nm,
-                                    c_ns,
-                                    "",
-                                    &raw_res.combined,
-                                );
-                            }
-                            if nm == "rag_ingest" {
-                                let _ = tool_cache::invalidate_ns(&cache_db, "agent_rag");
-                            }
+                        if !raw_res.is_error && !raw_res.cached
+                            && let Some((c_ns, ref c_key, _)) = cache_spec
+                        {
+                            let _ = tool_cache::put_cached(&cache_db, c_key, &nm, c_ns, "", &raw_res.combined);
                         }
                         raw_res
                     };

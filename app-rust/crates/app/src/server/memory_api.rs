@@ -502,8 +502,10 @@ pub(super) async fn api_sessions_retention(
             let mut m_guard = state_clean.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut metrics = load_web_metrics(&state_clean.paths.web_metrics_json);
             let mut metrics_changed = false;
+            let rag = RagStore::new(&state_clean.paths.data_dir);
             for id_val in ids {
                 if let Some(sid) = id_val.as_str() {
+                    let _ = rag.forget(&minus_rag::conversation_path(sid));
                     chat::invalidate_session_prefix_cache(sid);
                     cleanup_session_generation_runs(&state_clean.paths.data_dir, sid);
                     if metrics.remove(sid).is_some() {

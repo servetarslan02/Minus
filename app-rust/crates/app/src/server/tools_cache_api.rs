@@ -76,12 +76,11 @@ pub(super) async fn api_tools_cache_clear(State(state): State<Arc<AppState>>) ->
     }
 }
 
-/// Yalnızca ağ/embedding maliyeti olan çağrılar, birebir aynı argümanla önbellekten döner: `(ns, anahtar, ttl_sn)`.
+/// Yalnızca ağ maliyeti olan çağrılar, birebir aynı argümanla önbellekten döner: `(ns, anahtar, ttl_sn)`.
 /// Yerel okuma, beceri ve kabuk çağrıları milisaniyelik olduğundan her zaman taze çalışır.
 pub(super) fn agent_tool_cache_spec(name: &str, args: &Value) -> Option<(&'static str, String, f64)> {
     let (ns, ttl) = match name {
         "web_search" | "web_fetch_content" => ("agent_web", 300.0),
-        "rag_search" => ("agent_rag", 120.0),
         _ => return None,
     };
     Some((ns, format!("agent.{name}::{args}"), ttl))

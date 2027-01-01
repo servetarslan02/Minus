@@ -151,7 +151,8 @@ fn is_secret_token(core: &str) -> bool {
         || (core.starts_with("eyJ") && core.len() >= 24 && core.split('.').count() == 3)
 }
 
-fn redact_pem_blocks(text: &str) -> String {
+/// Özel anahtar (PEM) bloklarını siler. Belge parçalara bölünmeden önce de uygulanır; yoksa anahtarın ortası başka parçada kalır.
+pub(crate) fn mask_private_keys(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("-----BEGIN ") {
@@ -208,7 +209,7 @@ fn redact_db_uris(text: &str) -> String {
 }
 
 pub fn redact_for_cloud_embedding(text: &str) -> String {
-    let no_pem = redact_pem_blocks(text);
+    let no_pem = mask_private_keys(text);
     let no_db = redact_db_uris(&no_pem);
     let mut out = String::with_capacity(no_db.len());
     let mut tok_start: Option<usize> = None;
@@ -216,7 +217,7 @@ pub fn redact_for_cloud_embedding(text: &str) -> String {
         c.is_whitespace()
             || matches!(
                 c,
-                '=' | ':' | '?' | '&' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+                '=' | ':' | '?' | '&' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '`' | '|' | '*' | '\\'
             )
     };
     for (idx, ch) in no_db.char_indices() {
@@ -277,7 +278,10 @@ impl EmbedSource {
             Self::Gemini => "",
             Self::Cloudflare => cfg.cf_model.trim(),
             Self::Custom => return cfg.model.trim().to_string(),
-            Self::Local => return "bge".into(),
+            Self::Local => {
+                let file = crate::find_local_embedding_gguf();
+                return file.and_then(|f| Some(f.file_stem()?.to_str()?.to_ascii_lowercase())).unwrap_or_else(|| "local".into());
+            }
         };
         let default = if self == Self::Gemini { DEFAULT_GEMINI_EMBED_MODEL } else { DEFAULT_CLOUDFLARE_EMBED_MODEL };
         if chosen.is_empty() { default.into() } else { chosen.into() }
@@ -361,6 +365,18 @@ async fn request_vectors(client: &Client, url: &str, key: Option<&str>, model: &
     parse_vectors(&reply, texts.len()).ok_or_else(|| CloudError::new(0, "beklenmeyen vektör yanıtı"))
 }
 
+/// `…/v1` ya da `…/openai` ile biten adrese yalnızca `/embeddings` eklenir; `/v1/v1` oluşmaz.
+fn embeddings_url(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let last = base.rsplit('/').next().unwrap_or("");
+    let versioned = last == "openai" || last.strip_prefix('v').is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    match last {
+        "embeddings" => base.to_string(),
+        _ if versioned => format!("{base}/embeddings"),
+        _ => format!("{base}/v1/embeddings"),
+    }
+}
+
 /// Metinleri yalnızca verilen kaynakla vektöre çevirir. Gizli bilgiler gönderilmeden önce maskelenir.
 pub async fn embed_from(source: EmbedSource, cfg: &EmbedConfig, role: EmbedRole, inputs: &[String]) -> Result<Embedded, CloudError> {
     static RECENT: LazyLock<Mutex<VecDeque<RecentQuery>>> = LazyLock::new(Mutex::default);
@@ -394,12 +410,11 @@ pub async fn embed_from(source: EmbedSource, cfg: &EmbedConfig, role: EmbedRole,
             }
             EmbedSource::Custom | EmbedSource::Local => {
                 let base = if source == EmbedSource::Local { embed_base_url() } else { cfg.api_url.clone() };
-                let base = base.trim().trim_end_matches('/');
-                let url = if base.ends_with("/embeddings") { base.to_string() } else { format!("{base}/v1/embeddings") };
+                let url = embeddings_url(&base);
                 let (client, key) = if source == EmbedSource::Local {
                     (Client::builder().no_proxy().build().unwrap_or_default(), None)
                 } else {
-                    (custom_client(&url).await?, Some(cfg.api_key.trim()).filter(|k| !k.is_empty()))
+                    (custom_client(&url).await?, Some(cfg.usable_key()).filter(|k| !k.is_empty()))
                 };
                 request_vectors(&client, &url, key, name, batch, timeout).await?
             }
@@ -460,12 +475,17 @@ pub async fn embed_query_fast(data_dir: &Path, text: &str, ready: impl Fn(&str) 
 
 /// `embed_query_fast`'in eşzamanlı kod için hâli; çalışan bir ortam yoksa kendisi kurar.
 pub fn embed_query_blocking(data_dir: &Path, text: &str, ready: impl Fn(&str) -> bool + Sync) -> Option<Embedded> {
-    let runtime = tokio::runtime::Handle::try_current();
-    let ask = || match &runtime {
-        Ok(runtime) => runtime.block_on(embed_query_fast(data_dir, text, &ready)),
-        Err(_) => tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(embed_query_fast(data_dir, text, &ready)),
+    block_on(|| embed_query_fast(data_dir, text, &ready))?
+}
+
+/// Eşzamansız işi ayrı bir iş parçacığında bitirir. Tek iş parçacıklı ortamın kendisi çağıranı beklediğinden orada yeni ortam kurulur.
+pub(crate) fn block_on<T: Send, F: Future<Output = T>>(work: impl FnOnce() -> F + Send) -> Option<T> {
+    let shared = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let run = || match shared {
+        Some(runtime) => Some(runtime.block_on(work())),
+        None => Some(tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(work())),
     };
-    std::thread::scope(|scope| scope.spawn(ask).join().ok()?)
+    std::thread::scope(|scope| scope.spawn(run).join().ok()?)
 }
 
 /// Ayarlanan her kaynağı gerçek bir istekle dener.
@@ -528,7 +548,7 @@ pub async fn test_cloud_embeddings(data_dir: &Path) -> Value {
     json!({
         "ok": active.is_some() || mode == "disabled",
         "configured_mode": mode,
-        "active_provider": active.unwrap_or("fts5_hash"),
+        "active_provider": active.unwrap_or(crate::store::WORDS_ONLY),
         "gemini": gemini,
         "cloudflare": cloudflare,
         "custom": custom,
@@ -536,392 +556,11 @@ pub async fn test_cloud_embeddings(data_dir: &Path) -> Value {
     })
 }
 
-pub(crate) fn is_indexable_text_file(p: &Path) -> bool {
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "md" | "txt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "cs" | "go" | "php" | "vue" | "svelte"
-            | "sh" | "ps1" | "bat" | "xml" | "ini" | "cfg" | "toml" | "yaml" | "yml" | "json" | "csv" | "html" | "css" | "sql"
-    )
-}
-
-/// Paragraf/başlık/kod bloğu sınırlarına saygılı örtüşmeli chunking (CRLF ve ``` fence destekli).
-/// Tek başına `max_chars` sınırını aşan blokları da güvenli pencere boyutlarına böler.
-pub fn chunk_text_smart(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let clean = normalized.trim();
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    let limit = max_chars.max(64);
-    let step_overlap = overlap.min(limit / 2);
-
-    // Kod çitleri (``` veya ~~~) içindeki boş satırları bölmeden mantıksal bloklara ayır.
-    let mut blocks: Vec<String> = Vec::new();
-    let mut cur_block = String::new();
-    let mut fence_marker: Option<&'static str> = None;
-    for line in clean.lines() {
-        let trimmed_start = line.trim_start();
-        if let Some(marker) = fence_marker {
-            if !cur_block.is_empty() {
-                cur_block.push('\n');
-            }
-            cur_block.push_str(line);
-            if trimmed_start.starts_with(marker) {
-                fence_marker = None;
-            }
-            continue;
-        }
-        if trimmed_start.starts_with("```") {
-            fence_marker = Some("```");
-            if !cur_block.is_empty() {
-                cur_block.push('\n');
-            }
-            cur_block.push_str(line);
-            continue;
-        }
-        if trimmed_start.starts_with("~~~") {
-            fence_marker = Some("~~~");
-            if !cur_block.is_empty() {
-                cur_block.push('\n');
-            }
-            cur_block.push_str(line);
-            continue;
-        }
-        if line.trim().is_empty() {
-            let b = cur_block.trim();
-            if !b.is_empty() {
-                blocks.push(b.to_string());
-            }
-            cur_block.clear();
-        } else {
-            if !cur_block.is_empty() {
-                cur_block.push('\n');
-            }
-            cur_block.push_str(line);
-        }
-    }
-    let tail_b = cur_block.trim();
-    if !tail_b.is_empty() {
-        blocks.push(tail_b.to_string());
-    }
-
-    let mut parts: Vec<String> = Vec::new();
-    for p in blocks {
-        let chars: Vec<char> = p.chars().collect();
-        if chars.len() <= limit {
-            parts.push(p);
-        } else {
-            let mut start = 0usize;
-            while start < chars.len() {
-                let end = (start + limit).min(chars.len());
-                let piece: String = chars[start..end].iter().collect();
-                let piece_trim = piece.trim();
-                if !piece_trim.is_empty() {
-                    parts.push(piece_trim.to_string());
-                }
-                if end == chars.len() {
-                    break;
-                }
-                start = end.saturating_sub(step_overlap);
-            }
-        }
-    }
-
-    let mut chunks = Vec::new();
-    let mut cur = String::new();
-    for p in parts {
-        if !cur.is_empty() && cur.chars().count() + p.chars().count() + 2 > limit {
-            chunks.push(cur.clone());
-            let tail: String = cur
-                .chars()
-                .rev()
-                .take(step_overlap)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            cur = if tail.is_empty() || tail.chars().count() + p.chars().count() + 2 > limit {
-                p
-            } else {
-                format!("{tail}\n\n{p}")
-            };
-        } else {
-            if !cur.is_empty() {
-                cur.push_str("\n\n");
-            }
-            cur.push_str(&p);
-        }
-    }
-    if !cur.trim().is_empty() {
-        chunks.push(cur);
-    }
-    chunks
-}
-
-/// Çevrimdışı deterministik özellik-hash embedding'i (L2 normalize) — sunucu kapalıyken de anlamsal arama çalışır.
-pub fn local_hash_embed(text: &str, dim: usize) -> Vec<f32> {
-    let mut v = vec![0.0f32; dim.max(16)];
-    let norm = minus_core::fold_tr_lower(text);
-    for token in norm
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
-    {
-        let h = fnv1a_u64(token.as_bytes());
-        let idx = (h as usize) % v.len();
-        let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
-        v[idx] += sign;
-    }
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for x in &mut v {
-            *x /= norm;
-        }
-    }
-    v
-}
-
-pub(crate) fn encode_f32_le(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for f in v {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    out
-}
-
-const FTS_STOPWORDS: &[&str] = &[
-    "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "su", "şunu", "sunu",
-    "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu", "olur", "olsun",
-    "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye",
-    "nerede", "kim", "kimi", "kaç", "kac", "daha", "çok", "cok", "gibi", "kadar",
-    "ama", "fakat", "lakin", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
-    "sen", "ben", "biz", "siz", "senin", "benim", "bizim", "sizin", "dedim", "dedin",
-    "diyorum", "yine", "tekrar", "şimdi", "simdi", "önce", "once", "sonra", "değil",
-    "degil", "biliyorsun", "dimi", "anlamadım", "anlamadim", "aradın", "aradin",
-    "kafan", "gitti", "puan", "puanla", "verirsin", "hakkında", "hakkinda", "ilgili",
-    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
-    "you", "your", "what", "how", "why", "who", "can", "not",
-];
-
-const FTS_SHORT_TECH_TERMS: &[&str] = &[
-    "ai", "db", "ui", "ux", "io", "os", "js", "ts", "py", "rs", "go", "ip", "kv", "ml", "dl",
-    "ci", "cd", "vm", "fs", "ws",
-];
-
-pub(crate) fn sanitize_fts_query(q: &str) -> String {
-    let mut seen = std::collections::HashSet::new();
-    q.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| {
-            let lower = w.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
-            let char_len = w.chars().count();
-            if char_len < 2 || (char_len == 2 && !FTS_SHORT_TECH_TERMS.contains(&lower.as_str())) {
-                return false;
-            }
-            !FTS_STOPWORDS.contains(&lower.as_str()) && seen.insert(lower)
-        })
-        .take(16)
-        .map(|w| format!("\"{w}\""))
-        .collect::<Vec<_>>()
-        .join(" OR ")
-}
-
-pub(crate) fn fnv1a_u64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Kriptografik SHA-256 (FIPS 180-4) 64 karakterlik hex özeti (harici crate bağımsız).
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((bytes.len() + 9).div_ceil(64) * 64);
-    msg.extend_from_slice(bytes);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use crate::*;
-
-    #[test]
-    fn t2_18_p2_1_sha256_and_all_chunk_length_check() {
-        assert_eq!(
-            embeddings::sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            embeddings::sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let tmp = std::env::temp_dir().join(format!("minus_rag_t2_18_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let store = RagStore::new(&tmp);
-        let long_text = format!("{}\n\n{}", "Alpha ".repeat(220), "Beta ".repeat(220));
-        let added = store.ingest_text("doc://multi", "file", &long_text, 1, None).unwrap();
-        assert!(added >= 2, "en az 2 chunk bekleniyor");
-        // İkinci chunk'ın embedding uzunluğunu boz: yeniden ingest algılamalı
-        minus_memory::with_db_write(store.db_path(), |conn| {
-            conn.execute("UPDATE chunks SET embedding = X'0000' WHERE chunk_index = 1", [])
-        })
-        .unwrap();
-        let readded = store.ingest_text("doc://multi", "file", &long_text, 2, None).unwrap();
-        assert_eq!(readded, added, "bozuk ikinci chunk yeniden indekslenmeli");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn t2_35_p2_1_local_hash_embed_normalizes_turkish_i() {
-        let v_upper = local_hash_embed("IŞIK İSTANBUL", 64);
-        let v_lower = local_hash_embed("işik istanbul", 64);
-        let v_dotless = local_hash_embed("ışık istanbul", 64);
-        assert_eq!(v_upper, v_lower);
-        assert_eq!(v_dotless, v_lower);
-    }
-
-    #[test]
-    fn t2_35_p2_2_conversation_archive_indexes_multipart_content() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_t2_35_2_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let sess_db = tmp.join("web-session.db");
-        minus_memory::with_db_write(&sess_db, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
-                 CREATE TABLE session_items (session_id TEXT, position INTEGER, message_json TEXT);",
-            )?;
-            conn.execute(
-                "INSERT INTO sessions (id, title, created_at) VALUES ('s1', 'Çok Parçalı', '2026-01-01')",
-                [],
-            )?;
-            let msg1 = serde_json::json!({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "KuvarsMultipartAnahtar ilk parca"},
-                    {"type": "image_url", "image_url": "data:image/png;base64,AAA"}
-                ]
-            })
-            .to_string();
-            let msg2 = serde_json::json!({
-                "role": "assistant",
-                "multi_content": [
-                    {"type": "text", "text": "SafirMultiContentYanit ikinci parca"}
-                ]
-            })
-            .to_string();
-            conn.execute(
-                "INSERT INTO session_items (session_id, position, message_json) VALUES ('s1', 0, ?1), ('s1', 1, ?2)",
-                rusqlite::params![msg1, msg2],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        let store = RagStore::new(&tmp);
-        let res = index_conversation_archive(&store, &sess_db, 10);
-        assert_eq!(res.get("sessions_indexed").and_then(|v| v.as_u64()), Some(1));
-        assert!(!store.search_fast_fts("KuvarsMultipartAnahtar", 5).is_empty());
-        assert!(!store.search_fast_fts("SafirMultiContentYanit", 5).is_empty());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn hybrid_rag_ingest_and_rrf_search_finds_relevant_doc() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let store = RagStore::new(&tmp);
-
-        store
-            .ingest_text(
-                "docs/vram.md",
-                "file",
-                "Qwen4-35B-A3B modeli için VRAM planlayıcı en az 512 MiB sürücü payı bırakır ve KV cache q4_0 kullanır.",
-                0,
-                None,
-            )
-            .unwrap();
-        store
-            .ingest_text(
-                "docs/tarif.md",
-                "file",
-                "Mercimek çorbası için kırmızı mercimek, soğan ve tereyağı gerekir.",
-                0,
-                None,
-            )
-            .unwrap();
-
-        let hits = store.search_hybrid("VRAM sürücü payı q4_0", None, 3);
-        assert!(!hits.is_empty());
-        assert_eq!(hits[0].doc_path, "docs/vram.md");
-        assert_eq!(store.stats()["documents"], json!(2));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
+    use serde_json::json;
+    use std::{collections::HashSet, fs};
 
     #[test]
     fn embed_config_backwards_compat_and_helpers() {
@@ -948,151 +587,6 @@ mod tests {
         assert_eq!(keys[0], "dup-key");
         let unique_count = keys.iter().collect::<HashSet<_>>().len();
         assert_eq!(keys.len(), unique_count);
-    }
-
-    #[test]
-    fn hybrid_search_keeps_fts5_matches_across_mixed_vector_dimensions() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_mix_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let store = RagStore::new(&tmp);
-
-        // Insert 75 unrelated docs with 128d hash embeddings
-        for i in 0..75 {
-            store
-                .ingest_text(
-                    &format!("noise/doc_{i}.md"),
-                    "file",
-                    &format!("Rastgele dolgu belgesi numara {i} hakkında genel açıklama."),
-                    0,
-                    None,
-                )
-                .unwrap();
-        }
-        // Insert 1 target doc with a DIFFERENT vector dimension (16d)
-        let diff_vec = vec![vec![0.25f32; 16]];
-        store
-            .ingest_text(
-                "docs/special_token.md",
-                "file",
-                "BenzersizZümrütAnahtar kelimesi bu özel belgede saklıdır.",
-                0,
-                Some(&diff_vec),
-            )
-            .unwrap();
-
-        // Query with a 32d vector (mismatches BOTH 128d and 16d -> sim=0.0 for all!)
-        let q_vec = vec![0.1f32; 32];
-        let hits = store.search_hybrid("BenzersizZümrütAnahtar", Some(&q_vec), 3);
-        assert!(!hits.is_empty(), "FTS5 hit must NOT be dropped by mixed vector dimensions");
-        assert_eq!(hits[0].doc_path, "docs/special_token.md");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn unchanged_document_check_and_fast_fts_recall() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_fast_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let store = RagStore::new(&tmp);
-        let doc = "docs/architecture.md";
-        let body = "KuvantumKilit mekanizması oturum güvenliğini hızlı şekilde doğrular.";
-
-        assert!(!store.has_unchanged_document(doc, body));
-        store.ingest_text(doc, "file", body, 0, None).unwrap();
-        assert!(store.has_unchanged_document(doc, body));
-        assert!(!store.has_unchanged_document(doc, "Değiştirilmiş metin"));
-
-        let hits = store.search_fast_fts("KuvantumKilit", 2);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].doc_path, doc);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn reingest_updates_external_content_fts5_without_error() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_reingest_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let store = RagStore::new(&tmp);
-        let doc = "docs/degisen.md";
-
-        store
-            .ingest_text(doc, "file", "EskiSürümZümrüt metni burada bulunuyor.", 1000, None)
-            .expect("ilk indeksleme başarısız");
-        assert_eq!(store.search_fast_fts("EskiSürümZümrüt", 5).len(), 1);
-
-        store
-            .ingest_text(doc, "file", "YeniSürümSafir metni ile güncellendi.", 2000, None)
-            .expect("FTS5 external-content güncelleme hatasız geçmeli");
-        assert!(store.search_fast_fts("EskiSürümZümrüt", 5).is_empty());
-        let hits = store.search_fast_fts("YeniSürümSafir", 5);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].doc_path, doc);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn chunk_text_smart_splits_giant_paragraph_and_hash_normalizes_turkish_i() {
-        let giant = "a".repeat(2500);
-        let chunks = chunk_text_smart(&giant, 900, 120);
-        assert!(chunks.len() >= 3, "dev tekil paragraf parçalara bölünmeli");
-        assert!(chunks.iter().all(|c| c.chars().count() <= 900));
-
-        let v1 = local_hash_embed("İstanbul İşlem", 128);
-        let v2 = local_hash_embed("istanbul islem", 128);
-        let v3 = local_hash_embed("istanbul işlem", 128);
-        assert_eq!(v1, v3, "Türkçe büyük İ ile küçük i aynı vektörü üretmeli");
-        assert_ne!(v1, v2);
-    }
-
-    #[test]
-    fn sync_folder_skips_ignored_dirs_records_mtime_and_indexes_conversation_archive() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_sync_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let ws = tmp.join("workspace");
-        fs::create_dir_all(ws.join("src")).unwrap();
-        fs::create_dir_all(ws.join("target")).unwrap();
-        fs::create_dir_all(ws.join("node_modules")).unwrap();
-        fs::write(ws.join("src").join("main.rs"), "fn ozel_motor_baslat() { /* KuvarsMotor */ }").unwrap();
-        fs::write(ws.join("target").join("ignored.rs"), "fn GorulmemeliHedef() {}").unwrap();
-        fs::write(ws.join("node_modules").join("ignored.js"), "function GorulmemeliNpm() {}").unwrap();
-
-        let store = RagStore::new(&tmp);
-        let sync_res = store.sync_folder(&ws).expect("sync_folder başarısız");
-        assert_eq!(sync_res["ok"], json!(true));
-        assert_eq!(sync_res["files_scanned"], json!(1));
-        assert!(sync_res["chunks_added"].as_u64().unwrap() >= 1);
-        assert_eq!(store.search_fast_fts("KuvarsMotor", 5).len(), 1);
-        assert!(store.search_fast_fts("GorulmemeliHedef", 5).is_empty());
-        assert!(store.search_fast_fts("GorulmemeliNpm", 5).is_empty());
-
-        let mtime_ms: i64 = open_sqlite_ro(store.db_path())
-            .unwrap()
-            .query_row("SELECT mtime_ms FROM documents LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert!(mtime_ms > 0, "gerçek dosya mtime_ms kaydedilmeli");
-
-        let sdb = tmp.join("web-session.db");
-        with_db_write(&sdb, |conn| {
-            conn.execute_batch(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at TEXT);
-                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, position INTEGER, message_json TEXT);
-                 INSERT INTO sessions (id, title, created_at) VALUES ('conv1', 'Mimari Tartışma', '2026-12-25 10:00:00');
-                 INSERT INTO session_items (session_id, position, message_json) VALUES ('conv1', 1, '{\"role\":\"user\",\"content\":\"OpalArsivAnahtari detaylarını konuşalım\"}');
-                 INSERT INTO session_items (session_id, position, message_json) VALUES ('conv1', 2, '{\"role\":\"assistant\",\"content\":\"OpalArsivAnahtari başarıyla kaydedildi\"}');",
-            )
-        })
-        .unwrap();
-
-        let arch = index_conversation_archive(&store, &sdb, 10);
-        assert_eq!(arch["ok"], json!(true));
-        assert_eq!(arch["sessions_indexed"], json!(1));
-        let conv_hits = store.search_fast_fts("OpalArsivAnahtari", 5);
-        assert_eq!(conv_hits.len(), 1);
-        assert_eq!(conv_hits[0].source_kind, "conversation");
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     async fn spawn_mock_embed_server(
@@ -1198,20 +692,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_cloud_embeddings_and_sync_folder_uses_http_vectors_and_skips_unchanged() {
+    async fn vectors_arrive_in_input_order_whatever_the_reply_order() {
         use std::sync::atomic::Ordering;
 
         let tmp = std::env::temp_dir().join(format!("minus_rag_http_ok_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let ws = tmp.join("workspace");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(
-            ws.join("not.md"),
-            "BulutVektorTesti gerçek HTTP embedding akışını uçtan uca doğrular.",
-        )
-        .unwrap();
 
-        let (addr, hits, auth_ok, server) =
+        let (addr, _hits, auth_ok, server) =
             spawn_mock_embed_server("200 OK", Some("gizli-anahtar-42")).await;
 
         let cfg = EmbedConfig {
@@ -1223,8 +710,6 @@ mod tests {
         };
         save_embed_config(&tmp, &cfg).unwrap();
 
-
-        // 1. Doğrudan fetch_embeddings_smart çağrısı: ters dönen index'leri sıraya sokmalı.
         let inputs = vec!["birinci parça".to_string(), "ikinci parça".to_string()];
         let embedded = embed_texts(&tmp, EmbedRole::Document, &inputs).await;
         let embedded = embedded.expect("HTTP embedding vektörleri dönmeli");
@@ -1234,140 +719,7 @@ mod tests {
         assert_eq!(vecs[0], vec![1.0, 0.25, 0.5, 0.75]);
         assert_eq!(vecs[1], vec![2.0, 0.25, 0.5, 0.75]);
         assert!(auth_ok.load(Ordering::SeqCst), "Bearer token başlığı doğrulanmalı");
-
-        // 2. sync_folder_async gerçek HTTP üzerinden 4d vektörü (16 byte) SQLite'a yazmalı.
-        let store = RagStore::new(&tmp);
-        let res1 = store.sync_folder_async(&ws).await.unwrap();
-        assert_eq!(res1["ok"], json!(true));
-        assert_eq!(res1["embedding_mode"], json!("cloud_api"));
-        assert_eq!(res1["chunks_added"], json!(1));
-        let blob_len: i64 = open_sqlite_ro(store.db_path())
-            .unwrap()
-            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(blob_len, 16, "4x f32 = 16 byte HTTP vektörü kaydedilmeli");
-
-        // 3. Değişmeyen dosya için ikinci sync HTTP isteği atmadan atlanmalı.
-        let hits_before = hits.load(Ordering::SeqCst);
-        let res2 = store.sync_folder_async(&ws).await.unwrap();
-        assert_eq!(res2["chunks_added"], json!(0));
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            hits_before,
-            "değişmeyen belge için yeni HTTP embedding isteği atılmamalı"
-        );
-
         server.abort();
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
-    async fn async_cloud_embeddings_falls_back_to_local_hash_on_http_500() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_http_err_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let ws = tmp.join("workspace");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(
-            ws.join("yedek.md"),
-            "YedekHashKorumasi HTTP 500 durumunda indekslemeyi kesmeden sürdürür.",
-        )
-        .unwrap();
-
-        let (addr, _hits, _auth_ok, server) =
-            spawn_mock_embed_server("500 Internal Server Error", None).await;
-
-        let cfg = EmbedConfig {
-            provider: "cloud".to_string(),
-            api_url: format!("http://{addr}"),
-            api_key: "test-key".to_string(),
-            model: "mock-embed-4d".to_string(),
-            ..Default::default()
-        };
-        save_embed_config(&tmp, &cfg).unwrap();
-
-        assert!(embed_texts(&tmp, EmbedRole::Document, &["deneme".to_string()]).await.is_none());
-
-        let store = RagStore::new(&tmp);
-        let res = store.sync_folder_async(&ws).await.unwrap();
-        assert_eq!(res["ok"], json!(true));
-        assert_eq!(res["embedding_mode"], json!("fts5_hash"));
-        assert_eq!(res["chunks_added"], json!(1));
-        let blob_len: i64 = open_sqlite_ro(store.db_path())
-            .unwrap()
-            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(blob_len, 512, "HTTP 500 sonrası 128x f32 = 512 byte yerel hash vektörü yazılmalı");
-        assert_eq!(store.search_fast_fts("YedekHashKorumasi", 5).len(), 1);
-
-        server.abort();
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
-    #[ignore = "Canlı Minus rag.db + gerçek bulut embedding uçları denetimi"]
-    async fn live_rag_system_and_cloud_embed_audit() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data");
-        let cfg = load_embed_config(&data_dir);
-        println!(
-            "[LIVE CONFIG] provider={} model={} cf_model={} has_api_key={} gemini_keys={} cf_ready={}",
-            cfg.provider,
-            cfg.model,
-            cfg.cf_model,
-            !cfg.api_key.trim().is_empty(),
-            discover_gemini_keys(&cfg).len(),
-            !discover_cloudflare_accounts(&cfg).is_empty()
-        );
-
-        let rag_db = data_dir.join("veri").join("rag.db");
-        if rag_db.exists() {
-            let conn = open_sqlite_ro(&rag_db).expect("rag.db ro");
-            let docs: i64 = conn.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0)).unwrap_or(0);
-            let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0)).unwrap_or(0);
-            let roots: i64 = conn.query_row("SELECT COUNT(*) FROM sync_roots", [], |r| r.get(0)).unwrap_or(0);
-            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap_or_default();
-            let mut dims: Vec<(i64, i64)> = Vec::new();
-            if let Ok(mut st) = conn.prepare("SELECT LENGTH(embedding)/4, COUNT(*) FROM chunks GROUP BY LENGTH(embedding)/4")
-                && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
-                    dims.extend(rows.flatten());
-                }
-            println!(
-                "[LIVE RAG DB] docs={docs} chunks={chunks} sync_roots={roots} integrity={integrity} dims={dims:?}"
-            );
-        } else {
-            println!("[LIVE RAG DB] missing");
-        }
-
-        let test_res = test_cloud_embeddings(&data_dir).await;
-        println!("[LIVE EMBED TEST] {}", serde_json::to_string(&test_res).unwrap());
-    }
-
-    #[test]
-    fn prune_missing_files_removes_external_content_fts5_entries() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_prune_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let ws = tmp.join("ws");
-        fs::create_dir_all(&ws).unwrap();
-        let fpath = ws.join("silinecek.md");
-        fs::write(&fpath, "BenzersizSilinecekKelime test içeriği.").unwrap();
-
-        let store = RagStore::new(&tmp);
-        store.sync_folder(&ws).unwrap();
-        assert_eq!(store.search_fast_fts("BenzersizSilinecekKelime", 5).len(), 1);
-
-        // Dosyayı diskten sil ve prune_missing_files çağır
-        fs::remove_file(&fpath).unwrap();
-        let pruned = store.prune_missing_files();
-        assert_eq!(pruned, 1, "Silinen dosya prune edilmeli");
-
-        // External-content FTS5 satırı da temizlenmiş olmalı (search_hybrid dahil)
-        let fts_count: i64 = open_sqlite_ro(store.db_path())
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(fts_count, 0);
-        let hits = store.search_hybrid("BenzersizSilinecekKelime", None, 5);
-        assert!(hits.is_empty(), "Silinen dosya FTS5/hibrit aramada görünmemeli: {hits:?}");
-
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1391,7 +743,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("minus_rag_modes_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
 
-        // 1. disabled modu dış ağa çıkmadan ok=true / fts5_hash dönmeli
+        // 1. disabled modu dış ağa çıkmadan ok=true / yalnızca sözcük dönmeli
         let mut cfg = EmbedConfig {
             provider: "disabled".to_string(),
             ..Default::default()
@@ -1399,7 +751,7 @@ mod tests {
         save_embed_config(&tmp, &cfg).unwrap();
         let res_dis = test_cloud_embeddings(&tmp).await;
         assert_eq!(res_dis["ok"], json!(true));
-        assert_eq!(res_dis["active_provider"], json!("fts5_hash"));
+        assert_eq!(res_dis["active_provider"], json!(crate::WORDS_ONLY));
         assert!(res_dis["gemini"].is_null());
         assert!(res_dis["cloudflare"].is_null());
 
@@ -1420,99 +772,6 @@ mod tests {
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert!(auth_ok.load(std::sync::atomic::Ordering::SeqCst));
         server.abort();
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
-    async fn sync_folder_async_reembeds_when_provider_dimension_changes() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_reembed_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let ws = tmp.join("ws");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(ws.join("doc.md"), "BoyutDegisimTesti belgesi içeriği.").unwrap();
-
-        let store = RagStore::new(&tmp);
-
-        // Önce disabled (128d hash = 512 bayt) ile indeksle
-        let mut cfg = EmbedConfig {
-            provider: "disabled".to_string(),
-            ..Default::default()
-        };
-        save_embed_config(&tmp, &cfg).unwrap();
-        let r1 = store.sync_folder_async(&ws).await.unwrap();
-        assert_eq!(r1["chunks_added"], json!(1));
-        let len1: i64 = open_sqlite_ro(store.db_path())
-            .unwrap()
-            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(len1, 512);
-
-        // Şimdi özel 4d bulut ucuna (16 bayt) geç ve tekrar sync et -> yeniden gömmeli!
-        let (addr, _hits, _auth_ok, server) = spawn_mock_embed_server("200 OK", None).await;
-        cfg.provider = "cloud".to_string();
-        cfg.api_url = format!("http://{addr}/v1/embeddings");
-        cfg.model = "mock-4d".to_string();
-        save_embed_config(&tmp, &cfg).unwrap();
-        let r2 = store.sync_folder_async(&ws).await.unwrap();
-        assert_eq!(r2["embedding_mode"], json!("cloud_api"));
-        assert_eq!(r2["chunks_added"], json!(1), "Sağlayıcı değişince belge yeniden gömülmeli");
-        let len2: i64 = open_sqlite_ro(store.db_path())
-            .unwrap()
-            .query_row("SELECT LENGTH(embedding) FROM chunks LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(len2, 16);
-
-        server.abort();
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn rag_audit_regressions_sensitive_files_deleted_hits_zero_byte_and_fts_turkish() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_audit_{}", std::process::id()));
-        let ws = tmp.join("ws");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&ws).unwrap();
-
-        // 1) Hassas yapılandırma/sır dosyaları sync_folder tarafından asla indekslenmemeli
-        fs::write(ws.join("auth.json"), format!(r#"{{"api_keys":["{}"]}}"#, concat!("jvs_", "supersecret1234567890"))).unwrap();
-        fs::write(ws.join("cloud-providers.json"), format!(r#"[{{"api_key":"{}"}}]"#, concat!("sk-", "live-secret1234567890"))).unwrap();
-        fs::write(ws.join("embed-config.json"), format!(r#"{{"api_key":"{}"}}"#, concat!("AIza", "SySecret1234567890"))).unwrap();
-        fs::write(ws.join(".env"), format!("SECRET_TOKEN={}", concat!("ghp_", "1234567890abcdef"))).unwrap();
-        let good_file = ws.join("notlar.md");
-        fs::write(&good_file, "İstanbul projesi için hibrit RAG mimarisi ve BM25 puanlaması.").unwrap();
-
-        let store = RagStore::new(&tmp);
-        let synced = store.sync_folder(&ws).unwrap();
-        assert_eq!(synced["files_scanned"], json!(1), "Yalnızca notlar.md indekslenmeli");
-        assert!(store.search_hybrid("jvs_supersecret1234567890", None, 5).is_empty());
-
-        // 2) Silinen mutlak dosya search_hybrid sonuçlarından hemen elenmeli ve prune_missing_files temizlemeli
-        assert!(!store.search_hybrid("İstanbul hibrit BM25", None, 5).is_empty());
-        fs::remove_file(&good_file).unwrap();
-        assert!(
-            store.search_hybrid("İstanbul hibrit BM25", None, 5).is_empty(),
-            "Silinmiş dosya search_hybrid sonucunda dönmemeli"
-        );
-        let pruned = store.prune_missing_files();
-        assert_eq!(pruned, 1);
-
-        // 3) 0-bayt PDF/DOCX/OCR dosyaları panik veya hang olmadan temiz hata dönmeli
-        let empty_pdf = ws.join("empty.pdf");
-        let empty_docx = ws.join("empty.docx");
-        let empty_png = ws.join("empty.png");
-        fs::write(&empty_pdf, b"").unwrap();
-        fs::write(&empty_docx, b"").unwrap();
-        fs::write(&empty_png, b"").unwrap();
-        assert!(extract_pdf_text_basic(&empty_pdf).is_err());
-        assert!(extract_docx_text(&empty_docx).is_err());
-        assert!(extract_image_ocr_windows(&empty_png).is_err());
-
-        // 4) sanitize_fts_query Türkçe İ/ı normalizasyonu ve 16 terim tavanı
-        let long_q = (0..30).map(|i| format!("terim{i}")).collect::<Vec<_>>().join(" ");
-        let sanitized = sanitize_fts_query(&long_q);
-        assert_eq!(sanitized.split(" OR ").count(), 16);
-        assert!(!sanitize_fts_query("İÇİN İLE").contains("İÇİN"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1546,68 +805,6 @@ mod tests {
         assert!(validate_cloud_embed_url(concat!("https", "://u:p@api.openai.com/v1")).is_err());
     }
 
-    #[test]
-    fn rag_p1_regressions_limit_zero_deleted_hits_ingest_mismatch_init_dbs_and_redaction() {
-        let tmp = std::env::temp_dir().join(format!("minus_rag_p1_{}", minus_core::now_ms()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let store = RagStore::new(&tmp);
-        let db_path = store.db_path().to_path_buf();
-
-        // 1. ingest_text embedding uzunluk uyuşmazlığında sessizce 128d hash'e düşmemeli, Err dönmeli
-        let bad_vecs = vec![vec![1.0f32; 4]];
-        let err = store
-            .ingest_text("doc_m", "note", &"uzun paragraf ".repeat(120), 1, Some(&bad_vecs))
-            .expect_err("embedding sayısı chunk sayısıyla uyuşmayınca Err dönmeli");
-        assert!(err.contains("uyuşmuyor"));
-
-        // 2. search_hybrid limit == 0 hemen boş dönmeli ve silinmiş dosyalar truncate(limit) öncesi elenmeli
-        let f_deleted = tmp.join("deleted_doc.md");
-        let f_alive = tmp.join("alive_doc.md");
-        fs::write(&f_deleted, "kuantum algoritma anahtar kelime").unwrap();
-        fs::write(&f_alive, "kuantum algoritma").unwrap();
-        store.sync_folder(&tmp).unwrap();
-        assert!(store.search_hybrid("kuantum", None, 0).is_empty(), "limit==0 boş dönmeli");
-
-        fs::remove_file(&f_deleted).unwrap();
-        let hits = store.search_hybrid("kuantum", None, 1);
-        assert_eq!(hits.len(), 1, "silinmiş dosya elendikten sonra canlı dosya gelmeli");
-        assert!(hits[0].doc_path.ends_with("alive_doc.md"));
-
-        // 3. INIT_DBS: DB silinip yeniden oluşturulursa şema yeniden kurulmalı
-        fs::remove_file(&db_path).unwrap();
-        fs::write(&db_path, b"").unwrap();
-        let recreated = RagStore::new(&tmp);
-        recreated
-            .ingest_text("after_recreate", "note", "yeniden oluşturulan veritabanı", 1, None)
-            .expect("silinip yeniden oluşturulan DB şeması kurulmalı");
-
-        // 4. sync_folder hassas kökleri reddetmeli
-        assert!(crate::canonicalize_and_validate_sync_root(Path::new("C:\\")).is_err());
-
-        // 5. is_secret_token: "Asia"/"Asian" redakte edilmemeli; gerçek ASIA/xoxs-/npm_/ya29./DB URI/unclosed PEM/email redakte edilmeli
-        let text = format!(
-            "Asia and Asian markets are fine. {} {} {} {} {} user@example.com postgres://admin:pass@db.local/app -----BEGIN RSA PRIVATE KEY\nMIIE_UNCLOSED",
-            concat!("ASIA", "IOSFODNN7EXAMPLE"),
-            concat!("xoxs-", "1234567890"),
-            concat!("npm_", "1234567890abcdef"),
-            concat!("ya29.", "abcdef123456"),
-            concat!("sk_live_", "1234567890"),
-        );
-        let red = redact_for_cloud_embedding(&text);
-        assert!(red.contains("Asia") && red.contains("Asian"), "Asia/Asian korunmalı: {red}");
-        assert!(!red.contains("IOSFODNN7EXAMPLE"));
-        assert!(!red.contains("xoxs-"));
-        assert!(!red.contains("npm_"));
-        assert!(!red.contains("ya29."));
-        assert!(!red.contains("sk_live_"));
-        assert!(!red.contains("user@example.com"));
-        assert!(!red.contains("admin:pass"));
-        assert!(!red.contains("MIIE_UNCLOSED"));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
     #[tokio::test]
     async fn fetch_embeddings_rejects_duplicate_index_nan_dim_mismatch_and_oversized_body() {
         // Sahte sunucu: duplicate index=0 döndürür
@@ -1630,5 +827,72 @@ mod tests {
         let cfg = EmbedConfig { provider: "cloud".into(), api_url: format!("http://127.0.0.1:{port}"), model: "m".into(), ..Default::default() };
         let res = embed_from(EmbedSource::Custom, &cfg, EmbedRole::Document, &["a".into(), "b".into()]).await;
         assert!(res.is_err(), "yinelenen index reddedilmeli");
+    }
+
+    #[test]
+    fn redaction_keeps_ordinary_words_and_masks_known_token_shapes() {
+        // "Asia"/"Asian" redakte edilmemeli; gerçek ASIA/xoxs-/npm_/ya29./DB URI/unclosed PEM/email redakte edilmeli
+        let text = format!(
+            "Asia and Asian markets are fine. {} {} {} {} {} user@example.com postgres://admin:pass@db.local/app -----BEGIN RSA PRIVATE KEY\nMIIE_UNCLOSED",
+            concat!("ASIA", "IOSFODNN7EXAMPLE"),
+            concat!("xoxs-", "1234567890"),
+            concat!("npm_", "1234567890abcdef"),
+            concat!("ya29.", "abcdef123456"),
+            concat!("sk_live_", "1234567890"),
+        );
+        let red = redact_for_cloud_embedding(&text);
+        assert!(red.contains("Asia") && red.contains("Asian"), "Asia/Asian korunmalı: {red}");
+        assert!(!red.contains("IOSFODNN7EXAMPLE"));
+        assert!(!red.contains("xoxs-"));
+        assert!(!red.contains("npm_"));
+        assert!(!red.contains("ya29."));
+        assert!(!red.contains("sk_live_"));
+        assert!(!red.contains("user@example.com"));
+        assert!(!red.contains("admin:pass"));
+        assert!(!red.contains("MIIE_UNCLOSED"));
+    }
+
+    #[test]
+    fn a_key_goes_only_to_the_address_it_was_given_for() {
+        let mut cfg = EmbedConfig { provider: "cloud".into(), api_url: "https://api.openai.com/v1".into(), ..Default::default() };
+        cfg.set_key("gizli");
+        cfg.bind_key();
+        assert_eq!((cfg.usable_key(), cfg.api_key_for.as_str()), ("gizli", "api.openai.com"));
+        cfg.provider = "gemini".into();
+        assert!(cfg.usable_key().is_empty() && !discover_gemini_keys(&cfg).contains(&"gizli".to_string()), "OpenAI anahtarı Google'a gitmez");
+        cfg.provider = "cloud".into();
+        cfg.api_url = "https://baska-saglayici.example/v1".into();
+        assert!(cfg.usable_key().is_empty());
+        cfg.api_url = "https://api.openai.com/v1/embeddings".into();
+        assert_eq!(cfg.usable_key(), "gizli", "aynı yerin başka yolu sayılmaz");
+        // Eski ayar dosyasında alan yoktur; ilk değişiklikte o anki sağlayıcıya bağlanır.
+        let mut old: EmbedConfig = serde_json::from_str(r#"{"provider":"auto","api_key":"AIza-eski"}"#).unwrap();
+        old.bind_key();
+        old.provider = "cloud".into();
+        old.api_url = "https://api.openai.com/v1".into();
+        assert!(old.usable_key().is_empty());
+    }
+
+    #[test]
+    fn base_address_is_completed_without_doubling_the_version() {
+        for (base, url) in [
+            ("https://api.openai.com/v1", "https://api.openai.com/v1/embeddings"),
+            ("https://api.openai.com/v1/", "https://api.openai.com/v1/embeddings"),
+            ("https://api.openai.com", "https://api.openai.com/v1/embeddings"),
+            ("https://openrouter.ai/api/v1/embeddings", "https://openrouter.ai/api/v1/embeddings"),
+            ("https://generativelanguage.googleapis.com/v1beta/openai", "https://generativelanguage.googleapis.com/v1beta/openai/embeddings"),
+            ("http://127.0.0.1:18084", "http://127.0.0.1:18084/v1/embeddings"),
+        ] {
+            assert_eq!(super::embeddings_url(base), url);
+        }
+    }
+
+    #[test]
+    fn secrets_inside_markdown_and_tables_are_masked() {
+        let key = concat!("sk-", "proj1234567890abcdef");
+        for text in [format!("anahtar `{key}` burada"), format!("| ad | {key} |"), format!("**{key}**")] {
+            let masked = redact_for_cloud_embedding(&text);
+            assert!(!masked.contains(key) && masked.contains("[REDACTED]"), "{masked}");
+        }
     }
 }

@@ -35,7 +35,7 @@ pub struct MemoryQuery<'a> {
 }
 
 /// Benzerlik eşikleri modele göre değişir; ilgili ve ilgisiz soruların ölçülen benzerliklerinin arasından seçildi.
-fn similarity_floor(model: &str, relevance: Relevance) -> f64 {
+pub fn similarity_floor(model: &str, relevance: Relevance) -> f64 {
     let (strict, loose) = match model.rsplit('/').next().unwrap_or(model) {
         "gemini-embedding-2" => (0.685, 0.64),
         "gemini-embedding-001" => (0.635, 0.60),
