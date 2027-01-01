@@ -495,7 +495,8 @@ pub(super) async fn api_upload_drop(
         if b64_clean.len() > 140 * 1024 * 1024 {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "dosya 100 MB sınırını aşıyor".to_string()));
         }
-        let bytes = crate::v4::extras::decode_base64_simple(b64_clean)
+        // `decode_base64_simple` 32 MB'ta durur; buradaki sınır 100 MB.
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_clean)
             .map_err(|_| (StatusCode::BAD_REQUEST, "geçersiz base64".to_string()))?;
         if bytes.len() > 100 * 1024 * 1024 {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "dosya 100 MB sınırını aşıyor".to_string()));

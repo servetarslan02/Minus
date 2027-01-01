@@ -13,6 +13,7 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
+import { foldTr } from "../../utils/chatHelpers.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
 import { EmptyState, SearchInput } from "./StudioPrimitives.jsx";
@@ -25,6 +26,8 @@ export default function NotesTab({
   setNoteContent,
   openNote,
   saveNote,
+  savedNote,
+  newNote,
   deleteNote,
   todosData,
   newTodoText,
@@ -36,36 +39,20 @@ export default function NotesTab({
   const [noteQ, setNoteQ] = useState("");
   const [todoFilter, setTodoFilter] = useState("all");
   const [copiedNote, setCopiedNote] = useState(false);
-  const [savedSnapshot, setSavedSnapshot] = useState({ name: "", content: "" });
-  const pendingLoadRef = useRef(false);
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
-  useEffect(() => {
-    if (pendingLoadRef.current) {
-      pendingLoadRef.current = false;
-      setSavedSnapshot({ name: noteName, content: noteContent });
-    }
-  }, [noteName, noteContent]);
-
   const isDirty = Boolean(
     (noteName?.trim() || noteContent?.trim()) &&
-      (noteName !== savedSnapshot.name || noteContent !== savedSnapshot.content)
+      (noteName !== savedNote.name || noteContent !== savedNote.content)
   );
-
-  const handleSave = async () => {
-    await saveNote?.();
-    setSavedSnapshot({ name: noteName, content: noteContent });
-  };
 
   useEffect(() => {
     const onKey = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         if (!noteName?.trim() || isBusy("saveNote")) return;
         e.preventDefault();
-        Promise.resolve(saveNote?.()).then(() => {
-          setSavedSnapshot({ name: noteName, content: noteContent });
-        });
+        saveNote?.();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -73,10 +60,10 @@ export default function NotesTab({
   }, [noteName, noteContent, isBusy, saveNote]);
 
   const filteredNotes = useMemo(() => {
-    const q = noteQ.trim().toLowerCase();
+    const q = foldTr(noteQ.trim());
     return notes.filter((n) => {
       const name = typeof n === "string" ? n : n.name || "";
-      return !q || name.toLowerCase().includes(q);
+      return !q || foldTr(name).includes(q);
     });
   }, [notes, noteQ]);
 
@@ -168,9 +155,7 @@ export default function NotesTab({
                   });
                   if (!ok) return;
                 }
-                setNoteName("yeni-not.md");
-                setNoteContent("");
-                setSavedSnapshot({ name: "yeni-not.md", content: "" });
+                newNote();
               }}
             >
               <Plus className="w-3.5 h-3.5" />
@@ -209,16 +194,18 @@ export default function NotesTab({
                       <button
                         type="button"
                         onClick={async () => {
-                          if (isDirty && name !== noteName) {
+                          if (isDirty) {
                             const ok = await confirmAction({
                               title: "Not Değiştir",
-                              description: "Kaydedilmemiş değişiklikler kaybolacak. Başka nota geçilsin mi?",
+                              description:
+                                name === noteName
+                                  ? "Kaydedilmemiş değişiklikler kaybolacak. Not diskten yeniden açılsın mı?"
+                                  : "Kaydedilmemiş değişiklikler kaybolacak. Başka nota geçilsin mi?",
                               confirmText: "Geçiş Yap",
                               tone: "danger",
                             });
                             if (!ok) return;
                           }
-                          pendingLoadRef.current = true;
                           openNote(name);
                         }}
                         className="flex-1 min-w-0 text-left flex items-center gap-2 px-2.5 py-2 text-[11.5px] font-mono cursor-pointer"
@@ -261,7 +248,7 @@ export default function NotesTab({
                 variant="primary"
                 className="!h-8 !rounded-xl shrink-0"
                 disabled={isBusy("saveNote") || !noteName?.trim()}
-                onClick={handleSave}
+                onClick={saveNote}
               >
                 <Save className="w-3.5 h-3.5" />
                 {isDirty ? "Kaydet *" : "Kaydet"}

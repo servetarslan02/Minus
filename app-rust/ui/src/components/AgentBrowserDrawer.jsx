@@ -6,6 +6,7 @@ import {
   Bug, Database, ChevronDown,
 } from "lucide-react";
 import { api, apiOk } from "../api.js";
+import { foldTr } from "../utils/chatHelpers.js";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 
 const ENGINES = [
@@ -449,10 +450,10 @@ export default function AgentBrowserDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, obstructed, activeTabId, activeTab, sendAction, schedule]);
 
-  const qLow = urlInput.trim().toLowerCase();
+  const qLow = foldTr(urlInput.trim());
   const suggestions = urlFocused
     ? [...bookmarks.map((b) => ({ ...b, bm: true })), ...historyList.filter((h) => !bookmarks.some((b) => b.url === h.url))]
-        .filter((s) => !qLow || s.url.toLowerCase().includes(qLow) || (s.title || "").toLowerCase().includes(qLow))
+        .filter((s) => !qLow || foldTr(s.url).includes(qLow) || foldTr(s.title).includes(qLow))
         .slice(0, 6)
     : [];
   const activeEng = ENGINES.find((e) => e.id === engine) || ENGINES[0];

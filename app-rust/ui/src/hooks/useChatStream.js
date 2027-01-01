@@ -20,13 +20,19 @@ export function useChatStream({
   const pendingSteerRef = useRef(null);
   const streamGenRef = useRef(0);
 
+  // Kutudan gelmeyen mesaj (kuyruk, yeniden üretme, düzenleme) kendi ekleriyle gider: kullanıcının kutuda hazırladığı yazı
+  // ve ekler ne gönderilir ne silinir. `attachments: { docs, image }` mesajın ekleri, `fromComposer` kutudan geldiğidir.
   const sendMessage = async (overrideText, baseMessages, reattachOpts = null) => {
     const isSteer = Boolean(reattachOpts?.steer);
-    const isReattach = Boolean(reattachOpts && !isSteer);
+    const fromComposer = overrideText === undefined || Boolean(reattachOpts?.fromComposer);
+    const own = reattachOpts?.attachments || (fromComposer ? null : {});
+    const isReattach = Boolean(reattachOpts && !isSteer && !reattachOpts.attachments && !reattachOpts.fromComposer);
+    const docsSnap = own ? own.docs || [] : isReattach ? [] : attachedDocs;
+    const img = own ? own.image || "" : isReattach ? "" : attachUrl;
     const text = isReattach
       ? String(reattachOpts.userText || "")
       : (overrideText !== undefined ? overrideText : input).trim();
-    if (!isReattach && !text && !attachUrl && attachedDocs.length === 0) return;
+    if (!isReattach && !text && !img && docsSnap.length === 0) return;
 
     if (!isReattach && text.startsWith("/")) {
       const cmd = text.split(/\s+/)[0].slice(1).toLowerCase();
@@ -42,7 +48,10 @@ export function useChatStream({
     if (!isReattach && !isSteer && (streaming || streamingRef?.current)) return;
 
     if (!isReattach && !isSteer && (compactingRef?.current || modelLoadingRef?.current) && enqueuePromptRef?.current) {
-      await enqueuePromptRef.current(text);
+      // Düzenlenen mesaj sunucudan silindi; ekranda eski hâli kalmasın.
+      if (Array.isArray(baseMessages)) setMessages(baseMessages);
+      if (own) await enqueuePromptRef.current(text, own);
+      else await enqueuePromptRef.current(text);
       return;
     }
 
@@ -93,7 +102,6 @@ export function useChatStream({
         prompt = `${cmds[cmd]}${rest ? "\n\n" + rest : ""}`;
       }
     }
-    const docsSnap = isReattach ? [] : attachedDocs;
     if (docsSnap.length > 0) {
       const prefix = docsSnap
         .map((d) => `[Ekli Belge: ${d.filename}]\n${d.text}`)
@@ -104,7 +112,6 @@ export function useChatStream({
     const startingList = Array.isArray(baseMessages) ? baseMessages : messages;
     const assistantTurnIndex = startingList.filter((m) => m.role === "assistant").length;
 
-    const img = isReattach ? "" : attachUrl;
     const startTs = isReattach ? Number(reattachOpts.startTs || Date.now()) : Date.now();
     const startStrataLastId = turnRef.current?.lastStrataId ?? null;
     let turnMeta = { startTs };
@@ -119,7 +126,8 @@ export function useChatStream({
           ? `${text || "Ekli dosyaları incele."}\n\n${docsSnap.map((d) => `📎 ${d.filename} (${d.chars} krk)`).join(" · ")}`
           : text || "[Görsel]";
       const appendedMsgs = [
-        { role: "user", content: displayUser, image: img },
+        // `sent`: ekranda görünen etiket değil, gerçekten gönderilen parçalar.
+        { role: "user", content: displayUser, image: img, sent: { text, docs: docsSnap, image: img } },
         { role: "assistant", blocks: [], live: true, meta: { startTs } },
       ];
       if (Array.isArray(baseMessages)) {
@@ -127,12 +135,14 @@ export function useChatStream({
       } else {
         setMessages((prev) => [...prev, ...appendedMsgs]);
       }
-      setInput("");
-      setAttachUrl("");
-      setAttachedDocs([]);
-      setAtOpen(false);
-      setSlashOpen(false);
-      if (inputRef.current) inputRef.current.style.height = "auto";
+      if (!own) {
+        setInput("");
+        setAttachUrl("");
+        setAttachedDocs([]);
+        setAtOpen(false);
+        setSlashOpen(false);
+        if (inputRef.current) inputRef.current.style.height = "auto";
+      }
     }
 
     resetTurnMetrics();
@@ -141,7 +151,28 @@ export function useChatStream({
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     let reattachNoStream = false;
+    let accepted = isReattach;
     let applyEventBatch = null;
+
+    /** Kuyruktan alınmış ama gönderilemeyecek mesajı sahibinin kuyruğuna geri koyar. */
+    const requeue = (content) =>
+      api(`/api/queue/${encodeURIComponent(sid)}`, { method: "POST", body: JSON.stringify({ content }) })
+        .then((r) => {
+          if (r?.id && activeSessionRef.current === sid) setQueuedItems((prev) => [...prev, { id: r.id, content }]);
+        })
+        .catch((e) => toast(`Mesaj kuyruğa geri konamadı: ${e.message}`, "err"));
+
+    /** Sunucunun almadığı mesajı kaybetmez: kutu boşsa kutuya, değilse kuyruğa döner. */
+    const giveBack = () => {
+      const boxIsFree = fromComposer || Array.isArray(baseMessages);
+      if (!boxIsFree || activeSessionRef.current !== sid) {
+        requeue(prompt);
+        return;
+      }
+      setInput((draft) => (draft.trim() ? `${text}\n${draft}` : text));
+      setAttachedDocs((now) => [...docsSnap, ...now.filter((d) => !docsSnap.includes(d))]);
+      if (img) setAttachUrl((now) => now || img);
+    };
 
     const finishTurn = async () => {
       applyEventBatch?.dispose?.();
@@ -244,7 +275,7 @@ export function useChatStream({
           const dispatchSteer = () => {
             if (activeSessionRef.current === sid && streamGenRef.current === myGen) {
               if (streamingRef) streamingRef.current = false;
-              sendMessageRef?.current?.(nextSteer.content, undefined, { steer: true });
+              sendMessageRef?.current?.(nextSteer.content, undefined, { steer: true, fromComposer: nextSteer.fromComposer });
             } else {
               if (streamingRef) streamingRef.current = false;
               setStreaming(false);
@@ -260,17 +291,23 @@ export function useChatStream({
         if (streamingRef) streamingRef.current = false;
         setStreaming(false);
         abortRef.current = null;
-        if (!reattachNoStream && turnMeta.status !== "İptal") {
+        // Hatalı turda kuyruk bekler; yoksa model kapalıyken bütün mesajlar tek tek harcanırdı.
+        if (!reattachNoStream && turnMeta.status !== "İptal" && turnMeta.status !== "Hata") {
           api(`/api/queue/${encodeURIComponent(sid)}/pop`, { method: "POST" })
             .then((qRes) => {
-              if (activeSessionRef.current !== sid || streamGenRef.current !== myGen) return;
               const nextContent = qRes?.item?.content;
+              if (activeSessionRef.current !== sid || streamGenRef.current !== myGen) {
+                if (nextContent) requeue(nextContent);
+                return;
+              }
               if (nextContent) {
                 setQueuedItems((prev) => prev.filter((it) => it.id !== qRes.item.id));
                 toast("Kuyruktaki sonraki mesaj otomatik gönderiliyor…");
                 setTimeout(() => {
-                  if (activeSessionRef.current === sid) {
+                  if (activeSessionRef.current === sid && !streamingRef?.current) {
                     sendMessageRef?.current?.(nextContent);
+                  } else {
+                    requeue(nextContent);
                   }
                 }, 250);
               } else {
@@ -313,6 +350,7 @@ export function useChatStream({
         const err = await resp.json().catch(() => ({}));
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
+      accepted = true;
       if (!resp.body) {
         throw new Error("Akış gövdesi alınamadı");
       }
@@ -326,7 +364,11 @@ export function useChatStream({
     } catch (e) {
       if (e.name === "AbortError") {
         turnMeta.status = "İptal";
-      } else if (activeSessionRef.current === sid && streamGenRef.current === myGen) {
+      } else {
+        turnMeta.status = "Hata";
+        if (!accepted) giveBack();
+      }
+      if (turnMeta.status === "Hata" && activeSessionRef.current === sid && streamGenRef.current === myGen) {
         setMessages((prev) => {
           if (!prev.length) return prev;
           const copy = [...prev];
@@ -364,6 +406,7 @@ export function useChatStream({
     const clean = String(text ?? "").trim();
     if (!clean) return;
     const sid = activeSessionRef.current || sessionId;
+    const fromComposer = queuedItemId === null || queuedItemId === undefined;
     if (queuedItemId !== null && queuedItemId !== undefined) {
       setQueuedItems((prev) => prev.filter((it) => it.id !== queuedItemId));
       if (sid) {
@@ -376,17 +419,17 @@ export function useChatStream({
       if (inputRef.current) inputRef.current.style.height = "auto";
     }
     if (!streaming && !streamingRef?.current) {
-      sendMessageRef?.current?.(clean);
+      sendMessageRef?.current?.(clean, undefined, fromComposer ? { fromComposer } : null);
       return;
     }
     if (!abortRef.current) {
       if (streamingRef) streamingRef.current = false;
-      sendMessageRef?.current?.(clean, undefined, { steer: true });
+      sendMessageRef?.current?.(clean, undefined, { steer: true, fromComposer });
       return;
     }
     if (sid) {
       const alreadyPending = pendingSteerRef.current && pendingSteerRef.current.sid === sid;
-      pendingSteerRef.current = { sid, content: clean };
+      pendingSteerRef.current = { sid, content: clean, fromComposer };
       if (alreadyPending) return;
     }
     await stopStream({ keepStreamingVisual: true });

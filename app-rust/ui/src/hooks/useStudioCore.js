@@ -163,6 +163,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     try {
       const r = await api("/api/models/configure", {
         method: "POST",
+        timeoutMs: 0,
         body: JSON.stringify({
           ...modelForm,
           activate,
@@ -244,13 +245,19 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     }
   };
 
+  // Diskten son okunan hâl. Kutudaki metin bundan farklıysa kaydedilmemiştir; yalnız "Yenile" düğmesi üstüne yazar.
+  const savedConfigRef = useRef({ yaml: "", kurallar: "", ayar: "{}" });
   const loadConfig = async (announce = false) => {
     setBusy("config", true);
     try {
       const d = await api("/api/config");
-      setYamlRaw(d.yaml_raw || "");
-      setKurallar(d.kurallar || "");
-      setTarayiciAyar(d.tarayici_ayar || "{}");
+      const before = savedConfigRef.current;
+      const now = { yaml: d.yaml_raw || "", kurallar: d.kurallar || "", ayar: d.tarayici_ayar || "{}" };
+      savedConfigRef.current = now;
+      const refresh = (key) => (text) => (announce || text === before[key] ? now[key] : text);
+      setYamlRaw(refresh("yaml"));
+      setKurallar(refresh("kurallar"));
+      setTarayiciAyar(refresh("ayar"));
       if (announce) toast("Yapılandırma dosyaları yenilendi.");
     } catch (e) {
       toast(e.message, "err");
@@ -264,6 +271,9 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     try {
       await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
       toast(`${label} kaydedildi.`);
+      for (const [key, sent] of [["yaml", payload.yaml_raw], ["kurallar", payload.kurallar], ["ayar", payload.tarayici_ayar]]) {
+        if (sent !== undefined) savedConfigRef.current[key] = sent;
+      }
       await loadConfig();
       onRefreshStatus?.();
     } catch (e) {

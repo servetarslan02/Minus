@@ -2,6 +2,23 @@ import { useEffect } from "react";
 import { api } from "../api.js";
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+// Sunucunun olduğu gibi aldığı görseller; ötekiler JPEG'e çevrilip küçültülür.
+const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_DIRECT_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_SIDE = 3072;
+
+async function toSendableImage(file) {
+  if (DIRECT_IMAGE_TYPES.has(file.type) && file.size <= MAX_DIRECT_IMAGE_BYTES) return file;
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(bitmap.width * scale)), Math.max(1, Math.round(bitmap.height * scale)));
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close?.();
+  return canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
+}
 const MAX_DOC_BYTES = 24 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 
@@ -13,11 +30,11 @@ const RICH_DROP_EXTS = new Set([
 
 export function useAttachments({
   sessionId, activeSessionRef, setSessionId, setSessionCtxById, loadSessions, setQueuedItems,
-  setAttachUrl, attachedDocs, setAttachedDocs,
+  attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
   atOpen, atQuery, setAtFiles, setAtOpen, setAtIdx, setAtQuery,
   setInput, inputRef, compactingRef, modelLoadingRef, onEnqueuedDuringBusy, toast,
 }) {
-  const attachImageFile = (file) => {
+  const attachImageFile = async (file) => {
     if (!file || !file.type?.startsWith("image/")) return;
     if (file.type === "image/svg+xml" || /\.svg$/i.test(file.name || "")) {
       toast("SVG görselleri güvenlik nedeniyle doğrudan eklenemez.", "err");
@@ -27,10 +44,17 @@ export function useAttachments({
       toast("Görsel boyutu 20 MB sınırını aşıyor.", "err");
       return;
     }
+    let image;
+    try {
+      image = await toSendableImage(file);
+    } catch {
+      toast("Bu görsel biçimi açılamadı; PNG, JPEG, WebP ya da GIF olarak ekle.", "err");
+      return;
+    }
     const r = new FileReader();
     r.onload = () => setAttachUrl(String(r.result || ""));
     r.onerror = () => toast("Görsel dosyası okunamadı.", "err");
-    r.readAsDataURL(file);
+    r.readAsDataURL(image);
   };
 
   const attachAnyFile = (file) => {
@@ -211,9 +235,24 @@ export function useAttachments({
     setTimeout(() => inputRef.current?.focus(), 20);
   };
 
-  const enqueuePrompt = async (txt) => {
+  const returnToComposer = (text, docs) => {
+    setInput(text);
+    if (docs.length > 0) setAttachedDocs(docs);
+  };
+
+  /** Kuyruk yalnız metin taşır; görsel sessizce düşmesin ya da başka mesaja yapışmasın. */
+  const refuseImage = (giveBack, own) => {
+    giveBack();
+    if (own) setAttachUrl(own.image);
+    toast("Görselli mesaj kuyruğa alınamıyor; yanıt bitince gönder.", "err");
+  };
+
+  // `own` verilirse mesaj kutudan gelmemiştir (düzenleme, yeniden üretme); kutudaki yazı ve ekler yerinde kalır.
+  const enqueuePrompt = async (txt, own = null) => {
     const rawClean = (txt || "").trim();
-    const docsSnap = Array.isArray(attachedDocs) ? attachedDocs : [];
+    const docsSnap = own ? own.docs || [] : Array.isArray(attachedDocs) ? attachedDocs : [];
+    const giveBack = () => returnToComposer(rawClean, docsSnap);
+    if (own ? own.image : attachUrl) return refuseImage(giveBack, own);
     if (!rawClean && docsSnap.length === 0) return;
     let clean = rawClean;
     if (docsSnap.length > 0) {
@@ -223,10 +262,12 @@ export function useAttachments({
       clean = `${prefix}\n\n${rawClean || "Bu dosyaları incele ve özetle."}`;
     }
     // Çift tıklama / hızlı Enter tekrarında çift kuyruk kaydını önlemek için girdiyi anında temizle
-    setInput("");
-    if (docsSnap.length > 0) setAttachedDocs([]);
-    if (inputRef?.current) {
-      inputRef.current.style.height = "auto";
+    if (!own) {
+      setInput("");
+      if (docsSnap.length > 0) setAttachedDocs([]);
+      if (inputRef?.current) {
+        inputRef.current.style.height = "auto";
+      }
     }
     let sid = activeSessionRef?.current || sessionId;
     const initialSid = sid;
@@ -247,8 +288,7 @@ export function useAttachments({
         setSessionCtxById?.((prev) => ({ ...prev, [sid]: 0 }));
         loadSessions?.();
       } catch (e) {
-        setInput(rawClean);
-        if (docsSnap.length > 0) setAttachedDocs(docsSnap);
+        giveBack();
         toast(`Oturum açılamadı: ${e.message}`, "err");
         return;
       }
@@ -262,8 +302,7 @@ export function useAttachments({
         return;
       }
       if (res?.ok === false) {
-        setInput(rawClean);
-        if (docsSnap.length > 0) setAttachedDocs(docsSnap);
+        giveBack();
         toast(res.error || "Mesaj kuyruğa eklenemedi.", "err");
         return;
       }
@@ -288,8 +327,7 @@ export function useAttachments({
         toast("Mesaj kuyruğa eklendi — buradan yönlendirebilir veya yanıt bitince otomatik gönderebilirsin.");
       }
     } catch (e) {
-      setInput(rawClean);
-      if (docsSnap.length > 0) setAttachedDocs(docsSnap);
+      giveBack();
       toast(e.message, "err");
     }
   };

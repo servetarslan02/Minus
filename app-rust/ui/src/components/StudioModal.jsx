@@ -49,7 +49,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     logs, logName, logQ, setLogQ, logContent,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
     loadMemory, addMemory, delMemory, archiveMemory, bulkDeleteMems, backupMemory, pruneMemory,
-    loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
+    savedNote, newNote, loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, runPs, runQuickAction,
   } = kn;
   const loadedTabsRef = useRef(new Set());
@@ -77,7 +77,11 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
 
   // GPU/CPU dostu tembel sekme yükleme: yalnızca açılan aktif sekmenin verisini çeker (9 eşzamanlı API fırtınası yok)
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      // Kapanınca yazılanlar durur, listeler bir sonraki açılışta tazelenir.
+      loadedTabsRef.current.clear();
+      return;
+    }
     if (loadedTabsRef.current.has(tab)) return;
     loadedTabsRef.current.add(tab);
     loadTab(tab);
@@ -445,6 +449,8 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       setNoteContent={setNoteContent}
                       openNote={openNote}
                       saveNote={saveNote}
+                      savedNote={savedNote}
+                      newNote={newNote}
                       deleteNote={deleteNote}
                       todosData={todosData}
                       newTodoText={newTodoText}

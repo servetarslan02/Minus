@@ -23,6 +23,7 @@ import {
 import { Highlight } from "prism-react-renderer";
 import { api } from "../api.js";
 import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
+import { foldTr } from "../utils/chatHelpers.js";
 import { clampReviewPanelWidth } from "../utils/floatingDockLayout.js";
 
 const REVIEW_WIDTH_KEY = "minus_review_width_v1";
@@ -274,7 +275,7 @@ const InlineDiffBody = React.memo(function InlineDiffBody({
   const language = useMemo(() => detectPrismLang(file?.path || file?.name || ""), [file]);
 
   const { rows, missingSnapshot } = useMemo(() => {
-    if (file?.createdInSession && diffData && typeof diffData.after === "string") {
+    if (file?.createdInSession && diffData && !diffData.has_snapshot && typeof diffData.after === "string") {
       const lines = diffData.after.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
       return {
         rows: lines.map((text, i) => ({ type: "add", oldLine: null, newLine: i + 1, text })),
@@ -617,12 +618,12 @@ export default function ReviewPanel({
     } else if (filterMode === "reverted") {
       list = allSessionFiles.filter((f) => revertedPaths.has(f.path));
     }
-    const q = searchQuery.trim().toLowerCase();
+    const q = foldTr(searchQuery.trim());
     if (q) {
       list = list.filter(
         (f) =>
-          String(f.name || "").toLowerCase().includes(q) ||
-          String(f.path || "").toLowerCase().includes(q)
+          foldTr(f.name).includes(q) ||
+          foldTr(f.path).includes(q)
       );
     }
     return list;

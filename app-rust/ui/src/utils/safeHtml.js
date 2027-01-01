@@ -19,7 +19,8 @@ export function markdownUrlTransform(url, key) {
   // Decode control chars / whitespace obfuscation check
   const compact = s.replace(/[\p{Cc}\s]+/gu, "").toLowerCase();
   if (/^(javascript|vbscript|file):/.test(compact)) return "";
-  if (/^[a-zA-Z]:(?:[\\/]|%5c|%2f)/.test(s)) return "";
+  // Yerel resim ve medya yolu (`C:\…\a.png`) bağlantı olarak açılmaz; yalnız kart bileşeni sunucunun denetimli ucundan okur.
+  if (/^[a-zA-Z]:(?:[\\/]|%5c|%2f)/i.test(s)) return key === "src" ? s : "";
 
   if (key === "src" || key === "href") {
     if (/^https?:/i.test(compact)) return s;

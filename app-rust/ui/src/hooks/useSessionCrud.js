@@ -40,6 +40,7 @@ export function useSessionCrud({
     setAttachUrl("");
     setAttachedDocs([]);
     setQueuedItems([]);
+    setLatestCheckpoint(null);
     setAtOpen(false);
     setTokenMeta("");
     atBottomRef.current = true;
@@ -58,18 +59,25 @@ export function useSessionCrud({
       setStreaming(false);
     }
     resetTurnMetrics();
+    // Açık sohbet yenileniyorsa (arka plan işi bitti, özetleme) ekran boşalmaz, kutuda hazırlanan yazı ve ekler durur.
+    const refreshing = activeSessionRef.current === id && messages.length > 0;
     activeSessionRef.current = id;
     setSessionId(id);
-    setMessages([]);
+    if (!refreshing) {
+      setMessages([]);
+      setLatestCheckpoint(null);
+    }
     try {
       localStorage.setItem("minus-last-session", id);
     } catch {}
-    setEditingIdx(null);
-    setEditDraft("");
-    setAttachUrl("");
-    setAttachedDocs([]);
-    setAtOpen(false);
-    setTokenMeta("");
+    if (!refreshing) {
+      setEditingIdx(null);
+      setEditDraft("");
+      setAttachUrl("");
+      setAttachedDocs([]);
+      setAtOpen(false);
+      setTokenMeta("");
+    }
     api(`/api/queue/${encodeURIComponent(id)}`, ctrl ? { signal: ctrl.signal } : {})
       .then((q) => {
         if (openSeqRef.current === seq && activeSessionRef.current === id) {
@@ -249,7 +257,7 @@ export function useSessionCrud({
         ...prev,
         [id]: lastCtx > 0 || parsed.length === 0 ? lastCtx : (prev[id] || 0),
       }));
-      atBottomRef.current = true;
+      if (!refreshing) atBottomRef.current = true;
 
       if (d.active_stream) {
         const uText = String(d.stream_user_text || "").trim();
@@ -357,10 +365,6 @@ export function useSessionCrud({
     } catch (e) {
       if (e?.name === "AbortError") return;
       toast(e.message, "err");
-    } finally {
-      if (sessionAbortRef.current === ctrl) {
-        sessionAbortRef.current = null;
-      }
     }
   };
 
@@ -389,10 +393,6 @@ export function useSessionCrud({
     } catch (e) {
       if (e?.name === "AbortError") return;
       toast(e.message, "err");
-    } finally {
-      if (sessionAbortRef.current === ctrl) {
-        sessionAbortRef.current = null;
-      }
     }
   };
 

@@ -6746,3 +6746,6 @@ async fn live_http_checkpoint_resume_lifecycle() {
 
     server.abort();
 }
+
+#[path = "yukleme_testleri.rs"]
+mod yukleme_testleri;

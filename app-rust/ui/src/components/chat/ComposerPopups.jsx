@@ -209,7 +209,7 @@ export default function ComposerPopups({ ctx }) {
                             type="button"
                             onClick={() => {
                               cancelQueuedPrompt(it.id);
-                              setInput(it.content);
+                              setInput((draft) => (draft.trim() ? `${draft.trimEnd()}\n${it.content}` : it.content));
                               setTimeout(() => inputRef.current?.focus(), 20);
                             }}
                             className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 p-1 rounded-lg hover:bg-[var(--bg-hover)] transition"
