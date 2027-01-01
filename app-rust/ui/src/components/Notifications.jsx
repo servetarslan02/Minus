@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
 import Modal from "./Modal.jsx";
+import { PanelButton } from "./SidePanel.jsx";
 import { Button } from "./ui.jsx";
 import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
 import { resolveConfirmEnterTarget } from "../utils/confirmDialogKey.js";
@@ -62,75 +63,26 @@ export function ConfirmDialog({ dialog, onResolve }) {
   );
 }
 
-const ERR_META = {
-  Icon: XCircle,
-  dot: "var(--danger)",
-  iconBg: "var(--danger-soft)",
-  iconColor: "var(--danger-text)",
-};
-
-const TOAST_META = {
-  ok: {
-    Icon: CheckCircle2,
-    dot: "var(--success)",
-    iconBg: "var(--success-soft)",
-    iconColor: "var(--success-text)",
-  },
-  err: ERR_META,
-  error: ERR_META,
-  warn: {
-    Icon: AlertTriangle,
-    dot: "var(--warning)",
-    iconBg: "var(--warning-soft)",
-    iconColor: "var(--warning-text)",
-  },
-  info: {
-    Icon: Info,
-    dot: "var(--accent)",
-    iconBg: "var(--accent-soft)",
-    iconColor: "var(--accent-text)",
-  },
+const ERR = { Icon: XCircle, tone: "danger" };
+const TOAST = {
+  ok: { Icon: CheckCircle2, tone: "success" },
+  err: ERR,
+  error: ERR,
+  warn: { Icon: AlertTriangle, tone: "warning" },
+  info: { Icon: Info, tone: "info" },
 };
 
 export function ToastStack({ toasts, onDismiss }) {
   return (
-    <div data-over-modal className="fixed bottom-5 right-5 z-[110] flex flex-col items-end gap-1.5 pointer-events-none max-w-[calc(100vw-2rem)]">
+    <div data-over-modal role="status" aria-live="polite" className="toasts">
       <AnimatePresence initial={false}>
         {toasts.map((t) => {
-          const meta = TOAST_META[t.kind] || TOAST_META.ok;
-          const Icon = meta.Icon;
+          const { Icon, tone } = TOAST[t.kind] || TOAST.ok;
           return (
-            <motion.div
-              key={t.id}
-              layout
-              initial={{ opacity: 0, y: 12, scale: 0.94 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.94 }}
-              transition={SPRING_SNAPPY}
-              className="group pointer-events-auto flex items-center gap-2 max-w-[340px] rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/88 backdrop-blur-xl pl-2 pr-2.5 py-1.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.08)]"
-            >
-              <span
-                className="w-5 h-5 rounded-full flex items-center justify-center shrink-0"
-                style={{
-                  background: meta.iconBg,
-                  color: meta.iconColor,
-                }}
-              >
-                <Icon className="w-3 h-3" />
-              </span>
-              <span className="text-[12px] font-medium leading-snug text-[var(--text-primary)] truncate">
-                {t.msg}
-              </span>
-              {onDismiss && (
-                <button
-                  type="button"
-                  onClick={() => onDismiss(t.id)}
-                  aria-label="Kapat"
-                  className="p-0.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition shrink-0 cursor-pointer opacity-70 hover:opacity-100"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
+            <motion.div key={t.id} layout initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: 16 }} transition={SPRING_SNAPPY} className="toast" data-tone={tone}>
+              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="toast-text" title={t.msg}>{t.msg}</span>
+              {onDismiss && <PanelButton icon={X} label="Kapat" iconClassName="!w-3.5 !h-3.5" onClick={() => onDismiss(t.id)} />}
             </motion.div>
           );
         })}

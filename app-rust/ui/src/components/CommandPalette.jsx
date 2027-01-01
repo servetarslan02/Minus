@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, BookOpen, Cpu, MessageSquare, Moon, Search, SquarePen, Sun } from "lucide-react";
 import { api } from "../api.js";
 import { foldTr } from "../utils/chatHelpers.js";
+import { modelTitle } from "../utils/pickModels.js";
 import Modal from "./Modal.jsx";
 import { MODULE, SECTION, SECTIONS, findSettings } from "./settings/sections.js";
 
@@ -67,7 +68,7 @@ export default function CommandPalette({
         },
       ].filter(matches),
       sessions.map((s) => ({ group: "Sohbetler", id: `sess-${s.id}`, label: s.title || "Yeni sohbet", meta: String(s.created_at || "").slice(0, 10), icon: MessageSquare, run: () => onOpenSession?.(s.id) })).filter(matches),
-      models.filter((m) => m.kind !== "embedding").map((m) => ({ group: "Modeller", id: `model-${m.id}-${m.path}`, label: m.name || m.id, meta: [m.quant, m.size_gb && `${m.size_gb} GB`].filter(Boolean).join(", "), icon: Cpu, run: () => onActivateModel?.(m) })).filter(matches),
+      models.filter((m) => m.kind !== "embedding").map((m) => ({ group: "Modeller", id: `model-${m.id}-${m.path}`, label: modelTitle(m), meta: [m.quant, m.size_gb && `${m.size_gb} GB`].filter(Boolean).join(", "), icon: Cpu, run: () => onActivateModel?.(m) })).filter(matches),
       (words.length ? findSettings(query, 8) : SECTIONS.map((p) => ({ section: p.id, module: "", id: "", label: p.label }))).map((x) => {
         const look = x.module ? MODULE[x.module] : SECTION[x.section];
         return { group: "Ayarlar", id: `set-${x.section}-${x.module}-${x.id}`, label: x.label, meta: x.module ? x.where : "", icon: look.icon, run: () => onOpenStudio?.(x.module || x.section) };

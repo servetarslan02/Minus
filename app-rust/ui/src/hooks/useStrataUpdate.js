@@ -16,16 +16,18 @@ function readLater() {
 }
 
 /**
- * Strata güncellemesinin tek durumu; kart ve Ayarlar'daki düğme bunu gösterir.
+ * Strata güncellemesinin tek durumu; sohbetteki kart, üst çubuk ve Ayarlar'daki motor penceresi bunu gösterir.
  * İş sunucuda yürür: sayfa yenilense de süren işe yeniden bağlanılır.
  */
-export function useStrataUpdate({ toast, onChanged }) {
+export function useStrataUpdate({ toast, onChanged, streaming = false }) {
   const [info, setInfo] = useState(null);
   const [job, setJob] = useState(null);
   const [later, setLater] = useState(readLater);
-  const [opened, setOpened] = useState(false);
+  const [hidden, setHidden] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [checking, setChecking] = useState(false);
   const checkedAt = useRef(0);
+  const active = Boolean(job?.active);
 
   const check = useCallback(async (asked = false) => {
     checkedAt.current = Date.now();
@@ -42,30 +44,49 @@ export function useStrataUpdate({ toast, onChanged }) {
     }
   }, [toast]);
 
-  const update = useCallback(async () => {
+  const start = useCallback(async () => {
+    setHidden(false);
     try {
       const res = await api("/api/strata/update", { method: "POST", body: JSON.stringify({ action: "update" }) });
       // Reddedilse bile süren bir iş varsa onun gidişatı gösterilir.
       if (res?.ok || res?.progress?.active) setJob(res.progress);
-      else setJob({ active: false, ok: false, message: res?.error || "İşlem başlatılamadı." });
+      else setJob({ active: false, ok: false, refused: true, message: res?.error || "Güncelleme başlatılamadı." });
     } catch (e) {
-      setJob({ active: false, ok: false, message: e?.message || "İşlem başlatılamadı." });
+      setJob({ active: false, ok: false, refused: true, message: e?.message || "Güncelleme başlatılamadı." });
     }
   }, []);
 
+  // Süren yanıt yarıda kesilmez: güncelleme yanıt bitince kendiliğinden başlar.
+  const update = useCallback(() => {
+    if (!streaming) return start();
+    setJob(null);
+    setHidden(false);
+    setWaiting(true);
+  }, [streaming, start]);
+  useEffect(() => {
+    if (!waiting || streaming) return;
+    setWaiting(false);
+    start();
+  }, [waiting, streaming, start]);
+
   const cancel = useCallback(() => {
+    setWaiting(false);
+    if (!active) return;
     api("/api/strata/update", { method: "POST", body: JSON.stringify({ action: "cancel" }) }).catch(() => {});
-  }, []);
+  }, [active]);
 
   const dismiss = useCallback(() => {
-    setJob(null);
-    setOpened(false);
+    setHidden(true);
+    if (active) return;
+    setWaiting(false);
+    // Biten iş kapatınca silinir; süren, duran ya da başarısız olan motor penceresinde durur.
+    setJob((j) => (j && !j.active && (j.ok || j.refused) ? null : j));
     const key = offerKey(info);
     setLater(key);
     try {
       localStorage.setItem(LATER_KEY, key);
     } catch {}
-  }, [info]);
+  }, [info, active]);
 
   const firstCheck = useEffectEvent(async () => {
     const running = await api("/api/strata/update/progress").catch(() => null);
@@ -80,13 +101,16 @@ export function useStrataUpdate({ toast, onChanged }) {
   const finished = useEffectEvent((last) => {
     onChanged?.();
     check();
-    if (!last.ok) return;
-    setJob(null);
-    setOpened(false);
+    // Kart gizliyken sonuç bildirimle söylenir; açıkken kartta yazar.
+    if (!hidden) return;
+    if (!last.ok) {
+      toast(last.message, last.cancelled ? "info" : "err");
+      return;
+    }
+    if (last.model_restarted !== false) setJob(null);
     const model = last.model_restarted === true ? " Model yeniden açıldı." : last.model_restarted === false ? " Model yeniden açılamadı; Ayarlar'dan başlat." : "";
     toast(`${last.message}${model}`, last.model_restarted === false ? "err" : undefined);
   });
-  const active = Boolean(job?.active);
   useEffect(() => {
     if (!active) return;
     let stopped = false;
@@ -114,14 +138,14 @@ export function useStrataUpdate({ toast, onChanged }) {
     checking,
     check,
     hasUpdate,
-    /** Kart sohbette kendiliğinden, Ayarlar'da yalnızca düğmeye basılınca görünür. */
-    opened: opened && (hasUpdate || Boolean(job)),
-    wanted: Boolean(job) || (hasUpdate && offerKey(info) !== later),
-    open: useCallback(() => setOpened(true), []),
+    waiting,
+    /** Sohbetteki kart: gizlenen iş ve "Sonra" denen sürüm kendiliğinden geri gelmez. */
+    wanted: waiting || (Boolean(job) ? !hidden : hasUpdate && offerKey(info) !== later),
     checkIfStale: useCallback(() => {
       if (Date.now() - checkedAt.current > STALE_MS) check();
     }, [check]),
     update,
+    show: useCallback(() => setHidden(false), []),
     cancel,
     dismiss,
   };

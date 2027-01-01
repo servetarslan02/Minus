@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { effortOf } from "../utils/effort.js";
 
 export function useChatCommands({
   sessionId, activeSessionRef, compacting, setCompacting,
@@ -10,11 +11,11 @@ export function useChatCommands({
   const runCompactSession = async () => {
     if (compacting) return;
     if (streaming) {
-      toast("Model yanıt üretirken bağlam sıkıştırılamaz.", "err");
+      toast("Model yanıt yazarken sohbet özetlenemez.", "err");
       return;
     }
     if (!sessionId || !messages || messages.length < 2) {
-      toast("Sıkıştırılacak yeterli sohbet geçmişi yok.", "info");
+      toast("Özetlenecek kadar mesaj yok.", "info");
       return;
     }
     setCompacting(true);
@@ -44,7 +45,7 @@ export function useChatCommands({
       }
       return res;
     } catch (e) {
-      toast(`Sıkıştırma hatası: ${e.message}`, "err");
+      toast(`Sohbet özetlenemedi: ${e.message}`, "err");
       return { ok: false, compacted: false, error: e.message };
     } finally {
       setCompacting(false);
@@ -65,7 +66,7 @@ export function useChatCommands({
     if (k === "v4") { openStudio("v4hub"); return true; }
     if (k === "export") {
       if (messages.length > 0) exportChatMarkdown();
-      else toast("Dışa aktarılacak mesaj yok.", "info");
+      else toast("Kaydedilecek mesaj yok.", "info");
       return true;
     }
     if (k === "theme") {
@@ -76,14 +77,14 @@ export function useChatCommands({
       const order = ["off", "low", "medium", "high", "xhigh", "max"];
       const arg = rest.trim().toLowerCase();
       if (arg && !order.includes(arg)) {
-        toast(`Geçersiz efor seviyesi: "${arg}". Geçerli değerler: ${order.join(", ")}`, "err");
+        toast(`"${arg}" diye bir düşünme düzeyi yok. Yazabileceklerin: ${order.join(", ")}`, "err");
         return true;
       }
       // Sunucunun en üst düzeyi xhigh'dır; "max" onu seçer. Sıradaki düzeye geçerken iki kez sayılmaz.
       const levels = order.filter((level) => level !== "max");
       const next = arg === "max" ? "xhigh" : arg || levels[(levels.indexOf(effort) + 1) % levels.length];
       setEffort(next);
-      toast(`Düşünme eforu: ${next}`, "ok");
+      toast(`Düşünme düzeyi: ${effortOf(next).label}`, "ok");
       return true;
     }
     return false;

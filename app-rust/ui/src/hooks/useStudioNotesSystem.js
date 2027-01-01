@@ -28,7 +28,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     try {
       const d = await api("/api/notes");
       setNotes(d.notes || []);
-      if (announce) toast(`${(d.notes || []).length} not tarandı.`);
+      if (announce) toast(`${(d.notes || []).length} not bulundu.`);
     } catch (e) {
       toast(e.message, "err");
     } finally {
@@ -147,7 +147,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     try {
       const d = await api("/api/logs");
       setLogs(d.logs || []);
-      if (announce) toast(`${(d.logs || []).length} log dosyası tarandı.`);
+      if (announce) toast(`${(d.logs || []).length} kayıt dosyası bulundu.`);
     } catch (e) {
       toast(e.message, "err");
     } finally {
@@ -203,7 +203,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
           body: JSON.stringify({}),
         });
         setPsOut(JSON.stringify(r, null, 2));
-        toast("Log rotasyonu çalıştırıldı.");
+        toast("Büyüyen kayıtlar arşive ayrıldı.");
         loadLogs();
       } else if (kind === "clean-images") {
         const r = await api("/api/sessions/clean-images", {

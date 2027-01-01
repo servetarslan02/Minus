@@ -10,8 +10,10 @@ import { SIDEBAR_PX } from "../../utils/floatingDockLayout.js";
 import { activityMs, groupSessions, shortAge } from "../../utils/sessionGroups.js";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
-/** Açılışta gösterilen, çalışmayan görüşme sayısı. */
+/** Açılışta gösterilen, çalışmayan görüşme sayısı; düğme her basışta bu kadarını ekler. */
 const FIRST = 14;
+const STEP = 50;
+const STARS = 5;
 const EMPTY = { archived: "Arşivlenmiş görüşme yok", starred: "Henüz yıldızlı görüşme yok", all: "Henüz görüşme yok" };
 const fullTime = (s) => new Date(activityMs(s)).toLocaleString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -47,7 +49,7 @@ export default function ChatSidebar({ ctx }) {
   const cancelRef = useRef(null);
   const [delPop, setDelPop] = useState(null);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [showAll, setShowAll] = useState(false);
+  const [count, setCount] = useState(FIRST);
   const searching = searchOpen || Boolean(sbSearch);
   const closeSearch = () => {
     setSbSearch("");
@@ -131,7 +133,12 @@ export default function ChatSidebar({ ctx }) {
   const isUnread = (s) => !isRunning(s) && sessionId !== s.id && completedUnreadIds.includes(s.id);
   const busy = visibleSessions.filter((s) => isRunning(s) || isUnread(s));
   const idle = visibleSessions.filter((s) => !busy.includes(s));
-  const groups = [...(busy.length ? [["Çalışıyor", busy]] : []), ...groupSessions(showAll ? idle : idle.slice(0, FIRST))];
+  // Çok yıldız son görüşmeleri aşağı itmesin: ana listede birkaçı durur, hepsi "Yıldızlı" süzgecindedir.
+  const capStars = sbFilter === "all" && !sbSearch;
+  const starred = capStars ? idle.filter((s) => s.starred) : [];
+  const rest = capStars ? idle.filter((s) => !s.starred) : idle;
+  const moreStars = starred.length - STARS;
+  const groups = [...(busy.length ? [["Çalışıyor", busy]] : []), ...groupSessions([...starred.slice(0, STARS), ...rest.slice(0, count)])];
 
   const row = (s) => {
     const active = sessionId === s.id;
@@ -240,14 +247,12 @@ export default function ChatSidebar({ ctx }) {
             <section key={name} aria-label={name}>
               {(groups.length > 1 || name !== "Bugün") && !(sbFilter === "starred" && name === "Yıldızlı") && <h3 className="sb-head">{name}</h3>}
               <ul className="space-y-px">{items.map(row)}</ul>
+              {name === "Yıldızlı" && moreStars > 0 && <button type="button" className="sb-more" onClick={() => setSbFilter("starred")}>{moreStars} yıldızlı daha</button>}
             </section>
           ))}
           {!groups.length && <p className="px-2.5 py-3 text-[12.5px] text-[var(--text-muted)]">{sbSearch ? "Eşleşen görüşme yok" : EMPTY[sbFilter] || EMPTY.all}</p>}
-          {idle.length > FIRST && (
-            <button type="button" onClick={() => setShowAll((v) => !v)} className="w-full mt-1 h-8 px-2.5 rounded-[9px] text-left text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer">
-              {showAll ? "Daha az göster" : `${idle.length - FIRST} görüşme daha`}
-            </button>
-          )}
+          {rest.length > count && <button type="button" className="sb-more" onClick={() => setCount((n) => n + STEP)}>{Math.min(STEP, rest.length - count)} görüşme daha</button>}
+          {count > FIRST && rest.length > FIRST && <button type="button" className="sb-more" onClick={() => setCount(FIRST)}>Daha az göster</button>}
         </div>
 
         <KaggleJobsWidget toast={toast} />
@@ -286,7 +291,7 @@ export default function ChatSidebar({ ctx }) {
                   zIndex: 1200,
                 }}
                 onClick={(e) => e.stopPropagation()}
-                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[0_14px_38px_rgba(0,0,0,0.55)] p-3 text-[12px]"
+                className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] shadow-[var(--shadow-popover)] p-3 text-[12px]"
               >
                 <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
                   {delPop.title}
@@ -301,11 +306,11 @@ export default function ChatSidebar({ ctx }) {
                       ? Math.max(1, Math.round(delPop.totalBytes / 1024))
                       : 0;
                   const sub = delPop.checking
-                    ? "Klasör kontrol ediliyor…"
+                    ? "Klasöre bakılıyor"
                     : delPop.fileCount > 0
-                      ? `${delPop.fileCount} dosya · ${kb} KB`
+                      ? `${delPop.fileCount} dosya, ${kb} KB`
                       : delPop.exists
-                        ? "Klasör boş (0 dosya)"
+                        ? "Klasör boş"
                         : "Klasörde dosya yok";
                   return (
                     <button
@@ -356,7 +361,7 @@ export default function ChatSidebar({ ctx }) {
                     ref={cancelRef}
                     className="h-7 rounded-xl text-[12px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
                   >
-                    İptal
+                    Vazgeç
                   </button>
                   <button
                     type="button"

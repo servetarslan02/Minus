@@ -5,6 +5,8 @@ import ModelBrandIcon from "../ModelBrandIcon.jsx";
 import { SearchInput } from "../studio/StudioPrimitives.jsx";
 import { foldTr } from "../../utils/chatHelpers.js";
 import { ENGINE, engineList, engineOf } from "../../utils/engines.js";
+import { modelTitle } from "../../utils/pickModels.js";
+import { updateView } from "../../utils/strataUpdate.js";
 import { modelKey } from "../../utils/modelSettings.js";
 import { Choices, Empty, More, Notice, SectionPage, Switch, Tile } from "./kit.jsx";
 import { speedText, useIoGuard } from "./useIoGuard.js";
@@ -13,7 +15,7 @@ export const shortCtx = (n) => {
   const v = Number(n || 0);
   return !v ? "" : v >= 1048576 ? `${Math.round(v / 1048576)}M` : v >= 1024 ? `${Math.round(v / 1024)}K` : String(v);
 };
-export const modelTitle = (m) => m?.strata_config?.shape_title || String(m?.name || m?.id || "").replace(/^Strata\s*[—-]\s*/i, "");
+export { modelTitle };
 
 /** Motorun durumu ve hangi modelin çalıştığı, tek yerden. */
 export function engineState(status, modelsData) {
@@ -33,7 +35,23 @@ export function engineState(status, modelsData) {
   };
   const live = svc.live;
   const doing = !up ? (starting ? "Yükleniyor" : "Kapalı") : live?.state === "reading" ? `Okuyor, ${Math.round(live.prefill_tok_s || 0)} token/sn` : live?.state === "generating" ? `Yazıyor, ${(live.tok_s || 0).toFixed(1)} token/sn` : svc.ready ? "Hazır" : "Bağlandı";
-  return { svc, up, starting, isLive, doing, live, port: svc.port || modelsData?.strata_port || 18500, name: svc.active_model_name || svc.active_model_id || "" };
+  const llama = status?.services?.llama || {};
+  if (!up && !starting && (llama.running || llama.starting)) {
+    const activeId = id(status?.active?.model || modelsData?.active?.model);
+    const on = Boolean(llama.running);
+    return {
+      kind: "llama",
+      svc: llama,
+      up: on,
+      starting: !on,
+      isLive: (m) => engineOf(m) === "llama" && Boolean(activeId) && [id(m.in_ini), id(m.id)].includes(activeId),
+      doing: on ? "Çalışıyor" : "Yükleniyor",
+      live: null,
+      port: llama.port || 0,
+      name: status?.active?.model || "",
+    };
+  }
+  return { kind: "strata", svc, up, starting, isLive, doing, live, port: svc.port || modelsData?.strata_port || 18500, name: svc.active_model_name || svc.active_model_id || "" };
 }
 
 export function EngineTag({ engine }) {
@@ -43,6 +61,12 @@ export function EngineTag({ engine }) {
       {ENGINE[engine].name}
     </span>
   );
+}
+
+/** Bu model şu an açılabilir mi: kurulumu bitmiş ve motoru kurulu. */
+function canStart(m, status) {
+  if (engineOf(m) === "strata") return Boolean(m.has_strata_config);
+  return !m.missing_on_disk && m.is_complete !== false && engineList(status).find((e) => e.id === "llama").usable;
 }
 
 function Gauge({ name, pct, detail }) {
@@ -106,7 +130,7 @@ function RunningModel({ engine, running, candidate, status, guard, busy, engineA
             <div className="set-run-state" role="status">
               <Mark state={engine.up ? "on" : engine.starting ? "wait" : "off"} busy={engine.starting || ["reading", "generating"].includes(live?.state)} />
               {engine.doing}
-              {(engine.up || engine.starting || shown) && <EngineTag engine="strata" />}
+              {(engine.up || engine.starting || shown) && <EngineTag engine={shown ? engineOf(shown) : engine.kind} />}
               {unsaved && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
             </div>
           </div>
@@ -117,10 +141,10 @@ function RunningModel({ engine, running, candidate, status, guard, busy, engineA
             <span className="set-run-bar"><i style={{ width: `${Math.min(100, ((live.ctx_used || 0) / live.ctx_limit) * 100)}%` }} /></span>
           </div>
         )}
-        {engine.up && !managed && <p className="set-note">Bu model Minus dışında başlatıldı.</p>}
+        {engine.up && !managed && engine.kind === "strata" && <p className="set-note">Bu model Minus dışında başlatıldı.</p>}
         {log && <p className="set-run-log" title={log}>{log}</p>}
         <div className="set-actions">
-          {!engine.up && !engine.starting && shown?.has_strata_config && (
+          {!engine.up && !engine.starting && shown && canStart(shown, status) && (
             <Button variant="primary" size="md" disabled={busy} onClick={() => engineAction("start", shown)}>
               <Play className="w-3.5 h-3.5 fill-current" /> Başlat
             </Button>
@@ -147,28 +171,30 @@ function RunningModel({ engine, running, candidate, status, guard, busy, engineA
   );
 }
 
-function ModelCard({ m, unsaved, busy, engineUp, onOpen, onStart, onFinish }) {
+function ModelCard({ m, status, unsaved, busy, engineUp, onOpen, onStart, onFinish }) {
   const name = modelTitle(m);
-  const ready = m.has_strata_config;
+  const llama = engineOf(m) === "llama";
+  const ready = llama || m.has_strata_config;
+  const blocked = llama && (m.missing_on_disk ? "Dosyası diskte yok" : m.is_complete === false ? "Dosyaları eksik" : canStart(m, status) ? "" : "llama.cpp kurulu değil");
   return (
     <div className="set-model">
       <div className="set-model-head">
         <span className="set-model-icon"><ModelBrandIcon name={name} size={24} /></span>
         <button type="button" className="set-model-open" title={name} aria-label={`${name}: ayarları aç`} onClick={onOpen}>
           <span>{name}</span>
-          {!ready ? <small><Mark state="wait" /> Kurulumu bitmedi</small> : unsaved ? <small><Mark state="wait" /> Kaydedilmedi</small> : null}
+          {blocked ? <small><Mark state="wait" /> {blocked}</small> : !ready ? <small><Mark state="wait" /> Kurulumu bitmedi</small> : unsaved ? <small><Mark state="wait" /> Kaydedilmedi</small> : null}
         </button>
         <ChevronRight className="w-[18px] h-[18px] shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
       </div>
       <dl className="set-model-facts">
-        <div><dt>Bağlam</dt><dd>{shortCtx(m.strata_config?.max_context) || "Seçilmedi"}</dd></div>
+        <div><dt>Bağlam</dt><dd>{shortCtx(m.strata_config?.max_context ?? m.ini_config?.["ctx-size"]) || "Seçilmedi"}</dd></div>
         <div><dt>Boyut</dt><dd>{m.size_gb} GB</dd></div>
         <div><dt>Biçim</dt><dd title={m.quant}>{m.quant || "Bilinmiyor"}</dd></div>
       </dl>
       <div className="set-model-foot">
         <EngineTag engine={engineOf(m)} />
         {ready ? (
-          <Button disabled={busy} onClick={onStart}>{engineUp ? "Buna geç" : "Başlat"}</Button>
+          <Button disabled={busy || Boolean(blocked)} onClick={onStart}>{engineUp ? "Buna geç" : "Başlat"}</Button>
         ) : (
           <Button onClick={onFinish}>Kurulumu tamamla</Button>
         )}
@@ -279,17 +305,19 @@ export default function ModelsPage({ status, modelsData, selectedModel, drafts, 
   }, []);
 
   const engine = engineState(status, modelsData);
+  const update = updateView(strataUpdate, { modelUp: engine.up });
   // Sıra başlatınca ya da kaydedince değişmez: hazır olanlar önce, sonra seçilen sıra, sonra ad.
   const models = useMemo(() => {
-    const score = (m) => (m.has_strata_config ? 2 : 0) + (m.is_complete ? 1 : 0);
-    const by = { size: (a, b) => Number(b.size_gb || 0) - Number(a.size_gb || 0), ctx: (a, b) => Number(b.strata_config?.max_context || 0) - Number(a.strata_config?.max_context || 0) }[sort];
+    const score = (m) => (m.has_strata_config || (engineOf(m) === "llama" && !m.missing_on_disk) ? 2 : 0) + (m.is_complete ? 1 : 0);
+    const ctx = (m) => Number(m.strata_config?.max_context ?? m.ini_config?.["ctx-size"] ?? 0);
+    const by = { size: (a, b) => Number(b.size_gb || 0) - Number(a.size_gb || 0), ctx: (a, b) => ctx(b) - ctx(a) }[sort];
     return (modelsData?.models || [])
-      .filter((m) => ENGINE[engineOf(m)].ready)
+      .filter((m) => m.kind !== "embedding")
       .sort((a, b) => score(b) - score(a) || by?.(a, b) || modelTitle(a).localeCompare(modelTitle(b), "tr") || modelKey(a).localeCompare(modelKey(b)));
   }, [modelsData, sort]);
   const running = models.find(engine.isLive);
   const idle = !engine.up && !engine.starting;
-  const candidate = selectedModel && ENGINE[engineOf(selectedModel)].ready ? selectedModel : models[0];
+  const candidate = selectedModel || models[0];
   const top = running || (idle ? candidate : null);
   const others = models.filter((m) => m !== top);
   const words = foldTr(query.trim());
@@ -317,10 +345,8 @@ export default function ModelsPage({ status, modelsData, selectedModel, drafts, 
         </>
       }
     >
-      {(strataUpdate.hasUpdate || strataUpdate.active) && (
-        <Notice action={<Button onClick={strataUpdate.open}><RefreshCw className={`w-3.5 h-3.5 ${strataUpdate.active ? "animate-spin" : ""}`} /> {strataUpdate.active ? "Gidişatı göster" : "Güncelle"}</Button>}>
-          {strataUpdate.active ? "Strata güncelleniyor." : "Strata için yeni sürüm var."}
-        </Notice>
+      {update.id !== "none" && (
+        <Notice tone={update.id === "failed" ? "danger" : "info"} action={<Button onClick={() => openSheet("engine")}>{update.id === "offer" ? "İncele" : "Göster"}</Button>}>{update.title}</Notice>
       )}
       <RunningModel engine={engine} running={running} candidate={candidate} status={status} guard={guard} busy={isBusy("engine")} engineAction={engineAction} openModel={open} managed={engine.svc.managed_by_minus ?? modelsData?.strata_managed} unsaved={Boolean(top && drafts[modelKey(top)])} />
       <div className="set-models-cols">
@@ -338,6 +364,7 @@ export default function ModelsPage({ status, modelsData, selectedModel, drafts, 
             <ModelCard
               key={modelKey(m)}
               m={m}
+              status={status}
               unsaved={Boolean(drafts[modelKey(m)])}
               busy={busy}
               engineUp={engine.up}

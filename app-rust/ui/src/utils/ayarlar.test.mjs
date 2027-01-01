@@ -102,6 +102,10 @@ test("motor değişince yalnız onun ayarları görünür, ötekinin yazılmış
 test("hazır olmayan motor listede durur ama seçilmez, ayarı aramada çıkmaz", () => {
   const list = engineList({ checks: { runtime_llama_exe: true }, services: { strata: { running: true, port: 47831 } } }, { models: [{ provider: "strata" }, { kind: "gguf" }] });
   assert.deepEqual(list.map((e) => [e.id, e.ready, e.running, e.models]), [["strata", true, true, 1], ["llama", false, false, 1]]);
+  // Motor değiştirme kapalı olsa da kurulu llama.cpp kendi modelini açabilir; kurulu değilse açamaz.
+  assert.equal(list[1].usable, true);
+  assert.equal(engineList({ checks: { runtime_llama_exe: false } }, {})[1].usable, false);
+  assert.equal(engineList({ checks: { runtime_llama_exe: false }, services: { llama: { running: true } } }, {})[1].usable, true);
   assert.ok(ENGINE.llama.note);
   assert.equal(engineOf({ kind: "gguf" }), "llama");
   assert.ok(!findSettings("katman").some((x) => x.id === "n-gpu-layers"));

@@ -107,7 +107,7 @@ export function useAttachments({
               method: "POST",
               body: JSON.stringify({ action: "navigate", url: viewerUrl }),
             }).catch(() => {});
-            toast(`Dosya önizlendi ve ajana eklendi: ${res.filename}`);
+            toast(`Dosya eklendi: ${res.filename}`);
           } else {
             toast(res.error || "Dosya yüklenemedi", "err");
           }
@@ -126,12 +126,12 @@ export function useAttachments({
             ...prev.filter((d) => (d.key || d.filename) !== docKey),
             { key: docKey, filename: res.filename, label: res.filename, text: res.text, chars: res.chars },
           ]);
-          toast(`Belge eklendi: ${res.filename} (${res.chars} krk)`);
+          toast(`Belge eklendi: ${res.filename} (${res.chars} karakter)`);
         } else {
           toast(res.error || "Belge okunamadı", "err");
         }
       } catch (e) {
-        toast(`Dosya yükleme hatası: ${e.message}`, "err");
+        toast(`Dosya eklenemedi: ${e.message}`, "err");
       }
     };
     r.onerror = () => toast(`Dosya okunamadı: ${file.name}`, "err");
@@ -204,7 +204,7 @@ export function useAttachments({
               path: r.path,
             },
           ]);
-          toast(`@sembol eklendi: ${symLabel} (${symText.length} krk)`);
+          toast(`Koddan eklendi: ${symLabel}`);
         } else {
           toast(r?.error || "Sembol okunamadı.", "err");
         }
@@ -225,12 +225,12 @@ export function useAttachments({
             path: r.path,
           },
         ]);
-        toast(`@dosya eklendi: ${fileObj.rel || r.filename} (${r.chars} krk)`);
+        toast(`Dosya eklendi: ${fileObj.rel || r.filename}`);
       } else {
         toast(r?.error || "Dosya okunamadı.", "err");
       }
     } catch (e) {
-      toast(`@dosya hatası: ${e.message}`, "err");
+      toast(`Dosya eklenemedi: ${e.message}`, "err");
     }
     setTimeout(() => inputRef.current?.focus(), 20);
   };
@@ -244,7 +244,7 @@ export function useAttachments({
   const refuseImage = (giveBack, own) => {
     giveBack();
     if (own) setAttachUrl(own.image);
-    toast("Görselli mesaj kuyruğa alınamıyor; yanıt bitince gönder.", "err");
+    toast("Görselli mesaj sıraya giremez; yanıt bitince gönder.", "err");
   };
 
   // `own` verilirse mesaj kutudan gelmemiştir (düzenleme, yeniden üretme); kutudaki yazı ve ekler yerinde kalır.
@@ -289,7 +289,7 @@ export function useAttachments({
         loadSessions?.();
       } catch (e) {
         giveBack();
-        toast(`Oturum açılamadı: ${e.message}`, "err");
+        toast(`Sohbet açılamadı: ${e.message}`, "err");
         return;
       }
     }
@@ -319,12 +319,12 @@ export function useAttachments({
       }
       if (compactingRef?.current) {
         onEnqueuedDuringBusy?.();
-        toast("Sıkıştırma devam ediyor — mesajın kuyruğa alındı, bitince otomatik gönderilecek.");
+        toast("Mesajın sıraya girdi, özetleme bitince gönderilecek.");
       } else if (modelLoadingRef?.current) {
         onEnqueuedDuringBusy?.();
-        toast("Model yükleniyor — mesajın kuyruğa alındı, hazır olunca otomatik gönderilecek.");
+        toast("Mesajın sıraya girdi, model hazır olunca gönderilecek.");
       } else {
-        toast("Mesaj kuyruğa eklendi — buradan yönlendirebilir veya yanıt bitince otomatik gönderebilirsin.");
+        toast("Mesajın sıraya girdi, yanıt bitince gönderilecek.");
       }
     } catch (e) {
       giveBack();
@@ -340,7 +340,7 @@ export function useAttachments({
         method: "DELETE",
       });
       setQueuedItems((prev) => prev.filter((it) => it.id !== itemId));
-      toast("Kuyruk mesajı iptal edildi.");
+      toast("Mesaj sıradan çıkarıldı.");
     } catch (e) {
       toast(e.message, "err");
     }
