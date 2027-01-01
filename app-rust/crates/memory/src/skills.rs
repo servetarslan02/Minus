@@ -1006,6 +1006,12 @@ mod tests {
             ("rust projemde borrow checker hatası var, cargo derlenmiyor", "rust-gelistirme"),
             ("indirilenler klasörümü türüne göre düzenle", "dosya-duzenleme"),
             ("oyun için savaş müziği üret", "uretim"),
+            ("sözleşmedeki firma adını değiştir, değişiklikleri izle modunda göster", "belge-uretimi"),
+            ("bütçe tablosuna grafik ve toplam formülü ekle", "belge-uretimi"),
+            ("menü açılırken yumuşak bir geçiş animasyonu olsun", "arayuz-tasarimi"),
+            ("goblin karakterime koşma animasyonu ekle", "animasyon"),
+            ("yerel sunucuyu başlat ve sitenin çalıştığını dene", "web-testi"),
+            ("şu web sayfasını aç, formu doldur ve gönder", "tarayici-otomasyon"),
         ] {
             assert_eq!(suggest_skill(&shipped(), text).as_deref(), Some(name), "{text}");
         }
@@ -1117,6 +1123,10 @@ mod tests {
             for part in body.split("${CLAUDE_SKILL_DIR}/").skip(1) {
                 let file = part.split(['"', '`', ' ']).next().unwrap();
                 assert!(shipped().join(name).join(file).is_file(), "{name}: {file}");
+            }
+            for part in body.split("file=\"").skip(1) {
+                let file = part.split('"').next().unwrap();
+                assert!(read_skill(&shipped(), name, file, 16_000).is_ok_and(|t| !t.contains("[CUT:")), "{name}: {file} tek seferde okunmalı");
             }
         }
         assert!(!build_skill_catalog(&shipped(), 6000).contains('…'), "açıklamaların tamamı kataloğa sığmalı");
