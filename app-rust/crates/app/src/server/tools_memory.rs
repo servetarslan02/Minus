@@ -320,19 +320,18 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let notes = list_notes(&state.paths.notes_dir);
             truncate_utf8_chars(&serde_json::to_string_pretty(&notes).unwrap_or_default(), 8000)
         }
-        "note_read" => {
-            let ad = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("");
-            match read_note(&state.paths.notes_dir, ad) {
-                Ok(txt) => truncate_utf8_chars(&txt, 12000),
-                Err(e) => format!("Error: {e}"),
-            }
-        }
+        "note_read" => read_note_page(&state.paths.notes_dir, args),
         "note_write" => {
             let ad = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("");
-            let icerik = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            // Eksik içerik boş metin sayılmaz; notu sıfırlardı.
+            let Some(icerik) = args.get("content").and_then(|v| v.as_str()) else {
+                return Some("Error: content is missing, the note was not changed.".to_string());
+            };
+            let replaces = read_note(&state.paths.notes_dir, ad).is_ok_and(|old| old != icerik);
             match save_note(&state.paths.notes_dir, ad, icerik) {
                 Ok(saved) => {
-                    format!("Note saved: {}", state.paths.notes_dir.join(saved).display())
+                    let undo = if replaces { format!("\nThe previous text is kept: note_read(name=\"{saved}\", version=1) returns it.") } else { String::new() };
+                    format!("Note saved: {}{undo}", state.paths.notes_dir.join(saved).display())
                 }
                 Err(e) => format!("Error: {e}"),
             }
@@ -527,4 +526,85 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         _ => return None,
     };
     Some(out)
+}
+
+/// `note_read`: uzun notu satır satır sayfalar, `version` verilirse önceki hâlini okur.
+fn read_note_page(notes_dir: &Path, args: &Value) -> String {
+    const PAGE_CHARS: usize = 32_000;
+    let name = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("");
+    let number = |key: &str| args.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+    let back = number("version").unwrap_or(0) as usize;
+    let text = if back > 0 { minus_memory::read_note_version(notes_dir, name, back) } else { read_note(notes_dir, name) };
+    let text = match text {
+        Ok(text) => text,
+        Err(e) => {
+            let mut out = format!("Error: {e}");
+            if back == 0 && !minus_memory::note_versions(notes_dir, name).unwrap_or_default().is_empty() {
+                out.push_str("\nA deleted copy is kept: call note_read with version=1.");
+            }
+            let close = minus_memory::similar_notes(notes_dir, name, 5);
+            if !close.is_empty() {
+                out.push_str(&format!("\nSimilar notes: {}", close.join(", ")));
+            }
+            return out;
+        }
+    };
+    let total = text.lines().count();
+    let start = number("start_line").unwrap_or(1).max(1) as usize;
+    if start == 1 && text.chars().count() <= PAGE_CHARS {
+        return text;
+    }
+    if start > total {
+        return format!("Error: the note has {total} lines.");
+    }
+    let (mut page, mut last, mut room) = (String::new(), start - 1, PAGE_CHARS);
+    for line in text.lines().skip(start - 1) {
+        let length = line.chars().count() + 1;
+        if length > room && last >= start {
+            break;
+        }
+        page.extend(line.chars().take(room));
+        page.push('\n');
+        room = room.saturating_sub(length);
+        last += 1;
+    }
+    // Başlık biçimi, çıktıyı bağlama sığdıran `fit_tool_output` ile ortaktır.
+    let more = if last < total { format!("\n[DEVAMI VAR: kalan için start_line={} ver.]", last + 1) } else { String::new() };
+    format!("[Satır {start}..{last} / Toplam {total}]\n{}{more}", page.trim_end_matches('\n'))
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::super::tests::make_test_state;
+    use super::*;
+
+    #[test]
+    fn long_notes_can_be_read_to_the_end_and_back_in_time() {
+        let (state, dir) = make_test_state("note_pages");
+        let run = |tool: &str, args: Value| try_exec_memory_tool(&state, tool, &args).unwrap();
+        let body: String = (1..=3000).map(|i| format!("satır {i} ölçüm değeri\n")).collect();
+        run("note_write", json!({"name": "uzun", "content": body}));
+        let (mut next, mut read) = (1, String::new());
+        for _ in 0..50 {
+            let page = minus_agent::tool_output::fit_tool_output("note_read", "c1", &run("note_read", json!({"name": "uzun", "start_line": next})), 10_000).0;
+            let (head, rest) = page.split_once('\n').unwrap();
+            assert!(head.starts_with(&format!("[Satır {next}..")), "{head}");
+            read.push_str(rest.split("\n[DEVAMI VAR").next().unwrap());
+            read.push('\n');
+            match page.rsplit_once("start_line=") {
+                Some((_, n)) => next = n.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap(),
+                None => break,
+            }
+        }
+        assert!(read == body, "sayfalar birleşince not eksiksiz olmalı");
+
+        let said = run("note_write", json!({"name": "uzun", "content": "kısa"}));
+        assert!(said.contains("version=1"), "{said}");
+        assert!(run("note_read", json!({"name": "uzun", "version": 1})).contains("satır 1 "));
+        assert!(run("note_write", json!({"name": "uzun"})).starts_with("Error"), "içeriksiz çağrı notu silmemeli");
+        assert_eq!(run("note_read", json!({"name": "uzun"})), "kısa");
+        let missing = run("note_read", json!({"name": "uzn"}));
+        assert!(missing.starts_with("Error") && missing.contains("uzun.md"), "{missing}");
+        let _ = fs::remove_dir_all(dir);
+    }
 }
