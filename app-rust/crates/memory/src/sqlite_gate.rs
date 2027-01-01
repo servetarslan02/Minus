@@ -169,6 +169,13 @@ pub fn open_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+/// Dosyanın yazma kilidini, bağlantı açmadan, iş bitene dek tutar.
+pub(crate) fn with_write_lock<T>(path: &Path, work: impl FnOnce() -> T) -> T {
+    let gate = lock_for(path);
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    work()
+}
+
 /// Verilen veritabanı dosyası için yol bazlı yazma kilidini alıp WAL bağlantısıyla
 /// işlemi güvenle çalıştırır.
 pub fn with_db_write<T, F>(path: &Path, f: F) -> Result<T, String>

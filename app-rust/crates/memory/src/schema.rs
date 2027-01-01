@@ -27,7 +27,7 @@ const UNUSED_TABLES: &[&str] = &[
     "messages", "sessions",
 ];
 
-fn column_names(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn column_names(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare(&format!("PRAGMA table_info({table})"))?.query_map([], |r| r.get(1))?.collect()
 }
 

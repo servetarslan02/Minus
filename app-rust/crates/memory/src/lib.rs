@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use std::{
     fs,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 /// `yedek.py` kuralı: en fazla 4 haftalık/tarihli yedek klasörü tutulur.
@@ -28,27 +28,10 @@ pub const SESSION_START_MEMORY_MAX_CHARS: usize = 240;
 /// Mesaja kendiliğinden eklenen en fazla kayıt sayısı.
 pub const PROMPT_MEMORY_LIMIT: usize = 4;
 
-/// Dış bağımlılık olmadan Unix saniyeden `YYYYMMDD` tarih etiketi üretir.
-pub(crate) fn ymd_from_unix_secs(secs: i64) -> String {
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}")
-}
-
-pub(crate) fn today_ymd() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    ymd_from_unix_secs(secs)
+/// Aynı milisaniyede üretilen dosya adlarını ayırır.
+pub(crate) fn next_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn table_exists(conn: &Connection, table: &str) -> bool {
@@ -383,6 +366,8 @@ pub mod graph;
 pub mod maintenance;
 mod notes;
 pub mod notes_skills;
+mod retention;
+mod snapshot;
 pub use context::{build_prompt_context, build_session_start_context};
 pub use graph::{
     delete_memory_edge, find_memory_edges, memory_edge_stats, query_memory_edges, record_memory_edge, upsert_memory_edge, EdgeInput,
@@ -392,13 +377,14 @@ pub use search::{
     duplicate_of, memories_changed_since, memories_without_vector, search_memories, MemoryChanges, set_memory_vector, similarity_floor, vectors_complete, MemoryQuery, QueryVector, Relevance,
 };
 pub use maintenance::{
-    backup_memory_db, clean_old_images, compute_memory_quality_score, consolidate_memories, prune_old_memories,
-    record_memory_episode, retention_clean_sessions, retention_clean_sessions_excluding,
-    retention_find_old_sessions, search_sessions_history,
+    compute_memory_quality_score, consolidate_memories, forget_session_episodes, prune_old_memories,
+    record_memory_episode, search_sessions_history,
 };
 pub use notes::{
     delete_note, list_notes, note_versions, read_note, read_note_version, save_note, search_notes, similar_notes, NoteVersion, MAX_NOTE_BYTES,
 };
+pub use retention::{clean_old_images, retention_clean_sessions, retention_clean_sessions_excluding, retention_find_old_sessions};
+pub use snapshot::{backup_memory_db, check_db, outdated, overwrite_db, snapshot_db};
 pub use notes_skills::{
     delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
     list_skills, load_global_summary, save_global_summary, save_skill,
@@ -982,7 +968,7 @@ mod workspace_tests {
         let base = std::env::temp_dir().join(format!(
             "minus_graph_audit_{}_{}",
             std::process::id(),
-            today_ymd()
+            next_seq()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::create_dir_all(&base);

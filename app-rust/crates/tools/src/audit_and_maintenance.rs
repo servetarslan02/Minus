@@ -1,286 +1,360 @@
-    use serde_json::{Map, Value};
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
+//! Araç çağrılarının denetim kaydı ve büyüyen günlüklerin arşivlenmesi.
 
-    pub const NOTIFY_THRESHOLD_SECS: f64 = 20.0;
-    pub const LOG_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
-    static AUDIT_LOCK: Mutex<()> = Mutex::new(());
+use minus_core::now_ms;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+    sync::Mutex,
+};
 
-    fn is_strict_year_month(s: &str) -> bool {
-        let b = s.as_bytes();
-        if b.len() != 7 || b[4] != b'-' {
-            return false;
-        }
-        if !b[0..4].iter().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-        matches!(&s[5..7], "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12")
-    }
+pub const LOG_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Her günlükten saklanan arşiv sayısı.
+const ARCHIVES_KEPT: usize = 3;
+/// Denetim kayıtlarının dosyası her ay değişir; hepsi birlikte sayılır.
+const AUDIT_ARCHIVES_KEPT: usize = 12;
+const AUDIT_PREFIX: &str = "denetim-";
+const MASK: &str = "[REDACTED]";
+static AUDIT_LOCK: Mutex<()> = Mutex::new(());
 
-    fn redact_secret_tokens_in_str(input: &str) -> String {
-        let mut out = input.to_string();
-        for prefix in ["sk-", "AIza", "ghp_", "jvs_", "AKIA", "Bearer "] {
-            let mut search_from = 0usize;
-            while let Some(rel) = out[search_from..].find(prefix) {
-                let start = search_from + rel;
-                let after = start + prefix.len();
-                let mut end = after;
-                for ch in out[after..].chars() {
-                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
-                        end += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                if end > after + 3 {
-                    let replacement = "[REDACTED]";
-                    out.replace_range(start..end, replacement);
-                    search_from = start + replacement.len();
-                } else {
-                    search_from = after;
-                }
-            }
-        }
-        out
-    }
+const TOKEN_PREFIXES: &[&str] = &[
+    "sk-", "sk_", "pk_", "rk_", "AIza", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "hf_", "xoxa-", "xoxb-",
+    "xoxp-", "xoxs-", "xapp-", "AKIA", "ASIA", "ya29.", "jvs_", "eyJ", "npm_", "tvly-", "gsk_", "KGAT_",
+];
+const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "authorization", "cookie", "privatekey", "accesskey", "credential", "parola", "sifre"];
 
-    fn is_sensitive_audit_key(key: &str) -> bool {
-        matches!(
-            key.to_ascii_lowercase().as_str(),
-            "api_key"
-                | "apikey"
-                | "token"
-                | "cf_api_token"
-                | "password"
-                | "passwd"
-                | "secret"
-                | "authorization"
-                | "cookie"
-                | "private_key"
-        )
-    }
+/// Adı sır taşıdığını söyleyen alan: `x-api-key`, `refreshToken`, `CF_API_TOKEN` gibi. `max_tokens` gibi sayaçlar değildir.
+pub fn is_secret_name(name: &str) -> bool {
+    let plain: String = name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    !plain.ends_with("tokens") && SECRET_WORDS.iter().any(|w| plain.contains(w))
+}
 
-    fn redact_audit_value(val: &Value) -> Value {
-        match val {
-            Value::Object(map) => {
-                let mut out = Map::with_capacity(map.len());
-                for (k, v) in map {
-                    if is_sensitive_audit_key(k) {
-                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                    } else {
-                        out.insert(k.clone(), redact_audit_value(v));
-                    }
-                }
-                Value::Object(out)
-            }
-            Value::Array(arr) => Value::Array(arr.iter().map(redact_audit_value).collect()),
-            Value::String(s) => Value::String(redact_secret_tokens_in_str(s)),
-            other => other.clone(),
+/// Metindeki tanınan anahtarları, `parola=…` ve `Bearer …` değerlerini, adresteki kullanıcı bilgisini maskeler.
+pub fn mask_secrets(text: &str) -> String {
+    let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~' | '%');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // Bir önceki sözcük: sırrın adı ya da `Bearer` olabilir.
+    let mut name = String::new();
+    while let Some(first) = rest.chars().next() {
+        if rest.starts_with("-----BEGIN ") && rest[..rest.len().min(64)].contains("PRIVATE KEY") {
+            let end = rest.find("-----END ").and_then(|i| rest[i + 9..].find("-----").map(|j| i + 9 + j + 5)).unwrap_or(rest.len());
+            out.push_str(MASK);
+            rest = &rest[end..];
+            continue;
         }
-    }
-
-    /// `denetim.ps1`: her araç çağrısını aylık `denetim-YYYY-MM.jsonl` dosyasına kilitli, symlink korumalı
-    /// ve sırları maskelenmiş olarak ekler.
-    pub fn append_audit_log(logs_dir: &Path, year_month: &str, entry: &Value) -> Result<(), String> {
-        if !is_strict_year_month(year_month) {
-            return Err("Geçersiz denetim dönemi adı (YYYY-MM beklenir)".to_string());
-        }
-        let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(meta) = fs::symlink_metadata(logs_dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err("Güvenlik engeli: log dizini sembolik bağ olamaz".to_string());
-        }
-        fs::create_dir_all(logs_dir).map_err(|e| e.to_string())?;
-        let file_path = logs_dir.join(format!("denetim-{year_month}.jsonl"));
-        if let Ok(meta) = fs::symlink_metadata(&file_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err("Güvenlik engeli: denetim log dosyası sembolik bağ olamaz".to_string());
-        }
-        let mut f = {
-            #[cfg(windows)]
+        if !token_char(first) {
+            if let Some(after) = rest.strip_prefix("://")
+                && let Some(at) = after.find(['@', '/', ' ', '"', '\n']).filter(|i| after[*i..].starts_with('@'))
+                && after[..at].contains(':')
             {
-                use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&file_path)
-                    .map_err(|e| e.to_string())?;
-                let meta = file.metadata().map_err(|e| e.to_string())?;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                    || meta.file_type().is_symlink()
-                {
-                    return Err("Güvenlik engeli: denetim log dosyası reparse point olamaz".to_string());
-                }
-                file
+                out.push_str("://");
+                out.push_str(MASK);
+                rest = &after[at..];
+                continue;
             }
-            #[cfg(not(windows))]
-            {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&file_path)
-                    .map_err(|e| e.to_string())?
+            if matches!(first, ',' | ';' | '&' | '}' | '\n') {
+                name.clear();
             }
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+            continue;
+        }
+        let end = rest.find(|c| !token_char(c)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        // `ad=değer` tek sözcük gelir, `"ad": "değer"` iki sözcük.
+        let (label, value) = word.split_once('=').filter(|(_, v)| !v.is_empty() && !v.starts_with('=')).map_or((None, word), |(l, v)| (Some(l), v));
+        let named = label.map_or_else(|| name.ends_with(':') || name.ends_with('='), |_| true);
+        let owner = label.unwrap_or_else(|| name.trim_end_matches([':', '=']));
+        let scheme = ["bearer", "basic"].iter().any(|s| value.eq_ignore_ascii_case(s));
+        let after_scheme = label.is_none() && ["bearer", "basic"].iter().any(|s| name.eq_ignore_ascii_case(s));
+        let known = TOKEN_PREFIXES.iter().any(|p| value.strip_prefix(p).is_some_and(|tail| tail.len() >= 8));
+        if !scheme && (known || (after_scheme && value.len() >= 8) || (named && is_secret_name(owner))) {
+            if let Some(label) = label {
+                out.push_str(label);
+                out.push('=');
+            }
+            out.push_str(MASK);
+            name.clear();
+            continue;
+        }
+        out.push_str(word);
+        name = word.to_string();
+        let tail = rest.trim_start_matches(['"', '\'', ' ']);
+        if let Some(mark) = tail.chars().next().filter(|c| matches!(c, ':' | '=')) {
+            name.push(mark);
+        }
+    }
+    out
+}
+
+fn redacted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), if is_secret_name(k) && !v.is_number() && !v.is_boolean() && !v.is_null() { MASK.into() } else { redacted(v) })).collect(),
+        Value::Array(items) => items.iter().map(redacted).collect(),
+        Value::String(s) => mask_secrets(s).into(),
+        other => other.clone(),
+    }
+}
+
+fn is_year_month(s: &str) -> bool {
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    s.len() == 7 && s.split_once('-').is_some_and(|(y, m)| y.len() == 4 && digits(y) && digits(m) && (1..=12).contains(&m.parse().unwrap_or(0)))
+}
+
+/// Dosyayı sonuna yazmak için açar. Sembolik bağ izlenmez; kayıt başka yere yazdırılamaz.
+fn open_append(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    if is_link(path) {
+        return Err("Güvenlik engeli: denetim log dosyası sembolik bağ olamaz".into());
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if file.metadata().map_err(|e| e.to_string())?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Güvenlik engeli: denetim log dosyası reparse point olamaz".into());
+        }
+    }
+    Ok(file)
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Her araç çağrısını sırları maskelenmiş olarak aylık `denetim-YYYY-MM.jsonl` dosyasına ekler.
+pub fn append_audit_log(logs_dir: &Path, year_month: &str, entry: &Value) -> Result<(), String> {
+    if !is_year_month(year_month) {
+        return Err("Geçersiz denetim dönemi adı (YYYY-MM beklenir)".into());
+    }
+    let line = format!("{}\n", redacted(entry));
+    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if is_link(logs_dir) {
+        return Err("Güvenlik engeli: log dizini sembolik bağ olamaz".into());
+    }
+    fs::create_dir_all(logs_dir).map_err(|e| e.to_string())?;
+    open_append(&logs_dir.join(format!("{AUDIT_PREFIX}{year_month}.jsonl")))?.write_all(line.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Dosyayı başka kimse açık tutmuyorsa `true`. Açık dosyanın adı değişirse yazan, arşivlenen dosyaya yazmayı sürdürür.
+fn is_free(path: &Path) -> bool {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.open(path).is_ok()
+}
+
+/// Programın kendi günlüğü hep açıktır ve sonuna yazılır; içeriği alınıp dosya yerinde boşaltılır.
+fn take_open_log(path: &Path, staged: &Path) -> io::Result<()> {
+    let mut log = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut copy = File::create(staged)?;
+    io::copy(&mut log, &mut copy)?;
+    copy.sync_all()?;
+    // Diske yazılırken eklenen satırlar.
+    io::copy(&mut log, &mut copy)?;
+    log.set_len(0)
+}
+
+fn compress(source: &Path, archive: &Path) -> io::Result<()> {
+    let tmp = archive.with_extension("zst.tmp");
+    let size = fs::metadata(source)?.len();
+    let written = || -> io::Result<()> {
+        let mut encoder = zstd::stream::Encoder::new(File::create(&tmp)?, 3)?;
+        encoder.include_checksum(true)?;
+        io::copy(&mut File::open(source)?, &mut encoder)?;
+        encoder.finish()?.sync_all()?;
+        // Aslı silineceği için arşiv baştan sona okunarak denetlenir.
+        let read = io::copy(&mut zstd::stream::Decoder::new(File::open(&tmp)?)?.by_ref(), &mut io::sink())?;
+        if read != size {
+            return Err(io::Error::other("arşiv eksik yazıldı"));
+        }
+        fs::rename(&tmp, archive)
+    };
+    written().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// `minus.log`, `minus.log.1`, `minus.log.rotating.17…` → `minus.log`; günlük olmayan dosya için `None`.
+fn log_name(file: &str) -> Option<(&str, bool)> {
+    let low = file.to_ascii_lowercase();
+    let end = [".log", ".jsonl"].iter().find_map(|ext| low.find(ext).map(|i| i + ext.len()))?;
+    let tail = &low[end..];
+    let waiting = tail == ".1" || [".rotating.", ".1.tmp.", ".1.bak."].iter().any(|mark| tail.starts_with(mark));
+    (tail.is_empty() || waiting).then_some((&file[..end], waiting))
+}
+
+/// `max_bytes` sınırını aşan günlükleri `logs/arsiv` altına sıkıştırır, arşivlenenlerin adını döner. Yarıda kalmış eski
+/// çevirmeleri de toplar. Çalışan motorun açık tuttuğu günlüğe dokunulmaz.
+pub fn rotate_large_logs(logs_dir: &Path, max_bytes: u64) -> Vec<String> {
+    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let archives = logs_dir.join("arsiv");
+    let mut rotated: Vec<String> = Vec::new();
+    let mut files: Vec<_> = fs::read_dir(logs_dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort();
+    for (index, path) in files.iter().enumerate() {
+        let Some(file) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some((name, waiting)) = log_name(file) else { continue };
+        let Some(meta) = fs::symlink_metadata(path).ok().filter(|m| m.is_file()) else { continue };
+        if !waiting && meta.len() <= max_bytes {
+            continue;
+        }
+        let stamp = format!("{}{index:03}", now_ms());
+        let staged = logs_dir.join(format!("{name}.rotating.{stamp}"));
+        let moved = match is_free(path) {
+            free if waiting => free,
+            true => fs::rename(path, &staged).is_ok(),
+            false if name.eq_ignore_ascii_case("minus.log") => take_open_log(path, &staged).inspect_err(|e| eprintln!("[minus] {name} arşivlenemedi: {e}")).is_ok(),
+            false => false,
         };
-        let sanitized = redact_audit_value(entry);
-        let line = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
-        writeln!(f, "{line}").map_err(|e| e.to_string())
+        if !moved {
+            continue;
+        }
+        let source = if waiting { path } else { &staged };
+        let done = fs::create_dir_all(&archives).and_then(|()| compress(source, &archives.join(format!("{name}-{stamp}.zst")))).and_then(|()| fs::remove_file(source));
+        match done {
+            Ok(()) if !rotated.iter().any(|n| n == name) => rotated.push(name.to_string()),
+            Ok(()) => {}
+            // Ayrılan dosya durur; sonraki bakım yeniden dener.
+            Err(e) => eprintln!("[minus] {name} arşivlenemedi: {e}"),
+        }
+    }
+    drop_old_archives(&archives);
+    rotated
+}
+
+fn drop_old_archives(archives: &Path) {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for name in fs::read_dir(archives).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()) {
+        let Some(log) = name.strip_suffix(".zst").and_then(|n| n.rsplit_once('-')).map(|(log, _)| log) else { continue };
+        groups.entry(if log.starts_with(AUDIT_PREFIX) { AUDIT_PREFIX.into() } else { log.to_lowercase() }).or_default().push(name);
+    }
+    for (group, mut names) in groups {
+        let stamp = |n: &String| n.trim_end_matches(".zst").rsplit_once('-').map_or(String::new(), |(_, at)| at.chars().take(13).collect());
+        names.sort_by_key(|n| std::cmp::Reverse((stamp(n), n.clone())));
+        for old in names.iter().skip(if group == AUDIT_PREFIX { AUDIT_ARCHIVES_KEPT } else { ARCHIVES_KEPT }) {
+            let _ = fs::remove_file(archives.join(old));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("minus_gunluk_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
-    /// `log_bakim.ps1`: `max_bytes` üzerindeki `*.log` / `*.jsonl` dosyalarını (büyük/küçük harf duyarsız)
-    /// mevcut `.1` yedeğini kaybetmeden atomik olarak döndürür.
-    pub fn rotate_large_logs(logs_dir: &Path, max_bytes: u64) -> Vec<String> {
-        static ROTATE_SEQ: AtomicU64 = AtomicU64::new(0);
-        let mut rotated = Vec::new();
-        let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(entries) = fs::read_dir(logs_dir) else {
-            return rotated;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let low = name.to_ascii_lowercase();
-            if !(low.ends_with(".log") || low.ends_with(".jsonl")) {
-                continue;
-            }
-            let len = sym_meta.len();
-            if len > max_bytes {
-                let seq = ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let pid = std::process::id();
-                let dst = logs_dir.join(format!("{name}.1"));
-                let tmp_dst = logs_dir.join(format!("{name}.1.tmp.{pid}.{seq}"));
-                let bak_dst = logs_dir.join(format!("{name}.1.bak.{pid}.{seq}"));
-                let staged_ok = if fs::rename(&path, &tmp_dst).is_ok() {
-                    true
-                } else if fs::copy(&path, &tmp_dst).is_ok() {
-                    if let Err(e) = OpenOptions::new().write(true).truncate(true).open(&path) {
-                        eprintln!("[minus-audit] log sıfırlama hatası ({name}): {e}");
-                        let _ = fs::remove_file(&tmp_dst);
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    let _ = fs::remove_file(&tmp_dst);
-                    false
-                };
-                if !staged_ok {
-                    continue;
-                }
-                let had_bak = dst.exists() && fs::rename(&dst, &bak_dst).is_ok();
-                match fs::rename(&tmp_dst, &dst) {
-                    Ok(()) => {
-                        if had_bak {
-                            let _ = fs::remove_file(&bak_dst);
-                        }
-                        rotated.push(name.to_string());
-                    }
-                    Err(e) => {
-                        eprintln!("[minus-audit] log rotasyon hatası ({name}): {e}");
-                        if had_bak {
-                            let _ = fs::rename(&bak_dst, &dst);
-                        }
-                        let _ = fs::rename(&tmp_dst, &path);
-                        let _ = fs::remove_file(&tmp_dst);
-                    }
-                }
-            }
-        }
-        rotated
+    fn archived(dir: &Path, name: &str) -> Vec<Vec<u8>> {
+        let mut files: Vec<_> = fs::read_dir(dir.join("arsiv")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(name)).collect();
+        files.sort();
+        files.iter().map(|p| zstd::decode_all(File::open(p).unwrap()).unwrap()).collect()
     }
 
-    /// `bildirim.ps1`: uzun süren işler (>= 20 sn) için bildirim metnini hazırlar.
-    pub fn format_completion_notice(elapsed_secs: f64, response_text: &str) -> Option<(String, String)> {
-        if !elapsed_secs.is_finite() || elapsed_secs < NOTIFY_THRESHOLD_SECS {
-            return None;
+    #[test]
+    fn secrets_are_masked_and_ordinary_words_stay() {
+        for secret in [
+            "sk-1234567890abcdef", "github_pat_11ABCDEFG0123456789", "gho_abcdefghij1234567890", "hf_abcdefghij1234567890",
+            "xoxb-1234567890-abcdef", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        ] {
+            let text = mask_secrets(&format!("hata: {secret} reddedildi"));
+            assert_eq!(text, "hata: [REDACTED] reddedildi");
         }
-        let title = if elapsed_secs >= 90.0 {
-            format!("Minus bitirdi ({:.1} dk)", elapsed_secs / 60.0)
-        } else {
-            format!("Minus bitirdi ({:.0} sn)", elapsed_secs)
-        };
-        let clean: String = response_text
-            .chars()
-            .filter(|c| !matches!(c, '#' | '*' | '`' | '>' | '|'))
-            .collect();
-        let one_line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = if one_line.is_empty() {
-            "Is tamamlandi.".to_string()
-        } else if one_line.chars().count() > 180 {
-            format!("{}...", one_line.chars().take(177).collect::<String>())
-        } else {
-            one_line
-        };
-        Some((title, body))
+        for (raw, clean) in [
+            ("authorization: bearer abcdef123456", "authorization: bearer [REDACTED]"),
+            ("GET /x?access_token=abc123&sayfa=2", "GET /x?access_token=[REDACTED]&sayfa=2"),
+            (r#"{"refresh_token":"abc","ad":"x"}"#, r#"{"refresh_token":"[REDACTED]","ad":"x"}"#),
+            ("postgres://ali:parolam@sunucu/db", "postgres://[REDACTED]@sunucu/db"),
+            ("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY----- bitti", "[REDACTED] bitti"),
+            ("disk-usage risk-analizi max_tokens=4096 token sayısı: 12", "disk-usage risk-analizi max_tokens=4096 token sayısı: 12"),
+            ("İğdır şubesinde çalıştı, https://ornek.com/a:b", "İğdır şubesinde çalıştı, https://ornek.com/a:b"),
+        ] {
+            assert_eq!(mask_secrets(raw), clean);
+        }
     }
 
-    /// `bicimle.ps1`: proje ayar dosyasına göre kullanılacak biçimlendiriciyi belirler.
-    pub fn detect_formatter(file_path: &Path) -> Option<&'static str> {
-        let ext = file_path.extension()?.to_str()?.to_lowercase();
-        let is_py = matches!(ext.as_str(), "py" | "pyi");
-        let is_web = matches!(
-            ext.as_str(),
-            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "json" | "css" | "html" | "md" | "yaml" | "yml"
-        );
-        if !is_py && !is_web {
-            return None;
-        }
-        let mut dir = file_path.parent()?;
-        loop {
-            if is_py {
-                if dir.join("ruff.toml").exists() || dir.join(".ruff.toml").exists() {
-                    return Some("ruff");
-                }
-                let pyproject = dir.join("pyproject.toml");
-                if pyproject.is_file()
-                    && fs::read_to_string(&pyproject)
-                        .map(|s| s.contains("[tool.ruff"))
-                        .unwrap_or(false)
-                {
-                    return Some("ruff");
-                }
-            }
-            if is_web
-                && [
-                    ".prettierrc",
-                    ".prettierrc.json",
-                    ".prettierrc.yml",
-                    ".prettierrc.yaml",
-                    ".prettierrc.js",
-                    ".prettierrc.cjs",
-                    ".prettierrc.mjs",
-                    "prettier.config.js",
-                    "prettier.config.cjs",
-                    "prettier.config.mjs",
-                ]
-                .iter()
-                .any(|cfg| dir.join(cfg).exists())
-            {
-                return Some("prettier");
-            }
-            if dir.join(".git").exists() {
-                break;
-            }
-            dir = dir.parent()?;
-        }
-        None
+    #[test]
+    fn audit_entries_hide_every_secret_field() {
+        let dir = dir("denetim");
+        let entry = json!({
+            "arac": "x", "hata": false, "max_tokens": 42, "x-api-key": "GIZLI1", "accessToken": "GIZLI2", "client_secret": "GIZLI3",
+            "headers": { "Set-Cookie": ["GIZLI4"] }, "mesaj": "401: refresh_token=GIZLI5",
+        });
+        append_audit_log(&dir, "2026-12", &entry).unwrap();
+        let line = fs::read_to_string(dir.join("denetim-2026-12.jsonl")).unwrap();
+        assert!(!line.contains("GIZLI"), "{line}");
+        assert!(line.contains("\"max_tokens\":42") && line.contains("\"arac\":\"x\""));
+        let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn archives_are_counted_for_each_log() {
+        let dir = dir("sayim");
+        for round in 0..5 {
+            fs::write(dir.join("zeplin.log"), format!("zeplin {round} ").repeat(20)).unwrap();
+            if round == 0 {
+                fs::write(dir.join("denetim-2026-12.jsonl"), "denetim ".repeat(20)).unwrap();
+            }
+            assert!(rotate_large_logs(&dir, 64).contains(&"zeplin.log".to_string()));
+        }
+        let kept = archived(&dir, "zeplin");
+        assert_eq!(kept.len(), 3);
+        assert!(kept[2].starts_with(b"zeplin 4"));
+        assert_eq!(archived(&dir, "denetim").len(), 1, "başka günlüğün arşivi denetim kaydını düşürmemeli");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_log_that_is_still_open_loses_nothing() {
+        let dir = dir("acik");
+        let open = |name: &str| OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
+        let (mut own, mut child) = (open("minus.log"), open("whisper-server.log"));
+        for log in [&mut own, &mut child] {
+            log.write_all(&b"eski satir\n".repeat(20)).unwrap();
+        }
+        assert_eq!(rotate_large_logs(&dir, 64), ["minus.log"]);
+        for log in [&mut own, &mut child] {
+            log.write_all(b"yeni satir\n").unwrap();
+        }
+        assert_eq!(archived(&dir, "minus"), [b"eski satir\n".repeat(20)]);
+        assert_eq!(fs::read(dir.join("minus.log")).unwrap(), b"yeni satir\n", "program aynı dosyaya yazmayı sürdürür");
+        assert_eq!(fs::read(dir.join("whisper-server.log")).unwrap().len(), 21 * 11, "motorun açık günlüğüne dokunulmaz");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn leftovers_of_interrupted_rotations_are_collected() {
+        let dir = dir("artik");
+        let names = ["minus.log.1", "minus.log.rotating.1700000000000", "denetim-2026-11.jsonl.1.tmp.12.0", "minus.log", "llama-server.log.prev"];
+        for name in names {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        rotate_large_logs(&dir, 1024);
+        let left: Vec<_> = names.iter().filter(|n| dir.join(n).exists()).collect();
+        assert_eq!(left, [&"minus.log", &"llama-server.log.prev"]);
+        assert_eq!((archived(&dir, "minus").len(), archived(&dir, "denetim").len()), (2, 1));
+        let _ = fs::remove_dir_all(dir);
+    }
+}
 
 #[cfg(test)]
 mod extra_migration_tests {
@@ -364,12 +438,7 @@ mod extra_migration_tests {
         std::fs::write(&big_log, vec![b'a'; 128]).unwrap();
         let rotated = audit_and_maintenance::rotate_large_logs(&dir, 64);
         assert_eq!(rotated, vec!["test.log".to_string()]);
-        assert!(dir.join("test.log.1").exists());
-
-        assert!(audit_and_maintenance::format_completion_notice(10.0, "hi").is_none());
-        let (title, body) = audit_and_maintenance::format_completion_notice(95.0, "**Bitti**").unwrap();
-        assert!(title.contains("dk"));
-        assert_eq!(body, "Bitti");
+        assert_eq!(std::fs::read_dir(dir.join("arsiv")).unwrap().count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -466,7 +535,13 @@ mod extra_migration_tests {
         std::fs::write(&prev_bak, b"OLD").unwrap();
         let rotated = audit_and_maintenance::rotate_large_logs(&dir, 64);
         assert_eq!(rotated, vec!["SERVER.LOG".to_string()]);
-        assert_eq!(std::fs::read(&prev_bak).unwrap().len(), 128);
+        let mut kept: Vec<usize> = std::fs::read_dir(dir.join("arsiv"))
+            .unwrap()
+            .flatten()
+            .map(|e| zstd::decode_all(std::fs::File::open(e.path()).unwrap()).unwrap().len())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, [3, 128], "önceki yedek de yeni içerik de arşivde durmalı");
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()

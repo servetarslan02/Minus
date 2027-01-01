@@ -813,6 +813,7 @@ pub(super) async fn api_delete_session(
         }
     }
     cleanup_session_generation_runs(&state.paths.data_dir, &sid);
+    forget_session_summaries(&state.paths, std::slice::from_ref(&sid));
     // Oturuma ait yapılacaklar dosyası varsa temizle (genel todos.json'a dokunma).
     if !sid.trim().is_empty() {
         let todos_p = session_todos_path(&state, Some(&sid));
@@ -849,6 +850,13 @@ pub(super) async fn api_delete_session(
         payload["delete_files_error"] = Value::String(err);
     }
     Json(payload).into_response()
+}
+
+/// Silinen sohbetlerin hafızadaki özetleri de gider; yoksa model artık olmayan sohbeti hatırlar.
+pub(super) fn forget_session_summaries(paths: &AppPaths, ids: &[String]) {
+    if let Err(e) = minus_memory::forget_session_episodes(&paths.memory_db, ids) {
+        eprintln!("[minus] silinen sohbetin özeti hafızadan kaldırılamadı: {e}");
+    }
 }
 
 fn delete_session_from_db(db_path: &Path, sid: &str) -> Result<(), String> {
