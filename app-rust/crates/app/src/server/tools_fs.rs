@@ -761,24 +761,27 @@ pub(super) fn try_exec_fs_tool_with_sid(
     Some(out)
 }
 
-/// Satırın kalanını satır sonuyla birlikte geçer; geçilen bayt sayısını döner.
-fn skip_line(reader: &mut impl std::io::BufRead) -> u64 {
+/// Satırın en çok `limit` baytını `line` içine alır, kalanını okuyup atar. Atılan bayt sayısını, dosya bittiyse `None` döner.
+fn read_line_start(reader: &mut impl std::io::BufRead, limit: usize, line: &mut Vec<u8>) -> Option<u64> {
+    line.clear();
     let mut skipped = 0;
     while let Ok(buffer) = reader.fill_buf() && !buffer.is_empty() {
         let end = buffer.iter().position(|b| *b == b'\n');
         let used = end.map_or(buffer.len(), |i| i + 1);
-        skipped += used as u64;
+        let kept = used.min(limit - line.len());
+        line.extend_from_slice(&buffer[..kept]);
+        skipped += (used - kept) as u64;
         reader.consume(used);
         if end.is_some() {
             break;
         }
     }
-    skipped
+    (!line.is_empty()).then_some(skipped)
 }
 
 /// Belleğe alınmayacak kadar büyük dosyanın istenen satırlarını akışla okur.
 fn read_lines_of_big_file(path: &Path, start: usize, end: Option<usize>, max_chars: usize) -> String {
-    use std::io::{BufRead, Read};
+    use std::io::BufRead;
     let file = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return format!("Okuma hatası ({}): {e}", shown(path)),
@@ -816,15 +819,10 @@ fn read_lines_of_big_file(path: &Path, start: usize, end: Option<usize>, max_cha
             continue;
         }
         open_line = false;
-        line.clear();
-        // Tek satırlık dev dosyada satırın tamamı belleğe alınmaz; gösterilemeyecek kadarı okunmadan geçilir.
-        match reader.by_ref().take(max_chars as u64 * 4).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        // Gösterilemeyecek kadarı belleğe alınmaz.
+        let Some(skipped) = read_line_start(&mut reader, max_chars * 4, &mut line) else { break };
         total += 1;
         let kept = line.len() as u64;
-        let skipped = if line.ends_with(b"\n") { 0 } else { skip_line(&mut reader) };
         if skipped > 0 && let Err(e) = std::str::from_utf8(&line) && e.error_len().is_none() {
             // Yarıda kalan harf, satırın başka bir kodlamada sanılmasına yol açardı.
             line.truncate(e.valid_up_to());
@@ -951,35 +949,19 @@ mod read_and_edit_tests {
             args["path"] = json!(file.to_string_lossy());
             try_exec_fs_tool(&state, "read_file", &args).unwrap()
         };
-        let before = peak_mb();
         let out = read(json!({ "start_line": 2, "end_line": 2 }));
-        let grew = peak_mb() - before;
-        assert!(grew < 60, "bellek {grew} MB arttı");
         assert!(out.starts_with("[Satır 2..2 / Toplam 3]\n2: ağğğ") && out.contains("2. satır 307200 KB, yalnız başı"), "{}", out.chars().take(300).collect::<String>());
         assert!(!out.contains('\u{FFFD}') && !out.contains('Ä') && out.chars().count() < 65_000);
         assert_eq!(read(json!({ "start_line": 3 })), "[Satır 3..3 / Toplam 3]\n3: son\n");
         let all = read(json!({}));
         assert!(all.starts_with("[Satır 1..1 / Toplam 3]\n1: ilk") && all.contains("start_line=2"), "{}", all.chars().take(300).collect::<String>());
         let _ = fs::remove_dir_all(root);
-    }
 
-    fn peak_mb() -> u64 {
-        /// PROCESS_MEMORY_COUNTERS
-        #[repr(C)]
-        #[derive(Default)]
-        struct Counters {
-            size: u32,
-            faults: u32,
-            sizes: [usize; 8],
-        }
-        unsafe extern "system" {
-            fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, size: u32) -> i32;
-        }
-        let mut counters = Counters { size: std::mem::size_of::<Counters>() as u32, ..Default::default() };
-        // SAFETY: yapı ve boyutu çağrının beklediği gibidir; -1 bu sürecin kendisidir.
-        assert_ne!(unsafe { K32GetProcessMemoryInfo(-1, &mut counters, counters.size) }, 0);
-        // Son alan: ayrılmış belleğin tepe noktası.
-        counters.sizes[7] as u64 >> 20
+        use std::io::Read;
+        let mut endless = std::io::BufReader::new(std::io::repeat(b'a').take(300 << 20));
+        let mut line = Vec::new();
+        assert_eq!(read_line_start(&mut endless, 1_000, &mut line), Some((300 << 20) - 1_000));
+        assert!(line.capacity() < 1 << 20, "{} bayt ayrıldı", line.capacity());
     }
 
     #[test]
