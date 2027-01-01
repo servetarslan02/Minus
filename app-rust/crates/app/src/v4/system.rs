@@ -9,7 +9,7 @@ use axum::{
 use minus_agent::AppState;
 use minus_audio::{start_audio_tts_server_with_opts, start_whisper_server, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
 use minus_scheduler::{ScheduledTaskStore, ToolTaskQueue};
-use minus_tools::sandbox::FileHistory;
+use minus_tools::{audit_and_maintenance, sandbox::FileHistory};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -114,80 +114,6 @@ pub async fn api_file_history_undo(
 
 const MAX_FS_WALK_DEPTH: usize = 64;
 
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> usize {
-    copy_dir_recursive_inner(src, dst, 0)
-}
-
-fn copy_dir_recursive_inner(src: &std::path::Path, dst: &std::path::Path, depth: usize) -> usize {
-    if depth > MAX_FS_WALK_DEPTH {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(src) else { return 0 };
-    let _ = std::fs::create_dir_all(dst);
-    let mut count = 0usize;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if meta.is_dir() {
-            count += copy_dir_recursive_inner(&p, &target, depth + 1);
-        } else if meta.is_file() && std::fs::copy(&p, &target).is_ok() {
-            count += 1;
-        }
-    }
-    count
-}
-
-fn compress_file_zstd(src: &std::path::Path, dst_zst: &std::path::Path) -> Result<u64, String> {
-    let reader = std::fs::File::open(src).map_err(|e| e.to_string())?;
-    let writer = std::fs::File::create(dst_zst).map_err(|e| e.to_string())?;
-    zstd::stream::copy_encode(reader, writer, 3).map_err(|e| e.to_string())?;
-    std::fs::metadata(dst_zst)
-        .map(|m| m.len())
-        .map_err(|e| e.to_string())
-}
-
-/// Log dosyasını önce aynı dizinde geçici bir ada atomik olarak yeniden adlandırır,
-/// ardından zstd ile arşivleyip geçici dosyayı siler; böylece sıkıştırma sırasında
-/// eşzamanlı eklenen yeni satırların kesilip kaybedilmesi önlenir.
-fn rotate_and_compress_log(
-    log_path: &std::path::Path,
-    arsiv_dir: &std::path::Path,
-    name: &str,
-) -> bool {
-    let ts = minus_core::now_ms();
-    let Some(parent) = log_path.parent() else {
-        return false;
-    };
-    let staging = parent.join(format!("{name}.rotating.{ts}"));
-    if std::fs::rename(log_path, &staging).is_err() {
-        return false;
-    }
-    if std::fs::create_dir_all(arsiv_dir).is_err() {
-        if !log_path.exists() {
-            let _ = std::fs::rename(&staging, log_path);
-        }
-        return false;
-    }
-    let dst = arsiv_dir.join(format!("{name}-{ts}.zst"));
-    match compress_file_zstd(&staging, &dst) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&staging);
-            true
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&dst);
-            if !log_path.exists() {
-                let _ = std::fs::rename(&staging, log_path);
-            }
-            false
-        }
-    }
-}
-
 fn dir_size_bytes(dir: &std::path::Path) -> u64 {
     dir_size_bytes_inner(dir, 0)
 }
@@ -254,199 +180,112 @@ fn remove_old_files_inner(
     removed
 }
 
-fn rotate_backup_dirs(yedekler_dir: &std::path::Path, keep_max: usize) -> usize {
-    let Ok(entries) = std::fs::read_dir(yedekler_dir) else { return 0 };
-    let mut dirs: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let p = e.path();
-            if p.is_dir() && name.starts_with("tam-yedek-") {
-                Some((name, p))
-            } else {
-                None
+/// Otuz günden eski üretim kayıtları ve kuyruktan çıkmış istemler.
+fn prune_generation_runs(db: &std::path::Path) -> Result<(), String> {
+    let before = minus_core::now_ms() - 30 * 86_400_000;
+    minus_memory::with_db_write(db, |conn| {
+        for (table, old) in [("run_checkpoints", "updated_at_ms < ?1"), ("prompt_queue", "status != 'queued' AND created_at_ms < ?1")] {
+            if conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get::<_, i64>(0))? > 0 {
+                conn.execute(&format!("DELETE FROM {table} WHERE {old}"), [before])?;
             }
-        })
-        .collect();
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut removed = 0usize;
-    for (_, p) in dirs.into_iter().skip(keep_max) {
-        if std::fs::remove_dir_all(&p).is_ok() {
-            removed += 1;
         }
-    }
-    removed
+        Ok(())
+    })
 }
 
+/// Açılışta ve altı saatte bir çalışır. Bir adımın hatası ötekileri durdurmaz, `error` alanında söylenir.
 pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
-    // 1. 24 saatten eski base64 ekran görüntülerini session.db'den temizle
-    let images_cleaned = if paths.session_db.exists() {
-        minus_memory::clean_old_images(&paths.session_db, 24.0, None)
-    } else {
-        json!({ "ok": true, "cleaned": 0 })
-    };
+    use std::time::Duration;
+    let store = paths.data_dir.join("veri");
+    let mut errors: Vec<String> = Vec::new();
 
-    // 2. %TEMP%\minus (tool-outputs dahil) ve eski data/veri/tmp-attach içindeki 6 saatten eski geçici dosyaları temizle
-    let max_temp_age = std::time::Duration::from_secs(6 * 3600);
-    let mut temp_files_removed = remove_old_files(&minus_core::minus_temp_dir(), max_temp_age);
-    let tool_outputs_dir = minus_core::minus_temp_dir().join("tool-outputs");
-    if tool_outputs_dir.is_dir() {
-        temp_files_removed += remove_old_files(&tool_outputs_dir, max_temp_age);
-    }
-    let legacy_tmp = paths.data_dir.join("veri").join("tmp-attach");
-    if legacy_tmp.is_dir() {
-        temp_files_removed += remove_old_files(&legacy_tmp, std::time::Duration::from_secs(0));
+    // Temizlikten önce alınır; silinen de yedekte durur.
+    let backup = super::backup::back_up_daily(paths);
+    if let Some(error) = backup.as_ref().and_then(|b| b["error"].as_str()) {
+        errors.push(error.to_string());
     }
 
-    // 2b. Süresi dolmuş tool önbellek kayıtlarını temizle (1 saatten eski)
-    let tool_cache_db = {
-        let p1 = paths.data_dir.join("veri").join("tool-onbellek.db");
-        if p1.exists() {
-            p1
-        } else {
-            paths.root.join("veri").join("tool-onbellek.db")
-        }
-    };
-    let tool_cache_pruned =
-        minus_tools::tool_cache::prune_expired(&tool_cache_db, 3600.0).unwrap_or(0);
-
-    // 3. CDP Chrome önbelleği 50 MB'ı aşarsa sadece Cache ve Code Cache'i temizle (çerez/eklenti/oturumlara DOKUNMA!)
-    let cdp_default = paths.data_dir.join("veri").join("cdp-profile").join("Default");
-    let cache_dirs = [cdp_default.join("Cache"), cdp_default.join("Code Cache")];
-    let combined_bytes: u64 = cache_dirs.iter().map(|d| dir_size_bytes(d)).sum();
-    let mut cdp_cache_mb_freed: f64 = 0.0;
-    if combined_bytes > 50 * 1024 * 1024 {
-        for d in &cache_dirs {
-            if d.is_dir() {
-                let sz = dir_size_bytes(d);
-                if std::fs::remove_dir_all(d).is_ok() {
-                    cdp_cache_mb_freed += (sz as f64) / (1024.0 * 1024.0);
-                }
-            }
+    let mut images_cleaned = json!({ "ok": true, "images_removed": 0 });
+    if paths.session_db.exists() {
+        images_cleaned = minus_memory::clean_old_images(&paths.session_db, 24.0, None);
+        if let Some(error) = images_cleaned["error"].as_str() {
+            errors.push(format!("eski görseller: {error}"));
         }
     }
 
-    // 4. logs/*.log > 10 MB ise zstd ile arsivle (maks 3 arsiv sakla)
-    let mut logs_archived = 0usize;
-    let arsiv_dir = paths.logs_dir.join("arsiv");
-    if let Ok(entries) = std::fs::read_dir(&paths.logs_dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.is_file() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            if !(name.ends_with(".log") || name.ends_with(".jsonl")) {
-                continue;
-            }
-            // Windows'ta açık alt-süreç log dosyalarını canlıyken kesme (sparse/kilit hatasını önler).
-            if matches!(
-                name.as_str(),
-                "llama-server.log" | "llama-server.out.log" | "strata-server.log"
-            ) {
-                continue;
-            }
-            let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-            if sz > 10 * 1024 * 1024 && rotate_and_compress_log(&p, &arsiv_dir, &name) {
-                logs_archived += 1;
-            }
-        }
-    }
-    if arsiv_dir.is_dir() {
-        let mut zsts: Vec<(String, PathBuf)> = std::fs::read_dir(&arsiv_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                if n.ends_with(".zst") {
-                    Some((n, e.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        zsts.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, p) in zsts.into_iter().skip(3) {
-            let _ = std::fs::remove_file(p);
-        }
+    let mut temp_files_removed = remove_old_files(&minus_core::minus_temp_dir(), Duration::from_secs(6 * 3600));
+    temp_files_removed += remove_old_files(&store.join("tmp-attach"), Duration::ZERO);
+
+    let tool_cache_db = [store.join("tool-onbellek.db"), paths.root.join("veri").join("tool-onbellek.db")].into_iter().find(|db| db.exists());
+    let tool_cache_pruned = tool_cache_db.map_or(0, |db| {
+        minus_tools::tool_cache::prune_expired(&db, 3600.0).unwrap_or_else(|e| {
+            errors.push(format!("araç önbelleği: {e}"));
+            0
+        })
+    });
+
+    // Yalnızca önbellek; çerez, eklenti ve oturumlara dokunulmaz.
+    let browser = store.join("cdp-profile").join("Default");
+    let caches = [browser.join("Cache"), browser.join("Code Cache")].map(|dir| (dir_size_bytes(&dir), dir));
+    let mut cache_bytes_freed = 0;
+    if caches.iter().map(|(size, _)| size).sum::<u64>() > 50 * 1024 * 1024 {
+        cache_bytes_freed = caches.iter().filter(|(_, dir)| std::fs::remove_dir_all(dir).is_ok()).map(|(size, _)| size).sum();
     }
 
-    // 5. SQLite WAL dosyalarını küçült (TRUNCATE) + eski istatistik/çalışma kayıtlarını buda
-    let mut wal_checkpointed = 0usize;
-    let rag_db = paths.data_dir.join("veri").join("rag.db");
-    let profile_stats_db = paths.data_dir.join("veri").join("profile_stats.db");
-    let gen_runs_db = paths.data_dir.join("veri").join("chat_generation_runs.db");
-    let cutoff_30d_ms = minus_core::now_ms().saturating_sub(30 * 86_400 * 1000);
+    let logs_archived = audit_and_maintenance::rotate_large_logs(&paths.logs_dir, audit_and_maintenance::LOG_ROTATE_MAX_BYTES).len();
+
+    let profile_stats_db = store.join("profile_stats.db");
     if profile_stats_db.exists()
         && let Err(e) = minus_engine::ProfileStatsStore::new(&paths.data_dir).prune_old_records(90, 50_000)
     {
-        eprintln!("[minus] bakım profile_stats temizleme hatası: {e}");
+        errors.push(format!("hız istatistikleri: {e}"));
     }
+    let gen_runs_db = store.join("chat_generation_runs.db");
     if gen_runs_db.exists()
-        && let Err(e) = minus_memory::with_db_write(&gen_runs_db, |conn| {
-            let has_cp: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_checkpoints')",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0;
-            if has_cp {
-                conn.execute(
-                    "DELETE FROM run_checkpoints WHERE updated_at_ms < ?1",
-                    rusqlite::params![cutoff_30d_ms],
-                )?;
-            }
-            let has_pq: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_queue')",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0;
-            if has_pq {
-                conn.execute(
-                    "DELETE FROM prompt_queue WHERE status != 'queued' AND created_at_ms < ?1",
-                    rusqlite::params![cutoff_30d_ms],
-                )?;
-            }
-            Ok(())
-        })
+        && let Err(e) = prune_generation_runs(&gen_runs_db)
     {
-        eprintln!("[minus] bakım chat_generation_runs temizleme hatası: {e}");
+        errors.push(format!("üretim kayıtları: {e}"));
     }
-    let memories_merged = minus_memory::consolidate_memories(&paths.memory_db)
-        .ok()
-        .and_then(|v| v.get("merged").and_then(|x| x.as_u64()))
-        .unwrap_or(0);
-    let _yedek_pruned = rotate_backup_dirs(&paths.data_dir.join("yedekler"), 4)
-        + rotate_backup_dirs(&paths.root.join("yedekler"), 4);
-    for db in [&paths.session_db, &paths.memory_db, &rag_db, &profile_stats_db, &gen_runs_db] {
-        if db.exists()
-            && minus_memory::with_db_write(db, |conn| {
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            })
-            .is_ok()
-        {
+    let memories_merged = if paths.memory_db.exists() {
+        minus_memory::consolidate_memories(&paths.memory_db).map_or_else(
+            |e| {
+                errors.push(format!("hafıza: {e}"));
+                0
+            },
+            |done| done["merged"].as_u64().unwrap_or(0),
+        )
+    } else {
+        0
+    };
+
+    let mut wal_checkpointed = 0usize;
+    for db in [&paths.session_db, &paths.memory_db, &store.join("rag.db"), &profile_stats_db, &gen_runs_db] {
+        // Okuyan varsa günlük kısalmaz; sonraki bakım yeniden dener.
+        let shrink = |conn: &mut rusqlite::Connection| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
+        if db.exists() && minus_memory::with_db_write(db, shrink).is_ok_and(|busy| busy == 0) {
             wal_checkpointed += 1;
         }
     }
 
-    json!({
-        "ok": true,
+    for error in &errors {
+        eprintln!("[minus] bakım: {error}");
+    }
+    let mut report = json!({
+        "ok": errors.is_empty(),
+        "backup": backup,
         "images_cleaned": images_cleaned,
         "temp_files_removed": temp_files_removed,
         "tool_cache_pruned": tool_cache_pruned,
-        "cdp_cache_mb_freed": (cdp_cache_mb_freed * 10.0).round() / 10.0,
+        "cdp_cache_mb_freed": (cache_bytes_freed as f64 / 104_857.6).round() / 10.0,
         "logs_archived": logs_archived,
         "memories_merged": memories_merged,
         "wal_checkpointed": wal_checkpointed,
         "temp_dir": minus_core::minus_temp_dir().to_string_lossy()
-    })
+    });
+    if !errors.is_empty() {
+        report["error"] = errors.join("; ").into();
+    }
+    report
 }
 
 pub async fn api_maintenance_auto_clean(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -454,117 +293,6 @@ pub async fn api_maintenance_auto_clean(State(state): State<Arc<AppState>>) -> J
     let res = tokio::task::spawn_blocking(move || run_auto_maintenance(&paths))
         .await
         .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-    Json(res)
-}
-
-pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let paths = state.paths.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let stamp = minus_core::now_ms();
-        let yedekler_dir = paths.data_dir.join("yedekler");
-        let backup_dir = yedekler_dir.join(format!("tam-yedek-{stamp}"));
-        if let Err(e) = std::fs::create_dir_all(&backup_dir) {
-            return json!({ "ok": false, "error": e.to_string() });
-        }
-        let rag_db = paths.data_dir.join("veri").join("rag.db");
-        let tool_cache_db = {
-            let p1 = paths.data_dir.join("veri").join("tool-onbellek.db");
-            if p1.is_file() { p1 } else { paths.root.join("veri").join("tool-onbellek.db") }
-        };
-        let mcp_db = paths.data_dir.join("mcp_servers.db");
-
-        let mut files_copied = 0usize;
-        let mut total_bytes = 0u64;
-
-        let persistent_dbs: Vec<(&str, PathBuf)> = vec![
-            ("minus-memory.db", paths.memory_db.clone()),
-            ("web-session.db", paths.session_db.clone()),
-            ("rag.db", rag_db),
-            ("arac-index.db", paths.arac_index_db.clone()),
-            ("tool-onbellek.db", tool_cache_db),
-            ("mcp_servers.db", mcp_db),
-        ];
-        for (name, db_path) in persistent_dbs {
-            if !db_path.is_file() {
-                continue;
-            }
-            let tmp_vacuum = backup_dir.join(format!("{name}.vacuum.tmp"));
-            let _ = std::fs::remove_file(&tmp_vacuum);
-            let vacuum_sql = format!(
-                "VACUUM INTO '{}';",
-                tmp_vacuum.to_string_lossy().replace('\'', "''")
-            );
-            let vacuum_ok = minus_memory::with_db_write(&db_path, |conn| {
-                conn.execute_batch(&vacuum_sql)
-            })
-            .is_ok();
-            let src_for_zst = if vacuum_ok && tmp_vacuum.is_file() {
-                &tmp_vacuum
-            } else {
-                &db_path
-            };
-            let dst_zst = backup_dir.join(format!("{name}.zst"));
-            if let Ok(sz) = compress_file_zstd(src_for_zst, &dst_zst) {
-                files_copied += 1;
-                total_bytes = total_bytes.saturating_add(sz);
-            }
-            let _ = std::fs::remove_file(&tmp_vacuum);
-        }
-
-        let single_files: Vec<(&str, PathBuf)> = vec![
-            ("kurallar.md", paths.kurallar_md.clone()),
-            ("modeller.ini", paths.modeller_ini.clone()),
-            ("qwen4.yaml", paths.qwen_yaml.clone()),
-            ("todos.json", paths.todos_json.clone()),
-        ];
-        for (name, src) in single_files {
-            if src.is_file() {
-                let dst_zst = backup_dir.join(format!("{name}.zst"));
-                if let Ok(sz) = compress_file_zstd(&src, &dst_zst) {
-                    files_copied += 1;
-                    total_bytes = total_bytes.saturating_add(sz);
-                }
-            }
-        }
-        // embed-config.json yedeklenirken API anahtarını redakte et; bozuk JSON varsa ham sırrı asla yedekleme (fail-closed)
-        let embed_cfg_path = paths.data_dir.join("embed-config.json");
-        if embed_cfg_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&embed_cfg_path)
-            && let Ok(mut v) = serde_json::from_str::<Value>(&raw)
-        {
-            if let Some(obj) = v.as_object_mut() {
-                for k in ["api_key", "cf_api_token", "token", "secret"] {
-                    if obj.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
-                        obj.insert(k.to_string(), Value::String("[REDACTED]".to_string()));
-                    }
-                }
-            }
-            if let Ok(sanitized) = serde_json::to_string_pretty(&v) {
-                let tmp_embed = backup_dir.join("embed-config.sanitized.json");
-                if std::fs::write(&tmp_embed, sanitized).is_ok() {
-                    let dst_zst = backup_dir.join("embed-config.json.zst");
-                    if let Ok(sz) = compress_file_zstd(&tmp_embed, &dst_zst) {
-                        files_copied += 1;
-                        total_bytes = total_bytes.saturating_add(sz);
-                    }
-                    let _ = std::fs::remove_file(&tmp_embed);
-                }
-            }
-        }
-        files_copied += copy_dir_recursive(&paths.skills_dir, &backup_dir.join("beceriler"));
-        files_copied += copy_dir_recursive(&paths.notes_dir, &backup_dir.join("notlar"));
-        let old_backups_removed = rotate_backup_dirs(&yedekler_dir, 4);
-        json!({
-            "ok": true,
-            "backup_dir": backup_dir.to_string_lossy(),
-            "files_copied": files_copied,
-            "compressed_zstd": true,
-            "total_bytes": total_bytes,
-            "old_backups_removed": old_backups_removed
-        })
-    })
-    .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
     Json(res)
 }
 
@@ -728,10 +456,6 @@ mod tests {
         assert_eq!(dir_size_bytes_inner(&tmp, MAX_FS_WALK_DEPTH + 1), 0);
         assert_eq!(dir_size_bytes_inner(&tmp, MAX_FS_WALK_DEPTH), 5);
 
-        let dst = std::env::temp_dir().join(format!("minus_sys_dst_{}", minus_core::now_ms()));
-        assert_eq!(copy_dir_recursive_inner(&tmp, &dst, MAX_FS_WALK_DEPTH + 1), 0);
-        assert!(!dst.exists());
-
         assert_eq!(
             remove_old_files_inner(&tmp, std::time::Duration::from_secs(0), MAX_FS_WALK_DEPTH + 1),
             0
@@ -739,35 +463,6 @@ mod tests {
         assert!(sample.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::remove_dir_all(&dst);
-    }
-
-    #[test]
-    fn rotate_and_compress_log_renames_before_compression() {
-        let root = std::env::temp_dir().join(format!("minus_sys_rot_{}", minus_core::now_ms()));
-        let arsiv = root.join("arsiv");
-        std::fs::create_dir_all(&root).unwrap();
-        let log_path = root.join("app.log");
-        std::fs::write(&log_path, b"line1\nline2\n").unwrap();
-
-        assert!(rotate_and_compress_log(&log_path, &arsiv, "app.log"));
-        assert!(!log_path.exists());
-
-        let zsts: Vec<_> = std::fs::read_dir(&arsiv)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".zst"))
-            .collect();
-        assert_eq!(zsts.len(), 1);
-
-        let leftover_staging: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".rotating."))
-            .collect();
-        assert!(leftover_staging.is_empty());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

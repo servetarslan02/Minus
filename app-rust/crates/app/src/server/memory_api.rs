@@ -499,6 +499,8 @@ pub(super) async fn api_sessions_retention(
             && let Some(ids) = out.get("cleaned_ids").and_then(|v| v.as_array())
             && !ids.is_empty()
         {
+            let cleaned: Vec<String> = ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect();
+            forget_session_summaries(&state_clean.paths, &cleaned);
             let mut m_guard = state_clean.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut metrics = load_web_metrics(&state_clean.paths.web_metrics_json);
             let mut metrics_changed = false;

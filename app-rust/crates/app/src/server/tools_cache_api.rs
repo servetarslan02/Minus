@@ -322,6 +322,60 @@ fn utc_year_month_str(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::{build_api_router, tests::make_test_state};
+
+    #[tokio::test]
+    async fn backups_are_listed_restored_and_wait_for_a_running_answer() {
+        let (state, dir) = make_test_state("yedek_http");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, build_api_router(state.clone())).into_future());
+        let client = Client::new();
+        let post = async |path: &str, body: Value| -> (u16, Value) {
+            let res = client.post(format!("{base}/{path}")).json(&body).send().await.unwrap();
+            (res.status().as_u16(), res.json().await.unwrap())
+        };
+        with_db_write(&state.paths.session_db, |c| c.execute("INSERT INTO sessions (id, title, created_at) VALUES ('s1', 'Şişli', '2026-01-01T00:00:00Z')", [])).unwrap();
+        for sid in ["s1", "s2"] {
+            minus_memory::record_memory_episode(&state.paths.memory_db, sid, "Başlık", "Özet").unwrap();
+        }
+        let episodes = || -> Vec<String> {
+            let conn = open_sqlite_ro(&state.paths.memory_db).unwrap();
+            conn.prepare("SELECT session_id FROM episodes").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+
+        let (_, made) = post("maintenance/backup-all", json!({})).await;
+        assert_eq!(made["ok"], true, "{made}");
+        let deleted: Value = client.delete(format!("{base}/sessions/s1")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(deleted["ok"], true);
+        assert_eq!(episodes(), ["s2"], "silinen sohbetin özeti hafızada kalmamalı");
+
+        let job = Arc::new(StreamJob {
+            inner: Mutex::new(StreamJobInner { events: Vec::new(), done: false, cancelled: false, start_ts: now_ms(), user_text: String::new() }),
+            notify: Notify::new(),
+        });
+        state.active_streams.lock().unwrap().insert("s2".into(), job);
+        assert_eq!(post("maintenance/restore", json!({})).await.0, 409);
+        state.active_streams.lock().unwrap().clear();
+
+        let list: Value = client.get(format!("{base}/maintenance/backups")).send().await.unwrap().json().await.unwrap();
+        let (_, back) = post("maintenance/restore", json!({ "backup": list["backups"][0]["name"] })).await;
+        assert_eq!(back["ok"], true, "{back}");
+        let sessions: Value = client.get(format!("{base}/sessions")).send().await.unwrap().json().await.unwrap();
+        assert!(sessions.to_string().contains("Şişli"), "{sessions}");
+        assert_eq!(episodes(), ["s1", "s2"]);
+
+        // Bir adımın hatası gizlenmez, ötekiler yine çalışır.
+        fs::write(&state.paths.memory_db, b"cop".repeat(4000)).unwrap();
+        fs::create_dir_all(&state.paths.logs_dir).unwrap();
+        fs::write(state.paths.logs_dir.join("eski.log"), vec![b'x'; 11 << 20]).unwrap();
+        let (_, cleaned) = post("maintenance/auto-clean", json!({})).await;
+        assert_eq!((&cleaned["ok"], &cleaned["logs_archived"]), (&json!(false), &json!(1)), "{cleaned}");
+        assert!(cleaned["error"].as_str().unwrap().contains("hafıza"), "{cleaned}");
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn utc_year_month_is_deterministic() {

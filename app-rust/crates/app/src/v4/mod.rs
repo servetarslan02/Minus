@@ -1,6 +1,7 @@
 //! v4 Modüler API & Protokol Merkezi Rotaları.
 
 pub mod auth_mw;
+pub mod backup;
 pub mod engine;
 pub mod extras;
 pub mod proxy;
@@ -61,7 +62,9 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/eval/run", post(system::api_eval_run))
         .route("/api/file-history", get(system::api_file_history_list))
         .route("/api/file-history/undo", post(system::api_file_history_undo))
-        .route("/api/maintenance/backup-all", post(system::api_maintenance_backup_all))
+        .route("/api/maintenance/backup-all", post(backup::api_maintenance_backup_all))
+        .route("/api/maintenance/backups", get(backup::api_maintenance_backups))
+        .route("/api/maintenance/restore", post(backup::api_maintenance_restore))
         .route("/api/maintenance/auto-clean", post(system::api_maintenance_auto_clean))
         // Ek v4 rotaları (arşiv/dosya RAG, kütüphane, karakterler, kuyruk, ses, CDP, araştırma, YouTube, MCP import, Battle)
         .route("/api/rag/archive-sessions", post(extras::api_rag_archive_sessions))

@@ -25,7 +25,6 @@ use windows::{
 };
 
 pub const WINDOW_TITLE: &str = "Minus";
-const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 fn is_connected(which: STD_HANDLE) -> bool {
     // SAFETY: iki çağrı da yalnızca sürecin kendi tutamacını sorgular.
@@ -46,7 +45,7 @@ pub fn log_to_file(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
-    let log = open_log(&dir.join("minus.log"), MAX_LOG_BYTES)?;
+    let log = open_log(&dir.join("minus.log"))?;
     // SAFETY: tutamaç süreç kapanana dek açık kalır; sahipliği bilerek Windows'a bırakılır.
     unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(log.into_raw_handle()))? };
     eprintln!("\n[minus] {} açıldı (PID {}).", local_time(), std::process::id());
@@ -64,11 +63,8 @@ fn local_time() -> String {
     format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-/// Dolan günlük `minus.log.1` olur. Çalışan kopya silme paylaşımı vermediğinden dosyası altından çekilemez.
-fn open_log(path: &Path, max_bytes: u64) -> io::Result<File> {
-    if path.metadata().is_ok_and(|m| m.len() > max_bytes) {
-        let _ = std::fs::rename(path, path.with_extension("log.1"));
-    }
+/// Silme paylaşımı verilmez: dosya çalışan kopyanın altından çekilemez. Dolan günlüğü bakım yerinde boşaltır.
+fn open_log(path: &Path) -> io::Result<File> {
     File::options()
         .create(true)
         .append(true)
@@ -128,19 +124,19 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn full_log_rotates_but_never_under_a_running_copy() {
+    fn full_log_is_emptied_in_place_under_a_running_copy() {
         let dir = std::env::temp_dir().join(format!("minus-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("minus.log");
-        let mut first = open_log(&path, 4).unwrap();
+        let mut first = open_log(&path).unwrap();
         first.write_all(b"dolu dosya").unwrap();
-        writeln!(open_log(&path, 4).unwrap(), "ikinci").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "dolu dosyaikinci\n");
+        writeln!(open_log(&path).unwrap(), "ikinci").unwrap();
+        assert!(std::fs::rename(&path, dir.join("baska")).is_err());
+        assert_eq!(minus_tools::audit_and_maintenance::rotate_large_logs(&dir, 4), ["minus.log"]);
+        first.write_all(b"yeni").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"yeni");
         drop(first);
-        drop(open_log(&path, 4).unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), b"");
-        assert!(dir.join("minus.log.1").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
