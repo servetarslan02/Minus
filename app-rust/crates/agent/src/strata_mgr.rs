@@ -3,7 +3,7 @@
 //! (→ `strata.exe` + `strata-vision.exe`) sürecini Minus alt süreci olarak başlatır, durdurur ve
 //! `%USERPROFILE%\.strata\data\native-instances\*.json` yapılandırmalarını güvenle okur/günceller.
 
-use crate::{start_llama_server, stop_llama_server, AppState};
+use crate::{start_llama_server, stop_llama_server, strata_settings, AppState};
 use minus_core::port_open;
 use serde_json::{json, Value};
 use std::{
@@ -384,11 +384,7 @@ fn compute_resident_budget_gib_with_avail(
 pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
     let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
-    let args = v
-        .get("args")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let args = strata_settings::effective_args(&v);
     let model_name = v
         .get("model_name")
         .and_then(|x| x.as_str())
@@ -408,12 +404,7 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
     let vram_reserve_mib =
         get_arg_val(&args, "--vram-reserve-mib").unwrap_or_else(|| "512".to_string());
     let prefill = get_arg_val(&args, "--prefill").unwrap_or_else(|| "4096".to_string());
-    let spec = v
-        .get("qwen4_mtp_spec")
-        .and_then(|x| x.as_u64())
-        .map(|n| n.to_string())
-        .or_else(|| get_arg_val(&args, "--spec"))
-        .unwrap_or_else(|| "3".to_string());
+    let spec = strata_settings::spec(&v);
     let vision = v
         .get("ui_vision_enabled")
         .and_then(|x| x.as_bool())
@@ -472,7 +463,7 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
         "performance" => "performance".to_string(),
         _ => "work".to_string(),
     };
-    let spec_min_p = get_arg_val(&args, "--spec-min-p").unwrap_or_else(|| "0.5".to_string());
+    let spec_min_p = strata_settings::spec_min_p(&v);
     let kv_grow = has_arg_flag(&args, "--kv-grow");
     let kv_resident = get_arg_val(&args, "--kv-resident").unwrap_or_else(|| "0".to_string());
     let prompt_cache_spread = v
@@ -492,11 +483,7 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
     } else {
         "auto".to_string()
     };
-    let drafting = v
-        .get("drafting")
-        .and_then(|x| x.as_str())
-        .unwrap_or("auto")
-        .to_string();
+    let drafting = strata_settings::drafting(&v);
     let batch_mtp = v
         .get("batchMtp")
         .and_then(|x| x.as_bool())
@@ -567,11 +554,14 @@ pub fn parse_strata_native_config_summary(path: &Path) -> Option<Value> {
         .unwrap_or_default();
     let vision_tokens = v
         .get("vision_tokens")
+        // Motor eski varsayılan 300'ü 1024 sayar.
+        .or_else(|| v.pointer("/vision/max_tokens").filter(|n| n.as_u64() != Some(300)))
         .and_then(|x| x.as_u64())
         .map(|n| n.to_string())
         .unwrap_or_else(|| "1024".to_string());
     let vision_min_tokens = v
         .get("vision_min_tokens")
+        .or_else(|| v.pointer("/vision/min_tokens"))
         .and_then(|x| x.as_u64())
         .map(|n| n.to_string())
         .unwrap_or_else(|| "0".to_string());
@@ -696,6 +686,10 @@ pub fn list_strata_native_configs() -> Vec<Value> {
         let inst_dir = local.join("Strata").join("install");
         out.extend(collect_dir(&inst_dir, Some("strata-")));
     }
+    // Aynı modelin iki profilinden ekranda çalışanı görünsün.
+    if let Some(at) = out.iter().position(|c| c["config_path"].as_str().is_some_and(|p| is_active_strata_config(Path::new(p)))) {
+        out[..=at].rotate_right(1);
+    }
     out
 }
 
@@ -734,6 +728,10 @@ fn pick_strata_config(configs: Vec<Value>, model_hint: &str) -> Option<Value> {
         let mut matches = matching(&|name| name == hint);
         if matches.is_empty() {
             matches = matching(&|name| is_same_model_name(name, &hint));
+        }
+        // Aynı adı taşıyan iki profilden çalışanı geçerlidir.
+        if let Some(active) = matches.iter().find(|c| c["config_path"].as_str().is_some_and(|p| is_active_strata_config(Path::new(p)))) {
+            return Some((*active).clone());
         }
         if let Some(m18500) = matches.iter().find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500)) {
             return Some((*m18500).clone());
@@ -812,10 +810,13 @@ pub fn find_strata_config_for_folder(folder_dir: &Path, folder_name: &str) -> Op
 
 /// Strata `native-instances/*.json` içindeki motor ayarlarını `api_key` ve dosya yollarına dokunmadan günceller.
 pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<Value, String> {
+    strata_settings::validate_strata_patch(patch)?;
     let raw = fs::read_to_string(config_path)
         .map_err(|e| format!("Strata yapılandırması okunamadı ({}): {e}", config_path.display()))?;
     let mut cfg: Value = serde_json::from_str(strip_utf8_bom(&raw))
         .map_err(|e| format!("Strata yapılandırması JSON hatası: {e}"))?;
+    let before = cfg.clone();
+    let (shown_drafting, shown_spec) = (strata_settings::drafting(&before), strata_settings::spec(&before));
     let Some(obj) = cfg.as_object_mut() else {
         return Err("Geçersiz Strata yapılandırma nesnesi".to_string());
     };
@@ -1006,8 +1007,10 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 set_arg_val(arr, "--vram-reserve-mib", vr);
             }
         }
+    // Elle sabitlenen sayı, Strata'nın karta göre seçtiğinin yerine geçer; yalnızca kişi değiştirince sabitlenir.
     if let Some(ref sp) = spec
-        && sp.parse::<u64>().is_ok() {
+        && sp.parse::<u64>().is_ok()
+        && (*sp != shown_spec || strata_settings::pinned_value(&before, "--spec").is_some()) {
             let ua = obj
                 .entry("user_args")
                 .or_insert_with(|| json!([]))
@@ -1027,7 +1030,9 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
     }
     if let Some(ref dr) = drafting {
         let d = dr.to_ascii_lowercase();
-        if d == "auto" {
+        if d == shown_drafting {
+            // Formla birlikte değişmeden geldi.
+        } else if d == "auto" {
             obj.remove("drafting");
         } else if matches!(d.as_str(), "mtp" | "dflash2" | "off") {
             obj.insert("drafting".to_string(), json!(d));
@@ -1092,6 +1097,9 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
         && let Ok(n) = vmt.parse::<u64>() {
             if n == 0 {
                 obj.remove("vision_min_tokens");
+                if let Some(vision) = obj.get_mut("vision").and_then(|v| v.as_object_mut()) {
+                    vision.remove("min_tokens");
+                }
             } else if n <= 16384 {
                 obj.insert("vision_min_tokens".to_string(), json!(n));
             }
@@ -1161,6 +1169,7 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
         }
     }
     if let Some(ref sp) = spec
+        && *sp != shown_spec
         && let Ok(n) = sp.parse::<u64>() {
             obj.insert("qwen4_mtp_spec".to_string(), json!(n));
         }
@@ -1178,6 +1187,17 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 obj.remove("mtp");
                 obj.remove("qwen4_mtp_mode");
             }
+        }
+    }
+    // Qwen4'te tahmini kapatan tek anahtar `"mtp": false`. Üç ekran ayarından hangisi değiştiyse o belirler.
+    if strata_settings::is_qwen4(&before) {
+        let drafting_change = drafting.as_deref().map(str::to_ascii_lowercase).filter(|d| *d != shown_drafting);
+        let stopped = drafting_change.as_deref() == Some("off") || (spec.as_deref() == Some("0") && shown_spec != "0");
+        if stopped {
+            obj.insert("mtp".to_string(), json!(false));
+            obj.remove("qwen4_mtp_mode");
+        } else if drafting_change.is_some() && before["mtp"] == false {
+            obj.remove("mtp");
         }
     }
     if let Some(vis) = vision {
@@ -1201,7 +1221,10 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
             }
         }
     }
+    let shown_ram_keep = before.pointer("/env/STRATA_RAM_KEEP_GIB").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string));
+    let has_budget = before["args"].as_array().is_some_and(|args| has_arg_flag(args, "--resident-budget-gib"));
     if let Some(ref rk) = ram_keep
+        && !(has_budget && shown_ram_keep.as_deref() == Some(rk))
         && let Ok(rk_val) = rk.parse::<u64>() {
             let env_obj = obj
                 .entry("env")
@@ -1222,13 +1245,15 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 .filter(|f| f.is_finite() && *f > 0.0);
             #[cfg(not(test))]
             let (test_total_ram, test_avail_ram): (Option<f64>, Option<f64>) = (None, None);
+            // Motor açıkken boş RAM'in azlığı onun kendi payıdır; tavan ondan hesaplanırsa her kayıtta küçülür.
+            let engine_is_loaded = active_strata_profile().is_some();
             let live_ram = if test_total_ram.is_some() {
                 None
             } else {
                 detect_ram_gib()
             };
             let total_ram = test_total_ram.or_else(|| live_ram.map(|(t, _)| t)).unwrap_or(0.0);
-            let avail_ram = test_avail_ram.or_else(|| live_ram.map(|(_, a)| a));
+            let avail_ram = test_avail_ram.or_else(|| live_ram.filter(|_| !engine_is_loaded).map(|(_, a)| a));
             let budget = compute_resident_budget_gib_with_avail(total_ram, avail_ram, rk_val);
             let min_free_mib = rk_val.saturating_mul(1024);
             for arr_key in ["args", "args_written", "user_args"] {
@@ -1345,7 +1370,19 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
         }
     }
 
-    let formatted = serde_json::to_string_pretty(&cfg)
+    strata_settings::release_old_pins(obj, patch);
+    strata_settings::align(obj);
+    let restart = strata_settings::needs_restart(&before, &cfg);
+    write_strata_profile(config_path, &cfg)?;
+
+    let mut summary = parse_strata_native_config_summary(config_path)
+        .ok_or_else(|| "Güncellenen yapılandırma tekrar okunamadı".to_string())?;
+    summary["needs_restart"] = json!(restart);
+    Ok(summary)
+}
+
+fn write_strata_profile(config_path: &Path, cfg: &Value) -> Result<(), String> {
+    let formatted = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("JSON serileştirme hatası: {e}"))?;
     static CFG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1361,9 +1398,18 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
         let _ = fs::remove_file(&tmp);
         res.map_err(|e| format!("Strata yapılandırması yazılamadı: {e}"))?;
     }
+    Ok(())
+}
 
-    parse_strata_native_config_summary(config_path)
-        .ok_or_else(|| "Güncellenen yapılandırma tekrar okunamadı".to_string())
+/// Önceki sürümlerin kaydettiği ama motora ulaşmayan değerler, model açılmadan yerine taşınır.
+pub(crate) fn align_strata_profile(config_path: &Path) -> Result<(), String> {
+    let raw = fs::read_to_string(config_path).map_err(|e| e.to_string())?;
+    let mut cfg: Value = serde_json::from_str(strip_utf8_bom(&raw)).map_err(|e| e.to_string())?;
+    let before = cfg.clone();
+    if let Some(obj) = cfg.as_object_mut() {
+        strata_settings::align(obj);
+    }
+    if cfg != before { write_strata_profile(config_path, &cfg) } else { Ok(()) }
 }
 
 /// REST API üzerinden gelen Strata profil güncellemelerinde yalnızca izinli Strata profil dizinlerindeki
@@ -1818,6 +1864,9 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
     // VRAM çakışmasını önlemek için önce llama-server'ı durdur
     let _ = stop_llama_server(state);
     let _ = fs::create_dir_all(&state.paths.logs_dir);
+    if let Err(e) = align_strata_profile(&cfg_path) {
+        eprintln!("[minus-strata] profil motora uydurulamadı: {e}");
+    }
 
     let ready_file = state.paths.logs_dir.join("strata-ready.json");
     let _ = fs::remove_file(&ready_file);

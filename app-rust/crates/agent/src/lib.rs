@@ -9,6 +9,8 @@ pub use io_guard::{
 };
 pub mod strata_update;
 pub mod strata_mgr;
+mod strata_settings;
+pub use strata_settings::validate_strata_patch;
 pub use strata_mgr::{
     adopt_strata_model_profile, delete_strata_profile,
     delete_strata_profile_in_dirs, find_strata_config_for_folder, find_strata_config_for_model,
@@ -583,7 +585,7 @@ pub fn is_strata_url(base_url: &str) -> bool {
         return false;
     };
     let active_port = strata_mgr::get_active_strata_port();
-    port == 18500 || port == 47831 || active_port == Some(port)
+    port == 18500 || port == 47831 || port == minus_core::strata_port() || active_port == Some(port)
 }
 
 /// Doğrudan `llama-server` / Strata `/v1/chat/completions` SSE isteği başlatır (Aşama 6.1).
