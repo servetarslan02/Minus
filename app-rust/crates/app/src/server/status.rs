@@ -70,7 +70,9 @@ pub(super) async fn api_health(State(state): State<Arc<AppState>>) -> Json<Value
     Json(res)
 }
 
-pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub(super) async fn api_status(State(state): State<Arc<AppState>>, visitor: Option<axum::Extension<crate::v4::auth_mw::Visitor>>) -> Json<Value> {
+    // Telefon modelin durumunu görür; klasör yollarını ve motor günlüğünü görmez.
+    let remote = visitor.is_some();
     let strata_port = state.paths.strata_port;
     let llama_port = state.paths.llama_port;
     let qwen_yaml = state.paths.qwen_yaml.clone();
@@ -222,7 +224,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     Json(json!({
         "ok": true,
         "engine": if active_cloud.is_some() { "cloud" } else { "rust" },
-        "root_dir": state.paths.root.to_string_lossy(),
+        "root_dir": if remote { Value::Null } else { json!(state.paths.root.to_string_lossy()) },
         "hardware": {
             "gpu": gpu,
             "ram": ram,
@@ -239,11 +241,11 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
                 "port": state.paths.strata_port,
                 "managed_by_minus": strata_managed,
                 "installed": strata_installed,
-                "active_config_path": strata_active_cfg,
+                "active_config_path": if remote { "" } else { &*strata_active_cfg },
                 "active_model_id": strata_active_id,
                 "active_model_name": strata_active_name,
                 "live": strata_live_val,
-                "log_tail": strata_log_tail
+                "log_tail": if remote { Vec::new() } else { strata_log_tail }
             },
             "llama_server": { "running": model_up, "loading": model_loading, "port": model_port, "backend": model_backend, "llama_only_running": llama_up },
             "llama": { "running": llama_up, "starting": llama_starting, "loading": llama_loading, "port": state.paths.llama_port }
@@ -257,7 +259,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
             "cloud_name": active_cloud.as_ref().map(|c| c.name.clone()),
             "commands": {}
         },
-        "llama_models": models_json
+        "llama_models": if remote { Value::Null } else { models_json }
     }))
 }
 

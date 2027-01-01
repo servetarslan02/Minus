@@ -608,14 +608,7 @@ pub async fn v1_embeddings(
         .unwrap_or("auto")
         .to_string();
 
-    let allow_smart_cloud = !{
-        let cfg = crate::v4::auth_mw::global_auth_config()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        cfg.enabled && cfg.disable_tools_remote
-    };
     if !inputs.is_empty()
-        && allow_smart_cloud
         && let Some(embedded) = minus_rag::embed_texts(&state.paths.data_dir, minus_rag::EmbedRole::Document, &inputs).await
     {
         let (mode, vecs) = (embedded.source.label(), embedded.vectors);

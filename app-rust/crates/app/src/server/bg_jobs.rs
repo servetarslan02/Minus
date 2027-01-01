@@ -216,6 +216,17 @@ pub(crate) fn stop_bg_job_by_id(job_id: &str) -> bool {
     true
 }
 
+/// Seçilen sohbetlerin süren işlerini durdurur.
+pub(crate) fn stop_bg_jobs_of(chosen: impl Fn(&str) -> bool) {
+    let all: Vec<Arc<BgJob>> = jobs_map().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    for job in all.iter().filter(|job| job.session_id.as_deref().is_some_and(&chosen)) {
+        refresh_job_status(job);
+        if *job.status.lock().unwrap_or_else(|e| e.into_inner()) == "running" {
+            stop_bg_job_by_id(&job.id);
+        }
+    }
+}
+
 fn jobs_map() -> &'static Mutex<HashMap<String, Arc<BgJob>>> {
     BG_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }

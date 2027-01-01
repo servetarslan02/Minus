@@ -6127,10 +6127,10 @@ async fn regression_m21_kaggle_validation_atomic_json_and_unity_bad_request() {
 
 #[tokio::test]
 async fn regression_m22_eval_compare_battle_and_auth() {
-    // 1. Auth middleware must restrict compare/battle/eval when disable_tools_remote is active
-    assert!(crate::v4::auth_mw::is_tool_execution_path("/api/chat/compare"));
-    assert!(crate::v4::auth_mw::is_tool_execution_path("/api/battle/compare"));
-    assert!(crate::v4::auth_mw::is_tool_execution_path("/api/eval/run"));
+    // 1. Karşılaştırma ve sınama uçları uzaktaki hiçbir cihaza açık değildir
+    for path in ["/api/chat/compare", "/api/battle/compare", "/api/eval/run"] {
+        assert!(!crate::v4::auth_mw::is_open_to_devices("POST", path), "{path}");
+    }
 
     // 1b. Cloud error secret redaction must mask echoed API keys and Bearer tokens
     let leaked = "HTTP 401: Invalid key sk-secret1234567890 with Bearer tok_abcdefghij123";

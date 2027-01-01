@@ -100,7 +100,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/memory/global-summary", post(api_memory_global_summary))
                 .fallback(serve_static)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
-                .layer(axum::middleware::from_fn(crate::v4::auth_mw::remote_auth_middleware))
+                .layer(axum::middleware::from_fn_with_state(state.clone(), crate::v4::auth_mw::remote_auth_middleware))
                 .layer(
                     CorsLayer::new()
                         .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| {

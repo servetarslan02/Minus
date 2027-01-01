@@ -368,6 +368,7 @@ pub mod context;
 pub mod graph;
 pub mod maintenance;
 pub mod notes_skills;
+pub mod remote_marks;
 pub use context::{build_prompt_context, build_session_start_context};
 pub use graph::{
     delete_memory_edge, memory_edge_stats, query_memory_edges, query_memory_edges_scoped,

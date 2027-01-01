@@ -29,6 +29,11 @@ const EXPERTS: &[(&str, &str, &str)] = &[
     ("open_browser", "url*", "Open a URL or local media file in the side browser. tarayıcı aç göster"),
 ];
 
+#[cfg(test)]
+pub(super) fn expert_names() -> impl Iterator<Item = &'static str> {
+    EXPERTS.iter().map(|(name, ..)| *name)
+}
+
 /// `call_expert_tool` açıklaması: her uzman aracın imzası. Sabit tablodan üretildiği için turlar arasında aynı kalır.
 pub(super) fn gateway_description() -> String {
     let sigs: Vec<String> = EXPERTS.iter().map(|(n, s, _)| format!("{n}({s})")).collect();

@@ -25,6 +25,10 @@ fn execute_agent_tool_impl(
         None => return ToolExecResult::error_only("AppState eksik".to_string(), 0),
     };
     let started = std::time::Instant::now();
+    let permit = match crate::v4::remote_gate::take_permit(state, sid, name, args) {
+        Ok(permit) => permit,
+        Err(why) => return ToolExecResult::error_only(why, 0),
+    };
     if name == "powershell" || name == "shell" {
         let cmd_str = args
             .get("command")
@@ -147,6 +151,10 @@ fn execute_agent_tool_impl(
                     if let Ok(Some(st)) = child.try_wait() {
                         exited_code = Some(st.code());
                         break;
+                    }
+                    if permit.as_ref().is_some_and(|p| p.ended()) {
+                        kill_process_tree(&mut child);
+                        return ToolExecResult::error_only("Telefon bağlantısı kesildiği için komut durduruldu.".to_string(), started.elapsed().as_millis() as u64);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(80));
                 }

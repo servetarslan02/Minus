@@ -353,7 +353,11 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let hits = if raw_lim == 0 {
                 Vec::new()
             } else {
-                search_sessions_history(&state.paths.session_db, q, raw_lim.clamp(1, 50) as usize)
+                // Telefondan yazılan sohbetler başka sohbetlere talimat taşıyamasın diye burada görünmez.
+                let hidden = minus_memory::remote_marks::Hidden::load(&state.paths.session_db);
+                let lim = raw_lim.clamp(1, 50) as usize;
+                let all = search_sessions_history(&state.paths.session_db, q, lim + 50);
+                all.into_iter().filter(|h| !h["session_id"].as_str().is_some_and(|sid| hidden.contains(sid))).take(lim).collect()
             };
             truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 8000)
         }
@@ -371,9 +375,8 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                             "title": r.get::<_, String>(2).unwrap_or_default(),
                         }))
                     }) {
-                        for row in mapped.flatten() {
-                            rows.push(row);
-                        }
+                        let hidden = minus_memory::remote_marks::Hidden::load(&state.paths.session_db);
+                        rows.extend(mapped.flatten().filter(|row| !row["id"].as_str().is_some_and(|sid| hidden.contains(sid))));
                     }
             truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
         }
@@ -390,6 +393,9 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                     }
             if sid.is_empty() {
                 return Some("Kayıtlı oturum bulunamadı.".to_string());
+            }
+            if minus_memory::remote_marks::is_marked(&state.paths.session_db, &sid) {
+                return Some("Hata: Bu sohbete telefondan yazılmış; kullanıcı bilgisayarda güvenilir demeden okunamaz.".to_string());
             }
             let msgs = load_session_messages(&state.paths.session_db, &sid, None, HistoryRange::Last(24));
             truncate_utf8_chars(&serde_json::to_string_pretty(&json!({ "session_id": sid, "messages": msgs })).unwrap_or_default(), 10000)

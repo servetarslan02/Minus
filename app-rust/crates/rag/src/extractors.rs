@@ -299,9 +299,8 @@ pub fn index_conversation_archive(rag: &RagStore, session_db: &Path, limit_sessi
         && let Ok(rows) = stmt.query_map([safe_limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
-            for row in rows.flatten() {
-                sids.push(row);
-            }
+            let hidden = minus_memory::remote_marks::Hidden::load(session_db);
+            sids.extend(rows.flatten().filter(|(sid, _)| !hidden.contains(sid)));
         }
 
     for (sid, title) in sids {
@@ -372,9 +371,8 @@ pub async fn index_conversation_archive_async(
             && let Ok(rows) = stmt.query_map([safe_limit], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
-                for row in rows.flatten() {
-                    sids.push(row);
-                }
+                let hidden = minus_memory::remote_marks::Hidden::load(session_db);
+                sids.extend(rows.flatten().filter(|(sid, _)| !hidden.contains(sid)));
             }
         for (sid, title) in sids {
             let mut lines = vec![format!("# Sohbet: {title} ({sid})")];

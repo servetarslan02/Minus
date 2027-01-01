@@ -253,6 +253,7 @@ pub(super) async fn run_round_tools(
     state_bg: &Arc<AppState>,
     job_bg: &Arc<StreamJob>,
     session_id: &str,
+    turn: &crate::v4::remote_gate::Turn,
     backend_base: &str,
     request_model: &str,
     use_strata: bool,
@@ -266,6 +267,7 @@ pub(super) async fn run_round_tools(
     db_tool_history: &mut Vec<Value>,
 ) {
     let push = |b: Bytes| push_sse_event(job_bg, b);
+    let show = |event: Value| push(Bytes::from(format!("data: {event}\n\n")));
     let is_cancelled = || job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
     if is_cancelled() {
         return;
@@ -273,6 +275,11 @@ pub(super) async fn run_round_tools(
                 let calls_in_round = calls_to_run.len();
                 let mut assistant_tcs: Vec<Value> = Vec::new();
                 let mut tool_msgs: Vec<Value> = Vec::new();
+                let marked = {
+                    let (db, sid) = (state_bg.paths.session_db.clone(), session_id.to_string());
+                    tokio::task::spawn_blocking(move || minus_memory::remote_marks::is_marked(&db, &sid)).await.unwrap_or(true)
+                };
+                crate::v4::remote_gate::forget_permits(session_id);
                 // Aynı turda birden fazla salt-okunur araç varsa `JoinSet` ile paralel ön-çalıştır.
                 let mut parallel_results: HashMap<usize, ToolExecResult> = HashMap::new();
                 if calls_to_run.len() > 1
@@ -282,6 +289,7 @@ pub(super) async fn run_round_tools(
                             && is_read_only_tool(c)
                             && (web_enabled || !is_network_tool(c))
                             && !matches!(c, "list_mcp" | "web_fetch_content")
+                            && (!marked || crate::v4::remote_gate::is_harmless(c))
                     })
                 {
                     let sem = StdArc::new(tokio::sync::Semaphore::new(PARALLEL_TOOL_MAX_CONCURRENCY));
@@ -417,8 +425,18 @@ pub(super) async fn run_round_tools(
                         None
                     };
                     let cache_db = tool_cache_db_path(state_bg);
-                    let cached_hit = if let Some((_, ref c_key, ttl_secs)) = cache_spec {
-                        tool_cache::get_cached(&cache_db, c_key, &nm, ttl_secs)
+                    // Önbellekteki yanıt da bu kapıdan geçer.
+                    let parse_err = match parse_err {
+                        None if pre_res.is_none() && dedup_hit.is_none() && (web_enabled || !is_network_tool(canon_for_dedup)) => {
+                            crate::v4::remote_gate::allow(state_bg, turn, marked, job_bg, session_id, &call_id, &nm, &parsed_args, show).await.err()
+                        }
+                        other => other,
+                    };
+                    if is_cancelled() {
+                        break;
+                    }
+                    let cached_hit = if let Some((_, c_key, ttl_secs)) = cache_spec.as_ref().filter(|_| parse_err.is_none()) {
+                        tool_cache::get_cached(&cache_db, c_key, &nm, *ttl_secs)
                     } else {
                         None
                     };
@@ -598,6 +616,7 @@ pub(super) async fn run_round_tools(
                         }
                         raw_res
                     };
+                    crate::v4::remote_gate::forget_permits(session_id);
                     if let Some(dk) = dedup_key
                         && !exec_res.is_error {
                             turn_dedup.entry(dk).or_insert_with(|| exec_res.clone());

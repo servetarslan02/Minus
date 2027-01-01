@@ -5,6 +5,8 @@ pub mod engine;
 pub mod extras;
 pub mod proxy;
 pub mod rag;
+pub mod remote_api;
+pub mod remote_gate;
 pub mod system;
 pub mod ops_remote;
 
@@ -60,6 +62,21 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/remote/tunnel/start", post(system::api_remote_tunnel_start))
         .route("/api/remote/tunnel/stop", post(system::api_remote_tunnel_stop))
         .route("/api/remote/config", get(auth_mw::api_remote_config_get).post(auth_mw::api_remote_config_post))
+        // Telefon eşleştirme, cihazlar, onaylar ve acil kesme
+        .route("/api/remote/pair/start", post(remote_api::api_pair_start))
+        .route("/api/remote/pair/cancel", post(remote_api::api_pair_cancel))
+        .route("/api/remote/pair/decide", post(remote_api::api_pair_decide))
+        .route("/api/remote/pair/claim", post(remote_api::api_pair_claim))
+        .route("/api/remote/pair/poll", post(remote_api::api_pair_poll))
+        .route("/api/remote/pending", get(remote_api::api_pending))
+        .route("/api/remote/devices/{id}", post(remote_api::api_device))
+        .route("/api/remote/approvals/{id}", post(remote_api::api_approval))
+        .route("/api/remote/cut", post(remote_api::api_cut))
+        .route("/api/remote/me", get(remote_api::api_me))
+        .route("/api/remote/me/forget", post(remote_api::api_forget_me))
+        .route("/api/remote/sessions", get(remote_api::api_remote_sessions))
+        .route("/api/remote/sessions/{id}/trust", post(remote_api::api_trust_session))
+        .route("/api/remote/log", get(remote_api::api_remote_log))
         .route("/api/eval/run", post(system::api_eval_run))
         .route("/api/file-history", get(system::api_file_history_list))
         .route("/api/file-history/undo", post(system::api_file_history_undo))

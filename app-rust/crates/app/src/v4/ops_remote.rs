@@ -190,11 +190,13 @@ fn build_capabilities_payload(cfg: &RemoteAuthConfig, caller: Caller, headers: &
         // Uzaktan/LAN erişimi açıkken kimliksiz isteklerde iç güvenlik yapılandırmasını sızdırma.
         return json!({
             "ok": true,
+            "secure_pairing": super::remote_api::SECURE_PAIRING,
             "remote_auth_enabled": cfg.enabled
         });
     }
     json!({
         "ok": true,
+        "secure_pairing": super::remote_api::SECURE_PAIRING,
         "remote_auth_enabled": cfg.enabled,
         "bind_lan": cfg.bind_lan,
         "disable_tools_remote": cfg.disable_tools_remote,

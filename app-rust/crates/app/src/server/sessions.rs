@@ -280,6 +280,7 @@ pub(super) fn session_workspace(state: &AppState, sid: Option<&str>) -> PathBuf 
 
 pub(super) async fn api_create_session(
     State(state): State<Arc<AppState>>,
+    device: Option<axum::Extension<crate::v4::auth_mw::Device>>,
 ) -> Response {
     static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -330,7 +331,8 @@ pub(super) async fn api_create_session(
     })
     .await
     .map_err(|e| format!("Oturum oluşturma görevi başarısız: {e}"))
-    .and_then(|r| r);
+    .and_then(|r| r)
+    .and_then(|()| device.map_or(Ok(()), |d| minus_memory::remote_marks::mark(&state.paths.session_db, &sid, d.id())));
     match db_res {
         Ok(()) => {
             // Sandbox klasörü dosya yazıldığında tembel (lazy) olarak oluşturulur;
@@ -1071,6 +1073,7 @@ fn fork_session_in_db(
             )?;
             copied += 1;
         }
+        minus_memory::remote_marks::copy_mark(&tx, clean_sid, new_sid)?;
         tx.commit()?;
         Ok((fork_title, copied, assistant_turns))
     })

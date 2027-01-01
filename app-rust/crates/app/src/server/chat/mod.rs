@@ -138,11 +138,30 @@ pub(super) fn is_local_model_booting(state: &Arc<AppState>) -> bool {
         .any(|m| m.name == "llama-server" && m.alive)
 }
 
+/// Telefonun mesajı: yalnızca var olan sohbete, yalnızca tanınan alanlarla.
+async fn accept_remote_message(state: &Arc<AppState>, sid: &str, body: &mut Value) -> Result<(), Response> {
+    const MAX_CHARS: usize = 32_000;
+    let refuse = |status: StatusCode, error: &str| Err((status, Json(json!({ "ok": false, "error": error }))).into_response());
+    if body["content"].as_str().is_some_and(|text| text.chars().count() > MAX_CHARS) {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "Mesaj telefondan göndermek için çok uzun.");
+    }
+    let (db, id) = (state.paths.session_db.clone(), sid.to_string());
+    if !tokio::task::spawn_blocking(move || session_exists_in_db(&db, &id)).await.unwrap_or(false) {
+        return refuse(StatusCode::NOT_FOUND, "Sohbet bulunamadı.");
+    }
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|key, _| matches!(key.as_str(), "content" | "image_data_url" | "web_enabled" | "reasoning_effort"));
+    }
+    Ok(())
+}
+
 pub(super) async fn api_send_message(
     State(state): State<Arc<AppState>>,
     AxumPath(sid): AxumPath<String>,
-    Json(body): Json<Value>,
+    device: Option<axum::Extension<crate::v4::auth_mw::Device>>,
+    Json(mut body): Json<Value>,
 ) -> Response {
+    let device = device.map(|d| d.0);
     let sid_t = sid.trim();
     if sid_t.is_empty()
         || sid_t.len() > 128
@@ -152,6 +171,11 @@ pub(super) async fn api_send_message(
         || sid_t.chars().any(|c| c.is_control())
     {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçersiz oturum kimliği" }))).into_response();
+    }
+    if device.is_some()
+        && let Err(refusal) = accept_remote_message(&state, &sid, &mut body).await
+    {
+        return refusal;
     }
     // Sıkıştırma sürüyorsa hemen 409 dönmek yerine sıkıştırmanın bitmesini bekle (en fazla 90 sn).
     if is_session_compacting(&sid) {
@@ -241,6 +265,23 @@ pub(super) async fn api_send_message(
         notify: Notify::new(),
     });
 
+    if let Some(device) = &device {
+        // İşaret mesajdan önce yazılır; yazılamıyorsa mesaj da alınmaz.
+        let (db, id, by) = (state.paths.session_db.clone(), sid.clone(), device.id().to_string());
+        let marked = tokio::task::spawn_blocking(move || minus_memory::remote_marks::mark(&db, &id, &by)).await.unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = marked {
+            eprintln!("[minus] uzaktan mesaj alınamadı, sohbet işaretlenemedi: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "Mesaj kaydedilemedi; yeniden deneyin." }))).into_response();
+        }
+        if !crate::v4::remote_gate::track(device, &job) {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "ok": false, "code": "busy", "error": "Önceki mesajların yanıtı sürüyor; bitmesini bekleyin." }))).into_response();
+        }
+        // İşaret yazılırken telefon iptal edilmiş olabilir.
+        if crate::v4::auth_mw::current_level(&device.hash).is_none_or(|level| level < minus_auth::Level::Chat) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        crate::v4::auth_mw::audit(&state, "mesaj", Some(device), &sid);
+    }
     let prev_job: Option<Arc<StreamJob>> = {
         let mut map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
         // TOCTOU koruması: active_streams kilidi altındayken compaction durumunu yeniden doğrula.
@@ -290,6 +331,7 @@ pub(super) async fn api_send_message(
     let reasoning_effort_bg = reasoning_effort.clone();
     let web_enabled_bg = web_enabled;
     let turn_epoch = next_session_turn_epoch(&sid_bg);
+    let turn = crate::v4::remote_gate::Turn::new(device);
     tokio::spawn(async move {
         let _stream_guard = ActiveStreamDropGuard {
             state: state_bg.clone(),
@@ -817,6 +859,7 @@ pub(super) async fn api_send_message(
                 &state_bg,
                 &job_bg,
                 &sid_bg,
+                &turn,
                 &backend_base,
                 &request_model,
                 use_strata,
@@ -1114,8 +1157,13 @@ pub(super) async fn api_send_message(
         } else {
             final_round_text.clone()
         };
+        // Telefondan yazılan sohbet kalıcı hafızaya girmez; yoksa oradan bütün sohbetlere talimat taşınabilirdi.
+        let from_phone = {
+            let (db, sid) = (state_bg.paths.session_db.clone(), sid_bg.clone());
+            tokio::task::spawn_blocking(move || minus_memory::remote_marks::is_marked(&db, &sid)).await.unwrap_or(true)
+        };
         // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet
-        if !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
+        if !from_phone && !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
             let ep_db = state_bg.paths.memory_db.clone();
             let ep_ws = state_bg.paths.root.to_string_lossy().to_string();
             let ep_goal = session_goal
@@ -1208,7 +1256,7 @@ pub(super) async fn api_send_message(
                 snapshot_session_live_messages(&sid_bg, &active_model, &effective_effort, &messages);
                 live_history_saved = true;
             }
-            if !was_cancelled {
+            if !was_cancelled && !from_phone {
                 crate::memory::learn_from_turn(crate::memory::Memory::new(&state_bg.paths), content_bg.clone());
             }
         }

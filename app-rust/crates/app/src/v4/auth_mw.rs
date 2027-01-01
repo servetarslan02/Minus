@@ -1,23 +1,29 @@
 //! Kimin içeri gireceği. Bu bilgisayardan gelen istek engelsizdir; dışarıdan gelen istek uzaktan erişimin açık olmasını ve
-//! geçerli bir anahtar taşımasını gerektirir. Ayrımı istemcinin yazdığı `Host` değil, bağlantının adresi belirler.
+//! eşleştirilmiş bir cihazın anahtarını taşımasını gerektirir. Ayrımı istemcinin yazdığı `Host` değil, bağlantının adresi belirler.
+//! Dışarıya yalnızca `REMOTE_ROUTES` listesindeki uçlar açıktır; listeye yazılmayan, sonradan eklenen uç kapalı kalır.
 
 use axum::{
-    extract::{ConnectInfo, Request, State},
+    body::Body,
+    extract::{ConnectInfo, MatchedPath, Request, State},
     http::{header, header::HeaderName, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
 use minus_agent::AppState;
-use minus_auth::{constant_time_eq, generate_ephemeral_secret, sha256_hex, RemoteAuthConfig};
-use minus_core::AppPaths;
+use futures_util::{FutureExt, StreamExt};
+use minus_auth::{constant_time_eq, generate_ephemeral_secret, key_id, sha256_hex, Bucket, KeyError, Level, RemoteAuthConfig, Throttle};
+use minus_core::{now_ms, AppPaths};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
+    io::Write,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock},
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 #[cfg(not(debug_assertions))]
 const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
@@ -38,6 +44,128 @@ pub fn load_auth_config(paths: &AppPaths) {
     *global_auth_config().write().unwrap_or_else(|e| e.into_inner()) = RemoteAuthConfig::load(&config_path(&paths.data_dir));
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn config() -> std::sync::RwLockReadGuard<'static, RemoteAuthConfig> {
+    global_auth_config().read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ayar değişince artar; süren uzak istekler izinlerini yeniden sorar.
+static CHANGED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+static ONE_CHANGE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn put(config: RemoteAuthConfig) {
+    *global_auth_config().write().unwrap_or_else(|e| e.into_inner()) = config;
+    CHANGED.send_modify(|n| *n += 1);
+    super::remote_gate::stop_dead_turns();
+}
+
+/// Ayarı değiştirir ve diske yazar. Yazılamayan değişiklik uygulanmaz.
+pub async fn change<T: Send + 'static>(state: &AppState, edit: impl FnOnce(&mut RemoteAuthConfig) -> Result<T, String>) -> Result<(T, RemoteAuthConfig), (StatusCode, String)> {
+    let _turn = ONE_CHANGE_AT_A_TIME.lock().await;
+    let mut next = config().clone();
+    let out = edit(&mut next).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (path, saved) = (config_path(&state.paths.data_dir), next.clone());
+    let written = tokio::task::spawn_blocking(move || saved.save(&path)).await.unwrap_or_else(|e| Err(e.to_string()));
+    written.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    put(next.clone());
+    Ok((out, next))
+}
+
+/// Her şeyi hemen keser: önce bellekte, sonra diskte. Disk yazılamasa da erişim kapanmıştır; `Err` yalnızca bunu bildirir.
+pub async fn shut(state: &Arc<AppState>, keep_devices: bool) -> Result<(), String> {
+    let close = |config: &mut RemoteAuthConfig| {
+        config.enabled = false;
+        if !keep_devices {
+            config.api_keys.clear();
+            config.key_info.clear();
+        }
+    };
+    // Sürmekte olan bir ayar yazımı beklenmez; o bittiğinde de aşağıdaki ikinci tur aynı kararı yineler.
+    let mut now = config().clone();
+    close(&mut now);
+    put(now);
+    super::remote_gate::cut_everything(state);
+    let (supervisor, _turn) = (state.supervisor.clone(), ONE_CHANGE_AT_A_TIME.lock().await);
+    let mut next = config().clone();
+    close(&mut next);
+    put(next.clone());
+    let path = config_path(&state.paths.data_dir);
+    tokio::task::spawn_blocking(move || {
+        minus_auth::stop_cloudflare_tunnel(&supervisor);
+        next.save(&path)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// İsteği gönderen eşleştirilmiş cihaz.
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub hash: String,
+    pub name: String,
+    /// Bu bağlantıdaki düzeyi.
+    pub level: Level,
+}
+
+impl Device {
+    pub fn id(&self) -> &str {
+        key_id(&self.hash)
+    }
+
+    pub fn describe(&self) -> Value {
+        json!({ "id": self.id(), "name": self.name })
+    }
+}
+
+/// Cihazın şu anki düzeyi; erişimi kalmadıysa `None`.
+pub fn current_level(hash: &str) -> Option<Level> {
+    let config = config();
+    config.is_live(hash, now_ms()).then(|| config.level_of(hash, false))
+}
+
+#[derive(Clone, Default)]
+struct Seen {
+    last_ms: i64,
+    from: String,
+    action: String,
+    connections: usize,
+}
+
+static SEEN: LazyLock<Mutex<HashMap<String, Seen>>> = LazyLock::new(Default::default);
+/// Yanlış anahtar ve yanlış kod ayrı sayılır: anahtarı iptal edilmiş telefonun eski sayfası yeni eşleştirmeyi kilitlemesin.
+static WRONG: LazyLock<Mutex<HashMap<&'static str, Throttle>>> = LazyLock::new(Default::default);
+static REQUESTS: LazyLock<Mutex<Bucket<String>>> = LazyLock::new(|| Mutex::new(Bucket::new(600, Duration::from_secs(60))));
+static MESSAGES: LazyLock<Mutex<Bucket<String>>> = LazyLock::new(|| Mutex::new(Bucket::new(20, Duration::from_secs(60))));
+const MAX_CONNECTIONS: usize = 16;
+/// 8 MB görsel, base64 ve mesajla birlikte.
+const SEND_BODY: usize = 12 * 1024 * 1024;
+const SMALL_BODY: usize = 16 * 1024;
+const LOG_BYTES: u64 = 1024 * 1024;
+
+pub fn log_path(paths: &AppPaths) -> PathBuf {
+    paths.logs_dir.join("uzaktan-erisim.log")
+}
+
+/// Uzaktan erişim günlüğüne bir satır. Anahtar, kod ve mesaj metni yazılmaz.
+pub fn audit(state: &AppState, event: &str, device: Option<&Device>, detail: &str) {
+    static ONE_LINE: Mutex<()> = Mutex::new(());
+    let _turn = lock(&ONE_LINE);
+    let path = log_path(&state.paths);
+    let detail: String = detail.chars().take(600).collect();
+    let line = json!({ "ms": now_ms(), "event": event, "device": device.map(Device::describe), "detail": detail });
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_BYTES) {
+        let _ = std::fs::rename(&path, path.with_extension("log.onceki"));
+    }
+    let _ = std::fs::create_dir_all(&state.paths.logs_dir);
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = written {
+        eprintln!("[minus] uzaktan erişim günlüğü yazılamadı: {e}");
+    }
+}
+
 /// İsteğin geldiği yer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
@@ -48,7 +176,10 @@ pub enum Caller {
 }
 
 /// Tünel ve vekil sunucular isteği bu bilgisayardan iletir; gerçek istemciyi bu başlıklarla söylerler.
-const FORWARDED_BY: &[&str] = &["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "cf-ray", "tailscale-user-login"];
+const FORWARDED_BY: &[&str] = &[
+    "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-server", "x-original-forwarded-for", "x-real-ip",
+    "x-client-ip", "x-cluster-client-ip", "true-client-ip", "via", "cf-connecting-ip", "cf-ray", "tailscale-user-login", "tailscale-funnel-request",
+];
 
 fn is_loopback_name(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
@@ -128,106 +259,40 @@ fn is_same_origin(origin: &str, host: &str) -> bool {
     origin.split_once("://").is_some_and(|(scheme, authority)| matches!(scheme, "http" | "https") && authority.eq_ignore_ascii_case(host))
 }
 
-pub(crate) fn is_tool_execution_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/shell"
-            | "/api/tools/call"
-            | "/api/tools/cache/clear"
-            | "/api/mcp/call"
-            | "/api/mcps"
-            | "/api/unity/call"
-            | "/api/chat/compare"
-            | "/api/battle/compare"
-            | "/api/eval/run"
-            | "/api/file"
-            | "/api/file-history"
-            | "/api/local-media"
-            | "/api/local-image"
-            | "/api/reveal-file"
-            | "/api/health-report"
-            | "/api/dialog/pick"
-            | "/api/audio/control"
-            | "/api/models/server"
-            | "/api/models/ini"
-            | "/api/models/configure"
-            | "/api/strata/server"
-            | "/api/scheduled-tasks"
-            | "/api/upload-drop"
-            | "/api/undo/revert-files"
-            | "/api/maintenance"
-            | "/api/backup"
-            | "/api/config"
-            | "/api/skills"
-            | "/api/logs"
-            | "/api/notes"
-            | "/api/todos"
-            | "/api/memory/backup"
-            | "/api/memory/prune"
-            | "/api/memory/global-summary"
-            | "/api/sessions/retention"
-            | "/api/sessions/clean-images"
-            | "/api/rag/sync-folder"
-            | "/api/rag/search"
-            | "/api/rag/stats"
-            | "/api/rag/ingest"
-            | "/api/rag/ingest-file"
-            | "/api/rag/archive-sessions"
-            | "/api/rag/embed/config"
-            | "/api/rag/embed/control"
-            | "/api/rag/embed/test"
-            | "/api/notes/search"
-            | "/api/sessions/search"
-            | "/api/file-history/diff"
-            | "/api/memory"
-            | "/api/monitor"
-            | "/api/library/templates"
-            | "/api/characters"
-            | "/api/agents/launch-profile"
-            | "/api/youtube/transcript"
-            | "/api/chat/extract-attachment"
-            | "/api/tool-tasks"
-            | "/api/web-search"
-            | "/api/research/run"
-            | "/mcp"
-    ) || path.starts_with("/api/file/")
-        || path.starts_with("/api/monitor/")
-        || path.starts_with("/api/library/")
-        || path.starts_with("/api/characters/")
-        || path.starts_with("/api/file-history/")
-        || path.starts_with("/api/audio/")
-        || path.starts_with("/api/queue/")
-        || path.starts_with("/api/hooks/")
-        || path.starts_with("/api/notes/")
-        || path.starts_with("/api/todos/")
-        || path.starts_with("/api/tools/cache/")
-        || path.starts_with("/api/remote/")
-        || path.starts_with("/api/mcp/")
-        || path.starts_with("/api/mcps/")
-        || path.starts_with("/api/cloud/")
-        || path.starts_with("/api/workspace/")
-        || path.starts_with("/api/project/git")
-        || path.starts_with("/api/browser/")
-        || path.starts_with("/api/cdp/")
-        || path.starts_with("/api/kaggle/")
-        || path.starts_with("/api/scheduled-tasks/")
-        || path.starts_with("/api/strata/")
-        || path.starts_with("/api/maintenance/")
-        || path.starts_with("/api/engine/kv-slot/")
-        || path.starts_with("/api/tool-tasks/")
-        || path.starts_with("/api/logs/")
-        || path.starts_with("/api/unity/")
-        || path.starts_with("/api/memory/")
-        || path.starts_with("/v1/")
-        || path.starts_with("/lean/v1/")
-        || path.starts_with("/mcp/")
-        || path.starts_with("/api/skills/")
-        || path.starts_with("/api/system/")
-        || (path.starts_with("/api/sessions/")
-            && (path.ends_with("/send")
-                || path.ends_with("/truncate")
-                || path.ends_with("/compact")
-                || path.ends_with("/fork")))
+/// Bir ucun dışarıdan kullanılması için gereken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// Eşleştirilmemiş cihaza da açık.
+    Nothing,
+    Level(Level),
+}
+
+/// Dışarıya açık uçların tamamı: yöntem, yol kalıbı, gereken düzey.
+const REMOTE_ROUTES: &[(Method, &str, Need)] = &[
+    (Method::GET, "/api/ping", Need::Nothing),
+    (Method::GET, "/api/capabilities", Need::Nothing),
+    (Method::POST, "/api/remote/pair/claim", Need::Nothing),
+    (Method::POST, "/api/remote/pair/poll", Need::Nothing),
+    (Method::GET, "/api/remote/me", Need::Level(Level::Read)),
+    (Method::POST, "/api/remote/me/forget", Need::Level(Level::Read)),
+    (Method::GET, "/api/status", Need::Level(Level::Read)),
+    (Method::GET, "/api/sessions", Need::Level(Level::Read)),
+    (Method::GET, "/api/sessions/{id}", Need::Level(Level::Read)),
+    (Method::GET, "/api/sessions/{id}/stream", Need::Level(Level::Read)),
+    (Method::POST, "/api/sessions", Need::Level(Level::Chat)),
+    (Method::POST, SEND_ROUTE, Need::Level(Level::Chat)),
+    (Method::POST, "/api/sessions/{id}/stop", Need::Level(Level::Chat)),
+];
+const SEND_ROUTE: &str = "/api/sessions/{id}/send";
+
+fn need_of(method: &Method, route: &str) -> Option<Need> {
+    let method = if *method == Method::HEAD { &Method::GET } else { method };
+    REMOTE_ROUTES.iter().find(|(m, r, _)| m == method && *r == route).map(|(.., need)| *need)
+}
+
+#[cfg(test)]
+pub(crate) fn is_open_to_devices(method: &str, route: &str) -> bool {
+    need_of(&method.parse().unwrap(), route).is_some()
 }
 
 const COOKIE: &str = "minus_remote";
@@ -240,34 +305,66 @@ fn cookie_for(key_hash: &str) -> Option<String> {
     Some(sha256_hex(format!("{secret}:{key_hash}").as_bytes()))
 }
 
-fn has_cookie(headers: &HeaderMap, config: &RemoteAuthConfig) -> bool {
+/// Çerezin sahibi olan anahtarın özeti.
+fn cookie_owner<'a>(headers: &HeaderMap, config: &'a RemoteAuthConfig) -> Option<&'a String> {
     let sent: Vec<&str> = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).collect();
-    !sent.is_empty() && config.api_keys.iter().filter_map(|hash| cookie_for(hash)).any(|good| sent.iter().any(|c| constant_time_eq(c.as_bytes(), good.as_bytes())))
+    if sent.is_empty() {
+        return None;
+    }
+    let owns = |hash: &&String| cookie_for(hash).is_some_and(|good| sent.iter().any(|c| constant_time_eq(c.as_bytes(), good.as_bytes())));
+    config.api_keys.iter().find(owns).filter(|hash| config.is_live(hash, now_ms()))
 }
 
-/// Yanlış anahtar denemesini günlüğe yazar; aynı kaynaktan gelenleri dakikada bir kez.
-fn note_wrong_key(peer: Option<IpAddr>, headers: &HeaderMap) {
-    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-    let forwarded = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"].iter().find_map(|name| text(headers, *name)?.split(',').next_back()?.trim().parse().ok());
-    let source = forwarded.or(peer).map_or("bilinmeyen adres".to_string(), |ip: IpAddr| ip.to_string());
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_ref().is_none_or(|(seen, at)| *seen != source || at.elapsed() > Duration::from_secs(60)) {
-        eprintln!("[minus] uzaktan erişim: {source} yanlış anahtarla denedi.");
-        *last = Some((source, Instant::now()));
+/// İsteği gönderenin adresi. Vekilin yazdığı başlığa yalnızca bağlantı bu bilgisayardan geliyorsa bakılır; ağdaki biri onu uydurabilir.
+fn source_of(peer: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
+    let forwarded = || ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"].iter().find_map(|name| text(headers, *name)?.split(',').next_back()?.trim().parse::<IpAddr>().ok());
+    let peer = peer.unwrap_or(IpAddr::from([0, 0, 0, 0])).to_canonical();
+    if peer.is_loopback() { forwarded().unwrap_or(peer) } else { peer }
+}
+
+/// Tailscale'in cihazlara verdiği adresler (100.64.0.0/10 ve fd7a:115c:a1e0::/48).
+pub fn is_tailnet(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
+}
+
+/// Anahtar yolda şifreli mi taşındı? HTTPS'i bu bilgisayardaki vekil söyler; Tailscale kendi ağını zaten şifreler.
+fn is_encrypted(peer: Option<IpAddr>, host: &str, headers: &HeaderMap) -> bool {
+    let Some(peer) = peer.map(|ip| ip.to_canonical()) else { return false };
+    if peer.is_loopback() {
+        return text(headers, "x-forwarded-proto") == Some("https") || headers.contains_key("tailscale-user-login");
+    }
+    is_tailnet(peer) && (host.ends_with(".ts.net") || host.parse().is_ok_and(is_tailnet))
 }
 
 struct Pass {
     caller: Caller,
     cookie: Option<String>,
+    device: Option<Device>,
+    encrypted: bool,
+    from: IpAddr,
 }
 
-fn judge(method: &Method, path: &str, headers: &HeaderMap, peer: Option<IpAddr>, config: &RemoteAuthConfig) -> Result<Pass, (StatusCode, String)> {
-    let deny = |status: StatusCode, why: &str| Err((status, why.to_string()));
+struct Refusal {
+    status: StatusCode,
+    code: &'static str,
+    why: String,
+    retry_after: Option<u64>,
+}
+
+fn refuse(status: StatusCode, code: &'static str, why: &str) -> Refusal {
+    Refusal { status, code, why: why.to_string(), retry_after: None }
+}
+
+/// `route`: eşleşen yol kalıbı; yoksa istek arayüzün bir dosyası içindir.
+fn judge(method: &Method, route: Option<&str>, headers: &HeaderMap, peer: Option<IpAddr>, config: &RemoteAuthConfig) -> Result<Pass, Refusal> {
+    let deny = |status: StatusCode, code: &'static str, why: &str| Err(refuse(status, code, why));
     let host = text(headers, header::HOST).unwrap_or("");
     let host_only = extract_host_only(host);
     if host_only.is_empty() {
-        return deny(StatusCode::FORBIDDEN, "Geçersiz veya boş Host başlığı.");
+        return deny(StatusCode::FORBIDDEN, "host", "Geçersiz veya boş Host başlığı.");
     }
     let caller = caller_of(peer, &host_only, headers);
     let changes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
@@ -278,43 +375,84 @@ fn judge(method: &Method, path: &str, headers: &HeaderMap, peer: Option<IpAddr>,
             Caller::Remote => is_same_origin(origin, host),
         });
         if !allowed {
-            return deny(StatusCode::FORBIDDEN, "Origin izin listesi dışında.");
+            return deny(StatusCode::FORBIDDEN, "origin", "Origin izin listesi dışında.");
         }
     } else if changes && text(headers, "sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
-        return deny(StatusCode::FORBIDDEN, "Cross-site mutating istek engellendi (Sec-Fetch-Site).");
+        return deny(StatusCode::FORBIDDEN, "origin", "Cross-site mutating istek engellendi (Sec-Fetch-Site).");
     }
+    let pass = Pass { caller, cookie: None, device: None, encrypted: is_encrypted(peer, &host_only, headers), from: source_of(peer, headers) };
     if caller == Caller::Local {
-        return Ok(Pass { caller, cookie: None });
-    }
-    // Kimlik istemez; ayrıntıyı yalnızca anahtarı olana gösterir.
-    if path == "/api/capabilities" && config.enabled {
-        return Ok(Pass { caller, cookie: None });
+        return Ok(pass);
     }
     if !config.enabled {
-        return deny(StatusCode::FORBIDDEN, "Uzaktan erişim kapalı. Bilgisayardaki Minus'ta Proxy sekmesinden açın.");
+        return deny(StatusCode::FORBIDDEN, "off", KeyError::Off.message());
+    }
+    let need = match route {
+        None if !changes => Need::Nothing,
+        None => return deny(StatusCode::NOT_FOUND, "closed", "Böyle bir uç yok."),
+        // Kapalı ucun kapalı olduğunu anahtarsız sorana söylemeden önce kimlik istenir.
+        Some(route) => need_of(method, route).unwrap_or(Need::Level(Level::Read)),
+    };
+    if need == Need::Nothing {
+        return Ok(pass);
     }
     let (api_key, auth) = (text(headers, "x-api-key"), text(headers, header::AUTHORIZATION));
-    let cookie = match config.authorize(api_key, auth) {
-        Ok(key) => cookie_for(key),
-        Err(_) if !changes && has_cookie(headers, config) => None,
-        Err(why) => {
-            if api_key.or(auth).is_some() {
-                note_wrong_key(peer, headers);
+    let (hash, cookie) = match config.authorize(api_key, auth) {
+        Ok(hash) => (hash, cookie_for(hash)),
+        Err(error) => match cookie_owner(headers, config).filter(|_| !changes) {
+            Some(hash) => (hash.as_str(), None),
+            None => {
+                let code = match error {
+                    KeyError::Off => "off",
+                    KeyError::Missing => "unpaired",
+                    KeyError::Wrong => "wrong_key",
+                    KeyError::Expired => "expired",
+                };
+                return deny(StatusCode::UNAUTHORIZED, code, error.message());
             }
-            return deny(StatusCode::UNAUTHORIZED, why);
-        }
+        },
     };
-    if changes && path.starts_with("/api/remote/") {
-        return deny(StatusCode::FORBIDDEN, "Uzaktan erişim ayarı yalnızca bu bilgisayardan değiştirilir.");
+    let level = config.level_of(hash, !pass.encrypted);
+    let Some(Need::Level(wanted)) = route.and_then(|route| need_of(method, route)) else {
+        return deny(StatusCode::FORBIDDEN, "closed", "Bu işlem uzaktan kapalı; yalnızca bilgisayardan yapılır.");
+    };
+    if level < wanted {
+        let allowed = config.key_info.get(hash).is_some_and(|info| info.level >= wanted);
+        return if allowed {
+            deny(StatusCode::FORBIDDEN, "insecure", "Bu cihazın anahtarı şifresiz bağlantıdan geçti, o yüzden yalnızca okuyabilir. Tailscale gibi şifreli bir yoldan yeniden eşleştirin.")
+        } else {
+            deny(StatusCode::FORBIDDEN, "level", "Bu cihazın izni buna yetmiyor. Düzeyi bilgisayardaki Minus'tan yükseltebilirsiniz.")
+        };
     }
-    if config.disable_tools_remote && (changes || is_tool_execution_path(path)) {
-        return deny(StatusCode::FORBIDDEN, "Uzaktan erişimde araç çalıştırma kapalı (disable_tools_remote).");
-    }
-    Ok(Pass { caller, cookie })
+    let name = config.key_info.get(hash).map(|info| info.name.clone()).unwrap_or_default();
+    Ok(Pass { cookie, device: Some(Device { hash: hash.to_string(), name, level }), ..pass })
 }
 
-fn is_protected_path(path: &str) -> bool {
-    path != "/api/ping" && (["/api/", "/v1/", "/lean/v1/", "/mcp/"].iter().any(|p| path.starts_with(p)) || matches!(path, "/mcp" | "/metrics"))
+/// Bekleme süresindeki kaynağa kalan saniye. `what`: "anahtar" ya da "kod".
+pub fn blocked_for(what: &'static str, from: IpAddr) -> Option<u64> {
+    lock(&WRONG).entry(what).or_default().blocked(from, Instant::now()).map(|left| left.as_secs() + 1)
+}
+
+pub fn note_wrong(state: &AppState, what: &'static str, from: IpAddr) {
+    let count = lock(&WRONG).entry(what).or_default().failed(from, Instant::now());
+    // Her deneme değil, sayının katlandığı denemeler yazılır; günlük doldurularak eski kayıtlar silinemesin.
+    if count.is_power_of_two() {
+        audit(state, "yanlış deneme", None, &format!("{from}: {what}, {count}. deneme"));
+        eprintln!("[minus] uzaktan erişim: {from} adresinden yanlış {what}, {count}. deneme.");
+    }
+}
+
+pub fn too_many(seconds: u64) -> Response {
+    let refusal = Refusal { retry_after: Some(seconds), ..refuse(StatusCode::TOO_MANY_REQUESTS, "slow_down", "Çok fazla deneme. Biraz bekleyin.") };
+    refused(refusal)
+}
+
+fn refused(refusal: Refusal) -> Response {
+    let mut response = (refusal.status, Json(json!({ "ok": false, "error": refusal.why, "code": refusal.code }))).into_response();
+    if let Some(seconds) = refusal.retry_after {
+        response.headers_mut().insert(header::RETRY_AFTER, seconds.into());
+    }
+    attach_security_headers(response)
 }
 
 fn attach_security_headers(mut resp: Response) -> Response {
@@ -328,56 +466,239 @@ fn attach_security_headers(mut resp: Response) -> Response {
     resp
 }
 
-pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
-    if !is_protected_path(req.uri().path()) {
+fn is_protected_path(path: &str) -> bool {
+    path != "/api/ping" && (["/api/", "/v1/", "/lean/v1/", "/mcp/"].iter().any(|p| path.starts_with(p)) || matches!(path, "/mcp" | "/metrics"))
+}
+
+pub async fn remote_auth_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let verdict = check(&req, &config());
+    // Arayüzün dosyaları bu bilgisayarda denetimsizdir; `Origin` taşıyan modül istekleri de buna girer.
+    if !is_protected_path(req.uri().path()) && is_local(&req) {
         return attach_security_headers(next.run(req).await);
     }
-    let verdict = {
-        let config = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
-        check(&req, &config)
-    };
-    admit(req, next, verdict).await
+    admit(&state, req, next, verdict).await
 }
 
-fn check(req: &Request, config: &RemoteAuthConfig) -> Result<Pass, (StatusCode, String)> {
+fn peer_of(req: &Request) -> Option<IpAddr> {
     // Gerçek sunucu adresi hep verir; yalnızca testler vermeden kurar.
-    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).or(cfg!(test).then_some(IpAddr::from([127, 0, 0, 1])));
-    judge(req.method(), req.uri().path(), req.headers(), peer, config)
+    req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).or(cfg!(test).then_some(IpAddr::from([127, 0, 0, 1])))
 }
 
-async fn admit(mut req: Request, next: Next, verdict: Result<Pass, (StatusCode, String)>) -> Response {
+fn is_local(req: &Request) -> bool {
+    let host = extract_host_only(text(req.headers(), header::HOST).unwrap_or(""));
+    caller_of(peer_of(req), &host, req.headers()) == Caller::Local
+}
+
+fn check(req: &Request, config: &RemoteAuthConfig) -> Result<Pass, Refusal> {
+    let route = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str);
+    judge(req.method(), route, req.headers(), peer_of(req), config)
+}
+
+/// Süren uzak istek; düşünce bağlantı sayısı azalır.
+struct Connection(String);
+
+impl Connection {
+    fn open(hash: &str) -> Option<Self> {
+        let mut seen = lock(&SEEN);
+        let entry = seen.entry(hash.to_string()).or_default();
+        if entry.connections >= MAX_CONNECTIONS {
+            return None;
+        }
+        entry.connections += 1;
+        Some(Self(hash.to_string()))
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(entry) = lock(&SEEN).get_mut(&self.0) {
+            entry.connections = entry.connections.saturating_sub(1);
+        }
+    }
+}
+
+/// Cihazın erişimi bitince (iptal, süre, kapatma) tamamlanır.
+async fn access_ends(hash: Option<String>) {
+    let Some(hash) = hash else { return std::future::pending().await };
+    let mut changed = CHANGED.subscribe();
+    loop {
+        let (live, left) = {
+            let config = config();
+            let now = now_ms();
+            let end = config.key_info.get(&hash).map_or(0, |info| info.expires_ms);
+            (config.is_live(&hash, now), if end == 0 { i64::MAX } else { end - now })
+        };
+        if !live {
+            return;
+        }
+        // Uzun uyku parçalanır: bilgisayar uyuyup uyanınca saat ileri gitmiş olabilir.
+        let nap = Duration::from_millis(left.clamp(1, 60_000) as u64);
+        tokio::select! {
+            _ = changed.changed() => {}
+            () = tokio::time::sleep(nap) => {}
+        }
+    }
+}
+
+async fn admit(state: &Arc<AppState>, mut req: Request, next: Next, verdict: Result<Pass, Refusal>) -> Response {
     let pass = match verdict {
         Ok(pass) => pass,
-        Err((status, error)) => return attach_security_headers((status, Json(json!({ "ok": false, "error": error }))).into_response()),
+        Err(refusal) => {
+            if refusal.code == "wrong_key" {
+                let from = source_of(peer_of(&req), req.headers());
+                if let Some(seconds) = blocked_for("anahtar", from) {
+                    return too_many(seconds);
+                }
+                note_wrong(state, "anahtar", from);
+            }
+            return refused(refusal);
+        }
     };
+    req.extensions_mut().insert(pass.caller);
+    if pass.caller == Caller::Local {
+        return attach_security_headers(next.run(req).await);
+    }
+    req.extensions_mut().insert(Visitor { from: pass.from, encrypted: pass.encrypted });
+    let sending = req.extensions().get::<MatchedPath>().is_some_and(|p| p.as_str() == SEND_ROUTE) && req.method() == Method::POST;
+    let limit = if sending { SEND_BODY } else { SMALL_BODY };
+    if text(req.headers(), header::CONTENT_LENGTH).and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > limit) {
+        return refused(refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "İstek çok büyük."));
+    }
+    // Boyunu söylemeyen istek de sınırda kesilir; yönlendiricinin kendi sınırı yerel yüklemeler için çok daha geniştir.
+    let mut left = limit;
+    let parts = std::mem::take(req.body_mut()).into_data_stream().map(move |part| {
+        let part = part.map_err(std::io::Error::other)?;
+        left = left.checked_sub(part.len()).ok_or_else(|| std::io::Error::other("istek çok büyük"))?;
+        Ok::<_, std::io::Error>(part)
+    });
+    *req.body_mut() = Body::from_stream(parts);
+    let Some(device) = pass.device.clone() else {
+        return attach_security_headers(no_store(next.run(req).await));
+    };
+    let now = Instant::now();
+    if !lock(&REQUESTS).take(device.hash.clone(), now) || (sending && !lock(&MESSAGES).take(device.hash.clone(), now)) {
+        return too_many(5);
+    }
+    let Some(connection) = Connection::open(&device.hash) else { return too_many(5) };
+    let did = match req.extensions().get::<MatchedPath>().map(MatchedPath::as_str) {
+        Some(SEND_ROUTE) => Some("mesaj yazdı"),
+        Some("/api/sessions/{id}/stop") => Some("yanıtı durdurdu"),
+        Some("/api/sessions") if req.method() == Method::POST => Some("sohbet açtı"),
+        _ => None,
+    };
+    note_seen(state, &device, pass.from, pass.encrypted, did).await;
+
     let known = pass.cookie.as_ref().is_none_or(|c| req.headers().get_all(header::COOKIE).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(c.as_str()))));
     let secure = text(req.headers(), "x-forwarded-proto") == Some("https");
-    req.extensions_mut().insert(pass.caller);
-    let mut response = next.run(req).await;
+    // Kendini silen telefon yanıtını alabilsin.
+    let forgets = req.extensions().get::<MatchedPath>().is_some_and(|p| p.as_str() == "/api/remote/me/forget");
+    let hash = (!forgets).then(|| device.hash.clone());
+    req.extensions_mut().insert(device);
+    let mut response = tokio::select! {
+        biased;
+        () = access_ends(hash.clone()) => return refused(refuse(StatusCode::UNAUTHORIZED, "wrong_key", KeyError::Wrong.message())),
+        response = next.run(req) => response,
+    };
     if let Some(cookie) = pass.cookie.filter(|_| !known)
         && let Ok(value) = HeaderValue::from_str(&format!("{COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Strict{}", if secure { "; Secure" } else { "" }))
     {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
-    attach_security_headers(response)
+    // Canlı akış da erişim bittiği an kapanır.
+    let response = response.map(|body| {
+        let stream = body.into_data_stream().take_until(access_ends(hash).boxed());
+        Body::from_stream(stream.map(move |part| {
+            let _open = &connection;
+            part
+        }))
+    });
+    attach_security_headers(no_store(response))
 }
 
-fn describe(config: &RemoteAuthConfig) -> Value {
+#[cfg(test)]
+pub(crate) fn reset_limits() {
+    lock(&WRONG).clear();
+    *lock(&MESSAGES) = Bucket::new(20, Duration::from_secs(60));
+    *lock(&REQUESTS) = Bucket::new(600, Duration::from_secs(60));
+}
+
+/// Dışarıdan gelen isteğin adresi ve yolu.
+#[derive(Clone, Copy, Debug)]
+pub struct Visitor {
+    pub from: IpAddr,
+    pub encrypted: bool,
+}
+
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn note_seen(state: &Arc<AppState>, device: &Device, from: IpAddr, encrypted: bool, did: Option<&str>) {
+    const SAVE_EVERY_MS: i64 = 60 * 60 * 1000;
+    let now = now_ms();
+    {
+        let mut seen = lock(&SEEN);
+        let entry = seen.entry(device.hash.clone()).or_default();
+        entry.last_ms = now;
+        entry.from = from.to_string();
+        if did.is_some() || entry.action.is_empty() {
+            entry.action = did.unwrap_or("sohbetlere baktı").to_string();
+        }
+    }
+    let info = config().key_info.get(&device.hash).cloned().unwrap_or_default();
+    let newly_exposed = !encrypted && !info.exposed;
+    if newly_exposed || now - info.last_seen_ms > SAVE_EVERY_MS {
+        let hash = device.hash.clone();
+        let saved = change(state, move |config| {
+            let Some(kept) = config.api_keys.get(&hash).cloned() else { return Ok(()) };
+            let info = config.key_info.entry(kept).or_default();
+            info.exposed |= !encrypted;
+            info.last_seen_ms = now;
+            Ok(())
+        })
+        .await;
+        if let Err((_, e)) = saved {
+            eprintln!("[minus] uzaktan erişim: cihaz kaydı yazılamadı: {e}");
+        }
+        if newly_exposed {
+            audit(state, "şifresiz bağlantı", Some(device), &from.to_string());
+        }
+    }
+}
+
+/// Cihaz listesi, bu oturumda görülenlerle birlikte.
+pub fn devices(config: &RemoteAuthConfig) -> Vec<Value> {
+    let seen = lock(&SEEN);
+    let mut list = config.list_keys();
+    for row in &mut list {
+        let Some(live) = row["id"].as_str().and_then(|id| seen.get(config.hash_of_id(id)?)) else { continue };
+        row["last_seen_ms"] = json!(live.last_ms);
+        row["last_ip"] = json!(live.from);
+        row["last_action"] = json!(live.action);
+        row["connections"] = json!(live.connections);
+    }
+    list
+}
+
+pub fn describe(config: &RemoteAuthConfig) -> Value {
     let active_bind_lan = crate::server::actual_bind_lan();
     json!({
         "ok": true,
+        "secure_pairing": super::remote_api::SECURE_PAIRING,
         "enabled": config.enabled,
         "bind_lan": config.bind_lan,
         "active_bind_lan": active_bind_lan,
         "restart_required": config.bind_lan != active_bind_lan,
         "disable_tools_remote": config.disable_tools_remote,
+        "allow_plain_http": config.allow_plain_http,
         "key_count": config.api_keys.len(),
-        "keys": config.list_keys(),
+        "keys": devices(config),
     })
 }
 
 pub async fn api_remote_config_get() -> Json<Value> {
-    Json(describe(&global_auth_config().read().unwrap_or_else(|e| e.into_inner())))
+    Json(describe(&config()))
 }
 
 /// İstenen değişikliği uygular; yeni üretilen anahtarı döner. Erişimi açan istek anahtarsız bırakılmaz.
@@ -391,6 +712,7 @@ fn apply(config: &mut RemoteAuthConfig, body: &Value) -> Result<Option<String>, 
     }
     config.bind_lan = wish("bind_lan").unwrap_or(config.bind_lan);
     config.disable_tools_remote = wish("disable_tools_remote").unwrap_or(config.disable_tools_remote);
+    config.allow_plain_http = wish("allow_plain_http").unwrap_or(config.allow_plain_http);
     if let Some(key) = body["revoke_key"].as_str()
         && !config.revoke_api_key(key)
     {
@@ -398,36 +720,26 @@ fn apply(config: &mut RemoteAuthConfig, body: &Value) -> Result<Option<String>, 
     }
     let first_key = config.enabled && !was_open && config.api_keys.is_empty();
     if wish("generate_key") == Some(true) || first_key {
-        return Ok(Some(config.generate_named_key(body["key_name"].as_str().unwrap_or(""))?));
+        let level = body["key_level"].as_str().map_or(Some(Level::Read), Level::parse).ok_or("Düzey oku, sohbet ya da onayli olmalı.")?;
+        let days = body["key_days"].as_i64().unwrap_or(minus_auth::DEFAULT_KEY_DAYS);
+        return Ok(Some(config.issue_key(body["key_name"].as_str().unwrap_or(""), level, days)?));
     }
     Ok(None)
 }
 
 pub async fn api_remote_config_post(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _turn = ONE_AT_A_TIME.lock().await;
-    let mut config = global_auth_config().read().unwrap_or_else(|e| e.into_inner()).clone();
-    let new_key = match apply(&mut config, &body) {
-        Ok(key) => key,
-        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response(),
-    };
-    let path = config_path(&state.paths.data_dir);
-    let saved = tokio::task::spawn_blocking(move || {
-        config.save(&path)?;
-        if !config.enabled {
-            minus_auth::stop_cloudflare_tunnel(&state.supervisor);
-        }
-        Ok::<_, String>(config)
-    });
-    match saved.await.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(config) => {
+    match change(&state, |config| apply(config, &body)).await {
+        Ok((new_key, config)) => {
+            if !config.enabled {
+                let st = state.clone();
+                let _ = tokio::task::spawn_blocking(move || minus_auth::stop_cloudflare_tunnel(&st.supervisor)).await;
+            }
             let mut report = describe(&config);
             report["new_api_key"] = json!(new_key);
             report["persisted"] = json!(true);
-            *global_auth_config().write().unwrap_or_else(|e| e.into_inner()) = config;
-            Json(report).into_response()
+            no_store(Json(report).into_response())
         }
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": error, "persisted": false }))).into_response(),
+        Err((status, error)) => (status, Json(json!({ "ok": false, "error": error, "persisted": false }))).into_response(),
     }
 }
 
@@ -461,38 +773,27 @@ mod tests {
     }
 
     #[test]
-    fn tool_execution_paths_match_expected_endpoints() {
-        assert!(is_tool_execution_path("/api/shell"));
-        assert!(is_tool_execution_path("/api/tools/call"));
-        assert!(is_tool_execution_path("/api/hooks/check-shell"));
-        assert!(is_tool_execution_path("/api/kaggle/jobs"));
-        assert!(is_tool_execution_path("/api/upload-drop"));
-        assert!(is_tool_execution_path("/api/undo/revert-files"));
-        assert!(is_tool_execution_path("/api/scheduled-tasks/run"));
-        assert!(is_tool_execution_path("/api/config"));
-        assert!(is_tool_execution_path("/api/skills/test"));
-        assert!(is_tool_execution_path("/api/file-history"));
-        assert!(is_tool_execution_path("/api/file-history/undo"));
-        assert!(is_tool_execution_path("/api/maintenance/backup-all"));
-        assert!(is_tool_execution_path("/api/strata/scan"));
-        assert!(is_tool_execution_path("/api/models/configure"));
-        assert!(is_tool_execution_path("/api/dialog/pick"));
-        assert!(is_tool_execution_path("/api/logs/server.log"));
-        assert!(is_tool_execution_path("/api/engine/kv-slot/save"));
-        assert!(is_tool_execution_path("/api/notes"));
-        assert!(is_tool_execution_path("/api/notes/gizli.md"));
-        assert!(is_tool_execution_path("/api/todos/clear"));
-        assert!(is_tool_execution_path("/api/tools/cache/clear"));
-        assert!(is_tool_execution_path("/api/sessions/s1/truncate"));
-        assert!(is_tool_execution_path("/api/sessions/s1/compact"));
-        assert!(is_tool_execution_path("/api/sessions/s1/fork"));
-        assert!(is_tool_execution_path("/api/agents/launch-profile"));
-        assert!(is_tool_execution_path("/api/audio/stt"));
-        assert!(is_tool_execution_path("/api/youtube/transcript"));
-        assert!(is_tool_execution_path("/api/chat/extract-attachment"));
-        assert!(is_tool_execution_path("/api/rag/ingest"));
-        assert!(is_tool_execution_path("/api/rag/archive-sessions"));
-        assert!(is_tool_execution_path("/api/queue/status"));
+    fn nothing_but_the_short_list_is_open_to_devices() {
+        let closed = [
+            "/api/shell", "/api/tools/call", "/api/hooks/check-shell", "/api/kaggle/jobs", "/api/upload-drop", "/api/undo/revert-files",
+            "/api/scheduled-tasks/run", "/api/config", "/api/skills/test", "/api/file-history", "/api/file-history/undo", "/api/maintenance/backup-all",
+            "/api/strata/scan", "/api/models/configure", "/api/dialog/pick", "/api/logs/server.log", "/api/engine/kv-slot/save", "/api/notes",
+            "/api/notes/gizli.md", "/api/todos/clear", "/api/tools/cache/clear", "/api/sessions/s1/truncate", "/api/sessions/s1/compact", "/api/sessions/s1/fork",
+            "/api/agents/launch-profile", "/api/audio/stt", "/api/youtube/transcript", "/api/chat/extract-attachment", "/api/rag/ingest", "/api/rag/archive-sessions",
+            "/api/queue/status", "/mcp", "/api/monitor", "/api/monitor/replay/42", "/api/rag/embed/test", "/api/library/templates",
+            "/api/characters", "/metrics", "/v1/chat/completions", "/lean/v1/messages", "/api/remote/config", "/api/remote/pair/start",
+            "/api/remote/pair/decide", "/api/remote/pending", "/api/remote/devices/{id}", "/api/remote/approvals/{id}", "/api/remote/sessions/{id}/trust", "/api/remote/cut",
+            "/api/remote/log", "/browser-home",
+        ];
+        for route in closed {
+            for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert_eq!(need_of(&method, route), None, "{method} {route}");
+            }
+        }
+        assert_eq!(REMOTE_ROUTES.len(), 13, "yeni bir uç dışarıya açılıyorsa önce bu sayı bilerek değiştirilir");
+        assert_eq!(need_of(&Method::DELETE, "/api/sessions/{id}"), None);
+        #[cfg(not(debug_assertions))]
+        assert!(!CSP_POLICY.contains("'unsafe-eval'"));
     }
 
     #[test]
@@ -512,36 +813,26 @@ mod tests {
         assert!(!is_allowed_origin("javascript:alert(1)"));
     }
 
-    #[test]
-    fn sensitive_reads_are_tools_and_plain_ones_are_not() {
-        assert!(is_tool_execution_path("/mcp"));
-        assert!(is_tool_execution_path("/api/monitor"));
-        assert!(is_tool_execution_path("/api/monitor/replay/42"));
-        assert!(is_tool_execution_path("/api/rag/embed/test"));
-        assert!(is_tool_execution_path("/api/library/templates"));
-        assert!(is_tool_execution_path("/api/characters"));
-        assert!(!is_tool_execution_path("/api/ping"));
-        assert!(!is_tool_execution_path("/api/sessions"));
-        #[cfg(not(debug_assertions))]
-        assert!(!CSP_POLICY.contains("'unsafe-eval'"));
-    }
-
     const HERE: [u8; 4] = [127, 0, 0, 1];
     const PHONE: [u8; 4] = [192, 168, 1, 50];
+    /// Tailscale üzerinden bağlanan telefon ve bilgisayarın oradaki adresi.
+    const SAFE_PHONE: [u8; 4] = [100, 101, 2, 3];
+    const SAFE_HOST: (&str, &str) = ("host", "100.90.1.1:8765");
 
-    /// `METHOD yol` isteğinin sonucu: 200 ya da ret kodu.
+    /// `METHOD yol-kalıbı` isteğinin sonucu: 200 ya da ret kodu.
     fn ask(config: &RemoteAuthConfig, peer: [u8; 4], request: &str, headers: &[(&str, &str)]) -> u16 {
         let (method, path) = request.split_once(' ').unwrap();
         let mut map = HeaderMap::new();
         for (name, value) in headers {
             map.append(HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_str(value).unwrap());
         }
-        judge(&method.parse().unwrap(), path, &map, Some(peer.into()), config).map_or_else(|(status, _)| status.as_u16(), |_| 200)
+        judge(&method.parse().unwrap(), Some(path), &map, Some(peer.into()), config).map_or_else(|r| r.status.as_u16(), |_| 200)
     }
 
-    fn open(tools: bool) -> (RemoteAuthConfig, String) {
-        let mut config = RemoteAuthConfig { enabled: true, bind_lan: true, disable_tools_remote: !tools, ..Default::default() };
-        let key = config.generate_api_key().unwrap();
+    fn open(level: Level) -> (RemoteAuthConfig, String) {
+        // `disable_tools_remote: false` eskiden herkese araç açardı; artık hiçbir şey açmamalı.
+        let mut config = RemoteAuthConfig { enabled: true, bind_lan: true, disable_tools_remote: false, ..Default::default() };
+        let key = config.issue_key("Telefon", level, 30).unwrap();
         (config, key)
     }
 
@@ -549,7 +840,7 @@ mod tests {
     fn the_network_cannot_pretend_to_be_this_computer() {
         // Kapalı, yalnızca ağa açık ve açık ayarların hepsinde: Host başlığını saldırgan yazar.
         let lan_only = RemoteAuthConfig { bind_lan: true, ..Default::default() };
-        for config in [RemoteAuthConfig::default(), lan_only, open(true).0] {
+        for config in [RemoteAuthConfig::default(), lan_only, open(Level::Approve).0] {
             for host in ["127.0.0.1:8765", "localhost:8765", "[::1]:8765", "192.168.1.10:8765", "evil.example"] {
                 for request in ["POST /api/shell", "GET /api/sessions", "POST /api/remote/config"] {
                     let status = ask(&config, PHONE, request, &[("host", host)]);
@@ -561,7 +852,7 @@ mod tests {
 
     #[test]
     fn this_computer_is_never_locked_out_but_proxies_and_rebinding_are_remote() {
-        for config in [RemoteAuthConfig::default(), open(false).0, RemoteAuthConfig { enabled: true, ..Default::default() }] {
+        for config in [RemoteAuthConfig::default(), open(Level::Read).0, RemoteAuthConfig { enabled: true, ..Default::default() }] {
             for host in ["127.0.0.1:8765", "localhost:8765", "[::1]:8765"] {
                 assert_eq!(ask(&config, HERE, "POST /api/shell", &[("host", host)]), 200);
             }
@@ -576,53 +867,85 @@ mod tests {
     }
 
     #[test]
-    fn a_key_opens_reading_and_tools_only_when_allowed() {
-        let host = ("host", "192.168.1.10:8765");
-        let (reader, key) = open(false);
-        let (worker, worker_key) = open(true);
-        assert_eq!(ask(&reader, PHONE, "GET /api/sessions", &[host, ("x-api-key", &key)]), 200);
-        assert_eq!(ask(&reader, PHONE, "GET /api/sessions", &[host, ("authorization", &format!("Bearer {key}"))]), 200);
-        assert_eq!(ask(&reader, PHONE, "GET /api/sessions", &[host, ("x-api-key", "yanlis")]), 401);
-        for request in ["POST /api/shell", "POST /api/sessions/s1/send", "GET /api/file", "GET /api/remote/config"] {
-            assert_eq!(ask(&reader, PHONE, request, &[host, ("x-api-key", &key)]), 403, "{request}");
-            assert_eq!(ask(&worker, PHONE, request, &[host, ("x-api-key", &worker_key)]), 200, "{request}");
+    fn each_level_opens_only_its_own_doors() {
+        let dangerous = ["POST /api/shell", "POST /api/tools/call", "GET /api/file", "POST /api/file", "GET /api/remote/config", "POST /api/remote/config", "POST /mcp", "POST /v1/chat/completions", "DELETE /api/sessions/{id}", "POST /api/remote/approvals/{id}"];
+        for (level, writes) in [(Level::Read, 403), (Level::Chat, 200), (Level::Approve, 200)] {
+            let (config, key) = open(level);
+            let with = [SAFE_HOST, ("x-api-key", key.as_str())];
+            assert_eq!(ask(&config, SAFE_PHONE, "GET /api/sessions", &with), 200);
+            assert_eq!(ask(&config, SAFE_PHONE, "GET /api/sessions", &[SAFE_HOST, ("authorization", &format!("Bearer {key}"))]), 200);
+            assert_eq!(ask(&config, SAFE_PHONE, "GET /api/sessions", &[SAFE_HOST, ("x-api-key", "yanlis")]), 401);
+            for request in ["POST /api/sessions", "POST /api/sessions/{id}/send", "POST /api/sessions/{id}/stop"] {
+                assert_eq!(ask(&config, SAFE_PHONE, request, &with), writes, "{level:?} {request}");
+                assert_eq!(ask(&config, SAFE_PHONE, request, &[SAFE_HOST]), 401);
+            }
+            for request in dangerous {
+                assert_eq!(ask(&config, SAFE_PHONE, request, &with), 403, "{level:?} {request}");
+                assert_eq!(ask(&config, SAFE_PHONE, request, &[SAFE_HOST]), 401, "{request}");
+            }
         }
-        assert_eq!(ask(&worker, PHONE, "POST /api/remote/config", &[host, ("x-api-key", &worker_key)]), 403, "ayar dışarıdan değişmez");
+        let (config, key) = open(Level::Read);
         // Tünel: bağlantı bu bilgisayardan, ad dışarıdan.
         let tunnel = [("host", "ab.trycloudflare.com"), ("cf-connecting-ip", "1.2.3.4")];
-        assert_eq!(ask(&reader, HERE, "GET /api/sessions", &tunnel), 401);
-        assert_eq!(ask(&reader, HERE, "GET /api/sessions", &[tunnel[0], tunnel[1], ("x-api-key", &key)]), 200);
-        assert_eq!(ask(&reader, PHONE, "GET /api/capabilities", &[host]), 200);
+        assert_eq!(ask(&config, HERE, "GET /api/sessions", &tunnel), 401);
+        assert_eq!(ask(&config, HERE, "GET /api/sessions", &[tunnel[0], tunnel[1], ("x-api-key", &key)]), 200);
+        assert_eq!(ask(&config, PHONE, "GET /api/capabilities", &[("host", "192.168.1.10:8765")]), 200);
+        assert_eq!(ask(&RemoteAuthConfig::default(), PHONE, "POST /api/remote/pair/claim", &[("host", "192.168.1.10:8765")]), 403, "kapalıyken eşleştirme de yok");
+    }
+
+    #[test]
+    fn a_key_seen_in_the_clear_can_only_read() {
+        let (mut config, key) = open(Level::Approve);
+        let send = "POST /api/sessions/{id}/send";
+        let (lan, key) = (("host", "192.168.1.10:8765"), ("x-api-key", key.as_str()));
+        assert_eq!(ask(&config, PHONE, send, &[lan, key]), 403);
+        assert_eq!(ask(&config, PHONE, "GET /api/sessions", &[lan, key]), 200);
+        // Ağdaki biri başlıkla şifreliymiş gibi gösteremez.
+        for lie in [("x-forwarded-proto", "https"), ("tailscale-user-login", "ben@example.com")] {
+            assert_eq!(ask(&config, PHONE, send, &[lan, key, lie]), 403, "{lie:?}");
+        }
+        assert_eq!(ask(&config, SAFE_PHONE, send, &[lan, key]), 403, "operatörün 100.64 ağı Tailscale değildir");
+        assert_eq!(ask(&config, PHONE, send, &[SAFE_HOST, key]), 403);
+        let serve = [("host", "pc.tail1.ts.net"), ("x-forwarded-proto", "https"), ("x-forwarded-for", "100.101.2.3"), key];
+        assert_eq!(ask(&config, HERE, send, &serve), 200);
+        config.key_info.values_mut().next().unwrap().exposed = true;
+        assert_eq!(ask(&config, HERE, send, &serve), 403, "sızmış olabilecek anahtar tünelden de yazamaz");
+        config.allow_plain_http = true;
+        assert_eq!(ask(&config, PHONE, send, &[lan, key]), 200);
     }
 
     #[test]
     fn other_pages_cannot_use_the_browser_of_either_side() {
-        let (config, key) = open(true);
+        let (config, key) = open(Level::Approve);
         let local = ("host", "127.0.0.1:8765");
         // Ağdaki başka bir cihazın sayfası bu bilgisayarın tarayıcısında açılmış.
         for origin in ["http://192.168.1.77", "https://evil.example", "null", "http://127.0.0.1:1"] {
             assert_eq!(ask(&config, HERE, "POST /api/shell", &[local, ("origin", origin)]), 403, "{origin}");
+            assert_eq!(ask(&config, HERE, "POST /api/remote/approvals/{id}", &[local, ("origin", origin)]), 403, "{origin}");
         }
         assert_eq!(ask(&config, HERE, "POST /api/shell", &[local, ("sec-fetch-site", "cross-site")]), 403);
-        let remote = [("host", "192.168.1.10:8765"), ("x-api-key", key.as_str())];
-        assert_eq!(ask(&config, PHONE, "POST /api/shell", &[remote[0], remote[1], ("origin", "http://192.168.1.10:8765")]), 200);
-        assert_eq!(ask(&config, PHONE, "POST /api/shell", &[remote[0], remote[1], ("origin", "http://192.168.1.77:8765")]), 403);
+        let send = "POST /api/sessions/{id}/send";
+        let remote = [SAFE_HOST, ("x-api-key", key.as_str())];
+        assert_eq!(ask(&config, SAFE_PHONE, send, &[remote[0], remote[1], ("origin", "http://100.90.1.1:8765")]), 200);
+        assert_eq!(ask(&config, SAFE_PHONE, send, &[remote[0], remote[1], ("origin", "http://100.90.1.77:8765")]), 403);
     }
 
     #[test]
-    fn the_cookie_reads_pictures_and_dies_with_the_key() {
-        let (mut config, key) = open(true);
+    fn the_cookie_only_reads_and_dies_with_the_key() {
+        let (mut config, key) = open(Level::Approve);
         let cookie = format!("a=b; {COOKIE}={}", cookie_for(config.find_key(&key).unwrap()).unwrap());
-        let headers = [("host", "192.168.1.10:8765"), ("cookie", cookie.as_str())];
+        let headers = [SAFE_HOST, ("cookie", cookie.as_str())];
         assert!(!cookie.contains(&key));
-        assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 200);
-        assert_eq!(ask(&config, PHONE, "POST /api/shell", &headers), 401, "çerez değişiklik yapmaya yetmez");
-        config.disable_tools_remote = true;
-        assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 403);
-        config.disable_tools_remote = false;
+        assert_eq!(ask(&config, SAFE_PHONE, "GET /api/sessions", &headers), 200);
+        assert_eq!(ask(&config, SAFE_PHONE, "POST /api/sessions/{id}/send", &headers), 401, "çerez değişiklik yapmaya yetmez");
+        assert_eq!(ask(&config, SAFE_PHONE, "GET /api/local-image", &headers), 403);
+        let hash = config.find_key(&key).unwrap().to_string();
+        config.key_info.get_mut(&hash).unwrap().expires_ms = 1;
+        assert_eq!(ask(&config, SAFE_PHONE, "GET /api/sessions", &headers), 401, "süresi dolan anahtarın çerezi de biter");
+        config.key_info.get_mut(&hash).unwrap().expires_ms = 0;
         assert!(config.revoke_api_key(&key));
         config.generate_api_key().unwrap();
-        assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 401);
+        assert_eq!(ask(&config, SAFE_PHONE, "GET /api/sessions", &headers), 401);
     }
 
     #[test]
@@ -639,31 +962,5 @@ mod tests {
         assert!(config.api_keys.is_empty() && apply(&mut config, &json!({ "revoke_key": id })).is_err());
         assert!(apply(&mut config, &json!({ "generate_key": true, "key_name": "Telefon" })).unwrap().is_some());
         assert_eq!(config.list_keys()[0]["name"], "Telefon");
-    }
-
-    #[tokio::test]
-    async fn the_real_address_reaches_the_gate() {
-        use axum::{routing::get, Extension, Router};
-        let (config, key) = open(false);
-        let gate = move |req: Request, next: Next| {
-            let verdict = check(&req, &config);
-            admit(req, next, verdict)
-        };
-        let app = Router::new()
-            .route("/api/sessions", get(|Extension(caller): Extension<Caller>| async move { format!("{caller:?}") }))
-            .layer(axum::middleware::from_fn(gate));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/api/sessions", listener.local_addr().unwrap());
-        let server = tokio::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
-        let client = reqwest::Client::new();
-        assert_eq!(client.get(&base).send().await.unwrap().text().await.unwrap(), "Local");
-        let remote = client.get(&base).header("x-api-key", &key).header("cf-ray", "1").header("x-forwarded-proto", "https").send().await.unwrap();
-        let cookie = remote.headers()["set-cookie"].to_str().unwrap().to_string();
-        assert!(cookie.contains("HttpOnly; SameSite=Strict; Secure") && !cookie.contains(&key), "{cookie}");
-        assert_eq!(remote.text().await.unwrap(), "Remote");
-        let again = client.get(&base).header("cf-ray", "1").header("cookie", cookie.split(';').next().unwrap()).send().await.unwrap();
-        assert_eq!(again.status(), 200);
-        assert_eq!(client.get(&base).header("cf-ray", "1").send().await.unwrap().status(), 401);
-        server.abort();
     }
 }
