@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) mod compaction;
 pub(super) mod context_prep;
+mod display_check;
 mod open_files;
 pub(super) mod prefix_pin;
 mod stream_round;
@@ -444,6 +445,7 @@ pub(super) async fn api_send_message(
         let mut turn_tools_used: Vec<String> = Vec::new();
         let mut last_tool_name = String::new();
         let mut verification_retries: u32 = 0;
+        let mut display_checked = false;
         let is_adaptive_effort = reasoning_effort_bg == "auto";
         let mut effective_effort = if is_adaptive_effort {
             let todos_p = session_todos_path(&state_bg, Some(&sid_bg));
@@ -791,6 +793,17 @@ pub(super) async fn api_send_message(
                             append_user_message_merged(&mut messages, &feedback);
                             continue;
                         }
+                    }
+                }
+                // Yanıtta gösterilmek istenen dosya görünmeyecekse model bir kez uyarılır.
+                if !display_checked && !round_text.trim().is_empty() {
+                    display_checked = true;
+                    let (root, sid, text) = (state_bg.paths.root.clone(), sid_bg.clone(), round_text.clone());
+                    let feedback = tokio::task::spawn_blocking(move || display_check::feedback(&root, &sid, &text)).await.ok().flatten();
+                    if let Some(feedback) = feedback {
+                        messages.push(json!({ "role": "assistant", "content": round_text }));
+                        append_user_message_merged(&mut messages, &feedback);
+                        continue;
                     }
                 }
                 final_round_text = round_text.clone();
