@@ -6542,7 +6542,7 @@ fn destructive_bg_slot_guard_reaps_finished_jobs_beyond_max_concurrency() {
         let raw = execute_agent_tool(
             &state,
             "run_background_job",
-            &json!({ "command": "Start-Sleep -Seconds 30" }),
+            &json!({ "command": "Start-Sleep -Seconds 90" }),
         );
         let v: Value = serde_json::from_str(&raw.combined).expect("long bg json");
         assert_eq!(v["ok"], json!(true), "uzun iş #{i} başlatılmalı: {v}");
