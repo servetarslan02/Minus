@@ -4,7 +4,7 @@ use std::sync::Arc as StdArc;
 
 const PARALLEL_TOOL_MAX_CONCURRENCY: usize = 4;
 const OFFLOAD_UI_PREVIEW_CHARS: usize = 16_000;
-const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+const WEB_FETCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 async fn wait_job_cancelled(job: &StreamJob) {
     loop {
@@ -99,18 +99,57 @@ pub(crate) async fn fetch_web_page(args: &Value) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Hata: Geçerli bir http:// veya https:// URL gerekli.".to_string());
     }
-    let (status, buf) = fetch_public_web_hop_by_hop(url, &minus_browser::WebAccessPolicy::for_public_web()).await?;
-    let text = strip_html_to_text(&String::from_utf8_lossy(&buf));
+    let page = fetch_public_web_hop_by_hop(url, &minus_browser::WebAccessPolicy::for_public_web()).await?;
+    let status = page.status;
+    let text = tokio::task::spawn_blocking(move || read_web_body(&page)).await.map_err(|e| format!("Sayfa okunamadı: {e}"))??;
+    if !status.is_success() {
+        return Err(truncate_utf8_chars(&format!("Hata: HTTP {status}. {text}"), 1_000));
+    }
     if text.is_empty() {
         return Ok(format!("HTTP {status} (boş içerik)"));
     }
-    Ok(truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 14000))
+    // Modele sığmayan bölüm `fit_tool_output` ile dosyaya taşınır; sayfa burada kesilirse gerisi hiçbir yerde kalmazdı.
+    Ok(truncate_utf8_chars(&format!("HTTP {status}\n{text}"), 400_000))
+}
+
+/// HTML'yi Markdown'a, PDF'yi metne çevirir; öteki metinler olduğu gibi kalır.
+fn read_web_body(page: &FetchedPage) -> Result<String, String> {
+    if page.body.starts_with(b"%PDF-") {
+        if page.truncated {
+            return Err(format!("Hata: PDF {} MB sınırından büyük. Dosyayı indirip read_file ile oku.", WEB_FETCH_MAX_BYTES >> 20));
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("minus_web_{}_{seq}.pdf", std::process::id()));
+        fs::write(&file, &page.body).map_err(|e| format!("PDF kaydedilemedi: {e}"))?;
+        let text = minus_rag::extract_pdf_text_basic(&file);
+        let _ = fs::remove_file(&file);
+        return text.map_err(|e| format!("PDF okunamadı: {e}"));
+    }
+    if page.body.iter().take(8_192).any(|b| *b == 0) && !page.body.starts_with(&[0xFF, 0xFE]) && !page.body.starts_with(&[0xFE, 0xFF]) {
+        return Err(format!("Hata: Adres metin değil, ikili dosya ({}).", if page.content_type.is_empty() { "türü bilinmiyor" } else { &page.content_type }));
+    }
+    let mut text = minus_tools::web_page::page_text(&page.body, &page.content_type, &page.url);
+    if page.truncated {
+        text.push_str(&format!("\n[KESİLDİ: sayfa {} MB sınırını aşıyor.]", WEB_FETCH_MAX_BYTES >> 20));
+    }
+    Ok(text)
+}
+
+#[derive(Debug)]
+pub(crate) struct FetchedPage {
+    pub(crate) status: reqwest::StatusCode,
+    /// Yönlendirmeler sonrası adres.
+    pub(crate) url: String,
+    pub(crate) content_type: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
 pub(crate) async fn fetch_public_web_hop_by_hop(
     url: &str,
     web_pol: &minus_browser::WebAccessPolicy,
-) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+) -> Result<FetchedPage, String> {
     const MAX_REDIRECT_HOPS: usize = 5;
     let client = shared_public_web_client(web_pol.block_private_ips)?;
     let mut current = url.trim().to_string();
@@ -126,6 +165,9 @@ pub(crate) async fn fetch_public_web_hop_by_hop(
         let resp = client
             .get(&current)
             .header("User-Agent", "Mozilla/5.0 Minus")
+            // Markdown sunan siteler sayfayı menüsüz verir.
+            .header("Accept", "text/markdown, text/html;q=0.9, application/json;q=0.8, */*;q=0.5")
+            .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
             .send()
             .await
             .map_err(|e| format!("Bağlantı hatası ({current}): {e}"))?;
@@ -147,6 +189,7 @@ pub(crate) async fn fetch_public_web_hop_by_hop(
             continue;
         }
         let status = resp.status();
+        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let mut buf = Vec::with_capacity(32 * 1024);
         let mut truncated = false;
         let mut stream = resp.bytes_stream();
@@ -173,7 +216,7 @@ pub(crate) async fn fetch_public_web_hop_by_hop(
         if truncated {
             trim_incomplete_utf8_tail(&mut buf);
         }
-        return Ok((status, buf));
+        return Ok(FetchedPage { status, url: current, content_type, body: buf, truncated });
     }
     Err("Çok fazla HTTP yönlendirmesi.".to_string())
 }
@@ -281,7 +324,7 @@ pub(super) async fn run_round_tools(
                         err.is_none()
                             && is_read_only_tool(c)
                             && (web_enabled || !is_network_tool(c))
-                            && !matches!(c, "list_mcp" | "web_fetch_content")
+                            && c != "list_mcp"
                     })
                 {
                     let sem = StdArc::new(tokio::sync::Semaphore::new(PARALLEL_TOOL_MAX_CONCURRENCY));
@@ -314,6 +357,10 @@ pub(super) async fn run_round_tools(
                                 } else {
                                     let res = if nm_p == "rag_search" {
                                         run_rag_search_tool(&st_p, &args_p, t0).await
+                                    } else if nm_p == "web_fetch_content" {
+                                        let page = fetch_web_page(&args_p).await;
+                                        let ms = t0.elapsed().as_millis() as u64;
+                                        page.map_or_else(|e| ToolExecResult::error_only(e, ms), |text| ToolExecResult::success(text, ms))
                                     } else {
                                 let st_exec = st_p.clone();
                                 let sid_exec = sid_p.clone();
@@ -926,6 +973,53 @@ fn build_tool_images_user_message(paths: &[PathBuf]) -> Option<Value> {
         "role": "user",
         "content": content
     }))
+}
+
+#[cfg(test)]
+mod web_read_tests {
+    use super::*;
+
+    fn page(content_type: &str, body: Vec<u8>) -> FetchedPage {
+        FetchedPage { status: reqwest::StatusCode::OK, url: "https://ornek.test/a/b".into(), content_type: content_type.into(), body, truncated: false }
+    }
+
+    #[test]
+    fn a_long_turkish_page_reaches_the_model_whole() {
+        let menu: String = (0..200).map(|i| format!("<li><a href='/k{i}'>Menü {i}</a></li>")).collect();
+        let parts: String = (0..120).map(|i| format!("<h2>Bölüm {i}</h2><p>{}</p>", "Şirketin ölçüm sonuçları açıklandı; ayrıntılar aşağıda. ".repeat(8))).collect();
+        let html = format!("<html><head><meta charset=windows-1254><title>Ölçüm</title></head><body><nav>{menu}</nav><article>{parts}<p>SON_SATIR &amp; imza</p></article></body></html>");
+        let text = read_web_body(&page("text/html", encoding_rs::WINDOWS_1254.encode(&html).0.into_owned())).unwrap();
+        assert!(!text.contains("Menü 5") && text.contains("Şirketin ölçüm") && text.contains("SON_SATIR & imza"));
+        // Modele baş bölüm ve içindekiler gider, tamamı dosyada aranabilir.
+        let (seen, file) = minus_agent::tool_output::fit_tool_output("web_fetch_content", "uzun_sayfa", &format!("HTTP 200 OK\n{text}"), 14_000);
+        let file = file.unwrap();
+        let saved = fs::read_to_string(&file).unwrap();
+        let (no, name) = seen.lines().filter_map(|l| l.split_once(": Bölüm ")).nth(20).unwrap();
+        assert_eq!(saved.lines().nth(no.parse::<usize>().unwrap() - 1), Some(format!("## Bölüm {name}").as_str()));
+        assert!(saved.contains("SON_SATIR & imza"));
+        let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn binary_answers_are_refused_and_json_is_kept() {
+        assert!(read_web_body(&page("image/png", vec![0x89, b'P', b'N', b'G', 0, 1, 2])).unwrap_err().contains("image/png"));
+        assert_eq!(read_web_body(&page("application/json", b"{\"a\": 1}".to_vec())).unwrap(), "{\"a\": 1}");
+        assert!(read_web_body(&page("application/pdf", b"%PDF-1.4 bozuk".to_vec())).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_final_address_and_type_are_known_after_a_redirect() {
+        use axum::{http::header, routing::get, Router};
+        let app = Router::new()
+            .route("/eski", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/yeni/sayfa")], "").into_response() }))
+            .route("/yeni/sayfa", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=windows-1254")], "x").into_response() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let policy = minus_browser::WebAccessPolicy { blocked_domains: Vec::new(), allowed_domains: Vec::new(), max_bytes: 0, block_private_ips: false };
+        let got = fetch_public_web_hop_by_hop(&format!("{base}/eski"), &policy).await.unwrap();
+        assert_eq!((got.url, got.content_type.as_str()), (format!("{base}/yeni/sayfa"), "text/html; charset=windows-1254"));
+    }
 }
 
 #[cfg(test)]
