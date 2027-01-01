@@ -6756,3 +6756,6 @@ mod dosya_testleri;
 
 #[path = "ek_dosya_testleri.rs"]
 mod ek_dosya_testleri;
+
+#[path = "motor_testleri.rs"]
+mod motor_testleri;

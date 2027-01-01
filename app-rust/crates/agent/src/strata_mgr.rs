@@ -699,10 +699,24 @@ pub fn list_strata_native_configs() -> Vec<Value> {
     out
 }
 
+/// `name`, `hint` adının sonuna yalnızca niceleme ya da dosya eki almış hâli mi? "-abliterated" gibi bir ek başka
+/// bir modeldir; onun profili bu model için açılmaz.
+fn is_same_model_name(name: &str, hint: &str) -> bool {
+    let Some(rest) = name.strip_prefix(hint) else { return false };
+    let is_format = |part: &str| {
+        matches!(part, "" | "gguf" | "strata" | "safetensors" | "pack" | "ud" | "of" | "k" | "m" | "s" | "l" | "xl" | "xs" | "xxs" | "bin" | "json")
+            || part.trim_start_matches(['i', 'b', 'q', 'f']).trim_start_matches("nt").chars().all(|c| c.is_ascii_digit())
+    };
+    rest.starts_with(['-', '_', '.', ' ', ':', '@']) && rest.split(['-', '_', '.', ' ', ':', '@']).all(is_format)
+}
+
 /// Verilen model adına (ör. `strata-qwen4-35b-a3b` veya `qwen4-35b-a3b`) en uygun Strata config dosyasını bulur.
 /// Belirli bir model adı verildiyse yalnızca o modele ait profili döner (başka modelin profiline düşmez) ve `:18500` portlu profili önceliklendirir.
 pub fn find_strata_config_for_model(model_hint: &str) -> Option<Value> {
-    let configs = list_strata_native_configs();
+    pick_strata_config(list_strata_native_configs(), model_hint)
+}
+
+fn pick_strata_config(configs: Vec<Value>, model_hint: &str) -> Option<Value> {
     if configs.is_empty() {
         return None;
     }
@@ -712,15 +726,15 @@ pub fn find_strata_config_for_model(model_hint: &str) -> Option<Value> {
         .unwrap_or(model_hint.trim())
         .to_ascii_lowercase();
     if !hint.is_empty() && hint != "strata" {
-        let matches: Vec<&Value> = configs
-            .iter()
-            .filter(|c| {
-                let mn = c.get("model_name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-                let np = c.get("native_path").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-                let pp = c.get("pack_path").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-                mn.contains(&hint) || np.contains(&hint) || pp.contains(&hint)
-            })
-            .collect();
+        let names = |c: &Value| -> Vec<String> {
+            let fields = ["model_name", "native_path", "pack_path"].into_iter().filter_map(|key| c[key].as_str());
+            fields.flat_map(|text| text.split(['\\', '/'])).map(str::to_ascii_lowercase).collect()
+        };
+        let matching = |fits: &dyn Fn(&str) -> bool| -> Vec<&Value> { configs.iter().filter(|c| names(c).iter().any(|name| fits(name))).collect() };
+        let mut matches = matching(&|name| name == hint);
+        if matches.is_empty() {
+            matches = matching(&|name| is_same_model_name(name, &hint));
+        }
         if let Some(m18500) = matches.iter().find(|c| c.get("port").and_then(|v| v.as_u64()) == Some(18500)) {
             return Some((*m18500).clone());
         }
@@ -1497,7 +1511,8 @@ pub fn delete_strata_profile(state: &AppState, config_path: &Path) -> Result<Val
     if crate::strata_update::holds_engine() {
         return Err("Strata güncelleme veya geri alma işlemi sürerken profil silinemez.".to_string());
     }
-    if port_open(state.paths.strata_port) {
+    // Yüklenirken port henüz kapalıdır, profil yine de kullanımdadır.
+    if port_open(state.paths.strata_port) || is_strata_managed_by_minus(state) {
         let active_is_target = ACTIVE_STRATA_CONFIG
             .get()
             .and_then(|m| m.lock().ok())
@@ -1806,7 +1821,7 @@ pub fn start_strata_server(state: &AppState, config_path_opt: Option<&str>) -> V
 
     let ready_file = state.paths.logs_dir.join("strata-ready.json");
     let _ = fs::remove_file(&ready_file);
-    let (out_log, err_log) = match fs::File::create(state.paths.logs_dir.join("strata-server.log")) {
+    let (out_log, err_log) = match crate::runtime::rotate_and_create_log(&state.paths.logs_dir.join("strata-server.log")) {
         Ok(f) => {
             let err = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
             (Stdio::from(f), err)
@@ -2163,6 +2178,25 @@ pub fn adopt_strata_model_profile(req: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_is_never_borrowed_from_a_similar_model() {
+        let cfg = |name: &str, path: &str| json!({ "model_name": name, "native_path": path, "port": 18500 });
+        let other = cfg("Qwen4-35B-A3B-abliterated", r"D:\m\Qwen4-35B-A3B-abliterated\Qwen4-35B-A3B-abliterated-Q4_K_M.gguf");
+        let own = cfg("Qwen 4", r"C:\hub\Qwen4-35B-A3B\model-UD-IQ3_XXS.gguf");
+        let pick = |configs: &[&Value], hint: &str| pick_strata_config(configs.iter().map(|c| (*c).clone()).collect(), hint).map(|c| c["model_name"].clone());
+        assert_eq!(pick(&[&other], "strata-Qwen4-35B-A3B"), None);
+        assert_eq!(pick(&[&other, &own], "strata-Qwen4-35B-A3B"), Some(json!("Qwen 4")));
+        assert_eq!(pick(&[&own, &other], "qwen4-35b-a3b-abliterated"), Some(json!("Qwen4-35B-A3B-abliterated")));
+        // Niceleme eki aynı modeldir.
+        for name in ["Gemma-4-12B-UD-IQ3_XXS", "gemma-4-12b.gguf", "Gemma-4-12B-Q4_K_M-00001-of-00003.gguf", "gemma-4-12b-bf16", "gemma-4-12b-int4"] {
+            assert_eq!(pick(&[&cfg("x", name)], "gemma-4-12b"), Some(json!("x")), "{name}");
+        }
+        for name in ["gemma-4-12b-it", "gemma-4-12b-vision", "gemma-4-12"] {
+            assert_eq!(pick(&[&cfg("x", name)], "gemma-4-12b"), None, "{name}");
+        }
+        assert_eq!(pick(&[&other], ""), Some(json!("Qwen4-35B-A3B-abliterated")), "ad verilmezse varsayılan profil");
+    }
 
     #[test]
     fn strata_env_allowlist_blocks_python_injection_keys() {

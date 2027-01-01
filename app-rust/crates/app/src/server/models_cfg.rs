@@ -7,6 +7,21 @@ pub(super) fn lock_engine_lifecycle() -> std::sync::MutexGuard<'static, ()> {
     ENGINE_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `modeller.ini` metni; dosya yoksa boştur. Okunamayan dosya boş sayılmaz, yoksa sonraki kayıt bütün modelleri silerdi.
+fn read_ini(ini: &Path) -> Result<String, String> {
+    let bytes = match fs::read(ini) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("modeller.ini okunamadı: {e}")),
+    };
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| {
+        // Not Defteri'nin eski kayıtları: BOM'lu UTF-16 ya da Windows-1254.
+        let bytes = e.into_bytes();
+        let encoding = encoding_rs::Encoding::for_bom(&bytes).map_or(encoding_rs::WINDOWS_1254, |(encoding, _)| encoding);
+        encoding.decode(&bytes).0.into_owned()
+    }))
+}
+
 /// Önceki sürümü `modeller.ini.bak` olarak saklayıp yenisini yazar.
 fn replace_ini(ini: &Path, content: &[u8]) -> std::io::Result<()> {
     match fs::read(ini) {
@@ -37,6 +52,10 @@ fn validate_raw_ini(raw: &str) -> Result<BTreeMap<String, BTreeMap<String, Strin
             in_section = true;
             continue;
         }
+        // llama.cpp biçim sürümünü bölümlerin üstünde bekler; Minus da öyle yazar.
+        if !in_section && t.split('=').next().is_some_and(|key| key.trim() == "version") {
+            continue;
+        }
         if !in_section {
             return Err(format!("Satır {}: bölüm başlığı dışında anahtar=değer tanımı.", idx + 1));
         }
@@ -44,7 +63,8 @@ fn validate_raw_ini(raw: &str) -> Result<BTreeMap<String, BTreeMap<String, Strin
             return Err(format!("Satır {}: '=' içeren anahtar=değer bekleniyor.", idx + 1));
         }
     }
-    let parsed = parse_ini_sections(raw);
+    let mut parsed = parse_ini_sections(raw);
+    parsed.remove("");
     if parsed.is_empty() {
         return Err("Geçerli bir INI bölümü bulunamadı.".to_string());
     }
@@ -115,7 +135,7 @@ fn collect_allowed_model_roots(state: &AppState) -> Vec<PathBuf> {
     }
     // Kullanıcı tarafından kaydedilmiş Strata profillerinin model klasörlerini ve modeller.ini köklerini ekle
     for cfg in list_strata_native_configs() {
-        if let Some(mp) = cfg.get("model_path").and_then(|v| v.as_str()) {
+        for mp in ["native_path", "pack_path"].into_iter().filter_map(|key| cfg[key].as_str()).filter(|path| !path.is_empty()) {
             let p = PathBuf::from(mp);
             if p.is_dir() {
                 push_canon(&p);
@@ -392,134 +412,150 @@ pub(super) fn update_model_in_yaml(
 ) -> Result<(), String> {
     let raw = match fs::read_to_string(yaml_path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("YAML okunamadı: {e}")),
     };
-    let clean_model_id = sanitize_yaml_scalar(model_id);
-    let max_tokens_clean = max_tokens.map(sanitize_yaml_scalar);
-    let ctx_size_clean = ctx_size.map(sanitize_yaml_scalar);
-    let temp_clean = temp.map(sanitize_yaml_scalar);
-    let top_p_clean = top_p.map(sanitize_yaml_scalar);
-    let top_k_clean = top_k.map(sanitize_yaml_scalar);
-    let effort_clean = reasoning_effort.map(sanitize_yaml_scalar);
+    let model = sanitize_yaml_scalar(model_id);
+    let filled = |value: Option<&str>| value.map(sanitize_yaml_scalar).filter(|v| !v.is_empty()).map(|v| yaml_quoted(&v));
+    let max_tokens = filled(max_tokens);
+    let mut fields: Vec<(&str, String)> = [
+        ("max_tokens", max_tokens.clone()),
+        ("context_size", filled(ctx_size)),
+        ("temperature", filled(temp)),
+        ("top_p", filled(top_p)),
+        ("top_k", filled(top_k)),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key, value?)))
+    .collect();
+    if let Some(effort) = filled(reasoning_effort) {
+        let level = effort.to_ascii_lowercase();
+        let thinking = !matches!(level.as_str(), "off" | "none");
+        fields.push(("reasoning_effort", if thinking { level } else { "off".into() }));
+        fields.push(("enable_thinking", thinking.to_string()));
+        fields.push(("preserve_thinking", thinking.to_string()));
+    }
 
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let mut changed = false;
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let before = lines.clone();
 
-    // 1. Update fields under models.<model_id> if present (strata-<folder> için klasör eşleşmesi destekli)
-    let folder_hint = clean_model_id
-        .strip_prefix("strata-")
-        .unwrap_or(&clean_model_id)
-        .to_ascii_lowercase();
-    let mut in_models = false;
-    let mut in_target = false;
-    for line in &mut lines {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
+    // 1. Modelin kaydındaki alanlar; `strata-<klasör>` kimliği klasör adıyla yazılmış kayda da uyar.
+    let wanted = model.to_ascii_lowercase();
+    let folder = wanted.strip_prefix("strata-").filter(|f| !f.is_empty());
+    let is_wanted = |key: &str| key.eq_ignore_ascii_case(&wanted) || folder.is_some_and(|f| key.eq_ignore_ascii_case(f));
+    let models = yaml_children(&lines, "models")?;
+    let target = models.iter().flatten().find(|(_, key, _)| is_wanted(key)).cloned();
+    if let Some((header, _, end)) = target {
+        let mut missing_max_tokens = max_tokens.as_ref();
+        for line in &mut lines[header + 1..end] {
+            let Some((indent, key)) = yaml_key(line) else { continue };
+            if let Some((_, value)) = fields.iter().find(|(field, _)| *field == key) {
+                *line = format!("{}{key}: {value}", " ".repeat(indent));
+            }
+            if key == "max_tokens" {
+                missing_max_tokens = None;
+            }
         }
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        if indent == 0 {
-            in_models = t == "models:";
-            in_target = false;
-            continue;
+        // Yanıt sınırını sohbet yalnızca bu dosyadan okur; alan yoksa ayar kaydedilmemiş olurdu.
+        if let Some(value) = missing_max_tokens {
+            let indent = lines[header + 1..end].iter().find_map(|l| yaml_key(l)).map_or(yaml_indent(&lines[header]) + 2, |(indent, _)| indent);
+            lines.insert(header + 1, format!("{}max_tokens: {value}", " ".repeat(indent)));
         }
-        if in_models && indent == 2 && t.ends_with(':') {
-            let sec = t.trim_end_matches(':').trim().to_ascii_lowercase();
-            in_target = sec == clean_model_id.to_ascii_lowercase()
-                || (clean_model_id.starts_with("strata-") && !folder_hint.is_empty() && sec == folder_hint);
-            continue;
-        }
-        if in_models && in_target && indent >= 4 {
-            let prefix = &line[..indent];
-            if let Some(v) = max_tokens_clean.as_deref().filter(|s| !s.is_empty())
-                && t.starts_with("max_tokens:") {
-                    *line = format!("{prefix}max_tokens: {v}");
-                    changed = true;
-                    continue;
-                }
-            if let Some(v) = temp_clean.as_deref().filter(|s| !s.is_empty())
-                && t.starts_with("temperature:") {
-                    *line = format!("{prefix}temperature: {v}");
-                    changed = true;
-                    continue;
-                }
-            if let Some(v) = top_p_clean.as_deref().filter(|s| !s.is_empty())
-                && t.starts_with("top_p:") {
-                    *line = format!("{prefix}top_p: {v}");
-                    changed = true;
-                    continue;
-                }
-            if let Some(v) = top_k_clean.as_deref().filter(|s| !s.is_empty())
-                && t.starts_with("top_k:") {
-                    *line = format!("{prefix}top_k: {v}");
-                    changed = true;
-                    continue;
-                }
-            if let Some(v) = ctx_size_clean.as_deref().filter(|s| !s.is_empty())
-                && t.starts_with("context_size:") {
-                    *line = format!("{prefix}context_size: {v}");
-                    changed = true;
-                    continue;
-                }
-            if let Some(v) = effort_clean.as_deref().filter(|s| !s.is_empty()) {
-                let low = v.to_ascii_lowercase();
-                let thinking_on = !(low == "off" || low == "none");
-                if t.starts_with("reasoning_effort:") {
-                    *line = format!("{prefix}reasoning_effort: {}", if thinking_on { low.as_str() } else { "off" });
-                    changed = true;
-                    continue;
-                }
-                if t.starts_with("enable_thinking:") {
-                    *line = format!("{prefix}enable_thinking: {thinking_on}");
-                    changed = true;
-                    continue;
-                }
-                if t.starts_with("preserve_thinking:") {
-                    *line = format!("{prefix}preserve_thinking: {thinking_on}");
-                    changed = true;
-                    continue;
+    } else if let Some(value) = max_tokens.filter(|_| !model.is_empty()) {
+        let indent = models.iter().flatten().next().map_or(2, |(line, _, _)| yaml_indent(&lines[*line]));
+        let at = yaml_section(&mut lines, "models");
+        let pad = " ".repeat(indent);
+        lines.splice(at..at, [format!("{pad}{}:", yaml_quoted(&model)), format!("{pad}{pad}max_tokens: {value}")]);
+    }
+
+    // 2. Etkin model, ilk ajanın modelidir.
+    if activate && !model.is_empty() {
+        let value = yaml_quoted(&model);
+        let agents = yaml_children(&lines, "agents")?;
+        if let Some((header, _, end)) = agents.into_iter().flatten().next() {
+            let current = (header + 1..end).find(|&i| yaml_key(&lines[i]).is_some_and(|(_, key)| key == "model"));
+            match current {
+                Some(i) => lines[i] = format!("{}model: {value}", " ".repeat(yaml_indent(&lines[i]))),
+                None => {
+                    let indent = lines[header + 1..end].iter().find_map(|l| yaml_key(l)).map_or(yaml_indent(&lines[header]) + 2, |(indent, _)| indent);
+                    lines.insert(header + 1, format!("{}model: {value}", " ".repeat(indent)));
                 }
             }
+        } else {
+            let at = yaml_section(&mut lines, "agents");
+            lines.splice(at..at, ["  minus:".to_string(), format!("    model: {value}")]);
         }
     }
 
-    // 2. If activate == true, update agents.<first_agent>.model
-    if activate && !clean_model_id.is_empty() {
-        let mut in_agents = false;
-        let mut in_first_agent = false;
-        for line in &mut lines {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let indent = line.len() - line.trim_start().len();
-            if indent == 0 {
-                in_agents = t == "agents:";
-                in_first_agent = false;
-                continue;
-            }
-            if in_agents && indent == 2 && t.ends_with(':') {
-                in_first_agent = true;
-                continue;
-            }
-            if in_agents && in_first_agent && indent >= 4 && t.starts_with("model:") {
-                let prefix = &line[..indent];
-                *line = format!("{prefix}model: {clean_model_id}");
-                changed = true;
-                break;
-            }
+    if lines != before {
+        let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut out = lines.join(eol);
+        if raw.is_empty() || raw.ends_with('\n') {
+            out.push_str(eol);
         }
-    }
-
-    if changed {
-        let mut out = lines.join("\n");
-        if raw.ends_with('\n') {
-            out.push('\n');
+        // Bozuk dosya yazılırsa uygulama bütün ayarları varsayılana döndürürdü.
+        if let Err(e) = minus_core::ModelConfig::parse(&out)
+            && minus_core::ModelConfig::parse(&raw).is_ok()
+        {
+            return Err(format!("qwen4.yaml bu ayarla bozulacağı için yazılmadı: {e}"));
         }
         write_atomic(yaml_path, out.as_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+/// `  "ad": # not` satırının girintisi ve tırnaksız anahtarı.
+fn yaml_key(line: &str) -> Option<(usize, String)> {
+    let text = line.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() || text.starts_with(['#', '-']) {
+        return None;
+    }
+    let (key, rest) = match text.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        Some(quote) => text[1..].split_once(quote)?,
+        None => match text.find(": ") {
+            Some(i) => (&text[..i], &text[i..]),
+            None => (text.strip_suffix(':')?, ":"),
+        },
+    };
+    rest.trim_start().starts_with(':').then(|| (yaml_indent(line.trim_start_matches('\u{feff}')), key.trim().to_string()))
+}
+
+/// Üst düzey bölümün doğrudan alt kayıtları: başlık satırı, ad, kaydın bittiği satır. Bölüm yoksa `None`.
+#[allow(clippy::type_complexity)]
+fn yaml_children(lines: &[String], section: &str) -> Result<Option<Vec<(usize, String, usize)>>, String> {
+    let Some(start) = lines.iter().position(|l| yaml_key(l) == Some((0, section.to_string()))) else {
+        return Ok(None);
+    };
+    let inline = lines[start].split_once(':').map_or("", |(_, rest)| rest.split(" #").next().unwrap_or("").trim());
+    if !inline.is_empty() && !inline.starts_with('#') {
+        return Err(format!("qwen4.yaml içindeki '{section}' tek satırda yazılmış; ayar eklenebilmesi için satırlara ayırın."));
+    }
+    let filled = |l: &String| !l.trim().is_empty() && !l.trim_start().starts_with('#');
+    let end = (start + 1..lines.len()).find(|&i| filled(&lines[i]) && yaml_indent(&lines[i]) == 0).unwrap_or(lines.len());
+    let indent = lines[start + 1..end].iter().find(|l| filled(l)).map_or(0, |l| yaml_indent(l));
+    let heads: Vec<(usize, String)> =
+        (start + 1..end).filter_map(|i| yaml_key(&lines[i]).filter(|(at, _)| *at == indent).map(|(_, key)| (i, key))).collect();
+    let ends: Vec<usize> = heads.iter().skip(1).map(|(i, _)| *i).chain([end]).collect();
+    Ok(Some(heads.into_iter().zip(ends).map(|((i, key), end)| (i, key, end)).collect()))
+}
+
+/// Üst düzey bölümün ilk satırının yeri; bölüm yoksa sona eklenir.
+fn yaml_section(lines: &mut Vec<String>, section: &str) -> usize {
+    if let Some(i) = lines.iter().position(|l| yaml_key(l) == Some((0, section.to_string()))) {
+        return i + 1;
+    }
+    lines.push(format!("{section}:"));
+    lines.len()
+}
+
+/// Özel karakter taşıyan adı YAML'ın da okuduğu JSON tırnağına alır.
+fn yaml_quoted(value: &str) -> String {
+    let plain = value.starts_with(|c: char| c.is_alphanumeric() || c == '-') && value.chars().all(|c| c.is_alphanumeric() || "-_./ ".contains(c));
+    if plain { value.to_string() } else { json!(value).to_string() }
 }
 
 pub(super) async fn api_models_configure(
@@ -537,9 +573,6 @@ pub(super) async fn api_models_configure(
     let raw_mmproj = body.get("mmproj").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let activate = body.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
     let load_vram = body.get("load_vram").and_then(|v| v.as_bool()).unwrap_or(false);
-    if activate {
-        let _ = minus_agent::cloud::deactivate_all_cloud_providers(&state.paths.data_dir);
-    }
     let (active_model, _, _) = read_active_model_from_yaml(&state.paths.qwen_yaml);
     let has_strata_cfg_path = body
         .get("strata_config_path")
@@ -548,7 +581,11 @@ pub(super) async fn api_models_configure(
     let is_strata_id = id.starts_with("strata-")
         || id.eq_ignore_ascii_case("strata")
         || has_strata_cfg_path
-        || (id == active_model && port_open(state.paths.strata_port));
+        || (id == active_model
+            && port_open(state.paths.strata_port)
+            // Etkin llama.cpp modeline yeniden basınca da Strata portu açık olabilir.
+            && (find_strata_config_for_model(&id).is_some()
+                || !read_ini(&state.paths.modeller_ini).is_ok_and(|raw| parse_ini_sections(&raw).contains_key(&id))));
     // Strata / parçalı (sharded) modeller klasör yolu kullanır; mmproj her zaman dosya olmalıdır.
     let path = match validate_model_file_path(&raw_path, &state, true) {
         Ok(p) => p,
@@ -600,6 +637,43 @@ pub(super) async fn api_models_configure(
         }
     }
 
+    let explicit_cfg = if let Some(raw_cfg) = get_str_field("strata_config_path").filter(|s| !s.is_empty() && !id.is_empty()) {
+        let p = PathBuf::from(&raw_cfg);
+        let Ok(canon) = std::fs::canonicalize(&p) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Geçersiz strata_config_path: dosya bulunamadı" })),
+            )
+                .into_response();
+        };
+        let ext_ok = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "toml" | "json" | "yaml" | "yml"));
+        let mut allowed_roots = collect_allowed_model_roots(&state);
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let h = PathBuf::from(&home);
+            for extra in [
+                h.join("AppData").join("Local").join("Strata"),
+                h.join("AppData").join("Roaming").join("Strata"),
+            ] {
+                if let Ok(c) = std::fs::canonicalize(&extra) {
+                    allowed_roots.push(c);
+                }
+            }
+        }
+        let in_allowed = allowed_roots.iter().any(|cr| canon.starts_with(cr));
+        if !canon.is_file() || !ext_ok || !in_allowed || crate::server::tools_fs::is_protected_windows_path(&canon) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Güvenlik engeli: strata_config_path izin verilen Strata/Minus kök dizini dışında" })),
+            )
+                .into_response();
+        }
+        Some(canon)
+    } else {
+        None
+    };
     if !id.is_empty() && !is_strata_id {
         let id_low = id.to_ascii_lowercase();
         if id.contains('\r')
@@ -618,7 +692,10 @@ pub(super) async fn api_models_configure(
             )
                 .into_response();
         }
-        let ini_raw = fs::read_to_string(&state.paths.modeller_ini).unwrap_or_default();
+        let ini_raw = match read_ini(&state.paths.modeller_ini) {
+            Ok(raw) => raw,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        };
         let mut sections = parse_ini_sections(&ini_raw);
         let entry = sections.entry(id.clone()).or_default();
         if !path.is_empty() {
@@ -647,6 +724,11 @@ pub(super) async fn api_models_configure(
             )
                 .into_response();
         }
+    }
+
+    // Bulut modeli ancak istek geçerliyse kapanır; geçersiz istek sohbeti modelsiz bırakmaz.
+    if activate {
+        let _ = minus_agent::cloud::deactivate_all_cloud_providers(&state.paths.data_dir);
     }
 
     // Sync active model & sampling/token limits into qwen4.yaml
@@ -684,43 +766,6 @@ pub(super) async fn api_models_configure(
     let mut strata_note: Option<String> = None;
     let mut strata_cfg_updated: Option<Value> = None;
     if !id.is_empty() && is_strata_id {
-        let explicit_cfg = if let Some(raw_cfg) = get_str_field("strata_config_path").filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(&raw_cfg);
-            let Ok(canon) = std::fs::canonicalize(&p) else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "Geçersiz strata_config_path: dosya bulunamadı" })),
-                )
-                    .into_response();
-            };
-            let ext_ok = canon
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "toml" | "json" | "yaml" | "yml"));
-            let mut allowed_roots = collect_allowed_model_roots(&state);
-            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-                let h = PathBuf::from(&home);
-                for extra in [
-                    h.join("AppData").join("Local").join("Strata"),
-                    h.join("AppData").join("Roaming").join("Strata"),
-                ] {
-                    if let Ok(c) = std::fs::canonicalize(&extra) {
-                        allowed_roots.push(c);
-                    }
-                }
-            }
-            let in_allowed = allowed_roots.iter().any(|cr| canon.starts_with(cr));
-            if !canon.is_file() || !ext_ok || !in_allowed || crate::server::tools_fs::is_protected_windows_path(&canon) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "Güvenlik engeli: strata_config_path izin verilen Strata/Minus kök dizini dışında" })),
-                )
-                    .into_response();
-            }
-            Some(canon)
-        } else {
-            None
-        };
         let resolved_cfg = explicit_cfg.or_else(|| {
             find_strata_config_for_model(&id)
                 .and_then(|v| v.get("config_path").and_then(|x| x.as_str()).map(PathBuf::from))
@@ -821,6 +866,15 @@ pub(super) async fn api_models_configure(
     }
 
     if (activate || load_vram) && !id.is_empty() && !is_strata_id {
+        // Strata açılırken llama.cpp'yi durdurur; tersi de gerekir, yoksa iki model birden VRAM'de kalır.
+        if is_strata_managed_by_minus(&state) {
+            let st = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _lock = lock_engine_lifecycle();
+                stop_strata_server(&st)
+            })
+            .await;
+        }
         if !port_open(state.paths.llama_port) {
             let st = state.clone();
             let start_res = tokio::task::spawn_blocking(move || {
@@ -1388,8 +1442,49 @@ mod tests {
         .unwrap();
         let out = std::fs::read_to_string(&yaml).unwrap();
         assert!(!out.contains("\nevil:"));
-        assert!(out.contains("model: m1evil: true"));
+        // Ad tırnaklanır; tırnaksız yazılınca dosya YAML olmaktan çıkıyor, bütün ayarlar varsayılana dönüyordu.
+        let saved = minus_core::ModelConfig::parse(&out).unwrap();
+        assert_eq!(saved.active_model(), "m1evil: true");
+        assert_eq!(saved.max_tokens("m1"), Some(100), "başka modelin ayarı değişmez");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_settings_reach_the_right_model_and_are_never_dropped() {
+        let yaml = std::env::temp_dir().join(format!("minus_yaml_hedef_{}.yaml", std::process::id()));
+        let save = |raw: &str, model: &str, activate: bool| {
+            std::fs::write(&yaml, raw).unwrap();
+            update_model_in_yaml(&yaml, model, activate, Some("9000"), None, Some("0.2"), None, None, Some("off")).unwrap();
+            let out = std::fs::read_to_string(&yaml).unwrap();
+            (minus_core::ModelConfig::parse(&out).unwrap(), out)
+        };
+        // Sonraki modelin başlığında yorum ya da tırnak varken onun ayarları değişmemeli.
+        let raw = "models:\n  bir:\n    max_tokens: 1\n    temperature: 1\n  iki: # not\n    max_tokens: 2\n    temperature: 1\n  \"uc#v2\":\n    max_tokens: 3\nagents:\n  ana:\n    model: bir\n";
+        let (cfg, out) = save(raw, "bir", false);
+        assert_eq!((cfg.max_tokens("bir"), cfg.max_tokens("iki"), cfg.max_tokens("uc#v2")), (Some(9000), Some(2), Some(3)), "{out}");
+        assert!(out.contains("  iki: # not\n    max_tokens: 2\n    temperature: 1\n"), "{out}");
+        let (cfg, _) = save(raw, "uc#v2", true);
+        assert_eq!((cfg.max_tokens("bir"), cfg.max_tokens("uc#v2"), cfg.active_model()), (Some(1), Some(9000), "uc#v2"));
+
+        // Dosyada hiç olmayan model, alan, ajan modeli ve dosyanın kendisi.
+        let (cfg, _) = save(raw, "strata-Yeni Model", true);
+        assert_eq!((cfg.max_tokens("strata-Yeni Model"), cfg.active_model(), cfg.max_tokens("bir")), (Some(9000), "strata-Yeni Model", Some(1)));
+        let (cfg, _) = save("models:\r\n    a:\r\n        provider: yerel\r\nagents:\r\n    x:\r\n        max_iterations: 9\r\n", "a", true);
+        assert_eq!((cfg.max_tokens("a"), cfg.provider("a"), cfg.active_model(), cfg.active_agent()), (Some(9000), Some("yerel"), "a", "x"));
+        let (cfg, _) = save("", "a", true);
+        assert_eq!((cfg.max_tokens("a"), cfg.active_model()), (Some(9000), "a"));
+        std::fs::remove_file(&yaml).unwrap();
+        update_model_in_yaml(&yaml, "a", true, None, None, None, None, None, None).unwrap();
+        assert_eq!(minus_core::ModelConfig::load(&yaml).active_model(), "a");
+        std::fs::write(&yaml, "models: {a: {max_tokens: 1}}\n").unwrap();
+        assert!(update_model_in_yaml(&yaml, "a", false, Some("5"), None, None, None, None, None).is_err(), "kaydedilemeyen ayar başarı sayılmaz");
+        let _ = std::fs::remove_file(&yaml);
+    }
+
+    #[test]
+    fn our_own_ini_format_can_be_saved_back() {
+        let raw = minus_core::render_ini_sections(&std::collections::BTreeMap::from([("a".to_string(), std::collections::BTreeMap::from([("model".to_string(), "x.gguf".to_string())]))]));
+        assert_eq!(validate_raw_ini(&raw).unwrap().len(), 1);
     }
 
     #[test]

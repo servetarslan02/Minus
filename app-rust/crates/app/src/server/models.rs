@@ -159,7 +159,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
     let hf_dir = find_hf_hub_dir();
 
     let norm_path = |s: &str| -> String {
-        s.trim().replace('/', "\\").to_ascii_lowercase()
+        s.trim().trim_start_matches(r"\\?\").replace('/', "\\").to_ascii_lowercase()
     };
 
     let mut models: Vec<Value> = Vec::new();
