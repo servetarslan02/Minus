@@ -527,7 +527,7 @@ mod tests {
         let one = std::slice::from_ref(&file);
         assert_eq!(check(one, &[], &|| false)[&file], Outcome::NotAllowed(root.clone()));
         assert!(!root.join("CALISTI").exists());
-        assert!(matches!(&check(one, &[root.clone()], &|| false)[&file], Outcome::Broken("tsc", text) if text.contains("TS2322")));
+        assert!(matches!(&check(one, std::slice::from_ref(&root), &|| false)[&file], Outcome::Broken("tsc", text) if text.contains("TS2322")));
         assert!(root.join("CALISTI").exists());
         let _ = fs::remove_dir_all(&root);
     }
