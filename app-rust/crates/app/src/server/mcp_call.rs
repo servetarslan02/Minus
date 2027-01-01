@@ -2,9 +2,9 @@
 //! çağrı biçimini ekler. Model tam yetkilidir, onay sorulmaz; izin matrisi yalnızca HTTP uçlarında uygulanır.
 
 use super::*;
-use minus_mcp_server::{McpPermissionMode, requires_user_approval};
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use minus_mcp_server::{expand_env_placeholders, expand_secret_placeholders, McpPermissionMode, requires_user_approval};
+use std::collections::{HashMap, HashSet};
+use std::sync::{MutexGuard, OnceLock};
 
 /// Kayıtlı veya yerleşik bir dış MCP sunucusuysa izin modu; Minus'un kendi ad alanlarında `None`.
 pub(super) fn permission_mode(state: &AppState, ns: &str) -> Option<McpPermissionMode> {
@@ -26,8 +26,16 @@ pub(super) fn permission_mode(state: &AppState, ns: &str) -> Option<McpPermissio
 
 enum Target {
     Unity,
-    Http(String),
-    Stdio(String, Vec<String>),
+    Server(McpTarget),
+}
+
+/// Kayıttaki `env` ya da `headers` nesnesi; `${AD}` yer tutucuları burada, sunucu açılırken çözülür.
+fn secret_fields(cfg: &Value, field: &str) -> Result<Vec<(String, String)>, String> {
+    let entries = cfg.get(field).and_then(Value::as_object).into_iter().flatten();
+    entries.map(|(key, value)| {
+        let text = value.as_str().map_or_else(|| value.to_string(), String::from);
+        Ok((key.clone(), expand_secret_placeholders(&text)?))
+    }).collect()
 }
 
 fn resolve_target(state: &AppState, ns: &str) -> Result<Target, String> {
@@ -39,18 +47,48 @@ fn resolve_target(state: &AppState, ns: &str) -> Result<Target, String> {
         if !mcp_is_enabled(cfg) {
             return Err(format!("'{ns}' MCP sunucusu devre dışı (enable: false)."));
         }
+        let secrets = |name: &str| secret_fields(cfg, name).map_err(|e| format!("'{ns}' MCP sunucusu: {e}"));
         let (url, command) = (field(cfg, "url"), field(cfg, "command"));
         if !url.is_empty() {
-            return Ok(Target::Http(url));
+            return Ok(Target::Server(McpTarget::Http { url: expand_env_placeholders(&url), headers: secrets("headers")?, address: None }));
         }
         if !command.is_empty() {
-            return Ok(Target::Stdio(command, extract_mcp_args(cfg)));
+            let args = extract_mcp_args(cfg).iter().map(|a| expand_env_placeholders(a)).collect();
+            return Ok(Target::Server(McpTarget::Stdio { program: expand_env_placeholders(&command), args, env: secrets("env")? }));
         }
         return Err(format!("'{ns}' MCP kaydında command veya url tanımlı değil."));
     }
     resolve_local_npm_mcp(state, ns)
-        .map(|(program, args)| Target::Stdio(program, args))
+        .map(|(program, args)| Target::Server(McpTarget::Stdio { program, args, env: Vec::new() }))
         .ok_or_else(|| format!("'{ns}' adlı MCP sunucusu bulunamadı. Kayıtlı sunucular için list_mcp kullan."))
+}
+
+/// HTTP adresini denetler ve bağlantıyı denetlenen IP'ye sabitler.
+async fn checked(mut target: McpTarget, ns: &str) -> Result<McpTarget, String> {
+    if let McpTarget::Http { url, address, .. } = &mut target {
+        let (url, label) = (url.clone(), ns.to_string());
+        *address = Some(tokio::task::spawn_blocking(move || validate_and_resolve_mcp_url(&url, &label)).await.map_err(|e| format!("HTTP MCP ({ns}) doğrulama hatası: {e}"))??);
+    }
+    Ok(target)
+}
+
+/// Bu çalıştırmada listelenen sunucular ve salt okunur olduğunu bildirdikleri araçlar.
+type Listed = HashMap<(PathBuf, String), HashSet<String>>;
+
+fn listed() -> MutexGuard<'static, Listed> {
+    static LISTED: OnceLock<Mutex<Listed>> = OnceLock::new();
+    LISTED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn listed_key(state: &AppState, ns: &str) -> (PathBuf, String) {
+    (state.paths.data_dir.clone(), ns.to_lowercase())
+}
+
+/// Ayarı değişen sunucu sonraki kullanımda yeniden listelenir. Kapatılan bağlantı sayısını döndürür.
+pub(super) async fn forget(state: &AppState, ns: &str) -> usize {
+    listed().remove(&listed_key(state, ns));
+    let ns = ns.to_string();
+    tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&ns))).await.unwrap_or(0)
 }
 
 /// Sunucunun canlı araç listesini alır ve arama indeksini tazeler.
@@ -63,25 +101,12 @@ pub(super) async fn fetch_tools(state: &AppState, ns: &str) -> Result<Vec<Value>
                 .cloned()
                 .unwrap_or_default()
         }
-        Target::Http(url) => {
-            let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
-            let v = post_mcp_json_bounded(&state.http, &url, &rpc, 20, ns).await?;
-            let raw = v
-                .pointer("/result/tools")
-                .and_then(|t| t.as_array())
-                .cloned()
-                .ok_or_else(|| format!("MCP ({ns}) araç listesi döndürmedi: {}", truncate_utf8_chars(&v.to_string(), 300)))?;
+        Target::Server(target) => {
+            let raw = mcp_client::list_tools(ns, &checked(target, ns).await?).await.map_err(|e| format!("MCP ({ns}) liste hatası: {e}"))?;
+            let read_only = raw.iter().filter(|t| t.pointer("/annotations/readOnlyHint") == Some(&json!(true)));
+            let names = read_only.filter_map(|t| t["name"].as_str().map(String::from)).collect();
+            listed().insert(listed_key(state, ns), names);
             mcp_client::compact_mcp_tools(raw)
-        }
-        Target::Stdio(program, args) => {
-            let owned = ns.to_string();
-            tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                mcp_client::list_tools_pooled(&owned, &program, &refs)
-            })
-            .await
-            .map_err(|e| format!("MCP görev hatası: {e}"))?
-            .map_err(|e| format!("MCP ({ns}) liste hatası: {e}"))?
         }
     };
     tool_catalog::index_mcp_tools(&state.paths.arac_index_db, ns, &tools);
@@ -97,16 +122,23 @@ pub(super) async fn list(state: &AppState, server: &str) -> Result<String, Strin
             .filter_map(|m| m.get("name").and_then(|v| v.as_str()).map(String::from))
             .collect();
         names.push("unity".to_string());
-        return Ok(format!("MCP sunucuları: {}\nAraçları görmek için server ver.", names.join(", ")));
+        let broken = mcps_json_error(state).map(|e| format!("\nUyarı: {e}")).unwrap_or_default();
+        return Ok(format!("MCP sunucuları: {}\nAraçları görmek için server ver.{broken}", names.join(", ")));
     }
     let tools = fetch_tools(state, server).await?;
     Ok(tool_catalog::format_mcp_tool_list(server, &tools))
 }
 
 /// HTTP uçlarından gelen çağrılar için izin matrisi (`permission_mode`).
-pub(super) fn check_http_permission(state: &AppState, mode: McpPermissionMode, ns: &str, tool: &str) -> Result<(), String> {
-    resolve_target(state, ns)?; // kapalı ya da tanımsız sunucunun hatası izin hatasından önce gelir
-    if requires_user_approval(mode, tool, false) {
+pub(super) async fn check_http_permission(state: &AppState, mode: McpPermissionMode, ns: &str, tool: &str) -> Result<(), String> {
+    let target = resolve_target(state, ns)?; // kapalı ya da tanımsız sunucunun hatası izin hatasından önce gelir
+    // Sunucunun salt okunur beyanı yalnızca karar ona bağlıysa sorulur.
+    let could_pass = !requires_user_approval(mode, tool, true);
+    let read_only = could_pass && requires_user_approval(mode, tool, false) && matches!(target, Target::Server(_)) && {
+        list_once(state, ns).await?;
+        listed().get(&listed_key(state, ns)).is_some_and(|tools| tools.contains(tool))
+    };
+    if requires_user_approval(mode, tool, read_only) {
         return Err(format!("ONAY GEREKLİ: '{ns}.{tool}' aracı izin matrisi gereği HTTP ucundan çalıştırılamaz."));
     }
     Ok(())
@@ -126,26 +158,7 @@ pub(super) async fn invoke(
     }
     let result = match target {
         Target::Unity => return unity_bridge::call_unity_mcp(&state.http, tool, &args).await,
-        Target::Http(url) => {
-            let rpc = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": tool, "arguments": args }
-            });
-            let v = post_mcp_json_bounded(&state.http, &url, &rpc, 30, ns).await?;
-            if let Some(err) = v.get("error") {
-                return Err(err.to_string());
-            }
-            v.get("result").cloned().unwrap_or(v)
-        }
-        Target::Stdio(program, argv) => {
-            let (ns_owned, tool_owned) = (ns.to_string(), tool.to_string());
-            tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-                mcp_client::call_tool_pooled(&ns_owned, &program, &refs, &tool_owned, args)
-            })
-            .await
-            .map_err(|e| format!("MCP görev hatası: {e}"))??
-        }
+        Target::Server(target) => mcp_client::call_tool(ns, &checked(target, ns).await?, tool, args).await.map_err(|e| e.to_string())?,
     };
     if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
         return Err(result_text(&result));
@@ -154,13 +167,9 @@ pub(super) async fn invoke(
 }
 
 /// Sunucunun araçlarını bu çalıştırmada ilk kullanımda bir kez listeler (bağlantıyı ısıtır, arama indeksini tazeler).
-async fn refresh_once(state: &AppState, ns: &str) -> Result<(), String> {
-    static DONE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let done = DONE.get_or_init(Default::default);
-    let key = ns.to_ascii_lowercase();
-    if !done.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+async fn list_once(state: &AppState, ns: &str) -> Result<(), String> {
+    if !listed().contains_key(&listed_key(state, ns)) {
         fetch_tools(state, ns).await?;
-        done.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
     Ok(())
 }
@@ -172,11 +181,18 @@ pub(super) async fn call(state: &Arc<AppState>, ns: &str, tool: &str, args: &Val
         return dispatch_universal_tool(state, ns, tool, args).await;
     }
     if !ns.eq_ignore_ascii_case("unity") {
-        refresh_once(state, ns).await?;
+        list_once(state, ns).await?;
     }
-    invoke(state, ns, tool, args)
-        .await
-        .map_err(|e| format!("{e}{}", tool_catalog::mcp_usage_hint(&state.paths.arac_index_db, ns, tool)))
+    let (result, root) = (invoke(state, ns, tool, args).await, state.paths.root.clone());
+    let text = match result {
+        // Modele görselin base64'ü değil, kaydedildiği yer verilir.
+        Ok(v) if v.get("content").is_some_and(Value::is_array) => {
+            let label = format!("{ns} görseli");
+            tokio::task::spawn_blocking(move || Ok(json!({ "text": mcp_content_text(&root, &v, None, "mcp", &label) }))).await.unwrap_or_else(|e| Err(format!("MCP görev hatası: {e}")))
+        }
+        other => other,
+    };
+    text.map_err(|e| format!("{e}{}", tool_catalog::mcp_usage_hint(&state.paths.arac_index_db, ns, tool)))
 }
 
 /// MCP yanıtındaki metin parçalarını düz metin yapar; metin dışı içerik varsa JSON'a düşer.
@@ -191,4 +207,65 @@ pub(super) fn result_text(v: &Value) -> String {
         return t.to_string();
     }
     serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minus'un kendi `/mcp` ucu, dış bir HTTP MCP sunucusu olarak kaydedilir: iki taraf birbirini gerçekten anlar.
+    #[tokio::test]
+    async fn an_http_server_is_listed_called_and_judged_by_its_read_only_hints() {
+        let (state, dir) = crate::server::tests::make_test_state("mcp_http");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/mcp", axum::routing::post(crate::v4::ops_remote::api_mcp_server_endpoint)).with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        fs::write(mcps_json_path(&state), json!([{ "name": "uzak", "url": url }]).to_string()).unwrap();
+
+        let listing = list(&state, "uzak").await.unwrap();
+        assert!(listing.contains("rag_search"), "{listing}");
+        let mode = McpPermissionMode::AskBeforeChanges;
+        assert_eq!(check_http_permission(&state, mode, "uzak", "rag_search").await, Ok(()));
+        for tool in ["memory_add", "olmayan"] {
+            assert!(check_http_permission(&state, mode, "uzak", tool).await.unwrap_err().contains("ONAY GEREKLİ"));
+        }
+        assert!(check_http_permission(&state, McpPermissionMode::AlwaysAsk, "uzak", "rag_search").await.is_err());
+
+        let answer = call(&state, "uzak", "notes_list", &json!({ "_gizli": 1 })).await.unwrap();
+        assert!(answer["text"].is_string(), "{answer}");
+        let error = call(&state, "uzak", "olmayan", &json!({})).await.unwrap_err();
+        assert!(error.contains("Bilinmeyen MCP aracı"), "{error}");
+        assert_eq!(forget(&state, "uzak").await, 1);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_variable_is_named_instead_of_sent_empty() {
+        let (state, dir) = crate::server::tests::make_test_state("mcp_env");
+        let save = |env: Value| fs::write(mcps_json_path(&state), json!([{ "name": "s", "command": "${USERPROFILE}/x.exe", "env": env }]).to_string()).unwrap();
+        save(json!({ "API_KEY": "${MINUS_TANIMSIZ_ANAHTAR}" }));
+        let error = resolve_target(&state, "s").err().unwrap();
+        assert!(error.contains("MINUS_TANIMSIZ_ANAHTAR"), "{error}");
+        save(json!({ "API_KEY": "${MINUS_TANIMSIZ_ANAHTAR:-yedek}", "SAYI": 3 }));
+        let Ok(Target::Server(McpTarget::Stdio { env, program, .. })) = resolve_target(&state, "s") else { panic!() };
+        assert_eq!(env, [("API_KEY".to_string(), "yedek".to_string()), ("SAYI".to_string(), "3".to_string())]);
+        assert!(!program.contains("${"), "{program}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn images_become_files_and_embedded_documents_become_text() {
+        let (state, dir) = crate::server::tests::make_test_state("mcp_gorsel");
+        let text = |v: Value| mcp_content_text(&state.paths.root, &v, None, "mcp", "Görsel");
+        let image = text(json!({ "content": [{ "type": "text", "text": "bak" }, { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }] }));
+        let path = image.split_once("](").unwrap().1.trim_end_matches(')');
+        assert!(image.starts_with("bak\n") && !image.contains("iVBOR"), "{image}");
+        assert_eq!(fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
+        let parts = json!({ "content": [{ "type": "resource", "resource": { "uri": "a://b", "text": "gömülü" } }, { "type": "resource_link", "name": "Ek", "uri": "a://c" }] });
+        assert_eq!(text(parts), "gömülü\nEk: a://c");
+        assert!(text(json!({ "content": [], "structuredContent": { "derece": 21 } })).contains("21"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

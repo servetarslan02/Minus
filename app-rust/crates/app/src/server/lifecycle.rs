@@ -39,8 +39,5 @@ pub fn shutdown_all_processes() {
     }
     bg_jobs::kill_all_bg_jobs();
     ops_api::shutdown_warm_ps();
-    agent_mcp_bridge::shutdown_sculta_client();
-    agent_mcp_bridge::shutdown_term_client();
-    agent_mcp_bridge::shutdown_pw_client();
-    mcp_client::reset_all_pooled_clients();
+    mcp_client::pool_reset(None);
 }

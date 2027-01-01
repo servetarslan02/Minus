@@ -1,24 +1,62 @@
 use crate::McpPermissionMode;
 use minus_memory::with_db_write;
-use rusqlite::params;
+use rusqlite::{params, Connection, Row};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Bir dış MCP sunucusunun tanımı: ya komut ya adres.
+#[derive(Clone, Debug, Default)]
+pub struct McpServerDef {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+impl McpServerDef {
+    fn check(&self) -> Result<(), String> {
+        let name = self.name.trim();
+        let unsafe_text = |s: &str| crate::has_control_chars(s) || s.starts_with(r"\\") || s.starts_with("//");
+        if !crate::is_valid_mcp_server_name(name) {
+            return Err(format!("Geçersiz MCP sunucu adı: '{name}'"));
+        }
+        let (command, url) = (self.command.trim(), self.url.trim());
+        if command.is_empty() && url.is_empty() {
+            return Err(format!("'{name}' sunucusu için 'command' ya da 'url' gerekli."));
+        }
+        if unsafe_text(command) {
+            return Err(format!("'{name}' için geçersiz MCP komutu (UNC veya kontrol karakteri)."));
+        }
+        if self.args.iter().any(|a| unsafe_text(a)) {
+            return Err(format!("'{name}' için geçersiz MCP argümanı (UNC veya kontrol karakteri)."));
+        }
+        if !url.is_empty() && (crate::has_control_chars(url) || !(url.starts_with("http://") || url.starts_with("https://"))) {
+            return Err(format!("'{name}' adresi http:// ya da https:// ile başlamalı."));
+        }
+        if self.env.iter().chain(&self.headers).any(|(k, v)| k.trim().is_empty() || k.contains('=') || crate::has_control_chars(k) || crate::has_control_chars(v)) {
+            return Err(format!("'{name}' için geçersiz ortam değişkeni ya da başlık."));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct McpRegistryStore {
     db_path: PathBuf,
 }
 
+const LIST_SQL: &str = "SELECT name, command, args_json, permission_mode, enabled, env_json, url, headers_json FROM mcp_servers ORDER BY name";
+
 impl McpRegistryStore {
     pub fn new(data_dir: &Path) -> Self {
-        let db_path = data_dir.join("veri").join("mcp_servers.db");
-        if let Err(e) = Self::ensure_schema(&db_path) {
-            eprintln!("[minus-mcp] mcp_servers.db şema başlatma hatası: {e}");
-        }
-        Self { db_path }
+        Self { db_path: data_dir.join("veri").join("mcp_servers.db") }
     }
 
-    fn ensure_schema_on(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    /// Yeni sütunlar önceki sürümün tablosuna satırlar korunarak eklenir.
+    fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_servers (
                 name TEXT PRIMARY KEY,
@@ -27,122 +65,83 @@ impl McpRegistryStore {
                 permission_mode TEXT NOT NULL DEFAULT 'ask_before_changes',
                 enabled INTEGER NOT NULL DEFAULT 1
             );",
-        )
-    }
-
-    fn ensure_schema(path: &Path) -> Result<(), String> {
-        with_db_write(path, |conn| Self::ensure_schema_on(conn))
-    }
-
-    pub fn upsert(
-        &self,
-        name: &str,
-        command: &str,
-        args: &[String],
-        mode: McpPermissionMode,
-    ) -> Result<(), String> {
-        let trimmed_name = name.trim();
-        if !crate::is_valid_mcp_server_name(trimmed_name) {
-            return Err(format!("Geçersiz MCP sunucu adı: '{trimmed_name}'"));
-        }
-        let trimmed_cmd = command.trim();
-        if trimmed_cmd.is_empty()
-            || crate::has_control_chars(trimmed_cmd)
-            || trimmed_cmd.starts_with(r"\\")
-            || trimmed_cmd.starts_with("//")
-        {
-            return Err("Geçersiz MCP komutu (boş, UNC veya kontrol karakteri).".into());
-        }
-        for arg in args {
-            if crate::has_control_chars(arg) || arg.starts_with(r"\\") || arg.starts_with("//") {
-                return Err("Geçersiz MCP argümanı (UNC veya kontrol karakteri).".into());
+        )?;
+        for (column, default) in [("env_json", "{}"), ("url", ""), ("headers_json", "{}")] {
+            let known: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('mcp_servers') WHERE name = ?1)", [column], |r| r.get(0))?;
+            if !known {
+                conn.execute_batch(&format!("ALTER TABLE mcp_servers ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'"))?;
             }
         }
-        let args_str = serde_json::to_string(args).unwrap_or_else(|_| "[]".into());
-        let mode_str = serde_json::to_string(&mode)
-            .unwrap_or_else(|_| "\"ask_before_changes\"".into())
-            .trim_matches('"')
-            .to_string();
+        Ok(())
+    }
+
+    /// Tanımları ve açık olup olmadıklarını tek işlemde yazar; biri geçersizse hiçbiri yazılmaz.
+    pub fn upsert_all(&self, servers: &[(McpServerDef, bool)], mode: McpPermissionMode) -> Result<(), String> {
+        for (server, _) in servers {
+            server.check()?;
+        }
+        let mode = serde_json::to_value(mode).map_err(|e| e.to_string())?;
         with_db_write(&self.db_path, |conn| {
-            Self::ensure_schema_on(conn)?;
-            conn.execute(
-                "INSERT INTO mcp_servers (name, command, args_json, permission_mode, enabled)
-                 VALUES (?1, ?2, ?3, ?4, 1)
-                 ON CONFLICT(name) DO UPDATE SET command = excluded.command, args_json = excluded.args_json, permission_mode = excluded.permission_mode",
-                params![trimmed_name, trimmed_cmd, args_str, mode_str],
-            )?;
-            Ok(())
+            Self::ensure_schema(conn)?;
+            let tx = conn.transaction()?;
+            for (s, enabled) in servers {
+                tx.execute(
+                    "INSERT INTO mcp_servers (name, command, args_json, permission_mode, enabled, env_json, url, headers_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(name) DO UPDATE SET command = excluded.command, args_json = excluded.args_json, permission_mode = excluded.permission_mode,
+                         enabled = excluded.enabled, env_json = excluded.env_json, url = excluded.url, headers_json = excluded.headers_json",
+                    params![s.name.trim(), s.command.trim(), json!(s.args).to_string(), mode.as_str(), enabled, json!(s.env).to_string(), s.url.trim(), json!(s.headers).to_string()],
+                )?;
+            }
+            tx.commit()
         })
     }
 
-    pub fn list(&self) -> Vec<Value> {
+    /// Kayıtlar `mcps.json` ile aynı biçimdedir. Değişkenler ve başlıklar sır taşıyabilir; arayüze maskelenmeden verilmemeli.
+    pub fn list(&self) -> Result<Vec<Value>, String> {
         if !self.db_path.exists() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let conn = match minus_memory::open_sqlite_ro(&self.db_path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[minus-mcp] mcp_servers.db açılamadı: {e}");
-                return Vec::new();
-            }
+        let read = || -> rusqlite::Result<Vec<Value>> {
+            let conn = minus_memory::open_sqlite_ro(&self.db_path)?;
+            let mut rows = conn.prepare(LIST_SQL)?;
+            rows.query_map([], Self::row)?.collect()
         };
-        let mut stmt = match conn.prepare(
-            "SELECT name, command, args_json, permission_mode, enabled FROM mcp_servers ORDER BY name",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[minus-mcp] mcp_servers sorgusu hazırlanamadı: {e}");
-                return Vec::new();
-            }
+        read().or_else(|_| {
+            // Önceki sürümün tablosu.
+            with_db_write(&self.db_path, |conn| Self::ensure_schema(conn))?;
+            read().map_err(|e| format!("mcp_servers.db okunamadı: {e}"))
+        })
+    }
+
+    fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
+        let parsed = |column: usize| -> rusqlite::Result<Value> {
+            let text: String = r.get(column)?;
+            serde_json::from_str(&text).map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e)))
         };
-        let rows = match stmt.query_map([], |r| {
-            let name: String = r.get(0)?;
-            let command: String = r.get(1)?;
-            let args_json: String = r.get(2)?;
-            let mode: String = r.get(3)?;
-            let enabled: i64 = r.get(4)?;
-            let args: Vec<String> = match serde_json::from_str(&args_json) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[minus-mcp] '{name}' args_json ayrıştırma hatası: {e}");
-                    Vec::new()
-                }
-            };
-            Ok(json!({
-                "name": name,
-                "command": command,
-                "args": args.join(" "),
-                "args_list": args,
-                "url": "",
-                "permission_mode": mode,
-                "enable": enabled != 0,
-                "source": "registry_db"
-            }))
-        }) {
-            Ok(iter) => iter,
-            Err(e) => {
-                eprintln!("[minus-mcp] mcp_servers satırları okunamadı: {e}");
-                return Vec::new();
-            }
-        };
-        let mut out = Vec::new();
-        for row in rows {
-            match row {
-                Ok(v) => out.push(v),
-                Err(e) => eprintln!("[minus-mcp] mcp_servers satır hatası: {e}"),
-            }
-        }
-        out
+        let args: Vec<String> = serde_json::from_value(parsed(2)?).unwrap_or_default();
+        Ok(json!({
+            "name": r.get::<_, String>(0)?,
+            "command": r.get::<_, String>(1)?,
+            "args": args.join(" "),
+            "args_list": args,
+            "env": parsed(5)?,
+            "url": r.get::<_, String>(6)?,
+            "headers": parsed(7)?,
+            "permission_mode": r.get::<_, String>(3)?,
+            "enable": r.get::<_, i64>(4)? != 0,
+            "source": "registry_db"
+        }))
     }
 
     pub fn delete(&self, name: &str) -> Result<bool, String> {
-        let mut removed = false;
+        if !self.db_path.exists() {
+            return Ok(false);
+        }
         with_db_write(&self.db_path, |conn| {
-            let n = conn.execute("DELETE FROM mcp_servers WHERE name = ?1", params![name])?;
-            removed = n > 0;
-            Ok(())
-        })?;
-        Ok(removed)
+            Self::ensure_schema(conn)?;
+            Ok(conn.execute("DELETE FROM mcp_servers WHERE name = ?1 COLLATE NOCASE", [name.trim()])? > 0)
+        })
     }
 }
 
@@ -150,10 +149,19 @@ impl McpRegistryStore {
 mod tests {
     use super::*;
     use crate::{
-        expand_env_placeholders, handle_mcp_jsonrpc, handle_mcp_jsonrpc_full,
+        expand_env_placeholders, handle_mcp_jsonrpc_full,
         requires_user_approval,
     };
     use minus_rag::RagStore;
+
+    fn handle_mcp_jsonrpc(req: &Value, memory_db: &Path, notes_dir: &Path, rag: &RagStore) -> Value {
+        handle_mcp_jsonrpc_full(req, notes_dir, memory_db, notes_dir, &notes_dir.join("skills"), rag)
+    }
+
+    fn server(name: &str, command: &str, args: &[&str]) -> (McpServerDef, bool) {
+        let args = args.iter().map(|a| a.to_string()).collect();
+        (McpServerDef { name: name.into(), command: command.into(), args, ..Default::default() }, true)
+    }
 
     #[test]
     fn destructive_prefix_overrides_readonly_hint() {
@@ -275,8 +283,8 @@ mod tests {
 
         // McpRegistryStore::upsert doğrudan UNC ve kontrol karakterini reddetmeli
         let store = McpRegistryStore::new(&tmp);
-        assert!(store.upsert("ok", r"\\evil\share\cmd.exe", &[], McpPermissionMode::AskBeforeChanges).is_err());
-        assert!(store.upsert("ok", "npx", &["\x07bad".into()], McpPermissionMode::AskBeforeChanges).is_err());
+        assert!(store.upsert_all(&[server("ok", r"\\evil\share\cmd.exe", &[])], McpPermissionMode::AskBeforeChanges).is_err());
+        assert!(store.upsert_all(&[server("ok", "npx", &["\x07bad"])], McpPermissionMode::AskBeforeChanges).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -315,8 +323,8 @@ mod tests {
         let mdb = tmp.join("minus-memory.db");
         let rag = RagStore::new(&tmp);
 
-        let init = handle_mcp_jsonrpc_full(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"}), &tmp, &mdb, &notes, &skills, &rag);
-        assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
+        let init = handle_mcp_jsonrpc_full(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}), &tmp, &mdb, &notes, &skills, &rag);
+        assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
         assert!(init["result"]["capabilities"]["resources"].is_object());
         assert!(init["result"]["capabilities"]["prompts"].is_object());
 
@@ -357,6 +365,63 @@ mod tests {
         );
         assert_eq!(unknown["result"]["isError"], json!(true));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn versions_are_negotiated_and_the_stateless_protocol_is_answered() {
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_ver_{}", std::process::id()));
+        let rag = RagStore::new(&tmp);
+        let ask = |method: &str, params: Value| handle_mcp_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), &tmp.join("m.db"), &tmp, &rag);
+        let version = |wanted: &str| ask("initialize", json!({ "protocolVersion": wanted }))["result"]["protocolVersion"].clone();
+        assert_eq!(version("2024-11-05"), "2024-11-05");
+        // `initialize` bulunmayan ya da hiç bilinmeyen bir sürüm istenirse en yeni ortak sürüm önerilir.
+        assert_eq!((version("2026-07-28"), version("1999-01-01")), (json!("2025-11-25"), json!("2025-11-25")));
+
+        let found = ask("server/discover", json!({}))["result"].clone();
+        assert_eq!(found["supportedVersions"][0], "2026-07-28");
+        assert_eq!((found["resultType"].clone(), found["cacheScope"].clone()), (json!("complete"), json!("private")));
+        let modern = ask("tools/list", json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }));
+        assert_eq!(modern["result"]["resultType"], "complete");
+        assert!(ask("tools/list", json!({}))["result"].get("resultType").is_none(), "eski istemci yeni alan görmemeli");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_notes_are_errors_and_any_name_survives_the_uri() {
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_uri_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("alışveriş listesi 100%.md"), "süt").unwrap();
+        std::fs::write(tmp.join("bos.md"), "").unwrap();
+        let rag = RagStore::new(&tmp);
+        let ask = |method: &str, params: Value| handle_mcp_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), &tmp.join("m.db"), &tmp, &rag);
+        let uris = ask("resources/list", json!({}))["result"]["resources"].clone();
+        let uri = uris.as_array().unwrap().iter().filter_map(|r| r["uri"].as_str()).find(|u| u.contains("al%C4%B1")).unwrap_or_else(|| panic!("{uris}")).to_string();
+        assert!(uri.is_ascii() && !uri.contains(' '), "{uri}");
+        assert_eq!(ask("resources/read", json!({ "uri": uri }))["result"]["contents"][0]["text"], "süt");
+        assert_eq!(ask("resources/read", json!({ "uri": "minus://notes/bos.md" }))["result"]["contents"][0]["text"], "");
+        assert_eq!(ask("resources/read", json!({ "uri": "minus://notes/yok.md" }))["error"]["code"], -32002);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_previous_table_opens_with_its_rows_and_gains_the_new_columns() {
+        let tmp = std::env::temp_dir().join(format!("minus_mcp_old_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("veri")).unwrap();
+        Connection::open(tmp.join("veri").join("mcp_servers.db")).unwrap().execute_batch(
+            "CREATE TABLE mcp_servers (name TEXT PRIMARY KEY, command TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '[]',
+                permission_mode TEXT NOT NULL DEFAULT 'ask_before_changes', enabled INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO mcp_servers VALUES ('Eski', 'npx', '[\"-y\",\"a b\"]', 'always_allow', 0);",
+        ).unwrap();
+        let store = McpRegistryStore::new(&tmp);
+        let old = store.list().unwrap();
+        assert_eq!((old[0]["args_list"].clone(), old[0]["permission_mode"].clone(), old[0]["enable"].clone(), old[0]["env"].clone()), (json!(["-y", "a b"]), json!("always_allow"), json!(false), json!({})));
+
+        let bad = store.upsert_all(&[server("yeni", "npx", &[]), server("bozuk", "", &[])], McpPermissionMode::AskBeforeChanges);
+        assert!(bad.is_err() && store.list().unwrap().len() == 1, "yarım içe aktarma kalmamalı");
+        assert!(store.delete("eski").unwrap() && !store.delete("eski").unwrap());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

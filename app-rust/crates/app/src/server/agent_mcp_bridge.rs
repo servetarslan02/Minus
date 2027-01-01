@@ -138,20 +138,6 @@ fn normalize_terminator_args(tool: &str, args: &Value) -> Value {
     Value::Object(map)
 }
 
-fn is_mcp_transport_error(err: &str) -> bool {
-    let low = err.to_ascii_lowercase();
-    low.contains("broken pipe")
-        || low.contains("pipe closed")
-        || low.contains("bağlantı kapandı")
-        || low.contains("oturum kapandı")
-        || low.contains("unexpected eof")
-        || low.contains("connection reset")
-        || low.contains("connection refused")
-        || low.contains("transport closed")
-        || low.contains("channel closed")
-        || low.contains("timed out")
-}
-
 fn is_sensitive_mcp_output_path(path: &std::path::Path) -> bool {
     for comp in path.components() {
         if let std::path::Component::Normal(os) = comp {
@@ -237,6 +223,8 @@ fn resolve_safe_mcp_output_path(
     Ok(out_path)
 }
 
+/// Köprülerin modele verdiği metnin üst sınırı (karakter).
+const BRIDGE_TEXT_MAX: usize = 14000;
 const MAX_MCP_IMAGE_B64_BYTES: usize = 28 * 1024 * 1024;
 static MCP_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -264,54 +252,34 @@ fn save_mcp_image_bytes(
     Ok(out_path)
 }
 
-/// Tüm MCP köprülerinde (Terminator, Playwright, Sculta) metin + base64 görsel yanıtlarını işler.
-fn format_mcp_tool_result(
-    root: &std::path::Path,
-    val: &Value,
-    explicit_save: Option<&str>,
-    file_prefix: &str,
-    img_label: &str,
-) -> String {
-    let text = if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
-        arr.iter()
-            .filter_map(|item| {
-                if let Some(s) = item.get("text").and_then(|t| t.as_str()) {
-                    return Some(s.to_string());
-                }
-                if item.get("type").and_then(|t| t.as_str()) == Some("image")
-                    && let Some(b64) = item.get("data").and_then(|d| d.as_str())
-                {
-                    if b64.len() > MAX_MCP_IMAGE_B64_BYTES {
-                        return Some(format!(
-                            "Hata: {img_label} boyutu üst sınırı aşıyor (maksimum 20 MiB)."
-                        ));
-                    }
-                    let mime = item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
-                    match crate::v4::extras::decode_base64_simple(b64) {
-                        Ok(bytes) => match save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix) {
-                            Ok(saved) => {
-                                let ps = saved.display().to_string();
-                                return Some(format!("{img_label} kaydedildi: {ps}\n\n![{img_label}]({ps})"));
-                            }
-                            Err(e) => {
-                                return Some(format!("Hata: {img_label} kaydedilemedi: {e}"));
-                            }
-                        },
-                        Err(e) => {
-                            return Some(format!("Hata: {img_label} base64 çözülemedi: {e}"));
-                        }
-                    }
-                }
-                item.get("type")
-                    .and_then(|t| t.as_str())
-                    .map(|ty| format!("[{ty} içerik döndü]"))
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        serde_json::to_string_pretty(val).unwrap_or_default()
+/// MCP yanıtını modele verilecek metne çevirir: görseller dosyaya yazılıp bağlantısı verilir, gömülü belgeler metin olur.
+pub(super) fn mcp_content_text(root: &std::path::Path, val: &Value, explicit_save: Option<&str>, file_prefix: &str, img_label: &str) -> String {
+    let text = |item: &Value, field: &str| item.pointer(field).and_then(Value::as_str).map(String::from);
+    let image = |item: &Value| -> Result<String, String> {
+        let b64 = item["data"].as_str().unwrap_or_default();
+        if b64.len() > MAX_MCP_IMAGE_B64_BYTES {
+            return Err(format!("{img_label} boyutu üst sınırı aşıyor (en fazla 20 MiB)."));
+        }
+        let bytes = crate::v4::extras::decode_base64_simple(b64).map_err(|e| format!("{img_label} base64 çözülemedi: {e}"))?;
+        let mime = item["mimeType"].as_str().unwrap_or("image/png");
+        let saved = save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix).map_err(|e| format!("{img_label} kaydedilemedi: {e}"))?;
+        Ok(format!("{img_label} kaydedildi: {0}\n\n![{img_label}]({0})", saved.display()))
     };
-    truncate_utf8_chars(&text, 14000)
+    let parts: Vec<String> = val["content"].as_array().into_iter().flatten().filter_map(|item| match item["type"].as_str() {
+        Some("image") => Some(image(item).unwrap_or_else(|e| format!("Hata: {e}"))),
+        Some("resource") => text(item, "/resource/text").or_else(|| Some(format!("[gömülü dosya: {}]", text(item, "/resource/uri")?))),
+        Some("resource_link") => Some(format!("{}: {}", text(item, "/name").unwrap_or_default(), text(item, "/uri")?)),
+        kind => text(item, "/text").or_else(|| Some(format!("[{} içerik döndü]", kind?))),
+    }).collect();
+    if !parts.is_empty() {
+        return parts.join("\n");
+    }
+    let value = val.get("structuredContent").or_else(|| val.get("content").is_none().then_some(val));
+    value.and_then(|v| serde_json::to_string_pretty(v).ok()).unwrap_or_default()
+}
+
+fn is_error_result(val: &Value) -> bool {
+    val["isError"] == json!(true)
 }
 
 /// DPI-duyarlı yerel bellek içi Windows tam ekran veya bölge kırpma görüntüsü (Win32 GDI BitBlt + WIC PNG, PowerShell'siz).
@@ -1115,15 +1083,29 @@ fn send_global_key_windows(key_expr: &str) -> Result<String, String> {
     }
 }
 
-static TERM_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
-    std::sync::OnceLock::new();
+/// Masaüstü ve tarayıcı tektir: aynı köprünün çağrıları sırayla yürür.
+struct Bridge {
+    ns: &'static str,
+    turn: Mutex<()>,
+}
 
-pub(super) fn shutdown_term_client() {
-    if let Some(lock) = TERM_CLIENT.get() {
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+impl Bridge {
+    const fn new(ns: &'static str) -> Self {
+        Self { ns, turn: Mutex::new(()) }
+    }
+
+    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn call(&self, target: &McpTarget, tool: &str, args: Value) -> Result<Value, String> {
+        mcp_client::call_tool_blocking(self.ns, target, tool, args).map_err(|e| e.to_string())
     }
 }
+
+static TERMINATOR: Bridge = Bridge::new("minus:terminator");
+static SCULTA: Bridge = Bridge::new("minus:sculta");
+static PLAYWRIGHT: Bridge = Bridge::new("minus:playwright");
 
 pub(super) fn call_terminator_mcp_persistent(
     root: &std::path::Path,
@@ -1232,83 +1214,45 @@ pub(super) fn call_terminator_mcp_persistent(
         }
     }
 
-    let lock = TERM_CLIENT.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| {
-        let mut g = e.into_inner();
-        *g = None;
-        g
-    });
-
-    if guard.is_none() {
-        let exe_path = root
-            .join("tools")
-            .join("terminator")
-            .join("terminator-mcp-agent.exe");
-        if !exe_path.is_file() {
-            if tool == "capture_screenshot"
-                && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
-                    let ps = p.display().to_string();
-                    return format!("Ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})");
-                }
-            return format!(
-                "Hata: Terminator MCP kurulu değil ({}).",
-                exe_path.display()
-            );
-        }
-        let exe_s = exe_path.to_string_lossy().to_string();
-        match mcp_client::McpClient::spawn("terminator", &exe_s, &[]) {
-            Ok(client) => {
-                *guard = Some(client);
+    let exe_path = root.join("tools").join("terminator").join("terminator-mcp-agent.exe");
+    if !exe_path.is_file() {
+        if tool == "capture_screenshot"
+            && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
+                let ps = p.display().to_string();
+                return format!("Ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})");
             }
-            Err(e) => return format!("Terminator MCP başlatma hatası: {e}"),
-        }
+        return format!("Hata: Terminator MCP kurulu değil ({}).", exe_path.display());
     }
-
-    let Some(client) = guard.as_mut() else {
-        return "Hata: Terminator MCP istemcisi başlatılamadı.".to_string();
-    };
     let want_submit = tool == "type_into_element"
         && (matches!(args.get("submit"), Some(Value::Bool(true)))
             || matches!(args.get("press_enter"), Some(Value::Bool(true)))
             || matches!(args.get("submit"), Some(Value::String(s)) if s.eq_ignore_ascii_case("true"))
             || matches!(args.get("press_enter"), Some(Value::String(s)) if s.eq_ignore_ascii_case("true")));
     let norm_args = normalize_terminator_args(tool, args);
-    match client.call_tool(tool, norm_args) {
+    let _turn = TERMINATOR.turn();
+    let result = TERMINATOR.call(&McpTarget::stdio(&exe_path.to_string_lossy(), &[]), tool, norm_args);
+    let error = match result {
         Ok(val) => {
-            let mut out = format_mcp_tool_result(root, &val, explicit_save, "ekran", "Ekran Görüntüsü");
-            if want_submit {
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                if send_global_key_windows("Enter").is_ok() {
-                    out.push_str("\n[submit=true -> Enter gönderildi]");
+            let mut out = truncate_utf8_chars(&mcp_content_text(root, &val, explicit_save, "ekran", "Ekran Görüntüsü"), BRIDGE_TEXT_MAX);
+            if !is_error_result(&val) {
+                if want_submit {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    if send_global_key_windows("Enter").is_ok() {
+                        out.push_str("\n[submit=true -> Enter gönderildi]");
+                    }
                 }
+                return out;
             }
             out
         }
-        Err(e) => {
-            if tool == "capture_screenshot"
-                && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
-                    let ps = p.display().to_string();
-                    return format!(
-                        "Hedef pencere bulunamadı; tam ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})"
-                    );
-                }
-            let es = e.to_string();
-            if is_mcp_transport_error(&es) {
-                *guard = None;
-            }
-            format!("Terminator aracı hatası ({tool}): {es}")
+        Err(error) => error,
+    };
+    if tool == "capture_screenshot"
+        && let Ok(p) = capture_desktop_screenshot_native(root, explicit_save) {
+            let ps = p.display().to_string();
+            return format!("Hedef pencere bulunamadı; tam ekran görüntüsü alındı: {ps}\n\n![Ekran Görüntüsü]({ps})");
         }
-    }
-}
-
-static SCULTA_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
-    std::sync::OnceLock::new();
-
-pub(super) fn shutdown_sculta_client() {
-    if let Some(lock) = SCULTA_CLIENT.get() {
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-    }
+    format!("Hata: Terminator aracı ({tool}): {error}")
 }
 
 pub(super) fn call_sculta_mcp_persistent(
@@ -1316,47 +1260,18 @@ pub(super) fn call_sculta_mcp_persistent(
     tool: &str,
     args: &Value,
 ) -> String {
-    let lock = SCULTA_CLIENT.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| {
-        let mut g = e.into_inner();
-        *g = None;
-        g
-    });
-
-    if guard.is_none() {
-        let cli_mjs = root
-            .join("araclar")
-            .join("npm")
-            .join("node_modules")
-            .join("sculta-3d")
-            .join("bin")
-            .join("sculta-mcp.mjs");
-        if !cli_mjs.is_file() {
-            return format!("Hata: sculta-3d kurulu değil ({}).", cli_mjs.display());
-        }
-        let cli_s = cli_mjs.to_string_lossy().to_string();
-        let node_bin = find_node_exe();
-        match mcp_client::McpClient::spawn("sculta", &node_bin, &[cli_s.as_str()]) {
-            Ok(client) => {
-                *guard = Some(client);
-            }
-            Err(e) => return format!("Sculta MCP başlatma hatası: {e}"),
-        }
+    let cli = ["araclar", "npm", "node_modules", "sculta-3d", "bin", "sculta-mcp.mjs"].iter().fold(root.to_path_buf(), |p, part| p.join(part));
+    if !cli.is_file() {
+        return format!("Hata: sculta-3d kurulu değil ({}).", cli.display());
     }
-
-    let Some(client) = guard.as_mut() else {
-        return "Hata: MCP istemcisi başlatılamadı.".to_string();
-    };
     let explicit_save = args.get("output_path").or_else(|| args.get("path")).and_then(|v| v.as_str());
-    match client.call_tool(tool, args.clone()) {
-        Ok(val) => format_mcp_tool_result(root, &val, explicit_save, "sculta", "Sculta 3B Görsel"),
-        Err(e) => {
-            let es = e.to_string();
-            if is_mcp_transport_error(&es) {
-                *guard = None;
-            }
-            format!("Sculta aracı hatası ({tool}): {es}")
+    let _turn = SCULTA.turn();
+    match SCULTA.call(&McpTarget::stdio(&find_node_exe(), &[&cli.to_string_lossy()]), tool, args.clone()) {
+        Ok(val) => {
+            let text = truncate_utf8_chars(&mcp_content_text(root, &val, explicit_save, "sculta", "Sculta 3B Görsel"), BRIDGE_TEXT_MAX);
+            if is_error_result(&val) { format!("Hata: Sculta aracı ({tool}): {text}") } else { text }
         }
+        Err(e) => format!("Hata: Sculta aracı ({tool}): {e}"),
     }
 }
 
@@ -1678,10 +1593,10 @@ fn ensure_cdp_browser_ready(supervisor: &Arc<ProcessSupervisor>, data_dir: &std:
     }
 }
 
-fn spawn_playwright_mcp_client(
+fn playwright_target(
     root: &std::path::Path,
     data_dir: &std::path::Path,
-) -> Result<mcp_client::McpClient, String> {
+) -> Result<McpTarget, String> {
     let cli_js = root
         .join("araclar")
         .join("npm")
@@ -1719,19 +1634,12 @@ fn spawn_playwright_mcp_client(
         pw_args.push("--config");
         pw_args.push(cfg_s.as_str());
     }
-    let node_bin = find_node_exe();
-    mcp_client::McpClient::spawn("playwright", &node_bin, &pw_args)
-        .map_err(|e| format!("Playwright MCP başlatma hatası: {e}"))
+    Ok(McpTarget::stdio(&find_node_exe(), &pw_args))
 }
 
-static PW_CLIENT: std::sync::OnceLock<Mutex<Option<mcp_client::McpClient>>> =
-    std::sync::OnceLock::new();
-
-pub(super) fn shutdown_pw_client() {
-    if let Some(lock) = PW_CLIENT.get() {
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-    }
+/// Açık MCP oturumunu düşürür; tarayıcı ayarı ancak yeni oturumda geçerli olur.
+pub(super) fn reset_playwright() -> usize {
+    mcp_client::pool_reset(Some(PLAYWRIGHT.ns))
 }
 
 pub(super) fn call_playwright_mcp_persistent(
@@ -1741,13 +1649,7 @@ pub(super) fn call_playwright_mcp_persistent(
     tool: &str,
     args: &Value,
 ) -> String {
-    let lock = PW_CLIENT.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| {
-        let mut g = e.into_inner();
-        *g = None;
-        g
-    });
-
+    let _turn = PLAYWRIGHT.turn();
     let (norm_tool, norm_args) = normalize_playwright_tool_call(tool, args);
     let out_dir = data_dir.join("veri").join("tarayici");
 
@@ -1760,50 +1662,30 @@ pub(super) fn call_playwright_mcp_persistent(
         .or_else(|| norm_args.get("path"))
         .and_then(|v| v.as_str());
 
-    for attempt in 0..2 {
-        if guard.is_none() {
-            ensure_cdp_browser_ready(supervisor, data_dir);
-            match spawn_playwright_mcp_client(root, data_dir) {
-                Ok(client) => *guard = Some(client),
-                Err(msg) => return msg,
-            }
-        }
-        let Some(client) = guard.as_mut() else {
-            return "Hata: MCP istemcisi başlatılamadı.".to_string();
-        };
-        match client.call_tool(&norm_tool, norm_args.clone()) {
-            Ok(val) => {
-                if norm_tool == "browser_close" {
-                    *guard = None;
-                }
-                let formatted = format_mcp_tool_result(
-                    root,
-                    &val,
-                    explicit_save,
-                    "tarayici",
-                    "Tarayıcı Ekran Görüntüsü",
-                );
-                let expanded = expand_playwright_snapshot_links(&formatted, &out_dir);
-                prune_old_playwright_snapshots(&out_dir);
-                return truncate_utf8_chars(&expanded, 14000);
-            }
-            Err(e) => {
-                let es = e.to_string();
-                let transport_err = is_mcp_transport_error(&es)
-                    || es.contains("Target closed")
-                    || es.contains("Target page, context or browser has been closed")
-                    || es.contains("ECONNREFUSED");
-                if transport_err {
-                    *guard = None;
-                    if attempt == 0 {
-                        continue;
-                    }
-                }
-                return format!("Playwright aracı hatası ({norm_tool}): {es}");
-            }
-        }
+    let target = match playwright_target(root, data_dir) {
+        Ok(target) => target,
+        Err(msg) => return msg,
+    };
+    let run = || PLAYWRIGHT.call(&target, &norm_tool, norm_args.clone()).and_then(|val| {
+        let text = mcp_content_text(root, &val, explicit_save, "tarayici", "Tarayıcı Ekran Görüntüsü");
+        if is_error_result(&val) { Err(text) } else { Ok(text) }
+    });
+    let mut result = run();
+    // Yalnızca tarayıcı önceden kapanmışsa yinelenir; yarıda kopan işlem yapılmış olabilir.
+    let unreachable = ["Target closed", "Target page, context or browser has been closed", "ECONNREFUSED"];
+    if result.as_ref().is_err_and(|e| unreachable.iter().any(|sign| e.contains(sign))) {
+        reset_playwright();
+        ensure_cdp_browser_ready(supervisor, data_dir);
+        result = run();
     }
-    format!("Playwright aracı hatası ({norm_tool}): bağlantı kurulamadı.")
+    if norm_tool == "browser_close" {
+        reset_playwright();
+    }
+    let error = result.is_err();
+    let text = expand_playwright_snapshot_links(&result.unwrap_or_else(|e| e), &out_dir);
+    prune_old_playwright_snapshots(&out_dir);
+    let text = truncate_utf8_chars(&text, BRIDGE_TEXT_MAX);
+    if error { format!("Playwright aracı hatası ({norm_tool}): {text}") } else { text }
 }
 
 #[derive(Clone, Debug)]
