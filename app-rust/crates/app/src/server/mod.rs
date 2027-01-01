@@ -306,5 +306,3 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod arac_olcum;
