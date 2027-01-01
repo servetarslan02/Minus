@@ -59,7 +59,7 @@ struct SnapshotEntry {
 }
 
 /// FNV-1a: kayıt diskte kaldığı için özet, Rust sürümüyle değişmeyen bir yöntemle alınır.
-fn content_fingerprint(content: &[u8]) -> u64 {
+pub(crate) fn content_fingerprint(content: &[u8]) -> u64 {
     content.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -83,7 +83,8 @@ pub struct FileHistory {
 
 pub const FILE_HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const FILE_HISTORY_MAX_VERSIONS: usize = 10;
-const FILE_HISTORY_MAX_FILES: usize = 256;
+/// Tek komutun değiştirebileceği dosya sayısından (`shell_watch`) büyük olmalı: kalabalık komut eski kayıtları düşürmesin.
+const FILE_HISTORY_MAX_FILES: usize = 4_096;
 const FILE_HISTORY_MAX_AGE_MS: i64 = 30 * 86_400_000;
 const FILE_HISTORY_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
@@ -118,6 +119,39 @@ fn evict_oldest_snapshot(map: &mut SnapshotHistoryMap) -> bool {
         return true;
     }
     false
+}
+
+fn insert_entry(map: &mut SnapshotHistoryMap, key: PathBuf, turn: &str, compressed: Vec<u8>, written: Option<u64>) {
+    if !map.contains_key(&key)
+        && map.len() >= FILE_HISTORY_MAX_FILES
+        && let Some(oldest_key) = map.iter().min_by_key(|(_, vers)| vers.last().map(|e| e.version_id).unwrap_or(0)).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+    while total_snapshot_bytes(map).saturating_add(compressed.len()) > FILE_HISTORY_MAX_TOTAL_BYTES {
+        if !evict_oldest_snapshot(map) {
+            break;
+        }
+    }
+    let entry = map.entry(key).or_default();
+    if entry.len() >= FILE_HISTORY_MAX_VERSIONS {
+        // Önce turların ara kayıtları düşer; her turun ilk hâli kalır.
+        let middle = (1..entry.len()).find(|&i| !entry[i].turn.is_empty() && entry[i].turn == entry[i - 1].turn);
+        entry.remove(middle.unwrap_or(0));
+    }
+    entry.push(SnapshotEntry { version_id: next_history_version_id(), ts_ms: now_ms(), compressed, turn: turn.to_string(), written });
+}
+
+/// Dosya, Minus'un bıraktığı hâlde mi? Yoksa ezilecek bir şey de yoktur; var olup bilinmeyen ya da
+/// okunamayan dosyaya dokunulmaz.
+fn unchanged_since(path: &Path, written: Option<u64>) -> Result<(), String> {
+    match (fs::read(path), written) {
+        (Ok(now), Some(written)) if content_fingerprint(&now) == written => Ok(()),
+        (Ok(_), Some(_)) => Err("Dosya bu düzenlemeden sonra başka bir yerden değiştirilmiş; yeni değişiklikler silinmesin diye geri alınmadı.".into()),
+        (Ok(_), None) => Err("Bu adda sonradan yazılmış bir dosya var ya da dosyanın değişip değişmediği bilinmiyor; üzerine yazılmasın diye geri alınmadı.".into()),
+        (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        (Err(e), _) => Err(format!("Dosyanın şimdiki hâli okunamadı, geri alınmadı: {e}")),
+    }
 }
 
 /// Kayıtların diskteki eşi. Bellekteki liste asıldır; her değişiklikten sonra yalnız fark yazılır.
@@ -283,7 +317,7 @@ impl FileHistory {
                         }
                         f
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.push(path, turn, Vec::new(), None)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.push(path, turn, Vec::new())),
                     Err(e) => return Err(e.to_string()),
                 }
             }
@@ -291,7 +325,7 @@ impl FileHistory {
             {
                 let sym_meta = match fs::symlink_metadata(path) {
                     Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.push(path, turn, Vec::new(), None)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.push(path, turn, Vec::new())),
                     Err(e) => return Err(e.to_string()),
                 };
                 if sym_meta.file_type().is_symlink() {
@@ -316,49 +350,31 @@ impl FileHistory {
         if compressed.len() > FILE_HISTORY_MAX_TOTAL_BYTES {
             return Ok(false);
         }
-        Ok(self.push(path, turn, compressed, None))
+        Ok(self.push(path, turn, compressed))
     }
 
-    /// Araç dışında (ör. bir komutla) değişmiş dosyanın önceki içeriğini kaydeder. `now`, dosyanın şimdiki içeriğidir.
-    pub fn record_outside_edit(&self, path: &Path, turn: &str, before: &[u8], now: Option<&[u8]>) {
-        // Bu turda zaten kaydı olan dosyada turun ilk hâli aranan hâldir; araya giren sürüm yine de saklanır.
-        if before.len() as u64 <= FILE_HISTORY_MAX_BYTES && let Ok(compressed) = zstd::bulk::compress(before, 3) {
-            self.push(path, turn, compressed, now.map(content_fingerprint));
-        }
-    }
-
-    fn push(&self, path: &Path, turn: &str, compressed: Vec<u8>, written: Option<u64>) -> bool {
-        let key = resolve_normalized_path(path);
+    /// Araç dışında (bir komutla) değişmiş dosyaların önceki içeriğini tek kayıtta saklar.
+    /// Her öğe: yol, önceki içerik, şimdiki içeriğin özeti (`None`: dosya silinmiş).
+    pub fn record_outside_edits(&self, turn: &str, edits: &[(PathBuf, std::sync::Arc<[u8]>, Option<u64>)]) {
+        let packed: Vec<_> = edits
+            .iter()
+            .filter(|(_, before, _)| before.len() as u64 <= FILE_HISTORY_MAX_BYTES)
+            .filter_map(|(path, before, now)| Some((resolve_normalized_path(path), zstd::bulk::compress(before, 3).ok()?, *now)))
+            .collect();
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key)
-            && map.len() >= FILE_HISTORY_MAX_FILES
-            && let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, vers)| vers.last().map(|e| e.version_id).unwrap_or(0))
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
-        }
-        while total_snapshot_bytes(&map).saturating_add(compressed.len())
-            > FILE_HISTORY_MAX_TOTAL_BYTES
-        {
-            if !evict_oldest_snapshot(&mut map) {
-                break;
+        for (key, compressed, now) in packed {
+            // Üst üste binen iki komut aynı değişikliği iki kez görebilir.
+            let known = map.get(&key).and_then(|v| v.last()).is_some_and(|e| e.written == now && e.compressed == compressed);
+            if !known {
+                insert_entry(&mut map, key, turn, compressed, now);
             }
         }
-        let entry = map.entry(key).or_default();
-        if entry.len() >= FILE_HISTORY_MAX_VERSIONS {
-            // Önce turların ara kayıtları düşer; her turun ilk hâli kalır.
-            let middle = (1..entry.len()).find(|&i| !entry[i].turn.is_empty() && entry[i].turn == entry[i - 1].turn);
-            entry.remove(middle.unwrap_or(0));
-        }
-        entry.push(SnapshotEntry {
-            version_id: next_history_version_id(),
-            ts_ms: now_ms(),
-            compressed,
-            turn: turn.to_string(),
-            written,
-        });
+        self.save(&map);
+    }
+
+    fn push(&self, path: &Path, turn: &str, compressed: Vec<u8>) -> bool {
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        insert_entry(&mut map, resolve_normalized_path(path), turn, compressed, None);
         self.save(&map);
         true
     }
@@ -398,17 +414,10 @@ impl FileHistory {
         let Some((key, expected_vid, compressed, written)) = peeked else {
             return Ok(false);
         };
-        if let (Some(written), Ok(now)) = (written, fs::read(path))
-            && content_fingerprint(&now) != written
-        {
-            return Err("Dosya bu düzenlemeden sonra başka bir yerden değiştirilmiş; yeni değişiklikler silinmesin diye geri alınmadı.".into());
-        }
+        unchanged_since(path, written)?;
         if compressed.is_empty() {
             // Dosyayı bu düzenleme oluşturmuştu. Sonradan değişmediği yukarıda görülmeden silinmez.
             if path.exists() {
-                if written.is_none() {
-                    return Err("Dosyanın sonradan değişip değişmediği bilinmiyor; silinmedi.".into());
-                }
                 fs::remove_file(path).map_err(|e| e.to_string())?;
             }
             let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,6 +456,11 @@ impl FileHistory {
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
             return Err(e.to_string());
+        }
+        // Hazırlık sürerken dosya yazılmış olabilir.
+        if let Err(e) = unchanged_since(path, written) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         let mut last_err = None;
         let mut renamed = false;
@@ -791,6 +805,7 @@ mod tests {
             assert!(comp_len < original.len() / 5, "zstd must shrink repeated text ({comp_len} vs {})", original.len());
         }
         fs::write(&p, "yeni icerik").unwrap();
+        hist.record_written(&p, b"yeni icerik");
         assert!(hist.undo_last_edit(&p).unwrap());
         assert_eq!(fs::read_to_string(&p).unwrap(), original);
         assert_eq!(hist.snapshot_count(&p), 0);
@@ -833,8 +848,10 @@ mod tests {
         fs::write(&p, "v1").unwrap();
         assert!(hist.snapshot_before_edit(&p).unwrap());
         fs::write(&p, "v2").unwrap();
+        hist.record_written(&p, b"v2");
         assert!(hist.snapshot_before_edit(&p).unwrap());
         fs::write(&p, "v3").unwrap();
+        hist.record_written(&p, b"v3");
         {
             let norm = resolve_normalized_path(&p);
             let map = hist.snapshots.lock().unwrap();
@@ -852,6 +869,27 @@ mod tests {
         fs::write(&huge, vec![0u8; FILE_HISTORY_MAX_BYTES as usize + 64]).unwrap();
         assert!(!hist.snapshot_before_edit(&huge).unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Düzenleme yazıldı ama Minus işaretlemeden kapandı ya da dosya kilitli: dosyanın şimdiki hâli bilinmiyorsa ezilmez.
+    #[test]
+    fn undo_never_overwrites_a_file_whose_state_is_unknown() {
+        let dir = std::env::temp_dir().join(format!("minus_gecmis_bilinmeyen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (db, file) = (dir.join("gecmis.db"), dir.join("a.txt"));
+        fs::write(&file, "ilk").unwrap();
+        FileHistory::open(&db).snapshot_before_turn_edit(&file, "t1").unwrap();
+        fs::write(&file, "iki gün sonra elle yazılan").unwrap();
+        let history = FileHistory::open(&db);
+        assert!(history.undo_last_turn(&file).is_err() && history.undo_last_edit(&file).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "iki gün sonra elle yazılan");
+        // Dosya ortada yoksa ezilecek bir şey yoktur.
+        fs::remove_file(&file).unwrap();
+        assert!(history.undo_last_turn(&file).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ilk");
+        drop(history);
         let _ = fs::remove_dir_all(&dir);
     }
 
