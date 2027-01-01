@@ -4,6 +4,7 @@ pub(super) mod compaction;
 pub(super) mod context_prep;
 mod open_files;
 pub(super) mod prefix_pin;
+mod review_level;
 pub(super) mod self_review;
 mod stream_round;
 pub(super) mod tool_runner;
@@ -541,6 +542,7 @@ pub(super) async fn api_send_message(
         let review_on = self_review::enabled(&state_bg.paths.data_dir);
         let mut turn_log = self_review::TurnLog::default();
         let mut review: Option<self_review::Review> = None;
+        let mut work_noted = self_review::start_note(&state_bg.paths.data_dir, &content_bg).is_some();
         // Araç çalışmış bir turda yalnızca son bölümün metni ayrıca kaydedilir; ondan önce yazılıp kullanıcının gördüğü
         // metinler araç geçmişiyle birlikte saklanır.
         let keep_text = async |history: &mut Vec<Value>, text: &str, review_note: Option<&str>| {
@@ -549,7 +551,7 @@ pub(super) async fn api_send_message(
             }
             let mut item = json!({ "role": "assistant", "content": text });
             if let Some(note) = review_note {
-                item["self_review"] = self_review::marker(text, note);
+                item["self_review"] = self_review::marker(note);
             }
             history.push(item.clone());
             if user_msg_persisted_in_db {
@@ -845,25 +847,45 @@ pub(super) async fn api_send_message(
                         failed_checks.extend(report.items.iter().filter(|i| !i.ok).map(|i| format!("{}: {}", i.path, i.message)));
                     }
                 }
-                // Biten işi model bir kez, turda olanların kaydına bakarak eleştirir.
                 let stopped = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
-                if review_on && review.is_none() && !stopped && round + 1 < max_agent_rounds && turn_log.is_finished_work(&round_text) {
-                    let (log, request, todos_p) = (std::mem::take(&mut turn_log), content_bg.clone(), session_todos_path(&state_bg, Some(&sid_bg)));
-                    let noted = tokio::task::spawn_blocking(move || {
-                        let open = todos::load_todos(&todos_p).iter().filter(|t| t["durum"] != "bitti").filter_map(|t| t["aciklama"].as_str().map(String::from)).collect::<Vec<_>>();
-                        let note = log.note(&request, &open, &failed_checks);
-                        (log, note)
+                let may_go_on = review_on && !stopped && round + 1 < max_agent_rounds;
+                // Denetimden sonra "denedim" diyen ama son değişiklikten beri hiçbir şey çalıştırmamış yanıt bir kez geri döner.
+                if let Some(r) = review.as_mut().filter(|r| may_go_on && !r.claim_returned && turn_log.claim_is_empty(&round_text)) {
+                    r.claim_returned = true;
+                    let note = self_review::EMPTY_CLAIM_NOTE;
+                    keep_text(&mut db_tool_history, &round_text, Some(note)).await;
+                    messages.push(json!({ "role": "assistant", "content": round_text }));
+                    append_user_message_merged(&mut messages, note);
+                    push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
+                    continue;
+                }
+                // Gerçek iş teslimden önce bir kez denetlenir; gerek olup olmadığına turda olanların kaydı karar verir.
+                if may_go_on && review.is_none() {
+                    let (log, request, answer, st, sid) = (std::mem::take(&mut turn_log), content_bg.clone(), round_text.clone(), state_bg.clone(), sid_bg.clone());
+                    let planned = tokio::task::spawn_blocking(move || {
+                        let plan = todos::load_todos(&session_todos_path(&st, Some(&sid)));
+                        let open = plan.iter().filter(|t| t["durum"] != "bitti").filter_map(|t| t["aciklama"].as_str().map(String::from)).collect::<Vec<_>>();
+                        let trials = self_review::trial_dir(&st, &sid);
+                        let check = log.plan(&request, &answer, &open, &failed_checks, &trials);
+                        let trials = (!trials.exists()).then_some(trials);
+                        (log, check, trials)
                     })
                     .await;
-                    if let Ok((log, note)) = noted {
-                        turn_log = log;
+                    let (log, check, trials) = planned.unwrap_or_default();
+                    turn_log = log;
+                    if let Some((level, note)) = check {
                         review = Some(self_review::Review {
+                            level,
                             answer: round_text.clone(),
                             note: note.clone(),
                             first_round: round + 1,
                             mark: turn_log.mark(),
+                            last_fix_round: round + 1,
+                            last_fix: turn_log.last_fix(),
                             tokens_before: total_gen_tok,
                             row: db_tool_history.len(),
+                            trial_dir: trials,
+                            claim_returned: false,
                             started: std::time::Instant::now(),
                         });
                         keep_text(&mut db_tool_history, &round_text, Some(&note)).await;
@@ -875,7 +897,7 @@ pub(super) async fn api_send_message(
                         if let Some(sentence) = sentence_buf.flush() {
                             push(Bytes::from(format!("data: {}\n\n", json!({ "type": "tts_sentence", "sentence": sentence }))));
                         }
-                        push(Bytes::from_static(b"data: {\"type\":\"self_review\",\"phase\":\"started\"}\n\n"));
+                        push(Bytes::from(format!("data: {}\n\n", json!({ "type": "self_review", "phase": "started", "level": level.name() }))));
                         push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
                         continue;
                     }
@@ -962,6 +984,20 @@ pub(super) async fn api_send_message(
                 }
                 ProgressVerdict::Stop(reason) => forced_finish = Some(reason),
             }
+            // İş, isteğin sözünden anlaşılmayan gerçek bir kod işine dönüştüyse deneme notu bir kez burada verilir.
+            if review_on && !work_noted && review.is_none() && round_call_snapshot.iter().any(|(_, tool, _)| matches!(tool.as_str(), "write_file" | "edit_file")) {
+                let (log, request) = (std::mem::take(&mut turn_log), content_bg.clone());
+                let (log, real) = tokio::task::spawn_blocking(move || { let real = log.is_real_work(&request); (log, real) }).await.unwrap_or_default();
+                turn_log = log;
+                if real {
+                    work_noted = true;
+                    for list in [&mut messages, &mut db_tool_history] {
+                        if let Some(Value::String(c)) = list.iter_mut().rev().find(|m| m["role"] == "tool").and_then(|m| m.get_mut("content")) {
+                            c.push_str(&format!("\n\n{}", self_review::late_note()));
+                        }
+                    }
+                }
+            }
             // Her tamamlanan araç turunu anında SQLite'a yaz: kullanıcı durdursa veya Minus'u
             // hemen kapatsa bile o ana kadar tamamlanan adımlar sohbet geçmişinde görünür.
             if user_msg_persisted_in_db && db_tool_history.len() > prev_hist_len {
@@ -1008,8 +1044,13 @@ pub(super) async fn api_send_message(
                 }
                 turn_mutated_paths.push(p);
             }
-            if review.as_ref().is_some_and(|r| round + 1 >= r.first_round + self_review::MAX_REVIEW_ROUNDS) {
-                forced_finish.get_or_insert_with(|| format!("Kendini denetleme en çok {} adım sürer", self_review::MAX_REVIEW_ROUNDS));
+            if let Some(r) = review.as_mut() {
+                if turn_log.last_fix() > r.last_fix {
+                    (r.last_fix, r.last_fix_round) = (turn_log.last_fix(), round + 1);
+                }
+                if let Some(reason) = r.limit(round) {
+                    forced_finish.get_or_insert_with(|| reason.to_string());
+                }
             }
             if round + 1 == max_agent_rounds {
                 forced_finish.get_or_insert_with(|| format!("Maksimum araç turu sınırına ({max_agent_rounds} tur) ulaşıldı"));
@@ -1024,9 +1065,11 @@ pub(super) async fn api_send_message(
             && !sent_stopped
             && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled
         {
-            let wrap_prompt = format!(
-                "[SİSTEM]: {finish_reason}. Yeni araç çağırmadan şu ana kadar yaptıklarını, bulgularını ve kaldıysa kalan adımları kullanıcıya net biçimde özetle."
-            );
+            let wrap_prompt = if review.is_some() {
+                self_review::closing_note(&finish_reason)
+            } else {
+                format!("[SİSTEM]: {finish_reason}. Yeni araç çağırmadan şu ana kadar yaptıklarını, bulgularını ve kaldıysa kalan adımları kullanıcıya net biçimde özetle.")
+            };
             append_user_message_merged(&mut messages, &wrap_prompt);
             let wrap_est = compaction::prompt_tokens(&messages, tools_tok, calibration_ratio);
             let wrap_outcome = run_stream_round(
@@ -1061,7 +1104,7 @@ pub(super) async fn api_send_message(
             .await;
             if !wrap_outcome.round_text.trim().is_empty() {
                 final_round_text = wrap_outcome.round_text;
-            } else {
+            } else if review.is_none() {
                 let fallback_notice = format!(
                     "\n\n[Uyarı: Maksimum {max_agent_rounds} ajan turu sınırına ulaşıldığı için işlem bu adımda durduruldu. Devam etmek için \"devam et\" yazabilirsin.]"
                 );
@@ -1074,9 +1117,14 @@ pub(super) async fn api_send_message(
 
         if let Some(r) = &review {
             let (tool_calls, files_changed) = turn_log.since(r.mark);
+            let (jobs, trials) = (turn_log.jobs_since(r.mark), r.trial_dir.clone());
+            let _ = tokio::task::spawn_blocking(move || self_review::clean_up(&jobs, trials.as_deref())).await;
             let event = json!({
                 "type": "self_review",
                 "phase": "finished",
+                "level": r.level.name(),
+                "untested_claim": turn_log.claim_is_empty(&final_round_text),
+                "new_files": turn_log.new_files_since(r.mark),
                 "completed": !had_stream_error && !final_round_text.trim().is_empty() && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled,
                 "tool_calls": tool_calls,
                 "files_changed": files_changed,
@@ -1230,21 +1278,29 @@ pub(super) async fn api_send_message(
         } else {
             final_round_text.clone()
         };
-        // Sohbete yazılan son satır. Denetim yalnızca söz söylediyse denetlenen yanıtla birlikte tek satır olur.
+        // Sohbete yazılan son satır yanıtın bütünüdür: denetlenen yanıt ve denetimin ekledikleri.
         let mut saved_text = assistant_to_save.clone();
-        let mut merge_review: Option<(String, String)> = None;
-        if let Some(r) = review.filter(|r| db_tool_history.len() == r.row + 1) {
-            db_tool_history.pop();
-            if assistant_to_save.trim().is_empty() {
-                // Durdurulan ya da hata veren denetim iz bırakmaz: geçerli olan, kullanıcının gördüğü yanıttır.
+        // (modele yeniden verilmeyecek baş kısım, denetimin izi kalsın mı)
+        let mut settle: Option<(usize, bool)> = None;
+        if let Some(r) = review {
+            let empty = assistant_to_save.trim().is_empty();
+            if empty && db_tool_history.len() == r.row + 1 {
+                // Hiçbir şey yapamadan duran denetim iz bırakmaz: geçerli olan, kullanıcının gördüğü yanıttır.
+                db_tool_history.pop();
                 messages.pop_if(|m| m["role"] == "user" && m["content"] == json!(r.note));
                 assistant_to_save = r.answer.clone();
-                saved_text = r.answer.clone();
-                merge_review = Some((r.answer, String::new()));
+                saved_text = r.answer;
+                settle = Some((0, false));
+            } else if empty {
+                settle = Some((r.answer.len(), true));
+                saved_text = r.answer;
             } else {
                 assistant_to_save = assistant_to_save.trim_start().to_string();
-                saved_text = format!("{}\n\n{assistant_to_save}", r.answer);
-                merge_review = Some((r.answer, r.note));
+                // Dosya değiştiyse modelden düzeltilmiş tam yanıt istenir; kısa bir ek verdiyse asıl yanıt yine korunur.
+                let replaced = turn_log.since(r.mark).1 > 0 && assistant_to_save.len() * 2 >= r.answer.len();
+                let head = if replaced { String::new() } else { format!("{}\n\n", r.answer) };
+                saved_text = format!("{head}{assistant_to_save}");
+                settle = Some((head.len(), true));
             }
         }
         // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet
@@ -1319,8 +1375,8 @@ pub(super) async fn api_send_message(
                         actual_in as i64,
                         actual_out as i64,
                     );
-                    if let Some((answer, note)) = merge_review {
-                        self_review::merge_saved_rows(&db_path, &sid_save, &answer, &note);
+                    if let Some((skip, keep_drafts)) = settle {
+                        self_review::settle_rows(&db_path, &sid_save, skip, keep_drafts);
                     }
                 } else {
                     save_direct_turn_to_session_db_with_llm_user(

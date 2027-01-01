@@ -1,23 +1,25 @@
-//! Biten işten sonraki denetim turu, sahte motorla baştan sona.
+//! Denetimin sohbetteki davranışı, sahte motorla baştan sona. Ne olduğunu `--nocapture` ile yazar.
 
 use super::*;
 
-const WRITE: &str = "write_file";
-
 fn write(id: &str, path: &str, text: &str) -> Value {
-    tool_call(id, WRITE, json!({ "path": path, "content": text }))
+    tool_call(id, "write_file", json!({ "path": path, "content": text }))
+}
+
+fn run(id: &str, command: &str) -> Value {
+    tool_call(id, "powershell", json!({ "command": command }))
 }
 
 fn say(text: &str) -> Value {
     json!({ "content": text })
 }
 
-async fn chat_with(tag: &str, answers: Vec<Value>) -> LongChat {
-    LongChat::with_engine(tag, 0, scripted_engine(32_768, answers).await).await
+fn code(lines: usize, tag: &str) -> String {
+    (0..lines).map(|i| format!("x{i} = '{tag}{i}'\n")).collect()
 }
 
-fn history(chat: &LongChat) -> Vec<Value> {
-    load_session_messages(&chat.state.paths.session_db, &chat.sid, None, HistoryRange::All)
+async fn chat_with(tag: &str, answers: Vec<Value>) -> LongChat {
+    LongChat::with_engine(tag, 0, scripted_engine(32_768, answers).await).await
 }
 
 fn rows(chat: &LongChat) -> Vec<Value> {
@@ -26,106 +28,178 @@ fn rows(chat: &LongChat) -> Vec<Value> {
     stmt.query_map(params![chat.sid], |r| r.get::<_, String>(0)).unwrap().map(|raw| serde_json::from_str(&raw.unwrap()).unwrap()).collect()
 }
 
+fn history(chat: &LongChat) -> Vec<Value> {
+    load_session_messages(&chat.state.paths.session_db, &chat.sid, None, HistoryRange::All)
+}
+
 fn messages(request: &Value) -> Vec<Value> {
     request["messages"].as_array().unwrap().clone()
 }
 
-fn reviews(requests: &[Value]) -> usize {
-    requests.iter().filter(|r| messages(r).last().is_some_and(|m| m["content"].as_str().is_some_and(|t| t.starts_with("[SELF-REVIEW]")))).count()
+/// Modele verilen denetim notları.
+fn notes(chat: &LongChat) -> Vec<String> {
+    let last = |r: &Value| messages(r).last().and_then(|m| m["content"].as_str().map(String::from));
+    chat.requests().iter().filter_map(last).filter(|t| t.starts_with("[SELF-REVIEW]")).collect()
 }
 
 fn finished(events: &str) -> Value {
     events.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok()).find(|e| e["type"] == "self_review" && e["phase"] == "finished").unwrap_or_default()
 }
 
-#[tokio::test]
-async fn clean_work_is_reviewed_once_and_keeps_the_engine_cache() {
-    let chat = chat_with("elestiri_temiz", vec![write("c1", "a.txt", "merhaba"), say("Dosyayı yazdım."), say("İstekle karşılaştırdım, kusur yok."), say("İyiyim."), say("Yine iyiyim.")]).await;
-    let events = chat.send("a.txt dosyasına merhaba yaz").await;
-    assert!(events.contains("\"phase\":\"started\"") && events.contains("kusur yok"), "{events}");
-    let end = finished(&events);
-    assert!(end["completed"] == true && end["tool_calls"] == 0 && end["files_changed"] == 0, "{end}");
+/// Kullanıcının gördüğü son satır ve asıl yanıtın kaç kez göründüğü.
+fn shown(chat: &LongChat, answer: &str) -> (String, usize) {
+    let rows = rows(chat);
+    let seen = rows.iter().filter(|m| m["role"] == "assistant" && m["content"].as_str().is_some_and(|t| t.contains(answer))).count();
+    (rows.last().unwrap()["content"].as_str().unwrap_or_default().to_string(), seen)
+}
 
-    chat.send("Nasılsın?").await;
-    // Uygulama yeniden açılınca da motor aynı metni görür.
-    chat::invalidate_session_prefix_cache(&chat.sid);
-    chat.send("Peki şimdi?").await;
-
-    let requests = chat.requests();
-    assert_eq!(requests.len(), 5, "düz sohbet denetlenmez");
-    assert_eq!(reviews(&requests), 1);
-    for pair in requests.windows(2) {
+/// Her istek, kendinden öncekini başında birebir taşır; araçlar ve düşünme düzeyi değişmez.
+fn assert_prefix_kept(requests: &[Value]) {
+    for (i, pair) in requests.windows(2).enumerate() {
         let (before, after) = (messages(&pair[0]), messages(&pair[1]));
-        assert_eq!(after[..before.len()], before[..], "önceki istek, sonrakinin başında birebir durur");
-        for key in ["tools", "reasoning_effort", "chat_template_kwargs", "tool_choice"] {
+        for (k, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(a, b, "{}. istekten sonra {k}. mesaj değişti", i + 1);
+        }
+        assert!(after.len() > before.len());
+        for key in ["tools", "reasoning_effort", "chat_template_kwargs"] {
             assert_eq!(pair[0][key], pair[1][key], "{key}");
         }
     }
-    let saved = rows(&chat);
-    let last = saved.iter().rfind(|m| m["self_review"].is_object()).unwrap();
-    assert_eq!(last["content"], "Dosyayı yazdım.\n\nİstekle karşılaştırdım, kusur yok.", "son satır yanıtın bütünüdür");
-    assert_eq!(saved.iter().filter(|m| m["content"].as_str().is_some_and(|t| t.contains("Dosyayı yazdım."))).count(), 1, "{saved:?}");
 }
 
 #[tokio::test]
-async fn a_flaw_found_in_review_is_fixed_and_the_corrected_answer_is_last() {
-    let answers = vec![write("c1", "a.txt", "merhab"), say("Yazdım."), write("c2", "a.txt", "merhaba"), say("Harf eksikti, düzelttim. Dosyada 'merhaba' yazıyor."), say("Rica ederim.")];
-    let chat = chat_with("elestiri_duzelt", answers).await;
-    let events = chat.send("a.txt dosyasına merhaba yaz").await;
+async fn talk_and_small_jobs_cost_nothing() {
+    let list = |id: &str| tool_call(id, "list_directory", json!({ "path": "." }));
+    let jobs: Vec<(&str, Vec<Value>)> = vec![
+        ("Nasılsın?", vec![say("İyiyim.")]),
+        ("Klasörde ne var, say", vec![list("a"), tool_call("b", "find_files", json!({ "pattern": "*.py" })), tool_call("c", "read_file", json!({ "path": "yok.txt" })), say("Boş.")]),
+        ("not al: süt", vec![tool_call("a", "call_expert_tool", json!({ "tool": "note_write", "args": { "name": "alinacak", "content": "süt" } })), say("Aldım.")]),
+        ("a.txt yaz", vec![write("a", "a.txt", "merhaba"), say("Yazdım.")]),
+        ("a.py içindeki 1'i 2 yap", vec![write("a", "a.py", "x = 2\n"), say("Yaptım.")]),
+        ("hızlıca bir betik yap", vec![write("a", "b.py", &code(60, "q")), say("Yaptım.")]),
+    ];
+    for (i, (request, answers)) in jobs.into_iter().enumerate() {
+        let due = answers.len();
+        let chat = chat_with(&format!("dnt_kucuk{i}"), answers).await;
+        let events = chat.send(request).await;
+        println!("küçük iş: model isteği {}/{due}, denetim {} · {request}", chat.requests().len(), notes(&chat).len());
+        assert_eq!(chat.requests().len(), due);
+        assert!(!events.contains("self_review") && !json!(chat.requests()).to_string().contains("WORK_NOTE"), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn real_work_is_tried_and_the_answer_stays_whole() {
+    let answers = vec![
+        write("c1", "stok.py", &code(80, "a")),
+        say("ASIL_YANIT: stok.py hazır."),
+        write("t1", ".minus-deneme\\dene.py", "import stok\n"),
+        run("t2", "python .minus-deneme\\dene.py; python stok.py"),
+        say("Boş ve bozuk dosyayla denedim, ikisi de geçti; çok büyük dosyayı denemedim."),
+        say("Rica ederim."),
+        say("Evet."),
+    ];
+    let chat = chat_with("dnt_saglam", answers).await;
+    let events = chat.send("stok takip betiği yaz").await;
     let end = finished(&events);
-    assert!(end["tool_calls"] == 1 && end["files_changed"] == 1 && end["completed"] == true, "{end}");
-    assert_eq!(rows(&chat).last().unwrap()["content"], "Harf eksikti, düzelttim. Dosyada 'merhaba' yazıyor.");
-    let live = messages(&chat.requests()[3]);
-    assert_eq!(reviews(&chat.requests()), 1, "düzeltmeden sonra ikinci denetim olmaz");
-    assert_eq!(history(&chat)[..live.len() - 1], live[1..], "kayıttan yüklenen geçmiş canlı turla aynıdır");
-    let file = session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap().join("belgeler").join("a.txt");
-    assert_eq!(fs::read_to_string(file).unwrap(), "merhaba");
+    println!("gerçek iş: {end}");
+    assert!(end["level"] == "thorough" && end["completed"] == true && end["files_changed"] == 0 && end["untested_claim"] == false, "{end}");
+    let (last, seen) = shown(&chat, "ASIL_YANIT");
+    assert_eq!(last, "ASIL_YANIT: stok.py hazır.\n\nBoş ve bozuk dosyayla denedim, ikisi de geçti; çok büyük dosyayı denemedim.");
+    assert_eq!(seen, 1, "yanıt kayıtta bir kez görünür");
+    assert!(!session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap().join(".minus-deneme").exists(), "deneme klasörü kalmaz");
+
+    chat.send("sağ ol").await;
+    chat::invalidate_session_prefix_cache(&chat.sid);
+    chat.send("orada mısın?").await;
+    assert_eq!(notes(&chat).len(), 1);
+    assert_prefix_kept(&chat.requests());
 }
 
 #[tokio::test]
-async fn review_can_be_turned_off() {
-    let chat = chat_with("elestiri_kapali", vec![write("c1", "a.txt", "x"), say("Yazdım.")]).await;
-    let config = format!("{}/api/self-review/config", chat.url.split("/api/").next().unwrap());
-    let get = async || -> Value { chat.client.get(&config).send().await.unwrap().json().await.unwrap() };
-    assert_eq!(get().await["enabled"], true);
-    assert_eq!(chat.client.post(&config).json(&json!({})).send().await.unwrap().status(), 400);
-    chat.client.post(&config).json(&json!({ "enabled": false })).send().await.unwrap();
-    assert_eq!(get().await["enabled"], false);
-    let events = chat.send("yaz").await;
-    assert!(!events.contains("self_review"), "{events}");
-    assert_eq!(chat.requests().len(), 2);
-    fs::write(chat.state.paths.data_dir.join("self-review-config.json"), "{bozuk").unwrap();
-    assert_eq!(get().await["enabled"], true, "varsayılan açıktır");
+async fn a_found_flaw_ends_in_one_corrected_answer() {
+    let answers = vec![write("c1", "stok.py", &code(80, "a")), say("Hazır, sorunsuz."), write("c2", "stok.py", &code(81, "b")), run("c3", "python stok.py"), say("Boş dosyada çöküyordu, düzelttim. stok.py hazır."), say("Tamam."), say("Tamam.")];
+    let chat = chat_with("dnt_duzelt", answers).await;
+    let events = chat.send("stok takip betiği yaz").await;
+    assert_eq!(finished(&events)["files_changed"], 1, "{events}");
+    let (last, seen) = shown(&chat, "Hazır, sorunsuz.");
+    assert_eq!((last.as_str(), seen), ("Boş dosyada çöküyordu, düzelttim. stok.py hazır.", 0), "yanlış çıkan ilk yanıt yeniden açılan sohbette görünmez");
+    chat.send("sağ ol").await;
+    chat::invalidate_session_prefix_cache(&chat.sid);
+    chat.send("orada mısın?").await;
+    assert_prefix_kept(&chat.requests());
 }
 
 #[tokio::test]
-async fn review_that_never_ends_is_cut_off() {
-    let mut answers = vec![write("c1", "a.txt", "0"), say("Yazdım.")];
-    answers.extend((1..40).map(|i| write(&format!("d{i}"), "a.txt", &i.to_string())));
-    let chat = chat_with("elestiri_sonsuz", answers).await;
-    let events = chat.send("yaz").await;
-    let requests = chat.requests();
-    assert_eq!(requests.len(), 2 + 8 + 1, "sekiz araç turu ve kapanış");
-    assert_eq!(requests.last().unwrap()["tool_choice"], "none");
-    assert!(events.contains("\"reason\":\"completed\""), "{events}");
+async fn an_empty_claim_goes_back_once() {
+    let answers = vec![write("c1", "stok.py", &code(80, "a")), say("ASIL_YANIT hazır."), say("Her şeyi test ettim, sorun yok."), say("Yine test ettim."), say("x")];
+    let chat = chat_with("dnt_uydurma", answers).await;
+    let events = chat.send("stok takip betiği yaz").await;
+    assert_eq!(chat.requests().len(), 4, "ikinci kez geri çevrilmez, tur biter");
+    assert!(notes(&chat)[1].contains("no command ran after the last change"));
+    assert_eq!(finished(&events)["untested_claim"], true, "düzeltilmeyen asılsız söz arayüze bildirilir");
+    let (last, _) = shown(&chat, "ASIL_YANIT");
+    assert_eq!(last, "ASIL_YANIT hazır.\n\nYine test ettim.");
+    chat::invalidate_session_prefix_cache(&chat.sid);
+    chat.send("devam").await;
+    assert_prefix_kept(&chat.requests());
 }
 
-/// Denetim isteğine yanıt vermeyen ya da hata dönen motor.
-async fn stuck_engine(fail: bool) -> (u16, Requests, tokio::task::JoinHandle<()>) {
+#[tokio::test]
+async fn a_check_that_goes_on_and_on_is_ended() {
+    // Hep yeni düzeltme yapan, hiç düzeltmeden deneyen ve aynı komutu yineleyen model.
+    let fixing = (0..60).map(|i| write(&format!("d{i}"), "stok.py", &code(80, &format!("s{i}")))).collect::<Vec<_>>();
+    let trying = (0..60).map(|i| run(&format!("r{i}"), &format!("python stok.py {i}"))).collect();
+    let repeating = (0..60).map(|i| run(&format!("e{i}"), "python stok.py")).collect();
+    for (name, steps, most) in [("dnt_hep_duzeltir", fixing, 12), ("dnt_hep_dener", trying, 6), ("dnt_hep_ayni", repeating, 6)] {
+        let mut answers = vec![write("c1", "stok.py", &code(80, "a")), say("ASIL_YANIT hazır.")];
+        answers.extend(steps);
+        let chat = chat_with(name, answers).await;
+        let events = chat.send("stok takip betiği yaz").await;
+        let (requests, added) = (chat.requests(), finished(&events)["tool_calls"].clone());
+        println!("{name}: denetimde {added} araç, toplam {} model isteği", requests.len());
+        assert!(requests.len() <= 2 + most + 1, "{}", requests.len());
+        assert!(events.contains("\"reason\":\"completed\""), "{events}");
+        assert!(shown(&chat, "ASIL_YANIT").0.contains("ASIL_YANIT"), "{:?}", rows(&chat).last());
+    }
+}
+
+/// Denetim isteğinde beklenen bozulma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    Hangs,
+    HangsAfterTool,
+    Fails,
+    SaysNothing,
+    Overflows,
+    Cut,
+}
+
+async fn faulty_engine(fault: Fault) -> (u16, Requests, tokio::task::JoinHandle<()>) {
     let requests = Requests::default();
     let seen = requests.clone();
     let chat = move |Json(body): Json<Value>| {
         let (turn, seen) = (seen.lock().unwrap().len(), seen.clone());
         seen.lock().unwrap().push(body);
         async move {
+            let bad_turn = if fault == Fault::HangsAfterTool { 3 } else { 2 };
             let delta = match turn {
-                0 => write("c1", "a.txt", "x"),
-                1 => say("ASIL_YANIT"),
-                2 if fail => return (StatusCode::BAD_REQUEST, "olmadı").into_response(),
-                2 => {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    say("geç")
-                }
+                0 => write("c1", "stok.py", &code(80, "a")),
+                1 => say("ASIL_YANIT hazır."),
+                2 if fault == Fault::HangsAfterTool => run("r1", "python stok.py"),
+                t if t == bad_turn => match fault {
+                    Fault::Hangs | Fault::HangsAfterTool => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        say("geç")
+                    }
+                    Fault::Fails => return (StatusCode::BAD_REQUEST, "olmadı").into_response(),
+                    Fault::Overflows => return (StatusCode::BAD_REQUEST, "request exceeds the available context size (32768 tokens)").into_response(),
+                    Fault::SaysNothing => json!({}),
+                    Fault::Cut => {
+                        let half = format!("data: {}\n\ndata: {{\"error\":\"kota doldu\"}}\n\n", json!({ "choices": [{ "delta": { "content": "yarım söz" } }] }));
+                        return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], half).into_response();
+                    }
+                },
                 _ => say("Devam."),
             };
             let body = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": delta, "finish_reason": "stop" }] }));
@@ -140,58 +214,129 @@ async fn stuck_engine(fail: bool) -> (u16, Requests, tokio::task::JoinHandle<()>
 }
 
 #[tokio::test]
-async fn a_stopped_or_failed_review_leaves_the_answer_as_it_was() {
-    for fail in [false, true] {
-        let chat = LongChat::with_engine(if fail { "elestiri_hata" } else { "elestiri_dur" }, 0, stuck_engine(fail).await).await;
-        let sending = tokio::spawn(chat.client.post(format!("{}/send", chat.url)).json(&json!({ "content": "yaz" })).send());
-        if !fail {
-            while chat.requests().len() < 3 {
+async fn whatever_breaks_the_answer_is_kept() {
+    for fault in [Fault::Hangs, Fault::HangsAfterTool, Fault::Fails, Fault::SaysNothing, Fault::Overflows, Fault::Cut] {
+        let chat = LongChat::with_engine(&format!("dnt_bozulma_{fault:?}"), 0, faulty_engine(fault).await).await;
+        let started = std::time::Instant::now();
+        let sending = tokio::spawn(chat.client.post(format!("{}/send", chat.url)).json(&json!({ "content": "stok takip betiği yaz" })).send());
+        let stop_at = match fault { Fault::Hangs => 3, Fault::HangsAfterTool => 4, _ => 0 };
+        if stop_at > 0 {
+            while chat.requests().len() < stop_at {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
+            // Uygulama tam bu anda kapansaydı kayıtta ne kalırdı?
+            let (saved, loaded) = (shown(&chat, "ASIL_YANIT"), history(&chat));
+            assert_eq!(saved.1, 1, "{fault:?}: yanıt denetim sürerken de kayıtlıdır");
+            assert_ne!(loaded.last().unwrap()["role"], "user", "{fault:?}: yarım denetimin notu geçmişe girmez: {loaded:?}");
             chat.client.post(format!("{}/stop", chat.url)).send().await.unwrap();
         }
-        let events = tokio::time::timeout(Duration::from_secs(20), sending).await.expect("durdurma beklemez").unwrap().unwrap().text().await.unwrap();
-        // Durdurunca akış hemen kapanır; bitiş olayını yalnız hata hâlinde arayüz görür.
-        assert!(if fail { finished(&events)["completed"] == false } else { events.contains("user_cancelled") }, "{events}");
-        let saved = rows(&chat);
-        assert_eq!(saved.last().unwrap()["content"], "ASIL_YANIT", "{saved:?}");
-        assert!(saved.iter().all(|m| m["self_review"].is_null()), "{saved:?}");
-        assert_eq!(saved.iter().filter(|m| m["content"] == "ASIL_YANIT").count(), 1);
+        tokio::time::timeout(Duration::from_secs(25), sending).await.expect("tur biter").unwrap().unwrap().text().await.unwrap();
+        // Durdurulan turun kaydı akış kapandıktan hemen sonra yazılır.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (last, seen) = shown(&chat, "ASIL_YANIT");
+        println!("bozulma {fault:?}: {} ms, son satır {last:?}", started.elapsed().as_millis());
+        assert!(last.starts_with("ASIL_YANIT hazır.") && seen == 1, "{fault:?}: {:?}", rows(&chat));
         chat.send("devam").await;
-        let text = json!(chat.requests().last().unwrap()["messages"]).to_string();
-        assert!(!text.contains("[SELF-REVIEW]") && text.contains("ASIL_YANIT"), "{text}");
+        let sent = messages(chat.requests().last().unwrap());
+        assert_eq!(json!(sent).to_string().matches("ASIL_YANIT").count(), 1, "{fault:?}");
+        assert!(sent.windows(2).all(|w| !(w[0]["role"] == "user" && w[1]["role"] == "user")), "{fault:?}");
+        assert!(!sent.last().unwrap()["content"].as_str().unwrap().contains("[SELF-REVIEW]"), "{fault:?}: yarım denetim yeni mesaja karışmaz");
     }
 }
 
 #[tokio::test]
-async fn file_checks_come_before_the_review() {
-    // Bozuk dosya önce kendi denetiminden geçer; kendini eleştirme ondan sonra bir kez gelir.
-    let answers = vec![write("c1", "a.json", "{bozuk"), say("Yazdım."), write("c2", "a.json", "{}"), say("Düzelttim."), say("Kusur yok.")];
-    let chat = chat_with("elestiri_sira", answers).await;
-    let events = chat.send("a.json yaz").await;
-    let at = |needle: &str| events.find(needle).unwrap_or_else(|| panic!("{needle}: {events}"));
-    assert!(at("\"passed\":false") < at("\"passed\":true") && at("\"passed\":true") < at("\"phase\":\"started\""));
-    assert_eq!(chat.requests().len(), 5);
-    let note = messages(&chat.requests()[4]).last().unwrap()["content"].as_str().unwrap().to_string();
-    assert!(note.contains("a.json: new, 1 lines, written 2 times"), "{note}");
-}
-
-#[tokio::test]
-async fn review_survives_a_compaction_that_starts_with_it() {
-    // Uzun yanıt bağlamı doldurur; sıkıştırma tam denetim isteğinden önce çalışır.
+async fn compaction_at_that_very_moment_loses_nothing() {
     let long = format!("UZUN_YANIT {}", "satır ".repeat(5000));
-    let answers = vec![write("c1", "a.txt", "x"), say(&long), say("## Done\nMODEL_ÖZETİ"), say("Kusur yok."), say("Devam.")];
-    let chat = LongChat::with_engine("elestiri_sikistirma", 7, scripted_engine(32_768, answers).await).await;
-    let events = chat.send("SON_İSTEK a.txt yaz").await;
+    let answers = vec![write("c1", "stok.py", &code(80, "a")), say(&long), say("## Done\nMODEL_ÖZETİ"), run("r1", "python stok.py"), say("Denedim, geçti."), say("Devam.")];
+    let chat = LongChat::with_engine("dnt_sikistirma", 7, scripted_engine(32_768, answers).await).await;
+    let events = chat.send("SON_İSTEK stok takip betiği yaz").await;
     let at = |needle: &str| events.find(needle).unwrap_or_else(|| panic!("{needle}: {}", &events[events.len().saturating_sub(3000)..]));
     assert!(at("\"phase\":\"started\"") < at("\"type\":\"context_compacted\""));
-    let asked = messages(&chat.requests()[3]);
-    assert!(asked.last().unwrap()["content"].as_str().unwrap().starts_with("[SELF-REVIEW]"));
-    assert!(json!(asked).to_string().contains("SON_İSTEK"));
-    assert!(rows(&chat).last().unwrap()["content"].as_str().unwrap().ends_with("Kusur yok."));
-    // Sonraki turda ve yeniden açılışta not yeni istek sanılmaz, konuşma kaybolmaz.
+    assert!(json!(chat.requests()[3]).to_string().contains("SON_İSTEK"));
+    let (last, seen) = shown(&chat, "UZUN_YANIT");
+    assert!(last.starts_with("UZUN_YANIT") && last.ends_with("Denedim, geçti.") && seen == 1);
     chat::invalidate_session_prefix_cache(&chat.sid);
     chat.send("devam").await;
     let text = json!(messages(chat.requests().last().unwrap())).to_string();
-    assert!(text.contains("MODEL_ÖZETİ") && text.contains("UZUN_YANIT") && text.contains("Kusur yok."), "{}", &text[..2000.min(text.len())]);
+    assert!(text.contains("MODEL_ÖZETİ") && text.contains("UZUN_YANIT") && text.contains("Denedim, geçti."));
+}
+
+#[tokio::test]
+async fn the_users_own_folder_is_never_removed() {
+    let chat = chat_with("dnt_klasor", vec![write("c1", "stok.py", &code(80, "a")), say("Hazır."), write("t", ".minus-deneme\\x.py", "y"), say("Denenmedi.")]).await;
+    let dir = session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap().join(".minus-deneme");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("onceden.txt"), "x").unwrap();
+    chat.send("stok takip betiği yaz").await;
+    assert!(dir.join("onceden.txt").exists(), "denetimden önce var olan klasör silinmez");
+}
+
+#[tokio::test]
+async fn file_checks_come_first_and_open_plans_are_named() {
+    let answers = vec![
+        tool_call("p", "manage_todos", json!({ "action": "batch_create", "tasks": ["json yaz", "belge yaz"] })),
+        write("c1", "a.json", "{bozuk"),
+        say("Yazdım."),
+        write("c2", "a.json", "{}"),
+        say("Bitti."),
+        say("Belge adımı açık kaldı."),
+    ];
+    let chat = chat_with("dnt_sira", answers).await;
+    let events = chat.send("a.json ve belge yaz").await;
+    let at = |needle: &str| events.find(needle).unwrap_or_else(|| panic!("{needle}: {events}"));
+    assert!(at("\"passed\":false") < at("\"passed\":true") && at("\"passed\":true") < at("\"level\":\"light\""));
+    assert!(notes(&chat)[0].contains("your plan still has open steps: json yaz; belge yaz"), "{}", notes(&chat)[0]);
+}
+
+#[tokio::test]
+async fn turned_off_means_off() {
+    let chat = chat_with("dnt_kapali", vec![write("c1", "stok.py", &code(80, "a")), say("Test ettim.")]).await;
+    let config = format!("{}/api/self-review/config", chat.url.split("/api/").next().unwrap());
+    let get = async || -> Value { chat.client.get(&config).send().await.unwrap().json().await.unwrap() };
+    assert_eq!(get().await["enabled"], true);
+    assert_eq!(chat.client.post(&config).json(&json!({})).send().await.unwrap().status(), 400);
+    chat.client.post(&config).json(&json!({ "enabled": false })).send().await.unwrap();
+    assert_eq!(get().await["enabled"], false);
+    let events = chat.send("stok takip betiği yaz").await;
+    assert!(!events.contains("self_review") && chat.requests().len() == 2, "{events}");
+    assert!(!json!(chat.requests()).to_string().contains("WORK_NOTE"));
+    fs::write(chat.state.paths.data_dir.join("self-review-config.json"), "{bozuk").unwrap();
+    assert_eq!(get().await["enabled"], true, "varsayılan açıktır");
+}
+
+#[tokio::test]
+async fn the_work_note_comes_early_and_only_once() {
+    let asked = chat_with("dnt_not1", vec![write("c1", "stok.py", &code(80, "a")), say("Hazır."), say("Denenmedi.")]).await;
+    asked.send("bana stok takip uygulaması yap").await;
+    assert!(messages(&asked.requests()[0]).last().unwrap()["content"].as_str().unwrap().contains("WORK_NOTE"));
+    // İstekten anlaşılmıyorsa ilk büyük yazmadan sonra, araç sonucunun sonunda.
+    let grown = chat_with("dnt_not2", vec![write("c1", "stok.py", &code(80, "a")), write("c2", "stok.py", &code(90, "a")), say("Hazır."), say("Denenmedi."), say("Tamam.")]).await;
+    grown.send("depodaki ürünleri takip etmek istiyorum").await;
+    grown.send("sağ ol").await;
+    for chat in [&asked, &grown] {
+        let all = json!(messages(chat.requests().last().unwrap())).to_string();
+        assert_eq!(all.matches("WORK_NOTE").count(), 1, "{all}");
+        assert_prefix_kept(&chat.requests());
+    }
+}
+
+#[tokio::test]
+async fn a_helper_agent_gets_no_notes_of_its_own() {
+    let chat = chat_with("dnt_altajan", vec![tool_call("s", "spawn_subagent", json!({ "task": "stok betiği için kod yaz" })), json!({}), say("Bitti.")]).await;
+    chat.send("yardımcıya sor").await;
+    let helper = chat.requests().into_iter().find(|r| messages(r)[0]["content"].as_str().is_some_and(|t| t.contains("alt-ajan"))).expect("alt ajan isteği");
+    assert!(!helper.to_string().contains("SELF-REVIEW") && !helper.to_string().contains("WORK_NOTE"));
+}
+
+#[tokio::test]
+async fn cloud_models_are_checked_the_same_way() {
+    let chat = chat_with("dnt_bulut", vec![write("c1", "stok.py", &code(80, "a")), say("ASIL_YANIT hazır."), run("r1", "python stok.py"), say("Denedim, geçti."), say("Tamam.")]).await;
+    let base = format!("http://127.0.0.1:{}/v1", chat.state.paths.strata_port);
+    let provider = json!([{ "id": "p", "provider": "custom", "name": "Deneme", "base_url": base, "api_key": "sahte", "model": "bulut-m", "context_size": 32768, "enabled": true, "active": true }]);
+    fs::write(chat.state.paths.data_dir.join("cloud-providers.json"), provider.to_string()).unwrap();
+    let events = chat.send("stok takip betiği yaz").await;
+    assert!(events.contains("\"engine\":\"cloud-custom\""), "{events}");
+    assert_eq!(finished(&events)["level"], "thorough");
+    assert_eq!(chat.requests().len(), 4, "işin iki isteğine denetimin iki isteği eklenir; bulutta ikisi de ücretlidir");
+    assert_eq!(shown(&chat, "ASIL_YANIT").0, "ASIL_YANIT hazır.\n\nDenedim, geçti.");
 }

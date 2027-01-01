@@ -275,6 +275,9 @@ pub(super) async fn prepare_chat_context(
     if !web_enabled {
         info = format!("{info}\n{WEB_DISABLED_NOTE}");
     }
+    if let Some(note) = super::self_review::start_note(&state.paths.data_dir, content) {
+        info = format!("{info}\n{note}");
+    }
     let llm_user_text = wrap_user_message(content, &info, &turn_context(state, sid, content, recall).await);
 
     let mut messages = vec![json!({ "role": "system", "content": system })];

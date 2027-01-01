@@ -419,15 +419,8 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
                 if let Some(note) = review_note.take() {
                     out.push(json!({ "role": "user", "content": note }));
                 }
-                let content = extract_message_content_text(&v);
-                if let Some((answer, note, criticism)) = chat::self_review::split_saved_row(&content, &v["self_review"]) {
-                    out.push(json!({ "role": "assistant", "content": answer }));
-                    match criticism {
-                        Some(criticism) => out.extend([json!({ "role": "user", "content": note }), json!({ "role": "assistant", "content": criticism })]),
-                        None => review_note = Some(note),
-                    }
-                    continue;
-                }
+                let (content, note) = chat::self_review::stored_parts(extract_message_content_text(&v), &v["self_review"]);
+                review_note = note;
                 let valid_tcs: Vec<Value> = v
                     .get("tool_calls")
                     .and_then(|x| x.as_array())
