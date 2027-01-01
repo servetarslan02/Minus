@@ -35,9 +35,16 @@ enum Folder {
 /// Bir komuttan önceki hâl. Komutun kendisinindir: aynı klasörde üst üste binen komutlar birbirininkini bozmaz.
 pub struct Before(Arc<Files>);
 
-#[derive(Default)]
 pub struct ShellWatch {
     folders: Mutex<Vec<(PathBuf, Folder)>>,
+    /// Komutu bekletebilecek en uzun gezme süresi.
+    patience: Duration,
+}
+
+impl Default for ShellWatch {
+    fn default() -> Self {
+        Self { folders: Mutex::default(), patience: FIRST_SCAN }
+    }
 }
 
 impl ShellWatch {
@@ -56,7 +63,7 @@ impl ShellWatch {
             None => Arc::default(),
         };
         let started = Instant::now();
-        let scanned = scan(root, &old, blocked).map(Arc::new);
+        let scanned = scan(root, &old, self.patience, blocked).map(Arc::new);
         let folder = match &scanned {
             Some(files) => Folder::Files(files.clone()),
             None => Folder::TooBig { looked: Instant::now(), cost: started.elapsed(), modified },
@@ -102,8 +109,8 @@ impl Before {
     }
 }
 
-fn scan(root: &Path, old: &Files, blocked: PathFilter) -> Option<Files> {
-    let deadline = Instant::now() + FIRST_SCAN;
+fn scan(root: &Path, old: &Files, patience: Duration, blocked: PathFilter) -> Option<Files> {
+    let deadline = Instant::now() + patience;
     let listed = text_files(root, MAX_FILES, deadline, blocked)?;
     let mut files = HashMap::with_capacity(listed.len());
     let mut total = 0u64;
@@ -202,7 +209,8 @@ mod tests {
         fs::write(&mine, "iki").unwrap();
         history.record_written(&mine, b"iki");
         // Meşgul makinede ilk gezme süresini aşabilir; sınanan şey o değil.
-        let before = (0..20).find_map(|_| ShellWatch::default().before(&data, open())).unwrap();
+        let watch = ShellWatch { patience: Duration::from_secs(60), ..Default::default() };
+        let before = watch.before(&data, open()).unwrap();
         for i in 0..1_200 {
             fs::write(data.join(format!("u{i}.txt")), "b").unwrap();
         }
