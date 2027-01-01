@@ -51,10 +51,10 @@ use minus_memory::{
     add_memory_scoped, backup_memory_db, build_prompt_context, build_session_start_context, build_skill_catalog,
     clean_old_images, delete_memory, delete_note, delete_skill,
     list_memories_scoped, list_notes, list_skills,
-    load_web_metrics, open_sqlite_ro, prune_old_memories, query_memory_edges, read_note,
+    find_memory_edges, load_web_metrics, open_sqlite_ro, prune_old_memories, read_note,
     resolve_skill_mentions, save_global_summary, save_note, save_skill,
     save_web_metrics, search_memories, search_notes, search_sessions_history, MemoryQuery, Relevance, supersede_memory, touch_memory_access,
-    upsert_memory_edge, with_db_write,
+    with_db_write, EdgeQuery,
 };
 use minus_tools::{
     audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client,

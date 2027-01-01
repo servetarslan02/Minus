@@ -216,9 +216,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 .unwrap_or("")
                 .trim();
             let nesne = args.get("object").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let raw_guven = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85);
-            let guven = if raw_guven.is_finite() { raw_guven.clamp(0.0, 1.0) } else { 0.85 };
-            match upsert_memory_edge(&state.paths.memory_db, ozne, iliski, nesne, guven) {
+            match crate::v4::extras::memory_graph::add_edge(&state.paths.memory_db, args, 0.85) {
                 Ok((id, superseded)) => {
                     if superseded > 0 {
                         format!("Knowledge graph updated (id={id}): '{ozne} --[{iliski}]--> {nesne}' ({superseded} conflicting records superseded).")
@@ -233,12 +231,11 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let hist = args.get("include_history").and_then(|v| v.as_bool()).unwrap_or(false);
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
-            let rows = if raw_lim == 0 {
-                Vec::new()
-            } else {
-                query_memory_edges(&state.paths.memory_db, q, hist, raw_lim.clamp(1, 200) as usize)
-            };
-            truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
+            let query = EdgeQuery { text: q, workspace: "", history: hist, as_of: None, known_at: None, limit: raw_lim.min(200) as usize, relevance: Relevance::Loose };
+            match find_memory_edges(&state.paths.memory_db, &query) {
+                Ok(rows) => truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000),
+                Err(e) => format!("Error: {e}"),
+            }
         }
         "read_skill" => {
             let ad = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
