@@ -92,6 +92,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/mcp/call", post(api_mcp_call))
                 .route("/api/maintenance/rotate-logs", post(api_maintenance_rotate_logs))
                 .route("/api/web-search", post(api_web_search))
+                .route("/api/web-search/config", get(api_web_search_config_get).post(api_web_search_config_post))
                 .route("/api/unity/tools", get(api_unity_tools))
                 .route("/api/unity/call", post(api_unity_call))
                 .route("/api/unity/check-script", post(api_unity_check_script))

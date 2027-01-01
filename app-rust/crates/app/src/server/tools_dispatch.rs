@@ -13,31 +13,6 @@ pub(super) async fn api_tools_schema(
     }
 }
 
-pub(super) async fn api_web_search(Json(body): Json<Value>) -> Response {
-    let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let max_results = body
-        .get("max_results")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5)
-        .min(20) as usize;
-    let query_bg = query.clone();
-    let search_res = tokio::task::spawn_blocking(move || web_search::search(&query_bg, max_results))
-        .await
-        .unwrap_or_else(|e| Err(format!("Web arama görev hatası: {e}")));
-    match search_res {
-        Ok(mut results) => {
-            for r in &mut results {
-                if let Some(s) = r.get("snippet").and_then(|v| v.as_str()) {
-                    let clean = minus_browser::redact_sensitive_text(s);
-                    r["snippet"] = json!(clean);
-                }
-            }
-            Json(json!({ "ok": true, "query": query, "count": results.len(), "results": results })).into_response()
-        }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
 pub(super) async fn api_unity_tools(State(state): State<Arc<AppState>>) -> Json<Value> {
     let tools = unity_bridge::list_unity_tools_live_or_cached(
         &state.http,

@@ -1,4 +1,3 @@
-use crate::web_search;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -28,16 +27,6 @@ pub fn dispatch_builtin_tool(
                 "total_matches": total_matches,
                 "hint": "Tam beceri içeriği için read_skill aracını kullanın."
             }))
-        }
-        "web_search" => {
-            let query = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let raw_max = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(8);
-            let max_results = clamp_web_search_max_results(raw_max);
-            let results = web_search::search(query, max_results)?;
-            Ok(json!({ "query": query, "results": results }))
         }
         _ => Err(format!("Unknown built-in tool: {name}")),
     }

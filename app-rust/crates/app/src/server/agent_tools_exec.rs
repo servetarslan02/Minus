@@ -419,15 +419,19 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             }
             tool_catalog::find_tool(&state.paths.arac_index_db, &state.paths.root, &load_mcps(state), query)
         }
+        "web_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max = minus_tools::builtin_dispatch::clamp_web_search_max_results(args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(8));
+            match web_search::search(query, max, backup_enabled(&state.paths.data_dir)) {
+                Ok(found) => web_search::render_results(query, &found),
+                Err(e) => format!("Araç hatası (web_search): {e}"),
+            }
+        }
         other => match dispatch_builtin_tool(
             &state.paths.skills_dir,
             other,
             args,
         ) {
-            Ok(v) if other == "web_search" => {
-                let found = v["results"].as_array().map(Vec::as_slice).unwrap_or_default();
-                minus_tools::web_search::render_results(v["query"].as_str().unwrap_or(""), found)
-            }
             Ok(v) if other == "search_skills" => short_results::skills(&v),
             Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
             Err(e) => format!("Araç hatası ({other}): {e}"),
