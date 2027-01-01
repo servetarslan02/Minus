@@ -527,3 +527,13 @@ fn the_trial_folder_is_ready_before_the_model_starts() {
     assert!(prepare_trial(&trial, &chat, &[away.join("yok.py")]).is_empty() && trial.is_dir());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_background_job_that_already_ended_is_judged_like_a_command() {
+    for (status, background) in [("running", true), ("done", false)] {
+        let mut log = TurnLog::default();
+        let result = json!({ "ok": true, "job_id": "job_7", "status": status, "output": "bitti" }).to_string();
+        step(&mut log, "run_background_job", json!({ "command": "cargo test" }), (&result, None, false), None);
+        assert_eq!(log.runs[0].background, background, "{status}");
+    }
+}

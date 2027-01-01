@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Üretilen ya da başkasının olan klasörler; buradaki değişiklik kullanıcının dosyası sayılmaz.
-const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", ".next", ".venv", "venv", "__pycache__", "coverage"];
+pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", ".next", ".venv", "venv", "__pycache__", "coverage"];
 
 /// Klasördeki dosyaların boyutu ve değişme zamanı.
 pub type FolderState = HashMap<PathBuf, (u64, SystemTime)>;

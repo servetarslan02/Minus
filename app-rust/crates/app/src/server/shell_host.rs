@@ -1,6 +1,7 @@
 //! Modelin komutlarını çalıştıran PowerShell sürecini kurar: PowerShell 7 varsa onu, yoksa Windows PowerShell 5.1'i kullanır.
 //! Komutun gerçek çıkış kodunu korur (stderr'e yazan başarılı `cargo` hata sayılmaz, `cargo ... | Out-File; "bitti"` hatayı gizlemez).
 
+use minus_tools::hooks::{SCRIPT_HEAD, SCRIPT_TAIL};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -19,6 +20,12 @@ pub(crate) fn has_pwsh() -> bool {
     })
 }
 
+/// Windows bir komut satırında 32.767 harften fazlasını kabul etmez; model anlamsız bir sistem hatası yerine yolu görür.
+pub(crate) fn too_long(script: &str) -> Option<String> {
+    let length = script.encode_utf16().count() + script.matches('"').count();
+    (length > 31_000).then(|| format!("Error: the command is too long ({length} characters, Windows allows about 31000). Save it with write_file as a .ps1 file and run that file."))
+}
+
 fn hide_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -29,7 +36,8 @@ fn hide_window(cmd: &mut Command) {
 
 fn wrap_script(command: &str, pwsh: bool) -> String {
     let setup = if pwsh {
-        "$PSStyle.OutputRendering='PlainText'; $ProgressPreference='SilentlyContinue'; "
+        // PowerShell 7'nin kısa hata biçimi kimlik taşımaz ve başka çıktıdan ayırt edilemez; eski biçim her hatayı işaretler.
+        "$global:ErrorView='NormalView'; $PSStyle.OutputRendering='PlainText'; $ProgressPreference='SilentlyContinue'; "
     } else {
         "$ProgressPreference='SilentlyContinue'; "
     };
@@ -40,8 +48,8 @@ fn wrap_script(command: &str, pwsh: bool) -> String {
         "if (-not $__minus_ok -and $null -eq $LASTEXITCODE) { exit 1 }"
     };
     format!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {setup}$global:LASTEXITCODE=$null; {command}\n\
-         $__minus_ok=$?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; {cmdlet_failure}; exit 0"
+        "{SCRIPT_HEAD}[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {setup}$global:LASTEXITCODE=$null; {command}\n\
+         $__minus_ok=$?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; {cmdlet_failure}{SCRIPT_TAIL}"
     )
 }
 
@@ -55,6 +63,10 @@ pub(crate) fn command(script: &str, cwd: &Path, sid: Option<&str>) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if pwsh {
+        // PowerShell 7 hatalarını `PlainText` ayarında bile renk kodlarıyla yazar; kodlar modele gürültü olarak gider.
+        cmd.env("TERM", "dumb");
+    }
     if let Some(s) = sid.filter(|v| !v.trim().is_empty()) {
         cmd.env("MINUS_SESSION_ID", s);
     }
@@ -77,6 +89,12 @@ mod tests {
     }
 
     #[test]
+    fn a_command_windows_cannot_start_names_the_way_out() {
+        assert!(too_long(&"x".repeat(30_000)).is_none());
+        assert!(too_long(&"ğ\"".repeat(11_000)).is_some_and(|e| e.contains("write_file")));
+    }
+
+    #[test]
     fn exit_codes_reflect_the_real_command_on_both_shells() {
         let mut shells = vec![("powershell.exe", false)];
         if has_pwsh() {
@@ -90,6 +108,8 @@ mod tests {
             assert_eq!(r("Get-Item C:\\yok_boyle_bir_yol_123"), 1, "{exe} cmdlet hatası");
             assert_eq!(r("Write-Output 'a' # yorum"), 0, "{exe} sondaki yorum");
             assert_eq!(r("exit 3"), 3, "{exe}");
+            let (_, errors) = run("function Frobnicate-Thing { [CmdletBinding()]param() Write-Error 'bozuldu' }; Frobnicate-Thing 2>&1 | Out-String; 'son'", exe, pwsh);
+            assert!(errors.contains("FullyQualifiedErrorId"), "{exe} hata kimliğini yazmalı: {errors}");
             assert_eq!(run("Write-Output 'ığüşİ'", exe, pwsh), (0, "ığüşİ".to_string()), "{exe} UTF-8");
         }
     }

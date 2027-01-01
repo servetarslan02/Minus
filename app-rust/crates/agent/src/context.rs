@@ -204,6 +204,83 @@ pub fn clear_tool_result(msg: &mut Value, min_chars: usize) -> bool {
     true
 }
 
+/// Yer açarken eski bir mesajdan neler atılır: uzun araç çıktısı ve araca gönderilmiş uzun metin.
+pub fn clear_old_message(msg: &mut Value, min_chars: usize) -> bool {
+    clear_tool_result(msg, min_chars) || clear_sent_text(msg, min_chars)
+}
+
+/// Eski araç çağrılarındaki uzun metnin (yazılan dosya, komut, not, alt ajan görevi…) yerine ne olduğunu söyleyen tek
+/// satır bırakır. Yollar, adlar ve kimlikler çağrıda aynen kalır.
+fn clear_sent_text(msg: &mut Value, min_chars: usize) -> bool {
+    let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) else { return false };
+    let mut cleared = false;
+    for call in calls {
+        let Some(mut args) = call["function"]["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else { continue };
+        let on_disk = matches!(call["function"]["name"].as_str(), Some("write_file" | "edit_file"));
+        if shorten_texts("", &mut args, on_disk, min_chars) {
+            call["function"]["arguments"] = json!(args.to_string());
+            cleared = true;
+        }
+    }
+    cleared
+}
+
+fn shorten_texts(key: &str, value: &mut Value, on_disk: bool, min_chars: usize) -> bool {
+    match value {
+        Value::Object(map) => map.iter_mut().fold(false, |done, (k, v)| shorten_texts(k, v, on_disk, min_chars) | done),
+        Value::Array(items) => items.iter_mut().fold(false, |done, v| shorten_texts(key, v, on_disk, min_chars) | done),
+        Value::String(text) => {
+            let key = key.to_ascii_lowercase();
+            let chars = text.chars().count();
+            if chars <= min_chars || is_cleared_text(text) || ["path", "name", "id", "url", "uri", "cwd", "query", "pattern"].iter().any(|k| key.ends_with(k)) {
+                return false;
+            }
+            // Model iç çağrının parametrelerini metin olarak yazmış olabilir; içindeki ad ve yol kaybolmasın.
+            if let Ok(mut inner @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+                let done = shorten_texts("", &mut inner, on_disk, min_chars);
+                if done {
+                    *text = inner.to_string();
+                }
+                return done;
+            }
+            let lines = text.lines().count();
+            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let head = |n: usize| words.chars().take(n).collect::<String>();
+            let tail = |n: usize| words.chars().skip(words.chars().count().saturating_sub(n)).collect::<String>();
+            *text = if on_disk {
+                let first: String = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(80).collect();
+                format!("{MARK}dosyaya yazılan metin, {lines} satır, {chars} krk, ilk satırı: {first} … Dosyanın şimdiki hâlini read_file verir]")
+            } else if ["command", "cmd", "script", "code"].contains(&key.as_str()) {
+                format!("{MARK}komut, {lines} satır, {chars} krk, başı: {} … sonu: {}]", head(200), tail(120))
+            } else {
+                format!("{MARK}uzun metin, {lines} satır, {chars} krk, başı: {} … sonu: {}]", head(120), tail(80))
+            };
+            true
+        }
+        _ => false,
+    }
+}
+
+const MARK: &str = "[Temizlendi: ";
+
+fn is_cleared_text(text: &str) -> bool {
+    text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`')).starts_with(MARK) && text.contains(" krk")
+}
+
+/// Model, geçmişte gördüğü kısaltılmış satırı asıl metin sanıp geri gönderebilir: dosya silinir, satır komut diye
+/// çalışırdı. Böyle bir çağrı hiçbir araca ulaşmaz.
+pub fn copied_mark_error(args: &Value) -> Option<String> {
+    fn copied(value: &Value) -> bool {
+        match value {
+            Value::String(text) => is_cleared_text(text),
+            Value::Array(items) => items.iter().any(copied),
+            Value::Object(map) => map.values().any(copied),
+            _ => false,
+        }
+    }
+    copied(args).then(|| "Hata: bu, geçmişte yer açmak için kısaltılmış bir metnin yer tutucusu; araç çalıştırılmadı. Dosyaysa önce read_file ile oku, komut ya da metinse tamamını yeniden yaz.".to_string())
+}
+
 /// Kademe 1 Micro-Compaction: LLM çağrısı yapmadan, eski (son `keep_recent` mesajdan önceki)
 /// büyük `tool` sonuçlarını baş+son korumalı kırpar. Önek (system) bozulmaz.
 fn micro_compact_tool_results(

@@ -780,6 +780,11 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                         }
                     }
                     if entry.3.is_none()
+                        && let Some(copied) = minus_agent::context::copied_mark_error(&entry.2) {
+                            *total_tool_errors += 1;
+                            entry.3 = Some(copied);
+                        }
+                    if entry.3.is_none()
                         && let Err(loop_err) = rep_guard.check_tool_call(&entry.1, &entry.2) {
                             *total_tool_errors += 1;
                             entry.3 = Some(loop_err);

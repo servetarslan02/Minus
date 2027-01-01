@@ -171,6 +171,26 @@ fn pruning_runs_only_where_it_is_cheaper_than_a_summary() {
     assert!(prune(&talking, 1.0, 50_000).is_none(), "çıktılar azsa önbelleği bozmaya değmez");
 }
 
+fn write_call(id: &str, text: &str) -> Value {
+    let args = json!({ "path": format!("dosya{id}.rs"), "content": text }).to_string();
+    json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": id, "type": "function", "function": { "name": "write_file", "arguments": args } }] })
+}
+
+#[test]
+fn long_written_files_are_pruned_like_long_results() {
+    let mut messages = vec![json!({ "role": "system", "content": "s" }), user("siteyi yaz")];
+    for i in 0..30 {
+        let id = i.to_string();
+        messages.extend([write_call(&id, &"dosya satırı\n".repeat(900)), tool(&id, "Yazıldı")]);
+    }
+    let before = estimate_messages_tokens(&messages);
+    let (pruned, split) = prune(&messages, 1.0, 50_000).expect("yazılan metin de yer açmalı");
+    println!("{before} -> {}", estimate_messages_tokens(&pruned));
+    assert!(estimate_messages_tokens(&pruned) * 3 < before);
+    assert_eq!(pruned[split..], messages[split..], "son yazılanlar aynen kalır");
+    assert!(pruned[2].to_string().contains("dosya0.rs") && pruned[3] == messages[3]);
+}
+
 /// Uzun bir araçlı işi iki yolla yürütür ve motorun yeniden okuduğu ile yazdığı belirteçleri sayar. Okunan iki uçla
 /// verilir: motor değişen ilk mesaja kadar önbellekten sürerse (en az) ve yalnızca ortak öneki tutarsa (en çok).
 /// Hızlar varsayımdır; gerçek motorda ölçülmemiştir.
@@ -182,14 +202,15 @@ fn pruning_cost_compared_with_summary_only() {
     const PREFIX: u64 = 7900;
     let words = |tokens: u64| "dosya satırı ".repeat((tokens as usize * 12 / estimate_tokens(&"dosya satırı ".repeat(12))).max(1));
     let size = |m: &[Value]| estimate_messages_tokens(m);
-    let run = |ctx: u64, sizes: &[u64], reply: u64, with_prune: bool| {
+    let run = |ctx: u64, name: &str, sizes: &[u64], reply: u64, with_prune: bool| {
         let trigger = trigger_tokens(ctx, 95);
         let summary = words(TYPICAL_SUMMARY_TOKENS);
         let mut messages = vec![json!({ "role": "system", "content": "s" }), user("uzun iş")];
         let (mut used, mut least, mut most, mut written, mut summaries, mut prunes) = (PREFIX, 0u64, 0u64, 0u64, 0u32, 0u32);
         for round in 0..ROUNDS {
             let id = round.to_string();
-            let mut step = vec![call(&id), tool(&id, &words(sizes[round % sizes.len()].min(ctx / 8)))];
+            let body = words(sizes[round % sizes.len()].min(ctx / 8));
+            let mut step = if name == "yazma" { vec![write_call(&id, &body), tool(&id, "Yazıldı")] } else { vec![call(&id), tool(&id, &body)] };
             if round % 6 == 5 {
                 step.extend([assistant(&words(reply)), user(&words(80))]);
             }
@@ -215,12 +236,12 @@ fn pruning_cost_compared_with_summary_only() {
         (least, most, written, summaries, prunes)
     };
     println!("bağlam  iş     yol      okunan en az/en çok  yazılan özet budama | okuma/yazma hızına göre saniye (en çok okumayla)");
-    let works: [(&str, &[u64], u64); 3] =
-        [("okuma", &[300, 800, 2500, 6000, 1200, 9000, 400, 3000], 250), ("karma", &[150, 300, 1200, 200, 2500, 400], 500), ("sohbet", &[80, 120, 300, 100, 140, 200], 1200)];
+    let works: [(&str, &[u64], u64); 4] =
+        [("yazma", &[300, 800, 2500, 6000, 1200, 400, 3000], 250), ("okuma", &[300, 800, 2500, 6000, 1200, 9000, 400, 3000], 250), ("karma", &[150, 300, 1200, 200, 2500, 400], 500), ("sohbet", &[80, 120, 300, 100, 140, 200], 1200)];
     for ctx in [32_768u64, 65_536, 131_072, 262_144] {
         for (name, sizes, reply) in works {
             for with_prune in [false, true] {
-                let (least, most, written, summaries, prunes) = run(ctx, sizes, reply, with_prune);
+                let (least, most, written, summaries, prunes) = run(ctx, name, sizes, reply, with_prune);
                 let secs = |r: f64, w: f64| most as f64 / r + written as f64 / w;
                 println!(
                     "{ctx:<7} {name:<6} {:<6} {least:>10} {most:>10} {written:>8} {summaries:>4} {prunes:>6} | 500/15:{:>6.0}  1500/30:{:>6.0}  4000/80:{:>6.0}",

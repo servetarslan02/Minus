@@ -13,6 +13,7 @@ registerHooks({
 const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { default: Bubble } = await import("../components/chat/AssistantMessageBubble.jsx");
+const { upsertToolBlock } = await import("./chatHelpers.js");
 
 const visible = (m, ctx = {}) =>
   renderToStaticMarkup(React.createElement(Bubble, { m, idx: 0, ctx: { messages: [], liveMetrics: {}, theme: "dark", ...ctx } }))
@@ -49,6 +50,8 @@ test("bitmiş komut yeniden açılan sohbette bir kez yazar, bitmeyen çalışı
 });
 
 test("arka plan işinin güncel çıktısı kendi satırında kalır, işe her bakış yeni satır açmaz", () => {
+  const started = upsertToolBlock([], { id: "a", name: "run_background_job", result: '{"job_id":"job_x1y2_3","pid":42}', done: true });
+  assert.equal(started[0].bgJobId, "job_x1y2_3", "iş kimliği açılış ekiyle gelir");
   const job = { type: "tool", id: "j", name: "run_background_job", args: '{"command":"npm run dev"}', done: true, bgJobId: "job_1", isBackground: true, result: '{"job_id":"job_1","pid":42,"status":"running"}' };
   const look = (id) => ({ type: "tool", id, name: "view_background_job", args: '{"job_id":"job_1"}', done: true, result: '{"job_id":"job_1","pid":42,"status":"running","output":"hazır"}' });
   const text = visible(live([job, look("v1"), look("v2")]), { slots: { bg_jobs: [{ job_id: "job_1", pid: 42, status: "running", started_at_ms: Date.now() }] } });

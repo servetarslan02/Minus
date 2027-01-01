@@ -239,7 +239,9 @@ impl TurnLog {
                 if !failed && parts(&goal).iter().any(asks_local_server) {
                     self.requested = self.step;
                 }
-                let background = !failed && (tool == "run_background_job" || text.contains("arka plan işine ("));
+                // Başlatma sonucunda bitmiş görünen iş sıradan komut gibidir; modelden ona yeniden bakması istenmez.
+                let started = tool == "run_background_job" && !text.contains(r#""status":"done""#);
+                let background = !failed && (started || text.contains("arka plan işine ("));
                 let run = Run { command: goal, exit_code: meta["exit_code"].as_i64(), failed, background, error_shown: shows_error(text), tail: tail_of(text, if failed { 400 } else { 160 }), step: self.step };
                 self.runs.push(run);
                 continue;

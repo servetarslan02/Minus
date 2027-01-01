@@ -1816,6 +1816,65 @@ async fn old_tool_output_is_pruned_before_a_summary_and_stays_pruned_after_resta
 }
 
 #[tokio::test]
+async fn old_written_files_are_shortened_in_one_batch_and_stay_so_after_restart() {
+    let body = |i: usize| format!("dosya {i} satırı\n").repeat(600);
+    let mut answers: Vec<Value> = (0..14).map(|i| tool_call(&format!("c{i}"), "write_file", json!({ "path": format!("d{i}.txt"), "content": body(i) }))).collect();
+    answers.push(json!({ "content": "Hepsini yazdım." }));
+    let chat = LongChat::with_engine("prune_write", 0, scripted_engine(32_768, answers).await).await;
+    let events = chat.send("On dört dosya yaz").await;
+    assert!(events.contains("\"type\":\"context_pruned\"") && !events.contains("context_compacted"), "{events}");
+    let requests = chat.requests();
+    let sent = requests.last().unwrap()["messages"].as_array().unwrap().clone();
+    let first = sent.iter().find(|m| m["tool_calls"][0]["id"] == "c0").unwrap().to_string();
+    let last = sent.iter().find(|m| m["tool_calls"][0]["id"] == "c13").unwrap().to_string();
+    assert!(first.contains("d0.txt") && first.contains("[Temizlendi") && last.contains(&"dosya 13 satırı\\\\n".repeat(50)), "{first}");
+    // Motor önbelleği: eski mesajlar her istekte değil, toplu ve seyrek değişir.
+    let changed = requests.windows(2).filter(|w| {
+        let (a, b) = (w[0]["messages"].as_array().unwrap(), w[1]["messages"].as_array().unwrap());
+        b[..a.len().min(b.len())] != a[..a.len().min(b.len())]
+    }).count();
+    println!("{} istekte öneki bozan değişiklik: {changed}", requests.len());
+    assert_eq!(changed, events.matches("\"type\":\"context_pruned\"").count());
+    assert!(changed <= 3, "{changed}");
+    let reloaded = chat::compaction::load_compacted_history(&chat.state.paths.session_db, &chat.sid);
+    assert_eq!(reloaded[..sent.len() - 1], sent[1..], "yeniden açılan sohbet aynı metni gönderir");
+    let folder = session_sandbox_dir(&chat.state.paths.root, &chat.sid).unwrap().join("belgeler");
+    assert_eq!(fs::read_to_string(folder.join("d0.txt")).unwrap(), body(0));
+
+    // Model yer tutucuyu içerik sanırsa dosya korunur.
+    let args: Value = serde_json::from_str(sent.iter().find(|m| m["tool_calls"][0]["id"] == "c0").unwrap()["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    let refused = execute_agent_tool_with_ctx(&chat.state, Some(&chat.sid), "write_file", &args);
+    assert!(refused.is_error && refused.combined.contains("read_file"), "{}", refused.combined);
+    assert_eq!(fs::read_to_string(folder.join("d0.txt")).unwrap(), body(0));
+}
+
+#[tokio::test]
+async fn a_shortened_text_sent_back_reaches_no_tool() {
+    let mark = "[Temizlendi: komut, 40 satır, 2000 krk, başı: New-Item iz.txt … sonu: bitti]";
+    let sent = [
+        ("powershell", json!({ "command": mark })),
+        ("run_background_job", json!({ "command": mark })),
+        ("write_file", json!({ "path": "a.txt", "content": mark })),
+        ("memory_add", json!({ "content": mark })),
+        ("call_expert_tool", json!({ "tool": "note_write", "args": { "name": "not1", "content": mark } })),
+        ("call_expert_tool", json!({ "tool": "spawn_subagent", "args": { "task": mark } })),
+        ("call_expert_tool", json!({ "tool": "rag_ingest", "args": { "path": "x", "text": mark } })),
+        ("call_expert_tool", json!({ "server": "olmayan", "tool": "run", "args": { "steps": [{ "script": mark }] } })),
+    ];
+    let mut answers: Vec<Value> = sent.iter().enumerate().map(|(i, (tool, args))| tool_call(&format!("c{i}"), tool, args.clone())).collect();
+    answers.push(json!({ "content": "Tamam." }));
+    let chat = LongChat::with_engine("copied_mark", 0, scripted_engine(32_768, answers).await).await;
+    chat.send("devam et").await;
+    let requests = chat.requests();
+    let results: Vec<&str> = requests.iter().max_by_key(|r| r["messages"].as_array().unwrap().len()).unwrap()["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    assert_eq!(results.len(), sent.len(), "{results:?}");
+    for ((tool, _), result) in sent.iter().zip(&results) {
+        assert!(result.contains("araç çalıştırılmadı"), "{tool}: {result}");
+    }
+    assert!(!chat.state.paths.root.join("calismalar").join("sohbetler").join(&chat.sid).join("belgeler").join("a.txt").exists());
+}
+
+#[tokio::test]
 async fn files_in_use_come_back_with_the_summary_when_the_work_is_unfinished() {
     // Konuşma ağırlıklı uzun iş: budama yetmez, tur ortasında özet gerekir. Dosya özetlenen bölümde kalır.
     let read = json!({ "content": "Önce dosyaya bakıyorum.", "tool_calls": tool_call("c0", "read_file", json!({ "path": "ayar.toml" }))["tool_calls"] });
@@ -6542,7 +6601,7 @@ fn destructive_bg_slot_guard_reaps_finished_jobs_beyond_max_concurrency() {
         let raw = execute_agent_tool(
             &state,
             "run_background_job",
-            &json!({ "command": "Start-Sleep -Seconds 30" }),
+            &json!({ "command": "Start-Sleep -Seconds 90" }),
         );
         let v: Value = serde_json::from_str(&raw.combined).expect("long bg json");
         assert_eq!(v["ok"], json!(true), "uzun iş #{i} başlatılmalı: {v}");

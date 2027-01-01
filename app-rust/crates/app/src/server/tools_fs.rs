@@ -309,7 +309,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                             meta.len()
                         )
                     }
-                    Err(e) => format!("Görsel okuma hatası ({}): {e}", shown(&abs)),
+                    Err(e) => format!("Okuma hatası (görsel, {}): {e}", shown(&abs)),
                 });
             }
             if is_document(&abs) {
@@ -703,7 +703,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 return Some("Güvenlik engeli: Sembolik bağ (symlink) okunamaz.".to_string());
             }
             if !abs.is_dir() {
-                format!("Dizin bulunamadı: {}", shown(&abs))
+                format!("Hata: Klasör bulunamadı: {}. find_files ile ara.", shown(&abs))
             } else {
                 directory_tree(&abs, max_depth)
             }
@@ -1315,15 +1315,14 @@ fn turn_id(state: &AppState, sid: Option<&str>) -> String {
     .unwrap_or_default()
 }
 
-/// Kabuk komutunu çalıştırır; değiştirdiği ve sildiği metin dosyaları geri alınabilir olur.
+/// Kabuk komutunu çalıştırır; değiştirdiği ve sildiği metin dosyaları geri alınabilir olur, bütün değişiklikler sonuca yazılır.
 pub(super) fn with_shell_history(state: &AppState, sid: Option<&str>, cwd: &Path, run: impl FnOnce() -> ToolExecResult) -> ToolExecResult {
     static WATCH: std::sync::LazyLock<minus_tools::shell_watch::ShellWatch> = std::sync::LazyLock::new(Default::default);
     let Ok(root) = fs::canonicalize(cwd) else { return run() };
     let before = WATCH.before(&root, protected_path_filter());
-    let result = run();
-    if let Some(before) = before {
-        before.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history(), protected_path_filter());
-    }
+    let mut result = run();
+    let (_, changes) = before.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history(), protected_path_filter());
+    result.file_changes = file_changes::shell_changes(changes, &root, cwd);
     result
 }
 

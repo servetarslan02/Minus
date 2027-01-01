@@ -588,7 +588,7 @@ pub(super) async fn run_round_tools(
                             tokio::task::spawn_blocking(move || {
                                 let watch = file_changes::Watch::start(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);
                                 let mut res = execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);
-                                res.file_changes = watch.finish();
+                                res.file_changes.extend(watch.finish());
                                 res
                             })
                             .await

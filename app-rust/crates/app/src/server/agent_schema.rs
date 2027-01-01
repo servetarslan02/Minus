@@ -367,7 +367,7 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
             let mut message = serde_json::from_str(&raw?).ok()?;
             minus_tools::legacy::upgrade_stored_message(&mut message);
             if position < pruned_before {
-                clear_tool_result(&mut message, PRUNE_MIN_CHARS);
+                clear_old_message(&mut message, PRUNE_MIN_CHARS);
             }
             Some(message)
         };
