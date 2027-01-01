@@ -5,6 +5,7 @@ pub mod guard;
 pub mod health;
 pub mod hooks;
 pub mod legacy;
+pub mod line_diff;
 pub mod mcp_client;
 pub mod project_intel;
 pub mod sandbox;
