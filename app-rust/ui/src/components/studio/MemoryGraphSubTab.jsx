@@ -5,14 +5,15 @@ import { PanelButton } from "../SidePanel.jsx";
 import { Empty, Field, Module, More, Notice, Row, Switch } from "../settings/kit.jsx";
 import { SearchInput } from "./StudioPrimitives.jsx";
 
-export default function MemoryGraphSubTab({ edges, newEdge, setNewEdge, addEdge, deleteEdge, graphQ, setGraphQ, lastExtract, graphMsg, autoExtract, onToggleAutoExtract, showHistory, onToggleHistory, onReload }) {
+export default function MemoryGraphSubTab({ edges, newEdge, setNewEdge, addEdge, deleteEdge, graphQ, setGraphQ, lastExtract, graphMsg, autoExtract, learnKey, onToggleAutoExtract, showHistory, onToggleHistory, onReload }) {
   const last = lastExtract?.status === "error" ? `Son deneme yapılamadı: ${lastExtract.reason}` : lastExtract?.status === "ok" ? `Son sohbetten ${lastExtract.memories_added} bilgi, ${lastExtract.edges_added} ilişki çıktı.` : "";
   return (
     <>
-      <Module id="memory-learn" sub={autoExtract ? "Açık" : "Kapalı"}>
-        <Row id="memory-auto" title="Sohbetten kendiliğinden öğren" desc={`Kişisel bilgileri gizleyerek önemli bilgileri çıkarır. ${last}`}>
+      <Module id="memory-learn" sub={!autoExtract ? "Kapalı" : learnKey ? "Açık" : "Açık ama anahtar yok"}>
+        <Row id="memory-auto" title="Sohbetten kendiliğinden öğren" desc={`Yazdıklarından kalıcı bilgileri çıkarır. Bunun için mesajın, gizli bilgileri silinerek Google Gemini'ye ya da Cloudflare'a gönderilir. ${last}`}>
           <Switch label="Sohbetten kendiliğinden öğren" checked={autoExtract} onChange={onToggleAutoExtract} />
         </Row>
+        {autoExtract && !learnKey && <Notice tone="warn">Gemini ya da Cloudflare anahtarı olmadan öğrenemez. Anahtarı bu sayfadaki Anlam araması kartından ekleyebilirsin.</Notice>}
         {graphMsg && <Notice>{graphMsg}</Notice>}
       </Module>
       <Module

@@ -1,21 +1,21 @@
-/** Metni panoya koyar; izin yoksa eski yolla dener. Başardıysa `true`. */
+/** Panoya yazar; izin yoksa eski yolla dener. Yazamazsa bunu söyler ve `false` döner. */
 export async function copyText(text) {
   try {
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(text || "");
     return true;
   } catch {}
   try {
     const box = document.createElement("textarea");
-    box.value = text;
+    box.value = text || "";
     box.style.cssText = "position:fixed;opacity:0";
     document.body.appendChild(box);
     box.select();
     const ok = document.execCommand("copy");
     box.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+    if (ok) return true;
+  } catch {}
+  window.dispatchEvent(new CustomEvent("minus:toast", { detail: { message: "Kopyalanamadı. Metni seçip Ctrl+C ile kopyalayabilirsin.", kind: "err" } }));
+  return false;
 }
 
 /** Ekrandaki resmi PNG olarak panoya koyar. Resim öğesiyle okunur: SVG de olur, içerik politikası `fetch(data:)`'yı engeller. */

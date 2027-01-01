@@ -1,6 +1,7 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api.js";
+import { copyText } from "../../utils/clipboard.js";
 import { Button } from "../ui.jsx";
 import { PanelMenu } from "../SidePanel.jsx";
 import { Empty, Facts, Field, Module, More, useModule } from "../settings/kit.jsx";
@@ -109,6 +110,7 @@ export default function MemoryTab({
   const [graphQ, setGraphQ] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const [newEdge, setNewEdge] = useState({ subject: "", predicate: "", object: "" });
+  const [learnKey, setLearnKey] = useState(true);
   const [autoExtractEnabled, setAutoExtractEnabled] = useState(true);
   const [lastExtract, setLastExtract] = useState(null);
   const [graphMsg, setGraphMsg] = useState("");
@@ -129,7 +131,7 @@ export default function MemoryTab({
       setEdges(r.edges || []);
     } catch (err) {
       if (seq === graphReqSeqRef.current) {
-        setGraphMsg(`Bilgi grafı yüklenemedi: ${err.message}`);
+        setGraphMsg(`İlişkiler okunamadı: ${err.message}`);
       }
     }
   }, [graphQ, showHistory]);
@@ -140,6 +142,7 @@ export default function MemoryTab({
       if (r.ok) {
         setAutoExtractEnabled(Boolean(r.enabled));
         setLastExtract(r.last || null);
+        setLearnKey(r.has_key !== false);
       }
     } catch (err) {
       setGraphMsg(`Otomatik çıkarım ayarı okunamadı: ${err?.message || "Ağ hatası"}`);
@@ -167,7 +170,7 @@ export default function MemoryTab({
         method: "POST",
         body: JSON.stringify({ enabled: next }),
       });
-      setGraphMsg(next ? "Otomatik bilgi çıkarımı açıldı (kişisel veriler gizlenir)." : "Otomatik bilgi çıkarımı kapatıldı.");
+      setGraphMsg(next ? "Öğrenme açıldı." : "Öğrenme kapandı.");
     } catch (err) {
       setAutoExtractEnabled(!next);
       setGraphMsg(`Ayar güncellenemedi: ${err.message}`);
@@ -266,13 +269,11 @@ export default function MemoryTab({
     [setSelectedMems]
   );
 
-  const copyContent = useCallback((id, text) => {
-    try {
-      navigator.clipboard?.writeText(text || "")?.catch?.(() => {});
-      setCopiedId(id);
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1400);
-    } catch {}
+  const copyContent = useCallback(async (id, text) => {
+    if (!(await copyText(text))) return;
+    setCopiedId(id);
+    clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1400);
   }, []);
 
   const visibleMems = useMemo(() => filteredMemList.slice(0, visibleCount), [filteredMemList, visibleCount]);
@@ -363,7 +364,7 @@ export default function MemoryTab({
             </div>
           </Module>
 
-        <MemoryGraphSubTab edges={edges} newEdge={newEdge} setNewEdge={setNewEdge} addEdge={addEdge} deleteEdge={deleteEdge} graphQ={graphQ} setGraphQ={setGraphQ} lastExtract={lastExtract} graphMsg={graphMsg} autoExtract={autoExtractEnabled} onToggleAutoExtract={toggleAutoExtract} showHistory={showHistory} onToggleHistory={() => setShowHistory((v) => !v)} onReload={loadGraph} />
+        <MemoryGraphSubTab edges={edges} newEdge={newEdge} setNewEdge={setNewEdge} addEdge={addEdge} deleteEdge={deleteEdge} graphQ={graphQ} setGraphQ={setGraphQ} lastExtract={lastExtract} graphMsg={graphMsg} autoExtract={autoExtractEnabled} learnKey={learnKey} onToggleAutoExtract={toggleAutoExtract} showHistory={showHistory} onToggleHistory={() => setShowHistory((v) => !v)} onReload={loadGraph} />
         <Module id="memory-tasks" sub="İki ya da daha çok araç kullanılan işler" actions={<Button onClick={loadEpisodicRuns}>Yenile</Button>}>
           <div data-testid="memory-episodic-panel" data-setting="memory-runs">
             {episodicLoading && episodicRuns.length === 0 && <p className="set-note py-4">Yükleniyor</p>}

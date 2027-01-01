@@ -2,6 +2,7 @@ import React from "react";
 import {
   BookOpen, Bot, Brain, ChevronRight, FileText, FilePen, FilePlus2, Folder, Globe, Layers, ListTodo, Monitor, Search, Sparkles, SquareTerminal, Wrench,
 } from "lucide-react";
+import { copyText as writeClipboard } from "../../utils/clipboard.js";
 import { AutoScrollPane, CopyBtn, LiveElapsed } from "./ChatWidgets.jsx";
 import CodeView from "./CodeView.jsx";
 import { backgroundJobText, formatDuration, liveJobOf, summarizeToolGroup } from "../../utils/chatHelpers.js";
@@ -49,7 +50,7 @@ export function ReasoningBlock({ text, live = false }) {
       >
         <Sparkles className={`w-3 h-3 shrink-0 opacity-70 ${live ? "animate-pulse text-[var(--accent-text)]" : ""}`} />
         <span className="font-normal">{live ? "Düşünüyor…" : "Düşünme süreci"}</span>
-        {!live && length > 0 && <span className="text-[11px] font-mono opacity-65">· {length.toLocaleString()} krk</span>}
+        {!live && length > 0 && <span className="text-[11px] font-mono opacity-65">· {length.toLocaleString("tr-TR")} krk</span>}
         <ChevronRight className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 ${open ? "rotate-90" : ""}`} />
       </button>
       {open && (
@@ -299,7 +300,7 @@ const ToolRun = React.memo(function ToolRun({ run, live, jobsById, theme, onOpen
                   type="button"
                   className="activity-action"
                   title={offloaded}
-                  onClick={() => navigator.clipboard?.writeText(offloaded).then(() => toast?.("Tam çıktı dosyasının yolu kopyalandı."), () => {})}
+                  onClick={async () => (await writeClipboard(offloaded)) && toast?.("Tam çıktı dosyasının yolu kopyalandı.")}
                 >
                   Tam çıktının yolunu kopyala
                 </button>

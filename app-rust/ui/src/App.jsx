@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /** Lazy modal/çekmece yükleme hatalarının tüm uygulamayı çökertmesini önleyen sınır. */
 class UiErrorBoundary extends React.Component {
@@ -12,20 +12,16 @@ class UiErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-[var(--danger-border)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-primary)] shadow-xl">
-          <div className="font-semibold text-[var(--danger-text)]">Panel yüklenemedi</div>
-          <div className="mt-1 text-[var(--text-secondary)]">{this.state.message}</div>
-          <button
-            type="button"
-            onClick={() => {
-              this.props.onRecover?.();
-              this.setState({ hasError: false, message: "" });
-            }}
-            className="mt-2.5 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition cursor-pointer"
-          >
-            Kapat ve Yeniden Dene
-          </button>
-        </div>
+        <CrashCard
+          title="Pencere açılamadı"
+          text="Sohbetin etkilenmedi. Kapatıp yeniden açmayı dene."
+          detail={this.state.message}
+          action="Kapat"
+          onAction={() => {
+            this.props.onRecover?.();
+            this.setState({ hasError: false, message: "" });
+          }}
+        />
       );
     }
     return this.props.children;
@@ -34,17 +30,18 @@ class UiErrorBoundary extends React.Component {
 import { copyFolds } from "./utils/folds.js";
 import { BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { registerConfirmHandler } from "./utils/confirmDialog.js";
+import CrashCard from "./components/CrashCard.jsx";
 import LiveErrorBanner from "./components/LiveErrorBanner.jsx";
-import CompareModal from "./components/CompareModal.jsx";
 import ReviewPanel from "./components/ReviewPanel.jsx";
 import { api } from "./api.js";
 const StudioModal = lazy(() => import("./components/StudioModal.jsx"));
+const CompareModal = lazy(() => import("./components/CompareModal.jsx"));
 const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
 const ArtifactDrawer = lazy(() => import("./components/ArtifactDrawer.jsx"));
 const AgentBrowserDrawer = lazy(() => import("./components/AgentBrowserDrawer.jsx"));
 import { ConfirmDialog, ToastStack } from "./components/Notifications.jsx";
 import { useStrataUpdate } from "./hooks/useStrataUpdate.js";
-import StrataUpdateToast from "./components/StrataUpdateToast.jsx";
+import StrataUpdateCorner from "./components/StrataUpdateCorner.jsx";
 
 
 import { sortSessions } from "./utils/sessionGroups.js";
@@ -64,7 +61,7 @@ import { useChatStream } from "./hooks/useChatStream.js";
 import { useChatCommands } from "./hooks/useChatCommands.js";
 import { useAttachments } from "./hooks/useAttachments.js";
 import { useVoiceMic } from "./hooks/useVoiceMic.js";
-import { fitLayout } from "./utils/floatingDockLayout.js";
+import { SIDEBAR_PX, fitLayout } from "./utils/floatingDockLayout.js";
 
 function useViewportWidth() {
   const [width, setWidth] = useState(() => window.innerWidth);
@@ -199,8 +196,8 @@ export default function App() {
         restart_strata: false,
         load_vram: false,
       }),
-    }).catch(() => {});
-  }, [modelsData, status]);
+    }).catch((e) => toast(`Düşünme düzeyi modele kaydedilemedi: ${e.message}`, "err"));
+  }, [modelsData, status, toast]);
   useEffect(() => {
     if (effortSyncedFromModelsRef.current || !modelsData?.models?.length) return;
     const activeId = modelsData?.active?.model || "";
@@ -244,9 +241,12 @@ export default function App() {
     };
     window.addEventListener("minus:open-browser", onOpenBrowser);
     window.addEventListener("minus:attach-image", onAttachImage);
+    const onToast = (e) => toast(e.detail?.message, e.detail?.kind);
+    window.addEventListener("minus:toast", onToast);
     return () => {
       window.removeEventListener("minus:open-browser", onOpenBrowser);
       window.removeEventListener("minus:attach-image", onAttachImage);
+      window.removeEventListener("minus:toast", onToast);
     };
   }, [toast]);
   const [previewArtifact, setPreviewArtifact] = useState(null);
@@ -576,6 +576,7 @@ export default function App() {
   const strataUpdate = useStrataUpdate({
     toast,
     streaming,
+    cardVisible: layout.chatVisible && !studioOpen,
     onChanged: () => {
       refreshStatus();
       loadModels();
@@ -937,7 +938,10 @@ export default function App() {
           }}
         />
         {(() => {
-          const overviewVisible = overviewOpen && !rightDrawerOpen;
+          const overviewVisible = overviewOpen && !rightDrawerOpen && viewportW - (sbOpen ? SIDEBAR_PX : 8) - 10 >= 760;
+          const updateCorner = (place) => (
+            <StrataUpdateCorner place={place} strata={strataUpdate} modelUp={strataUp} cloud={cloudActive} onStartModel={() => quickSvc("strata", "start")} />
+          );
           return (
             <>
               <div className={`@container flex-1 min-h-0 flex relative bg-[var(--bg-canvas)] rounded-[14px] border border-[var(--border-subtle)] mb-2 mr-2 ${sbOpen ? "" : "ml-2"} overflow-hidden`}>
@@ -966,12 +970,13 @@ export default function App() {
                   <ChatComposer
                     ctx={ctx}
                     padClassName="px-4 @2xl:pl-11 @2xl:pr-6"
+                    corner={overviewVisible ? null : updateCorner("dock")}
                   />
                 </div>
 
                 {/* Sağ Genel Bakış Paneli (asla sohbetin üstüne binmez, başka sağ panel açılınca gizlenir) */}
                 {overviewVisible && (
-                  <div className="hidden @min-[760px]:flex shrink-0 pt-3 pr-3 pb-3 items-start">
+                  <div className="overview-col">
                     <OverviewPanel
                       hidden={rightDrawerOpen}
                       theme={theme}
@@ -989,6 +994,7 @@ export default function App() {
                       onAcceptAllChanges={onAcceptOrDismissDiff}
                       toast={toast}
                     />
+                    {updateCorner("side")}
                   </div>
                 )}
               </div>
@@ -1090,6 +1096,11 @@ export default function App() {
             open={compareOpen}
             onClose={() => setCompareOpen(false)}
             activeModel={activeModel}
+            models={modelsData?.models}
+            onOpenCloud={() => {
+              setCompareOpen(false);
+              openStudio("cloud");
+            }}
             theme={theme}
           />
         )}
@@ -1131,14 +1142,6 @@ export default function App() {
       </UiErrorBoundary>
 
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
-      <StrataUpdateToast
-        strata={strataUpdate}
-        modelUp={strataUp}
-        cloud={cloudActive}
-        onStartModel={() => quickSvc("strata", "start")}
-        visible={!studioOpen && strataUpdate.wanted}
-        rightOffset={layout.chatVisible && !studioOpen ? layout.paneWidth : 0}
-      />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <ConfirmDialog dialog={confirmDialog} onResolve={resolveConfirm} />
     </div>

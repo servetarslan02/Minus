@@ -46,16 +46,22 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
 
   const loadAll = async () => {
     const seq = ++loadSeqRef.current;
+    let problem = "";
+    const failed = (e) => {
+      problem = e.message;
+      return null;
+    };
     try {
       const [aR, cR, tR] = await Promise.all([
         api("/api/audio/status").catch(() => null),
-        api("/api/characters").catch(() => ({ characters: [] })),
-        api("/api/library/templates").catch(() => ({ templates: [] })),
+        api("/api/characters").catch(failed),
+        api("/api/library/templates").catch(failed),
       ]);
       if (!mountedRef.current || loadSeqRef.current !== seq) return;
       if (aR) setAudioStatus(aR);
-      setCharacters(cR.characters || []);
-      setTemplates(tR.templates || []);
+      if (cR) setCharacters(cR.characters || []);
+      if (tR) setTemplates(tR.templates || []);
+      if (problem) toast?.(`Karakterler ya da şablonlar okunamadı: ${problem}`, "err");
     } catch {
       /* noop */
     }

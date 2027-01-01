@@ -253,6 +253,7 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/models/server"
             | "/api/models/ini"
             | "/api/models/configure"
+            | "/api/models/compaction"
             | "/api/strata/server"
             | "/api/scheduled-tasks"
             | "/api/upload-drop"

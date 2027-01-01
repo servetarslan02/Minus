@@ -4,9 +4,12 @@ import { api } from "../api.js";
 import { foldTr } from "../utils/chatHelpers.js";
 import { modelTitle } from "../utils/pickModels.js";
 import Modal from "./Modal.jsx";
+import { shortAge } from "../utils/sessionGroups.js";
 import { MODULE, SECTION, SECTIONS, findSettings } from "./settings/sections.js";
 
 /** Arama boşken her türden gösterilen öğe sayısı. */
+// Yazınca da hiçbir öbek ötekileri listeden itmez.
+const BUSY = { "Sohbetler": 7, "Modeller": 8, "Beceriler": 8, "Ayarlar": 8 };
 const IDLE = { "Sohbetler": 8, "Modeller": 4, "Beceriler": 4, "Ayarlar": 6 };
 
 export default function CommandPalette({
@@ -67,15 +70,15 @@ export default function CommandPalette({
           },
         },
       ].filter(matches),
-      sessions.map((s) => ({ group: "Sohbetler", id: `sess-${s.id}`, label: s.title || "Yeni sohbet", meta: String(s.created_at || "").slice(0, 10), icon: MessageSquare, run: () => onOpenSession?.(s.id) })).filter(matches),
-      models.filter((m) => m.kind !== "embedding").map((m) => ({ group: "Modeller", id: `model-${m.id}-${m.path}`, label: modelTitle(m), meta: [m.quant, m.size_gb && `${m.size_gb} GB`].filter(Boolean).join(", "), icon: Cpu, run: () => onActivateModel?.(m) })).filter(matches),
+      sessions.map((s) => ({ group: "Sohbetler", id: `sess-${s.id}`, label: s.title || "Yeni sohbet", meta: shortAge(s), icon: MessageSquare, run: () => onOpenSession?.(s.id) })).filter(matches),
+      models.filter((m) => m.kind !== "embedding").map((m) => ({ group: "Modeller", id: `model-${m.id}-${m.path}`, label: modelTitle(m), meta: [m.quant, m.size_gb && `${Number(m.size_gb).toLocaleString("tr-TR")} GB`].filter(Boolean).join(", "), icon: Cpu, run: () => onActivateModel?.(m) })).filter(matches),
       (words.length ? findSettings(query, 8) : SECTIONS.map((p) => ({ section: p.id, module: "", id: "", label: p.label }))).map((x) => {
         const look = x.module ? MODULE[x.module] : SECTION[x.section];
         return { group: "Ayarlar", id: `set-${x.section}-${x.module}-${x.id}`, label: x.label, meta: x.module ? x.where : "", icon: look.icon, run: () => onOpenStudio?.(x.module || x.section) };
       }),
       skills.map((s) => ({ group: "Beceriler", id: `skill-${s.name}`, label: `@${s.name}`, meta: s.description || "", icon: BookOpen, run: () => onInsertText?.(`@${s.name} `) })).filter(matches),
     ];
-    const actions = groups.flatMap((g) => (words.length ? g : g.slice(0, IDLE[g[0]?.group] ?? g.length)));
+    const actions = groups.flatMap((g) => g.slice(0, (words.length ? BUSY : IDLE)[g[0]?.group] ?? g.length));
     return actions.slice(0, 40);
   }, [query, sessions, models, skills, theme, onNewChat, onToggleTheme, onOpenStudio, onActivateModel, onInsertText, onOpenSession, toast]);
 

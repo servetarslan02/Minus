@@ -428,9 +428,34 @@ fn validate_mcp_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Modelin sohbeti hangi dolulukta özetleyeceği: `{ "id": model, "percent": 50-98 }`.
+pub(super) async fn api_models_compaction(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let model = body["id"].as_str().unwrap_or("").to_string();
+    let percent = body["percent"].as_u64().or_else(|| body["percent"].as_str()?.trim().parse().ok()).unwrap_or(0);
+    let yaml = state.paths.qwen_yaml.clone();
+    let saved = tokio::task::spawn_blocking(move || minus_core::write_compaction_threshold(&yaml, &model, percent)).await;
+    match saved.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(()) => Json(json!({ "ok": true, "percent": percent })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compaction_threshold_is_saved_for_the_model_that_reads_it() {
+        let (state, dir) = crate::server::tests::make_test_state("ozet_esigi");
+        let post = |body: Value| api_models_compaction(State(state.clone()), Json(body));
+        assert_eq!(post(json!({ "id": "strata-deneme", "percent": "80" })).await.status(), StatusCode::OK);
+        assert_eq!(read_compaction_threshold_from_yaml(&state.paths.qwen_yaml, "strata-deneme"), 80);
+        for bad in [json!({ "id": "strata-deneme", "percent": 20 }), json!({ "id": "", "percent": 80 }), json!({ "id": "strata-deneme" })] {
+            assert_eq!(post(bad).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(read_compaction_threshold_from_yaml(&state.paths.qwen_yaml, "strata-deneme"), 80);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn validate_mcp_url_blocks_ssrf_metadata_and_allows_local_and_https() {
@@ -450,4 +475,3 @@ mod tests {
         assert!(validate_mcp_url(&file_uri).is_err());
     }
 }
-

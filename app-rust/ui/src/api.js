@@ -66,10 +66,10 @@ export async function api(url, opts = {}) {
 
   if (res.status === 401 && !_retriedAuth && typeof window !== "undefined") {
     const entered = await promptAction({
-      title: "API Anahtarı Gerekli",
-      description: "Devam etmek için API anahtarınızı (x-api-key) girin:",
-      placeholder: "x-api-key",
-      confirmText: "Kaydet ve Devam Et",
+      title: "Erişim anahtarı gerekli",
+      description: "Minus'a dışarıdan bağlanıyorsun. Ayarlar'daki Uzaktan erişim bölümünde üretilen anahtarı yaz.",
+      placeholder: "Erişim anahtarı",
+      confirmText: "Bağlan",
       inputType: "password",
     });
     if (entered && entered.trim()) {

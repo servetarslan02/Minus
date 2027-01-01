@@ -6,9 +6,11 @@ import { PanelButton, PanelMenu } from "../SidePanel.jsx";
 import EffortPicker from "./EffortPicker.jsx";
 import ModelPicker from "./ModelPicker.jsx";
 import ContextRing from "./ContextRing.jsx";
+import { traitsOf } from "../../utils/modelSettings.js";
+import { isActiveModel } from "../../utils/pickModels.js";
 import { buildPromptHistory, loadInputHistory, pushInputHistory, stepInputHistory } from "../../utils/inputHistory.js";
 
-export default function ChatComposer({ ctx, padClassName = "" }) {
+export default function ChatComposer({ ctx, padClassName = "", corner = null }) {
   const { activateModel, activeCtx, activeModel, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, compacting, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, loadModels, messages, modelLoading, modelsData, openStudio, pickWorkspaceFile, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setSlashIdx, setSlashOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slots, stopStream, streaming, toast, toggleMic, tokenMeta } = ctx;
   const queueMode = Boolean(streaming || compacting || modelLoading);
   const [storedHistory, setStoredHistory] = useState(() => loadInputHistory());
@@ -54,6 +56,8 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
   return (
     <>
         <div className={`@container pb-3.5 pt-2 shrink-0 composer-fade relative z-20 transition-[padding] duration-200 ${padClassName}`}>
+         <div className="relative">
+          {corner}
           <div className="max-w-[760px] mx-auto relative">
             {showScrollDown && (
               <button type="button" onClick={() => scrollToBottom("smooth")} title="En alta in" aria-label="En alta in" data-testid="scroll-to-bottom-btn" className="to-bottom">
@@ -279,7 +283,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  <EffortPicker value={effort} onChange={setEffort} streaming={streaming} />
+                  <EffortPicker value={effort} onChange={setEffort} streaming={streaming} qwen4={!ctx?.status?.active?.cloud_provider && traitsOf((modelsData?.models || []).find((m) => isActiveModel(m, activeModel))).qwen4} />
                   <ContextRing
                     sessionId={sessionId}
                     streaming={streaming}
@@ -340,6 +344,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
               </div>
             )}
           </div>
+         </div>
         </div>
     </>
   );

@@ -4,6 +4,7 @@ import { Dialog, ToggleGroup } from "radix-ui";
 import { Mark } from "../ui.jsx";
 import { SearchInput } from "../studio/StudioPrimitives.jsx";
 import { foldTr } from "../../utils/chatHelpers.js";
+import { copyText } from "../../utils/clipboard.js";
 import { MODULE } from "./sections.js";
 
 /** Renkli simge kutusu: başlıkta, kartta ve pencerede aynı şeyi aynı renkle gösterir. */
@@ -250,6 +251,18 @@ export function ValueInput({ value, onCommit, label, width = 84, placeholder, di
   );
 }
 
+/** Seçeneklerde olmayan değer için kutu; değer zaten seçeneklerdeyse boş durur, aynı sayı iki kez yazılmaz. */
+export function OtherValue({ value, options, onCommit, label, disabled = false }) {
+  const shown = options.some((o) => String(o.value) === String(value ?? "")) ? "" : String(value ?? "");
+  const [text, setText] = useState(shown);
+  useEffect(() => setText(shown), [shown]);
+  const commit = () => {
+    if (text.trim() && text !== shown) onCommit(text.trim());
+    setText(shown);
+  };
+  return <input value={text} aria-label={`${label}: başka değer`} disabled={disabled} placeholder="Başka" onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && commit()} style={{ width: 84 }} className="ui-input set-input font-mono" />;
+}
+
 export function Range({ value, onChange, min, max, step, digits = 2, label, disabled = false }) {
   const n = Math.min(max, Math.max(min, Number(value) || 0));
   return (
@@ -360,8 +373,8 @@ export function useCopied() {
   const [copied, setCopied] = useState("");
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const copy = (text, id = "1") => {
-    navigator.clipboard?.writeText(text || "")?.catch?.(() => {});
+  const copy = async (text, id = "1") => {
+    if (!(await copyText(text))) return;
     setCopied(id);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(""), 1400);

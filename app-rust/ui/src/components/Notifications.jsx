@@ -79,7 +79,7 @@ export function ToastStack({ toasts, onDismiss }) {
         {toasts.map((t) => {
           const { Icon, tone } = TOAST[t.kind] || TOAST.ok;
           return (
-            <motion.div key={t.id} layout initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: 16 }} transition={SPRING_SNAPPY} className="toast" data-tone={tone}>
+            <motion.div key={t.id} layout initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={SPRING_SNAPPY} className="toast" data-tone={tone}>
               <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="toast-text" title={t.msg}>{t.msg}</span>
               {onDismiss && <PanelButton icon={X} label="Kapat" iconClassName="!w-3.5 !h-3.5" onClick={() => onDismiss(t.id)} />}

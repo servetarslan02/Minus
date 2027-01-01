@@ -11,7 +11,7 @@ function Bars({ level }) {
   );
 }
 
-export default function EffortPicker({ value, onChange, streaming = false }) {
+export default function EffortPicker({ value, onChange, streaming = false, qwen4 = false }) {
   const current = effortOf(value);
   return (
     <Pop
@@ -32,7 +32,7 @@ export default function EffortPicker({ value, onChange, streaming = false }) {
             <Bars level={e.level} />
             <span className="pop-text">
               {e.label}
-              <small>{e.desc}</small>
+              <small>{qwen4 && e.id === "medium" ? "Bu modelde Yüksek ile aynı" : e.desc}</small>
             </span>
           </RadioGroup.Item>
         ))}

@@ -4,7 +4,8 @@ import { Dialog } from "radix-ui";
 import { api } from "../api.js";
 import { useStudioCore } from "../hooks/useStudioCore.js";
 import { useStudioKnowledge } from "../hooks/useStudioKnowledge.js";
-import { FIELD, modelKey } from "../utils/modelSettings.js";
+import { updateView } from "../utils/strataUpdate.js";
+import { FIELD, fieldsOf, modelKey, traitsOf } from "../utils/modelSettings.js";
 import { Button, Mark } from "./ui.jsx";
 import ModelBrandIcon from "./ModelBrandIcon.jsx";
 import { PanelButton } from "./SidePanel.jsx";
@@ -20,6 +21,7 @@ import NotesTab from "./studio/NotesTab.jsx";
 import SkillsTab, { SkillsCard } from "./studio/SkillsTab.jsx";
 import SystemTab from "./studio/SystemTab.jsx";
 import ToolsTab from "./studio/ToolsTab.jsx";
+import { SelfReviewCard, WebSearchCard, useServerSwitches } from "./settings/ServerSwitches.jsx";
 import V4AutomationTab from "./v4/V4AutomationTab.jsx";
 import V4CreativeTab from "./v4/V4CreativeTab.jsx";
 import V4ProxyTab from "./v4/V4ProxyTab.jsx";
@@ -28,7 +30,8 @@ import V4RagTab from "./v4/V4RagTab.jsx";
 const sizeText = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
 function SaveBar({ model, draft, state, busy, onSave, onDiscard }) {
-  const names = Object.keys(draft).map((k) => FIELD[k]?.label || k);
+  const join = FIELD.strata_mtp_mode.join(traitsOf(model));
+  const names = [...new Set(Object.keys(draft).map((k) => (join?.keys.includes(k) ? FIELD.strata_mtp_mode : FIELD[k])?.label || k))];
   const live = state.up && state.isLive(model);
   return (
     <div className="set-save" role="region" aria-label="Kaydedilmemiş model ayarları">
@@ -113,7 +116,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     if (!open) setSheet("");
   }, [open, initialTab]);
 
-  const load = useEffectEvent((data, announce = false) => {
+  const loadNow = (data, announce = false) => {
     if (data === "models") loadModels(announce);
     else if (data === "config") core.loadConfig(announce);
     else if (data === "tools") core.loadTools(announce);
@@ -124,7 +127,10 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
       kn.loadNotes(announce);
       kn.loadTodos();
     }
-  });
+  };
+  const load = useEffectEvent(loadNow);
+
+  const switches = useServerSwitches({ open, toast });
   const loadServices = async () => {
     const [audio, remote] = await Promise.all(["/api/audio/status", "/api/remote/config"].map((u) => api(u).catch(() => null)));
     setServices({ look: Boolean(audio?.whisper_running || audio?.tts_running), links: Boolean((remote?.config || remote)?.bind_lan) });
@@ -159,7 +165,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     return () => clearTimeout(t);
   }, [filterKey]);
 
-  const found = useMemo(() => findSettings(query), [query]);
+  const found = useMemo(() => findSettings(query, 24, selectedModel ? new Set(fieldsOf(selectedModel).map((f) => f.key)) : undefined), [query, selectedModel]);
   const openResult = (x) => {
     if (!x) return;
     setSection(x.section);
@@ -219,10 +225,27 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     look: `${theme === "light" ? "Açık" : "Koyu"} tema${services.look ? ", ses açık" : ""}`,
     links: services.links ? "Yerel ağa açık" : SECTION.links.hint,
   };
+  const update = updateView(strataUpdate || {}, { modelUp: engine.up });
+  const updateShown = Boolean(strataUpdate) && (strataUpdate.wanted || strataUpdate.active || strataUpdate.waiting);
   const dirtyTag = <span className="set-tag" data-tone="warn">Kaydedilmedi</span>;
   const hasDraft = Object.keys(modelDraft).length > 0;
   const shared = { isBusy, toast };
   const saveBar = hasDraft && selectedModel && <SaveBar key={modelKey(selectedModel)} model={selectedModel} draft={modelDraft} state={engine} busy={isBusy("saveModel")} onSave={core.saveModelConfig} onDiscard={core.discardModelEdits} />;
+  // Kaydedilen ayar çalışan modele ancak yeniden başlayınca geçer.
+  const waiting = core.restartFor && (modelsData?.models || []).find((m) => modelKey(m) === core.restartFor);
+  const restartBar = !saveBar && waiting && engine.isLive(waiting) && (
+    <div className="set-save" role="region" aria-label="Yeniden başlatma bekliyor">
+      <Mark state="wait" />
+      <div className="set-save-text">
+        <span>Kaydedildi, model yeniden başlayınca geçerli</span>
+        <small>Başlatmak süren yanıtı keser.</small>
+      </div>
+      <div className="set-actions">
+        <Button variant="ghost" onClick={() => core.setRestartFor("")}>Sonra</Button>
+        <Button variant="primary" disabled={isBusy("engine")} onClick={() => core.engineAction("restart", waiting)}>{isBusy("engine") ? "Yeniden başlıyor" : "Şimdi yeniden başlat"}</Button>
+      </div>
+    </div>
+  );
   const data = SECTION[section].data;
   const loading = data.some((d) => isBusy(d));
 
@@ -250,6 +273,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
         left={
           <>
             <RulesCard kurallar={core.kurallar} savedConfig={savedConfig} />
+            <SelfReviewCard switches={switches} />
             <V4CreativeTab part="characters" toast={toast} />
           </>
         }
@@ -278,6 +302,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
           <>
             <ToolsTab page="mcp" isBusy={isBusy} {...core} onReload={core.loadTools} toast={toast} />
             <ModuleLink id="tools" sub={core.toolsData?.tools?.length ? `${core.toolsData.tools.length} araç, burada deneyebilirsin` : "MCP sunucularından gelen araçlar"} />
+            <WebSearchCard switches={switches} />
           </>
         }
         right={<V4ProxyTab toast={toast} onStatusChange={loadServices} />}
@@ -324,7 +349,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
       title: selectedModel ? modelTitle(selectedModel) : "Model ayarları",
       icon: <span className="set-run-icon" data-small><ModelBrandIcon name={selectedModel ? modelTitle(selectedModel) : ""} size={26} /></span>,
       sub: selectedModel && <><Mark state={engine.isLive(selectedModel) ? (engine.up ? "on" : "wait") : "off"} /> {engine.isLive(selectedModel) ? engine.doing : "Kapalı"}</>,
-      footer: saveBar,
+      footer: saveBar || restartBar,
       body: <ModelSettings {...shared} {...core} status={status} onRefreshStatus={onRefreshStatus} onReloadModels={loadModels} openAdd={openAdd} />,
     }),
     engine: () => ({
@@ -444,6 +469,12 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                   </button>
                 ))}
               </div>
+              {updateShown && (
+                <button type="button" className="set-nav-upd" data-state={update.id} onClick={() => { setSection("models"); setQuery(""); setSheet("engine"); openModule("engine-version"); }}>
+                  <Mark state={update.mark} busy={update.id === "running"} />
+                  <span>{update.title}</span>
+                </button>
+              )}
             </nav>
 
             <main className="set-main">
@@ -457,13 +488,13 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                     label="Sayfayı yenile"
                     iconClassName={`!w-3.5 !h-3.5 ${loading ? "animate-spin" : ""}`}
                     onClick={() => {
-                      data.forEach((d, i) => load(d, i === 0));
+                      data.forEach((d, i) => loadNow(d, i === 0));
                       onRefreshStatus?.();
                     }}
                   />
                 </div>
               )}
-              {section === "models" && !query && !shownSheet && saveBar}
+              {section === "models" && !query && !shownSheet && (saveBar || restartBar)}
             </main>
 
             {shownSheet && (

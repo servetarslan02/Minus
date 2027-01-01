@@ -1,7 +1,6 @@
 import React from "react";
-import { ArrowRight, Check, ChevronRight, ExternalLink, X } from "lucide-react";
+import { ArrowRight, Check, ChevronRight, ExternalLink } from "lucide-react";
 import { Button, Mark } from "./ui.jsx";
-import { PanelButton } from "./SidePanel.jsx";
 import { formatBytes, formatEta, itemState, updateView } from "../utils/strataUpdate.js";
 
 function Item({ item, job }) {
@@ -42,6 +41,7 @@ export function StrataUpdateBody({ strata, modelUp = false, cloud = false, onSta
   const items = info?.items || [];
   return (
     <div className="upd" data-state={view.id}>
+      <div className="upd-scroll">
       <p className="upd-say" role={view.id === "failed" ? "alert" : "status"}>{view.text}</p>
       {view.id === "running" && (
         <div className="upd-run">
@@ -63,6 +63,7 @@ export function StrataUpdateBody({ strata, modelUp = false, cloud = false, onSta
         </details>
       )}
       {view.id === "offer" && <Notes info={info} />}
+      </div>
       {(view.action || view.canStop || view.modelDown) && (
         <div className="upd-actions">
           {view.canLater && <Button variant="ghost" onClick={strata.dismiss}>Sonra</Button>}
@@ -72,20 +73,5 @@ export function StrataUpdateBody({ strata, modelUp = false, cloud = false, onSta
         </div>
       )}
     </div>
-  );
-}
-
-/** Köşedeki kart. Kapatınca iş durmaz; aynı durum Ayarlar'da, Strata'nın penceresinde görünür. */
-export default function StrataUpdatePanel({ strata, modelUp, cloud, onStartModel }) {
-  const view = updateView(strata, { modelUp, cloud });
-  return (
-    <section aria-label="Strata güncellemesi">
-      <header className="upd-head">
-        <Mark state={view.mark} busy={view.id === "running"} />
-        <h2>{view.title}</h2>
-        <PanelButton icon={X} label={view.id === "running" ? "Gizle, güncelleme sürer" : "Kapat"} onClick={strata.dismiss} />
-      </header>
-      <StrataUpdateBody strata={strata} modelUp={modelUp} cloud={cloud} onStartModel={onStartModel} />
-    </section>
   );
 }

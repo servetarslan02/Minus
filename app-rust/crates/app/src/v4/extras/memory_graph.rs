@@ -30,11 +30,16 @@ pub fn memory_learning_enabled(data_dir: &std::path::Path) -> bool {
 
 pub async fn api_memory_auto_extract_config_get(State(state): State<Arc<AppState>>) -> Json<Value> {
     let data_dir = state.paths.data_dir.clone();
-    let enabled = tokio::task::spawn_blocking(move || memory_learning_enabled(&data_dir))
-        .await
-        .unwrap_or(false);
+    // Öğrenme Gemini ya da Cloudflare ile çalışır; anahtar yoksa ekran bunu açıkken de söyler.
+    let (enabled, has_key) = tokio::task::spawn_blocking(move || {
+        let config = minus_rag::load_embed_config(&data_dir);
+        let has_key = !minus_rag::discover_gemini_keys(&config).is_empty() || !minus_rag::discover_cloudflare_accounts(&config).is_empty();
+        (memory_learning_enabled(&data_dir), has_key)
+    })
+    .await
+    .unwrap_or((false, false));
     let last = crate::memory::last_run();
-    Json(json!({ "ok": true, "enabled": enabled, "last": last }))
+    Json(json!({ "ok": true, "enabled": enabled, "has_key": has_key, "last": last }))
 }
 
 pub async fn api_memory_auto_extract_config_post(
