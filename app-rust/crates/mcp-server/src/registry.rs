@@ -145,9 +145,119 @@ impl McpRegistryStore {
     }
 }
 
+/// Araç kategorileri ve onları ele veren sözcükler; eşit puanda önce yazılan kazanır. Türkçe adlar aramada da eşleşir.
+const CATEGORIES: [(&str, &[&str]); 6] = [
+    ("veritabani", &["sql", "sqlite", "postgres", "mysql", "mongo", "redis", "database", "table", "schema", "veritabani", "tablo", "row", "rows"]),
+    ("bulut", &["aws", "azure", "gcp", "cloud", "cloudflare", "s3", "bucket", "kubernetes", "deploy", "deployment", "lambda", "worker", "bulut"]),
+    ("kod", &["code", "git", "github", "gitlab", "commit", "branch", "repo", "repository", "pull", "issue", "symbol", "library", "docs", "documentation", "component", "components", "lint", "build", "test", "tests", "script", "kod"]),
+    ("dosya", &["file", "files", "directory", "folder", "path", "filesystem", "document", "pdf", "dosya", "klasor"]),
+    ("web", &["web", "http", "url", "page", "browser", "html", "search", "crawl", "scrape", "navigate", "site", "screenshot", "network", "tarayici"]),
+    ("otomasyon", &["schedule", "workflow", "automation", "trigger", "task", "tasks", "calendar", "email", "mail", "message", "send", "notify", "click", "type", "press", "otomasyon"]),
+];
+
+/// Aracın işine göre kategorisi: adındaki sözcük üç, sunucu adındaki iki, açıklamasındaki bir puandır. Hiçbiri tutmazsa `diger`.
+pub fn tool_category(server: &str, name: &str, description: &str) -> &'static str {
+    let words = |text: &str| -> std::collections::HashSet<String> {
+        let mut spaced = String::with_capacity(text.len() + 8);
+        let mut lower_before = false;
+        for c in text.chars() {
+            if c.is_uppercase() && lower_before {
+                spaced.push(' ');
+            }
+            lower_before = c.is_lowercase();
+            spaced.push(c);
+        }
+        minus_memory::normalize_tr_lower(&spaced).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let parts = [(words(name), 3), (words(server), 2), (words(description), 1)];
+    let mut best = ("diger", 0);
+    for (category, signs) in CATEGORIES {
+        let score: i32 = parts.iter().map(|(words, weight)| weight * signs.iter().filter(|s| words.contains(**s)).count() as i32).sum();
+        if score > best.1 {
+            best = (category, score);
+        }
+    }
+    best.0
+}
+
+/// Sunucunun `tools/list` yanıtını araç dizinine yazar; kaldırılan araçları siler. Dizin yoksa oluşturulur. Yazılan araç sayısını döndürür.
+pub fn index_tools(db: &Path, server: &str, tools: &[Value]) -> Result<usize, String> {
+    let text = |tool: &Value, key: &str| tool[key].as_str().unwrap_or("").trim().to_string();
+    let named: Vec<&Value> = tools.iter().filter(|t| !text(t, "name").is_empty()).collect();
+    if named.is_empty() {
+        return Ok(0);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    with_db_write(db, |conn| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS araclar(ns TEXT, ad TEXT, baslik TEXT, aciklama TEXT, semajson TEXT, kategori TEXT, guncelleme REAL, PRIMARY KEY(ns, ad));",
+        )?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM araclar WHERE ns = ?1 COLLATE NOCASE", [server])?;
+        for tool in &named {
+            let (name, description) = (text(tool, "name"), text(tool, "description"));
+            let schema = tool.get("inputSchema").cloned().unwrap_or_else(|| json!({})).to_string();
+            tx.execute(
+                "INSERT OR REPLACE INTO araclar (ns, ad, baslik, aciklama, semajson, kategori, guncelleme) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+                params![server, name, description, schema, tool_category(server, &name, &description), now],
+            )?;
+        }
+        tx.commit()
+    })?;
+    Ok(named.len())
+}
+
+/// Silinen sunucunun araçları aramada kalmaz.
+pub fn unindex_tools(db: &Path, server: &str) -> Result<(), String> {
+    if !db.exists() {
+        return Ok(());
+    }
+    with_db_write(db, |conn| {
+        if minus_memory::table_exists(conn, "araclar") {
+            conn.execute("DELETE FROM araclar WHERE ns = ?1 COLLATE NOCASE", [server])?;
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_auto_index() {
+        for (server, name, description, category) in [
+            ("filesystem", "read_text_file", "Read a file from disk", "dosya"),
+            ("github", "create_pull_request", "Open a pull request in a repository", "kod"),
+            ("postgres", "query", "Run a read-only SQL query", "veritabani"),
+            ("playwright", "browser_navigate", "Navigate to a URL", "web"),
+            ("cloudflare", "deploy_worker", "Deploy a Worker", "bulut"),
+            ("n8n", "triggerWorkflow", "Start an automation", "otomasyon"),
+            ("x", "ping", "", "diger"),
+        ] {
+            assert_eq!(tool_category(server, name, description), category, "{server}.{name}");
+        }
+        let dir = std::env::temp_dir().join(format!("minus_arac_dizini_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("veri").join("arac-index.db");
+        let listed = json!([
+            { "name": "read_text_file", "description": "Read a file", "inputSchema": { "required": ["path"] } },
+            { "name": "query", "description": "Run SQL" },
+            { "name": "" }
+        ]);
+        assert_eq!(index_tools(&db, "karma", listed.as_array().unwrap()), Ok(2), "dizin yokken oluşturulur");
+        let rows = || -> Vec<(String, String)> {
+            let conn = Connection::open(&db).unwrap();
+            let mut all = conn.prepare("SELECT ad, kategori FROM araclar WHERE ns = 'karma' ORDER BY ad").unwrap();
+            all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect()
+        };
+        assert_eq!(rows(), [("query".into(), "veritabani".into()), ("read_text_file".into(), "dosya".into())]);
+        index_tools(&db, "karma", &listed.as_array().unwrap()[1..2]).unwrap();
+        assert_eq!(rows().len(), 1, "sunucudan kaldırılan araç dizinden de kalkar");
+        unindex_tools(&db, "KARMA").unwrap();
+        assert!(rows().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::{
         expand_env_placeholders, handle_mcp_jsonrpc_full,
         requires_user_approval,

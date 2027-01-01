@@ -51,6 +51,8 @@ pub struct StreamJobInner {
     pub events: Vec<Bytes>,
     pub done: bool,
     pub cancelled: bool,
+    /// Yanıtı bu bilgisayardaki motor yazıyor; motor güncellenirken bulut sohbetleri durdurulmaz.
+    pub local: bool,
     pub start_ts: i64,
     pub user_text: String,
 }

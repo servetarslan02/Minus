@@ -415,6 +415,19 @@ details[open] > summary .accordion-chevron {
   border-radius: 10px;
   font-size: 13px;
 }
+.ui-split {
+  display: inline-flex;
+}
+.ui-split .ui-btn:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.ui-split .ui-btn:last-child {
+  margin-left: 1px;
+  padding: 0 7px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
 .ui-btn:active:not(:disabled) {
   transform: scale(0.97);
 }

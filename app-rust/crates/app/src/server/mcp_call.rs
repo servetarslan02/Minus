@@ -113,14 +113,53 @@ pub(super) async fn fetch_tools(state: &AppState, ns: &str) -> Result<Vec<Value>
     Ok(tools)
 }
 
+/// Açık olup dizinde hiç aracı olmayan sunucular, araç aranırken bir kez keşfedilir. Geç açılan sunucu aramayı bekletmez, arkada tamamlanır.
+pub(super) async fn discover_missing(state: &Arc<AppState>) {
+    const WAIT: Duration = Duration::from_secs(12);
+    static TRIED: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    let known = tool_catalog::indexed_counts(&state.paths.arac_index_db);
+    let mut servers = enabled_servers(state);
+    servers.retain(|name| {
+        let key = listed_key(state, name);
+        !known.contains_key(&key.1) && TRIED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key)
+    });
+    let found = servers.into_iter().map(|name| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = fetch_tools(&state, &name).await {
+                eprintln!("[minus-mcp] {name} araçları keşfedilemedi: {e}");
+            }
+        })
+    });
+    let _ = tokio::time::timeout(WAIT, futures_util::future::join_all(found)).await;
+}
+
+pub(super) fn enabled_servers(state: &AppState) -> Vec<String> {
+    load_mcps(state).iter().filter(|m| mcp_is_enabled(m)).filter_map(|m| m["name"].as_str().map(String::from)).collect()
+}
+
+/// Araçları dizine yazar: `name` verilirse o sunucunun, verilmezse açık olanların hepsinin.
+pub(super) async fn api_mcps_index(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
+    let servers = match body["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => vec![name.to_string()],
+        None => enabled_servers(&state),
+    };
+    let found = futures_util::future::join_all(servers.iter().map(|name| fetch_tools(&state, name))).await;
+    let results: Vec<Value> = servers
+        .iter()
+        .zip(found)
+        .map(|(name, found)| match found {
+            Ok(tools) => json!({ "name": name, "ok": true, "count": tools.len() }),
+            Err(error) => json!({ "name": name, "ok": false, "error": error }),
+        })
+        .collect();
+    Json(json!({ "ok": true, "results": results }))
+}
+
 /// `list_mcp`: sunucu verilmezse etkin sunucu adları, verilirse araç imzaları.
 pub(super) async fn list(state: &AppState, server: &str) -> Result<String, String> {
     if server.is_empty() {
-        let mut names: Vec<String> = load_mcps(state)
-            .iter()
-            .filter(|m| mcp_is_enabled(m))
-            .filter_map(|m| m.get("name").and_then(|v| v.as_str()).map(String::from))
-            .collect();
+        let mut names = enabled_servers(state);
         names.push("unity".to_string());
         let broken = mcps_json_error(state).map(|e| format!("\nUyarı: {e}")).unwrap_or_default();
         return Ok(format!("MCP sunucuları: {}\nAraçları görmek için server ver.{broken}", names.join(", ")));

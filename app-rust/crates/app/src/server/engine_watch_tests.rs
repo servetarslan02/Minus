@@ -167,3 +167,28 @@ async fn a_message_after_an_idle_crash_reopens_the_engine_and_is_answered() {
     server.abort();
     web.abort();
 }
+
+#[tokio::test]
+async fn updating_now_stops_the_local_answer_and_leaves_cloud_chats_alone() {
+    let (state, dir) = super::tests::make_test_state("hemen_guncelle");
+    let job = |local| {
+        Arc::new(StreamJob {
+            inner: std::sync::Mutex::new(StreamJobInner { events: vec![], done: false, cancelled: false, local, start_ts: 0, user_text: String::new() }),
+            notify: tokio::sync::Notify::new(),
+        })
+    };
+    let (own, cloud) = (job(true), job(false));
+    state.active_streams.lock().unwrap().extend([("yerel".to_string(), own.clone()), ("bulut".to_string(), cloud.clone())]);
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    let (held, answer) = (turn.clone().lock_owned().await, own.clone());
+    tokio::spawn(async move {
+        while !answer.inner.lock().unwrap().cancelled {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(held);
+    });
+    models_cfg::stop_local_turns(&state, &turn).await;
+    assert!(turn.try_lock().is_ok(), "yanıt durunca güncelleme başlayabilir");
+    assert!(!cloud.inner.lock().unwrap().cancelled);
+    let _ = std::fs::remove_dir_all(&dir);
+}

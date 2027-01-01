@@ -372,6 +372,9 @@ pub(super) async fn run_round_tools(
                                         let ms = t0.elapsed().as_millis() as u64;
                                         page.map_or_else(|e| ToolExecResult::error_only(e, ms), |text| ToolExecResult::success(text, ms))
                                     } else {
+                                if nm_p == "find_tool" {
+                                    mcp_call::discover_missing(&st_p).await;
+                                }
                                 let st_exec = st_p.clone();
                                 let sid_exec = sid_p.clone();
                                 let nm_exec = nm_p.clone();
@@ -590,6 +593,9 @@ pub(super) async fn run_round_tools(
                                 }
                             }
                             let sid_exec = session_id.to_string();
+                            if nm == "find_tool" {
+                                mcp_call::discover_missing(&state_bg).await;
+                            }
                             tokio::task::spawn_blocking(move || {
                                 let watch = file_changes::Watch::start(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);
                                 let mut res = execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);

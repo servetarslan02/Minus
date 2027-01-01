@@ -40,6 +40,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/cloud/providers/test", post(api_cloud_providers_test))
                 .route("/api/cloud/providers/{id}", delete(api_cloud_providers_delete))
                 .route("/api/mcps", get(api_mcps_list).post(api_mcps_add))
+                .route("/api/mcps/index", post(mcp_call::api_mcps_index))
                 .route("/api/mcps/pool", get(api_mcps_pool_get))
                 .route("/api/mcps/pool/reset", post(api_mcps_pool_reset))
                 .route("/api/mcps/{name}", delete(api_mcps_delete))

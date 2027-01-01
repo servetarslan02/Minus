@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn a_failed_or_stopped_turn_is_not_a_success() {
         let turn = |events: &[&str], cancelled| StreamJob {
-            inner: Mutex::new(StreamJobInner { events: events.iter().map(|e| Bytes::from(e.to_string())).collect(), done: true, cancelled, start_ts: 0, user_text: String::new() }),
+            inner: Mutex::new(StreamJobInner { events: events.iter().map(|e| Bytes::from(e.to_string())).collect(), done: true, cancelled, local: false, start_ts: 0, user_text: String::new() }),
             notify: Notify::new(),
         };
         assert_eq!(turn_error(&turn(&["data: {\"type\":\"text\"}\n\n", ": keepalive\n\n"], false)), None);

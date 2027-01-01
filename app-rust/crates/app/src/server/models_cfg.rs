@@ -1262,15 +1262,32 @@ pub(super) async fn api_strata_update_progress() -> Json<Value> {
     Json(strata_update::progress())
 }
 
-/// `update` ve `cancel` işlemleri. İş arka planda yürür; gidişatı `/api/strata/update/progress` bildirir.
+/// Yerel modelin süren ve sırada bekleyen yanıtlarını durdurur, yazılan kısım kaydedilene dek bekler. Bulut sohbetleri sürer.
+pub(super) async fn stop_local_turns(state: &AppState, turn: &tokio::sync::Mutex<()>) {
+    const SAVE_WAIT: Duration = Duration::from_secs(10);
+    for job in state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        let mut inner = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.local && !inner.done {
+            inner.cancelled = true;
+            drop(inner);
+            job.notify.notify_waiters();
+        }
+    }
+    let _ = tokio::time::timeout(SAVE_WAIT, turn.lock()).await;
+}
+
+/// `update` (`now`: süren yanıtı bekletmeden durdurur) ve `cancel` işlemleri. İş arka planda yürür; gidişatı `/api/strata/update/progress` bildirir.
 pub(super) async fn api_strata_update(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
     match body["action"].as_str() {
         Some("update") => {}
         Some("cancel") => return Json(json!({ "ok": strata_update::cancel() })),
         _ => return Json(json!({ "ok": false, "error": "Bilinmeyen Strata işlemi." })),
     }
-    // Güncelleme modeli kapatır; süren yanıtı yarıda kesmesin.
+    // Güncelleme modeli kapatır; süren yanıt ancak "Hemen güncelle" denince kesilir.
     let turn = chat::local_backend_turn_lock(&format!("http://127.0.0.1:{}", state.paths.strata_port));
+    if body["now"] == true {
+        stop_local_turns(&state, &turn).await;
+    }
     if turn.try_lock().is_err() {
         return Json(json!({ "ok": false, "error": "Model şu anda yanıt yazıyor; yanıt bitince yeniden dene." }));
     }

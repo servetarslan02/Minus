@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Plug, Plus, RotateCw, Trash2 } from "lucide-react";
+import { ListTree, Plug, Plus, RotateCw, Trash2 } from "lucide-react";
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
 import { PillGroup, ToggleSwitch } from "./SettingControls.jsx";
@@ -136,10 +136,37 @@ export default function McpPage({ place, mcps, selectedMcps, setSelectedMcps, mc
       if (mountedRef.current) setResetting("");
     }
   };
+  const [indexing, setIndexing] = useState(false);
+  /** Açık sunuculara bağlanıp araçlarını `find_tool` dizinine yazar. */
+  const indexTools = useCallback(async (name = "") => {
+    setIndexing(true);
+    try {
+      const { results = [] } = await api("/api/mcps/index", { method: "POST", timeoutMs: 120000, body: JSON.stringify(name ? { name } : {}) });
+      const bad = results.filter((r) => !r.ok);
+      if (bad.length) toast?.(bad.map((r) => `${r.name}: ${r.error}`).join("\n"), "err");
+      else if (results.length) toast?.(`${results.reduce((n, r) => n + r.count, 0)} araç bulundu, asistan artık arayıp kullanabilir.`);
+      if (mountedRef.current) await Promise.all([onReload(), refreshPool()]);
+    } catch (e) {
+      toast?.(e.message, "err");
+    } finally {
+      if (mountedRef.current) setIndexing(false);
+    }
+  }, [toast, onReload, refreshPool]);
+  // Yeni eklenen ya da açılan sunucunun araçları kendiliğinden keşfedilir.
+  const fresh = mcps.find((m) => isOn(m) && m.tool_count === 0)?.name || "";
+  const tried = useRef(new Set());
+  useEffect(() => {
+    if (!fresh || indexing || tried.current.has(fresh)) return;
+    tried.current.add(fresh);
+    indexTools(fresh);
+  }, [fresh, indexing, indexTools]);
   const count = selectedMcps.length;
   return (
     <>
-      <PageActions>{!adding && <Button size="md" variant="primary" onClick={() => setAdding("command")}><Plus className="w-4 h-4" /> Sunucu ekle</Button>}</PageActions>
+      <PageActions>
+        {mcps.some(isOn) && <Button size="md" variant="ghost" disabled={indexing} onClick={() => indexTools()}><ListTree className="w-4 h-4" /> {indexing ? "İndeksleniyor…" : "Araçları indeksle"}</Button>}
+        {!adding && <Button size="md" variant="primary" onClick={() => setAdding("command")}><Plus className="w-4 h-4" /> Sunucu ekle</Button>}
+      </PageActions>
       {adding && <AddServer first={adding} form={mcpForm} setForm={setMcpForm} saveMcp={saveMcp} isBusy={isBusy} toast={toast} onAdded={onReload} onClose={() => setAdding("")} />}
       <BulkBar count={count} total={mcps.length} busy={isBusy("bulkMcp")} onSelectAll={() => setSelectedMcps(mcps.map((m) => m.name))} onClear={() => setSelectedMcps([])} onDelete={bulkDeleteMcps} />
       {!mcps.length && !adding && <EmptyState icon={Plug} title="Henüz MCP sunucusu yok" desc="GitHub, takvim ya da veritabanı gibi hizmetleri asistana araç olarak bağlar." />}
@@ -152,7 +179,7 @@ export default function McpPage({ place, mcps, selectedMcps, setSelectedMcps, mc
             <Row
               key={m.name}
               lead={<Checkbox checked={selectedMcps.includes(m.name)} label={`${m.name}: seç`} onChange={(v) => setSelectedMcps((prev) => (v ? [...prev, m.name] : prev.filter((x) => x !== m.name)))} />}
-              title={m.name}
+              title={<>{m.name}{m.tool_count > 0 && <span className="ml-2 text-[12.5px] font-normal text-[var(--text-muted)] tabular-nums">{m.tool_count} araç</span>}</>}
               meta={<span className="font-mono break-all">{commandOf(m) || "Komut yazılmamış"}</span>}
               right={
                 <>

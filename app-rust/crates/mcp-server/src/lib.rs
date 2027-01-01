@@ -185,4 +185,4 @@ fn expand(input: &str, mut value: impl FnMut(&str, &str, Option<&str>) -> String
 
 /// `mcp_servers.db` — dış MCP sunucu profilleri ve izin politikaları deposu.
 pub mod registry;
-pub use registry::{McpRegistryStore, McpServerDef};
+pub use registry::{index_tools, tool_category, unindex_tools, McpRegistryStore, McpServerDef};

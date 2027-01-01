@@ -102,35 +102,19 @@ pub(super) fn format_mcp_tool_list(server: &str, tools: &[Value]) -> String {
     out
 }
 
-/// Sunucunun canlı araç listesini arama indeksine yazar; kaldırılan araçları siler.
+/// Sunucunun canlı araç listesini arama dizinine yazar.
 pub(super) fn index_mcp_tools(db: &Path, server: &str, tools: &[Value]) {
-    if tools.is_empty() || !db.exists() {
-        return;
-    }
-    let res = with_db_write(db, |c| {
-        let tx = c.transaction()?;
-        tx.execute("DELETE FROM araclar WHERE ns = ?1", params![server])?;
-        for t in tools {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if name.is_empty() {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO araclar (ns, ad, baslik, aciklama, semajson, kategori, guncelleme) VALUES (?1, ?2, ?2, ?3, ?4, 'mcp', ?5)",
-                params![
-                    server,
-                    name,
-                    t.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                    t.get("inputSchema").cloned().unwrap_or_else(|| json!({})).to_string(),
-                    now_ms() as f64 / 1000.0
-                ],
-            )?;
-        }
-        tx.commit()
-    });
-    if let Err(e) = res {
+    if let Err(e) = minus_mcp_server::index_tools(db, server, tools) {
         eprintln!("[tool_catalog] {server} indekslenemedi: {e}");
     }
+}
+
+/// Sunucuların dizindeki araç sayısı; anahtar küçük harfli sunucu adıdır.
+pub(super) fn indexed_counts(db: &Path) -> HashMap<String, usize> {
+    indexed_tools(db).into_iter().fold(HashMap::new(), |mut counts, t| {
+        *counts.entry(t.server.to_lowercase()).or_default() += 1;
+        counts
+    })
 }
 
 struct IndexedTool {
@@ -138,11 +122,12 @@ struct IndexedTool {
     name: String,
     desc: String,
     schema: Value,
+    category: String,
 }
 
 fn indexed_tools(db: &Path) -> Vec<IndexedTool> {
     let Ok(conn) = open_sqlite_ro(db) else { return Vec::new() };
-    let Ok(mut st) = conn.prepare("SELECT ns, ad, aciklama, semajson FROM araclar") else { return Vec::new() };
+    let Ok(mut st) = conn.prepare("SELECT ns, ad, aciklama, semajson, kategori FROM araclar") else { return Vec::new() };
     let rows = st.query_map([], |r| {
         Ok(IndexedTool {
             server: r.get(0)?,
@@ -152,6 +137,7 @@ fn indexed_tools(db: &Path) -> Vec<IndexedTool> {
                 .get::<_, Option<String>>(3)?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null),
+            category: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         })
     });
     rows.map(|it| it.flatten().collect()).unwrap_or_default()
@@ -296,7 +282,7 @@ pub(super) fn find_tool(db: &Path, synonym_root: &Path, mcps: &[Value], query: &
     let all = indexed_tools(db);
     for t in all.iter().filter(|t| t.server == "unity" || enabled.iter().any(|e| e.eq_ignore_ascii_case(&t.server))) {
         let line = format!("- {} — {}", mcp_call_line(&t.server, &t.name, &t.schema), first_sentence(&t.desc, 140));
-        candidates.push(Candidate::new(&t.server, &t.name, &t.desc, line));
+        candidates.push(Candidate::new(&t.server, &t.name, &format!("{} {}", t.desc, t.category), line));
     }
     let synonyms: Vec<String> = minus_tools::expand_query_terms(synonym_root, query).into_iter().skip(1).collect();
     let hits = rank(&candidates, query, &synonyms);

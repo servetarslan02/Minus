@@ -282,6 +282,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             events: Vec::new(),
             done: false,
             cancelled: false,
+            local: false,
             start_ts: now_ms(),
             user_text: content.clone(),
         }),
@@ -544,6 +545,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let mut _local_turn_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
         let mut cancelled_while_queued = false;
         if cloud_provider.is_none() {
+            job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).local = true;
             let turn_lock = local_backend_turn_lock(&backend_base);
             match turn_lock.clone().try_lock_owned() {
                 Ok(guard) => {

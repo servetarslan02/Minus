@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(episodes(), ["s2"], "silinen sohbetin özeti hafızada kalmamalı");
 
         let job = Arc::new(StreamJob {
-            inner: Mutex::new(StreamJobInner { events: Vec::new(), done: false, cancelled: false, start_ts: now_ms(), user_text: String::new() }),
+            inner: Mutex::new(StreamJobInner { events: Vec::new(), done: false, cancelled: false, local: false, start_ts: now_ms(), user_text: String::new() }),
             notify: Notify::new(),
         });
         state.active_streams.lock().unwrap().insert("s2".into(), job);

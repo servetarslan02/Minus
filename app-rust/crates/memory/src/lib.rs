@@ -33,7 +33,7 @@ pub(crate) fn next_seq() -> u64 {
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn table_exists(conn: &Connection, table: &str) -> bool {
+pub fn table_exists(conn: &Connection, table: &str) -> bool {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
         params![table],

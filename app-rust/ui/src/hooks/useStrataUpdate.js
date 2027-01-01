@@ -64,11 +64,11 @@ export function useStrataUpdate({ toast, onChanged, streaming = false, cardVisib
     write(MINI_KEY, value ? "1" : "");
   }, []);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (now = false) => {
     write(SEEN_KEY, "");
     setLost(false);
     try {
-      const res = await api("/api/strata/update", { method: "POST", body: JSON.stringify({ action: "update" }) });
+      const res = await api("/api/strata/update", { method: "POST", body: JSON.stringify({ action: "update", now }) });
       // Reddedilse bile süren bir iş varsa onun gidişatı gösterilir.
       if (res?.ok || res?.progress?.active) setJob(res.progress);
       else throw new Error(res?.error || "");
@@ -86,6 +86,12 @@ export function useStrataUpdate({ toast, onChanged, streaming = false, cardVisib
     setJob(null);
     setWaiting(true);
   }, [streaming, start]);
+  /** Yanıtı beklemez: süren yanıt durdurulur, yazılan kısmı kalır. */
+  const updateNow = useCallback(() => {
+    setHidden(false);
+    setWaiting(false);
+    return start(true);
+  }, [start]);
   useEffect(() => {
     if (!waiting || streaming) return;
     setWaiting(false);
@@ -182,6 +188,7 @@ export function useStrataUpdate({ toast, onChanged, streaming = false, cardVisib
       if (Date.now() - checkedAt.current > STALE_MS) check();
     }, [check]),
     update,
+    updateNow,
     show: useCallback(() => {
       setHidden(false);
       setMini(false);

@@ -147,6 +147,16 @@ pub fn update_sustained_over_ms(
     }
 }
 
+/// Motorun SSD'den gerçekten aktardığı bayt. Süreç sayacı tek başına yanıltır: bellek eşlemeyle okunan modeli hiç saymaz,
+/// diske inmeden önbellekten gelen okumayı ise sayar. Bu yüzden diskin kendi sayacı tavandır; motor sayfa hatasıyla
+/// okuyorsa disk trafiği ona yazılır. Diskin sayacı okunamıyorsa süreç sayacı kullanılır.
+pub fn engine_disk_bytes(counted: u64, paged: u64, disk: Option<u64>) -> u64 {
+    match disk {
+        Some(disk) => counted.saturating_add(paged).min(disk),
+        None => counted,
+    }
+}
+
 /// Token-bucket frenleme süresi hesabı (birim test edilebilir saf fonksiyon).
 pub fn compute_throttle_step(
     debt_bytes: f64,
@@ -309,8 +319,10 @@ fn round2(v: f64) -> f64 {
 
 fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut prev_counters: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut prev_paged: HashMap<u32, u64> = HashMap::new();
     let mut deprioritized_pids: HashSet<u32> = HashSet::new();
-    let mut rate_window: VecDeque<(Instant, u64, u64)> = VecDeque::new();
+    let mut rate_window: VecDeque<(Instant, u64, u64, u64)> = VecDeque::new();
+    let mut prev_disk: Option<u64> = None;
     let mut debt_bytes: f64 = 0.0;
     let mut sustained_over_ms: u64 = 0;
     let mut last_tick = Instant::now();
@@ -371,6 +383,8 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
 
         if root_pids.is_empty() {
             prev_counters.clear();
+            prev_paged.clear();
+            prev_disk = None;
             deprioritized_pids.clear();
             rate_window.clear();
             debt_bytes = 0.0;
@@ -412,6 +426,7 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         let (all_pids, child_pids) = (tree_all.clone(), tree_children.clone());
         let live_set: HashSet<u32> = all_pids.iter().copied().collect();
         prev_counters.retain(|pid, _| live_set.contains(pid));
+        prev_paged.retain(|pid, _| live_set.contains(pid));
         deprioritized_pids.retain(|pid| live_set.contains(pid));
 
         // Öncelik yönetimi (koruma + low_priority açıkken düşür, kapatılınca normale döndür)
@@ -434,7 +449,13 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
 
         let mut delta_read: u64 = 0;
         let mut delta_write: u64 = 0;
+        let mut delta_paged: u64 = 0;
         for &pid in &all_pids {
+            if let Some(paged) = win_io::paged_bytes(pid)
+                && let Some(before) = prev_paged.insert(pid, paged)
+            {
+                delta_paged = delta_paged.saturating_add(paged.saturating_sub(before));
+            }
             if let Some((r, w)) = win_io::get_process_io_counters(pid) {
                 if let Some(&(pr, pw)) = prev_counters.get(&pid) {
                     delta_read = delta_read.saturating_add(r.saturating_sub(pr));
@@ -447,37 +468,37 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
         total_read_bytes = total_read_bytes.saturating_add(delta_read);
         total_write_bytes = total_write_bytes.saturating_add(delta_write);
 
+        let disk = sys_disk.total_bytes();
+        let delta_disk = disk.zip(prev_disk).map(|(now, before)| now.saturating_sub(before));
+        prev_disk = disk;
+        let delta_total = engine_disk_bytes(delta_read.saturating_add(delta_write), delta_paged, delta_disk);
+
         // Gerçek sürekli hız (duraklatma süreleri dahil 1.2s kayan pencere)
-        rate_window.push_back((now, delta_read, delta_write));
+        rate_window.push_back((now, delta_total, delta_read, delta_write));
         let cutoff = now.checked_sub(Duration::from_millis(RATE_WINDOW_MS)).unwrap_or(now);
-        while let Some(&(ts, _, _)) = rate_window.front() {
+        while let Some(&(ts, ..)) = rate_window.front() {
             if ts < cutoff {
                 rate_window.pop_front();
             } else {
                 break;
             }
         }
-        let win_read: u64 = rate_window
-            .iter()
-            .fold(0u64, |acc, &(_, r, _)| acc.saturating_add(r));
-        let win_write: u64 = rate_window
-            .iter()
-            .fold(0u64, |acc, &(_, _, w)| acc.saturating_add(w));
+        let in_window = |part: fn(&(Instant, u64, u64, u64)) -> u64| rate_window.iter().map(part).fold(0u64, u64::saturating_add);
+        let (win_total, win_read, win_write) = (in_window(|s| s.1), in_window(|s| s.2), in_window(|s| s.3));
         let win_span = rate_window
             .front()
-            .map(|&(ts, _, _)| now.duration_since(ts).as_secs_f64())
+            .map(|&(ts, ..)| now.duration_since(ts).as_secs_f64())
             .unwrap_or(dt_sec)
             .max(0.5);
         let read_mb_s = (win_read as f64) / (1024.0 * 1024.0) / win_span;
         let write_mb_s = (win_write as f64) / (1024.0 * 1024.0) / win_span;
-        let total_mb_s = read_mb_s + write_mb_s;
+        let total_mb_s = (win_total as f64) / (1024.0 * 1024.0) / win_span;
 
         if cfg.enabled {
             let dt_ms = (dt_sec * 1000.0).round() as u64;
             sustained_over_ms =
                 update_sustained_over_ms(sustained_over_ms, total_mb_s, cfg.max_mb_s, dt_ms);
             if sustained_over_ms >= IO_GUARD_BURST_GRACE_MS {
-                let delta_total = delta_read.saturating_add(delta_write);
                 let (next_debt, pause_ms) =
                     compute_throttle_step(debt_bytes, delta_total, dt_sec, cfg.max_mb_s);
                 debt_bytes = next_debt;
@@ -614,6 +635,14 @@ mod win_io {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        sizes: [usize; 8],
+    }
+
+    #[repr(C)]
     struct MibTcpRowOwnerPid {
         dw_state: u32,
         dw_local_addr: u32,
@@ -660,6 +689,7 @@ mod win_io {
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
         fn CloseHandle(h_object: Handle) -> i32;
         fn GetProcessIoCounters(h_process: Handle, lp_io_counters: *mut IoCounters) -> i32;
+        fn K32GetProcessMemoryInfo(h_process: Handle, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
         fn SetPriorityClass(h_process: Handle, dw_priority_class: u32) -> i32;
         fn GetModuleHandleA(lp_module_name: *const u8) -> Handle;
         fn GetProcAddress(h_module: Handle, lp_proc_name: *const u8) -> *const c_void;
@@ -896,6 +926,22 @@ mod win_io {
             } else {
                 None
             }
+        }
+    }
+
+    /// Sürecin başından beri bellek sayfası olarak getirilen bayt; eşlenen model dosyası diskten bu yolla okunur.
+    pub fn paged_bytes(pid: u32) -> Option<u64> {
+        const PAGE: u64 = 4096;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut info = ProcessMemoryCounters::default();
+            let size = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            let read = K32GetProcessMemoryInfo(h, &mut info, size);
+            CloseHandle(h);
+            (read != 0).then(|| u64::from(info.page_fault_count) * PAGE)
         }
     }
 
@@ -1183,6 +1229,11 @@ mod win_io {
             if any { Some((sum_r, sum_w)) } else { None }
         }
 
+        /// Sabit disklerin başından beri okuyup yazdığı bayt.
+        pub fn total_bytes(&self) -> Option<u64> {
+            Self::read_total_bytes(&self.drive_handles).map(|(r, w)| r.saturating_add(w))
+        }
+
         pub fn sample(&mut self) -> (f64, f64) {
             let elapsed = self.last_sample.elapsed();
             if elapsed < std::time::Duration::from_millis(180) {
@@ -1250,6 +1301,9 @@ mod win_io {
         pub fn sample(&mut self) -> (f64, f64) {
             (0.0, 0.0)
         }
+        pub fn total_bytes(&self) -> Option<u64> {
+            None
+        }
     }
     pub fn discover_external_engine_pids(_strata_port: u16, _llama_port: u16) -> Vec<(u32, String)> {
         Vec::new()
@@ -1258,6 +1312,9 @@ mod win_io {
         (roots.to_vec(), Vec::new())
     }
     pub fn get_process_io_counters(_pid: u32) -> Option<(u64, u64)> {
+        None
+    }
+    pub fn paged_bytes(_pid: u32) -> Option<u64> {
         None
     }
     pub fn set_process_low_priority(_pid: u32, _low: bool) {}
@@ -1321,6 +1378,15 @@ mod tests {
         let loaded = load_io_guard_config(&tmp);
         assert_eq!(loaded, low);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn engine_load_is_what_the_disk_really_did() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(engine_disk_bytes(5 * MB, 900 * MB, Some(730 * MB)), 730 * MB, "bellek eşlemeyle okunan model sayılır");
+        assert_eq!(engine_disk_bytes(3000 * MB, 0, Some(2 * MB)), 2 * MB, "önbellekten gelen okuma SSD yükü değildir");
+        assert_eq!(engine_disk_bytes(0, 0, Some(900 * MB)), 0, "başka programın okuması motoru frenletmez");
+        assert_eq!(engine_disk_bytes(40 * MB, 900 * MB, None), 40 * MB, "disk sayacı yoksa süreç sayacı kullanılır");
     }
 
     #[test]

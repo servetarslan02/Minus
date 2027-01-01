@@ -1,5 +1,6 @@
 import React from "react";
-import { ArrowRight, Check, ChevronRight, ExternalLink } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronRight, ExternalLink } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { Button, Mark } from "./ui.jsx";
 import { formatBytes, formatEta, itemState, updateView } from "../utils/strataUpdate.js";
 
@@ -31,6 +32,27 @@ function Notes({ info }) {
       {notes.length > 0 && <ul lang={info.release_notes_lang || "en"}>{notes.map((line) => <li key={line}>{line}</li>)}</ul>}
       {link && <a href={link} target="_blank" rel="noopener noreferrer">{info.release_tag ? `${info.release_tag} notlarının tümü` : "Notların tümü"} (İngilizce) <ExternalLink className="w-3 h-3" aria-hidden="true" /></a>}
     </section>
+  );
+}
+
+/** Düğmenin sağındaki küçük ok "Hemen güncelle" seçeneğini açar. */
+function WithNow({ variant, onNow, onClick, children }) {
+  return (
+    <span className="ui-split">
+      <Button variant={variant} onClick={onClick}>{children}</Button>
+      <DropdownMenu.Root modal={false}>
+        <DropdownMenu.Trigger asChild>
+          <Button variant={variant} aria-label="Güncelleme seçenekleri"><ChevronDown className="w-3.5 h-3.5" aria-hidden="true" /></Button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content side="top" align="end" sideOffset={6} collisionPadding={8} className="panel-menu upd-now">
+            <DropdownMenu.Item className="panel-menu-item" onSelect={onNow}>
+              <span><b>Hemen güncelle</b><small>Süren yanıtı durdurur, beklemez</small></span>
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+    </span>
   );
 }
 
@@ -67,9 +89,9 @@ export function StrataUpdateBody({ strata, modelUp = false, cloud = false, onSta
       {(view.action || view.canStop || view.modelDown) && (
         <div className="upd-actions">
           {view.canLater && <Button variant="ghost" onClick={strata.dismiss}>Sonra</Button>}
-          {view.canStop && <Button onClick={strata.cancel}>{view.id === "waiting" ? "Vazgeç" : "İndirmeyi durdur"}</Button>}
+          {view.canStop && (view.id === "waiting" ? <WithNow variant="secondary" onClick={strata.cancel} onNow={strata.updateNow}>Vazgeç</WithNow> : <Button onClick={strata.cancel}>İndirmeyi durdur</Button>)}
           {view.modelDown && <Button onClick={onStartModel}>Modeli başlat</Button>}
-          {view.action && <Button variant="primary" onClick={strata.update}>{view.action}</Button>}
+          {view.action && <WithNow variant="primary" onClick={strata.update} onNow={strata.updateNow}>{view.action}</WithNow>}
         </div>
       )}
     </div>

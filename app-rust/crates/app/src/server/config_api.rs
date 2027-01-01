@@ -151,7 +151,16 @@ fn mcp_refusal(status: StatusCode, error: impl Into<String>) -> Response {
 }
 
 pub(super) async fn api_mcps_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (mcps, pool, error) = tokio::task::spawn_blocking(move || (masked(load_mcps(&state)), mcp_client::pool_status(), mcps_json_error(&state))).await.unwrap_or_default();
+    let (mcps, pool, error) = tokio::task::spawn_blocking(move || {
+        let counts = tool_catalog::indexed_counts(&state.paths.arac_index_db);
+        let mut mcps = masked(load_mcps(&state));
+        for m in &mut mcps {
+            m["tool_count"] = json!(counts.get(&m["name"].as_str().unwrap_or_default().to_lowercase()).copied().unwrap_or(0));
+        }
+        (mcps, mcp_client::pool_status(), mcps_json_error(&state))
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "ok": true, "mcps": mcps, "pool": pool, "config_error": error }))
 }
 
@@ -273,6 +282,9 @@ pub(super) async fn api_mcps_delete(
         Err((status, error)) => return mcp_refusal(status, error),
     }
     mcp_call::forget(&state, &name).await;
+    if let Err(e) = minus_mcp_server::unindex_tools(&state.paths.arac_index_db, &name) {
+        eprintln!("[minus-mcp] {name} dizinden çıkarılamadı: {e}");
+    }
     Json(json!({ "ok": true, "deleted": name, "mcps": masked(load_mcps(&state)) })).into_response()
 }
 
