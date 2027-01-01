@@ -1,7 +1,6 @@
 use super::*;
 
 pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
-    use std::path::Component;
     let raw = path.to_string_lossy().replace('/', "\\");
     // Aygıt yolları (`\\.\`), UNC ağ yolları (`\\server\...`) ve sürücü-göreli yollar (`C:foo`) engellenir.
     if raw.starts_with("\\\\.\\") || (raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\")) {
