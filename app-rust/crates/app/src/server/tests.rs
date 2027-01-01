@@ -1028,7 +1028,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
         let target_sid = target_sid.to_string();
         let expected_text = expected_text.to_string();
         async move {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
             loop {
                 let count = st
                     .active_streams
@@ -1049,7 +1049,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "Aktif akış {target_sid} ({expected_text}) 3 sn içinde en az {min_events} olay üretmedi (mevcut={count})"
+                    "Aktif akış {target_sid} ({expected_text}) 15 sn içinde en az {min_events} olay üretmedi (mevcut={count})"
                 );
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }

@@ -105,7 +105,12 @@ async fn a_message_sent_while_the_model_loads_survives_stop() {
     let app = build_api_router(state.clone());
     let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
     let sending = tokio::spawn(chat.client.post(format!("{url}/send")).json(&json!({ "content": "KAYBOLMA" })).send());
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    for _ in 0..200 {
+        if !rows(&chat).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     chat.client.post(format!("{url}/stop")).send().await.unwrap();
     let events = sending.await.unwrap().unwrap().text().await.unwrap();
     assert!(events.contains("user_cancelled"), "{events}");
