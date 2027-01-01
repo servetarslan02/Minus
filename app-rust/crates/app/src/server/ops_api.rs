@@ -112,6 +112,15 @@ struct WarmPsWorker {
     seq: u64,
 }
 
+/// Açık kabukta çalıştırma neden sonuç vermedi? Komut kabuğa ulaştıysa bir daha çalıştırılmaz.
+#[derive(Debug)]
+enum PsFailure {
+    NotSent(String),
+    Sent(String),
+}
+
+type PsOutput = (bool, i32, String, String);
+
 impl WarmPsWorker {
     fn spawn_new() -> Result<Self, String> {
         let mut ps_cmd = Command::new("powershell.exe");
@@ -125,6 +134,10 @@ impl WarmPsWorker {
             use std::os::windows::process::CommandExt;
             ps_cmd.creation_flags(0x0800_0000);
         }
+        Self::start(ps_cmd)
+    }
+
+    fn start(mut ps_cmd: Command) -> Result<Self, String> {
         let mut child = ps_cmd.spawn().map_err(|e| format!("Warm PS başlatma hatası: {e}"))?;
         let _ = minus_core::assign_shell_to_job(&child);
         let mut stdin = match child.stdin.take() {
@@ -183,10 +196,10 @@ impl WarmPsWorker {
         Ok(Self { child, stdin, stdout_rx, seq: 0 })
     }
 
-    fn exec(&mut self, cmd: &str, cwd: &Path, timeout: Duration) -> Result<(bool, i32, String, String), String> {
+    fn exec(&mut self, cmd: &str, cwd: &Path, timeout: Duration) -> Result<PsOutput, PsFailure> {
         use std::io::Write;
         if let Ok(Some(status)) = self.child.try_wait() {
-            return Err(format!("Warm PS kapandı: {status}"));
+            return Err(PsFailure::NotSent(format!("Warm PS kapandı: {status}")));
         }
         self.seq = self.seq.wrapping_add(1);
         let nonce_hex = minus_auth::generate_ephemeral_secret().unwrap_or_else(|_| {
@@ -201,8 +214,8 @@ impl WarmPsWorker {
         let script = format!(
             "$global:LASTEXITCODE=0; $__out=@(); $__err=@(); $__exc=''; try {{ $__cwd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cwd_b64}')); $__cmd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}')); Set-Location -LiteralPath $__cwd -ErrorAction Stop; $__raw=& ([ScriptBlock]::Create($__cmd)) 2>&1; foreach($__it in $__raw){{ if($__it -is [System.Management.Automation.ErrorRecord]){{ $__err+=$__it }} else {{ $__out+=$__it }} }} }} catch {{ $__exc=$_.ToString() + \"`n\"; if($global:LASTEXITCODE -eq 0){{ $global:LASTEXITCODE=1 }} }}; $__rc=0; if($null -ne $global:LASTEXITCODE){{ $__rc=[int]$global:LASTEXITCODE }}; $__os=''; if($__out.Count -gt 0){{ $__os=($__out | Out-String) }}; $__es=''; if($__err.Count -gt 0){{ $__es=($__err | Out-String) }}; if($__exc -ne ''){{ $__es+=$__exc }}; $__j=@{{rc=$__rc;out=$__os;err=$__es}} | ConvertTo-Json -Compress -Depth 2; [Console]::Out.WriteLine('{marker}'+$__j); [Console]::Out.Flush()"
         );
-        writeln!(self.stdin, "{script}").map_err(|e| format!("Warm PS yazma hatası: {e}"))?;
-        self.stdin.flush().map_err(|e| format!("Warm PS flush hatası: {e}"))?;
+        writeln!(self.stdin, "{script}").map_err(|e| PsFailure::NotSent(format!("Warm PS yazma hatası: {e}")))?;
+        self.stdin.flush().map_err(|e| PsFailure::NotSent(format!("Warm PS flush hatası: {e}")))?;
 
         let deadline = std::time::Instant::now() + timeout;
         let mut extra_out = String::new();
@@ -210,17 +223,23 @@ impl WarmPsWorker {
         loop {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {
-                return Err(format!("Warm PS zaman aşımı ({} sn)", timeout.as_secs()));
+                return Err(PsFailure::Sent(format!("Warm PS zaman aşımı ({} sn)", timeout.as_secs())));
             }
             let line = match self.stdout_rx.recv_timeout(rem) {
                 Ok(Ok(l)) => l,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Err(format!("Warm PS zaman aşımı ({} sn)", timeout.as_secs())),
+                // Komutun kendisi `exit` ile kabuğu kapattı ya da kabuk çöktü.
+                Ok(Err(e)) => {
+                    return match self.child.wait().ok().and_then(|status| status.code()) {
+                        Some(rc) => Ok((rc == 0, rc, extra_out, String::new())),
+                        None => Err(PsFailure::Sent(e)),
+                    };
+                }
+                Err(_) => return Err(PsFailure::Sent(format!("Warm PS zaman aşımı ({} sn)", timeout.as_secs()))),
             };
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if let Some(json_str) = trimmed.strip_prefix(&marker) {
                 let v: Value = serde_json::from_str(json_str)
-                    .map_err(|e| format!("Warm PS JSON hatası: {e}"))?;
+                    .map_err(|e| PsFailure::Sent(format!("Warm PS JSON hatası: {e}")))?;
                 let rc_raw = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0);
                 let rc = i32::try_from(rc_raw).unwrap_or(if rc_raw < 0 { i32::MIN } else { i32::MAX });
                 let mut out = v.get("out").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -288,17 +307,23 @@ fn read_pipe_bounded<R: std::io::Read + Send + 'static>(mut pipe: R, cap: usize)
 }
 
 fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String, String, bool), String> {
-    let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
     let taken_worker = global_warm_ps().lock().ok().and_then(|mut slot| slot.take());
-    let worker_opt = match taken_worker {
-        Some(w) => Some(w),
-        None => WarmPsWorker::spawn_new().ok(),
-    };
-    if let Some(mut worker) = worker_opt {
+    run_ps(taken_worker.or_else(|| WarmPsWorker::spawn_new().ok()), cmd, cwd, || run_cold_ps(cmd, cwd))
+}
+
+/// Komutu açık kabukta, kabuk yoksa ya da komutu hiç almadıysa `cold` ile yeni kabukta çalıştırır; asla ikisinde birden değil.
+fn run_ps(
+    worker: Option<WarmPsWorker>,
+    cmd: &str,
+    cwd: &Path,
+    cold: impl FnOnce() -> Result<PsOutput, String>,
+) -> Result<(bool, i32, String, String, bool), String> {
+    if let Some(mut worker) = worker {
+        let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
         match worker.exec(cmd, cwd, timeout) {
             Ok((ok, rc, out, err)) => {
                 if let Ok(mut slot) = global_warm_ps().lock() {
-                    if slot.is_none() {
+                    if slot.is_none() && matches!(worker.child.try_wait(), Ok(None)) {
                         *slot = Some(worker);
                     } else {
                         worker.kill_quiet();
@@ -308,15 +333,21 @@ fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String
                 }
                 return Ok((ok, rc, out, err, true));
             }
-            Err(err_msg) => {
+            Err(failure) => {
                 worker.kill_quiet();
-                if err_msg.contains("zaman aşımı") {
-                    return Err(err_msg);
+                match failure {
+                    PsFailure::Sent(message) => return Err(message),
+                    PsFailure::NotSent(message) => eprintln!("[minus] {message}; yeni kabuk açılıyor"),
                 }
             }
         }
     }
-    // Güvenli soğuk yedek (Job Object + zaman aşımı + sınırlı pipe okuma)
+    cold().map(|(ok, rc, out, err)| (ok, rc, out, err, false))
+}
+
+/// Tek komutluk yeni kabuk (Job Object + zaman aşımı + sınırlı pipe okuma).
+fn run_cold_ps(cmd: &str, cwd: &Path) -> Result<PsOutput, String> {
+    let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
     let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
     let mut ps_cmd = Command::new("powershell.exe");
     ps_cmd
@@ -355,13 +386,18 @@ fn run_warm_ps_with_fallback(cmd: &str, cwd: &Path) -> Result<(bool, i32, String
     let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
-    Ok((status.success(), status.code().unwrap_or(-1), stdout, stderr, false))
+    Ok((status.success(), status.code().unwrap_or(-1), stdout, stderr))
 }
 
 fn validate_shell_cwd(raw_cwd: Option<&str>, root: &Path) -> Result<PathBuf, String> {
+    // `cmd` ve .bat dosyaları `\\?\C:\…` klasöründe çalışamaz, sessizce C:\Windows'a düşer.
+    let plain = |p: &Path| match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or_else(|| PathBuf::from(rest), |share| PathBuf::from(format!(r"\\{share}"))),
+        None => p.to_path_buf(),
+    };
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(canon_root);
+        return Ok(plain(&canon_root));
     };
     let cand = Path::new(raw);
     let target = if cand.is_absolute() {
@@ -377,7 +413,7 @@ fn validate_shell_cwd(raw_cwd: Option<&str>, root: &Path) -> Result<PathBuf, Str
     if !canon.starts_with(&canon_root) {
         return Err("Güvenlik engeli: cwd çalışma alanı kökünün dışında.".to_string());
     }
-    Ok(canon)
+    Ok(plain(&canon))
 }
 
 pub(super) async fn api_shell(
@@ -448,7 +484,44 @@ pub(super) async fn serve_static(uri: axum::http::Uri) -> Response {
 
 #[cfg(test)]
 mod ops_tests {
-    use super::validate_shell_cwd;
+    use super::*;
+
+    /// PowerShell yerine, hazırlık satırını okuyup komut gelene kadar bekleyen ve sonra `then` çalıştıran kabuk.
+    #[cfg(windows)]
+    fn fake_shell(then: &str) -> WarmPsWorker {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/Q", "/C", &format!("set /p a=& ping -n 2 127.0.0.1 >nul & {then}")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        WarmPsWorker::start(cmd).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_that_closes_the_shell_is_not_run_twice() {
+        let cwd = std::env::temp_dir();
+        let result = run_ps(Some(fake_shell("echo eklendi& exit 3")), "Add-Content x; exit 3", &cwd, || panic!("komut ikinci kez çalıştı"));
+        let (ok, rc, out, _, warm) = result.unwrap();
+        assert_eq!((ok, rc, out.trim(), warm), (false, 3, "eklendi", true));
+        // Komutu hiç almamış kabuğun yerine yenisi açılır.
+        let mut dead = fake_shell("exit 0");
+        dead.kill_quiet();
+        let _ = dead.child.wait();
+        let cold = run_ps(Some(dead), "dir", &cwd, || Ok((true, 0, "soğuk".into(), String::new()))).unwrap();
+        assert_eq!(cold.2, "soğuk");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_console_starts_in_a_folder_that_cmd_accepts() {
+        let dir = fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(dir.to_string_lossy().starts_with(r"\\?\"), "{}", dir.display());
+        for cwd in [validate_shell_cwd(None, &dir).unwrap(), validate_shell_cwd(Some("."), &dir).unwrap()] {
+            assert!(!cwd.to_string_lossy().starts_with(r"\\"), "{}", cwd.display());
+            assert!(cwd.is_dir());
+        }
+    }
 
     #[test]
     fn validate_shell_cwd_blocks_escape_and_files() {
