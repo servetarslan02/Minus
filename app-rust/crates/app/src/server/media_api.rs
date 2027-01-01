@@ -46,6 +46,9 @@ pub(super) fn media_type(ext: &str) -> Option<(&'static str, &'static str)> {
         "xlsx" | "xlsm" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "office"),
         "docx" => ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "office"),
         "pptx" => ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "office"),
+        "json" => ("application/json", "json"),
+        "txt" | "md" | "log" | "ini" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "js" | "mjs" | "jsx" | "ts" | "tsx" | "py" | "rs" | "c" | "h"
+        | "cpp" | "cs" | "java" | "go" | "rb" | "php" | "sql" | "sh" | "ps1" | "bat" => ("text/plain; charset=utf-8", "text"),
         _ => return None,
     })
 }
@@ -272,6 +275,10 @@ async fn serve(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(q):
             "path": tools_fs::shown(&path), "width": size.map(|s| s.0), "height": size.map(|s| s.1),
         }))
         .into_response();
+    }
+    // Metnin içeriği yalnız /api/file'dan okunur; burada yeri ve boyutu sorulur.
+    if matches!(kind, "json" | "text") {
+        return fail(refuse(StatusCode::FORBIDDEN, "Bu uç metin dosyasının içeriğini vermez."));
     }
     if len > if kind == "image" { MAX_IMAGE_BYTES } else { MAX_MEDIA_BYTES } {
         return fail(refuse(StatusCode::PAYLOAD_TOO_LARGE, if kind == "image" { "Resim 100 MB sınırını aşıyor." } else { "Dosya 2 GB sınırını aşıyor." }));

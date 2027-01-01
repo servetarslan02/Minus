@@ -678,13 +678,7 @@ pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspa
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let is_supported_media = matches!(
-        ext.as_str(),
-        "glb" | "gltf" | "fbx" | "obj" | "stl"
-            | "wav" | "mp3" | "ogg" | "m4a" | "flac"
-            | "mp4" | "webm" | "pdf" | "csv" | "json"
-            | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
-    );
+    let is_supported_media = media_api::media_type(&ext).is_some_and(|(_, kind)| kind != "text");
     if !is_supported_media {
         return Err("Hata: Geçerli bir http:// veya https:// URL ya da desteklenen bir yerel medya/3B/PDF dosyası gerekli.".to_string());
     }

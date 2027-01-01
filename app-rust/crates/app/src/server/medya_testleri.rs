@@ -95,6 +95,15 @@ async fn a_short_name_is_found_in_the_chats_own_folder() {
         let got = info(path, "abc-1").await;
         assert_eq!((&got["width"], &got["height"], &got["kind"]), (&json!(800), &json!(450), &json!("image")), "{path}: {got}");
     }
+    // Metin dosyasının yeri sohbet klasöründe bulunur, içeriği bu uçtan verilmez.
+    site.write("calismalar/sohbetler/abc-1/veriler/ayar.json", "{}");
+    let found = info("ayar.json", "abc-1").await;
+    assert_eq!(found["kind"], "json");
+    let text = Client::new().get(format!("{}/api/file", site.base)).query(&[("path", found["path"].as_str().unwrap())]).send().await.unwrap();
+    assert_eq!(text.json::<Value>().await.unwrap()["content"], "{}");
+    assert_eq!(site.get(&[("path", "ayar.json"), ("sid", "abc-1")]).send().await.unwrap().status(), Code::FORBIDDEN);
+    site.write("calismalar/sohbetler/abc-1/auth.json", "{}");
+    assert_eq!(info("auth.json", "abc-1").await["ok"], false);
     assert!(info("grafik.png", "baska").await["error"].as_str().unwrap().contains("bulunamadı"));
     assert_eq!(info("../../../config.json", "abc-1").await["ok"], false);
 }
