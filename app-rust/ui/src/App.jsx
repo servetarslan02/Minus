@@ -57,7 +57,8 @@ import ChatMessageList from "./components/chat/ChatMessageList.jsx";
 import ChatOutline from "./components/chat/ChatOutline.jsx";
 import ChatComposer from "./components/chat/ChatComposer.jsx";
 import OverviewPanel from "./components/chat/OverviewPanel.jsx";
-import { extractSessionFileChanges, resolveAcceptedMutationCount } from "./utils/floatingDockLayout.js";
+import { resolveAcceptedMutationCount } from "./utils/floatingDockLayout.js";
+import { collectFileChanges, pathKey } from "./utils/fileChanges.js";
 import { useStableActions } from "./hooks/useStableActions.js";
 import { useAppTelemetry } from "./hooks/useAppTelemetry.js";
 import { useSessionActions } from "./hooks/useSessionActions.js";
@@ -251,7 +252,15 @@ export default function App() {
     };
   }, [toast]);
   const [previewArtifact, setPreviewArtifact] = useState(null);
-  const [revertedPaths, setRevertedPaths] = useState(() => new Set());
+  // Geri alınan dosyalar: sohbet -> dosya -> geri alındığı andaki değişiklik sırası. Sohbet yeniden açılınca da durur.
+  const [revertedBySession, setRevertedBySession] = useState(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("minus_diff_reverted_v1"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [diffDismissedBySession, setDiffDismissedBySession] = useState(() => {
     try {
       const raw = localStorage.getItem("minus_diff_dismissed_v1");
@@ -314,23 +323,26 @@ export default function App() {
   };
   const markPathsReverted = (paths) => {
     if (!Array.isArray(paths) || !paths.length) return;
-    setRevertedPaths((prev) => {
-      const next = new Set(prev);
-      for (const p of paths) next.add(p);
+    const key = sessionId || "__none__";
+    setRevertedBySession((prev) => {
+      const next = { ...prev, [key]: { ...prev[key], ...Object.fromEntries(paths.map((p) => [pathKey(p), fileSummary.totalMutations])) } };
+      try {
+        localStorage.setItem("minus_diff_reverted_v1", JSON.stringify(next));
+      } catch {}
       return next;
     });
   };
   useEffect(() => {
-    setRevertedPaths(new Set());
     setReviewOpen(false);
     setReviewInitialPath(null);
   }, [sessionId]);
   const [rightPaneWidth, setRightPaneWidth] = useState(520);
   const [reviewWidth, setReviewWidth] = useState(0);
+  const [artifactWidth, setArtifactWidth] = useState(0);
   const layout = fitLayout({
     viewportW,
     sidebarOpen: sbWanted,
-    paneWidth: browserOpen ? rightPaneWidth : reviewOpen ? reviewWidth || 540 : 0,
+    paneWidth: previewArtifact ? artifactWidth || 540 : browserOpen ? rightPaneWidth : reviewOpen ? reviewWidth || 540 : 0,
   });
   const sbOpen = sbWanted && layout.sidebarFits;
   const sidebarFits = layout.sidebarFits;
@@ -733,13 +745,14 @@ export default function App() {
   const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;
   const rightDrawerOpen = Boolean(browserOpen || reviewOpen || previewArtifact);
   const acceptedCount = resolveAcceptedMutationCount(diffDismissedBySession?.[sessionId || "__none__"]);
+  const reverted = revertedBySession[sessionId || "__none__"];
   const fileSummary = useMemo(
-    () => extractSessionFileChanges(messages, acceptedCount),
-    [messages, acceptedCount]
+    () => collectFileChanges(messages, { skip: acceptedCount, reverted }),
+    [messages, acceptedCount, reverted]
   );
   const allSessionFileSummary = useMemo(
-    () => extractSessionFileChanges(messages, 0),
-    [messages]
+    () => collectFileChanges(messages, { reverted }),
+    [messages, reverted]
   );
   const llamaUp = Boolean(status?.services?.llama?.running);
   const strataUp = Boolean(status?.services?.strata?.running);
@@ -1025,7 +1038,6 @@ export default function App() {
                       todos={todos}
                       streaming={streaming}
                       fileSummary={fileSummary}
-                      revertedPaths={revertedPaths}
                       goalSummary={activeSession?.goal_summary || ""}
                       goalConstraints={activeSession?.constraints || []}
                       latestCheckpoint={latestCheckpoint}
@@ -1099,13 +1111,11 @@ export default function App() {
       <Suspense fallback={null}>
         {browserOpen && (
           <AgentBrowserDrawer
-            open={browserOpen}
-            obstructed={Boolean(studioOpen || cmdOpen || previewArtifact || confirmDialog || compareOpen)}
+            open={!previewArtifact}
+            obstructed={Boolean(studioOpen || cmdOpen || confirmDialog || compareOpen)}
             width={layout.paneWidth}
             onResize={setRightPaneWidth}
             refreshTick={browserRefreshTick}
-            hasArtifact={Boolean(previewArtifact)}
-            onSwitchToArtifact={() => {}}
             onSendPageToChat={(page) => {
               const title = String(page?.title || page?.url || "Web Sayfası").trim();
               const url = String(page?.url || "").trim();
@@ -1144,7 +1154,8 @@ export default function App() {
           files={fileSummary.files}
           allSessionFiles={allSessionFileSummary.files}
           initialExpandedPath={reviewInitialPath}
-          revertedPaths={revertedPaths}
+          revertedFiles={allSessionFileSummary.reverted}
+          askConfirm={askConfirm}
           onMarkReverted={markPathsReverted}
           onAcceptAll={onAcceptOrDismissDiff}
           totalMutations={fileSummary.totalMutations}
@@ -1164,6 +1175,8 @@ export default function App() {
           <ArtifactDrawer
             artifact={previewArtifact}
             theme={theme}
+            width={layout.paneWidth}
+            onWidthWanted={setArtifactWidth}
             onClose={() => setPreviewArtifact(null)}
           />
         )}

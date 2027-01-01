@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { api } from "../api.js";
-import { appendBlock, setCompactionBlock, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
+import { appendBlock, setCompactionBlock, settleToolBlocks, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
 
 export function useSessionCrud({
   sessionId, setSessionId, sessions,
@@ -130,7 +130,8 @@ export function useSessionCrud({
           if (!t && Array.isArray(m.multi_content)) {
             t = m.multi_content.map((p) => (p.type === "text" ? p.text : "[Görsel]")).join("\n");
           }
-          if (t) parsed.push({ role: "user", content: t, dbPosition: item.position });
+          // Yalnız görsel gönderilmişse metin boştur; mesaj yine görünür, önceki yanıt sonrakine yapışmaz.
+          parsed.push({ role: "user", content: t || "[Görsel]", dbPosition: item.position });
         } else if (m.role === "assistant") {
           const prevMsg = parsed.length > 0 ? parsed[parsed.length - 1] : null;
           const mergeIntoPrev = prevMsg && prevMsg.role === "assistant";
@@ -217,6 +218,7 @@ export function useSessionCrud({
             durationMs: tm.duration_ms !== undefined ? tm.duration_ms : undefined,
             cached: tm.cached !== undefined ? !!tm.cached : undefined,
             offloadedPath: tm.offloaded_path || "",
+            fileChanges: Array.isArray(tm.file_changes) ? tm.file_changes : undefined,
             done: true,
           });
         }
@@ -251,6 +253,7 @@ export function useSessionCrud({
         }
       }
 
+      for (const msg of parsed) if (msg.role === "assistant") msg.blocks = settleToolBlocks(msg.blocks);
       setMessages(parsed);
       setLatestCheckpoint(d.latest_checkpoint || null);
       setSessionCtxById((prev) => ({
@@ -261,23 +264,9 @@ export function useSessionCrud({
 
       if (d.active_stream) {
         const uText = String(d.stream_user_text || "").trim();
-        let base = [...parsed];
-        if (uText) {
-          let matchIdx = -1;
-          for (let i = base.length - 1; i >= 0; i--) {
-            if (base[i].role === "user" && String(base[i].content || "").trim() === uText) {
-              matchIdx = i;
-              break;
-            }
-          }
-          if (matchIdx >= 0) {
-            base = base.slice(0, matchIdx + 1);
-          } else {
-            base.push({ role: "user", content: uText });
-          }
-        } else if (base.length && base[base.length - 1].role === "assistant") {
-          base = base.slice(0, base.length - 1);
-        }
+        const wanted = uText || "[Görsel]";
+        const at = parsed.findLastIndex((msg) => msg.role === "user" && msg.content.trim() === wanted);
+        const base = at >= 0 ? parsed.slice(0, at + 1) : [...parsed, { role: "user", content: wanted }];
         sendMessageRef.current(undefined, base, {
           sid: id,
           startTs: Number(d.stream_start_ts || Date.now()),

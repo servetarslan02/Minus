@@ -188,6 +188,7 @@ fn execute_agent_tool_impl(
                         // Tam metin dosyaya taşınıp modele bütçeli özet verilir (bkz. minus_agent::tool_output).
                         combined,
                         cached: false,
+                        file_changes: Vec::new(),
                     }
                 } else {
                     promoted.store(true, std::sync::atomic::Ordering::Relaxed);

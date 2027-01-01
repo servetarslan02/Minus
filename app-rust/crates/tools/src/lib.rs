@@ -1,6 +1,7 @@
 pub mod audit_and_maintenance;
 pub mod builtin_dispatch;
 pub mod cache_store;
+pub mod file_watch;
 pub mod guard;
 pub mod health;
 pub mod hooks;

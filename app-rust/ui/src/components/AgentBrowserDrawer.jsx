@@ -1,19 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import {
-  X, ArrowLeft, ArrowRight, RotateCw, Home, Plus, Code2, FileText, Loader2,
-  Star, Copy, Check, BookOpen, Search, Maximize2, Minimize2, ZoomIn, ZoomOut, Globe, MoreHorizontal,
-  Bug, Database, ChevronDown,
+  ArrowLeft, ArrowRight, BookOpen, Bug, Check, Copy, Database, Globe, Home, Loader2, Maximize2, MessageSquarePlus, Minimize2, MoreHorizontal, Plus,
+  RotateCw, Search, Star, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { api, apiOk } from "../api.js";
 import { foldTr } from "../utils/chatHelpers.js";
-import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
+import { PanelButton } from "./SidePanel.jsx";
 
 const ENGINES = [
-  { id: "ddg", label: "DDG", title: "DuckDuckGo" },
-  { id: "google", label: "Google", title: "Google" },
-  { id: "github", label: "GitHub", title: "GitHub" },
-  { id: "youtube", label: "YT", title: "YouTube" },
+  { id: "ddg", title: "DuckDuckGo" },
+  { id: "google", title: "Google" },
+  { id: "github", title: "GitHub" },
+  { id: "youtube", title: "YouTube" },
 ];
 
 function isPrivateOrLocalHost(host) {
@@ -34,15 +32,22 @@ function isPrivateOrLocalHost(host) {
   return false;
 }
 
+/** Sitenin kendi simgesi; gezilen adresler simge için üçüncü bir hizmete gönderilmez. */
 function getFaviconUrl(url) {
   try {
     const u = new URL(url);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-    if (isPrivateOrLocalHost(u.hostname)) return "";
-    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(u.hostname)}&sz=32`;
+    return /^https?:$/.test(u.protocol) && !isPrivateOrLocalHost(u.hostname) ? `${u.origin}/favicon.ico` : "";
   } catch {
     return "";
   }
+}
+
+function TabIcon({ tab }) {
+  const src = getFaviconUrl(tab.url);
+  const [failed, setFailed] = useState("");
+  if (tab.loading) return <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--live)]" />;
+  if (src && failed !== src) return <img src={src} alt="" referrerPolicy="no-referrer" className="w-3.5 h-3.5 rounded-sm shrink-0" onError={() => setFailed(src)} />;
+  return <Globe className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />;
 }
 
 export default function AgentBrowserDrawer({
@@ -51,8 +56,6 @@ export default function AgentBrowserDrawer({
   width = 580,
   onResize,
   refreshTick = 0,
-  hasArtifact = false,
-  onSwitchToArtifact,
   onSendPageToChat,
   onClose,
 }) {
@@ -381,10 +384,10 @@ export default function AgentBrowserDrawer({
         method: "POST",
         body: JSON.stringify({ url: currentUrl, title: activeTab?.title || "" }),
       });
-      setRagSavedMsg(`RAG +${d.chunks_added || 0}`);
+      setRagSavedMsg("Kaydedildi");
       schedule(() => setRagSavedMsg(""), 2400);
     } catch {
-      setRagSavedMsg("Hata");
+      setRagSavedMsg("Kaydedilemedi");
       schedule(() => setRagSavedMsg(""), 2400);
     } finally {
       setSavingRag(false);
@@ -458,327 +461,142 @@ export default function AgentBrowserDrawer({
     : [];
   const activeEng = ENGINES.find((e) => e.id === engine) || ENGINES[0];
 
+  const openTool = (next) => () => {
+    setMoreOpen(false);
+    next();
+  };
+  const shownTabs = tabs.length > 0 ? tabs : [{ id: 1, title: "Yeni sekme", active: true }];
+  const closeTab = (t) => {
+    if (t.url && !t.url.includes("/browser-home")) closedTabsRef.current.push(t.url);
+    sendAction({ action: "close_tab", id: t.id });
+  };
+  if (!open) return null;
+
+  // Sayfa, WebView2'nin kendi penceresinde çizilir ve HTML'in üstünde kalır. Bu yüzden araçlar ve öneriler açılır
+  // menü değil, sayfayı aşağı iten satırlardır.
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.aside
-          key="agent-browser-drawer"
-          data-browser-drawer="1"
-          initial={{ opacity: 0, x: 24 }}
-          animate={{ opacity: 1, x: 0 }}
-          exit={{ opacity: 0, x: 24 }}
-          transition={SPRING_SNAPPY}
-          onAnimationComplete={() => syncLayout(false)}
-          style={{ width: `${width}px` }}
-          className="relative h-screen shrink-0 flex flex-col bg-[var(--bg-sidebar)] pr-2 pb-2 z-20 select-none"
-        >
-      {/* Geniş, pointer-capture destekli yeniden boyutlandırma tutamacı */}
+    <aside data-browser-drawer="1" aria-label="Tarayıcı" style={{ width: `${width}px` }} className="side-panel select-none">
       <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Panel genişliği"
         onPointerDown={startResize}
         onPointerMove={onResizeMove}
         onPointerUp={endResize}
         onPointerCancel={endResize}
-        title="Genişliği sürükleyerek ayarla"
-        className={`absolute -left-1.5 top-0 bottom-0 w-3 cursor-col-resize z-40 flex items-center justify-center group`}
-      >
-        <span
-          className={`w-[3px] h-12 rounded-full transition-colors ${
-            resizing ? "bg-[#3b76f6]" : "bg-transparent group-hover:bg-[var(--border-strong)]"
-          }`}
-        />
-      </div>
-
-      {/* Sekme Çubuğu — ChatTopBar ile birebir 46px yatay hiza */}
-      <div className="h-[46px] px-1.5 flex items-center gap-1.5 shrink-0">
-        <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
-          {(tabs.length > 0 ? tabs : [{ id: 1, title: "Yeni Sekme", active: true }]).map((t, idx) => {
-            const fav = getFaviconUrl(t.url);
+        data-dragging={resizing || undefined}
+        className="side-panel-grip"
+      />
+      <header className="side-panel-head !gap-1 !pl-0">
+        <div role="tablist" aria-label="Tarayıcı sekmeleri" className="browser-tabs">
+          {shownTabs.map((t, i) => {
+            const name = t.title || `Sekme ${i + 1}`;
             return (
-              <div
-                key={t.id}
-                ref={t.active ? activeTabRef : null}
-                onClick={() => sendAction({ action: "switch_tab", id: t.id })}
-                className={`group h-7 min-w-[92px] max-w-[172px] px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] cursor-pointer shrink-0 transition border ${
-                  t.active
-                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] border-[var(--border)] font-medium"
-                    : "bg-transparent text-[var(--text-secondary)] border-transparent hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-                title={t.url || t.title}
-              >
-                {t.loading ? (
-                  <Loader2 className="w-3 h-3 shrink-0 animate-spin text-[#3b76f6]" />
-                ) : fav ? (
-                  <img src={fav} alt="" className="w-3.5 h-3.5 rounded-sm shrink-0" onError={(e) => { e.currentTarget.style.display = "none"; }} />
-                ) : (
-                  <Globe className="w-3 h-3 shrink-0 text-[var(--text-muted)]" />
-                )}
-                <span className="truncate flex-1">{t.title || `Sekme ${idx + 1}`}</span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (t?.url && !t.url.includes("/browser-home")) {
-                      closedTabsRef.current.push(t.url);
-                    }
-                    sendAction({ action: "close_tab", id: t.id });
-                  }}
-                  className="w-4 h-4 rounded inline-flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
-                  title="Sekmeyi kapat (Ctrl+W)"
-                >
-                  <X className="w-2.5 h-2.5" />
+              <div key={t.id} ref={t.active ? activeTabRef : null} className="browser-tab" data-active={t.active || undefined} title={t.url || name} onAuxClick={(e) => e.button === 1 && closeTab(t)}>
+                <button type="button" role="tab" aria-selected={Boolean(t.active)} onClick={() => sendAction({ action: "switch_tab", id: t.id })}>
+                  <TabIcon tab={t} />
+                  <span className="truncate">{name}</span>
                 </button>
+                <PanelButton icon={X} label="Sekmeyi kapat (Ctrl+W)" className="browser-tab-close" iconClassName="!w-3 !h-3" onClick={() => closeTab(t)} />
               </div>
             );
           })}
         </div>
+        <PanelButton icon={Plus} label="Yeni sekme (Ctrl+T)" onClick={() => sendAction({ action: "new_tab" })} />
+        <span className="ml-auto flex items-center gap-0.5">
+          <PanelButton icon={expanded ? Minimize2 : Maximize2} label={expanded ? "Paneli daralt" : "Paneli genişlet"} iconClassName="!w-3.5 !h-3.5" onClick={toggleExpand} />
+          <PanelButton icon={X} label="Tarayıcıyı kapat" onClick={onClose} />
+        </span>
+      </header>
 
-        {agentAction?.tool && (
-          <span
-            className="h-6 px-2 rounded-md bg-[var(--accent-soft)] text-[10.5px] font-medium text-[var(--accent-text)] inline-flex items-center gap-1 shrink-0 animate-pulse"
-            title={`Ajan şu anda çalışıyor: ${agentAction.tool}`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
-            <span>{agentAction.tool.replace("browser_", "")}</span>
-          </span>
-        )}
-        <button type="button" onClick={() => sendAction({ action: "new_tab" })} aria-label="Yeni sekme" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title="Yeni sekme (Ctrl+T)">
-          <Plus className="w-3.5 h-3.5" />
-        </button>
-        <button type="button" onClick={toggleExpand} aria-label={expanded ? "Normal boyut" : "Genişlet"} className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title={expanded ? "Normal boyut" : "Genişlet"}>
-          {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-        </button>
-        <button type="button" onClick={onClose} aria-label="Tarayıcı panelini kapat" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title="Tarayıcı panelini kapat">
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      {/* Yuvarlatılmış Obsidian Tarayıcı Penceresi (Sohbet penceresiyle birebir) */}
-      <div className="flex-1 min-h-0 flex flex-col rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] overflow-hidden">
-      {/* Adres & Araç Çubuğu */}
-      <form onSubmit={handleNavigate} className="relative h-11 px-2.5 border-b border-[var(--border-subtle)] flex items-center gap-1.5 shrink-0 bg-[var(--bg-surface)]/55">
-        <div className="flex items-center gap-0.5 shrink-0">
-          <button type="button" onClick={() => sendAction({ action: "back" })} aria-label="Geri" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Geri"><ArrowLeft className="w-3.5 h-3.5" /></button>
-          <button type="button" onClick={() => sendAction({ action: "forward" })} aria-label="İleri" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="İleri"><ArrowRight className="w-3.5 h-3.5" /></button>
-          <button type="button" onClick={() => sendAction({ action: "reload" })} aria-label="Yenile" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Yenile"><RotateCw className="w-3.5 h-3.5" /></button>
-          <button type="button" onClick={() => sendAction({ action: "home" })} aria-label="Başlangıç Sayfası" className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition" title="Minus Başlangıç Sayfası"><Home className="w-3.5 h-3.5" /></button>
-        </div>
-
-        <div className="flex-1 min-w-0 h-8 px-1.5 rounded-[10px] bg-[var(--bg-canvas)] border border-[var(--border)] focus-within:border-[var(--border-strong)] flex items-center gap-1.5 transition">
-          <button
-            type="button"
-            data-testid="browser-engine-btn"
-            onClick={() => setEnginePickerOpen((v) => !v)}
-            className={`h-6 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 transition ${
-              enginePickerOpen
-                ? "bg-[var(--bg-active)] border-[var(--border-strong)] text-[var(--text-primary)]"
-                : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-            title={`Arama motoru seç: ${activeEng.title}`}
-          >
-            <span>{activeEng.title}</span>
-            <ChevronDown className="w-3 h-3 opacity-70" />
-          </button>
-          <input
-            ref={urlInputRef}
-            data-browser-url="1"
-            type="text"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            onFocus={(e) => { setUrlFocused(true); e.target.select(); }}
-            onBlur={() => schedule(() => setUrlFocused(false), 160)}
-            placeholder={`${activeEng.title}'da ara veya URL yaz…`}
-            className="flex-1 min-w-0 h-full bg-transparent text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-          />
-          <div className="flex items-center gap-0.5 shrink-0">
-            <button type="button" onClick={toggleBookmark} className={`w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer transition hover:bg-[var(--bg-hover)] ${isBookmarked ? "text-[var(--warning)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`} title={isBookmarked ? "Yer iminden çıkar" : "Yer imine ekle"}>
-              <Star className={`w-3 h-3 ${isBookmarked ? "fill-current" : ""}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => { navigator.clipboard?.writeText(currentUrl)?.then(() => { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); })?.catch?.(() => {}); }}
-              className="w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
-              title="URL'yi kopyala"
-            >
-              {copiedUrl ? <Check className="w-3 h-3 text-[var(--success-text)]" /> : <Copy className="w-3 h-3" />}
-            </button>
+      <div className="side-panel-card">
+        <form onSubmit={handleNavigate} className="side-panel-tools !gap-1">
+          <PanelButton icon={ArrowLeft} label="Geri" onClick={() => sendAction({ action: "back" })} />
+          <PanelButton icon={ArrowRight} label="İleri" onClick={() => sendAction({ action: "forward" })} />
+          <PanelButton icon={RotateCw} label="Yenile" iconClassName="!w-3.5 !h-3.5" onClick={() => sendAction({ action: "reload" })} />
+          <div className="browser-address">
+            <input
+              ref={urlInputRef}
+              data-browser-url="1"
+              type="text"
+              aria-label="Adres ya da arama"
+              spellCheck={false}
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              onFocus={(e) => { setUrlFocused(true); e.target.select(); }}
+              onBlur={() => schedule(() => setUrlFocused(false), 160)}
+              onKeyDown={(e) => e.key === "Escape" && e.currentTarget.blur()}
+              placeholder={`${activeEng.title} ile ara ya da adres yaz`}
+            />
+            <PanelButton icon={Star} label={isBookmarked ? "Yer iminden çıkar" : "Yer imine ekle"} aria-pressed={isBookmarked} className="!w-6 !h-6" iconClassName={`!w-3.5 !h-3.5 ${isBookmarked ? "fill-current text-[var(--warning)]" : ""}`} onClick={toggleBookmark} />
+            <PanelButton
+              icon={copiedUrl ? Check : Copy}
+              label={copiedUrl ? "Adres kopyalandı" : "Adresi kopyala"}
+              className="!w-6 !h-6"
+              iconClassName="!w-3.5 !h-3.5"
+              onClick={() => { navigator.clipboard?.writeText(currentUrl)?.then(() => { setCopiedUrl(true); schedule(() => setCopiedUrl(false), 1200); }, () => {}); }}
+            />
           </div>
-        </div>
-
-        <div className="relative flex items-center gap-1 shrink-0">
-          {onSendPageToChat && (
-            <button
-              type="button"
-              disabled={extracting}
-              onClick={handleExtractToChat}
-              className="h-7 px-2 rounded-lg hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 disabled:opacity-50 transition"
-              title="Açık web sayfasını sohbete ekle"
-            >
-              {extracting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
-              <span className="hidden 2xl:inline">Sohbete Aktar</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setMoreOpen((v) => !v)}
-            className={`h-7 w-7 rounded-lg inline-flex items-center justify-center cursor-pointer transition ${moreOpen ? "bg-[var(--bg-active)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"}`}
-            title="Sayfa araçları (Bul, Okuma Modu, Yakınlaştır)"
-          >
-            <MoreHorizontal className="w-4 h-4" />
-          </button>
-
-          {hasArtifact && (
-            <button type="button" onClick={onSwitchToArtifact} className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition" title="Kod Önizleme">
-              <Code2 className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-      </form>
-
-      {/* Satır içi Arama Motoru Seçim Şeridi (Tek tıkla istenen motoru seç, WebView2 kapatmaz) */}
-      {enginePickerOpen && (
-        <div
-          data-testid="browser-engine-picker"
-          className="h-9 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center gap-1.5 shrink-0"
-        >
-          <span className="text-[11px] text-[var(--text-muted)] mr-1 shrink-0">Arama motoru:</span>
-          {ENGINES.map((eng) => {
-            const active = eng.id === engine;
-            return (
-              <button
-                key={eng.id}
-                type="button"
-                onClick={() => selectEngine(eng.id)}
-                className={`h-6 px-2.5 rounded-md text-[11.5px] font-medium transition cursor-pointer border ${
-                  active
-                    ? "bg-[#3b76f6] border-[#3b76f6] text-white"
-                    : "bg-[var(--bg-canvas)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border)]"
-                }`}
-              >
-                {eng.title}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Satır içi Sayfa Araçları Şeridi (Win32 WebView2 tarafından asla kapatılmaz) */}
-      {moreOpen && (
-        <div className="h-9 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => { setMoreOpen(false); setFindOpen(true); schedule(() => findInputRef.current?.focus(), 40); }}
-              className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0"
-              title="Sayfada bul (Ctrl+F)"
-            >
-              <Search className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
-              <span>Bul</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => { setMoreOpen(false); sendAction({ action: "reader_mode" }); }}
-              className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0"
-              title="Okuma Modu"
-            >
-              <BookOpen className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
-              <span>Okuma</span>
-            </button>
-            {onSendPageToChat && (
-              <button
-                type="button"
-                onClick={handleSendErrorsToChat}
-                className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0"
-                title="Konsol ve 4xx/5xx ağ hatalarını sohbete gönder"
-              >
-                <Bug className="w-3 h-3 text-[var(--warning-text)] shrink-0" />
-                <span>Hatalar</span>
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={savingRag}
-              onClick={handleSaveToRag}
-              className="h-6.5 px-2 rounded-lg glass-btn inline-flex items-center gap-1 text-[11px] text-[var(--text-primary)] cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-              title="Açık sayfayı kalıcı RAG bilgi tabanına kaydet"
-            >
-              {savingRag ? <Loader2 className="w-3 h-3 animate-spin shrink-0" /> : <Database className="w-3 h-3 text-[var(--success-text)] shrink-0" />}
-              <span>{ragSavedMsg || "RAG"}</span>
-            </button>
-          </div>
-          <div className="flex items-center gap-1 text-[11px] text-[var(--text-secondary)] shrink-0">
-            <button type="button" onClick={() => adjustZoom(-10)} className="w-6 h-6 rounded-md glass-btn inline-flex items-center justify-center cursor-pointer" title="Uzaklaştır"><ZoomOut className="w-3 h-3" /></button>
-            <span className="w-10 text-center font-mono tabular text-[10.5px]">{zoomPct}%</span>
-            <button type="button" onClick={() => adjustZoom(10)} className="w-6 h-6 rounded-md glass-btn inline-flex items-center justify-center cursor-pointer" title="Yakınlaştır"><ZoomIn className="w-3 h-3" /></button>
-          </div>
-        </div>
-      )}
-
-      {/* Satır içi Adres Önerileri (WebView2 tarafından kapatılmaz) */}
-      {suggestions.length > 0 && (
-        <div className="px-2 py-1 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-0.5 shrink-0">
-          {suggestions.map((s) => (
-            <button
-              key={s.url}
-              type="button"
-              onMouseDown={(e) => { e.preventDefault(); handleNavigate(null, s.url); }}
-              className="w-full text-left px-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[11px] cursor-pointer"
-            >
-              {s.bm ? <Star className="w-3 h-3 text-[var(--warning)] fill-current shrink-0" /> : <Globe className="w-3 h-3 text-[var(--text-muted)] shrink-0" />}
-              <span className="truncate font-medium text-[var(--text-primary)]">{s.title}</span>
-              <span className="truncate text-[10px] text-[var(--text-muted)] ml-auto max-w-[45%]">{s.url}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {findOpen && (
-        <form
-          onSubmit={(e) => { e.preventDefault(); sendAction({ action: "find", query: findQuery }); }}
-          className="h-8 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center gap-1.5 shrink-0"
-        >
-          <Search className="w-3 h-3 text-[var(--text-muted)]" />
-          <input
-            ref={findInputRef}
-            type="text"
-            value={findQuery}
-            onChange={(e) => setFindQuery(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setFindOpen(false); } }}
-            placeholder="Sayfada ara..."
-            className="flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] focus:outline-none"
-          />
-          <button type="submit" className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[10.5px] text-[var(--accent-text)] cursor-pointer">Bul</button>
-          <button type="button" onClick={() => setFindOpen(false)} className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"><X className="w-3 h-3" /></button>
+          {onSendPageToChat && <PanelButton icon={extracting ? Loader2 : MessageSquarePlus} label="Sayfayı sohbete ekle" iconClassName={extracting ? "animate-spin" : ""} disabled={extracting} onClick={handleExtractToChat} />}
+          <PanelButton icon={MoreHorizontal} label="Sayfa araçları" active={moreOpen} aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} />
         </form>
-      )}
-      {browserErr && (
-        <div className="px-3 py-1.5 bg-[var(--danger-soft)] border-b border-[var(--danger-border)] text-[var(--danger-text)] text-[11px] flex items-center justify-between gap-2 shrink-0">
-          <span className="truncate">{browserErr}</span>
-          <button
-            type="button"
-            onClick={() => setBrowserErr("")}
-            className="text-[var(--danger-text)] opacity-80 hover:opacity-100 shrink-0 cursor-pointer"
-            aria-label="Hatayı kapat"
-          >
-            ×
-          </button>
-        </div>
-      )}
 
-      <div ref={hostRef} className="flex-1 min-h-0 w-full bg-[var(--bg-canvas)] relative flex items-center justify-center">
-        <div className="pointer-events-none select-none flex flex-col items-center gap-2 text-center px-6 opacity-60">
-          <div className="w-10 h-10 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)]">
-            <Globe className="w-4 h-4" />
+        {moreOpen && (
+          <div className="browser-strip">
+            <button type="button" onClick={openTool(() => sendAction({ action: "home" }))}><Home aria-hidden="true" /> Başlangıç</button>
+            <button type="button" onClick={openTool(() => { setFindOpen(true); schedule(() => findInputRef.current?.focus(), 40); })}><Search aria-hidden="true" /> Sayfada bul</button>
+            <button type="button" onClick={openTool(() => sendAction({ action: "reader_mode" }))}><BookOpen aria-hidden="true" /> Okuma görünümü</button>
+            {onSendPageToChat && <button type="button" title="Konsol ve ağ hatalarını sohbete ekler" onClick={handleSendErrorsToChat}><Bug aria-hidden="true" /> Sayfa hatalarını sohbete ekle</button>}
+            <button type="button" disabled={savingRag} title="Sayfayı belge aramasına ekler" onClick={handleSaveToRag}>{savingRag ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Database aria-hidden="true" />} {ragSavedMsg || "Belgelere kaydet"}</button>
+            <span className="browser-zoom">
+              <PanelButton icon={ZoomOut} label="Uzaklaştır" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => adjustZoom(-10)} />
+              <span className="w-10 text-center tabular">%{zoomPct}</span>
+              <PanelButton icon={ZoomIn} label="Yakınlaştır" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => adjustZoom(10)} />
+            </span>
+            <button type="button" data-testid="browser-engine-btn" aria-expanded={enginePickerOpen} onClick={() => setEnginePickerOpen((v) => !v)}><Globe aria-hidden="true" /> Arama motoru: {activeEng.title}</button>
+            {enginePickerOpen && (
+              <span data-testid="browser-engine-picker" role="radiogroup" aria-label="Arama motoru" className="contents">
+                {ENGINES.map((eng) => <button key={eng.id} type="button" role="radio" aria-checked={eng.id === engine} onClick={() => selectEngine(eng.id)}>{eng.title}</button>)}
+              </span>
+            )}
           </div>
-          <div className="text-xs font-medium text-[var(--text-secondary)]">Canlı Ajan Tarayıcısı</div>
-          <div className="text-[11px] text-[var(--text-muted)] max-w-[260px]">
-            Yukarıdaki adres çubuğundan bir sayfa açabilir veya ajanın web gezintisini burada izleyebilirsiniz.
+        )}
+
+        {suggestions.length > 0 && (
+          <ul className="browser-suggestions">
+            {suggestions.map((s) => (
+              <li key={s.url}>
+                <button type="button" tabIndex={-1} onMouseDown={(e) => { e.preventDefault(); handleNavigate(null, s.url); }}>
+                  {s.bm ? <Star className="w-3.5 h-3.5 shrink-0 fill-current text-[var(--warning)]" aria-hidden="true" /> : <Globe className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
+                  <span className="truncate text-[var(--text-primary)]">{s.title}</span>
+                  <span className="truncate ml-auto max-w-[45%] text-[11.5px] text-[var(--text-muted)]">{s.url.replace(/^https?:\/\/(www\.)?/, "")}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {findOpen && (
+          <form onSubmit={(e) => { e.preventDefault(); sendAction({ action: "find", query: findQuery }); }} className="panel-search">
+            <Search className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <input ref={findInputRef} type="text" aria-label="Sayfada bul" value={findQuery} onChange={(e) => setFindQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setFindOpen(false); } }} placeholder="Sayfada bul, sonraki için Enter" />
+            <PanelButton icon={X} label="Aramayı kapat" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => setFindOpen(false)} />
+          </form>
+        )}
+        {agentAction?.tool && (
+          <div className="browser-agent" role="status"><span className="overview-bar" data-state="live" aria-hidden="true" /> Minus bu sayfada çalışıyor</div>
+        )}
+        {browserErr && (
+          <div role="alert" className="browser-error">
+            <span className="flex-1 min-w-0 break-words">{browserErr}</span>
+            <PanelButton icon={X} label="Hatayı kapat" className="!w-6 !h-6" iconClassName="!w-3.5 !h-3.5" onClick={() => setBrowserErr("")} />
           </div>
+        )}
+
+        <div ref={hostRef} className="panel-empty flex-1 min-h-0">
+          <p className="max-w-[280px]">Sayfa burada açılır. Adres yazabilir ya da Minus'tan bir siteye bakmasını isteyebilirsin.</p>
         </div>
       </div>
-      </div>
-        </motion.aside>
-      )}
-    </AnimatePresence>
+    </aside>
   );
 }

@@ -40,9 +40,8 @@ test("App.jsx re-enqueues popped message on busy race and memoizes fileSummary",
     "App.jsx must re-enqueue popped messages when busy state returns during drain delay"
   );
   assert.ok(
-    appSrc.includes("useMemo(\n    () => extractSessionFileChanges(messages, acceptedCount),") ||
-      appSrc.includes("extractSessionFileChanges(messages, acceptedCount),"),
-    "App.jsx must memoize extractSessionFileChanges"
+    appSrc.includes("useMemo(\n    () => collectFileChanges(messages, { skip: acceptedCount, reverted }),"),
+    "App.jsx must memoize collectFileChanges"
   );
   assert.ok(appSrc.includes("const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;"));
 });

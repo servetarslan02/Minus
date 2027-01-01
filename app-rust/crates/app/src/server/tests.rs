@@ -101,6 +101,7 @@ pub(super) fn make_test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
     // Makinede çalışan canlı strata/llama.cpp portlarına kazara bağlanmayı önle (kapalı port 1).
     paths.strata_port = 1;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     paths.web_port = 1;
 
     let state = Arc::new(AppState {
@@ -610,6 +611,7 @@ async fn real_strata_native_instances_discovery_and_malformed_monitor_chaos() {
     let mut paths = base_state.paths.clone();
     paths.strata_port = chaos_port;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -834,6 +836,7 @@ async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -978,6 +981,7 @@ async fn real_concurrency_mid_stream_stop_reattach_and_double_send_race() {
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -1372,6 +1376,7 @@ async fn real_specialist_gateway_broken_json_healing_and_repetition_guard() {
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -1660,6 +1665,7 @@ impl LongChat {
         let mut paths = base_state.paths.clone();
         paths.strata_port = port;
         paths.llama_port = 1;
+        paths.llama_server_exe = paths.root.join("motor-yok.exe");
         let state = Arc::new(AppState {
             paths,
             http: Client::new(),
@@ -4771,6 +4777,7 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
     paths.web_port = addr.port();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -5024,6 +5031,7 @@ async fn regression_send_waits_for_compaction_and_queued_messages_survive_compac
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -5185,6 +5193,7 @@ async fn regression_send_retries_503_model_loading_until_ready_and_status_expose
     let mut paths = base_state.paths.clone();
     paths.strata_port = 1;
     paths.llama_port = llm_port;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),
@@ -5524,6 +5533,7 @@ data: [DONE]\n\n"
     let mut paths = base_state.paths.clone();
     paths.strata_port = 1;
     paths.llama_port = llm_port;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     fs::write(
         &paths.qwen_yaml,
         "models:\n  demo:\n    max_tokens: 4096\n    provider_opts:\n      context_size: 32768\nagents:\n  minus:\n    model: demo\n    max_iterations: 9\n",
@@ -6151,6 +6161,7 @@ async fn regression_m22_eval_compare_battle_and_auth() {
     let mut paths = base_state.paths.clone();
     paths.strata_port = 1;
     paths.llama_port = 1;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     let state = Arc::new(AppState {
         paths,
         http: Client::new(),

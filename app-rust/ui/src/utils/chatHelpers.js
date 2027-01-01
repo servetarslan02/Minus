@@ -201,9 +201,10 @@ export function summarizeToolArgs(args) {
   return s.slice(0, 72);
 }
 
-const PLACEHOLDER_CALL_ID = /^call_\d+_t?\d+$/;
+// Sunucunun kendi yazdığı geçici kimlik. Gerçek kimlikler de `call_<zaman>_<sıra>` olabilir; tur ve sıra sayısı kısadır.
+const PLACEHOLDER_CALL_ID = /^call_\d{1,4}_t?\d{1,3}$/;
 
-export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resultDelta, result, stdout, stderr, exitCode, isError, durationMs, cached, offloadedPath, done, partial }) {
+export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resultDelta, result, stdout, stderr, exitCode, isError, durationMs, cached, offloadedPath, fileChanges, done, partial }) {
   const next = [...(blocks || [])];
   const lowerName = String(name || "").toLowerCase();
   const isBg =
@@ -268,6 +269,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
       durationMs: durationMs !== undefined ? durationMs : prev.durationMs,
       cached: cached !== undefined ? !!cached : prev.cached,
       offloadedPath: offloadedPath !== undefined ? offloadedPath : prev.offloadedPath,
+      fileChanges: fileChanges !== undefined ? fileChanges : prev.fileChanges,
       done: done !== undefined ? done : prev.done,
       partial: partial !== undefined ? partial : prev.partial,
       endedAt: done ? now : prev.endedAt,
@@ -291,6 +293,7 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
       durationMs: durationMs || 0,
       cached: !!cached,
       offloadedPath: offloadedPath || "",
+      fileChanges,
       done: !!done,
       partial: !!partial,
       startedAt: now,
@@ -300,6 +303,11 @@ export function upsertToolBlock(blocks, { id, name, argsDelta, argsReplace, resu
     });
   }
   return next;
+}
+
+/** Yanıt bitti ya da durduruldu: sonucu gelmemiş araç artık çalışmıyordur, kartı "çalışıyor" kalmaz. */
+export function settleToolBlocks(blocks) {
+  return (blocks || []).map((b) => (b?.type === "tool" && !b.done ? { ...b, done: true, partial: false, aborted: true } : b));
 }
 
 /** Kartın başlattığı işin güncel durumu. İş numaraları Minus açılınca baştan başlar; bu yüzden süreç numarası da tutmalı. */
@@ -373,30 +381,35 @@ export function extractPlainText(msg) {
   return msg.content || "";
 }
 
-/** Ardışık 2+ araç bloğunu tek katlanabilir işlem grubunda toplar (Progressive Disclosure). */
+const isBlankText = (b) => b?.type === "text" && !String(b.text || "").trim();
+
+/**
+ * Art arda 2+ aracı tek iş grubunda toplar. İki aracın arasındaki düşünme ve boş metin grubu bölmez, grubun içinde kalır;
+ * ilk araçtan önceki ve son araçtan sonraki düşünme kendi satırında durur.
+ */
 export function groupAssistantBlocks(blocks) {
   const list = Array.isArray(blocks) ? blocks : [];
   const out = [];
   let i = 0;
   while (i < list.length) {
     const b = list[i];
-    if (b && b.type === "tool") {
-      const items = [{ block: b, index: i }];
-      let j = i + 1;
-      while (j < list.length && list[j] && list[j].type === "tool") {
-        items.push({ block: list[j], index: j });
-        j += 1;
-      }
-      if (items.length >= 2) {
-        out.push({ kind: "tool_group", items, firstIndex: i });
-      } else {
-        out.push({ kind: "block", block: b, index: i });
-      }
-      i = j;
-    } else {
-      out.push({ kind: "block", block: b, index: i });
+    if (b?.type !== "tool") {
+      if (!isBlankText(b)) out.push({ kind: "block", block: b, index: i });
       i += 1;
+      continue;
     }
+    let end = i;
+    for (let j = i + 1; j < list.length; j++) {
+      if (list[j]?.type === "tool") end = j;
+      else if (list[j]?.type !== "reasoning" && !isBlankText(list[j])) break;
+    }
+    if (end === i) out.push({ kind: "block", block: b, index: i });
+    else {
+      const items = [];
+      for (let j = i; j <= end; j++) if (!isBlankText(list[j])) items.push({ block: list[j], index: j });
+      out.push({ kind: "tool_group", items, firstIndex: i });
+    }
+    i = end + 1;
   }
   return out;
 }
@@ -415,9 +428,11 @@ export function summarizeToolGroup(items) {
   let totalDurMs = 0;
   let errCount = 0;
   let runningBlock = null;
+  let total = 0;
   for (const it of items || []) {
     const b = it?.block || it;
-    if (!b) continue;
+    if (!b || (b.type && b.type !== "tool")) continue;
+    total += 1;
     const name = String(b.name || "");
     if (READ_TOOL_NAMES.has(name)) readCnt += 1;
     else if (SEARCH_TOOL_NAMES.has(name)) searchCnt += 1;
@@ -436,7 +451,7 @@ export function summarizeToolGroup(items) {
   if (shellCnt > 0) parts.push(`${shellCnt} komut`);
   if (otherCnt > 0) parts.push(`${otherCnt} diğer`);
   return {
-    total: (items || []).length,
+    total,
     breakdown: parts.join(", "),
     totalDurMs,
     errCount,

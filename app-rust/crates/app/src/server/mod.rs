@@ -98,6 +98,7 @@ mod agent_mcp_bridge;
 mod agent_schema;
 pub(crate) mod background;
 mod engine_watch;
+mod file_changes;
 mod agent_tools_exec;
 mod mcp_call;
 mod shell_host;

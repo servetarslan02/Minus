@@ -105,6 +105,7 @@ async fn world(status: u16, steps: Vec<Step>) -> World {
     paths.modeller_ini = dir.join("modeller.ini");
     paths.strata_port = 1;
     paths.llama_port = engine_port;
+    paths.llama_server_exe = paths.root.join("motor-yok.exe");
     std::fs::write(&paths.qwen_yaml, "models:\n  Yerel:\n    provider: llama\n    provider_opts:\n      context_size: 65536\nagents:\n  minus:\n    model: Yerel\n").unwrap();
     let state = Arc::new(AppState {
         paths,
