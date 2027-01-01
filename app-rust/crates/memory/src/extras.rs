@@ -1,9 +1,9 @@
-//! `library.db` (prompt şablonları & sohbet klasörleri), `characters.db` (karakter kartları)
+//! `library.db` (hazır komut şablonları), `characters.db` (karakter kartları)
 //! ve `@skill` katı mention kontratı (kod/e-posta/URL hariç, 32 KB bütçe).
 
 use crate::{open_sqlite_ro, with_db_write};
 use minus_core::now_ms;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -13,12 +13,13 @@ use std::{
 
 pub const MAX_TEMPLATE_TITLE_CHARS: usize = 200;
 pub const MAX_TEMPLATE_CATEGORY_CHARS: usize = 64;
-pub const MAX_TEMPLATE_CONTENT_CHARS: usize = 32_000;
+pub const MAX_TEMPLATE_CONTENT_CHARS: usize = 64_000;
 pub const MAX_CHARACTER_NAME_CHARS: usize = 120;
-pub const MAX_CHARACTER_SYSTEM_PROMPT_CHARS: usize = 16_000;
-pub const MAX_CHARACTER_FIRST_MSG_CHARS: usize = 4_000;
-pub const MAX_CHARACTER_TAGS_CHARS: usize = 400;
+pub const MAX_CHARACTER_SYSTEM_PROMPT_CHARS: usize = 32_000;
+pub const MAX_CHARACTER_FIRST_MSG_CHARS: usize = 16_000;
+pub const MAX_CHARACTER_TAGS_CHARS: usize = 512;
 
+/// Başlık gibi kısa alanlar: tek satıra iner, uzunu kırpılır.
 fn clip_single_line(s: &str, max_chars: usize) -> String {
     let cleaned: String = s
         .chars()
@@ -32,17 +33,46 @@ fn clip_single_line(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn clip_multiline(s: &str, max_chars: usize) -> String {
+/// Uzun metin alanları sessizce kırpılmaz: kullanıcı sonunun kaybolduğunu fark etmezdi.
+fn bounded_text(what: &str, s: &str, max_chars: usize) -> Result<String, String> {
     let cleaned: String = s
         .chars()
         .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect();
-    let t = cleaned.trim();
-    if t.chars().count() <= max_chars {
-        t.to_string()
-    } else {
-        t.chars().take(max_chars).collect()
+    let text = cleaned.trim();
+    let length = text.chars().count();
+    if length > max_chars {
+        return Err(format!("{what} en fazla {max_chars} karakter olabilir ({length} karakter verildi)."));
     }
+    Ok(text.to_string())
+}
+
+/// Tablodaki satırlar. Dosya ya da tablo henüz yoksa liste boştur; okunamıyorsa hata döner ki kayıtlar silinmiş sanılmasın.
+fn read_rows<T>(db_path: &Path, table: &str, sql: &str, row: impl Fn(&rusqlite::Row) -> rusqlite::Result<T>) -> Result<Vec<T>, String> {
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let failed = |e: rusqlite::Error| format!("{} okunamadı: {e}", db_path.file_name().unwrap_or_default().to_string_lossy());
+    let conn = open_sqlite_ro(db_path).map_err(failed)?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(failed)?;
+    if !crate::table_exists(&conn, table) {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(sql).map_err(failed)?;
+    stmt.query_map([], |r| row(r)).and_then(Iterator::collect).map_err(failed)
+}
+
+fn delete_row(db_path: &Path, table: &str, id: i64) -> Result<usize, String> {
+    if id <= 0 || !db_path.exists() {
+        return Ok(0);
+    }
+    with_db_write(db_path, |conn| {
+        if crate::table_exists(conn, table) {
+            conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id])
+        } else {
+            Ok(0)
+        }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -51,105 +81,71 @@ pub struct LibraryStore {
 }
 
 impl LibraryStore {
-    /// Hafif kurucu: salt-okunur `list_templates()` çağrılarında SQLite yazma kilidi almaz.
+    /// Hafif kurucu: salt okunur listeleme SQLite yazma kilidi almaz, dosya da oluşturmaz.
     pub fn new(data_dir: &Path) -> Self {
-        let db_path = data_dir.join("veri").join("library.db");
-        Self { db_path }
+        Self { db_path: data_dir.join("veri").join("library.db") }
     }
 
-    fn ensure_schema_on(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS prompt_templates (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT 'genel',
-                content TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sidebar_sections (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                sort_order INTEGER NOT NULL DEFAULT 0
-            );",
-        )
-    }
-
+    /// Aynı başlık ve içerik ikinci kez eklenmez, var olanın kimliği döner.
     pub fn add_template(&self, title: &str, category: &str, content: &str) -> Result<i64, String> {
-        let clean_content = clip_multiline(content, MAX_TEMPLATE_CONTENT_CHARS);
-        if clean_content.is_empty() {
+        let content = bounded_text("Şablon içeriği", content, MAX_TEMPLATE_CONTENT_CHARS)?;
+        if content.is_empty() {
             return Err("Şablon içeriği boş olamaz.".to_string());
         }
-        let clean_title = {
-            let t = clip_single_line(title, MAX_TEMPLATE_TITLE_CHARS);
-            if t.is_empty() { "Şablon".to_string() } else { t }
-        };
-        let clean_cat = {
-            let c = clip_single_line(category, MAX_TEMPLATE_CATEGORY_CHARS);
-            if c.is_empty() { "genel".to_string() } else { c }
-        };
+        let or = |text: String, fallback: &str| if text.is_empty() { fallback.to_string() } else { text };
+        let title = or(clip_single_line(title, MAX_TEMPLATE_TITLE_CHARS), "Şablon");
+        let category = or(clip_single_line(category, MAX_TEMPLATE_CATEGORY_CHARS), "genel");
         with_db_write(&self.db_path, |conn| {
-            Self::ensure_schema_on(conn)?;
-            conn.execute(
-                "INSERT INTO prompt_templates (title, category, content, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![clean_title, clean_cat, clean_content, now_ms()],
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS prompt_templates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'genel',
+                    content TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );",
             )?;
-            Ok(conn.last_insert_rowid())
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let same: Option<i64> = tx
+                .query_row("SELECT id FROM prompt_templates WHERE title = ?1 AND content = ?2", params![title, content], |r| r.get(0))
+                .optional()?;
+            let id = match same {
+                Some(id) => {
+                    tx.execute("UPDATE prompt_templates SET category = ?2 WHERE id = ?1", params![id, category])?;
+                    id
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO prompt_templates (title, category, content, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                        params![title, category, content, now_ms()],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            };
+            tx.commit()?;
+            Ok(id)
         })
     }
 
     pub fn delete_template(&self, id: i64) -> Result<usize, String> {
-        if id <= 0 || !self.db_path.exists() {
-            return Ok(0);
-        }
-        with_db_write(&self.db_path, |conn| {
-            if crate::table_exists(conn, "prompt_templates") {
-                conn.execute("DELETE FROM prompt_templates WHERE id = ?1", params![id])
-            } else {
-                Ok(0)
-            }
+        delete_row(&self.db_path, "prompt_templates", id)
+    }
+
+    pub fn templates(&self) -> Result<Vec<Value>, String> {
+        read_rows(&self.db_path, "prompt_templates", "SELECT id, title, category, content, created_at_ms FROM prompt_templates ORDER BY id DESC", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "category": r.get::<_, String>(2)?,
+                "content": r.get::<_, String>(3)?,
+                "created_at_ms": r.get::<_, i64>(4)?,
+            }))
         })
     }
 
+    /// `templates`'in hatayı günlüğe yazıp boş liste dönen hâli; hata gösteremeyen çağıranlar için.
     pub fn list_templates(&self) -> Vec<Value> {
-        if !self.db_path.exists() {
-            return Vec::new();
-        }
-        let conn = match open_sqlite_ro(&self.db_path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[minus-library] library.db okuma hatası: {e}");
-                return Vec::new();
-            }
-        };
-        if !crate::table_exists(&conn, "prompt_templates") {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        match conn.prepare(
-            "SELECT id, title, category, content, created_at_ms FROM prompt_templates ORDER BY id DESC",
-        ) {
-            Ok(mut stmt) => match stmt.query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "category": r.get::<_, String>(2)?,
-                    "content": r.get::<_, String>(3)?,
-                    "created_at_ms": r.get::<_, i64>(4)?,
-                }))
-            }) {
-                Ok(rows) => {
-                    for row in rows {
-                        match row {
-                            Ok(v) => out.push(v),
-                            Err(e) => eprintln!("[minus-library] şablon satırı okuma hatası: {e}"),
-                        }
-                    }
-                }
-                Err(e) => eprintln!("[minus-library] prompt_templates sorgu hatası: {e}"),
-            },
-            Err(e) => eprintln!("[minus-library] prompt_templates hazırlama hatası: {e}"),
-        }
-        out
+        self.templates().inspect_err(|e| eprintln!("[minus-library] {e}")).unwrap_or_default()
     }
 }
 
@@ -168,99 +164,51 @@ pub struct CharacterStore {
 }
 
 impl CharacterStore {
-    /// Hafif kurucu: salt-okunur `list()` çağrılarında SQLite yazma kilidi almaz.
+    /// Hafif kurucu: salt okunur listeleme SQLite yazma kilidi almaz, dosya da oluşturmaz.
     pub fn new(data_dir: &Path) -> Self {
-        let db_path = data_dir.join("veri").join("characters.db");
-        Self { db_path }
+        Self { db_path: data_dir.join("veri").join("characters.db") }
     }
 
-    fn ensure_schema_on(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS characters (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                system_prompt TEXT NOT NULL,
-                first_message TEXT NOT NULL DEFAULT '',
-                tags TEXT NOT NULL DEFAULT ''
-            );",
-        )
-    }
-
+    /// Karakteri ekler; aynı adda karakter varsa onu günceller.
     pub fn upsert(&self, name: &str, system_prompt: &str, first_message: &str, tags: &str) -> Result<i64, String> {
-        let clean_name = clip_single_line(name, MAX_CHARACTER_NAME_CHARS);
-        if clean_name.is_empty() {
+        let name = clip_single_line(name, MAX_CHARACTER_NAME_CHARS);
+        if name.is_empty() {
             return Err("Karakter adı gerekli.".to_string());
         }
-        let clean_sys = clip_multiline(system_prompt, MAX_CHARACTER_SYSTEM_PROMPT_CHARS);
-        let clean_first = clip_multiline(first_message, MAX_CHARACTER_FIRST_MSG_CHARS);
-        let clean_tags = clip_single_line(tags, MAX_CHARACTER_TAGS_CHARS);
+        let system_prompt = bounded_text("Karakter talimatı", system_prompt, MAX_CHARACTER_SYSTEM_PROMPT_CHARS)?;
+        let first_message = bounded_text("İlk mesaj", first_message, MAX_CHARACTER_FIRST_MSG_CHARS)?;
+        let tags = clip_single_line(tags, MAX_CHARACTER_TAGS_CHARS);
         with_db_write(&self.db_path, |conn| {
-            Self::ensure_schema_on(conn)?;
-            conn.execute(
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS characters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    system_prompt TEXT NOT NULL,
+                    first_message TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT ''
+                );",
+            )?;
+            conn.query_row(
                 "INSERT INTO characters (name, system_prompt, first_message, tags) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(name) DO UPDATE SET system_prompt = excluded.system_prompt, first_message = excluded.first_message, tags = excluded.tags",
-                params![clean_name, clean_sys, clean_first, clean_tags],
-            )?;
-            let id: i64 = conn.query_row(
-                "SELECT id FROM characters WHERE name = ?1",
-                params![clean_name],
+                 ON CONFLICT(name) DO UPDATE SET system_prompt = excluded.system_prompt, first_message = excluded.first_message, tags = excluded.tags
+                 RETURNING id",
+                params![name, system_prompt, first_message, tags],
                 |r| r.get(0),
-            )?;
-            Ok(id)
+            )
         })
     }
 
     pub fn delete(&self, id: i64) -> Result<usize, String> {
-        if id <= 0 || !self.db_path.exists() {
-            return Ok(0);
-        }
-        with_db_write(&self.db_path, |conn| {
-            if crate::table_exists(conn, "characters") {
-                conn.execute("DELETE FROM characters WHERE id = ?1", params![id])
-            } else {
-                Ok(0)
-            }
-        })
+        delete_row(&self.db_path, "characters", id)
     }
 
-    pub fn list(&self) -> Vec<CharacterCard> {
-        if !self.db_path.exists() {
-            return Vec::new();
-        }
-        let conn = match open_sqlite_ro(&self.db_path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[minus-characters] characters.db okuma hatası: {e}");
-                return Vec::new();
-            }
-        };
-        if !crate::table_exists(&conn, "characters") {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        match conn.prepare("SELECT id, name, system_prompt, first_message, tags FROM characters ORDER BY name ASC") {
-            Ok(mut stmt) => match stmt.query_map([], |r| {
-                Ok(CharacterCard {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    system_prompt: r.get(2)?,
-                    first_message: r.get(3)?,
-                    tags: r.get(4)?,
-                })
-            }) {
-                Ok(rows) => {
-                    for row in rows {
-                        match row {
-                            Ok(card) => out.push(card),
-                            Err(e) => eprintln!("[minus-characters] karakter satırı okuma hatası: {e}"),
-                        }
-                    }
-                }
-                Err(e) => eprintln!("[minus-characters] characters sorgu hatası: {e}"),
-            },
-            Err(e) => eprintln!("[minus-characters] characters hazırlama hatası: {e}"),
-        }
-        out
+    pub fn list(&self) -> Result<Vec<CharacterCard>, String> {
+        let mut cards = read_rows(&self.db_path, "characters", "SELECT id, name, system_prompt, first_message, tags FROM characters", |r| {
+            Ok(CharacterCard { id: r.get(0)?, name: r.get(1)?, system_prompt: r.get(2)?, first_message: r.get(3)?, tags: r.get(4)? })
+        })?;
+        // SQLite'ın sırası bayt sırasıdır: `Çağla` ve `İpek` en sona düşerdi.
+        cards.sort_by_cached_key(|c| crate::sort_key_tr(&c.name));
+        Ok(cards)
     }
 }
 
@@ -726,7 +674,7 @@ mod tests {
 
         let chars = CharacterStore::new(&tmp);
         chars.upsert("Mimar", "Sen kıdemli Rust mimarısın.", "Merhaba!", "rust").unwrap();
-        assert_eq!(chars.list().len(), 1);
+        assert_eq!(chars.list().unwrap().len(), 1);
 
         let sdir = tmp.join("skills");
         fs::create_dir_all(sdir.join("kodlama")).unwrap();
@@ -773,7 +721,7 @@ mod tests {
         // P0-2: Alt klasör ve gizli dosya adı reddi + 2 MB üstü içerik reddi + atomik yazma
         assert!(crate::save_note(&notes_dir, "alt/not.md", "icerik").is_err());
         assert!(crate::save_note(&notes_dir, ".gizli.md", "icerik").is_err());
-        let over_2mb = "a".repeat(crate::notes_skills::MAX_NOTE_BYTES + 1);
+        let over_2mb = "a".repeat(crate::MAX_NOTE_BYTES + 1);
         assert!(crate::save_note(&notes_dir, "dev.md", &over_2mb).is_err());
 
         // Atomik yazma + filtrelenmiş/alfabetik list_notes + gizli/non-md izolasyonu
@@ -805,7 +753,7 @@ mod tests {
         assert!(lib.list_templates().is_empty());
         assert!(!tmp.join("veri").join("library.db").exists(), "GET list DB oluşturmamalı");
         let chars = CharacterStore::new(&tmp);
-        assert!(chars.list().is_empty());
+        assert!(chars.list().unwrap().is_empty());
         assert!(!tmp.join("veri").join("characters.db").exists(), "GET list DB oluşturmamalı");
 
         // P1-2 & P1-1: LibraryStore doğrulama + uzunluk tavanı + delete_template
@@ -820,12 +768,13 @@ mod tests {
 
         // P1-2 & P1-1: CharacterStore doğrulama + uzunluk tavanı + delete
         assert!(chars.upsert("   ", "sys", "", "").is_err());
-        let cid = chars.upsert("Mimar", &"S".repeat(20_000), "Selam", "rust").unwrap();
-        let clist = chars.list();
+        assert!(chars.upsert("Mimar", &"S".repeat(MAX_CHARACTER_SYSTEM_PROMPT_CHARS + 1), "", "").is_err(), "uzun metin sessizce kırpılmaz");
+        let cid = chars.upsert("Mimar", &"S".repeat(MAX_CHARACTER_SYSTEM_PROMPT_CHARS), "Selam", "rust").unwrap();
+        let clist = chars.list().unwrap();
         assert_eq!(clist.len(), 1);
         assert_eq!(clist[0].system_prompt.chars().count(), MAX_CHARACTER_SYSTEM_PROMPT_CHARS);
         assert_eq!(chars.delete(cid).unwrap(), 1);
-        assert!(chars.list().is_empty());
+        assert!(chars.list().unwrap().is_empty());
 
         // P2-1: UTF-8 BOM + CRLF frontmatter extract_skill_description
         let bom_skill = "\u{feff}---\r\ndescription: \"BOM ve CRLF açıklaması\"\r\n---\r\n# Başlık";
@@ -912,7 +861,7 @@ mod tests {
         chars
             .upsert("Mimar\x00\nBot", "Sistem\nSatır2\x07", "Selam\x00", "rust\x1b\ntag")
             .unwrap();
-        let clist = chars.list();
+        let clist = chars.list().unwrap();
         assert_eq!(clist.len(), 1);
         assert_eq!(clist[0].name, "Mimar Bot");
         assert_eq!(clist[0].system_prompt, "Sistem\nSatır2");
@@ -981,5 +930,41 @@ mod tests {
         assert!(md.contains("edit_file"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn templates_and_characters_report_damage_instead_of_looking_empty() {
+        let tmp = std::env::temp_dir().join(format!("minus_ext_damage_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("veri")).unwrap();
+        for file in ["library.db", "characters.db"] {
+            fs::write(tmp.join("veri").join(file), "bu bir veritabanı değil, bozulmuş bir dosya ".repeat(200)).unwrap();
+        }
+        assert!(LibraryStore::new(&tmp).templates().unwrap_err().contains("library.db okunamadı"));
+        assert!(CharacterStore::new(&tmp).list().unwrap_err().contains("characters.db okunamadı"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn long_text_is_refused_and_repeated_templates_stay_single() {
+        let tmp = std::env::temp_dir().join(format!("minus_ext_long_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let lib = LibraryStore::new(&tmp);
+        let long = "ş".repeat(40_000);
+        lib.add_template("Uzun", "kod", &long).unwrap();
+        assert_eq!(lib.list_templates()[0]["content"].as_str().unwrap().chars().count(), 40_000, "sonu kesilmemeli");
+        assert!(lib.add_template("Çok uzun", "kod", &"ş".repeat(MAX_TEMPLATE_CONTENT_CHARS + 1)).is_err());
+        let first = lib.add_template("A", "genel", "x").unwrap();
+        assert_eq!(lib.add_template("A", "kod", "x").unwrap(), first);
+        assert_eq!(lib.list_templates().len(), 2);
+        let chars = CharacterStore::new(&tmp);
+        for name in ["Zeki", "İpek", "ahmet", "Çağla"] {
+            chars.upsert(name, "", "", "").unwrap();
+        }
+        let id = chars.upsert("İpek", "yeni", "", "").unwrap();
+        let list = chars.list().unwrap();
+        assert_eq!(list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["ahmet", "Çağla", "İpek", "Zeki"]);
+        assert!(list.iter().any(|c| c.id == id && c.system_prompt == "yeni"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

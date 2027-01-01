@@ -170,52 +170,27 @@ pub async fn api_rag_ingest_file(
     }
 }
 
-pub async fn api_library_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub async fn api_library_list(State(state): State<Arc<AppState>>) -> Response {
     let data_dir = state.paths.data_dir.clone();
-    let templates = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).list_templates())
+    let res = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).templates())
         .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "templates": templates }))
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(templates) => Json(json!({ "ok": true, "templates": templates })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
-const MAX_LIBRARY_TITLE_CHARS: usize = 200;
-const MAX_LIBRARY_CAT_CHARS: usize = 64;
-const MAX_LIBRARY_CONTENT_CHARS: usize = 64_000;
-const MAX_CHAR_NAME_CHARS: usize = 120;
-const MAX_CHAR_SYS_CHARS: usize = 32_000;
-const MAX_CHAR_FIRST_CHARS: usize = 16_000;
-const MAX_CHAR_TAGS_CHARS: usize = 512;
 const MAX_QUEUE_CONTENT_CHARS: usize = 32_000;
 
 pub async fn api_library_add(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Şablon").trim().to_string();
-    let cat = body.get("category").and_then(|v| v.as_str()).unwrap_or("genel").trim().to_string();
-    let content = body
-        .get("content")
-        .or_else(|| body.get("prompt"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if content.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Şablon içeriği boş olamaz." })),
-        )
-            .into_response();
-    }
-    if title.chars().count() > MAX_LIBRARY_TITLE_CHARS
-        || cat.chars().count() > MAX_LIBRARY_CAT_CHARS
-        || content.chars().count() > MAX_LIBRARY_CONTENT_CHARS
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Şablon alanı uzunluk üst sınırını aşıyor." })),
-        )
-            .into_response();
-    }
+    let text = |key: &str| body.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let title = text("title").unwrap_or_default();
+    let cat = text("category").unwrap_or_default();
+    let content = text("content").or_else(|| text("prompt")).unwrap_or_default();
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).add_template(&title, &cat, &content))
         .await
@@ -247,40 +222,23 @@ pub async fn api_library_delete(
     }
 }
 
-pub async fn api_characters_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub async fn api_characters_list(State(state): State<Arc<AppState>>) -> Response {
     let data_dir = state.paths.data_dir.clone();
-    let characters = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).list())
+    let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).list())
         .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "characters": characters }))
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(characters) => Json(json!({ "ok": true, "characters": characters })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 pub async fn api_characters_upsert(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let sys = body.get("system_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let first = body.get("first_message").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let tags = body.get("tags").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if name.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Karakter adı gerekli." })),
-        )
-            .into_response();
-    }
-    if name.chars().count() > MAX_CHAR_NAME_CHARS
-        || sys.chars().count() > MAX_CHAR_SYS_CHARS
-        || first.chars().count() > MAX_CHAR_FIRST_CHARS
-        || tags.chars().count() > MAX_CHAR_TAGS_CHARS
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Karakter alanı uzunluk üst sınırını aşıyor." })),
-        )
-            .into_response();
-    }
+    let text = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (name, sys, first, tags) = (text("name"), text("system_prompt"), text("first_message"), text("tags"));
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).upsert(&name, &sys, &first, &tags))
         .await

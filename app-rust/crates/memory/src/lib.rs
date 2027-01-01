@@ -73,6 +73,20 @@ pub fn normalize_tr_lower(s: &str) -> String {
     s.to_lowercase().replace('\u{0307}', "").replace('ı', "i")
 }
 
+/// Türk alfabesine göre sıralama anahtarı: `ç` c'den, `ı` h'den, `ş` s'den hemen sonra gelir.
+pub(crate) fn sort_key_tr(s: &str) -> Vec<u32> {
+    let after = |c: char| (u32::from(c) << 1) | 1;
+    s.replace('I', "ı").to_lowercase().chars().filter(|c| *c != '\u{0307}').map(|c| match c {
+        'ç' => after('c'),
+        'ğ' => after('g'),
+        'ı' => after('h'),
+        'ö' => after('o'),
+        'ş' => after('s'),
+        'ü' => after('u'),
+        c => u32::from(c) << 1,
+    }).collect()
+}
+
 pub(crate) fn merge_keywords_tr(a: &str, b: &str) -> String {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
@@ -367,6 +381,7 @@ pub mod compactions;
 pub mod context;
 pub mod graph;
 pub mod maintenance;
+mod notes;
 pub mod notes_skills;
 pub use context::{build_prompt_context, build_session_start_context};
 pub use graph::{
@@ -381,9 +396,12 @@ pub use maintenance::{
     record_memory_episode, retention_clean_sessions, retention_clean_sessions_excluding,
     retention_find_old_sessions, search_sessions_history,
 };
+pub use notes::{
+    delete_note, list_notes, note_versions, read_note, read_note_version, save_note, search_notes, similar_notes, NoteVersion, MAX_NOTE_BYTES,
+};
 pub use notes_skills::{
-    delete_note, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
-    list_notes, list_skills, load_global_summary, read_note, save_global_summary, save_note, save_skill, search_notes,
+    delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
+    list_skills, load_global_summary, save_global_summary, save_skill,
     resolve_skill_dir, upsert_skill_index, MAX_SKILL_BYTES,
 };
 
