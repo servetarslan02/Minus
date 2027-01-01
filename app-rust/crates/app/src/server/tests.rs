@@ -3636,10 +3636,8 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
 
     let state = Arc::new(state_raw);
 
-    // =========================================================================
-    // A) 17 / 17 GERÇEK SKILL DOĞRULAMASI (beceri_oku + beceri_ara)
-    // =========================================================================
-    for sname in &expected_skills {
+    //     // A) 17 / 17 GERÇEK SKILL DOĞRULAMASI (beceri_oku + beceri_ara)
+    //     for sname in &expected_skills {
         let read_res = execute_agent_tool(&state, "read_skill", &json!({ "name": sname }));
         assert!(
             !read_res.combined.starts_with("Beceri okuma hatası") && read_res.combined.len() > 80,
@@ -3660,10 +3658,8 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
         "17 skill katalogda aranabilir olmalı: {skill_search}"
     );
 
-    // =========================================================================
-    // B) 21 ÇEKİRDEK TOOL — HER BİRİNDE GERÇEK SONUÇ DOĞRULAMASI
-    // =========================================================================
-    // 1. powershell
+    //     // B) 21 ÇEKİRDEK TOOL — HER BİRİNDE GERÇEK SONUÇ DOĞRULAMASI
+    //     // 1. powershell
     let r_dir = execute_agent_tool(&state, "powershell", &json!({ "command": "Get-ChildItem $env:SystemRoot -Filter explorer.exe" }));
     assert!(!r_dir.is_error && r_dir.combined.contains("explorer.exe") && r_dir.combined.contains("[Hint: find_files"), "{r_dir:?}");
     let r_ps = execute_agent_tool(&state, "powershell", &json!({ "command": "Write-Output 'CORE_PS_OK_İÖÜ'" }));
@@ -3787,10 +3783,8 @@ async fn real_all_44_tools_and_all_17_skills_verified_execution() {
     let td_ls = execute_agent_tool(&state, "manage_todos", &json!({ "action": "list" }));
     assert!(td_ls.combined.contains("44 arac testi"), "todo_yonet ekleneni listelemeli: {}", td_ls.combined);
 
-    // =========================================================================
-    // C) 23 UZMAN TOOL — HER BİRİNDE GERÇEK SONUÇ DOĞRULAMASI
-    // =========================================================================
-    // 1. proje_analiz
+    //     // C) 23 UZMAN TOOL — HER BİRİNDE GERÇEK SONUÇ DOĞRULAMASI
+    //     // 1. proje_analiz
     let pa = execute_agent_tool(&state, "analyze_project", &json!({ "path": "." }));
     assert!(pa.combined.to_lowercase().contains("rust"), "proje_analiz Rust projesini tanımalı: {}", pa.combined);
 
@@ -6762,3 +6756,5 @@ mod motor_testleri;
 
 #[path = "yukleme_testleri.rs"]
 mod yukleme_testleri;
+#[path = "ofis_testleri.rs"]
+mod ofis_testleri;

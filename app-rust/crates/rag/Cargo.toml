@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+calamine = "0.41.0"
 encoding_rs = "0.8.44"
 pdf_oxide = { version = "0.3.82", default-features = false, features = ["legacy-crypto"] }
 quick-xml = "0.42.0"

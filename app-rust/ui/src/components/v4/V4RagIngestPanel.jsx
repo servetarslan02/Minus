@@ -60,7 +60,7 @@ export default function V4RagIngestPanel({
 
       {ingestMode === "folder" && (
         <div className="space-y-2.5">
-          <FieldLabel>Klasör Yolu (Markdown, Kod, Metin)</FieldLabel>
+          <FieldLabel>Klasör Yolu (PDF, Office, Markdown, Kod, Metin)</FieldLabel>
           <input
             value={folderPath}
             onChange={(e) => setFolderPath(e.target.value)}
@@ -82,7 +82,7 @@ export default function V4RagIngestPanel({
 
       {ingestMode === "file" && (
         <div className="space-y-2.5">
-          <FieldLabel>Dosya Yolu (PDF, DOCX, PNG/JPG OCR, TXT)</FieldLabel>
+          <FieldLabel>Dosya Yolu (PDF, Word, Excel, PowerPoint, PNG/JPG OCR, TXT)</FieldLabel>
           <input
             value={filePath}
             onChange={(e) => setFilePath(e.target.value)}

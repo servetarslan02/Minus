@@ -400,7 +400,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                     ref={fileRef}
                     type="file"
                     multiple
-                    accept="image/*,.pdf,.docx,.txt,.md,.rs,.js,.jsx,.ts,.tsx,.py,.cs,.json,.yaml,.yml,.toml,.csv,.html,.css,.sql"
+                    accept="image/*,.pdf,.docx,.xlsx,.xlsm,.xlsb,.xls,.pptx,.pptm,.ppsx,.txt,.md,.rs,.js,.jsx,.ts,.tsx,.py,.cs,.json,.yaml,.yml,.toml,.csv,.html,.css,.sql"
                     hidden
                     onChange={(e) => {
                       const files = Array.from(e.target.files || []);

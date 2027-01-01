@@ -6,7 +6,7 @@ use axum::{
 };
 use minus_agent::{AppState, GenerationRunStore};
 use minus_memory::{CharacterStore, LibraryStore};
-use minus_rag::{decode_text, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic, RagStore, MAX_DOCUMENT_BYTES};
+use minus_rag::{decode_text, extract_document, extract_image_ocr_windows, is_document, RagStore, MAX_DOCUMENT_BYTES};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 
@@ -97,7 +97,8 @@ fn validate_and_extract_rag_ingest_file(
         .unwrap_or("")
         .to_ascii_lowercase();
     let limit = match ext.as_str() {
-        "docx" | "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "webp" => MAX_DOCUMENT_BYTES,
+        "png" | "jpg" | "jpeg" | "bmp" | "webp" => MAX_DOCUMENT_BYTES,
+        ext if is_document(ext) => MAX_DOCUMENT_BYTES,
         _ => MAX_RAG_PLAIN_TEXT_BYTES,
     };
     if meta.len() > limit {
@@ -108,8 +109,8 @@ fn validate_and_extract_rag_ingest_file(
         ));
     }
     let text = match ext.as_str() {
-        "docx" => extract_docx_text(&canon),
-        "pdf" => extract_pdf_text_basic(&canon),
+        ext if is_document(ext) => extract_document(&canon),
+        "doc" | "ppt" => Err("Eski Office biçimi okunamıyor; .docx ya da .pptx olarak kaydedip ekleyin.".to_string()),
         "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&canon),
         _ => {
             use std::io::Read as _;
@@ -119,7 +120,7 @@ fn validate_and_extract_rag_ingest_file(
             if buf.len() as u64 > limit {
                 return Err("Dosya okuma sırasında boyut sınırını aştı.".to_string());
             }
-            decode_text(&buf).ok_or_else(|| "Dosya metin değil; yalnızca metin, PDF, Word ve resim dosyaları eklenebilir.".to_string())
+            decode_text(&buf).ok_or_else(|| "Dosya metin değil; yalnızca metin, PDF, Word, Excel, PowerPoint ve resim dosyaları eklenebilir.".to_string())
         }
     }?;
     let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
