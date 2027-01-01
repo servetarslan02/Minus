@@ -225,6 +225,17 @@ pub(super) fn resolve_safe_mcp_output_path(
 
 /// Köprülerin modele verdiği metnin üst sınırı (karakter).
 const BRIDGE_TEXT_MAX: usize = 14000;
+
+/// Uzun metni kısaltır ama sondaki resim bağlantılarını düşürmez; modele giden resim bu bağlantıdan bulunur.
+fn cut_keeping_images(text: &str) -> String {
+    if text.chars().count() <= BRIDGE_TEXT_MAX {
+        return text.to_string();
+    }
+    let cut = truncate_utf8_chars(text, BRIDGE_TEXT_MAX);
+    let lost = text.lines().filter(|l| l.starts_with("![") && !cut.contains(l)).collect::<Vec<_>>().join("\n");
+    if lost.is_empty() { cut } else { format!("{cut}\n{lost}") }
+}
+
 const MAX_MCP_IMAGE_B64_BYTES: usize = 28 * 1024 * 1024;
 pub(super) static MCP_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -255,18 +266,20 @@ fn save_mcp_image_bytes(
 /// MCP yanıtını modele verilecek metne çevirir: görseller dosyaya yazılıp bağlantısı verilir, gömülü belgeler metin olur.
 pub(super) fn mcp_content_text(root: &std::path::Path, val: &Value, explicit_save: Option<&str>, file_prefix: &str, img_label: &str) -> String {
     let text = |item: &Value, field: &str| item.pointer(field).and_then(Value::as_str).map(String::from);
-    let image = |item: &Value| -> Result<String, String> {
-        let b64 = item["data"].as_str().unwrap_or_default();
+    let image = |b64: &str, mime: &str| -> Result<String, String> {
         if b64.len() > MAX_MCP_IMAGE_B64_BYTES {
             return Err(format!("{img_label} boyutu üst sınırı aşıyor (en fazla 20 MiB)."));
         }
         let bytes = crate::v4::extras::decode_base64_simple(b64).map_err(|e| format!("{img_label} base64 çözülemedi: {e}"))?;
-        let mime = item["mimeType"].as_str().unwrap_or("image/png");
         let saved = save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix).map_err(|e| format!("{img_label} kaydedilemedi: {e}"))?;
         Ok(format!("{img_label} kaydedildi: {0}\n\n![{img_label}]({0})", saved.display()))
     };
     let parts: Vec<String> = val["content"].as_array().into_iter().flatten().filter_map(|item| match item["type"].as_str() {
-        Some("image") => Some(image(item).unwrap_or_else(|e| format!("Hata: {e}"))),
+        Some("image") => Some(image(item["data"].as_str().unwrap_or_default(), item["mimeType"].as_str().unwrap_or("image/png")).unwrap_or_else(|e| format!("Hata: {e}"))),
+        Some("resource") if item["resource"]["blob"].is_string() && item["resource"]["mimeType"].as_str().is_some_and(|m| m.starts_with("image/")) => {
+            let file = &item["resource"];
+            Some(image(file["blob"].as_str().unwrap_or_default(), file["mimeType"].as_str().unwrap_or_default()).unwrap_or_else(|e| format!("Hata: {e}")))
+        }
         Some("resource") => text(item, "/resource/text").or_else(|| Some(format!("[gömülü dosya: {}]", text(item, "/resource/uri")?))),
         Some("resource_link") => Some(format!("{}: {}", text(item, "/name").unwrap_or_default(), text(item, "/uri")?)),
         kind => text(item, "/text").or_else(|| Some(format!("[{} içerik döndü]", kind?))),
@@ -914,15 +927,16 @@ impl Bridge {
 /// Modele gösterilecek ekran ve sayfa görüntülerinin bağlantı adı; `tool_runner.rs` bunları resim olarak ekler.
 pub(super) const SCREEN_IMAGE_LABEL: &str = "Ekran Görüntüsü";
 pub(super) const BROWSER_IMAGE_LABEL: &str = "Tarayıcı Ekran Görüntüsü";
+pub(super) const SCULTA_IMAGE_LABEL: &str = "Sculta 3B Görsel";
 
 static TERMINATOR: Bridge = Bridge::new("minus:terminator");
 static SCULTA: Bridge = Bridge::new("minus:sculta");
 static PLAYWRIGHT: Bridge = Bridge::new("minus:playwright");
 
 /// Masaüstü araçlarını Windows üzerinden kendimiz yaparız; yalnızca bizde olmayan bir araç kuruluysa Terminator'a gider.
-pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, tool: &str, args: &Value) -> String {
+pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, who: &Caller, tool: &str, args: &Value) -> String {
     let exe_path = root.join("tools").join("terminator").join("terminator-mcp-agent.exe");
-    if let Some(text) = desktop_native::run(root, tool, args, exe_path.is_file()) {
+    if let Some(text) = desktop_native::run(root, who, tool, args, exe_path.is_file()) {
         return text;
     }
     if !exe_path.is_file() {
@@ -937,7 +951,7 @@ pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, tool: &str,
     let explicit_save = desktop_native::text_arg(args, &["output_path", "save_path", "path"]);
     match result {
         Ok(val) => {
-            let text = truncate_utf8_chars(&mcp_content_text(root, &val, explicit_save, "ekran", SCREEN_IMAGE_LABEL), BRIDGE_TEXT_MAX);
+            let text = cut_keeping_images(&mcp_content_text(root, &val, explicit_save, "ekran", SCREEN_IMAGE_LABEL));
             if is_error_result(&val) { format!("Hata: Terminator aracı ({tool}): {text}") } else { text }
         }
         Err(error) => format!("Hata: Terminator aracı ({tool}): {error}"),
@@ -959,7 +973,7 @@ pub(super) fn call_sculta_mcp_persistent(
     let _turn = SCULTA.turn();
     match SCULTA.call(&McpTarget::stdio(&find_node_exe(), &[&cli.to_string_lossy()]), tool, args.clone()) {
         Ok(val) => {
-            let text = truncate_utf8_chars(&mcp_content_text(root, &val, explicit_save, "sculta", "Sculta 3B Görsel"), BRIDGE_TEXT_MAX);
+            let text = cut_keeping_images(&mcp_content_text(root, &val, explicit_save, "sculta", SCULTA_IMAGE_LABEL));
             if is_error_result(&val) { format!("Hata: Sculta aracı ({tool}): {text}") } else { text }
         }
         Err(e) => format!("Hata: Sculta aracı ({tool}): {e}"),
@@ -1222,6 +1236,8 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
         return text.to_string();
     }
     let canon_out = fs::canonicalize(out_dir).ok();
+    // Playwright sayfada değişenleri de yazdıysa bütün ağaç ikinci kez verilmez.
+    let only_changes = text.contains("\n### Snapshot changes since ");
     const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
     let mut out = String::with_capacity(text.len() + 1024);
     for line in text.lines() {
@@ -1232,19 +1248,20 @@ pub(super) fn expand_playwright_snapshot_links(text: &str, out_dir: &std::path::
             && let Some(raw_path) = rest.strip_suffix(')')
             && let Some(ref canon_dir) = canon_out
         {
-            let raw_clean = raw_path.trim().replace('\\', "/");
-            // Yalnızca out_dir içindeki tek segmentli, symlink olmayan .yml/.yaml dosyalarına izin ver
-            let is_single_segment = !raw_clean.is_empty()
-                && !raw_clean.contains('/')
-                && !raw_clean.contains("..")
-                && !raw_clean.contains(':');
-            let p = std::path::Path::new(&raw_clean);
+            // Playwright yolu kendi çalışma klasörüne göre yazar (`..\\..\\veri\\tarayici\\page-1.yml`). Yalnızca
+            // dosya adı alınır ve hep out_dir içinden okunur; symlink ve .yml dışı dosya reddedilir.
+            let raw_clean = raw_path.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+            let is_plain_name = !raw_clean.is_empty() && !raw_clean.contains("..") && !raw_clean.contains(':');
+            let p = std::path::Path::new(raw_clean);
             let ext_ok = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| matches!(e.to_ascii_lowercase().as_str(), "yml" | "yaml"))
                 .unwrap_or(false);
-            if is_single_segment
+            if only_changes && is_plain_name && ext_ok {
+                continue;
+            }
+            if is_plain_name
                 && ext_ok
                 && let Some(fname) = p.file_name()
             {
@@ -1367,22 +1384,27 @@ pub(super) fn reset_playwright() -> usize {
 }
 
 /// Son sayfa görüntüsünün boyu. Model resimdeki yeri 0-1000 ölçeğinde söyler, Playwright sayfa pikseli ister.
-static PAGE_SHOT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+static PAGE_SHOT: Mutex<Option<std::collections::HashMap<String, (u32, u32)>>> = Mutex::new(None);
 
-fn page_points(tool: &str, args: &mut Value, shot: Option<(u32, u32)>) -> Result<(), String> {
+fn page_shots<T>(use_it: impl FnOnce(&mut std::collections::HashMap<String, (u32, u32)>) -> T) -> T {
+    use_it(PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
+}
+
+fn page_points(tool: &str, args: &mut Value, shot: Option<(u32, u32)>, scale: Scale) -> Result<(), String> {
     let fields: &[(&str, bool)] = match tool {
         "browser_mouse_click_xy" | "browser_mouse_move_xy" => &[("x", true), ("y", false)],
         "browser_mouse_drag_xy" => &[("startX", true), ("startY", false), ("endX", true), ("endY", false)],
         _ => return Ok(()),
     };
-    let (w, h) = shot.ok_or("Hata: koordinatla tıklamadan önce browser_take_screenshot({}) ile sayfanın görünen kısmına bak; koordinat o resme göre 0-1000'dir.")?;
+    let (w, h) = shot.ok_or("Hata: koordinatla tıklamadan önce browser_take_screenshot({}) ile sayfanın görünen kısmına bak; koordinat o resme göredir.")?;
+    let corner = scale.corner((w, h));
     for (key, across) in fields {
         let v = desktop_native::number(args.get(*key)).ok_or_else(|| format!("Hata: {tool} için {key} gerekli."))?;
-        if !(0.0..=1000.0).contains(&v) {
-            return Err(format!("Hata: {key}={v} 0-1000 ölçeğinin dışında; koordinat piksel değildir, son sayfa görüntüsüne göredir."));
+        let (side, max) = if *across { (w as f64, corner.0) } else { (h as f64, corner.1) };
+        if !(0.0..=max).contains(&v) {
+            return Err(format!("Hata: {key}={v} ölçeğin dışında; son sayfa görüntüsünün sol üstü (0, 0), sağ altı ({}, {}).", corner.0, corner.1));
         }
-        let side = if *across { w } else { h } as f64;
-        args[*key] = json!((v * side / 1000.0).min(side - 1.0).round());
+        args[*key] = json!((v * side / max).min(side - 1.0).round());
     }
     Ok(())
 }
@@ -1391,13 +1413,14 @@ pub(super) fn call_playwright_mcp_persistent(
     supervisor: &Arc<ProcessSupervisor>,
     root: &std::path::Path,
     data_dir: &std::path::Path,
+    who: &Caller,
     tool: &str,
     args: &Value,
 ) -> String {
     let _turn = PLAYWRIGHT.turn();
     let (norm_tool, mut norm_args) = normalize_playwright_tool_call(tool, args);
-    let shot = *PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = page_points(&norm_tool, &mut norm_args, shot) {
+    let shot = page_shots(|all| all.get(&who.chat).copied());
+    if let Err(e) = page_points(&norm_tool, &mut norm_args, shot, who.scale()) {
         return e;
     }
     let out_dir = data_dir.join("veri").join("tarayici");
@@ -1437,14 +1460,31 @@ pub(super) fn call_playwright_mcp_persistent(
         // Bütün sayfanın ya da tek öğenin resmindeki yer, görünen sayfadaki yer değildir.
         let of_view = !desktop_native::flag(&norm_args, "fullPage") && norm_args.get("target").is_none();
         let saved = text.rsplit_once("](").and_then(|(_, rest)| Some(&rest[..rest.rfind(')')?]));
-        *PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner()) = saved.filter(|_| of_view).and_then(|p| image::image_dimensions(p).ok());
+        let size = saved.filter(|_| of_view).and_then(|p| image::image_dimensions(p).ok());
+        page_shots(|all| match size {
+            Some(size) => drop(all.insert(who.chat.clone(), size)),
+            None => drop(all.remove(&who.chat)),
+        });
     } else if matches!(norm_tool.as_str(), "browser_resize" | "browser_tabs" | "browser_close") {
-        *PAGE_SHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Tarayıcı sohbetler arasında ortaktır: pencere ya da sekme değişince hiçbir eski görüntü geçerli değildir.
+        page_shots(|all| all.clear());
     }
     let text = expand_playwright_snapshot_links(&result.unwrap_or_else(|e| e), &out_dir);
     prune_old_playwright_snapshots(&out_dir);
-    let text = truncate_utf8_chars(&text, BRIDGE_TEXT_MAX);
-    if error { format!("Playwright aracı hatası ({norm_tool}): {text}") } else { text }
+    let mut text = cut_keeping_images(&text);
+    if text.trim().is_empty() {
+        text = "Yapıldı; araç başka bilgi vermedi. Sayfanın yeni hâli için browser_snapshot({}).".to_string();
+    }
+    if error {
+        return format!("Playwright aracı hatası ({norm_tool}): {text}");
+    }
+    match page_shots(|all| all.get(&who.chat).copied()).filter(|_| norm_tool == "browser_take_screenshot") {
+        Some(size) => {
+            let (w, h) = who.scale().corner(size);
+            format!("{text}\nKoordinatlar bu resme göre: sol üst (0, 0), sağ alt ({w}, {h}).")
+        }
+        None => text,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1556,13 +1596,92 @@ mod desktop_bridge_tests {
     #[test]
     fn page_coordinates_follow_the_last_page_picture() {
         let mut args = json!({ "x": 500, "y": "1000" });
-        page_points("browser_mouse_click_xy", &mut args, Some((1280, 720))).unwrap();
+        page_points("browser_mouse_click_xy", &mut args, Some((1280, 720)), Scale::Thousand).unwrap();
+        let mut pixel = json!({ "x": 1200, "y": 700 });
+        page_points("browser_mouse_click_xy", &mut pixel, Some((1280, 720)), Scale::Pixel).unwrap();
+        assert_eq!(pixel, json!({ "x": 1200.0, "y": 700.0 }));
         assert_eq!(args, json!({ "x": 640.0, "y": 719.0 }));
-        assert!(page_points("browser_mouse_click_xy", &mut json!({ "x": 5, "y": 5 }), None).unwrap_err().contains("browser_take_screenshot"));
-        assert!(page_points("browser_mouse_click_xy", &mut json!({ "x": 1100, "y": 5 }), Some((1280, 720))).unwrap_err().contains("0-1000"));
+        assert!(page_points("browser_mouse_click_xy", &mut json!({ "x": 5, "y": 5 }), None, Scale::Thousand).unwrap_err().contains("browser_take_screenshot"));
+        assert!(page_points("browser_mouse_click_xy", &mut json!({ "x": 1100, "y": 5 }), Some((1280, 720)), Scale::Thousand).unwrap_err().contains("(1000, 1000)"));
         let mut other = json!({ "deltaY": 5000 });
-        page_points("browser_mouse_wheel", &mut other, None).unwrap();
+        page_points("browser_mouse_wheel", &mut other, None, Scale::Thousand).unwrap();
         assert_eq!(other["deltaY"], 5000);
+    }
+
+    /// Gerçek Chrome ve Playwright MCP ister: `MINUS_CANLI_TARAYICI`, içinde `araclar/npm` olan Minus klasörüdür.
+    #[test]
+    #[ignore = "gerçek tarayıcı ister"]
+    fn live_browser_reads_clicks_types_and_shows_pictures() {
+        use std::io::{Read, Write};
+        let root = std::path::PathBuf::from(std::env::var("MINUS_CANLI_TARAYICI").expect("MINUS_CANLI_TARAYICI"));
+        let data = std::env::temp_dir().join(format!("minus_canli_{}", std::process::id()));
+        let page = "<!doctype html><meta charset=utf-8><title>Deneme</title><style>body{margin:0;height:3000px}#b{position:absolute;left:600px;top:300px;width:120px;height:60px}</style>\
+            <input id=ad aria-label=Ad><select id=s aria-label=Renk><option>Mavi<option>Yeşil</select><input type=checkbox id=c aria-label=Onay><button id=b onclick=\"window.n=(window.n||0)+1;document.title='Tık '+window.n\">Gönder</button>\
+            <button id=d onclick=\"document.title='soru '+confirm('Emin misin?')\">Sor</button><a href='/iki'>İkinci</a><p id=p></p><script>setTimeout(()=>p.textContent='GEÇ GELEN',800);console.warn('uyarı metni')</script>";
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        std::thread::spawn(move || for stream in server.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        });
+        let supervisor = Arc::new(ProcessSupervisor::new());
+        let who = Caller { chat: "a".into(), model: "m".into(), data_dir: data.clone() };
+        let mut wrong = Vec::new();
+        let mut call = |tool: &str, args: Value, want: &str| {
+            let t = std::time::Instant::now();
+            let out = call_playwright_mcp_persistent(&supervisor, &root, &data, &who, tool, &args);
+            eprintln!("== {tool} {args} [{} ms]\n{}", t.elapsed().as_millis(), truncate_utf8_chars(&out, 900));
+            if !out.contains(want) {
+                wrong.push(format!("{tool} {args}: '{want}' yok"));
+            }
+            out
+        };
+        call("browser_navigate", json!({ "url": url }), "[ref=");
+        let tree = call("browser_snapshot", json!({}), "[ref=");
+        let id = |name: &str| tree.lines().find(|l| l.contains(name)).and_then(|l| l.split("[ref=").nth(1)).and_then(|l| l.split(']').next()).unwrap_or("yok").to_string();
+        call("browser_type", json!({ "ref": id("Ad"), "text": "Şığ çö", "element": "Ad" }), "Yapıldı");
+        call("browser_evaluate", json!({ "code": "document.querySelector('#ad').value" }), "Şığ çö");
+        call("browser_evaluate", json!({ "code": "const a = 20;\na + 22" }), "42");
+        call("browser_evaluate", json!({ "function": "el => el.id", "target": id("Gönder"), "element": "Gönder" }), "\"b\"");
+        call("browser_click", json!({ "target": id("Gönder"), "element": "Gönder" }), "Tık 1");
+        call("browser_select_option", json!({ "target": id("Renk"), "values": ["Yeşil"] }), "");
+        call("browser_evaluate", json!({ "code": "document.querySelector('#s').value" }), "Yeşil");
+        call("browser_fill_form", json!({ "fields": [{ "target": id("Ad"), "name": "Ad", "type": "textbox", "value": "Yeni" }, { "target": id("Onay"), "name": "Onay", "type": "checkbox", "value": "true" }] }), "");
+        call("browser_evaluate", json!({ "code": "[ad.value, c.checked].join()" }), "Yeni,true");
+        call("browser_mouse_click_xy", json!({ "x": 500, "y": 400 }), "browser_take_screenshot");
+        let shot = call("browser_take_screenshot", json!({}), BROWSER_IMAGE_LABEL);
+        let path = shot.split_once("](").map(|(_, r)| r.lines().next().unwrap().trim_end_matches(')').to_string()).unwrap_or_default();
+        let (w, h) = image::image_dimensions(&path).unwrap_or((1, 1));
+        call("browser_mouse_click_xy", json!({ "x": 660000 / w, "y": 330000 / h }), "");
+        call("browser_evaluate", json!({ "code": "document.title" }), "Tık 2");
+        call("browser_scroll", json!({ "deltaY": 700 }), "");
+        call("browser_wait_for", json!({ "text": "GEÇ GELEN" }), "");
+        call("browser_evaluate", json!({ "code": "window.scrollY > 300" }), "true");
+        call("browser_console", json!({ "level": "warning" }), "uyarı metni");
+        call("browser_network", json!({}), "");
+        call("browser_take_screenshot", json!({ "fullPage": true }), BROWSER_IMAGE_LABEL);
+        call("browser_mouse_click_xy", json!({ "x": 5, "y": 5 }), "browser_take_screenshot");
+        call("browser_press_key", json!({ "key": "Home" }), "");
+        call("browser_find", json!({ "text": "Sor" }), "Sor");
+        call("browser_hover", json!({ "target": id("Gönder") }), "");
+        call("browser_click", json!({ "target": id("Sor") }), "");
+        call("browser_handle_dialog", json!({ "accept": true }), "soru true");
+        call("browser_new_tab", json!({ "url": url }), "");
+        call("browser_tabs", json!({}), "1");
+        call("browser_switch_tab", json!({ "index": 0 }), "");
+        call("browser_close_tab", json!({ "index": 1 }), "");
+        call("browser_resize", json!({ "width": 1000, "height": 700 }), "");
+        call("browser_reload", json!({}), "");
+        call("browser_navigate", json!({ "url": format!("{url}iki") }), "iki");
+        call("browser_back", json!({}), "");
+        call("browser_forward", json!({}), "");
+        call("browser_evaluate", json!({ "code": "location.pathname" }), "/iki");
+        call("browser_click", json!({ "target": "e9999" }), "Playwright aracı hatası");
+        call("browser_close", json!({}), "");
+        reset_playwright();
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -1803,6 +1922,14 @@ mod desktop_bridge_tests {
 
         let ok_out = expand_playwright_snapshot_links("- [Snapshot](page.yml)", &out_dir);
         assert!(ok_out.contains("[ref=e1]"), "Geçerli snap dosyası genişletilmeli: {ok_out}");
+
+        // Playwright'ın gerçekte yazdığı biçim: çalışma klasörüne göre ya da tam yol, dosya out_dir içinde
+        for link in ["../../veri/snaps/page.yml", "..\\..\\veri\\snaps\\page.yml", "C:\\veri\\snaps\\page.yml"] {
+            let out = expand_playwright_snapshot_links(&format!("### Snapshot r1\n- [Snapshot]({link})"), &out_dir);
+            assert!(out.contains("[ref=e1]") && !out.contains("page.yml"), "{link}: {out}");
+        }
+        let changed = expand_playwright_snapshot_links("### Snapshot r2\n- [Snapshot](../snaps/page.yml)\n### Snapshot changes since r1\n- None", &out_dir);
+        assert!(!changed.contains("[ref=e1]") && !changed.contains("page.yml") && changed.contains("- None"), "{changed}");
 
         // NTFS ADS, yanlış uzantı ve dizin reddi
         std::fs::write(out_dir.join("secret.txt"), "PLAIN_SECRET").unwrap();

@@ -25,6 +25,10 @@ pub(super) fn execute_agent_tool_with_ctx(
     }
 }
 
+fn screen_caller(state: &AppState, sid: Option<&str>, args: &Value) -> Caller {
+    Caller { chat: sid.unwrap_or_default().to_string(), model: args["_model"].as_str().unwrap_or_default().to_string(), data_dir: state.paths.data_dir.clone() }
+}
+
 fn execute_agent_tool_impl(
     state_arc: Option<&Arc<AppState>>,
     state_ref: Option<&AppState>,
@@ -355,7 +359,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                             return format!("Güvenlik engeli ({tool}): {err}");
                         }
                 }
-            call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, tool, &t_args)
+            call_playwright_mcp_persistent(&state.supervisor, &state.paths.root, &state.paths.data_dir, &screen_caller(state, sid, args), tool, &t_args)
         }
         "call_sculta" => {
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -379,7 +383,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             if let (Some(map), Some(id)) = (t_args.as_object_mut(), args.get("_task_id")) {
                 map.insert("_task_id".to_string(), id.clone());
             }
-            call_terminator_mcp_persistent(&state.paths.root, tool, &t_args)
+            screen_files::clean_in_background(state);
+            call_terminator_mcp_persistent(&state.paths.root, &screen_caller(state, sid, args), tool, &t_args)
         }
         "analyze_project" => {
             let target = args

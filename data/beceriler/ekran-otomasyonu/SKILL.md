@@ -8,7 +8,7 @@ metadata:
 # Masaüstünü kullanma (`desktop_control`)
 
 ## Koordinat
-Bütün koordinatlar **0-1000** ölçeğindedir ve sana **en son gösterilen** resme ya da öğe ağacına göredir: sol üst (0, 0), sağ alt (1000, 1000). Piksel yazma. Yakın görüntü aldıysan sonraki koordinat o yakın resme göredir.
+Dönen yazı başka bir ölçek söylemiyorsa bütün koordinatlar **0-1000** ölçeğindedir ve sana **en son gösterilen** resme ya da öğe ağacına göredir: sol üst (0, 0), sağ alt (1000, 1000). Piksel yazma. Tıklar hep aynı yöne kayıyorsa ya da kişi isterse ölçeği `set_coordinate_scale({ scale: "pixel" })` ile değiştir (`"0-1000"` geri alır); ayar bu model için kalıcıdır. Yakın görüntü aldıysan sonraki koordinat o yakın resme göredir.
 
 ## Döngü
 1. **Bir kez bak:** `capture_screenshot({})`. Yazılı öğesi bol programlarda `get_window_tree({ title: "..." })` daha kesindir: her öğeyi adı ve `center=(x, y)` ile verir; uzunsa `filter: "kaydet"` ekle.

@@ -104,10 +104,11 @@ fn edit_text(edit: isize) -> String {
 fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     let Some((hwnd, edit)) = open_window("Minus Deneme Penceresi", 60, false) else { return };
     let root = std::env::temp_dir().join(format!("minus_masaustu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let call = |tool: &str, args: Value| {
         let t = Instant::now();
-        let out = run(&root, tool, &args, false).unwrap();
+        let out = run(&root, &Caller { chat: "a".into(), model: "deneme".into(), data_dir: root.clone() }, tool, &args, false).unwrap();
         eprintln!("{tool} {args} [{} ms] -> {}", t.elapsed().as_millis(), out.replace('\n', " / "));
         out
     };
@@ -115,7 +116,7 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     let grid = |x: i32, y: i32| {
         let mut p = POINT { x, y };
         unsafe { let _ = windows::Win32::Graphics::Gdi::ClientToScreen(HWND(hwnd as *mut _), &mut p); }
-        let (gx, gy) = screen.to_grid(p.x, p.y);
+        let (gx, gy) = view_of(screen).to_grid(p.x, p.y);
         json!({ "x": gx, "y": gy })
     };
 
@@ -213,13 +214,47 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     assert!(out.contains("hiçbir şey değişmedi"), "yanıp sönen imleç sonuç sayılmaz: {out}");
     let (x, y) = (LAST.load(SeqCst) & 0xFFFF, LAST.load(SeqCst) >> 16);
     assert!(x.abs_diff(400) <= 4 && y.abs_diff(250) <= 4, "{x},{y}");
+    // Öteki sohbetin yakın görüntüsü bu sohbetin koordinatlarını kaydırmaz.
+    let as_chat = |chat: &str, model: &str, tool: &str, args: Value| {
+        let who = Caller { chat: chat.into(), model: model.into(), data_dir: root.clone() };
+        run(&root, &who, tool, &args, false).unwrap()
+    };
+    let last = || (LAST.load(SeqCst) & 0xFFFF, LAST.load(SeqCst) >> 16);
+    let near = |(x, y): (u64, u64)| x.abs_diff(400) <= 4 && y.abs_diff(250) <= 4;
+    call("activate_element", json!({ "title": "Minus Deneme" }));
+    as_chat("b", "deneme", "capture_screenshot", json!({ "x": 700, "y": 700, "width": 100, "height": 100 }));
+    LAST.store(0, SeqCst);
+    call("click_element", grid(400, 250));
+    assert!(near(last()), "iki sohbet: {:?}", last());
+
+    // Resmin pikselini yazan model: ilk sapmada uyarılır, ikincisinde ölçek değişir; 0-1000 modeli etkilenmez.
+    let (gx, gy) = (grid(400, 250)["x"].as_f64().unwrap(), grid(400, 250)["y"].as_f64().unwrap());
+    let pixel = json!({ "x": (gx * 1.28).round(), "y": (gy * 0.736).round() });
+    let far = json!({ "x": 1200, "y": 400 });
+    // 1000'i az aşan koordinat kenardan taşmadır, piksel kanıtı değildir.
+    for _ in 0..3 {
+        let out = as_chat("d", "tasan", "click_element", json!({ "x": 1010, "y": 400 }));
+        assert!(out.starts_with("Hata:"), "{out}");
+    }
+    let first = as_chat("c", "pikselci", "click_element", far.clone());
+    assert!(first.starts_with("Hata:") && first.contains("1280x736"), "{first}");
+    let second = as_chat("c", "pikselci", "click_element", far);
+    assert!(!second.starts_with("Hata:") && second.contains("sağ alt (1280, 736)"), "{second}");
+    call("activate_element", json!({ "title": "Minus Deneme" }));
+    LAST.store(0, SeqCst);
+    as_chat("c", "pikselci", "click_element", pixel);
+    assert!(near(last()), "piksel ölçeği: {:?}", last());
+    LAST.store(0, SeqCst);
+    assert!(as_chat("c", "pikselci", "set_coordinate_scale", json!({ "scale": "0-1000" })).contains("0-1000"));
+    assert!(as_chat("c", "pikselci", "click_element", grid(400, 250)).contains("(1000, 1000)") && near(last()));
+
     // Minus'un kendi penceresi de hedeftir: arkada dururken bile tık, kaydırma ve yazının sonucu görülür.
     let (own, own_edit) = open_window("Kendi Pencerem", 1000, false).unwrap();
     call("activate_element", json!({ "title": "Minus Deneme" }));
     let at = |x: i32, y: i32| {
         let mut p = POINT { x, y };
         unsafe { let _ = windows::Win32::Graphics::Gdi::ClientToScreen(HWND(own as *mut _), &mut p); }
-        let (gx, gy) = screen.to_grid(p.x, p.y);
+        let (gx, gy) = view_of(screen).to_grid(p.x, p.y);
         json!({ "x": gx, "y": gy })
     };
     WHEEL_PAINTS.store(1, SeqCst);

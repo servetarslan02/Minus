@@ -1,7 +1,7 @@
 //! Masaüstünü doğrudan Windows üzerinden kullanır: görüntü, öğe ağacı, fare, klavye, program açma.
 //!
-//! Modelin gördüğü ve yazdığı bütün koordinatlar 0-1000 ölçeğindedir ve kendisine en son gösterilen alana göredir
-//! (`Area`). Böylece resmin küçültülmesi, ekran çözünürlüğü, ölçekleme ve ikinci ekran hesaba girmez. Ekranı değiştiren
+//! Modelin gördüğü ve yazdığı bütün koordinatlar 0-1000 ölçeğindedir (modele göre değişebilir, `screen_scale.rs`) ve o
+//! sohbette en son gösterilen alana göredir (`View`). Böylece resmin küçültülmesi, ekran çözünürlüğü, ölçekleme ve ikinci ekran hesaba girmez. Ekranı değiştiren
 //! her araç, ekran durulunca çekilmiş yeni görüntüyle döner; model bakmak için ayrıca tur harcamaz.
 use super::*;
 
@@ -14,22 +14,34 @@ pub(super) struct Area {
     pub h: i32,
 }
 
-const GRID: f64 = 1000.0;
+/// Modele gösterilen alan ve koordinatların sağ alt köşede ulaştığı değer (0-1000 ya da resmin piksel boyu).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct View {
+    pub area: Area,
+    pub max: (f64, f64),
+}
 
-impl Area {
+impl View {
     pub(super) fn to_screen(self, gx: f64, gy: f64) -> Result<(i32, i32), String> {
-        if !(0.0..=GRID).contains(&gx) || !(0.0..=GRID).contains(&gy) {
-            return Err(format!("({gx}, {gy}) 0-1000 ölçeğinin dışında. Koordinat piksel değildir: son görüntünün sol üstü (0, 0), sağ altı (1000, 1000)."));
+        if !self.fits(gx, gy) {
+            let (w, h) = self.max;
+            return Err(format!("({gx}, {gy}) ölçeğin dışında. Son görüntünün sol üstü (0, 0), sağ altı ({w}, {h})."));
         }
-        let at = |g: f64, from: i32, len: i32| from + ((g * len as f64 / GRID) as i32).clamp(0, (len - 1).max(0));
-        Ok((at(gx, self.x, self.w), at(gy, self.y, self.h)))
+        let at = |g: f64, max: f64, from: i32, len: i32| from + ((g * len as f64 / max) as i32).clamp(0, (len - 1).max(0));
+        Ok((at(gx, self.max.0, self.area.x, self.area.w), at(gy, self.max.1, self.area.y, self.area.h)))
+    }
+
+    pub(super) fn fits(self, gx: f64, gy: f64) -> bool {
+        (0.0..=self.max.0).contains(&gx) && (0.0..=self.max.1).contains(&gy)
     }
 
     pub(super) fn to_grid(self, px: i32, py: i32) -> (i32, i32) {
-        let at = |p: i32, from: i32, len: i32| (((p - from) as f64 + 0.5) * GRID / len.max(1) as f64).round().clamp(0.0, GRID) as i32;
-        (at(px, self.x, self.w), at(py, self.y, self.h))
+        let at = |p: i32, max: f64, from: i32, len: i32| (((p - from) as f64 + 0.5) * max / len.max(1) as f64).round().clamp(0.0, max) as i32;
+        (at(px, self.max.0, self.area.x, self.area.w), at(py, self.max.1, self.area.y, self.area.h))
     }
+}
 
+impl Area {
     pub(super) fn holds(self, (px, py): (i32, i32)) -> bool {
         px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
     }
@@ -182,7 +194,7 @@ impl Element {
         (self.area.x + self.area.w / 2, self.area.y + self.area.h / 2)
     }
 
-    pub(super) fn line(&self, view: Area) -> String {
+    pub(super) fn line(&self, view: View) -> String {
         let (x, y) = view.to_grid(self.center().0, self.center().1);
         let id = if self.id.is_empty() { String::new() } else { format!(" | id={}", self.id) };
         format!("[{}] \"{}\"{id} | center=({x}, {y})", self.role, self.name)
@@ -190,7 +202,7 @@ impl Element {
 }
 
 /// Seçiciye en iyi uyan tek öğe. Birden çok eşit aday varsa tahmin etmez, adayları sayar.
-pub(super) fn pick_element<'a>(all: &'a [Element], want: &Selector, view: Area) -> Result<&'a Element, String> {
+pub(super) fn pick_element<'a>(all: &'a [Element], want: &Selector, view: View) -> Result<&'a Element, String> {
     let fold = minus_core::fold_tr_lower;
     let (role, name, id) = (want.role.as_deref().map(fold), want.name.as_deref().map(fold), want.id.as_deref());
     let rank = |e: &Element| -> Option<u8> {
@@ -261,7 +273,7 @@ pub(super) fn app_names(name: &str) -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn run(_root: &std::path::Path, _tool: &str, _args: &Value, _has_terminator: bool) -> Option<String> {
+pub(super) fn run(_root: &std::path::Path, _who: &Caller, _tool: &str, _args: &Value, _has_terminator: bool) -> Option<String> {
     None
 }
 
@@ -276,21 +288,30 @@ mod windows_side;
 mod tests {
     use super::*;
 
+    fn grid(area: Area) -> View {
+        View { area, max: (1000.0, 1000.0) }
+    }
+
     const SECOND: Area = Area { x: -1920, y: 120, w: 1920, h: 1080 };
 
     #[test]
     fn grid_points_land_where_the_model_saw_them_on_any_monitor() {
-        assert_eq!(SECOND.to_screen(0.0, 0.0), Ok((-1920, 120)));
-        assert_eq!(SECOND.to_screen(500.0, 500.0), Ok((-960, 660)));
-        assert_eq!(SECOND.to_screen(1000.0, 1000.0), Ok((-1, 1199)), "sağ alt köşe ekranın içinde kalır");
+        assert_eq!(grid(SECOND).to_screen(0.0, 0.0), Ok((-1920, 120)));
+        assert_eq!(grid(SECOND).to_screen(500.0, 500.0), Ok((-960, 660)));
+        assert_eq!(grid(SECOND).to_screen(1000.0, 1000.0), Ok((-1, 1199)), "sağ alt köşe ekranın içinde kalır");
         for area in [SECOND, Area { x: 0, y: 0, w: 3840, h: 2160 }, Area { x: 300, y: 40, w: 211, h: 97 }] {
             for (px, py) in [(area.x, area.y), (area.x + 7, area.y + 90), (area.x + area.w - 1, area.y + area.h - 1)] {
-                let (gx, gy) = area.to_grid(px, py);
-                let (bx, by) = area.to_screen(gx as f64, gy as f64).unwrap();
+                let (gx, gy) = grid(area).to_grid(px, py);
+                let (bx, by) = grid(area).to_screen(gx as f64, gy as f64).unwrap();
                 assert!((bx - px).abs() <= area.w / 1000 + 1 && (by - py).abs() <= area.h / 1000 + 1, "{area:?} {px},{py} -> {bx},{by}");
             }
         }
-        assert!(SECOND.to_screen(1400.0, 300.0).unwrap_err().contains("0-1000"), "piksel yazan modele ölçek söylenir, tahmin edilmez");
+        assert!(grid(SECOND).to_screen(1400.0, 300.0).unwrap_err().contains("(1000, 1000)"), "piksel yazan modele ölçek söylenir");
+        // FlashCUA'nın Qwen4 ayarındaki gibi resmin pikselini yazan model.
+        let pixel = View { area: SECOND, max: (1280.0, 736.0) };
+        assert_eq!(pixel.to_screen(640.0, 368.0), Ok((-960, 660)));
+        assert_eq!(pixel.to_grid(-960, 660), (640, 368));
+        assert!(pixel.to_screen(640.0, 900.0).is_err());
     }
 
     #[test]
@@ -363,7 +384,7 @@ mod tests {
 
     #[test]
     fn an_ambiguous_element_is_reported_not_guessed() {
-        let view = Area { x: 0, y: 0, w: 1000, h: 1000 };
+        let view = grid(Area { x: 0, y: 0, w: 1000, h: 1000 });
         let el = |role, name: &str, x| Element { role, name: name.into(), id: String::new(), area: Area { x, y: 10, w: 20, h: 20 } };
         let all = [el("Button", "Kaydet", 0), el("Button", "Farklı Kaydet", 100), el("Edit", "Ad", 200), el("Button", "Sil", 300), el("Button", "Sil", 400)];
         assert_eq!(pick_element(&all, &parse_selector("KAYDET"), view).unwrap().area.x, 0);

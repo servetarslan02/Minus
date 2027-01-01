@@ -23,9 +23,31 @@ struct Seen {
     refused: bool,
 }
 
-static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+/// Her sohbetin son gördüğü; biri yakın görüntü alınca ötekinin koordinatları kaymaz. Bir ekran ~8 MB tutar, en yeni birkaçı kalır.
+static SEEN: Mutex<Vec<(String, Seen)>> = Mutex::new(Vec::new());
+const CHATS_KEPT: usize = 4;
+/// `TURN` elindeyken işi yapan sohbet ve model.
+static WHO: Mutex<Option<Caller>> = Mutex::new(None);
 /// Fare ve klavye tektir; iki sohbet aynı anda kullanamaz.
 static TURN: Mutex<()> = Mutex::new(());
+
+fn who() -> Caller {
+    WHO.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn seen<T>(read: impl FnOnce(&mut Seen) -> T) -> Option<T> {
+    let chat = who().chat;
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|(c, _)| *c == chat).map(|(_, s)| read(s))
+}
+
+fn set_seen(new: Seen) {
+    let chat = who().chat;
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(c, _)| *c != chat);
+    all.push((chat, new));
+    let extra = all.len().saturating_sub(CHATS_KEPT);
+    all.drain(..extra);
+}
 
 const FIRST_CHANGE: Duration = Duration::from_millis(1000);
 const QUIET: Duration = Duration::from_millis(70);
@@ -65,8 +87,9 @@ impl From<String> for Fail {
 
 type Step = Result<Done, Fail>;
 
-pub(in crate::server) fn run(root: &std::path::Path, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
+pub(in crate::server) fn run(root: &std::path::Path, caller: &Caller, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    *WHO.lock().unwrap_or_else(|e| e.into_inner()) = Some(caller.clone());
     // Ölçekli ekranda (%125, %150) bütün koordinatlar gerçek piksel olsun.
     let old_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let out = answer(root, tool, args, has_terminator);
@@ -84,11 +107,11 @@ fn answer(root: &std::path::Path, tool: &str, args: &Value, has_terminator: bool
         return Some(sequence(root, args));
     }
     let started = Instant::now();
-    let since = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.at.elapsed());
+    let since = seen(|s| s.at.elapsed());
     match perform(tool, args, true) {
         Ok(done) if !done.acts => Some(done.text),
         Ok(done) => Some(finish(root, done, started, since)),
-        Err(Fail::Unknown) => (!has_terminator).then(|| format!("Hata: '{tool}' masaüstü aracı yok. Kullanılabilenler: capture_screenshot, get_window_tree, get_applications_and_windows_list, open_application, activate_element, click_element, type_into_element, set_value, press_key_global, scroll_element, mouse_drag, wait_for_element, wait_for_change, execute_sequence.")),
+        Err(Fail::Unknown) => (!has_terminator).then(|| format!("Hata: '{tool}' masaüstü aracı yok. Kullanılabilenler: capture_screenshot, get_window_tree, get_applications_and_windows_list, open_application, activate_element, click_element, type_into_element, set_value, press_key_global, scroll_element, mouse_drag, wait_for_element, wait_for_change, set_coordinate_scale, execute_sequence.")),
         Err(Fail::Moved) => Some(match show_monitor(root, None) {
             Ok(picture) => format!("Tıklanmadı: bu yer, sana gösterilen görüntüden sonra değişmiş. Yeni görüntüye göre karar ver.\n\n{picture}"),
             Err(e) => format!("Hata: hedef değişmiş, tıklanmadı; yeni görüntü alınamadı: {e}"),
@@ -113,6 +136,10 @@ fn perform(tool: &str, args: &Value, check_target: bool) -> Step {
         "get_applications_and_windows_list" => Ok(Done::told(list_windows())),
         "get_window_tree" => tree(args).map(Done::told).map_err(Fail::Say),
         "wait_for_element" | "validate_element" => wait_for_element(tool, args),
+        "set_coordinate_scale" => {
+            let scale = text_arg(args, &["scale"]).and_then(Scale::parse).ok_or_else(|| "scale 'pixel' ya da '0-1000' olmalı.".to_string())?;
+            Ok(Done::told(who().set_scale(scale)?))
+        }
         "wait_for_change" | "delay" => wait_for_change(tool, args),
         _ => Err(Fail::Unknown),
     }
@@ -165,9 +192,38 @@ fn grab(area: Area) -> Result<Frame, String> {
     Ok(Frame { area: Area { x, y, w, h }, bgra })
 }
 
-fn view() -> Result<Area, String> {
-    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.area);
-    seen.map_or_else(front_monitor, Ok)
+/// Koordinatların okunacağı alan: bu sohbete en son gösterilen, yoksa öndeki ekran.
+fn view() -> Result<View, String> {
+    seen(|s| s.area).map_or_else(front_monitor, Ok).map(view_of)
+}
+
+fn view_of(area: Area) -> View {
+    let whole = monitors().contains(&area);
+    View { area, max: who().scale().corner(picture_size(area.w, area.h, !whole)) }
+}
+
+/// Modelin yazdığı koordinat ekranda neresi? Ölçek dışı ama resmin pikselleri içindeyse nasıl düzeleceğini söyler.
+fn place(x: f64, y: f64) -> Result<(i32, i32), String> {
+    let (now, caller) = (view()?, who());
+    if now.fits(x, y) {
+        caller.in_scale();
+        return now.to_screen(x, y);
+    }
+    let whole = monitors().contains(&now.area);
+    let pixel = View { area: now.area, max: Scale::Pixel.corner(picture_size(now.area.w, now.area.h, !whole)) };
+    if caller.scale() == Scale::Thousand && pixel.fits(x, y) {
+        // 1000'i az aşan değer kenardan taşmadır, piksel yazıldığını göstermez.
+        if x.max(y) > 1050.0 && caller.is_really_pixel() {
+            return pixel.to_screen(x, y);
+        }
+        let (w, h) = pixel.max;
+        return Err(format!("({x}, {y}) 0-1000 ölçeğinin dışında; koordinat piksel değildir, son görüntünün sağ altı (1000, 1000). Son resim {w}x{h} pikseldi: x'i {w}'e, y'yi {h}'ye bölüp 1000'le çarp."));
+    }
+    now.to_screen(x, y)
+}
+
+fn scale_text(view: View) -> String {
+    format!("Koordinatlar bu resme göre: sol üst (0, 0), sağ alt ({}, {}).", view.max.0, view.max.1)
 }
 
 fn save_picture(root: &std::path::Path, frame: &Frame, whole: bool) -> Result<(std::path::PathBuf, u32, u32), String> {
@@ -199,14 +255,15 @@ fn write_png(path: &std::path::Path, img: &image::RgbImage) -> Result<(), String
 /// Görüntüyü modele gösterilecek bağlantıyla döner ve koordinatların artık ona göre okunacağını kaydeder.
 fn show(root: &std::path::Path, frame: Frame, whole: bool) -> Result<String, String> {
     let (path, _, _) = save_picture(root, &frame, whole)?;
-    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seen { area: frame.area, frame: Some(frame), at: Instant::now(), refused: false });
-    Ok(format!("![{SCREEN_IMAGE_LABEL}]({})", path.display()))
+    let scale = scale_text(view_of(frame.area));
+    set_seen(Seen { area: frame.area, frame: Some(frame), at: Instant::now(), refused: false });
+    Ok(format!("{scale}\n![{SCREEN_IMAGE_LABEL}]({})", path.display()))
 }
 
 fn show_monitor(root: &std::path::Path, frame: Option<Frame>) -> Result<String, String> {
     let frame = match frame {
         Some(f) => f,
-        None => grab(monitor_around(view()?)?)?,
+        None => grab(monitor_around(view()?.area)?)?,
     };
     show(root, frame, true)
 }
@@ -216,10 +273,10 @@ fn capture(root: &std::path::Path, args: &Value) -> Result<String, String> {
     let src = args.get("region").filter(|v| v.is_object()).unwrap_or(args);
     let size = number(src.get("width").or_else(|| src.get("w"))).zip(number(src.get("height").or_else(|| src.get("h"))));
     let (area, whole, what) = if let Some(((x, y), (w, h))) = point_arg(src, "x", "y").zip(size).filter(|(_, (w, h))| *w > 0.0 && *h > 0.0) {
+        let (left, top) = place(x, y)?;
         let now = view()?;
-        let (left, top) = now.to_screen(x, y)?;
-        let (right, bottom) = now.to_screen((x + w).min(1000.0), (y + h).min(1000.0))?;
-        (Area { x: left, y: top, w: (right - left).max(16), h: (bottom - top).max(16) }, false, "Yakın görüntü; sonraki koordinatlar bu resme göredir (0-1000)".to_string())
+        let (right, bottom) = now.to_screen((x + w).min(now.max.0), (y + h).min(now.max.1))?;
+        (Area { x: left, y: top, w: (right - left).max(16), h: (bottom - top).max(16) }, false, "Yakın görüntü; sonraki koordinatlar bu resme göredir".to_string())
     } else if let Some(n) = number(args.get("monitor")) {
         let area = *all.get((n as usize).wrapping_sub(1)).ok_or_else(|| format!("{n}. ekran yok; {} ekran var.", all.len()))?;
         (area, true, format!("{n}. ekran"))
@@ -306,7 +363,7 @@ fn settle(mut before: Frame, acted: Instant, point: Option<(i32, i32)>, first: D
     }
 }
 
-fn change_text(change: Option<(Area, Duration)>, screen: Area, waited: Duration) -> String {
+fn change_text(change: Option<(Area, Duration)>, screen: View, waited: Duration) -> String {
     match change {
         Some((a, after)) => {
             let ((l, t), (r, b)) = (screen.to_grid(a.x, a.y), screen.to_grid(a.x + a.w - 1, a.y + a.h - 1));
@@ -321,7 +378,7 @@ fn finish(root: &std::path::Path, done: Done, started: Instant, since: Option<Du
         let Some(before) = done.before else { return Ok(format!("\n\n{}", show_monitor(root, Some(grab(front_monitor()?)?))?)) };
         let screen = before.area;
         let (now, change) = settle(before, started, done.point, FIRST_CHANGE)?;
-        let text = change_text(change, screen, started.elapsed());
+        let text = change_text(change, view_of(screen), started.elapsed());
         // İşlem başka ekranda pencere açtıysa onu göster.
         let now = if change.is_none() && front_monitor()? != screen { None } else { Some(now) };
         Ok(format!("{text}\n\n{}", show_monitor(root, now)?))
@@ -567,12 +624,11 @@ fn target_window(args: &Value) -> Result<WinInfo, String> {
 }
 
 /// Koordinatlar bu pencerenin ekranına göre verilir; model artık onları kullanır.
-fn look_at(win: &WinInfo) -> Result<Area, String> {
+fn look_at(win: &WinInfo) -> Result<View, String> {
     let screen = monitor_of(win.hwnd).map_or_else(front_monitor, Ok)?;
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     // Ağaç, resimden sonraki hâli anlatır: eski resimle karşılaştırılmaz.
-    *seen = Some(Seen { area: screen, frame: None, at: Instant::now(), refused: false });
-    Ok(screen)
+    set_seen(Seen { area: screen, frame: None, at: Instant::now(), refused: false });
+    Ok(view_of(screen))
 }
 
 fn tree(args: &Value) -> Result<String, String> {
@@ -585,7 +641,7 @@ fn tree(args: &Value) -> Result<String, String> {
     let screen = look_at(&win)?;
     let filter = text_arg(args, &["filter", "name"]).map(minus_core::fold_tr_lower);
     let fits: Vec<&Element> = all.iter().filter(|e| filter.as_ref().is_none_or(|f| minus_core::fold_tr_lower(&e.name).contains(f.as_str()))).collect();
-    let mut out = format!("Pencere: \"{}\" | {}\n", win.title, win_native::process_name(win.pid).unwrap_or_default());
+    let mut out = format!("Pencere: \"{}\" | {} | koordinatlar ekrana göre (0, 0)-({}, {})\n", win.title, win_native::process_name(win.pid).unwrap_or_default(), screen.max.0, screen.max.1);
     for e in fits.iter().take(MAX_LINES) {
         out.push_str(&e.line(screen));
         out.push('\n');
@@ -599,10 +655,10 @@ fn tree(args: &Value) -> Result<String, String> {
     Ok(truncate_utf8_chars(&out, 14000))
 }
 
-fn find_element(args: &Value, want: &Selector) -> Result<(WinInfo, Element, Area), String> {
+fn find_element(args: &Value, want: &Selector) -> Result<(WinInfo, Element, View), String> {
     let win = target_window(args)?;
     let all = win_native::read_elements(&win)?;
-    let screen = monitor_of(win.hwnd).map_or_else(front_monitor, Ok)?;
+    let screen = view_of(monitor_of(win.hwnd).map_or_else(front_monitor, Ok)?);
     match pick_element(&all, want, screen) {
         Ok(e) => Ok((win, e.clone(), screen)),
         Err(e) => {
@@ -641,10 +697,10 @@ fn wait_for_change(tool: &str, args: &Value) -> Step {
     let limit = Duration::from_millis(asked.unwrap_or(if tool == "delay" { 1000.0 } else { 5000.0 }).clamp(0.0, 30_000.0) as u64);
     let started = Instant::now();
     // Model son gördüğü resimden beri değişmiş bir ekranı boşuna beklemez.
-    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.frame.take());
-    let before = match seen {
+    let last = seen(|s| s.frame.take()).flatten();
+    let before = match last {
         Some(f) => f,
-        None => grab(monitor_around(view()?)?)?,
+        None => grab(monitor_around(view()?.area)?)?,
     };
     let ours = our_visible_parts(None);
     let mut before = before;
@@ -694,7 +750,7 @@ fn root_window_at(p: (i32, i32)) -> Option<WinInfo> {
 /// Hedef noktayı bulur, fareyi oraya götürür, model oraya bakalı beri yer değişmişse durur.
 fn approach(args: &Value, check_target: bool) -> Result<((i32, i32), String, Option<Frame>), Fail> {
     let (point, label) = if let Some((x, y)) = point_arg(args, "x", "y") {
-        let point = view()?.to_screen(x, y)?;
+        let point = place(x, y)?;
         (point, format!("({x}, {y})"))
     } else {
         let want = wanted(args).or_else(|| text_arg(args, &["name"]).map(parse_selector)).ok_or_else(|| "x ve y (0-1000) ya da selector gerekli.".to_string())?;
@@ -714,16 +770,15 @@ fn approach(args: &Value, check_target: bool) -> Result<((i32, i32), String, Opt
     }
     move_to(point)?;
     let before = grab(monitor_around(Area { x: point.0, y: point.1, w: 1, h: 1 })?).ok();
-    if by_eye
-        && check_target
-        && let Some(now) = &before
-        && let Some(seen) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && !seen.refused
-        && let Some(old) = &seen.frame
-        && target_moved(old, now, point)
-    {
-        seen.refused = true;
-        return Err(Fail::Moved);
+    if by_eye && check_target && let Some(now) = &before {
+        let moved = seen(|s| {
+            let moved = !s.refused && s.frame.as_ref().is_some_and(|old| target_moved(old, now, point));
+            s.refused |= moved;
+            moved
+        });
+        if moved == Some(true) {
+            return Err(Fail::Moved);
+        }
     }
     let title = win.map(|w| if w.title.is_empty() { w.class_name } else { w.title }).unwrap_or_default();
     Ok((point, format!("{label}, \"{title}\" penceresi"), before))
@@ -799,7 +854,7 @@ fn drag(args: &Value, check_target: bool) -> Step {
     let from = point_arg(args, "start_x", "start_y").or_else(|| point_arg(args, "x", "y"));
     let to = point_arg(args, "end_x", "end_y").or_else(|| point_arg(args, "x2", "y2")).or_else(|| point_arg(args, "to_x", "to_y"));
     let (from, to) = from.zip(to).ok_or_else(|| "start_x, start_y, end_x, end_y (0-1000) gerekli.".to_string())?;
-    let end = view()?.to_screen(to.0, to.1)?;
+    let end = place(to.0, to.1)?;
     let mut start_args = args.clone();
     start_args["x"] = json!(from.0);
     start_args["y"] = json!(from.1);
