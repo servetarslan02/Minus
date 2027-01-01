@@ -104,6 +104,7 @@ mod shell_host;
 mod snapshot_outline;
 mod tool_catalog;
 pub(crate) mod bg_jobs;
+pub(crate) mod characters;
 mod chat;
 mod compiler_trust_api;
 mod cloud_api;

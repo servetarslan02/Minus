@@ -51,6 +51,8 @@ import { localDateStr } from "./utils/chatHelpers.js";
 import ChatSidebar from "./components/chat/ChatSidebar.jsx";
 import ChatTopBar from "./components/chat/ChatTopBar.jsx";
 import ChatWelcome from "./components/chat/ChatWelcome.jsx";
+import CharacterIntro from "./components/chat/CharacterIntro.jsx";
+import { useOpenSessionEvent } from "./hooks/useOpenSessionEvent.js";
 import ChatMessageList from "./components/chat/ChatMessageList.jsx";
 import ChatOutline from "./components/chat/ChatOutline.jsx";
 import ChatComposer from "./components/chat/ChatComposer.jsx";
@@ -590,6 +592,11 @@ export default function App() {
     sendMessageRef, toast, askConfirm, editDraft, renameDraft,
   });
   newChatRef.current = newChat;
+  useOpenSessionEvent((id) => {
+    setStudioOpen(false);
+    openSession(id);
+    loadSessions();
+  });
   openSessionRef.current = openSession;
 
   const { runCompactSession, runBuiltinSlashCommand } = useChatCommands({
@@ -995,11 +1002,9 @@ export default function App() {
                         overviewVisible ? "max-w-[740px]" : "max-w-[820px]"
                       }`}
                     >
-                      {messages.length === 0 ? (
-                        <ChatWelcome ctx={ctx} />
-                      ) : (
-                        <ChatMessageList ctx={ctx} />
-                      )}
+                      <CharacterIntro sessionId={sessionId} empty={messages.length === 0}>
+                        {messages.length === 0 ? <ChatWelcome ctx={ctx} /> : <ChatMessageList ctx={ctx} />}
+                      </CharacterIntro>
                     </div>
                   </div>
                   {/* ================= COMPOSER (Antigravity Command Surface) ================= */}
