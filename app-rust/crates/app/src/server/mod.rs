@@ -101,6 +101,7 @@ mod engine_watch;
 mod agent_tools_exec;
 mod mcp_call;
 mod shell_host;
+mod snapshot_outline;
 mod tool_catalog;
 pub(crate) mod bg_jobs;
 mod chat;
