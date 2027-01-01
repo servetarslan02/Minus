@@ -1,57 +1,185 @@
-use super::{
-    extract_first_balanced_object, find_code_spans, find_think_spans, in_any_span,
-    repair_relaxed_json, HealedToolCall,
-};
+use super::{extract_first_balanced_object, in_any_span, literal_spans, parse_relaxed, Ending, HealedToolCall, CUT_MESSAGE};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
-fn parse_xml_function_call(snippet: &str) -> Option<HealedToolCall> {
-    let fn_start = snippet.find("<function=")?;
-    let after_eq = &snippet[fn_start + "<function=".len()..];
-    let gt = after_eq.find('>')?;
-    let name = after_eq[..gt].trim().trim_matches('"').trim_matches('\'').to_string();
-    if name.is_empty() {
+
+const TOOL_OPEN: &str = "<tool_call>";
+const TOOL_CLOSE: &str = "</tool_call>";
+const FUNCTION_OPEN: &str = "<function=";
+const FUNCTION_CLOSE: &str = "</function>";
+const PARAM_OPEN: &str = "<parameter=";
+const PARAM_CLOSE: &str = "</parameter>";
+
+fn unquoted(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim_matches('\'')
+}
+
+/// Değerin bittiği yer: ardından biçimin sürdüğü ilk kapanış. İçerikte geçen `</parameter>` değeri kesmez.
+/// `(ham değer, tüketilen bayt, yarıda mı kesildi)`.
+fn parameter_value(rest: &str) -> (&str, usize, bool) {
+    let goes_on = |tail: &str| {
+        let tail = tail.trim_start();
+        tail.is_empty() || [PARAM_OPEN, FUNCTION_CLOSE, TOOL_CLOSE, TOOL_OPEN, FUNCTION_OPEN].iter().any(|m| tail.starts_with(m))
+    };
+    let closes: Vec<usize> = rest.match_indices(PARAM_CLOSE).map(|(at, _)| at).collect();
+    let fits = |at: &usize| goes_on(&rest[at + PARAM_CLOSE.len()..]);
+    // Değer kendi satırlarında yazıldıysa kapanış da kendi satırındadır.
+    let own_line = |at: &usize| rest.starts_with(['\n', '\r']) && rest[..*at].ends_with('\n');
+    let end = closes.iter().find(|at| own_line(at) && fits(at)).or_else(|| closes.iter().find(|at| fits(at))).or(closes.first());
+    if let Some(&end) = end {
+        return (&rest[..end], end + PARAM_CLOSE.len(), false);
+    }
+    match [PARAM_OPEN, FUNCTION_CLOSE, TOOL_CLOSE].iter().filter_map(|m| rest.find(m)).min() {
+        Some(end) => (&rest[..end], end, false),
+        None => (rest, rest.len(), true),
+    }
+}
+
+/// Dosya içeriği ve düzenleme metni boşluğuyla birlikte korunur: biçimin eklediği tek satır sonu dışında kırpılmaz.
+fn parameter_json(key: &str, raw: &str) -> Value {
+    match key {
+        "content" | "old_text" | "new_text" | "command" | "query" | "text" | "pattern" => {
+            let body = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
+            json!(body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body))
+        }
+        "name" | "path" => json!(raw.trim()),
+        _ => serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!(raw.trim())),
+    }
+}
+
+/// `<function=ad><parameter=x>...</parameter></function>`; `text` bu işaretle başlar. Çağrı ve tüketilen bayt.
+fn xml_call(text: &str) -> Option<(HealedToolCall, usize)> {
+    let name_end = text.find('>')?;
+    let name = unquoted(&text[FUNCTION_OPEN.len()..name_end]);
+    if name.is_empty() || name.contains(['<', '\n']) {
         return None;
     }
-    let body = &after_eq[gt + 1..];
-    let body_end = body.find("</function>").unwrap_or(body.len());
-    let params_slice = &body[..body_end];
-
     let mut args = Map::new();
-    let mut rest = params_slice;
-    while let Some(p_start) = rest.find("<parameter=") {
-        let after_p = &rest[p_start + "<parameter=".len()..];
-        let Some(p_gt) = after_p.find('>') else { break };
-        let key = after_p[..p_gt].trim().trim_matches('"').trim_matches('\'').to_string();
-        let val_rest = &after_p[p_gt + 1..];
-        let (val_raw, next_offset) = if let Some(p_end) = val_rest.find("</parameter>") {
-            (&val_rest[..p_end], p_end + "</parameter>".len())
+    let (mut at, mut cut) = (name_end + 1, false);
+    let closed = loop {
+        let rest = &text[at..];
+        let body = rest.trim_start();
+        at += rest.len() - body.len();
+        if let Some(tail) = body.strip_prefix(PARAM_OPEN) {
+            let Some(key_end) = tail.find('>') else {
+                cut = true;
+                at = text.len();
+                break false;
+            };
+            let key = unquoted(&tail[..key_end]);
+            let (raw, used, is_cut) = parameter_value(&tail[key_end + 1..]);
+            if !key.is_empty() {
+                args.insert(key.to_string(), parameter_json(key, raw));
+            }
+            at += PARAM_OPEN.len() + key_end + 1 + used;
+            cut |= is_cut;
+        } else if body.starts_with(FUNCTION_CLOSE) {
+            at += FUNCTION_CLOSE.len();
+            break true;
+        } else if let Some(next) = body.find(PARAM_OPEN).filter(|next| body.find(FUNCTION_CLOSE).is_some_and(|end| *next < end)) {
+            // Parametreler arasındaki açıklama yok sayılır.
+            at += next;
         } else {
-            let next_p = val_rest.find("<parameter=").unwrap_or(val_rest.len());
-            (&val_rest[..next_p], next_p)
-        };
-        let val_trimmed = val_raw.trim();
-        // Metin alanları ("42" ya da JSON görünümlü dosya içeriği) sayıya/nesneye çevrilmez.
-        let is_text = matches!(key.as_str(), "content" | "old_text" | "new_text" | "command" | "query" | "text" | "pattern" | "name" | "path");
-        let parsed = if is_text { None } else { serde_json::from_str::<Value>(val_trimmed).ok() }
-            .unwrap_or_else(|| Value::String(val_trimmed.to_string()));
-        if !key.is_empty() {
-            args.insert(key, parsed);
+            break body.starts_with(TOOL_CLOSE);
         }
-        rest = &val_rest[next_offset..];
+    };
+    // Parametresiz ve kapanmamış biçim düz yazıdaki bir anlatımdır.
+    if args.is_empty() && !closed && !cut {
+        return None;
     }
-
-    Some(HealedToolCall {
-        name,
+    let call = HealedToolCall {
+        name: name.to_string(),
         arguments: Value::Object(args),
         healed: true,
         format: "xml_function",
-    })
+        error: cut.then(|| CUT_MESSAGE.to_string()),
+        open: !closed && text[at..].trim().is_empty(),
+    };
+    Some((call, at))
 }
 
-/// Metin içindeki tüm araç çağrılarını span-izole olarak çıkarır ve onarır:
-/// - `<tool_call>...</tool_call>` (kapanış etiketi eksik olsa bile)
-/// - `<function=...>...</function>` XML parametre formatı
-/// - Gemma `call:name{...}` formatı
+fn json_call(value: &Value, ending: Ending) -> Option<HealedToolCall> {
+    let value = value.get("function").filter(|f| f.is_object()).unwrap_or(value);
+    let name = value.get("name")?.as_str().filter(|n| !n.is_empty())?;
+    let not_object = || (json!({}), Some("Araç argümanları bir JSON nesnesi olmalı.".to_string()));
+    let (arguments, error) = match value.get("arguments").or_else(|| value.get("parameters")) {
+        None | Some(Value::Null) => (json!({}), None),
+        Some(Value::String(text)) if text.trim().is_empty() => (json!({}), None),
+        Some(Value::String(text)) => match parse_relaxed(text) {
+            Some((_, Ending::Cut)) => (json!({ "_raw": text }), Some(CUT_MESSAGE.to_string())),
+            Some((args, _)) if args.is_object() => (args, None),
+            Some(_) => not_object(),
+            None => (json!({ "_raw": text }), Some("Araç argümanları geçerli JSON değil.".to_string())),
+        },
+        Some(args) if args.is_object() => (args.clone(), None),
+        Some(_) => not_object(),
+    };
+    let error = if ending == Ending::Cut { Some(CUT_MESSAGE.to_string()) } else { error };
+    Some(HealedToolCall { name: name.to_string(), arguments, healed: true, format: "tool_call_tag", error, open: ending != Ending::Complete })
+}
+
+/// `<tool_call>` işaretinden sonrası: bir ya da daha çok çağrı ve tüketilen bayt.
+fn tagged_calls(body: &str) -> (Vec<HealedToolCall>, usize) {
+    let mut calls = Vec::new();
+    let mut at = 0;
+    loop {
+        let rest = &body[at..];
+        let inner = rest.trim_start();
+        let start = at + rest.len() - inner.len();
+        // Biçimi ilk işaret belirler: JSON içindeki örnek `<function=` metni çağrının yerine geçmez.
+        let found = if inner.starts_with(FUNCTION_OPEN) {
+            xml_call(inner)
+        } else if inner.starts_with('{') {
+            extract_first_balanced_object(inner)
+                .and_then(|object| Some((json_call(&parse_relaxed(object)?.0, Ending::Complete)?, object.len())))
+        } else {
+            None
+        };
+        match found {
+            Some((call, used)) => {
+                calls.push(call);
+                at = start + used;
+            }
+            None => break,
+        }
+    }
+    let end = [TOOL_CLOSE, TOOL_OPEN].iter().filter_map(|m| body[at..].find(m)).min().map_or(body.len(), |p| at + p);
+    let closed = body[end..].starts_with(TOOL_CLOSE);
+    let between = &body[at..end];
+    if calls.is_empty() {
+        let loose = match between.find(FUNCTION_OPEN).filter(|_| !between.trim_start().starts_with(['{', '`'])) {
+            Some(start) => xml_call(&body[start..]).map(|(call, _)| call),
+            None => parse_relaxed(between).and_then(|(value, ending)| json_call(&value, if closed && ending == Ending::Open { Ending::Complete } else { ending })),
+        };
+        calls.extend(loose);
+        at = end;
+    }
+    // Kapanış işareti ve önündeki fazladan parantez ya da çit çağrıya aittir.
+    if closed && body[at..end].trim().chars().all(|c| matches!(c, '}' | '`' | ',' | ']')) {
+        at = end + TOOL_CLOSE.len();
+    }
+    (calls, at)
+}
+
+/// Gemma'nın `call:ad{...}` biçimi; `text` bu işaretle başlar.
+fn gemma_call(text: &str) -> Option<(HealedToolCall, usize)> {
+    let after = &text["call:".len()..];
+    let brace = after.find('{')?;
+    let name = after[..brace].trim();
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    if name.is_empty() || !name.chars().all(valid) || after[..brace].contains('\n') {
+        return None;
+    }
+    let call = |arguments: Value, error: Option<String>| HealedToolCall { name: name.to_string(), arguments, healed: true, format: "gemma_call", open: error.is_some(), error };
+    let Some(object) = extract_first_balanced_object(&after[brace..]) else {
+        let cut = after[brace..].trim_start_matches('{').trim_start().starts_with(['"', '\'']);
+        return cut.then(|| (call(json!({}), Some(CUT_MESSAGE.to_string())), text.len()));
+    };
+    let (args, _) = parse_relaxed(object).filter(|(args, _)| args.is_object())?;
+    Some((call(args, None), "call:".len() + brace + object.len()))
+}
+
+/// Metin içindeki araç çağrılarını çıkarır ve onarır: `<tool_call>` (kapanışı eksik olsa da), `<function=...>` ve
+/// Gemma'nın `call:ad{...}` biçimi. Kod, alıntı ve düşünme içindeki örnekler çağrı değildir.
 pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
     split_text_tool_calls(text).0
 }
@@ -59,126 +187,53 @@ pub fn extract_healed_tool_calls(text: &str) -> Vec<HealedToolCall> {
 /// `extract_healed_tool_calls` ile aynı çağrılar ve metnin çağrı bloklarından arındırılmış hali.
 pub fn split_text_tool_calls(text: &str) -> (Vec<HealedToolCall>, String) {
     let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut spans = find_code_spans(text);
-    spans.extend(find_think_spans(text));
     let mut out = Vec::new();
-
-    // 1) <tool_call> ... (</tool_call> opsiyonel)
-    let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find("<tool_call>") {
-        let start = search_from + rel;
-        if in_any_span(start, &spans) {
-            search_from = start + "<tool_call>".len();
-            continue;
+    let mut at = 0;
+    // Çağrının içindeki kod çitleri sonrasını etkilemesin diye aralıklar her çağrıdan sonra yeniden çıkarılır.
+    'calls: while at < text.len() {
+        let rest = &text[at..];
+        let mut markers = rest.match_indices('<').map(|(p, _)| p).filter(|p| rest[*p..].starts_with(TOOL_OPEN) || rest[*p..].starts_with(FUNCTION_OPEN)).peekable();
+        if markers.peek().is_none() {
+            break;
         }
-        let content_start = start + "<tool_call>".len();
-        let after = &text[content_start..];
-        let next_open = after.find("<tool_call>");
-        let end_rel = after.find("</tool_call>");
-        let (snippet, advance) = match (end_rel, next_open) {
-            (Some(e), Some(no)) if no < e => (&after[..no], content_start + no),
-            (Some(e), _) => (&after[..e], content_start + e + "</tool_call>".len()),
-            (None, Some(no)) => (&after[..no], content_start + no),
-            (None, None) => (after, content_start + after.len()),
-        };
-
-        if let Some(xml_call) = parse_xml_function_call(snippet) {
-            out.push(xml_call);
-        } else if let Some(val) = repair_relaxed_json(snippet)
-            && let Some(name) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                let raw_args = match val.get("arguments").or_else(|| val.get("parameters")) {
-                    Some(Value::String(s)) => match repair_relaxed_json(s) {
-                        Some(parsed) => parsed,
-                        None => {
-                            eprintln!("[minus-agent] tool_call string arguments onarılamadı ({name})");
-                            json!({ "_raw": s })
-                        }
-                    },
-                    Some(v) => v.clone(),
-                    None => json!({}),
-                };
-                let args = if raw_args.is_object() { raw_args } else { json!({}) };
-                out.push(HealedToolCall {
-                    name: name.to_string(),
-                    arguments: args,
-                    healed: true,
-                    format: "tool_call_tag",
-                });
-            }
-        search_from = advance.max(content_start);
-        if out.len() > cuts.len() {
-            cuts.push(start..search_from);
-        }
-    }
-
-    // 2) Çıplak <function=...> blokları (<tool_call> dışında ise)
-    if out.is_empty() {
-        let mut idx = 0usize;
-        while let Some(rel) = text[idx..].find("<function=") {
-            let start = idx + rel;
-            if in_any_span(start, &spans) {
-                idx = start + "<function=".len();
-                continue;
-            }
-            let slice = &text[start..];
-            let end_rel = slice
-                .find("</function>")
-                .map(|p| p + "</function>".len())
-                .unwrap_or_else(|| {
-                    slice["<function=".len()..]
-                        .find("<function=")
-                        .map(|p| p + "<function=".len())
-                        .unwrap_or(slice.len())
-                });
-            if let Some(call) = parse_xml_function_call(&slice[..end_rel]) {
-                out.push(call);
-                cuts.push(start..start + end_rel);
-            }
-            idx = start + end_rel.max(1);
-        }
-    }
-
-    // 3) Gemma `call:tool_name{...}` formatı
-    if out.is_empty() {
-        let bytes = text.as_bytes();
-        let mut idx = 0usize;
-        while let Some(rel) = text[idx..].find("call:") {
-            let start = idx + rel;
-            if in_any_span(start, &spans) {
-                idx = start + 5;
-                continue;
-            }
-            // Kelime sınırı kontrolü: `recall:`, `syscall:` gibi ifadeleri dışla.
-            if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-                idx = start + 5;
-                continue;
-            }
-            let after = &text[start + 5..];
-            if let Some(brace) = after.find('{') {
-                let raw_name = &after[..brace];
-                if !raw_name.contains('\n') && !raw_name.contains('\r') {
-                    let name = raw_name.trim();
-                    let valid_name = !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
-                    if valid_name
-                        && let Some(obj_str) = extract_first_balanced_object(&after[brace..])
-                            && let Some(args) = repair_relaxed_json(obj_str)
-                                && args.is_object() {
-                                    out.push(HealedToolCall {
-                                        name: name.to_string(),
-                                        arguments: args,
-                                        healed: true,
-                                        format: "gemma_call",
-                                    });
-                                    idx = start + 5 + brace + obj_str.len();
-                                    cuts.push(start..idx);
-                                    continue;
-                                }
+        let spans = literal_spans(rest);
+        for start in markers.filter(|p| !in_any_span(*p, &spans)) {
+            let (calls, used) = match rest[start..].strip_prefix(TOOL_OPEN) {
+                Some(body) => {
+                    let (calls, used) = tagged_calls(body);
+                    (calls, TOOL_OPEN.len() + used)
                 }
+                None => xml_call(&rest[start..]).map_or((Vec::new(), 0), |(call, used)| (vec![call], used)),
+            };
+            if !calls.is_empty() {
+                out.extend(calls);
+                cuts.push(at + start..at + start + used);
+                at += start + used;
+                continue 'calls;
             }
-            idx = start + 5;
+        }
+        break;
+    }
+    if out.is_empty() && text.contains("call:") {
+        let spans = literal_spans(text);
+        let mut next = 0;
+        for (start, _) in text.match_indices("call:") {
+            let boundary = !text[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            if start < next || !boundary || in_any_span(start, &spans) {
+                continue;
+            }
+            let Some((call, used)) = gemma_call(&text[start..]) else { continue };
+            let end = start + used;
+            // Cümle içinde anlatılan `call:ad{...}` çağrı değildir; gerçek çağrı satırın başında ya da sonunda durur.
+            let before = text[..start].rsplit('\n').next().unwrap_or_default().trim();
+            let after = text[end..].split('\n').next().unwrap_or_default().trim();
+            let starts_line = before.is_empty() || before.ends_with('>');
+            let ends_line = after.is_empty() || after.starts_with("call:") || after.starts_with('<');
+            if starts_line || (ends_line && call.error.is_none()) {
+                out.push(call);
+                cuts.push(start..end);
+                next = end;
+            }
         }
     }
 
@@ -240,6 +295,8 @@ pub struct ThinkingStreamSplitter {
     thought_chars_emitted: usize,
     in_code_fence: Option<(u8, usize)>,
     at_line_start: bool,
+    /// Bu satırda verilen ters tırnak sayısı; tekse satır içi kodun içindeyiz.
+    line_ticks: usize,
 }
 
 impl Default for ThinkingStreamSplitter {
@@ -258,6 +315,7 @@ impl ThinkingStreamSplitter {
             thought_chars_emitted: 0,
             in_code_fence: None,
             at_line_start: true,
+            line_ticks: 0,
         }
     }
 
@@ -336,8 +394,20 @@ impl ThinkingStreamSplitter {
                 && nl_pos.map(|nl| tag_pos < nl).unwrap_or(true)
             {
                 let before = &self.pending[..tag_pos];
-                if !before.is_empty() {
-                    content.push_str(before);
+                self.line_ticks += ticks(before);
+                content.push_str(before);
+                // `<think>` etiketini anlatan satır içi kod düşünme başlatmaz; kapanışı aynı satırda olmalı.
+                let line = &self.pending[tag_pos + tag_len..nl_pos.unwrap_or(self.pending.len())];
+                if self.line_ticks % 2 == 1 && (ticks(line) > 0 || nl_pos.is_none()) {
+                    if ticks(line) == 0 {
+                        self.pending.drain(..tag_pos);
+                        self.at_line_start = false;
+                        break;
+                    }
+                    content.push_str(&self.pending[tag_pos..tag_pos + tag_len]);
+                    self.pending.drain(..tag_pos + tag_len);
+                    self.at_line_start = false;
+                    continue;
                 }
                 self.pending.drain(..tag_pos + tag_len);
                 if let Some(close_tag) = close_tag_opt {
@@ -354,6 +424,7 @@ impl ThinkingStreamSplitter {
                 content.push_str(&self.pending[..=nl]);
                 self.pending.drain(..=nl);
                 self.at_line_start = true;
+                self.line_ticks = 0;
                 continue;
             }
 
@@ -366,6 +437,7 @@ impl ThinkingStreamSplitter {
             if emit_len > 0 {
                 let slice = &self.pending[..emit_len];
                 self.at_line_start = slice.ends_with('\n');
+                self.line_ticks += ticks(slice);
                 content.push_str(slice);
                 self.pending.drain(..emit_len);
             }
@@ -403,6 +475,10 @@ impl ThinkingStreamSplitter {
             out.push_str(text);
         }
     }
+}
+
+fn ticks(text: &str) -> usize {
+    text.bytes().filter(|b| *b == b'`').count()
 }
 
 fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
@@ -706,6 +782,7 @@ impl RepetitionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repair_relaxed_json;
 
     #[test]
     fn span_isolation_ignores_code_blocks_and_inline_code() {
@@ -789,14 +866,13 @@ mod tests {
     fn heal_tool_arguments_utf8_error_does_not_panic_and_trailing_backslash_heals() {
         // 200. byte çok-baytlı Türkçe 'ş' karakterinin ortasına denk gelecek uzun bozuk girdi
         let bad = format!("{{{}}}", "ş".repeat(150));
-        let err = super::super::heal_tool_arguments(&bad).unwrap_err();
+        let err = crate::heal_tool_arguments(&bad).unwrap_err();
         assert!(err.starts_with("JSON onarılamadı: "));
 
-        // Trailing backslash ile kırpılan JSON string'i onarılabilmeli
+        // Ortasından kesilen yol, başka bir yoldur: gevşek okuyucu tamamlar ama araç çağrısı sayılmaz.
         let truncated = r#"{"path": "C:\\Users\\"#;
-        let (val, healed) = super::super::heal_tool_arguments(truncated).expect("trailing backslash onarılmalı");
-        assert!(healed);
-        assert_eq!(val["path"], json!("C:\\Users\\"));
+        assert_eq!(repair_relaxed_json(truncated).unwrap()["path"], json!("C:\\Users\\"));
+        assert!(crate::heal_tool_arguments(truncated).unwrap_err().contains("yarıda kesildi"));
     }
 
     #[test]
@@ -908,5 +984,75 @@ mod tests {
         // Kod bloğundaki örnek çağrı sayılmaz ve metinden silinmez.
         let doc = "```xml\n<tool_call>{\"name\":\"x\"}</tool_call>\n```";
         assert_eq!(split_text_tool_calls(doc).1, doc);
+    }
+
+    #[test]
+    fn a_call_cut_in_the_middle_is_never_run() {
+        for raw in [r#"{"path":"a.rs","content":"yarım"#, r#"{"path":"a.rs","#, r#"{"path":"a.rs","content":"#, "{'path':'a.r"] {
+            assert!(crate::heal_tool_arguments(raw).is_err(), "{raw}");
+        }
+        assert!(crate::heal_tool_arguments(r#"{"path":"a.rs""#).is_ok(), "yalnızca parantezi eksik olan onarılır");
+        for raw in [
+            "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a\",\"content\":\"yar",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\na\n</parameter>\n<parameter=content>\nyar",
+            "<function=write_file><parameter=path>a</parameter><parameter=cont",
+            "call:write_file{\"path\":\"a\",\"content\":\"yar",
+        ] {
+            let calls = extract_healed_tool_calls(raw);
+            assert_eq!((calls.len(), calls[0].name.as_str()), (1, "write_file"), "{raw}");
+            assert!(calls[0].error.is_some(), "{raw}: {calls:?}");
+        }
+        // Bütün alanları gelmiş ama kapanmamış çağrı, yanıt uzunlukta kesilmediyse geçerlidir.
+        let open = extract_healed_tool_calls("<function=read_file><parameter=path>a</parameter>");
+        assert!(open[0].error.is_none() && open[0].open);
+    }
+
+    #[test]
+    fn content_keeps_its_indentation_and_may_describe_calls() {
+        let text = "<tool_call>\n<function=edit_file>\n<parameter=path>\n a.rs \n</parameter>\n<parameter=old_text>\n    let a = 1;\n\n</parameter>\n<parameter=new_text>\n    // </parameter> ve <tool_call> anlatımı\n    let a = 2;\n</parameter>\n</function>\n</tool_call>";
+        let (calls, clean) = split_text_tool_calls(text);
+        assert_eq!((calls.len(), clean.as_str()), (1, ""));
+        assert_eq!(calls[0].arguments, json!({ "path": "a.rs", "old_text": "    let a = 1;\n", "new_text": "    // </parameter> ve <tool_call> anlatımı\n    let a = 2;" }));
+
+        // JSON içeriğindeki örnek çağrı gerçeğinin yerine geçmez.
+        let inner = "<function=powershell><parameter=command>dir</parameter></function></tool_call> son";
+        let text = format!("<tool_call>{}</tool_call> tamam", json!({ "name": "write_file", "arguments": { "path": "b.md", "content": inner } }));
+        let (calls, clean) = split_text_tool_calls(&text);
+        assert_eq!((calls.len(), calls[0].name.as_str(), clean.as_str()), (1, "write_file", " tamam"));
+        assert_eq!(calls[0].arguments["content"], inner);
+    }
+
+    #[test]
+    fn quoted_indented_and_described_calls_are_not_run() {
+        let call = "<tool_call>{\"name\":\"powershell\",\"arguments\":{\"command\":\"dir\"}}</tool_call>";
+        for text in [
+            format!("Belgede şöyle yazıyor:\n> {call}"),
+            format!("Örnek:\n\n    {call}\n"),
+            format!("<!-- {call} -->"),
+            format!("<thinking>belki {call}</thinking> Vazgeçtim."),
+            "Biçim <function=ad> şeklindedir.".to_string(),
+            "Çağrı call:delete_file{\"path\":\"a\"} diye yazılır.".to_string(),
+        ] {
+            let (calls, clean) = split_text_tool_calls(&text);
+            assert!(calls.is_empty(), "{text}: {calls:?}");
+            assert_eq!(clean, text);
+        }
+        // Çağrının içindeki açık kalmış kod çiti sonraki çağrıyı gizlemez.
+        let first = "<tool_call>{\"name\":\"note_write\",\"arguments\":{\"content\":\"```\"}}</tool_call>";
+        assert_eq!(extract_healed_tool_calls(&format!("{first}\n{call}")).len(), 2);
+        // Tek etikette iki çağrı.
+        let pair = "<tool_call>\n{\"name\":\"a\",\"arguments\":{}}\n{\"name\":\"b\",\"arguments\":{}}\n</tool_call>";
+        assert_eq!(extract_healed_tool_calls(pair).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn explaining_the_think_tag_does_not_hide_the_answer() {
+        let text = "Model `<think>` etiketiyle düşünür.\nSonra yanıtlar.";
+        for n in (1..text.len()).filter(|n| text.is_char_boundary(*n)) {
+            let mut split = ThinkingStreamSplitter::new(None);
+            let parts = [split.push(&text[..n]), split.push(&text[n..]), split.flush()];
+            let joined = |pick: fn(&(String, String)) -> &str| parts.iter().map(pick).collect::<String>();
+            assert_eq!((joined(|p| &p.0), joined(|p| &p.1)), (String::new(), text.to_string()), "sınır {n}");
+        }
     }
 }

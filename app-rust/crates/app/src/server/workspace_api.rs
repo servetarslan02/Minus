@@ -1112,10 +1112,12 @@ pub(super) async fn api_file_write(
     Json(body): Json<Value>,
 ) -> Response {
     let rel = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
     if rel.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
     }
+    let Some(content) = body.get("content").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "content gerekli" }))).into_response();
+    };
     let syntax_warning = hooks::validate_file_syntax(rel, content);
     if let Some(target) = safe_resolve_under(&state.paths.root, rel) {
         let _ = crate::v4::system::global_file_history().snapshot_before_edit(&target);

@@ -92,50 +92,37 @@ fn execute_agent_tool_impl(
                         }
                     })
                 });
+                let cmdlet_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let err_handle = err_pipe.map(|mut r| {
                     let s_all = shared_out.clone();
                     let s_err = stderr_buf.clone();
                     let prom = promoted.clone();
+                    let failed = cmdlet_error.clone();
                     std::thread::spawn(move || {
                         let mut buf = [0u8; 4096];
                         let mut pending = Vec::new();
+                        let mut filter = hooks::PsErrorFilter::default();
                         let mut first = true;
-                        loop {
-                            match r.read(&mut buf) {
-                                Ok(0) => {
-                                    let raw = decode_ps_utf8_streaming(&mut pending, &[], true);
-                                    if !raw.is_empty() {
-                                        let cleaned = hooks::strip_ps_error_noise(&raw);
-                                        if !cleaned.trim().is_empty() {
-                                            if first {
-                                                bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
-                                            }
-                                            bg_jobs::append_shared_output(&s_all, &cleaned);
-                                            if !prom.load(std::sync::atomic::Ordering::Relaxed) {
-                                                bg_jobs::append_shared_output(&s_err, &cleaned);
-                                            }
-                                        }
-                                    }
-                                    break;
+                        while let Ok(n) = r.read(&mut buf) {
+                            let raw = decode_ps_utf8_streaming(&mut pending, &buf[..n], n == 0);
+                            let mut cleaned = filter.push(&raw);
+                            if n == 0 {
+                                cleaned.push_str(&filter.finish());
+                            }
+                            failed.store(filter.cmdlet_error, std::sync::atomic::Ordering::Relaxed);
+                            // Baştaki boş satırlar tek başına [STDERR] başlığı açtırmaz.
+                            if !cleaned.is_empty() && !(first && cleaned.trim().is_empty()) {
+                                if first {
+                                    bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
+                                    first = false;
                                 }
-                                Ok(n) => {
-                                    let raw = decode_ps_utf8_streaming(&mut pending, &buf[..n], false);
-                                    if raw.is_empty() {
-                                        continue;
-                                    }
-                                    let cleaned = hooks::strip_ps_error_noise(&raw);
-                                    if !cleaned.trim().is_empty() {
-                                        if first {
-                                            bg_jobs::append_shared_output(&s_all, "\n[STDERR]\n");
-                                            first = false;
-                                        }
-                                        bg_jobs::append_shared_output(&s_all, &cleaned);
-                                        if !prom.load(std::sync::atomic::Ordering::Relaxed) {
-                                            bg_jobs::append_shared_output(&s_err, &cleaned);
-                                        }
-                                    }
+                                bg_jobs::append_shared_output(&s_all, &cleaned);
+                                if !prom.load(std::sync::atomic::Ordering::Relaxed) {
+                                    bg_jobs::append_shared_output(&s_err, &cleaned);
                                 }
-                                Err(_) => break,
+                            }
+                            if n == 0 {
+                                break;
                             }
                         }
                     })
@@ -170,11 +157,9 @@ fn execute_agent_tool_impl(
                     // Cargo/git/npm gibi araclar ilerleme satirlarini (Compiling, Doc-tests vb.)
                     // stderr'e yazar ama exit_code 0 doner; yalnizca sifirdan farkli cikis kodu
                     // veya PowerShell'in non-terminating hata imzalari gercek hata sayilir.
-                    // `2>&1` yerel stderr'i NativeCommandError'a sarar; o durumda karar çıkış kodunundur.
-                    let ps_non_terminating_err = !stderr_raw.contains("NativeCommandError")
-                        && (stderr_raw.contains("FullyQualifiedErrorId")
-                            || stderr_raw.contains("CategoryInfo")
-                            || stderr_raw.contains("ParserError"));
+                    // İmza satırları metinden ayıklandığı için kararı süzgeç verir (bkz. hooks::PsErrorFilter).
+                    let ps_non_terminating_err = cmdlet_error.load(std::sync::atomic::Ordering::Relaxed)
+                        || (!stderr_raw.contains("NativeCommandError") && stderr_raw.contains("ParserError"));
                     let is_error = exit_code.unwrap_or(-1) != 0 || ps_non_terminating_err;
                     let mut combined = String::new();
                     if !stdout_raw.trim().is_empty() {
@@ -352,6 +337,9 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 return "Error: 'tool' name is required (e.g. get_applications_and_windows_list, get_window_tree, click_element, type_into_element).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+            if let Err(reason) = guard::check_tool_arguments(tool, &t_args) {
+                return format!("Güvenlik engeli: {reason}");
+            }
             call_terminator_mcp_persistent(&state.paths.root, tool, &t_args)
         }
         "analyze_project" => {

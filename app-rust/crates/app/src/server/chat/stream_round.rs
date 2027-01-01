@@ -716,13 +716,20 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                     }
                 }
                 let mut calls_to_run: Vec<(String, String, Value, Option<String>)> = Vec::new();
+                // Uzunluk sınırında biten yanıtın son çağrısı eksik olabilir: onarılan değil, yalnızca tam gelen çalışır.
+                let length_cut = last_finish_reason.as_deref() == Some("length");
+                let last_call = tc_acc.keys().next_back().copied();
                 for (idx, (id, nm, arg_str)) in tc_acc {
                     let call_id = if id.is_empty() {
                         format!("call_{}_{}", round, idx)
                     } else {
                         id
                     };
-                    match heal_tool_arguments(&arg_str) {
+                    let healed_args = heal_tool_arguments(&arg_str).and_then(|(v, healed)| {
+                        let cut = length_cut && healed && Some(idx) == last_call;
+                        if cut { Err("yanıt uzunluk sınırında kesildi, çağrı çalıştırılmadı; içeriği daha küçük parçalara böl".to_string()) } else { Ok((v, healed)) }
+                    });
+                    match healed_args {
                         Ok((v, healed)) => {
                             if healed {
                                 *total_tool_healed += 1;
@@ -750,7 +757,11 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                     if tc.healed {
                         *total_tool_healed += 1;
                     }
-                    from_text.push((format!("call_{round}_t{idx}"), tc.name, tc.arguments, None));
+                    let error = tc.error.or_else(|| (length_cut && tc.open).then(|| "yanıt uzunluk sınırında kesildi, çağrı çalıştırılmadı; içeriği daha küçük parçalara böl".to_string()));
+                    if error.is_some() {
+                        *total_tool_errors += 1;
+                    }
+                    from_text.push((format!("call_{round}_t{idx}"), tc.name, tc.arguments, error.map(|e| format!("Hata: {e}"))));
                 }
                 // Metin, yapısal çağrılardan önce üretilir; yürütme sırası da öyle.
                 calls_to_run.splice(0..0, from_text);

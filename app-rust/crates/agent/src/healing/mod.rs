@@ -122,6 +122,38 @@ pub fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Çağrı sayılmayan örnek ve alıntı metinleri: kod, düşünme blokları, alıntı satırları (`>`), girintili kod ve HTML yorumları.
+pub(super) fn literal_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = find_code_spans(text);
+    spans.extend(find_think_spans(text));
+    for (open, close) in [("<!--", "-->"), ("<thinking>", "</thinking>")] {
+        let mut at = 0;
+        while let Some(start) = text[at..].find(open).map(|p| at + p)
+            && let Some(end) = text[start..].find(close).map(|p| start + p + close.len())
+        {
+            if !in_any_span(start, &spans) {
+                spans.push((start, end));
+            }
+            at = end;
+        }
+    }
+    // CommonMark: girintili kod ancak boş satırdan sonra başlar.
+    let (mut at, mut may_indent) = (0, false);
+    for line in text.split_inclusive('\n') {
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        let indented = indent >= 4 || line.starts_with('\t');
+        if line.trim().is_empty() {
+            may_indent = true;
+        } else if (indented && may_indent) || (indent < 4 && line[indent..].starts_with('>')) {
+            spans.push((at, at + line.len()));
+        } else {
+            may_indent = false;
+        }
+        at += line.len();
+    }
+    spans
+}
+
 /// `<think>...</think>` ve `<thought>...</thought>` akıl yürütme bloklarının (kapanmamış olanlar dahil)
 /// bayt aralıklarını çıkarır. Kod blokları içindeki literal `<think>` ifadeleri yok sayılır.
 pub fn find_think_spans(text: &str) -> Vec<(usize, usize)> {
@@ -170,8 +202,25 @@ pub(super) fn in_any_span(pos: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(s, e)| pos >= s && pos < e)
 }
 
+/// Gevşek JSON'un nasıl bittiği. Kapanışı eksik metin onarılır; ortasından kesilmiş metnin gerisi bilinemez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ending {
+    Complete,
+    /// Yalnızca kapanış parantezleri eksik.
+    Open,
+    /// Bir metnin ya da alanın ortasında kesilmiş.
+    Cut,
+}
+
+pub(super) const CUT_MESSAGE: &str = "Çağrı yarıda kesildi, çalıştırılmadı. Yeniden çağır; içerik uzunsa daha küçük parçalara böl.";
+
 /// Yorumlu (`//`, `/* */`), tek tırnaklı, sondan virgüllü veya markdown çitli gevşek JSON'u onarır.
+/// Kesik metni de tamamlar; sonuçla iş yapılacaksa `heal_tool_arguments` kullanılmalı.
 pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
+    parse_relaxed(raw).map(|(value, _)| value)
+}
+
+pub(super) fn parse_relaxed(raw: &str) -> Option<(Value, Ending)> {
     let mut s = raw.trim().to_string();
     if s.is_empty() {
         return None;
@@ -192,37 +241,32 @@ pub fn repair_relaxed_json(raw: &str) -> Option<Value> {
     }
 
     if let Ok(v) = serde_json::from_str::<Value>(&s) {
-        return Some(v);
+        return Some((v, Ending::Complete));
     }
 
     // 1) Yorumları (// ve /* */) string dışında temizle ve string içi ham kontrol karakterlerini kaçışla
     let no_comments = escape_raw_control_chars_in_strings(&strip_json_comments(&s));
     if let Ok(v) = serde_json::from_str::<Value>(&no_comments) {
-        return Some(v);
+        return Some((v, Ending::Complete));
     }
 
     // 2) Sondan virgülleri ve tek tırnaklı anahtar/değerleri düzelt
     let fixed_quotes = normalize_single_quotes(&no_comments);
     let no_trailing = strip_trailing_commas(&fixed_quotes);
     if let Ok(v) = serde_json::from_str::<Value>(&no_trailing) {
-        return Some(v);
+        return Some((v, Ending::Complete));
     }
 
-    // 3) Eksik kapanış parantezlerini dengeli tamamla
-    let balanced = auto_close_brackets(&no_trailing);
-    let balanced_clean = strip_trailing_commas(&balanced);
-    if let Ok(v) = serde_json::from_str::<Value>(&balanced_clean) {
-        return Some(v);
+    // 3) Dengeli ilk {...} bloğu (önünde ya da ardında metin olabilir)
+    let parse = |text: &str| serde_json::from_str::<Value>(&strip_trailing_commas(text)).ok();
+    if let Some(v) = extract_first_balanced_object(&no_trailing).and_then(parse) {
+        return Some((v, Ending::Complete));
     }
 
-    // 4) İçinden ilk dengeli {...} bloğunu çekip tekrar dene
-    if let Some(obj_slice) = extract_first_balanced_object(&balanced_clean) {
-        let cleaned = strip_trailing_commas(obj_slice);
-        if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
-            return Some(v);
-        }
-    }
-    None
+    // 4) Eksik kapanış parantezlerini tamamla
+    let (balanced, ending) = auto_close_brackets(&no_trailing);
+    let value = parse(&balanced).or_else(|| extract_first_balanced_object(&balanced).and_then(parse))?;
+    Some((value, ending))
 }
 
 fn escape_raw_control_chars_in_strings(input: &str) -> String {
@@ -422,7 +466,7 @@ fn strip_trailing_commas(input: &str) -> String {
     out
 }
 
-fn auto_close_brackets(input: &str) -> String {
+fn auto_close_brackets(input: &str) -> (String, Ending) {
     let mut stack: Vec<char> = Vec::new();
     let mut in_str = false;
     let mut escaped = false;
@@ -449,6 +493,7 @@ fn auto_close_brackets(input: &str) -> String {
         }
     }
     let mut out = input.to_string();
+    let cut = in_str || input.trim_end().ends_with([':', ',']);
     if in_str {
         if escaped {
             out.push('\\');
@@ -460,7 +505,7 @@ fn auto_close_brackets(input: &str) -> String {
     while let Some(close) = stack.pop() {
         out.push(close);
     }
-    out
+    (out, if cut { Ending::Cut } else { Ending::Open })
 }
 
 pub(super) fn extract_first_balanced_object(input: &str) -> Option<&str> {
@@ -501,10 +546,15 @@ pub struct HealedToolCall {
     pub arguments: Value,
     pub healed: bool,
     pub format: &'static str,
+    /// Doluysa çağrı çalıştırılmaz, neden modele bildirilir.
+    pub error: Option<String>,
+    /// Metin, biçimin kapanış işaretinden önce bitti; yanıt uzunluk sınırında kesildiyse çağrı eksik olabilir.
+    pub open: bool,
 }
 
 /// Native `delta.tool_calls` argüman dizesini onarır (boşsa `{}`, bozuksa `repair_relaxed_json`).
 /// Yalnızca JSON nesnesi (`Value::Object`) kabul edilir; primitif/dizi HTTP 400'e yol açacağı için reddedilir.
+/// Ortasından kesilmiş argüman onarılmaz: yarım içerikle dosya yazmak ya da yarım yolu silmek geri alınamaz.
 pub fn heal_tool_arguments(raw: &str) -> Result<(Value, bool), String> {
     const MAX_TOOL_ARGS_BYTES: usize = 2 * 1024 * 1024;
     if raw.len() > MAX_TOOL_ARGS_BYTES {
@@ -524,7 +574,10 @@ pub fn heal_tool_arguments(raw: &str) -> Result<(Value, bool), String> {
         }
         return Err("JSON argümanları bir nesne (object) olmalıdır".to_string());
     }
-    if let Some(v) = repair_relaxed_json(trimmed) {
+    if let Some((v, ending)) = parse_relaxed(trimmed) {
+        if ending == Ending::Cut {
+            return Err(CUT_MESSAGE.to_string());
+        }
         if v.is_object() {
             return Ok((v, true));
         }

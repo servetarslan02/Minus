@@ -270,6 +270,9 @@ pub(super) async fn dispatch_universal_tool(
     if tool == "web_fetch_content" {
         return chat::tool_runner::fetch_web_page(args).await.map(Value::String);
     }
+    if terminator {
+        guard::check_tool_arguments(tool, args).map_err(|reason| format!("Güvenlik engeli: {reason}"))?;
+    }
     let (st, tool, args) = (state.clone(), tool.to_string(), args.clone());
     let res = tokio::task::spawn_blocking(move || {
         if terminator {
