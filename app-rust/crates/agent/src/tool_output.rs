@@ -72,7 +72,7 @@ fn head_tail_lines(s: &str, budget: usize, tail_heavy: bool) -> String {
 
 /// `[Satır a..b / Toplam N]` başlığını okur.
 fn parse_header(raw: &str) -> Option<(usize, usize)> {
-    let rest = raw.strip_prefix("[Satır ")?;
+    let rest = raw.strip_prefix("[Satır ").or_else(|| raw.strip_prefix("[PDF Satır "))?;
     let (range, rest) = rest.split_once(" / Toplam ")?;
     let start = range.split("..").next()?.trim().parse().ok()?;
     let total = rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
@@ -92,16 +92,17 @@ fn paginate(raw: &str, budget: usize) -> String {
         }
     };
     let cut = byte_at_char(body, budget);
-    let page = match body[..cut].rfind('\n') {
-        Some(i) => &body[..i],
-        None => &body[..cut],
+    let (page, cut_line) = match body[..cut].rfind('\n') {
+        Some(i) => (&body[..i], ""),
+        // Satırın kalanı sonraki sayfada da gelmeyecek; model bunu bilmeli.
+        None => (&body[..cut], "\n[KESİLDİ: çok uzun satır; kalanı için search_files kullan.]"),
     };
     let last = start + page.lines().count().max(1) - 1;
     if last >= total {
         return format!("[Satır {start}..{last} / Toplam {total}]\n{page}\n[KESİLDİ: çok uzun satır; içinde aramak için search_files kullan.]");
     }
     format!(
-        "[Satır {start}..{last} / Toplam {total}]\n{page}\n[DEVAMI VAR: kalan için start_line={} ver. Belirli bir yer arıyorsan önce search_files kullan.]",
+        "[Satır {start}..{last} / Toplam {total}]\n{page}{cut_line}\n[DEVAMI VAR: kalan için start_line={} ver. Belirli bir yer arıyorsan önce search_files kullan.]",
         last + 1
     )
 }
@@ -109,6 +110,15 @@ fn paginate(raw: &str, budget: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_long_line_is_announced_even_when_more_lines_follow() {
+        let raw = format!("{}\nikinci\nüçüncü", "x".repeat(20_000));
+        let (out, _) = fit_tool_output("read_file", "c", &raw, 4_000);
+        assert!(out.contains("KESİLDİ: çok uzun satır") && out.contains("start_line=2"), "{}", &out[out.len() - 200..]);
+        let normal = "kısa satır\n".repeat(2_000);
+        assert!(!fit_tool_output("read_file", "c", &normal, 4_000).0.contains("KESİLDİ"));
+    }
 
     #[test]
     fn budget_scales_with_free_context_and_parallel_calls() {
@@ -154,5 +164,13 @@ mod tests {
         assert!(out.contains("SON_HATA") && out.contains("satır atlandı") && out.contains("TAM ÇIKTI DOSYAYA KAYDEDİLDİ"));
         assert!(std::fs::read_to_string(&p).unwrap().contains("crate_1000"));
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_long_pdf_continues_from_the_right_line() {
+        let raw = format!("[PDF Satır 101..900 / Toplam 900]\n{}", (101..=900).map(|i| format!("{i}: pdf satırı\n")).collect::<String>());
+        let (out, _) = fit_tool_output("read_file", "c", &raw, 2_000);
+        let last = out.lines().rfind(|l| l.ends_with("pdf satırı")).unwrap().split(':').next().unwrap().parse::<usize>().unwrap();
+        assert!(out.contains(&format!("start_line={} ver", last + 1)), "{}", &out[out.len() - 150..]);
     }
 }

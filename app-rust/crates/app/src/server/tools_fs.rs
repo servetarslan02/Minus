@@ -1389,7 +1389,7 @@ fn search_base(state: &AppState, sid: Option<&str>, args: &Value) -> Result<Path
 
 /// `search_files`: ripgrep motoruyla dosya içi arama (tek dosya, klasör ve PDF).
 fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> String {
-    use minus_tools::search::{GlobFilter, LineMatcher, SearchRequest, display_path, search_dir, search_text};
+    use minus_tools::search::{FileSearcher, GlobFilter, LineMatcher, MAX_SEARCHED_BYTES, SearchRequest, display_path, search_dir, search_text};
     let query = args.get("query").or_else(|| args.get("pattern")).and_then(|v| v.as_str()).unwrap_or("").trim();
     if query.is_empty() {
         return "Hata: query boş".to_string();
@@ -1430,14 +1430,19 @@ fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> Strin
     let run = |m: &LineMatcher| -> Result<(String, bool, usize), String> {
         if base.is_file() {
             let is_pdf = base.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-            let text = if is_pdf {
-                extract_pdf_plain_text(&base)?
+            let size = fs::metadata(&base).map_or(0, |meta| meta.len());
+            let read_error = |e: std::io::Error| format!("Okuma hatası ({}): {e}", shown(&base));
+            let (lines, n) = if is_pdf {
+                search_text(m, &extract_pdf_plain_text(&base)?, context, max_results)
+            } else if size > MAX_SEARCHED_BYTES {
+                return Err(format!("Hata: Dosya aranamayacak kadar büyük ({} MB): {}", size >> 20, shown(&base)));
+            } else if size > 64 * 1024 * 1024 {
+                FileSearcher::new(context).search(m, &base, size, max_results).map_err(read_error)?
             } else {
-                let bytes = fs::read(&base).map_err(|e| format!("Okuma hatası ({}): {e}", shown(&base)))?;
-                decode_text_bytes(&bytes)
-                    .ok_or_else(|| format!("Hata: İkili (binary) dosyada aranamaz: {}", shown(&base)))?
+                let text = decode_text_bytes(&fs::read(&base).map_err(read_error)?)
+                    .ok_or_else(|| format!("Hata: İkili (binary) dosyada aranamaz: {}", shown(&base)))?;
+                search_text(m, &text, context, max_results)
             };
-            let (lines, n) = search_text(m, &text, context, max_results);
             let mut out = String::new();
             if n > 0 {
                 out = format!("{}\n{}\n", display_path(&base, &workspace), lines.join("\n"));
@@ -1464,6 +1469,9 @@ fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> Strin
         let mut text = r.text;
         if r.used_ignored {
             text.push_str("[Not: eşleşmeler .gitignore kapsamındaki dosyalarda bulundu.]\n");
+        }
+        if r.too_big > 0 && !text.is_empty() {
+            text.push_str(&format!("[Not: {} dosya {} MB'tan büyük olduğu için aranmadı.]\n", r.too_big, MAX_SEARCHED_BYTES >> 20));
         }
         Ok((text, r.timed_out, r.scanned))
     };
@@ -1503,11 +1511,15 @@ fn search_pdfs_in_dir(
         minus_tools::search::find_files(base, Path::new(""), "*.pdf", 40, protected_path_filter()).unwrap_or_default();
     let mut out = String::new();
     let mut total = 0usize;
+    let mut unread = Vec::new();
     for path in listing.lines().filter_map(|l| l.split_once('\t').map(|(p, _)| PathBuf::from(p))) {
         if total >= max_results {
             break;
         }
-        let Ok(text) = extract_pdf_plain_text(&path) else { continue };
+        let Ok(text) = extract_pdf_plain_text(&path) else {
+            unread.push(minus_tools::search::display_path(&path, workspace));
+            continue;
+        };
         let (lines, n) = minus_tools::search::search_text(matcher, &text, context, max_results - total);
         if n > 0 {
             total += n;
@@ -1517,6 +1529,12 @@ fn search_pdfs_in_dir(
                 lines.join("\n")
             ));
         }
+    }
+    if !unread.is_empty() {
+        out.push_str(&format!("[Not: {} PDF okunamadı, içlerinde aranmadı: {}]\n", unread.len(), unread.join(", ")));
+    }
+    if let Some(limit) = listing.lines().find(|l| l.starts_with('[')) {
+        out.push_str(&format!("{limit}\n"));
     }
     out
 }

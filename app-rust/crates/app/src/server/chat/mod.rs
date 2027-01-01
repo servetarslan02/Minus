@@ -823,7 +823,8 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 }
                 // Deterministic Task Verification Gate: tur boyunca yazılan/düzenlenen dosyaları doğrula
                 if !turn_mutated_paths.is_empty() {
-                    let paths_for_verify = turn_mutated_paths.clone();
+                    // Yazması başarılı olup artık yerinde olmayan dosyayı sonraki bir adım silmiş ya da taşımıştır.
+                    let paths_for_verify: Vec<PathBuf> = turn_mutated_paths.iter().filter(|p| p.exists()).cloned().collect();
                     let report = tokio::task::spawn_blocking(move || {
                         minus_tools::verifier::verify_turn_artifacts(&paths_for_verify)
                     })

@@ -2,7 +2,7 @@
 //! Harici süreç açmaz; paralel gezinir, `.gitignore` kurallarına uyar, UTF-16 (BOM) dosyaları çözer.
 
 use globset::{GlobBuilder, GlobMatcher};
-use grep_matcher::LineTerminator;
+use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::{WalkBuilder, WalkState};
@@ -25,7 +25,9 @@ const SKIP_EXTS: &[&str] = &[
     "rar", "zst", "xz", "wasm", "ttf", "otf", "woff", "woff2", "eot", "class", "jar", "pyc", "pyo", "docx",
     "xlsx", "pptx", "pdf", "lock", "map",
 ];
-const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Bundan küçük dosyalar belleğe alınır ve kodlamasına bakılır; büyükler akışla aranır.
+const MAX_LOADED_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_SEARCHED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 300;
 const SEARCH_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -147,10 +149,15 @@ impl LineMatcher {
             return build(&literal).map(|inner| Self { inner }).map_err(|e| e.to_string());
         }
         match build(query) {
-            Ok(inner) => Ok(Self { inner }),
+            Ok(inner) if regex == Some(true) => Ok(Self { inner }),
+            // `a || b` gibi kod, regex sayılınca boş metinle, yani her satırla eşleşirdi.
+            Ok(inner) if !inner.is_match(b"").unwrap_or(true) => {
+                // Tahmin yanlış olabilir (`arr[0]+1`): metnin kendisi de aranır.
+                Ok(Self { inner: build(&format!("(?:{query})|{literal}")).unwrap_or(inner) })
+            }
             Err(e) if regex == Some(true) => Err(format!("Geçersiz regex: {e}")),
             // Otomatik algılamada bozuk regex (ör. `foo(|`) düz metin sayılır.
-            Err(_) => build(&literal).map(|inner| Self { inner }).map_err(|e| e.to_string()),
+            _ => build(&literal).map(|inner| Self { inner }).map_err(|e| e.to_string()),
         }
     }
 }
@@ -207,6 +214,48 @@ pub fn search_text(matcher: &LineMatcher, text: &str, context: usize, limit: usi
     let _ = searcher(context).search_slice(&matcher.inner, text.as_bytes(), &mut sink);
     let n = sink.matches;
     (lines, n)
+}
+
+/// Art arda dosya arar; arayıcı ve okuma tamponu dosyalar arasında yeniden kullanılır.
+pub struct FileSearcher {
+    searcher: Searcher,
+    buffer: Vec<u8>,
+}
+
+impl FileSearcher {
+    pub fn new(context: usize) -> Self {
+        Self { searcher: searcher(context), buffer: Vec::new() }
+    }
+
+    /// UTF-8 olmayan küçük dosya (Not Defteri'nin eski "ANSI" kaydı) Windows-1254 sayılır.
+    pub fn search(&mut self, matcher: &LineMatcher, path: &Path, size: u64, limit: usize) -> std::io::Result<(Vec<String>, usize)> {
+        let mut lines = Vec::new();
+        let mut sink = Collect { lines: &mut lines, matches: 0, limit: limit.max(1) };
+        let mut file = std::fs::File::open(path)?;
+        if size > MAX_LOADED_BYTES {
+            self.searcher.search_file(&matcher.inner, &file, &mut sink)?;
+        } else {
+            // Boyut bilindiği için tek okuma yeter; `read_to_end` her dosyada üç sistem çağrısı daha yapardı.
+            self.buffer.resize(size as usize, 0);
+            let mut filled = 0;
+            while filled < self.buffer.len() {
+                match std::io::Read::read(&mut file, &mut self.buffer[filled..])? {
+                    0 => break,
+                    n => filled += n,
+                }
+            }
+            let bytes = &self.buffer[..filled];
+            let marked = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+            if marked || std::str::from_utf8(bytes).is_ok() || bytes.contains(&0) {
+                self.searcher.search_slice(&matcher.inner, bytes, &mut sink)?;
+            } else {
+                let text = encoding_rs::WINDOWS_1254.decode_without_bom_handling(bytes).0;
+                self.searcher.search_slice(&matcher.inner, text.as_bytes(), &mut sink)?;
+            }
+        }
+        let n = sink.matches;
+        Ok((lines, n))
+    }
 }
 
 /// `\\?\` önekini atar ve mümkünse yolu çalışma alanına göreli yazar.
@@ -295,6 +344,8 @@ pub struct SearchOutcome {
     pub files: usize,
     pub scanned: usize,
     pub timed_out: bool,
+    /// Boyutu sınırı aştığı için aranmayan dosyalar.
+    pub too_big: usize,
     /// `.gitignore` kapsamındaki dosyalara ikinci geçişte bakıldı.
     pub used_ignored: bool,
 }
@@ -317,14 +368,14 @@ fn search_pass(req: &SearchRequest<'_>, respect_ignore: bool) -> SearchOutcome {
     }
     let deadline = Instant::now() + SEARCH_DEADLINE;
     let hits: Mutex<Vec<FileHit>> = Mutex::new(Vec::new());
-    let (total, scanned) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (total, scanned, too_big) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let timed_out = AtomicBool::new(false);
     // Sıralı ve kararlı sonuç için sınırın üstünde bir miktar toplanır, sonra yola göre kesilir.
     let collect_cap = req.max_results.saturating_mul(4).max(400);
 
     walker(req.root, respect_ignore, req.blocked.clone()).build_parallel().run(|| {
-        let mut srch = searcher(if req.files_only { 0 } else { req.context });
-        let (hits, total, scanned, timed_out) = (&hits, &total, &scanned, &timed_out);
+        let mut files = FileSearcher::new(if req.files_only { 0 } else { req.context });
+        let (hits, total, scanned, too_big, timed_out) = (&hits, &total, &scanned, &too_big, &timed_out);
         Box::new(move |entry| {
             if Instant::now() >= deadline {
                 timed_out.store(true, Ordering::Relaxed);
@@ -350,18 +401,16 @@ fn search_pass(req: &SearchRequest<'_>, respect_ignore: bool) -> SearchOutcome {
                 }
                 _ => {}
             }
-            if entry.metadata().map(|m| m.len() == 0 || m.len() > MAX_FILE_BYTES).unwrap_or(true) {
+            let size = entry.metadata().map_or(0, |m| m.len());
+            if size > MAX_SEARCHED_BYTES {
+                too_big.fetch_add(1, Ordering::Relaxed);
+            }
+            if size == 0 || size > MAX_SEARCHED_BYTES {
                 return WalkState::Continue;
             }
             scanned.fetch_add(1, Ordering::Relaxed);
-            let mut lines = Vec::new();
-            let mut sink = Collect {
-                lines: &mut lines,
-                matches: 0,
-                limit: if req.files_only { 1 } else { req.max_results },
-            };
-            let _ = srch.search_path(&req.matcher.inner, path, &mut sink);
-            let n = sink.matches;
+            let limit = if req.files_only { 1 } else { req.max_results };
+            let (lines, n) = files.search(req.matcher, path, size, limit).unwrap_or_default();
             if n > 0 {
                 total.fetch_add(n, Ordering::Relaxed);
                 hits.lock().unwrap_or_else(|e| e.into_inner()).push(FileHit {
@@ -378,6 +427,7 @@ fn search_pass(req: &SearchRequest<'_>, respect_ignore: bool) -> SearchOutcome {
     hits.sort_by(|a, b| a.path.cmp(&b.path));
     let mut out = SearchOutcome {
         scanned: scanned.load(Ordering::Relaxed),
+        too_big: too_big.load(Ordering::Relaxed),
         timed_out: timed_out.load(Ordering::Relaxed),
         files: hits.len(),
         ..Default::default()
@@ -403,6 +453,8 @@ fn search_pass(req: &SearchRequest<'_>, respect_ignore: bool) -> SearchOutcome {
             "[Sınır: {} eşleşme gösterildi, en az {hidden_files} dosya daha var. path/glob ile daralt veya files_only=true kullan.]\n",
             out.matches
         ));
+    } else if out.matches >= req.max_results {
+        out.text.push_str(&format!("[Sınır: ilk {} eşleşme gösterildi, daha fazlası olabilir. path/glob ile daralt ya da max_results ver.]\n", out.matches));
     }
     out
 }
@@ -412,13 +464,15 @@ pub fn find_files(root: &Path, workspace: &Path, pattern: &str, max_results: usi
     let is_glob = pattern.contains(['*', '?', '[', '{']);
     let pat = if is_glob { pattern.to_string() } else { format!("*{}*", pattern.trim()) };
     let glob = GlobFilter::new(&pat)?;
+    let timed_out = AtomicBool::new(false);
     let run = |respect: bool| {
         let found: Mutex<Vec<(PathBuf, SystemTime, Option<u64>)>> = Mutex::new(Vec::new());
         let deadline = Instant::now() + SEARCH_DEADLINE;
         walker(root, respect, blocked.clone()).build_parallel().run(|| {
-            let (found, glob) = (&found, &glob);
+            let (found, glob, timed_out) = (&found, &glob, &timed_out);
             Box::new(move |entry| {
                 if Instant::now() >= deadline {
+                    timed_out.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
                 }
                 let Ok(entry) = entry else { return WalkState::Continue };
@@ -443,8 +497,10 @@ pub fn find_files(root: &Path, workspace: &Path, pattern: &str, max_results: usi
     if found.is_empty() {
         found = run(false);
     }
+    let timed_out = timed_out.load(Ordering::Relaxed);
+    let partial = if timed_out { "[UYARI: 15 sn sınırına ulaşıldı, klasörün tamamı taranamadı; daha dar path ver.]\n" } else { "" };
     if found.is_empty() {
-        return Ok(format!("Dosya bulunamadı: {pattern}"));
+        return Ok(format!("Dosya bulunamadı: {pattern}\n{partial}").trim_end().to_string());
     }
     found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let total = found.len();
@@ -459,6 +515,7 @@ pub fn find_files(root: &Path, workspace: &Path, pattern: &str, max_results: usi
     if total > max_results {
         out.push_str(&format!("[{total} sonuçtan ilk {max_results} gösterildi; deseni veya path'i daralt.]\n"));
     }
+    out.push_str(partial);
     Ok(out)
 }
 
@@ -539,6 +596,37 @@ mod tests {
         assert!(f.starts_with("src\\a.rs\t"), "{f}");
         assert!(find_files(&d, &d, "src/**/*.txt", 10, blocked.clone()).unwrap().contains("log.txt"));
         assert!(find_files(&d, &d, "sir", 10, blocked).unwrap().contains("bulunamadı"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pasted_code_is_found_even_when_it_looks_like_a_regex() {
+        for code in ["a || b", "arr[0]+1", "f(x)?", "if (a|b) {", "Vec<(u8, u8)>*", "^ağaç$"] {
+            assert!(hit(code, None, &format!("  {code}  ")), "{code}");
+            assert!(!hit(code, None, "ilgisiz satır"), "{code} her satırla eşleşmemeli");
+        }
+        assert!(hit("foo|bar", None, "bar") && hit(r"v\d+", None, "v12"));
+    }
+
+    #[test]
+    fn old_turkish_encoding_and_large_files_are_searched() {
+        let d = tmp("kodlama");
+        std::fs::write(d.join("eski.txt"), [&encoding_rs::WINDOWS_1254.encode("ilk\r\nşeker ve ığdır\r\n").0[..], b"son"].concat()).unwrap();
+        let mut log = "dolgu satırı\n".repeat(900_000);
+        log.push_str("BÜYÜK_DOSYA_SONU\n");
+        std::fs::write(d.join("buyuk.log"), log).unwrap();
+        let run = |q: &str, max_results: usize| {
+            let m = LineMatcher::compile(q, None).unwrap();
+            search_dir(&SearchRequest {
+                root: &d, workspace: &d, matcher: &m, ext: None, glob: None, context: 0, max_results, files_only: false,
+                blocked: Arc::new(|_: &Path| false),
+            })
+        };
+        let old = run("Şeker ve IĞDIR", 50);
+        assert!(old.text.contains("eski.txt\n2: şeker ve ığdır"), "{}", old.text);
+        assert!(run("büyük_dosya_sonu", 50).text.contains("buyuk.log\n900001:"));
+        assert!(run("dolgu", 3).text.contains("[Sınır: ilk 3 eşleşme"), "kesilen sonuç söylenir");
+        assert!(!run("şeker", 3).text.contains("Sınır"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

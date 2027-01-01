@@ -125,6 +125,11 @@ pub mod tool_cache {
             while let Some(rel) = out[search_from..].find(prefix) {
                 let start = search_from + rel;
                 let after = start + prefix.len();
+                // "disk-kullanimi" içindeki "sk-" anahtar değildir; önbellekten dönen metni bozardı.
+                if out[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') {
+                    search_from = after;
+                    continue;
+                }
                 let mut end = after;
                 for ch in out[after..].chars() {
                     if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
@@ -143,6 +148,13 @@ pub mod tool_cache {
             }
         }
         out
+    }
+
+    #[test]
+    fn only_real_keys_are_masked_in_cached_text() {
+        let text = "disk-kullanimi.md ve task-runner-123 açıldı, ağsk-abcdef";
+        assert_eq!(redact_cache_secrets(text), text);
+        assert_eq!(redact_cache_secrets("anahtar=sk-abcdef123 \"AKIAABCDEF12\""), "anahtar=[REDACTED] \"[REDACTED]\"");
     }
 
     /// Tüm yazma işlemlerini tek `CACHE_WRITE_LOCK` altında seri ve `SQLITE_BUSY`-güvenli yürütür.

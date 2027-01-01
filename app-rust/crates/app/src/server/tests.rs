@@ -6753,3 +6753,6 @@ mod kayip_testleri;
 
 #[path = "dosya_testleri.rs"]
 mod dosya_testleri;
+
+#[path = "ek_dosya_testleri.rs"]
+mod ek_dosya_testleri;

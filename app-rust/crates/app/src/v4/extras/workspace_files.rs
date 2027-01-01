@@ -63,7 +63,7 @@ pub async fn api_workspace_files(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let default_root = state.paths.root.clone();
-    let needle = q.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let needle = q.get("q").map(|s| minus_core::fold_tr_lower(s.trim())).unwrap_or_default();
     let limit = q
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
@@ -148,11 +148,11 @@ pub async fn api_workspace_files(
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                if !needle.is_empty() && !rel.to_ascii_lowercase().contains(&needle) {
+                if !needle.is_empty() && !minus_core::fold_tr_lower(&rel).contains(&needle) {
                     continue;
                 }
                 let fname_match =
-                    !needle.is_empty() && name.to_ascii_lowercase().contains(&needle);
+                    !needle.is_empty() && minus_core::fold_tr_lower(name).contains(&needle);
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 let rel_len = rel.len();
                 candidates.push((
@@ -402,7 +402,7 @@ pub async fn api_chat_extract_attachment(
             "pdf" => extract_pdf_text_basic(&tmp_path),
             "docx" => extract_docx_text(&tmp_path),
             "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&tmp_path),
-            _ => Ok(decode_text(&bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())),
+            _ => decode_attached_text(&bytes),
         };
         match extracted {
             Ok(raw_text) => {
@@ -423,9 +423,35 @@ pub async fn api_chat_extract_attachment(
     Json(res)
 }
 
+/// Eklenen düz metin: UTF-8, BOM'lu UTF-16 (PowerShell çıktısı) ya da Windows'un Türkçe ANSI'si.
+/// Excel ve arşiv gibi ikili dosya modele anlamsız işaret olarak gitmez.
+fn decode_attached_text(bytes: &[u8]) -> Result<String, String> {
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        return Ok(encoding.decode(bytes).0.into_owned());
+    }
+    if bytes.iter().take(64 * 1024).any(|b| *b == 0) || bytes.starts_with(b"PK\x03\x04") {
+        return Err("Bu dosya türünün metni okunamıyor. PDF, Word ya da düz metin olarak ekle.".to_string());
+    }
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => encoding_rs::WINDOWS_1254.decode(bytes).0.into_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_base64_simple, take_chars_with_truncated};
+    use super::{decode_attached_text, decode_base64_simple, take_chars_with_truncated};
+
+    #[test]
+    fn attached_text_is_readable_in_the_encodings_windows_writes() {
+        let text = "ışık, ğüşiöç İĞÜŞÖÇ";
+        assert_eq!(decode_attached_text(text.as_bytes()).unwrap(), text);
+        assert_eq!(decode_attached_text(&encoding_rs::WINDOWS_1254.encode(text).0).unwrap(), text);
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode_attached_text(&utf16).unwrap(), text);
+        assert!(decode_attached_text(b"PK\x03\x04\x14\x00 xl/workbook.xml").is_err());
+        assert!(decode_attached_text(&[1, 0, 2, 0]).is_err());
+    }
 
     #[test]
     fn decode_base64_simple_roundtrip_and_invalid() {
