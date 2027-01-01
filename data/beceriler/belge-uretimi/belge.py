@@ -509,6 +509,8 @@ def denetle_docx(p, b):
     altsiz = sum(not (s._inline.docPr.get("descr") or "").strip() for s in belge.inline_shapes)
     if altsiz:
         b.uyari.append(f"{altsiz} resmin alternatif metni yok")
+    if not any(t for _, t in metinler) and belge.element.body.find(f".//{W}drawing") is None:
+        b.hata.append("Belge boş: hiç içerik yok")
     dil = belge.styles.element.find(f".//{W}docDefaults//{W}lang")
     metin = " ".join(t for _, t in metinler)
     if re.search(r"[ğşıİĞŞ]", metin) and (dil is None or not dil.get(f"{W}val", "").startswith("tr")):
@@ -544,10 +546,12 @@ def punto(run, paragraf, sekil, slayt):
 
 
 def metin_yuksekligi(sekil, slayt):
-    """Yazının kutuda kaplayacağı yaklaşık yükseklik (punto). Harf eni ortalama 0,5 punto sayılır."""
+    """Yazının kaplayacağı yaklaşık yükseklik (punto). Harf eni ortalama 0,5 punto sayılır.
+
+    Kenar boşluğu katılmaz ve son satır yalnızca harf boyu sayılır: bunlar taşsa da ekranda yazı taşmaz."""
     cerceve = sekil.text_frame
     en = (sekil.width - cerceve.margin_left - cerceve.margin_right) / 12700
-    toplam = (cerceve.margin_top + cerceve.margin_bottom) / 12700
+    toplam = boyut = 0
     for x in cerceve.paragraphs:
         boyut = max([punto(r, x, sekil, slayt) for r in x.runs] or [punto(None, x, sekil, slayt)])
         satir = 0
@@ -559,7 +563,7 @@ def metin_yuksekligi(sekil, slayt):
                     satir, dolu = satir + 1, 0.0
                 dolu += u + boyut * 0.25
         toplam += satir * boyut * 1.2
-    return toplam
+    return toplam - boyut * 0.2
 
 
 def denetle_pptx(p, b):
@@ -577,20 +581,27 @@ def denetle_pptx(p, b):
         for s in slayt.shapes:
             if None in (s.left, s.top, s.width, s.height):
                 continue
-            yer = f"{i}. slayt “{s.name}”"
-            if s.left < -pay or s.top < -pay or s.left + s.width > en + pay or s.top + s.height > boy + pay:
+            t = s.text_frame.text.strip() if s.has_text_frame else ""
+            ad = " ".join(t.split())[:30] or s.name or "adsız şekil"
+            yer = f"{i}. slayt “{ad}”"
+            # Yazısız şekil ya da resim kenardan bilerek taşırılabilir; yazı, tablo ve grafik taşamaz.
+            # Kutunun iç boşluğu kadar (10 punto) taşma da yazıyı kesmez; dik çevrilmiş kutunun eni boyuyla yer değiştirir.
+            dik = 45 < getattr(s, "rotation", 0) % 180 < 135
+            gen, yuk = (s.height, s.width) if dik else (s.width, s.height)
+            sol, ust = s.left + (s.width - gen) / 2, s.top + (s.height - yuk) / 2
+            if (t or s.has_table or s.has_chart) and (min(sol, ust) < -10 * pay or sol + gen > en + 10 * pay or ust + yuk > boy + 10 * pay):
                 tasan.append(yer)
             if not s.has_text_frame:
                 gorsel = True
-                kutular.append((yer, s))
+                if s.has_table or s.has_chart or s.shape_type == 13:  # 13: resim; grup ve çizgi süs olabilir
+                    kutular.append((yer, ad, s))
                 continue
-            t = s.text_frame.text.strip()
             metinler.append((yer, t))
             if not t:
                 if s.is_placeholder and s.placeholder_format.type not in (13, 15, 16):
                     bos.append(yer)
                 continue
-            kutular.append((yer, s))
+            kutular.append((yer, ad, s))
             gerek = metin_yuksekligi(s, slayt)
             if gerek > s.height / 12700 * 1.1:
                 sigmayan.append(f"{yer} (yaklaşık {gerek:.0f} pt ister, kutu {s.height / 12700:.0f} pt)")
@@ -599,8 +610,8 @@ def denetle_pptx(p, b):
                 kucuk.append(f"{yer} {en_kucuk:g} pt")
         if not gorsel and len(kutular) > 1 and len(slayt.shapes) <= 3:
             duz.append(i)
-        for n, (ya, x) in enumerate(kutular):
-            for yb, y in kutular[n + 1:]:
+        for n, (ya, _, x) in enumerate(kutular):
+            for _, yb, y in kutular[n + 1:]:
                 ort_en = min(x.left + x.width, y.left + y.width) - max(x.left, y.left)
                 ort_boy = min(x.top + x.height, y.top + y.height) - max(x.top, y.top)
                 if ort_en <= 0 or ort_boy <= 0:
@@ -608,7 +619,7 @@ def denetle_pptx(p, b):
                 kesisim, kucugu = ort_en * ort_boy, min(x.width * x.height, y.width * y.height)
                 # Bir şeklin tümüyle üstünde duran yazı (kart içindeki metin) bilerek yapılmıştır.
                 if 0.15 * kucugu < kesisim < 0.95 * kucugu:
-                    cakisan.append(f"{ya} ile “{y.name}”")
+                    cakisan.append(f"{ya} ile “{yb}”")
     for liste, metin in ((tasan, "Slayt dışına taşan şekil: "), (sigmayan, "Yazı kutusuna sığmıyor: "), (bos, "Boş bırakılmış yer tutucu (sil ya da doldur): ")):
         if liste:
             b.hata.append(metin + ornekler(liste))
@@ -618,8 +629,10 @@ def denetle_pptx(p, b):
             b.uyari.append(metin + ornekler(liste))
     yinelenen = [t for t, n in Counter(basliklar).items() if n > 1]
     if yinelenen:
-        b.uyari.append("Aynı başlık birden çok slaytta: " + ornekler(yinelenen))
+        b.uyari.append("Aynı başlık birden çok slaytta: " + ornekler([f"“{t[:40]}”" for t in yinelenen]))
     denetle_artik(b, metinler)
+    if not any(len(x.shapes) for x in sunum.slides):
+        b.hata.append("Belge boş: hiç içerik yok")
     b.bilgi.append(f"{len(sunum.slides)} slayt, {en / 914400:.2f} x {boy / 914400:.2f} inç")
 
 

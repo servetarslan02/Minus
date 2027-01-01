@@ -66,6 +66,21 @@ def bosalt(metin, desen):
     return "".join(parcalar + [re.sub(r"[^\n]", " ", metin[son:])])
 
 
+def notr_serit(metin, m):
+    """Alıntı çizgisi ya da gri ayraç: kenar şeridi kusuru değil."""
+    satir = metin[metin.rfind("\n", 0, m.start()) + 1:(metin.find("\n", m.end()) + 1 or len(metin))]
+    bas = max(metin.rfind(h, 0, m.start()) for h in "<}")
+    if re.match(r"[<}]?\s*[^{<]*\bblockquote\b", metin[max(bas, 0):m.start()], re.I):
+        return True
+    renk = re.match(r"\s*(#[0-9a-f]{3,8}\b|transparent)", metin[m.end():], re.I)
+    if renk:
+        h = renk[1].lstrip("#")
+        h = "".join(k * 2 for k in h[:3]) if len(h) in (3, 4) else h
+        kanal = [int(h[i:i + 2], 16) for i in (0, 2, 4)] if renk[1][0] == "#" and len(h) >= 6 else [0]
+        return max(kanal) - min(kanal) <= 24
+    return "solid" not in m[0] and bool(re.search(r"\bborder-(?:[lr]-)?(?:gray|slate|zinc|neutral|stone|border|muted)\b", satir))
+
+
 def parlaklik(renk):
     renk = renk.lstrip("#")
     if len(renk) in (3, 4):
@@ -128,11 +143,15 @@ def tara(yollar):
         taranan += 1
         isaret = f.suffix.lower() in ISARET
         metin = yorumsuz(metin_ham)
+        if isaret:  # sayfada gösterilen kod örneği, sayfanın kendi stili değildir
+            metin = re.sub(r"(<(pre|code)\b[^>]*>)(.*?)(?=</\2>)", lambda m: m[1] + re.sub(r"[^\n]", " ", m[3]), metin, flags=re.S)
         odakli = re.search(r":focus-visible|focus-visible:|focus:ring|:focus\b[^{]*\{[^}]*(?:box-shadow|border|outline\s*:\s*\d*[1-9])", metin)
         for onem, kural, nerede, desen, cozum in SATIR:
             if (nerede == "isaret" and not isaret) or (kural.startswith("Odak") and odakli):
                 continue
             for m in re.finditer(desen, metin, re.I):
+                if kural.startswith("Kenarı") and notr_serit(metin, m):
+                    continue
                 ekle(onem, kural, f, metin, m.start(), cozum)
 
         azaltma |= bool(re.search(r"prefers-reduced-motion|useReducedMotion|motion-(?:reduce|safe):", metin))

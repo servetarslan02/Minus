@@ -23,7 +23,7 @@ import openpyxl
 import pdfplumber
 from docx.shared import Cm
 from pptx import Presentation
-from pptx.util import Inches
+from pptx.util import Inches, Pt
 from pypdf import PdfReader
 from reportlab.pdfgen import canvas
 
@@ -168,6 +168,38 @@ class TestKontrol(Taban):
         self.assertEqual(kod, 1)
         for parca in ("sığmıyor: 1. slayt", "dışına taşan şekil: 2. slayt", "Boş bırakılmış yer tutucu", "Lorem"):
             self.assertIn(parca, cikti)
+
+    def test_slaytta_bilerek_yapilan_yerlesim_kusur_sayilmaz(self):
+        s = Presentation()
+        x = s.slides.add_slide(s.slide_layouts[6])
+        def yazi(metin, punto, *yer):
+            k = x.shapes.add_textbox(*map(Pt, yer))
+            k.name, k.text_frame.word_wrap = "", True
+            k.text_frame.text = metin
+            k.text_frame.paragraphs[0].runs[0].font.size = Pt(punto)
+        yazi("Gelir", 24, 300, 100, 85, 23)  # tek satır, kutu harf boyunda: ekranda taşmıyor
+        yazi("2", 24, 600, 100, 60, 21 + 4)
+        sus = x.shapes.add_shape(1, Pt(-20), Pt(90), Pt(340), Pt(30))  # kenardan taşan boş süs, yazının altına giriyor
+        sus.name = ""
+        yazi("Dik başlık", 24, 500, 300, 400, 40)
+        x.shapes[-1].rotation = 90  # çevrilmeden sağdan taşıyor görünür, ekranda içeride
+        s.save(str(self.k / "iyi.pptx"))
+        kod, cikti = self.calistir("kontrol", self.k / "iyi.pptx")
+        self.assertEqual(kod, 0, cikti)
+        self.assertNotIn("Üst üste", cikti)
+
+        yazi("Birinci kutu", 20, 100, 300, 200, 40)
+        yazi("İkinci kutu", 20, 200, 310, 200, 40)
+        s.save(str(self.k / "kotu.pptx"))
+        cikti = self.calistir("kontrol", self.k / "kotu.pptx")[1]
+        self.assertIn("“Birinci kutu” ile “İkinci kutu”", cikti)  # adsız şekil yazısıyla anılır
+
+    def test_bos_belge_soylenir(self):
+        Presentation().save(str(self.k / "b.pptx"))
+        docx.Document().save(str(self.k / "b.docx"))
+        for ad in ("b.pptx", "b.docx"):
+            kod, cikti = self.calistir("kontrol", self.k / ad)
+            self.assertEqual((kod, "HATA: Belge boş" in cikti), (1, True), cikti)
 
     def test_pdfte_kaybolan_turkce_harf(self):
         c = canvas.Canvas(str(self.k / "k.pdf"))

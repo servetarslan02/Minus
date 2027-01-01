@@ -62,6 +62,14 @@ class TestDenetim(unittest.TestCase):
           <button><X /> Kapat</button><button onClick={() => a > 1}>{etiket}</button><button><X /><span className="sr-only">Kapat</span></button>
           <div onClick={(e) => e.stopPropagation()}>x</div><div role="button" tabIndex={0} onClick={f}>x</div>{/* <img src="b.png"> */}</>""", "a.tsx"), {})
 
+    def test_alinti_cizgisi_ve_kod_ornegi_kusur_sayilmaz(self):
+        b = self.kurallar("""<blockquote style="border-left: 4px solid #d1d5db">söz</blockquote>
+          <div style="border-left: 4px solid #e5e7eb">nötr</div><div className="border-l-4 border-gray-200">nötr</div>
+          <pre><code>.a { background-clip: text; background: linear-gradient(#667eea, #764ba2); outline: none }</code></pre>""", "a.tsx")
+        self.assertEqual(b, {})
+        b = self.kurallar('<div style="border-left: 4px solid #6366f1">x</div>\n<div className="border-l-4 border-indigo-500">x</div>', "a.tsx")
+        self.assertEqual(len(b["Kenarı renkli şeritli kutu"][1]), 2)
+
     def test_html_belgesi(self):
         b = self.kurallar("<html><head><style>\n.k{color:#aaa;\nbackground:#fff}</style></head><body></body></html>", "a.html")
         self.assertEqual(b["Yazı kontrastı düşük"][1][0].split("a.html:")[1], "2 (.k 2.3:1)")
