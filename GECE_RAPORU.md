@@ -408,6 +408,91 @@ croner için bir güvenlik duyurusuna rastlamadım, ama paketin RustSec sayfası
 
 ### Çakışabilecek dosyalar
 `agent_tools_exec.rs` (11 ile, farklı satırlar). 11 birleşince `bg_jobs.rs` içindeki `strip_ps_error_noise` yerine oradaki `PsErrorFilter` kullanılabilir. `app/src/server/mod.rs`, `Cargo.lock` (14 ile). `auth_mw.rs` içindeki iç haber belirteci (`internal_recall_token`) artık kullanılmıyor; 24'ün işi olduğu için silmedim.
+
+## 6. Belge arama (RAG) · `sistem-06-rag` · kısmen (vektörle arama gerçek modelle sınanmadı)
+
+Commit `08fea30`.
+
+**Karar: depo, arama, bölme, dosya okuma ve eşitleme sökülüp baştan kuruldu.** Bulut anahtarlarını sırayla deneyen bölüm (`cloud.rs`) sağlamdı, korundu. PDF için `lopdf` yerine [pdf_oxide](https://crates.io/crates/pdf_oxide) 0.3.82 (MIT ya da Apache-2.0, saf Rust), Word için [quick-xml](https://crates.io/crates/quick-xml) 0.42.0 (MIT) kullanılıyor.
+
+### Ne vardı
+İlk on beş satır eski kodda test olarak koşuldu ve hepsi kaldı.
+
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| Tarayıcıdan "sayfayı kaydet" ile depo metni farklı bölüyordu. | Vektör açıkken uzun sayfa **hiç kaydedilmiyordu** |
+| 500 parçayı aşan belge vektör açıkken reddediliyordu. | Büyük belge kaydedilmiyordu |
+| Zamanlanmış eşitleme, gerçek vektörleri sözcük özetinden yapılmış sahte vektörlerle eziyordu. | Anlam araması sessizce kayboluyordu |
+| Bir klasör eşitlenince takılı olmayan diskin belgeleri siliniyordu. | Veri kaybı |
+| Boşaltılan dosyanın eski metni aramada kalıyordu. | Yanlış sonuç |
+| `IĞDIR` ile `ığdır`, `kazanları` ile `kazanlarımız` eşleşmiyordu. | Türkçe soru belgeyi bulamıyordu |
+| `su`, `kim`, `puan` ve çoğu iki harfli sözcük aramadan atılıyordu. | "Su faturası" aranamıyordu |
+| Windows-1254 ile yazılmış eski Türkçe dosyalar atlanıyordu. | Belge görünmüyordu |
+| Parolalı ve taranmış PDF'in iç verisi metin sanılıyordu. | Aramaya çöp giriyordu |
+| Sonu kesik PDF okunamıyor, tablo satırları hücre hücre bölünüyordu. | Kalem ile tutarı ayrılıyordu |
+| Uzun bir özel anahtar parçalara bölününce ortası maskelenmiyordu. | **Anahtar buluta gidebiliyordu** |
+| `` ` `` ya da tablo çizgisi arasındaki anahtar maskelenmiyordu. | Aynı |
+| Başı bozulan `rag.db` bir daha açılamıyordu. | Belge araması kalıcı olarak duruyordu |
+| Tek tek eklenen ve sonra silinen dosya aramada kalıyordu. | Olmayan dosya gösteriliyordu |
+| "bu **parag**rafı kısalt" cümlesi, içinde "rag" geçtiği için belge araması sayılıyordu. | Konuyla ilgisiz bağlam |
+| Vektörün hangi modelden geldiği yazılmıyordu (notundaki sorun, doğru). | Model değişince aynı boydaki vektörler karışıyordu |
+| Sağlayıcı değişince kayıtlı anahtar yeni adrese gönderiliyordu. | OpenAI anahtarı Google'a gidebilirdi |
+| `https://api.openai.com/v1` adresi `/v1/v1/embeddings` oluyordu. | Özel sağlayıcı çalışmıyordu |
+| MCP üzerinden arama vektör kullanmıyordu. Arama hatası "sonuç yok" görünüyordu. Silinen sohbetin kopyası belgelerde kalıyordu. | |
+
+### `lopdf` güvenlik durumu
+`main`'deki 0.42.0 için açık bir duyuru yok; [RUSTSEC-2026-0187](https://rustsec.org/advisories/RUSTSEC-2026-0187.html) (derin iç içe PDF ile çökme) 0.42.0'da kapanmış. Yani güvenlik için değil, okuma kalitesi için değiştirildi. `pdf_oxide` genç bir paket; duyurusu yok. Bu yüzden ayrı iş parçacığında, süre, sayfa ve boyut sınırıyla çalışıyor: çökerse uygulama değil, yalnızca o dosya hata verir. `quick-xml` için iki yavaşlatma duyurusu var ([0194](https://rustsec.org/advisories/RUSTSEC-2026-0194), [0195](https://rustsec.org/advisories/RUSTSEC-2026-0195)); ikisi de 0.41.0'da kapandı, bizdeki 0.42 ve 0.43 etkilenmiyor. **Birlikte gelen öteki paketler tek tek denetlenemedi**: bu makineden RustSec ve OSV veritabanlarına toplu erişim kapalı. Birleştirmeden önce senin bilgisayarında `cargo audit` çalıştırılmalı.
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Arama | [Open WebUI](https://docs.openwebui.com/features/chat-conversations/rag/): BM25 + vektör, istenirse yeniden sıralayıcı model | BM25 + vektör, sıraların birleşimi (RRF), Türkçe ek ve aksan desteği | **Yeniden sıralayıcı model yok** |
+| Vektör deposu | [AnythingLLM](https://docs.anythingllm.com/): LanceDB | SQLite + bellekte sekiz bitlik kopya | Yüz binlerce parçada ölçülmedi |
+| Kaydetme | (bakılmadı) | Metin hemen aranır, vektör arkadan gelir; değişmeyen bölüm yeniden gönderilmez | |
+| Dosya türü | Open WebUI: PowerPoint dahil | PDF, Word, 50 kadar metin ve kod türü, resim (Windows OCR) | **Excel, PowerPoint yok**; taranmış PDF için OCR yok |
+| Kaynak gösterme | Open WebUI: kaynağa tıklayınca sayfası açılır | Belge ve başlık | Sayfa numarası yok |
+
+Öteki ürünlerle aynı veride yan yana ölçülmedi.
+
+### Ölçüm (aynı makine, Wine, sürüm derlemesi, vektörsüz)
+| | `main` | dal |
+|---|---|---|
+| 21 Türkçe soru, 205 dosya: doğru belge ilk sırada | 2 | **17** |
+| Aynı sorular: ilk beşte | 2 | **21** |
+| 205 dosyayı ilk kez eşitleme | 3,9 sn | 1,1 sn |
+| Değişmemiş klasörü eşitleme | 1,96 sn | **0,03 sn** |
+| 20.000 parçada arama, 768 boyutlu vektörle | 853 ms | **67 ms** |
+| Açılıştan sonraki ilk vektörlü arama | 860 ms | 1.240 ms (**daha yavaş**) |
+
+Soruları ben yazdım, belgeler de Minus'un kendi becerileri ve kodu; sayı senin belgelerinde farklı çıkar. Sorular sonuç görülmeden yazıldı ve sonradan değiştirilmedi. İlk arama vektörleri belleğe aldığı için yavaş; sorunun vektörü ağdan beklenirken yapıldığından bir bölümü hissedilmez.
+
+PDF okuyucular (aynı dosyalar, ms): iki sayfalık rapor 1,9 (`lopdf` 2,1), iki sütunlu metin 8,2 (5,3), uzun sunum 25,1 (17,5). Yani `pdf_oxide` daha doğru ama büyük dosyada **daha yavaş**.
+
+### Ne değişti
+- `rag/src/schema.rs`, `store.rs`: eski `rag.db` açılınca yerinde yükseltilir, metinler kalır. Modeli bilinmeyen vektörler atılır ve arkada yeniden üretilir. Yükseltmeden önce `data/veri/rag-v1.db` adıyla kopya alınır: `main`'e dönersen onu `rag.db` yapman yeterli.
+- `search.rs`: birleşik sıralama, yinelenen metnin ve tek belgenin listeyi doldurmasının önlenmesi.
+- `text.rs`: başlık, paragraf ve kod bloğu sınırından bölme. `extractors.rs`: PDF, Word (tablo, dipnot, üst bilgi) ve eski kodlamalar. `sync.rs`: klasör ve sohbet eşitleme.
+- `chat/context_prep.rs`: `should_inject_auto_context` içindeki sözcük listeleri kalktı. Artık her kaynak ilgili olup olmadığına kendi aramasıyla karar veriyor. Sekiz takip cümlesiyle sınandı ("bunu biraz kısalt" gibi), hiçbiri ilgisiz belge getirmiyor.
+- `tools_cache_api.rs`: belge aramasının 2 dakikalık önbelleği kalktı; yeni eklenen belge hemen bulunuyor.
+- Anahtar hangi adres için girildiyse yalnızca oraya gidiyor. Sağlayıcıyı değiştirince anahtarı yeniden girmen gerekir; geri dönünce eskisi yine geçerli.
+- **Araç şeması ve sistem metni değişmedi.** `rag_search` sonucuna `heading` alanı eklendi. Vektörsüz aramanın adı `fts5_hash` yerine `fts5`.
+
+### Test
+580 geçti, 20 kaldı; kalan liste `main` ile aynı. Clippy temiz. Eski RAG testlerinin bir bölümü sökülen işlevleri (sahte vektörün 512 bayt olması gibi) sınıyordu. Davranışı sınayanlar yeni arayüzle yeniden yazıldı, öteki silindi.
+
+### Windows'ta denenecek
+1. Minus'u aç, Belgeler bölümünde bir arama yap. Eski belgeler sözcükle hemen gelmeli. Birkaç dakika sonra vektörler tamamlanmalı: `/api/rag/stats` içinde `embedded_chunks`, `chunks` sayısına yaklaşmalı.
+2. Gemini ya da Cloudflare anahtarıyla, belgede geçmeyen sözcüklerle bir soru sor (ör. belgede "kombi", soruda "ev ısınmıyor"). **Benzerlik eşikleri hafıza için ölçülen değerlerden türetildi, belgelerde ölçülmedi.** İlgisiz sonuç çok gelirse `search.rs` başındaki `LONG_TEXT_ALLOWANCE` küçültülmeli.
+3. Türkçe bir PDF, bir Word dosyası ve parolalı bir PDF ekle. Sonuncusu nedenini söyleyerek reddedilmeli.
+4. Sohbette "bunu biraz kısalt" yaz; yanıta ilgisiz belge karışmamalı.
+
+### Karar senin
+- Yeniden sıralayıcı model eklensin mi? İsabeti artırır, ama indirme ve bellek ister.
+- Excel ve PowerPoint okuma eklensin mi?
+- 54 yeni paket geldi (hepsi MIT, Apache, BSD, Zlib ya da Unlicense). Çok bulursan PDF okuyucu `lopdf`'e döndürülebilir; kesik dosya ve tablo satırları o zaman yine bozulur.
+
+### Çakışabilecek dosyalar
+`app-rust/Cargo.lock` (12 ve 14 ile), `chat/tool_runner.rs` (12), `tools_cache_api.rs` (14), `v4/extras/library_queue.rs` (7), `server/mod.rs` (5, 12, 14), `memory/src/lib.rs` (5, 7). Her birinde değişen satırlar ayrı işlere ait; ikisi de kalmalı.
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
