@@ -268,6 +268,23 @@ pub(super) fn load_saved_tabs_from_disk() -> (usize, Vec<String>) {
     (active_idx, urls)
 }
 
+/// Açılacak sekmeler ve etkin olanın sırası. İstenen sayfa kayıtlı sekmelerin yanına eklenir, zaten açıksa o seçilir.
+pub(super) fn first_tabs(saved: (usize, Vec<String>), requested: Option<&str>, fallback: String, max: usize) -> (usize, Vec<String>) {
+    let (active, mut urls) = saved;
+    if let Some(url) = requested {
+        if let Some(open) = urls.iter().position(|u| u == url) {
+            return (open, urls);
+        }
+        urls.truncate(max.saturating_sub(1));
+        urls.push(url.to_string());
+        return (urls.len() - 1, urls);
+    }
+    if urls.is_empty() {
+        urls.push(fallback);
+    }
+    (active.min(urls.len() - 1), urls)
+}
+
 fn save_tabs_to_disk(active_id: u32, list: &[TabSummary]) {
     if list.is_empty() {
         return;
@@ -475,6 +492,17 @@ pub fn send_window_cmd(cmd: WindowCmd) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_opened_before_the_panel_joins_the_saved_tabs() {
+        let saved = || (1, vec!["https://a.test/".to_string(), "https://b.test/".to_string()]);
+        let home = || "http://127.0.0.1:8765/browser-home".to_string();
+        assert_eq!(first_tabs(saved(), None, home(), 10), saved());
+        assert_eq!(first_tabs(saved(), Some("https://c.test/"), home(), 10), (2, vec!["https://a.test/".into(), "https://b.test/".into(), "https://c.test/".into()]));
+        assert_eq!(first_tabs(saved(), Some("https://a.test/"), home(), 10).0, 0);
+        assert_eq!(first_tabs(saved(), Some("https://c.test/"), home(), 2).1, ["https://a.test/", "https://c.test/"]);
+        assert_eq!(first_tabs((3, vec![]), None, home(), 10), (0, vec![home()]));
+    }
 
     #[test]
     fn short_title_from_url_decodes_utf8_turkish_query() {

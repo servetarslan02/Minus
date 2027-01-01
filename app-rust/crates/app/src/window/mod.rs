@@ -4,7 +4,7 @@ pub use tabs::{
     send_window_cmd, WindowCmd,
 };
 use tabs::{
-    is_main_minus_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
+    first_tabs, is_main_minus_ui_url, load_saved_tabs_from_disk, set_native_browser_url,
     set_tab_loading_in_snapshot, short_title_from_url, sync_tabs_snapshot,
     update_tab_url_in_snapshot, window_proxy_store, NativeTab, COOKIE_CONSENT_AUTO_DISMISS_JS,
 };
@@ -192,6 +192,40 @@ fn build_child_tab(
     })
 }
 
+/// Kayıtlı sekmeleri ve varsa `requested` sayfasını açar; etkin sekmenin numarasını döner.
+fn open_first_tabs(
+    window: &tao::window::Window,
+    web_context: &mut wry::WebContext,
+    tabs: &mut Vec<NativeTab>,
+    next_id: &mut u32,
+    rect: wry::Rect,
+    visible: bool,
+    requested: Option<&str>,
+) -> u32 {
+    let (active_idx, urls) = first_tabs(load_saved_tabs_from_disk(), requested, native_browser_url(), MAX_NATIVE_TABS);
+    let mut active = 0;
+    for (idx, url) in urls.iter().enumerate() {
+        let id = *next_id;
+        *next_id += 1;
+        if let Some(tab) = build_child_tab(window, web_context, id, url, rect, visible && idx == active_idx) {
+            if idx == active_idx {
+                active = id;
+            }
+            tabs.push(tab);
+        }
+    }
+    if active == 0
+        && let Some(first) = tabs.first()
+    {
+        active = first.id;
+        let _ = first.webview.set_visible(visible);
+    }
+    if !tabs.is_empty() {
+        sync_tabs_snapshot(active, tabs);
+    }
+    active
+}
+
 fn bring_window_to_front(window: &tao::window::Window, webview: &wry::WebView) {
     window.set_minimized(false);
     window.set_visible(true);
@@ -350,32 +384,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                         };
                     }
                     if visible && browser_tabs.is_empty() && width > 20 && height > 20 {
-                        let (saved_idx, saved_urls) = load_saved_tabs_from_disk();
-                        let init_urls = if saved_urls.is_empty() {
-                            vec![native_browser_url()]
-                        } else {
-                            saved_urls
-                        };
-                        let target_idx = saved_idx.min(init_urls.len().saturating_sub(1));
-                        for (idx, u) in init_urls.iter().enumerate() {
-                            let id = next_tab_id;
-                            next_tab_id += 1;
-                            let is_act = idx == target_idx;
-                            if let Some(tab) = build_child_tab(&window, &mut browser_web_context, id, u, last_rect, is_act) {
-                                if is_act {
-                                    active_tab_id = id;
-                                }
-                                browser_tabs.push(tab);
-                            }
-                        }
-                        if active_tab_id == 0
-                            && let Some(first) = browser_tabs.first() {
-                                active_tab_id = first.id;
-                                let _ = first.webview.set_visible(true);
-                            }
-                        if !browser_tabs.is_empty() {
-                            sync_tabs_snapshot(active_tab_id, &browser_tabs);
-                        }
+                        active_tab_id = open_first_tabs(&window, &mut browser_web_context, &mut browser_tabs, &mut next_tab_id, last_rect, true, None);
                     } else {
                         for tab in &browser_tabs {
                             let show_this = visible && tab.id == active_tab_id;
@@ -384,6 +393,15 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let _ = tab.webview.set_visible(show_this);
                         }
+                    }
+                }
+                // Kayıtlı sekmeler panel açılınca yüklenir. Ondan önce gelen sayfa onların yanına eklenir; yoksa ya onların
+                // üstüne yazılır ya da hiç açılmazdı.
+                WindowCmd::BrowserNewTab(url) | WindowCmd::BrowserNavigate(url) if browser_tabs.is_empty() => {
+                    let url = if url.trim().is_empty() { default_home_url() } else { url };
+                    if is_webview_url_allowed(&url) {
+                        active_tab_id =
+                            open_first_tabs(&window, &mut browser_web_context, &mut browser_tabs, &mut next_tab_id, last_rect, is_browser_visible, Some(&url));
                     }
                 }
                 WindowCmd::BrowserNewTab(target_url) => {
