@@ -25,6 +25,22 @@ export function appendBlock(blocks, type, chunk) {
   return next;
 }
 
+/** Ayrı satırda saklanmış metni ekler: önceki metinle arasında boş satır kalır, iki yanıt birbirine yapışmaz. */
+export function appendStoredText(blocks, text) {
+  const last = blocks?.[blocks.length - 1];
+  return appendBlock(blocks, "text", last?.type === "text" && last.text ? `\n\n${text}` : text);
+}
+
+/** Sunucu, içeriği görünmeyen yanıtı düzelttiğinde ekrandaki metni de değiştirir; boş metin kalan bloğu kaldırır. */
+export function mendText(blocks, from, to) {
+  const i = from ? (blocks || []).findLastIndex((b) => b.type === "text" && b.text?.includes(from)) : -1;
+  if (i < 0) return blocks;
+  const { text } = blocks[i];
+  const at = text.lastIndexOf(from);
+  const mended = text.slice(0, at) + to + text.slice(at + from.length);
+  return mended.trim() ? blocks.with(i, { ...blocks[i], text: to ? mended : mended.trimStart() }) : blocks.toSpliced(i, 1);
+}
+
 /** Sohbette "buradan öncesi özetlendi" ayracı. Özet sürerken `pending` kalır, bitince aynı blok güncellenir. */
 export function setCompactionBlock(blocks, patch) {
   const next = dropPendingCompaction(blocks);
@@ -180,27 +196,6 @@ export function parsePartialJsonFields(raw) {
 }
 
 // Yardımcı: Araç çağrısını id veya isme göre yerinde güncelle (tekrar kart oluşmaz)
-export function summarizeToolArgs(args) {
-  if (!args) return "";
-  const parsed = parsePartialJsonFields(args);
-  if (parsed && typeof parsed === "object") {
-    if (parsed.command || parsed.cmd) {
-      return String(parsed.command || parsed.cmd).replace(/\s+/g, " ").trim().slice(0, 72);
-    }
-    if (parsed.path || parsed.file_path) {
-      const raw = String(parsed.path || parsed.file_path).trim();
-      return raw.split(/[\\/]/).pop() || raw.slice(0, 72);
-    }
-    const candidate = parsed.url || parsed.query || parsed.pattern || parsed.tool || parsed.name || parsed.title || "";
-    if (candidate) {
-      return String(candidate).replace(/\s+/g, " ").trim().slice(0, 72);
-    }
-  }
-  const s = String(args).replace(/\s+/g, " ").trim();
-  if (s.startsWith("{")) return "";
-  return s.slice(0, 72);
-}
-
 // Sunucunun kendi yazdığı geçici kimlik. Gerçek kimlikler de `call_<zaman>_<sıra>` olabilir; tur ve sıra sayısı kısadır.
 const PLACEHOLDER_CALL_ID = /^call_\d{1,4}_t?\d{1,3}$/;
 

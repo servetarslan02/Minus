@@ -1,13 +1,52 @@
-import { useRef, useState } from "react";
+import { engineOf } from "../utils/engines.js";
+import { useMemo, useRef, useState } from "react";
 import { api } from "../api.js";
+import { applyEdits, modelKey, sameValue, savedForm } from "../utils/modelSettings.js";
 
-export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus, onEffortChange }) {
-  // MODELS
+const NO_DRAFT = Object.freeze({});
+const idOf = (v) => String(v || "").trim().toLowerCase();
+
+/** Ayarlar açılınca gösterilecek model: çalışan, başlayan, seçili olan, sonra hazır olan ilk model. */
+function firstModel(d) {
+  const models = d.models || [];
+  const path = (p) => idOf(p).replace(/\\/g, "/");
+  const named = (id) => id && models.find((m) => [idOf(m.id), idOf(m.in_ini), idOf(m.strata_config?.model_name)].some((x) => x && (x === id || x === `strata-${id}` || `strata-${x}` === id)));
+  return (
+    models.find((m) => m.active_strata) ||
+    models.find((m) => m.starting_strata) ||
+    (d.active_strata_config_path && models.find((m) => path(m.strata_config?.config_path) === path(d.active_strata_config_path))) ||
+    named(idOf(d.active_strata_model_id)) ||
+    named(idOf(d.active?.model)) ||
+    models.find((m) => m.has_strata_config) ||
+    models[0] ||
+    null
+  );
+}
+
+export function useStudioCore({ setBusy, toast, askConfirm, onRefreshStatus, onEffortChange }) {
+  // MODELLER: diskteki hâl listeden okunur, yazılan değişiklikler her model için ayrı taslakta durur.
   const [modelsData, setModelsData] = useState(null);
-  const [selectedModel, setSelectedModel] = useState(null);
-  const selectedModelRef = useRef(null);
-  const [modelForm, setModelForm] = useState({});
-  const [iniRaw, setIniRaw] = useState("");
+  const [selectedKey, setSelectedKey] = useState("");
+  const [drafts, setDrafts] = useState({});
+  const selectedModel = useMemo(
+    () => (modelsData?.models || []).find((m) => modelKey(m) === selectedKey) || null,
+    [modelsData, selectedKey]
+  );
+  const savedModelForm = useMemo(
+    () => (selectedModel ? savedForm(selectedModel, modelsData?.ini_sections?.["*"] || {}) : {}),
+    [selectedModel, modelsData]
+  );
+  const modelDraft = drafts[selectedKey] || NO_DRAFT;
+  const modelForm = useMemo(() => ({ ...savedModelForm, ...modelDraft }), [savedModelForm, modelDraft]);
+  const setDraft = (key, update) =>
+    setDrafts((all) => {
+      const next = update(all[key] || NO_DRAFT);
+      const { [key]: _old, ...rest } = all;
+      return Object.keys(next).length ? { ...rest, [key]: next } : rest;
+    });
+  const editModel = (patch) => setDraft(selectedKey, (draft) => applyEdits(draft, patch, savedModelForm));
+  const discardModelEdits = () => setDraft(selectedKey, () => NO_DRAFT);
+  const selectModel = (m) => setSelectedKey(modelKey(m));
 
   // AGENT & CONFIG
   const [yamlRaw, setYamlRaw] = useState("");
@@ -31,7 +70,6 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     enable: true,
   });
 
-  // SKILLS
   const modelsReqSeqRef = useRef(0);
   const loadModels = async (announce = false) => {
     const reqId = ++modelsReqSeqRef.current;
@@ -40,43 +78,8 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       const d = await api("/api/models");
       if (reqId !== modelsReqSeqRef.current) return;
       setModelsData(d);
-      setIniRaw(d.ini_raw || "");
-      const star = d.ini_sections?.["*"] || {};
-      const cur = selectedModelRef.current;
-      const curCfg = String(cur?.strata_config?.config_path || "").toLowerCase();
-      const matchCurrent = cur
-        ? (curCfg && d.models?.find((m) => String(m?.strata_config?.config_path || "").toLowerCase() === curCfg)) ||
-          d.models?.find((m) => m.id === cur.id && m.path === cur.path) ||
-          d.models?.find((m) => m.id === cur.id)
-        : null;
-      const isStrataItem = (m) => m?.provider === "strata" || m?.kind === "strata";
-      const activeCfgPath = String(d.active_strata_config_path || "").trim().replace(/\\/g, "/").toLowerCase();
-      const activeStrataId = String(d.active_strata_model_id || "").trim().toLowerCase();
-      const activeYamlId = String(d.active?.model || "").trim().toLowerCase();
-      const matchesId = (m, target) => {
-        if (!m || !target) return false;
-        const mid = String(m.id || "").trim().toLowerCase();
-        const mn = String(m.strata_config?.model_name || "").trim().toLowerCase();
-        return mid === target || mn === target || mid === `strata-${target}` || (mn && `strata-${mn}` === target);
-      };
-      const matchActiveConfig =
-        (activeCfgPath &&
-          d.models?.find(
-            (m) => String(m?.strata_config?.config_path || "").trim().replace(/\\/g, "/").toLowerCase() === activeCfgPath
-          )) ||
-        (activeStrataId && d.models?.find((m) => matchesId(m, activeStrataId))) ||
-        (activeYamlId && d.models?.find((m) => matchesId(m, activeYamlId))) ||
-        null;
-      const first =
-        matchCurrent ||
-        d.models?.find((m) => m.active_strata) ||
-        d.models?.find((m) => m.starting_strata) ||
-        matchActiveConfig ||
-        d.models?.find((m) => isStrataItem(m) && m.has_strata_config) ||
-        d.models?.find((m) => isStrataItem(m)) ||
-        d.models?.[0];
-      if (first) selectModelForEdit(first, star, d);
-      if (announce) toast(`${(d.models || []).length} model tarandı.`);
+      setSelectedKey((key) => (d.models?.some((m) => modelKey(m) === key) ? key : modelKey(firstModel(d))));
+      if (announce) toast(`${(d.models || []).length} model bulundu.`);
     } catch (e) {
       if (reqId === modelsReqSeqRef.current) toast(e.message, "err");
     } finally {
@@ -84,82 +87,13 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     }
   };
 
-  const selectModelForEdit = (m, starOverride, dataOverride) => {
-    const d = dataOverride || modelsData;
-    const star = starOverride || d?.ini_sections?.["*"] || {};
-    const ic = m.ini_config || {};
-    const yc = m.yaml_config || {};
-    const sc = m.strata_config || {};
-    const opts = yc.provider_opts || {};
-    const extra = opts.extra_body?.chat_template_kwargs || {};
-    const rawEffort = String(
-      sc.effort || ic["reasoning-effort"] || extra.reasoning_effort || star["reasoning-effort"] || "high"
-    );
-    const effortNorm = rawEffort === "none" ? "off" : rawEffort;
-    const samp = sc.sampling || {};
-    selectedModelRef.current = m;
-    setSelectedModel(m);
-    setModelForm({
-      id: m.in_ini || m.id,
-      path: m.path || "",
-      mmproj: ic.mmproj || m.suggested_mmproj || "",
-      "ctx-size": String(sc.max_context ?? ic["ctx-size"] ?? opts.context_size ?? star["ctx-size"] ?? 131072),
-      max_tokens: String(yc.max_tokens ?? ic.max_tokens ?? 12288),
-      "n-gpu-layers": String(ic["n-gpu-layers"] ?? star["n-gpu-layers"] ?? "auto"),
-      "flash-attn": String(ic["flash-attn"] ?? star["flash-attn"] ?? "on"),
-      "cache-type-k": String(ic["cache-type-k"] ?? star["cache-type-k"] ?? "q4_0"),
-      "cache-type-v": String(ic["cache-type-v"] ?? star["cache-type-v"] ?? "q4_0"),
-      "batch-size": String(ic["batch-size"] ?? star["batch-size"] ?? 512),
-      "ubatch-size": String(ic["ubatch-size"] ?? star["ubatch-size"] ?? 512),
-      parallel: String(ic.parallel ?? star.parallel ?? 1),
-      temp: String(samp.temperature ?? ic.temp ?? yc.temperature ?? star.temp ?? 0.8),
-      "top-p": String(samp.top_p ?? ic["top-p"] ?? yc.top_p ?? star["top-p"] ?? 0.95),
-      "top-k": String(samp.top_k ?? ic["top-k"] ?? opts.top_k ?? star["top-k"] ?? 64),
-      compaction_threshold: String(yc.compaction_threshold ?? ic.compaction_threshold ?? 0.95),
-      "reasoning-effort": ["off", "low", "medium", "high", "xhigh", "max"].includes(effortNorm) ? effortNorm : "high",
-      strata_config_path: sc.config_path || "",
-      strata_kv: String(sc.kv || "int8"),
-      strata_kv_grow: sc.kv_grow !== undefined ? Boolean(sc.kv_grow) : false,
-      strata_kv_resident: String(sc.kv_resident ?? "0"),
-      strata_prompt_cache_spread: sc.prompt_cache_spread !== undefined ? Boolean(sc.prompt_cache_spread) : false,
-      strata_vram_elastic: sc.vram_elastic !== undefined ? Boolean(sc.vram_elastic) : false,
-      strata_mtp_mode: String(sc.mtp_mode || "auto"),
-      strata_drafting: String(sc.drafting || "auto"),
-      strata_batch_mtp: sc.batch_mtp !== undefined ? Boolean(sc.batch_mtp) : false,
-      strata_parallel: String(sc.parallel ?? "1"),
-      strata_reasoning_budget_tokens: String(sc.reasoning_budget_tokens ?? "0"),
-      strata_fit_max_tokens: sc.fit_max_tokens !== undefined ? Boolean(sc.fit_max_tokens) : true,
-      strata_effort_position: String(sc.effort_position || "start"),
-      strata_anthropic_thinking: String(sc.anthropic_thinking || "model"),
-      strata_idle_unload_s: String(sc.idle_unload_s ?? "0"),
-      strata_lazy_load: sc.lazy_load !== undefined ? Boolean(sc.lazy_load) : false,
-      strata_engine_silence_s: String(sc.engine_silence_s ?? "300"),
-      strata_api_monitor: sc.api_monitor !== undefined ? Boolean(sc.api_monitor) : false,
-      strata_aliases: String(sc.aliases || ""),
-      strata_vision_tokens: String(sc.vision_tokens ?? "1024"),
-      strata_vision_min_tokens: String(sc.vision_min_tokens ?? "0"),
-      strata_min_p: String(samp.min_p ?? "0"),
-      strata_repetition_penalty: String(samp.repetition_penalty ?? "1.0"),
-      strata_presence_penalty: String(samp.presence_penalty ?? "0"),
-      strata_frequency_penalty: String(samp.frequency_penalty ?? "0"),
-      strata_penalty_last_n: String(samp.penalty_last_n ?? "64"),
-      strata_seed: samp.seed !== undefined && samp.seed !== null ? String(samp.seed) : "",
-      strata_expert_cache: String(sc.expert_cache || "auto"),
-      strata_vram_reserve: String(sc.vram_reserve_mib ?? "512"),
-      strata_prefill: String(sc.prefill ?? "4096"),
-      strata_spec: String(sc.spec ?? "3"),
-      strata_spec_min_p: String(sc.spec_min_p ?? "0.5"),
-      strata_resource_profile: sc.resource_profile === "performance" ? "performance" : "work",
-      strata_vision: sc.vision !== undefined ? Boolean(sc.vision) : true,
-      strata_ram_keep_gib: String(sc.ram_keep_gib ?? "5"),
-    });
-  };
-
-  const saveModelConfig = async (activate = false, opts = {}) => {
+  const [restartFor, setRestartFor] = useState("");
+  const saveModelConfig = async (activate = false) => {
     if (!modelForm.id) return;
     setBusy("saveModel", true);
+    const key = selectedKey;
+    const sent = modelDraft;
     const activeId = modelsData?.active?.model || "";
-    const shouldApplyLive = activate || Boolean(activeId && modelForm.id === activeId);
     try {
       const r = await api("/api/models/configure", {
         method: "POST",
@@ -167,26 +101,20 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
         body: JSON.stringify({
           ...modelForm,
           activate,
-          restart_strata: Boolean(opts?.restartStrata),
-          load_vram: shouldApplyLive,
+          restart_strata: activate,
+          load_vram: activate || Boolean(activeId && modelForm.id === activeId),
         }),
       });
-      if (r.load_error) {
-        toast(`Kaydedildi fakat yükleme hatası: ${r.load_error}`, "err");
-      } else if (r.note) {
-        toast(r.note);
-      } else {
-        toast(
-          shouldApplyLive
-            ? `'${r.id}' kaydedildi ve canlı uygulandı.`
-            : `'${r.id}' parametreleri kaydedildi.`
-        );
-      }
-      if (modelForm["reasoning-effort"]) {
-        const rawEff = String(modelForm["reasoning-effort"]).trim().toLowerCase();
-        onEffortChange?.(rawEff === "none" ? "off" : rawEff);
-      }
+      // Özetleme eşiği motorun değil Minus'un ayarıdır, kendi yerine yazılır.
+      if ("compaction_threshold" in sent) await api("/api/models/compaction", { method: "POST", body: JSON.stringify({ id: modelForm.id, percent: modelForm.compaction_threshold }) });
+      setRestartFor(r.restart_required ? key : (old) => (activate && old === key ? "" : old));
+      if (r.load_error) toast(`Kaydedildi, ama model yüklenemedi: ${r.load_error}`, "err");
+      else if (!r.restart_required) toast(r.note || (activate ? `${r.id} kaydedildi ve çalışıyor.` : `${r.id} ayarları kaydedildi.`));
+      const effort = String(modelForm["reasoning-effort"] || "").trim().toLowerCase();
+      if (effort) onEffortChange?.(effort === "none" ? "off" : effort);
       await loadModels();
+      // Kayıt sürerken yazılan yeni değişiklik taslakta kalır.
+      setDraft(key, (draft) => Object.fromEntries(Object.entries(draft).filter(([k, v]) => !(k in sent) || !sameValue(v, sent[k]))));
       onRefreshStatus?.();
     } catch (e) {
       toast(e.message, "err");
@@ -195,53 +123,29 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     }
   };
 
-  const saveIniRaw = async () => {
-    setBusy("saveIni", true);
+  const engineAction = async (action, model = selectedModel) => {
+    setBusy("engine", true);
     try {
-      const r = await api("/api/models/ini", {
-        method: "POST",
-        body: JSON.stringify({ raw: iniRaw, restart_llama: true }),
-      });
-      toast(
-        r.llama_restarted
-          ? "modeller.ini kaydedildi ve llama-server yenilendi."
-          : "modeller.ini kaydedildi."
-      );
-      await loadModels();
-      onRefreshStatus?.();
-    } catch (e) {
-      toast(e.message, "err");
-    } finally {
-      setBusy("saveIni", false);
-    }
-  };
-
-  const svcAction = async (type, action, model = "") => {
-    const map = {
-      llama: "/api/models/server",
-      strata: "/api/strata/server",
-    };
-    if (!map[type]) return;
-    setBusy(`svc_${type}`, true);
-    try {
-      const payload = { action, model };
-      if (type === "strata") {
-        const cur = selectedModelRef.current || selectedModel;
-        const cfgPath = cur?.strata_config?.config_path || modelForm?.strata_config_path || "";
-        if (cfgPath) payload.config_path = cfgPath;
+      let r;
+      if (engineOf(model) === "llama") {
+        // llama.cpp modeli, modeller.ini kaydı etkinleştirilerek açılır; durdurma sunucunun tamamınadır.
+        r = action === "stop"
+          ? await api("/api/models/server", { method: "POST", body: JSON.stringify({ action }) })
+          : await api("/api/models/configure", { method: "POST", timeoutMs: 0, body: JSON.stringify({ id: model.in_ini || model.id, path: model.path, mmproj: model.ini_config?.mmproj || model.suggested_mmproj || "", activate: true }) });
+      } else {
+        const payload = { action, model: model?.in_ini || model?.id || "" };
+        if (model?.strata_config?.config_path) payload.config_path = model.strata_config.config_path;
+        r = await api("/api/strata/server", { method: "POST", body: JSON.stringify(payload) });
       }
-      const r = await api(map[type], {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      if (r.ok === false) toast(r.output || r.error || "İşlem başarısız", "err");
-      else toast(r.output || `${type}: ${action} tamamlandı.`);
+      if (r.ok !== false) setRestartFor("");
+      if (r.ok === false) toast(r.output || r.error || "İşlem yapılamadı.", "err");
+      else toast(r.output || { start: "Model başlatıldı.", stop: "Model durduruldu.", restart: "Model yeniden başlatıldı." }[action]);
       onRefreshStatus?.();
-      if (tab === "models") await loadModels();
+      await loadModels();
     } catch (e) {
       toast(e.message, "err");
     } finally {
-      setBusy(`svc_${type}`, false);
+      setBusy("engine", false);
     }
   };
 
@@ -258,7 +162,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       setYamlRaw(refresh("yaml"));
       setKurallar(refresh("kurallar"));
       setTarayiciAyar(refresh("ayar"));
-      if (announce) toast("Yapılandırma dosyaları yenilendi.");
+      if (announce) toast("Ayar dosyaları yeniden okundu.");
     } catch (e) {
       toast(e.message, "err");
     } finally {
@@ -297,7 +201,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
       const list = m.mcps || [];
       setMcps(list);
       setSelectedMcps((prev) => prev.filter((name) => list.some((x) => x.name === name)));
-      if (announce) toast(`${(d.tools || []).length} araç · ${list.length} MCP tarandı.`);
+      if (announce) toast(`${(d.tools || []).length} araç, ${list.length} MCP sunucusu bulundu.`);
     } catch (e) {
       if (reqId === toolsReqSeqRef.current) toast(e.message, "err");
     } finally {
@@ -313,7 +217,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
     try {
       parsedArgs = toolArgsJson.trim() ? JSON.parse(toolArgsJson) : {};
     } catch {
-      toast("Geçersiz JSON parametreleri.", "err");
+      toast("Parametreler geçerli JSON değil.", "err");
       return;
     }
     setBusy("runTool", true);
@@ -400,8 +304,8 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
 
   const deleteMcp = async (name) => {
     const ok = await confirmAction({
-      title: "MCP Sunucusunu Sil",
-      description: `"${name}" MCP sunucusu yapılandırmadan kaldırılacak.`,
+      title: "MCP sunucusunu sil",
+      description: `"${name}" sunucusu Minus'tan kaldırılacak.`,
       confirmText: "Sil",
       tone: "danger",
       icon: "mcp",
@@ -421,9 +325,9 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
   const bulkDeleteMcps = async () => {
     if (!selectedMcps.length) return;
     const ok = await confirmAction({
-      title: `${selectedMcps.length} MCP Sunucusunu Sil`,
+      title: `${selectedMcps.length} MCP sunucusunu sil`,
       description: "Seçili tüm MCP sunucuları kalıcı olarak kaldırılacak.",
-      confirmText: "Tümünü Sil",
+      confirmText: "Hepsini sil",
       tone: "danger",
       icon: "mcp",
     });
@@ -470,7 +374,7 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
           enable: nextEnabled,
         }),
       });
-      toast(`MCP '${name}' ${nextEnabled ? "etkinleştirildi" : "pasifleştirildi"}.`);
+      toast(`MCP '${name}' ${nextEnabled ? "açıldı" : "kapatıldı"}.`);
       await loadTools();
       onRefreshStatus?.();
     } catch (e) {
@@ -481,12 +385,14 @@ export function useStudioCore({ tab, setBusy, toast, askConfirm, onRefreshStatus
   };
 
   return {
-    modelsData, selectedModel, modelForm, setModelForm, iniRaw, setIniRaw,
-    yamlRaw, setYamlRaw, kurallar, setKurallar, tarayiciAyar, setTarayiciAyar,
+    modelsData, selectedModel, modelForm, modelDraft, drafts, editModel, discardModelEdits,
+    yamlRaw, setYamlRaw, kurallar, setKurallar, tarayiciAyar, setTarayiciAyar, savedConfigRef,
     toolsData, toolsNs, setToolsNs, toolsQ, setToolsQ, selectedTool, setSelectedTool,
     toolArgsJson, setToolArgsJson, toolRunOut, setToolRunOut,
     mcps, selectedMcps, setSelectedMcps, mcpForm, setMcpForm,
-    loadModels, selectModelForEdit, saveModelConfig, saveIniRaw, svcAction,
+    loadModels, selectModel, restartFor,
+    setRestartFor,
+    saveModelConfig, engineAction,
     loadConfig, saveConfig, loadTools, runTool, fetchSelectedToolSchema,
     saveMcp, toggleMcpEnabled, confirmAction, deleteMcp, bulkDeleteMcps,
   };

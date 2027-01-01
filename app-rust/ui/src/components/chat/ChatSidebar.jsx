@@ -1,153 +1,60 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import {
-  Archive,
-  ArchiveRestore,
-  Check,
-  ChevronDown,
-  PanelLeft,
-  Pencil,
-  Plus,
-  Search,
-  Settings,
-  SlidersHorizontal,
-  Star,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Archive, ArchiveRestore, Check, ListFilter, PanelLeft, Pencil, Plus, Search, Settings, Star, Trash2, X } from "lucide-react";
 import { api } from "../../api.js";
-import { MinusLogo, StatusDot } from "../ui.jsx";
+import { MinusLogo, Mark } from "../ui.jsx";
+import { PanelButton, PanelMenu } from "../SidePanel.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { SIDEBAR_PX } from "../../utils/floatingDockLayout.js";
+import { activityMs, groupSessions, shortAge } from "../../utils/sessionGroups.js";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
-function fmtShortRelTime(s) {
-  let ms = 0;
-  if (Number(s?.updated_at_ms) > 0) {
-    ms = Number(s.updated_at_ms);
-  } else if (s?.updated_at) {
-    const p = Date.parse(s.updated_at);
-    if (!Number.isNaN(p)) ms = p;
-  } else if (s?.created_at) {
-    const p = Date.parse(s.created_at);
-    if (!Number.isNaN(p)) ms = p;
-  }
-  if (!ms) return { short: "", full: "" };
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  let short = "";
-  if (diffSec < 60) short = "şimdi";
-  else if (diffSec < 3600) short = `${Math.floor(diffSec / 60)}dk`;
-  else if (diffSec < 86400) short = `${Math.floor(diffSec / 3600)}sa`;
-  else if (diffSec < 86400 * 30) short = `${Math.floor(diffSec / 86400)}g`;
-  else short = `${Math.floor(diffSec / (86400 * 30))}ay`;
-  const full = new Date(ms).toLocaleString("tr-TR", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  return { short, full };
-}
+/** Açılışta gösterilen, çalışmayan görüşme sayısı; düğme her basışta bu kadarını ekler. */
+const FIRST = 14;
+const STEP = 50;
+const STARS = 5;
+const EMPTY = { archived: "Arşivlenmiş görüşme yok", starred: "Henüz yıldızlı görüşme yok", all: "Henüz görüşme yok" };
+const fullTime = (s) => new Date(activityMs(s)).toLocaleString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 
-/** Antigravity 4-noktalı aktif çalışma göstergesi */
-function WorkingDotsIcon() {
+function RenameField({ value, onChange, onSave, onCancel }) {
+  const done = useRef(false);
+  const finish = (fn) => {
+    if (done.current) return;
+    done.current = true;
+    fn();
+  };
   return (
-    <span className="inline-grid grid-cols-2 gap-[2.5px] shrink-0" title="Çalışıyor">
-      <span className="w-[4px] h-[4px] rounded-full bg-[#b4b9c4] animate-pulse" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[#7c828f] animate-pulse [animation-delay:150ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[#7c828f] animate-pulse [animation-delay:300ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[#b4b9c4] animate-pulse [animation-delay:450ms]" />
-    </span>
+    <input
+      autoFocus
+      aria-label="Görüşmenin yeni adı"
+      value={value}
+      onFocus={(e) => e.target.select()}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== "Escape") return;
+        e.preventDefault();
+        finish(e.key === "Enter" ? onSave : onCancel);
+      }}
+      onBlur={() => finish(onSave)}
+      className="w-full min-w-0 h-6 bg-[var(--bg-field)] border border-[var(--accent)] rounded-md px-2 text-[13px] font-normal text-[var(--text-primary)] outline-none"
+    />
   );
 }
 
 export default function ChatSidebar({ ctx }) {
-  const renameEscRef = useRef(false);
+  const { activeEngineLabel, modelReady, archivedCount = 0, archivedIds = [], cancelRenameSession, commitRenameSession, completedUnreadIds = [], deleteSession, newChat, openSession, openStudio, renameDraft, renamingId, runningSessionIds = [], sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions = [], setRenameDraft, setSbFilter, setSbOpen, setSbSearch, starredCount = 0, startRenameSession, streaming, toast, toggleArchiveSession, toggleStarSession, visibleSessions } = ctx;
   const confirmDelReqRef = useRef(0);
   const popoverRef = useRef(null);
+  const cancelRef = useRef(null);
   const [delPop, setDelPop] = useState(null);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [showAllSessions, setShowAllSessions] = useState(false);
-  const [filterPopOpen, setFilterPopOpen] = useState(false);
-  const [hoveredFilter, setHoveredFilter] = useState(null);
-  const filterPopRef = useRef(null);
-  const searchBoxRef = useRef(null);
-  const searchInputRef = useRef(null);
-
-  useEffect(() => {
-    if (!filterPopOpen) return;
-    const onDown = (e) => {
-      if (filterPopRef.current && !filterPopRef.current.contains(e.target)) {
-        setFilterPopOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [filterPopOpen]);
-
-  const {
-    activeEngineLabel,
-    modelReady,
-    archivedCount = 0,
-    archivedIds = [],
-    cancelRenameSession,
-    commitRenameSession,
-    completedUnreadIds = [],
-    deleteSession,
-    newChat,
-    openSession,
-    openStudio,
-    renameDraft,
-    renamingId,
-    runningSessionIds = [],
-    sbFilter,
-    sbOpen,
-    sbPeek,
-    sbSearch,
-    sessionId,
-    sessions = [],
-    setRenameDraft,
-    setSbFilter,
-    setSbOpen,
-    setSbSearch,
-    starredCount = 0,
-    startRenameSession,
-    streaming,
-    theme,
-    toast,
-    toggleArchiveSession,
-    toggleStarSession,
-    visibleSessions,
-  } = ctx;
-
-  const isSearchActive = searchOpen || Boolean(sbSearch);
-
-  useEffect(() => {
-    if (!searchOpen) return;
-    const raf = requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [searchOpen]);
-
-  useEffect(() => {
-    if (!searchOpen) return;
-    const onDown = (e) => {
-      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target) && !sbSearch) {
-        setSearchOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [searchOpen, sbSearch]);
-
-  const isLight = theme === "light";
-
-  useEffect(() => {
-    renameEscRef.current = false;
-  }, [renamingId]);
+  const [count, setCount] = useState(FIRST);
+  const searching = searchOpen || Boolean(sbSearch);
+  const closeSearch = () => {
+    setSbSearch("");
+    setSearchOpen(false);
+  };
 
   const closeDelPop = () => {
     confirmDelReqRef.current += 1;
@@ -157,6 +64,7 @@ export default function ChatSidebar({ ctx }) {
   const delPopOpen = Boolean(delPop);
   useEffect(() => {
     if (!delPopOpen) return;
+    cancelRef.current?.focus();
     const onKey = (e) => {
       if (e.key === "Escape") closeDelPop();
     };
@@ -221,515 +129,142 @@ export default function ChatSidebar({ ctx }) {
     }
   };
 
-  const isSessRunning = (s) =>
-    Boolean(s.running) ||
-    runningSessionIds.includes(s.id) ||
-    (sessionId === s.id && Boolean(streaming));
-  const isSessUnread = (s) =>
-    !isSessRunning(s) && sessionId !== s.id && completedUnreadIds.includes(s.id);
+  const isRunning = (s) => Boolean(s.running) || runningSessionIds.includes(s.id) || (sessionId === s.id && Boolean(streaming));
+  const isUnread = (s) => !isRunning(s) && sessionId !== s.id && completedUnreadIds.includes(s.id);
+  const busy = visibleSessions.filter((s) => isRunning(s) || isUnread(s));
+  const idle = visibleSessions.filter((s) => !busy.includes(s));
+  // Çok yıldız son görüşmeleri aşağı itmesin: ana listede birkaçı durur, hepsi "Yıldızlı" süzgecindedir.
+  const capStars = sbFilter === "all" && !sbSearch;
+  const starred = capStars ? idle.filter((s) => s.starred) : [];
+  const rest = capStars ? idle.filter((s) => !s.starred) : idle;
+  const moreStars = starred.length - STARS;
+  const groups = [...(busy.length ? [["Çalışıyor", busy]] : []), ...groupSessions([...starred.slice(0, STARS), ...rest.slice(0, count)])];
 
-  const runningSessions = visibleSessions.filter((s) => isSessRunning(s) || isSessUnread(s));
-  const runningIds = new Set(runningSessions.map((s) => s.id));
-  const idleSessions = visibleSessions.filter((s) => !runningIds.has(s.id));
-  const visibleIdleSessions = showAllSessions ? idleSessions : idleSessions.slice(0, 14);
-
-  const renderSessionRow = (s, isRunningSection = false) => {
+  const row = (s) => {
     const active = sessionId === s.id;
-    const isRunning = isSessRunning(s);
-    const isCompletedUnread = isSessUnread(s);
-    const isRenaming = renamingId === s.id;
-    const rel = fmtShortRelTime(s);
-
+    const archived = archivedIds.includes(s.id);
+    const title = s.title || "Yeni görüşme";
     return (
-      <div
-        key={s.id}
-        data-session-running={isRunning ? "true" : "false"}
-        onClick={() => {
-          if (!isRenaming) openSession(s.id);
-        }}
-        className={`group relative flex items-center justify-between gap-2 px-3 py-[7px] rounded-[10px] cursor-pointer text-[13.5px] transition border ${
-          delPop?.id === s.id
-            ? "bg-[var(--danger-soft)]/35 border-[var(--danger-border)] text-[var(--text-primary)]"
-            : active || isRunningSection
-              ? isLight
-                ? "bg-black/[0.06] border-black/[0.09] text-[#18181b] font-medium"
-                : "bg-[#1a1c22] border-white/[0.09] text-[#f0f2f6] font-medium"
-              : isLight
-                ? "border-transparent text-[#3f424a] hover:bg-black/[0.045] hover:text-[#18181b]"
-                : "border-transparent text-[#c8cdd6] hover:bg-white/[0.045] hover:text-[#f0f2f6]"
-        }`}
-      >
-        {isRenaming ? (
-          <div
-            className="flex items-center gap-1 flex-1 min-w-0"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <input
-              autoFocus
-              value={renameDraft}
-              onChange={(e) => setRenameDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  renameEscRef.current = true;
-                  commitRenameSession(s);
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  renameEscRef.current = true;
-                  cancelRenameSession();
-                }
-              }}
-              onBlur={() => {
-                if (renameEscRef.current) {
-                  renameEscRef.current = false;
-                  return;
-                }
-                commitRenameSession(s);
-              }}
-              className="w-full min-w-0 bg-[var(--bg-canvas)] border border-[var(--accent-border)] rounded-md px-2 py-0.5 text-[12.5px] text-[var(--text-primary)] outline-none"
-            />
-          </div>
+      <li key={s.id} id={`oturum-${s.id}`} className="sb-row" data-active={active || undefined} data-deleting={delPop?.id === s.id || undefined} data-session-running={isRunning(s) ? "true" : "false"}>
+        {renamingId === s.id ? (
+          <RenameField value={renameDraft} onChange={setRenameDraft} onSave={() => commitRenameSession(s)} onCancel={cancelRenameSession} />
         ) : (
           <>
-            <span className="truncate flex-1 min-w-0 flex items-center gap-1.5">
-              {Boolean(s.starred) && (
-                <Star className="w-3 h-3 fill-[#f0b44c] text-[#f0b44c] shrink-0" />
-              )}
-              <span className="truncate">{s.title || "Yeni görüşme"}</span>
-            </span>
-
-            {isRunning ? (
-              <span className="shrink-0 group-hover:hidden">
-                <WorkingDotsIcon />
-              </span>
-            ) : isCompletedUnread ? (
-              <span
-                className="w-2 h-2 rounded-full bg-[#3fb950] shrink-0 group-hover:hidden"
-                title="Yanıt hazır"
+            <button type="button" className="sb-open" aria-current={active ? "page" : undefined} title={title} onClick={() => openSession(s.id)}>
+              <span className="truncate">{title}</span>
+            </button>
+            <div className="sb-side">
+              <PanelMenu
+                label={`${title}: seçenekler`}
+                items={[
+                  { id: "star", label: s.starred ? "Yıldızı kaldır" : "Yıldızla", icon: Star, onSelect: () => toggleStarSession(s) },
+                  { id: "rename", label: "Yeniden adlandır", icon: Pencil, onSelect: () => setTimeout(() => startRenameSession(s), 0) },
+                  { id: "archive", label: archived ? "Arşivden çıkar" : "Arşivle", icon: archived ? ArchiveRestore : Archive, onSelect: () => toggleArchiveSession?.(s) },
+                  null,
+                  { id: "delete", label: "Sil", icon: Trash2, danger: true, onSelect: () => setTimeout(() => openDelPopover(s, document.getElementById(`oturum-${s.id}`)), 0) },
+                ]}
               />
-            ) : rel.short ? (
-              <span
-                className="text-[11.5px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
-                title={`Son çalışma: ${rel.full}`}
-              >
-                {rel.short}
-              </span>
-            ) : null}
-
-            <div
-              className={`${
-                delPop?.id === s.id ? "flex" : "hidden group-hover:flex"
-              } items-center gap-0.5 shrink-0`}
-            >
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleStarSession(s);
-                }}
-                className={`p-1 rounded-md transition cursor-pointer ${
-                  s.starred
-                    ? `text-[#f0b44c] ${isLight ? "hover:bg-black/[0.07]" : "hover:bg-white/[0.09]"}`
-                    : `text-[var(--text-muted)] ${isLight ? "hover:bg-black/[0.07]" : "hover:bg-white/[0.09]"} hover:text-[var(--text-primary)]`
-                }`}
-                aria-label={s.starred ? "Yıldızı kaldır" : "Yıldızla"}
-              >
-                <Star className={`w-3.5 h-3.5 ${s.starred ? "fill-current" : ""}`} />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startRenameSession(s);
-                }}
-                className={`p-1 rounded-md text-[var(--text-muted)] ${isLight ? "hover:bg-black/[0.07]" : "hover:bg-white/[0.09]"} hover:text-[var(--text-primary)] transition cursor-pointer`}
-                aria-label="Yeniden adlandır"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleArchiveSession?.(s);
-                }}
-                className={`p-1 rounded-md text-[var(--text-muted)] ${isLight ? "hover:bg-black/[0.07]" : "hover:bg-white/[0.09]"} hover:text-[var(--text-primary)] transition cursor-pointer`}
-                aria-label={archivedIds.includes(s.id) ? "Arşivden çıkar" : "Arşivle"}
-                title={archivedIds.includes(s.id) ? "Arşivden çıkar" : "Arşivle"}
-              >
-                {archivedIds.includes(s.id) ? (
-                  <ArchiveRestore className="w-3.5 h-3.5" />
+              <span className="sb-state">
+                {isRunning(s) ? (
+                  <Mark state="on" busy label="Çalışıyor" />
+                ) : isUnread(s) ? (
+                  <Mark state="info" label="Yanıt hazır" />
                 ) : (
-                  <Archive className="w-3.5 h-3.5" />
+                  <span className="sb-age" title={activityMs(s) ? `Son çalışma: ${fullTime(s)}` : undefined}>{shortAge(s)}</span>
                 )}
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openDelPopover(s, e.currentTarget);
-                }}
-                className={`p-1 rounded-md transition cursor-pointer ${
-                  delPop?.id === s.id
-                    ? "bg-[var(--danger-soft)] text-[var(--danger-text)]"
-                    : "text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-text)]"
-                }`}
-                aria-label="Sohbeti sil"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              </span>
             </div>
           </>
         )}
-      </div>
+      </li>
     );
   };
 
   const shown = sbOpen || sbPeek;
+  const filters = [
+    { id: "all", label: "Tümü", count: Math.max(0, sessions.length - archivedCount) },
+    { id: "starred", label: "Yıldızlı", count: starredCount },
+    { id: "archived", label: "Arşiv", count: archivedCount },
+  ];
   return (
     <>
-      {sbPeek && <div className="fixed inset-0 z-30 bg-black/45" onClick={() => setSbOpen(false)} />}
+      {sbPeek && <button type="button" aria-label="Kenar çubuğunu kapat" tabIndex={-1} className="fixed inset-0 z-30 bg-black/45" onClick={() => setSbOpen(false)} />}
       <motion.aside
         initial={false}
-        animate={{
-          width: shown ? SIDEBAR_PX : 0,
-          opacity: shown ? 1 : 0,
-        }}
+        animate={{ width: shown ? SIDEBAR_PX : 0, opacity: shown ? 1 : 0 }}
         transition={SPRING_SNAPPY}
-        style={{
-          pointerEvents: shown ? "auto" : "none",
-        }}
-        className={`shrink-0 glass-sidebar flex flex-col overflow-hidden select-none ${
-          sbPeek ? "fixed inset-y-0 left-0 z-40 !bg-[var(--bg-sidebar)] shadow-2xl" : "z-20"
-        }`}
+        aria-label="Görüşmeler"
+        inert={!shown}
+        className={`shrink-0 glass-sidebar flex flex-col overflow-hidden select-none ${sbPeek ? "fixed inset-y-0 left-0 z-40 !bg-[var(--bg-sidebar)] shadow-2xl" : "z-20"}`}
       >
-        {/* 1. Üst İkon Şeridi (Logo v | PanelLeft) */}
-        <div className="h-[46px] px-3 flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => openStudio("models")}
-            title="Minus · Modeller & Stüdyo"
-            className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-[var(--bg-hover)] transition cursor-pointer"
-          >
+        <div className="h-[46px] pl-3 pr-2.5 flex items-center justify-between shrink-0">
+          <span className="inline-flex items-center gap-2 text-[14px] font-semibold text-[var(--text-primary)]">
             <MinusLogo size={22} />
-            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-          </button>
+            Minus
+          </span>
+          <PanelButton icon={PanelLeft} label="Kenar çubuğunu gizle" onClick={() => setSbOpen(false)} />
+        </div>
 
-          <button
-            type="button"
-            onClick={() => setSbOpen(false)}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
-            title="Kenar çubuğunu gizle"
-          >
-            <PanelLeft className="w-4 h-4" />
+        <div className="px-2.5 pb-2 shrink-0">
+          <button type="button" onClick={newChat} className="sb-new">
+            <Plus className="w-4 h-4 opacity-85 shrink-0" aria-hidden="true" />
+            Yeni görüşme
           </button>
         </div>
 
-        {/* 2. + Yeni Görüşme Butonu */}
-        <div className="px-2.5 pb-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={newChat}
-            className={`w-full h-[38px] px-3 rounded-[10px] border flex items-center gap-2.5 text-[13.5px] font-medium transition cursor-pointer ${
-              isLight
-                ? "bg-white hover:bg-black/[0.03] border-black/[0.12] text-[#18181b]"
-                : "bg-[#15171c] hover:bg-[#1c1f26] border-white/[0.11] text-[#f0f2f6]"
-            }`}
-          >
-            <Plus className="w-4 h-4 opacity-85 shrink-0" />
-            <span>Yeni Görüşme</span>
-          </button>
-        </div>
-
-        {/* 3. Görüşmeler (Üstte): Çalışıyor + Boşta */}
-        <div
-          onScroll={delPop ? closeDelPop : undefined}
-          className="flex-1 overflow-y-auto px-2 pb-2 space-y-4"
-        >
-          {/* Çalışıyor */}
-          {runningSessions.length > 0 && (
-            <div className="space-y-1">
-              <div className="px-2.5 pb-0.5 flex items-center justify-between">
-                <span className="text-[12px] font-medium text-[var(--text-muted)]">
-                  Çalışıyor
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSbFilter(sbFilter === "starred" ? "all" : "starred")}
-                  title={sbFilter === "starred" ? "Tümünü göster" : "Yalnızca yıldızlıları göster"}
-                  className={`w-6 h-6 rounded-md inline-flex items-center justify-center transition cursor-pointer ${
-                    sbFilter === "starred"
-                      ? "bg-[var(--bg-active)] text-[#f0b44c]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="space-y-1">
-                {runningSessions.map((s) => renderSessionRow(s, true))}
-              </div>
+        <div className="px-2.5 h-8 flex items-center gap-1 shrink-0">
+          {searching ? (
+            <div className="sb-search">
+              <Search className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <input
+                autoFocus
+                aria-label="Görüşmelerde ara"
+                placeholder="Görüşmelerde ara"
+                value={sbSearch}
+                onChange={(e) => setSbSearch(e.target.value)}
+                onBlur={() => !sbSearch && setSearchOpen(false)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  e.preventDefault();
+                  closeSearch();
+                }}
+              />
+              <PanelButton icon={X} label="Aramayı kapat" iconClassName="!w-3 !h-3" onClick={closeSearch} />
             </div>
+          ) : (
+            <>
+              <h2 className="flex-1 min-w-0 pl-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] truncate">
+                {sbFilter === "starred" ? "Yıldızlı görüşmeler" : sbFilter === "archived" ? "Arşiv" : "Görüşmeler"}
+              </h2>
+              <PanelButton icon={Search} label="Görüşmelerde ara" data-testid="sidebar-search-btn" iconClassName="!w-3.5 !h-3.5" onClick={() => setSearchOpen(true)} />
+            </>
           )}
+          <PanelMenu label="Görüşmeleri süz" icon={ListFilter} active={sbFilter !== "all"} items={filters.map((f) => ({ id: f.id, label: f.label, hint: f.count, checked: sbFilter === f.id, onSelect: () => setSbFilter(f.id) }))} />
+        </div>
 
-          {/* Boşta / Yıldızlı / Arşiv */}
-          <div className="space-y-0.5">
-            <div className="px-2.5 pb-1 flex items-center gap-1">
-              {/* Sabit yükseklikli sol alan: etiket yerinde solar, arama butonu sağdan sola kutuya dönüşür (sıfır kayma) */}
-              <div className="relative flex-1 min-w-0 h-6 flex items-center">
-                <span
-                  className={`text-[12px] font-medium text-[var(--text-muted)] inline-flex items-center gap-1.5 transition-opacity duration-150 ${
-                    isSearchActive ? "opacity-0 pointer-events-none select-none" : "opacity-100"
-                  }`}
-                >
-                  <span>
-                    {sbFilter === "starred"
-                      ? "Yıldızlı"
-                      : sbFilter === "archived"
-                        ? "Arşiv"
-                        : "Boşta"}
-                  </span>
-                  {sbFilter !== "all" && (
-                    <button
-                      type="button"
-                      onClick={() => setSbFilter("all")}
-                      className="text-[10.5px] text-[var(--accent-text)] hover:underline cursor-pointer"
-                    >
-                      Tümü
-                    </button>
-                  )}
-                </span>
-
-                <motion.div
-                  ref={searchBoxRef}
-                  initial={false}
-                  animate={{ width: isSearchActive ? "100%" : 24 }}
-                  transition={{ type: "spring", stiffness: 460, damping: 34, mass: 0.7 }}
-                  className={`absolute right-0 top-0 bottom-0 h-6 rounded-md flex items-center overflow-hidden transition-colors duration-150 ${
-                    isSearchActive
-                      ? "bg-[var(--bg-surface)] border border-[var(--border)] focus-within:border-[var(--border-strong)]"
-                      : "border border-transparent hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    data-testid="sidebar-search-btn"
-                    onClick={() => {
-                      if (isSearchActive) {
-                        searchInputRef.current?.focus();
-                      } else {
-                        setSearchOpen(true);
-                      }
-                    }}
-                    title="Görüşmelerde ara"
-                    className={`w-6 h-6 shrink-0 inline-flex items-center justify-center transition-colors cursor-pointer ${
-                      isSearchActive
-                        ? "text-[var(--text-muted)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <Search className="w-3.5 h-3.5" />
-                  </button>
-
-                  {isSearchActive && (
-                    <motion.div
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      transition={{ duration: 0.14 }}
-                      className="flex items-center flex-1 min-w-0 pr-1 gap-1"
-                    >
-                      <input
-                        ref={searchInputRef}
-                        value={sbSearch}
-                        onChange={(e) => setSbSearch(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            setSbSearch("");
-                            setSearchOpen(false);
-                          }
-                        }}
-                        placeholder="Görüşmelerde ara…"
-                        className="w-full min-w-0 bg-transparent text-[12px] leading-none text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSbSearch("");
-                          setSearchOpen(false);
-                        }}
-                        title="Aramayı kapat"
-                        className="w-4 h-4 shrink-0 rounded inline-flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </motion.div>
-                  )}
-                </motion.div>
-              </div>
-
-              <div className="flex items-center shrink-0">
-
-                <div ref={filterPopRef} className="relative">
-                  <button
-                    type="button"
-                    data-testid="sidebar-filter-btn"
-                    onClick={() => setFilterPopOpen((v) => !v)}
-                    title="Görüşme filtresi (Tümü / Yıldızlı / Arşiv)"
-                    className={`w-6 h-6 rounded-md inline-flex items-center justify-center transition cursor-pointer ${
-                      sbFilter !== "all" || filterPopOpen
-                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    }`}
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5" />
-                  </button>
-                  <AnimatePresence>
-                    {filterPopOpen && (
-                      <motion.div
-                        data-testid="sidebar-filter-popover"
-                        initial={{ opacity: 0, scale: 0.95, y: -4 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, scale: 0.96, y: -3 }}
-                        transition={{ type: "spring", stiffness: 520, damping: 34, mass: 0.6 }}
-                        onMouseLeave={() => setHoveredFilter(null)}
-                        className={`absolute right-0 top-7 w-[178px] rounded-[13px] border p-1.5 space-y-0.5 backdrop-blur-xl z-50 origin-top-right ${
-                          isLight
-                            ? "border-black/[0.09] bg-white/95 shadow-[0_14px_36px_rgba(15,23,42,0.14),inset_0_1px_0_rgba(255,255,255,0.9)]"
-                            : "border-white/[0.1] bg-[#17191f]/95 shadow-[0_16px_40px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.07)]"
-                        }`}
-                      >
-                        {[
-                          { id: "all", label: "Tümü", count: Math.max(0, sessions.length - archivedCount) },
-                          { id: "starred", label: "Yıldızlı", count: starredCount },
-                          { id: "archived", label: "Arşiv", count: archivedCount },
-                        ].map((opt) => {
-                          const isActive = sbFilter === opt.id;
-                          const isHovered = hoveredFilter === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onMouseEnter={() => setHoveredFilter(opt.id)}
-                              onClick={() => {
-                                setSbFilter(opt.id);
-                                setHoveredFilter(null);
-                                setFilterPopOpen(false);
-                              }}
-                              className={`relative w-full px-2.5 py-1.5 rounded-[9px] text-left text-[12.5px] flex items-center justify-between transition-colors duration-150 cursor-pointer active:scale-[0.985] ${
-                                isActive
-                                  ? "text-[var(--text-primary)] font-medium"
-                                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {(isHovered || (isActive && !hoveredFilter)) && (
-                                <motion.span
-                                  layoutId="sidebar-filter-pill"
-                                  transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.65 }}
-                                  className={`absolute inset-0 rounded-[9px] border pointer-events-none ${
-                                    isLight
-                                      ? isActive && !isHovered
-                                        ? "bg-gradient-to-b from-black/[0.06] to-black/[0.03] border-black/[0.08] shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]"
-                                        : "bg-gradient-to-b from-black/[0.05] to-black/[0.02] border-black/[0.07] shadow-[0_2px_8px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.85)]"
-                                      : isActive && !isHovered
-                                        ? "bg-gradient-to-b from-white/[0.11] to-white/[0.05] border-white/[0.1] shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
-                                        : "bg-gradient-to-b from-white/[0.09] to-white/[0.04] border-white/[0.09] shadow-[0_3px_10px_rgba(0,0,0,0.32),inset_0_1px_0_rgba(255,255,255,0.1)]"
-                                  }`}
-                                />
-                              )}
-                              <span className="relative z-10 inline-flex items-center gap-1.5">
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full transition-all duration-150 ${
-                                    isActive
-                                      ? "bg-[var(--accent)] scale-100 opacity-100"
-                                      : "bg-[var(--text-muted)] scale-75 opacity-0"
-                                  }`}
-                                />
-                                <span>{opt.label}</span>
-                              </span>
-                              <span
-                                className={`relative z-10 text-[10.5px] font-mono tabular px-1.5 py-0.5 rounded-md transition-colors ${
-                                  isActive
-                                    ? isLight
-                                      ? "bg-black/[0.07] text-[var(--text-primary)]"
-                                      : "bg-white/[0.09] text-[var(--text-primary)]"
-                                    : "text-[var(--text-muted)]"
-                                }`}
-                              >
-                                {opt.count}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
-              </div>
-            </div>
-
-            {visibleIdleSessions.length === 0 ? (
-              <div className="px-2.5 py-4 text-[12px] text-[var(--text-muted)]">
-                {sbFilter === "archived"
-                  ? "Arşivlenmiş görüşme yok"
-                  : sbFilter === "starred"
-                    ? "Henüz yıldızlı görüşme yok"
-                    : sbSearch
-                      ? "Eşleşen görüşme yok"
-                      : "Henüz görüşme yok"}
-              </div>
-            ) : (
-              <>
-                <div className="space-y-0.5">
-                  {visibleIdleSessions.map((s) => renderSessionRow(s, false))}
-                </div>
-                {idleSessions.length > 14 && (
-                  <div className="pt-2 pb-1 px-1">
-                    <button
-                      type="button"
-                      onClick={() => setShowAllSessions((v) => !v)}
-                      className={`w-full px-3 py-1.5 rounded-[10px] border border-transparent text-center text-[12px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-all duration-150 cursor-pointer ${
-                        isLight
-                          ? "bg-black/[0.025] hover:bg-black/[0.055] hover:border-black/[0.07]"
-                          : "bg-white/[0.025] hover:bg-white/[0.06] hover:border-white/[0.08]"
-                      }`}
-                    >
-                      {showAllSessions ? "Daha az göster" : `Daha fazla göster (${idleSessions.length - 14})`}
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+        <div onScroll={delPop ? closeDelPop : undefined} className="flex-1 overflow-y-auto px-2 pb-2">
+          {groups.map(([name, items]) => (
+            <section key={name} aria-label={name}>
+              {(groups.length > 1 || name !== "Bugün") && !(sbFilter === "starred" && name === "Yıldızlı") && <h3 className="sb-head">{name}</h3>}
+              <ul className="space-y-px">{items.map(row)}</ul>
+              {name === "Yıldızlı" && moreStars > 0 && <button type="button" className="sb-more" onClick={() => setSbFilter("starred")}>{moreStars} yıldızlı daha</button>}
+            </section>
+          ))}
+          {!groups.length && <p className="px-2.5 py-3 text-[12.5px] text-[var(--text-muted)]">{sbSearch ? "Eşleşen görüşme yok" : EMPTY[sbFilter] || EMPTY.all}</p>}
+          {rest.length > count && <button type="button" className="sb-more" onClick={() => setCount((n) => n + STEP)}>{Math.min(STEP, rest.length - count)} görüşme daha</button>}
+          {count > FIRST && rest.length > FIRST && <button type="button" className="sb-more" onClick={() => setCount(FIRST)}>Daha az göster</button>}
         </div>
 
         <KaggleJobsWidget toast={toast} />
 
-        {/* 4. Alt Ayarlar Satırı (Yuvarlatılmış, derinlikli premium hover efekti) */}
         <div className="px-2 pb-2 pt-1 shrink-0">
-          <button
-            type="button"
-            data-testid="sidebar-settings-btn"
-            onClick={() => openStudio("models")}
-            className={`group w-full px-2.5 py-2 rounded-[11px] border border-transparent flex items-center justify-between gap-2 transition-all duration-200 cursor-pointer text-left active:scale-[0.985] ${
-              isLight
-                ? "hover:bg-gradient-to-b hover:from-black/[0.045] hover:to-black/[0.02] hover:border-black/[0.08] hover:shadow-[0_3px_10px_rgba(15,23,42,0.06),inset_0_1px_0_rgba(255,255,255,0.85)]"
-                : "hover:bg-gradient-to-b hover:from-white/[0.08] hover:to-white/[0.03] hover:border-white/[0.09] hover:shadow-[0_4px_14px_rgba(0,0,0,0.34),inset_0_1px_0_rgba(255,255,255,0.09)]"
-            }`}
-            title="Ayarlar & Stüdyo (Ctrl+K)"
-          >
-            <span className="inline-flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
-              <Settings className="w-4 h-4 text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] group-hover:rotate-45 transition-all duration-300 ease-out shrink-0" />
-              <span>Ayarlar</span>
+          <button type="button" data-testid="sidebar-settings-btn" onClick={() => openStudio("models")} className="sb-settings" title="Ayarlar (Ctrl+K)">
+            <span className="inline-flex items-center gap-2.5">
+              <Settings className="w-4 h-4 text-[var(--text-secondary)] shrink-0" aria-hidden="true" />
+              Ayarlar
             </span>
-            <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)] transition-colors truncate ${
-                isLight ? "bg-black/[0.035] group-hover:bg-black/[0.055]" : "bg-white/[0.04] group-hover:bg-white/[0.07]"
-              }`}
-            >
-              <StatusDot
-                state={modelReady ? "on" : "warn"}
-                className="w-1.5 h-1.5 shrink-0"
-              />
+            <span className="inline-flex items-center gap-1.5 min-w-0 text-[12px] font-normal text-[var(--text-muted)]">
+              <Mark state={modelReady ? "on" : "wait"} />
               <span className="truncate">{activeEngineLabel || (modelReady ? "Hazır" : "Bekliyor")}</span>
             </span>
           </button>
@@ -756,12 +291,12 @@ export default function ChatSidebar({ ctx }) {
                   zIndex: 1200,
                 }}
                 onClick={(e) => e.stopPropagation()}
-                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[0_14px_38px_rgba(0,0,0,0.55)] p-3 text-[12px]"
+                className="rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] shadow-[var(--shadow-popover)] p-3 text-[12px]"
               >
                 <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
                   {delPop.title}
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                <div className="text-[12px] text-[var(--text-muted)] mt-0.5">
                   Bu görüşme silinsin mi?
                 </div>
 
@@ -771,11 +306,11 @@ export default function ChatSidebar({ ctx }) {
                       ? Math.max(1, Math.round(delPop.totalBytes / 1024))
                       : 0;
                   const sub = delPop.checking
-                    ? "Klasör kontrol ediliyor…"
+                    ? "Klasöre bakılıyor"
                     : delPop.fileCount > 0
-                      ? `${delPop.fileCount} dosya · ${kb} KB`
+                      ? `${delPop.fileCount} dosya, ${kb} KB`
                       : delPop.exists
-                        ? "Klasör boş (0 dosya)"
+                        ? "Klasör boş"
                         : "Klasörde dosya yok";
                   return (
                     <button
@@ -805,10 +340,10 @@ export default function ChatSidebar({ ctx }) {
                         {delPop.deleteFiles && <Check className="w-3 h-3 stroke-[3]" />}
                       </span>
                       <span className="min-w-0">
-                        <span className="block text-[11px] font-medium text-[var(--text-primary)] leading-tight">
+                        <span className="block text-[12px] font-medium text-[var(--text-primary)] leading-tight">
                           Dosyaları da sil
                         </span>
-                        <span className="block text-[10px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
+                        <span className="block text-[12px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
                           {sub}
                         </span>
                       </span>
@@ -823,9 +358,10 @@ export default function ChatSidebar({ ctx }) {
                       e.stopPropagation();
                       closeDelPop();
                     }}
-                    className="h-7 rounded-xl text-[11.5px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                    ref={cancelRef}
+                    className="h-7 rounded-xl text-[12px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
                   >
-                    İptal
+                    Vazgeç
                   </button>
                   <button
                     type="button"
@@ -837,7 +373,7 @@ export default function ChatSidebar({ ctx }) {
                       closeDelPop();
                       deleteSession(targetId, withFiles);
                     }}
-                    className="h-7 rounded-xl text-[11.5px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
+                    className="h-7 rounded-xl text-[12px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
                   >
                     {delPop.deleteFiles ? "Hepsini Sil" : "Sil"}
                   </button>

@@ -284,7 +284,17 @@
   color: var(--text-primary);
 }
 
+.overview-col {
+  display: flex;
+  width: 300px;
+  min-height: 0;
+  flex-shrink: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 12px 12px 0;
+}
 .overview {
+  min-height: 120px;
   display: flex;
   width: 288px;
   max-height: calc(100vh - 140px);

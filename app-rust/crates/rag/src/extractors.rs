@@ -262,15 +262,24 @@ fn word_text(xml: &[u8]) -> Result<String, String> {
 
 /// PDF metni. Parola isteyen, metin katmanı olmayan (taranmış) ve okunamayan dosya açık bir hatadır.
 pub fn extract_pdf_text_basic(path: &Path) -> Result<String, String> {
+    read_pdf(path, false)
+}
+
+/// Aynı metin, her sayfanın başında `--- Sayfa 3 / 12 ---` satırıyla.
+pub fn extract_pdf_pages(path: &Path) -> Result<String, String> {
+    read_pdf(path, true)
+}
+
+fn read_pdf(path: &Path, numbered: bool) -> Result<String, String> {
     let bytes = read_document(path, "PDF")?;
     // Başlık dosyanın ilk 1 KB'ı içinde herhangi bir yerde olabilir.
     if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
         return Err(format!("Geçerli PDF başlığı yok: {}", path.display()));
     }
-    guarded(path, "PDF", move || pdf_text(bytes))
+    guarded(path, "PDF", move || pdf_text(bytes, numbered))
 }
 
-fn pdf_text(bytes: Vec<u8>) -> Result<String, String> {
+fn pdf_text(bytes: Vec<u8>, numbered: bool) -> Result<String, String> {
     let started = Instant::now();
     let document = pdf_oxide::PdfDocument::from_bytes(bytes).map_err(|e| e.to_string())?;
     if document.is_encrypted() && !document.authenticate(b"").unwrap_or(false) {
@@ -278,7 +287,7 @@ fn pdf_text(bytes: Vec<u8>) -> Result<String, String> {
     }
     let pages = document.page_count().map_err(|e| e.to_string())?;
     let mut out = String::new();
-    let (mut read, mut failed) = (0, 0);
+    let (mut read, mut failed, mut letters) = (0, 0, 0);
     for page in 0..pages {
         if started.elapsed() > PATIENCE || out.len() > MAX_TEXT_BYTES {
             break;
@@ -287,13 +296,16 @@ fn pdf_text(bytes: Vec<u8>) -> Result<String, String> {
         match document.extract_text(page) {
             Ok(text) if !text.trim().is_empty() => {
                 out.push_str(if out.is_empty() { "" } else { "\n\n" });
+                if numbered {
+                    out.push_str(&format!("--- Sayfa {} / {pages} ---\n", page + 1));
+                }
+                letters += text.chars().filter(|c| c.is_alphanumeric()).count();
                 out.push_str(text.trim());
             }
             Ok(_) => {}
             Err(_) => failed += 1,
         }
     }
-    let letters = out.chars().filter(|c| c.is_alphanumeric()).count();
     if letters < 16 {
         let why = if failed > 0 { format!("{failed} sayfa çözülemedi") } else { "metin katmanı yok, taranmış olabilir; sayfaları resim olarak ekleyin".into() };
         return Err(why);

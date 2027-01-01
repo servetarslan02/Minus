@@ -1,7 +1,8 @@
-//! Beş alanlı cron ifadesi (`dakika saat gün ay haftanın_günü`), yerel saate göre.
+//! Çalışma zamanı, yerel saate göre: beş alanlı cron ifadesi (`dakika saat gün ay haftanın_günü`) ya da bir kezlik
+//! tarih (`@2027-01-05T09:30`).
 //! Ayrıştırma ve yaz saati geçişleri `croner` paketindedir.
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use croner::{
     parser::{CronParser, FixedTimeRule, Seconds, Year},
     Cron,
@@ -9,12 +10,21 @@ use croner::{
 
 pub(crate) const MINUTE_MS: i64 = 60_000;
 
+const ONCE_FORMAT: &str = "@%Y-%m-%dT%H:%M";
+
 #[derive(Clone, Debug)]
-pub struct Schedule(Cron);
+pub enum Schedule {
+    Every(Box<Cron>),
+    /// Bir kez, bu dakikada.
+    Once(i64),
+}
 
 impl Schedule {
     /// Hiç gelmeyecek tarihler (31 Şubat) de geçersizdir.
     pub fn parse(expr: &str) -> Option<Self> {
+        if let Ok(at) = NaiveDateTime::parse_from_str(expr.trim(), ONCE_FORMAT) {
+            return Local.from_local_datetime(&at).earliest().map(|t| Self::Once(t.timestamp_millis()));
+        }
         let fields: Vec<&str> = expr.split_whitespace().collect();
         // `@daily` gibi kısaltmalar ve altıncı alan bugüne dek kabul edilmedi, arayüz de beş alan ister.
         if fields.len() != 5 {
@@ -29,18 +39,26 @@ impl Schedule {
             .build()
             .parse(&expr)
             .ok()?;
-        let schedule = Self(cron);
+        let schedule = Self::Every(Box::new(cron));
         schedule.next_in(&Local::now(), true).map(|_| schedule)
     }
 
     fn next_in<Tz: TimeZone>(&self, from: &DateTime<Tz>, inclusive: bool) -> Option<DateTime<Tz>> {
-        self.0.find_next_occurrence(from, inclusive).ok()
+        match self {
+            Self::Every(cron) => cron.find_next_occurrence(from, inclusive).ok(),
+            Self::Once(at) => from.timezone().timestamp_millis_opt(*at).single().filter(|t| if inclusive { t >= from } else { t > from }),
+        }
     }
 
     /// `from_ms`'in içinde bulunduğu dakikadan başlayarak ilk çalışma zamanı.
     pub fn next_at_or_after(&self, from_ms: i64) -> Option<i64> {
         let minute = Local.timestamp_millis_opt(from_ms.div_euclid(MINUTE_MS) * MINUTE_MS).single()?;
         self.next_in(&minute, true).map(|t| t.timestamp_millis())
+    }
+
+    /// Verilen anın dakikasında bir kez çalışacak ifade.
+    pub fn once_at(at_ms: i64) -> Option<String> {
+        Local.timestamp_millis_opt(at_ms).single().map(|t| t.format(ONCE_FORMAT).to_string())
     }
 
     /// İçinde bulunulan dakika bittikten sonraki ilk çalışma zamanı.
@@ -95,6 +113,16 @@ mod tests {
         ] {
             assert!(!is_valid_cron(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_one_time_schedule_comes_only_once() {
+        let at = Local.with_ymd_and_hms(2026, 5, 12, 9, 30, 0).unwrap().timestamp_millis();
+        let expr = Schedule::once_at(at + 42_000).unwrap();
+        assert_eq!(expr, "@2026-05-12T09:30");
+        let once = Schedule::parse(&expr).unwrap();
+        assert!(once.next_at_or_after(at - 86_400_000) == Some(at) && once.next_at_or_after(at + 30_000) == Some(at));
+        assert!(once.next_after(at).is_none() && Schedule::parse("@2026-02-31T09:30").is_none() && Schedule::parse("@2026-05-12").is_none());
     }
 
     #[test]

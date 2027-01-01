@@ -33,7 +33,14 @@ pub async fn api_tool_tasks_cancel(AxumPath(id): AxumPath<String>) -> Json<Value
 
 pub fn global_file_history() -> &'static Arc<FileHistory> {
     static FH: OnceLock<Arc<FileHistory>> = OnceLock::new();
-    FH.get_or_init(|| Arc::new(FileHistory::default()))
+    FH.get_or_init(|| {
+        // Testler kullanıcının gerçek geçmişine yazmaz.
+        if cfg!(test) {
+            return Arc::new(FileHistory::default());
+        }
+        let data = minus_core::AppPaths::from_env().data_dir;
+        Arc::new(FileHistory::open(&data.join("veri").join("dosya-gecmisi.db")))
+    })
 }
 
 pub async fn api_file_history_list() -> Json<Value> {
@@ -337,62 +344,34 @@ pub async fn api_scheduled_tasks_runs(State(state): State<Arc<AppState>>, AxumPa
     })
 }
 
-pub async fn api_scheduled_tasks_create(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let name = body
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Görev");
-    let schedule = body
-        .get("schedule")
-        .or_else(|| body.get("cron"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("0 * * * *");
+pub async fn api_scheduled_tasks_create(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
+    Json(match create_scheduled_task(&state.paths.data_dir, &body) {
+        Ok(id) => json!({ "ok": true, "id": id }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+}
+
+/// Görevi kaydeder; ekran ve modelin `schedule_task` aracı aynı yoldan geçer.
+pub(crate) fn create_scheduled_task(data_dir: &std::path::Path, body: &Value) -> Result<i64, String> {
+    let text = |key: &str| body.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let name = text("name").unwrap_or("Görev");
+    let schedule = text("schedule").or_else(|| text("cron")).unwrap_or("0 * * * *");
     if !minus_scheduler::is_valid_cron(schedule) {
-        return Json(json!({
-            "ok": false,
-            "error": "Geçersiz cron ifadesi (5 alan gerekli: dk sa gün ay haftanın_günü)."
-        }));
+        return Err("Geçersiz zaman: beş alanlı cron (dk sa gün ay haftanın_günü) ya da bir kezlik @2027-01-05T09:30 gerekli.".into());
     }
-    let action_kind = body
-        .get("action_kind")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("prompt");
-    let payload = if let Some(p) = body.get("payload").filter(|v| v.is_object()) {
-        p.clone()
-    } else {
-        let mut obj = serde_json::Map::new();
-        if let Some(pr) = body.get("prompt").and_then(|v| v.as_str()) {
-            obj.insert("prompt".into(), json!(pr.trim()));
-        }
-        if let Some(rt) = body.get("root").and_then(|v| v.as_str()) {
-            obj.insert("root".into(), json!(rt.trim()));
-        }
-        Value::Object(obj)
-    };
+    let action_kind = text("action_kind").unwrap_or("prompt");
+    let payload = body.get("payload").filter(|v| v.is_object()).cloned().unwrap_or_else(|| {
+        let given = ["prompt", "root"].into_iter().filter_map(|k| Some((k.to_string(), json!(body.get(k)?.as_str()?.trim()))));
+        Value::Object(given.collect())
+    });
     // Çalışamayacak görev zamanı gelince değil, kaydedilirken geri çevrilir.
     let has_prompt = payload.get("prompt").and_then(|v| v.as_str()).is_some_and(|p| !p.trim().is_empty());
-    let problem = match action_kind {
-        "prompt" if !has_prompt => Some("Komut görevi için yapılacak işi yazın.".to_string()),
-        "prompt" | "rag_sync" | "health" => None,
-        other => Some(format!("Bilinmeyen görev türü: {other}")),
-    };
-    if let Some(error) = problem {
-        return Json(json!({ "ok": false, "error": error }));
+    match action_kind {
+        "prompt" if !has_prompt => return Err("Komut görevi için yapılacak işi yazın.".into()),
+        "prompt" | "rag_sync" | "health" => {}
+        other => return Err(format!("Bilinmeyen görev türü: {other}")),
     }
-    let store = ScheduledTaskStore::new(&state.paths.data_dir);
-    match store.create(name, schedule, action_kind, &payload) {
-        Ok(id) => Json(json!({ "ok": true, "id": id })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
+    ScheduledTaskStore::new(data_dir).create(name, schedule, action_kind, &payload)
 }
 
 pub async fn api_scheduled_tasks_delete(

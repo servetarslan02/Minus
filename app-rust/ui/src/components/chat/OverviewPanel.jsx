@@ -3,7 +3,7 @@ import { AlertCircle, Check, CheckCircle2, ChevronRight, Circle, Loader2, Lock, 
 import { api } from "../../api.js";
 import { formatDuration, summarizeToolGroup } from "../../utils/chatHelpers.js";
 import { newestFirst, shortDir } from "../../utils/fileChanges.js";
-import { backgroundTasks, currentWork, describeTool } from "../../utils/toolActivity.js";
+import { backgroundTasks, currentWork, describeTool, readableOutput, toolCall } from "../../utils/toolActivity.js";
 import FileChangeMark from "../FileChangeMark.jsx";
 import { PanelButton, PanelMenu } from "../SidePanel.jsx";
 import { Button } from "../ui.jsx";
@@ -148,8 +148,8 @@ export default function OverviewPanel({
                   <button type="button" title={f.from ? `${f.from} → ${f.path}` : f.path} onClick={() => onOpenReview?.(f.path)} className="overview-row w-full text-left">
                     <FileChangeMark file={f} />
                     <span className={`truncate max-w-[75%] shrink-0 text-[var(--text-primary)] ${f.kind === "deleted" ? "line-through opacity-60" : ""}`}>{f.name}</span>
-                    <span className="truncate flex-1 text-[11.5px] text-[var(--text-muted)]">{shortDir(f.path).split("/").pop()}</span>
-                    <Counts added={f.added} removed={f.removed} className="text-[11.5px]" />
+                    <span className="truncate flex-1 text-[12px] text-[var(--text-muted)]">{shortDir(f.path).split("/").pop()}</span>
+                    <Counts added={f.added} removed={f.removed} className="text-[12px]" />
                   </button>
                 </li>
               ))}
@@ -174,7 +174,7 @@ export default function OverviewPanel({
                 <li key={job.id} data-testid={`overview-bg-item-${job.id}`} title={job.command} className="overview-row">
                   <span className="overview-bar" data-state={job.running ? "live" : job.failed ? "failed" : "done"} aria-hidden="true" />
                   <span className="flex-1 min-w-0 truncate">{job.label}</span>
-                  <span className="text-[11.5px] tabular text-[var(--text-muted)] shrink-0">
+                  <span className="text-[12px] tabular text-[var(--text-muted)] shrink-0">
                     {job.running ? <LiveElapsed startTs={job.startedAt} /> : job.failed ? <span className="text-[var(--danger-text)]">{job.exitCode != null ? `hata, çıkış ${job.exitCode}` : "hata"}</span> : job.stopped ? "durduruldu" : "bitti"}
                   </span>
                   {job.running && job.cancellable && <PanelButton icon={Square} label="İşi durdur" danger data-testid={`overview-bg-stop-${job.id}`} className="!w-6 !h-6" iconClassName="!w-3 !h-3 fill-current" onClick={() => stopJob(job)} />}
@@ -192,10 +192,10 @@ export default function OverviewPanel({
                 {lastTurn.failed.slice(-4).map((b, i) => {
                   const info = describeTool(b);
                   return (
-                    <li key={b.id || i} className="overview-row" title={String(b.stderr || b.result || "").slice(0, 600)}>
+                    <li key={b.id || i} className="overview-row" title={readableOutput(b.stderr || b.result, toolCall(b).args.path).slice(0, 600)}>
                       <span className="overview-bar" data-state="failed" aria-hidden="true" />
                       <span className="truncate flex-1">{info.target || info.verb}</span>
-                      <span className="text-[11.5px] text-[var(--danger-text)] shrink-0">hata</span>
+                      <span className="text-[12px] text-[var(--danger-text)] shrink-0">hata</span>
                     </li>
                   );
                 })}

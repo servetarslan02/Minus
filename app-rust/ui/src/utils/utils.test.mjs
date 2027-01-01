@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readSseStream } from "./sseReader.js";
 import { createApplyEventBatch } from "./sseEventBatch.js";
-import { appendBlock, backgroundJobText, liveJobOf, summarizeToolArgs, upsertToolBlock, parsePartialJsonFields } from "./chatHelpers.js";
+import { appendBlock, backgroundJobText, liveJobOf, upsertToolBlock, parsePartialJsonFields } from "./chatHelpers.js";
 
 function makeChunkReader(chunks, throwOnEnd = null) {
   const enc = new TextEncoder();
@@ -93,16 +93,6 @@ test("createApplyEventBatch runs side-effects once even under React StrictMode d
   assert.equal(messages[0].blocks.length, 2);
   assert.equal(messages[0].blocks[0].text, "selam");
   assert.equal(messages[0].blocks[1].text, "düşünce");
-});
-
-test("summarizeToolArgs handles null, primitive JSON, and object args safely", () => {
-  assert.equal(summarizeToolArgs("null"), "null");
-  assert.equal(summarizeToolArgs("42"), "42");
-  assert.equal(summarizeToolArgs('{"command":"git status"}'), "git status");
-  assert.equal(summarizeToolArgs({ path: "/tmp/test.txt" }), "test.txt");
-  // Yarım streaming JSON'da dosya adı ve komut anında çıkarılır
-  assert.equal(summarizeToolArgs('{"path":"C:\\\\work\\\\demo.py","content":"print(1)\\nprint('), "demo.py");
-  assert.equal(summarizeToolArgs('{"command":"npm run build\\necho'), "npm run build echo");
 });
 
 test("parsePartialJsonFields extracts incomplete streaming dosya_yaz / dosya_duzenle / powershell fields", () => {

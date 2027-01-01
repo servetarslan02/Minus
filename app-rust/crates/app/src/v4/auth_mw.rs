@@ -128,6 +128,11 @@ fn is_same_origin(origin: &str, host: &str) -> bool {
     origin.split_once("://").is_some_and(|(scheme, authority)| matches!(scheme, "http" | "https") && authority.eq_ignore_ascii_case(host))
 }
 
+/// Bilgisayarın her yerindeki dosyayı okuyan uçlar. Başka bir sitenin `<img>` etiketi `Origin` göndermez; okuma da olsa geri çevrilir.
+fn reads_files(path: &str) -> bool {
+    matches!(path, "/api/file" | "/api/local-image" | "/api/local-media")
+}
+
 pub(crate) fn is_tool_execution_path(path: &str) -> bool {
     matches!(
         path,
@@ -145,12 +150,14 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/local-media"
             | "/api/local-image"
             | "/api/reveal-file"
+            | "/api/open-file"
             | "/api/health-report"
             | "/api/dialog/pick"
             | "/api/audio/control"
             | "/api/models/server"
             | "/api/models/ini"
             | "/api/models/configure"
+            | "/api/models/compaction"
             | "/api/strata/server"
             | "/api/scheduled-tasks"
             | "/api/upload-drop"
@@ -280,8 +287,8 @@ fn judge(method: &Method, path: &str, headers: &HeaderMap, peer: Option<IpAddr>,
         if !allowed {
             return deny(StatusCode::FORBIDDEN, "Origin izin listesi dışında.");
         }
-    } else if changes && text(headers, "sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
-        return deny(StatusCode::FORBIDDEN, "Cross-site mutating istek engellendi (Sec-Fetch-Site).");
+    } else if (changes || reads_files(path)) && text(headers, "sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+        return deny(StatusCode::FORBIDDEN, "Başka bir siteden gelen istek engellendi (Sec-Fetch-Site).");
     }
     if caller == Caller::Local {
         return Ok(Pass { caller, cookie: None });
@@ -614,6 +621,10 @@ mod tests {
             assert_eq!(ask(&config, HERE, "POST /api/shell", &[local, ("origin", origin)]), 403, "{origin}");
         }
         assert_eq!(ask(&config, HERE, "POST /api/shell", &[local, ("sec-fetch-site", "cross-site")]), 403);
+        for read in ["GET /api/file", "GET /api/local-image", "GET /api/local-media"] {
+            assert_eq!(ask(&config, HERE, read, &[local, ("sec-fetch-site", "cross-site")]), 403, "{read}");
+            assert_eq!(ask(&config, HERE, read, &[local, ("sec-fetch-site", "same-origin")]), 200, "{read}");
+        }
         let remote = [("host", "192.168.1.10:8765"), ("x-api-key", key.as_str())];
         assert_eq!(ask(&config, PHONE, "POST /api/shell", &[remote[0], remote[1], ("origin", "http://192.168.1.10:8765")]), 200);
         assert_eq!(ask(&config, PHONE, "POST /api/shell", &[remote[0], remote[1], ("origin", "http://192.168.1.77:8765")]), 403);

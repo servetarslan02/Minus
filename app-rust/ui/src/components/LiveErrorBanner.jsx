@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { AlertOctagon, Send, X } from "lucide-react";
-import { EASE_OUT_EXPO } from "./MotionPrimitives.jsx";
+import { AlertOctagon, X } from "lucide-react";
+import { PanelButton } from "./SidePanel.jsx";
+import { Button } from "./ui.jsx";
+
+// Kaynak adları tarayıcıdan gelir; ekranda ne olduğu yazar.
+const SOURCES = { ErrorBoundary: "Ekran", "window.error": "Arayüz", unhandledrejection: "Arayüz", browser: "Tarayıcı" };
 
 export default function LiveErrorBanner({ onSendErrorToAgent }) {
   const [liveErr, setLiveErr] = useState(null);
@@ -15,8 +18,8 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
       if (dismissedIdsRef.current.has(key)) return;
       setLiveErr({
         id: key,
-        source: d.source || "Tarayıcı / Konsol",
-        title: d.title || "Canlı Hata Yakalandı",
+        source: d.source || "Tarayıcı",
+        title: d.title || "Sayfada hata oluştu",
         message: String(d.message),
       });
     };
@@ -45,51 +48,13 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
     dismiss();
   };
 
+  if (!liveErr) return null;
   return (
-    <AnimatePresence>
-      {liveErr && (
-        <motion.div
-          key={liveErr.id}
-          initial={{ height: 0, opacity: 0, y: -6 }}
-          animate={{ height: "auto", opacity: 1, y: 0 }}
-          exit={{ height: 0, opacity: 0, y: -6 }}
-          transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
-          className="overflow-hidden px-4 pt-2.5 shrink-0 z-20"
-          data-testid="live-error-banner"
-        >
-      <div className="max-w-[760px] mx-auto px-3.5 py-2 rounded-2xl border border-[var(--danger-border)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl text-[var(--text-primary)] flex items-center justify-between gap-3 shadow-md">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-7 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] flex items-center justify-center text-[var(--danger-text)] shrink-0">
-            <AlertOctagon className="w-3.5 h-3.5" />
-          </div>
-          <div className="min-w-0 text-[11.5px] leading-snug">
-            <span className="font-semibold text-[var(--danger-text)]">{liveErr.source}</span>
-            <span className="mx-1.5 text-[var(--text-muted)]">·</span>
-            <span className="text-[var(--text-secondary)] truncate font-mono">{liveErr.title}</span>
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={sendToAgent}
-            data-testid="send-error-to-agent-btn"
-            className="h-8 px-3 rounded-xl bg-[var(--danger-soft)] hover:brightness-110 border border-[var(--danger-border)] text-[11px] font-semibold text-[var(--danger-text)] inline-flex items-center gap-1.5 cursor-pointer transition"
-          >
-            <Send className="w-3 h-3" />
-            <span>Ajana Gönder</span>
-          </button>
-          <button
-            type="button"
-            onClick={dismiss}
-            className="w-8 h-8 rounded-xl hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
-            title="Kapat"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div role="alert" data-testid="live-error-banner" className="top-alert" data-tone="danger">
+      <AlertOctagon className="w-4 h-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate" title={liveErr.message}><strong>{SOURCES[liveErr.source] || liveErr.source}:</strong> {liveErr.title === "Sayfada hata oluştu" ? liveErr.message : liveErr.title}</span>
+      <Button size="xs" variant="danger" data-testid="send-error-to-agent-btn" onClick={sendToAgent}>Minus'a düzelttir</Button>
+      <PanelButton icon={X} label="Kapat" iconClassName="!w-3.5 !h-3.5" onClick={dismiss} />
+    </div>
   );
 }

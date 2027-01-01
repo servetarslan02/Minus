@@ -8,8 +8,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+
+use crate::project_check::{Outcome, Ran, SYNTAX_LIMIT, run};
 
 const MAX_VERIFY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -26,6 +27,9 @@ pub struct VerificationReport {
     pub passed: bool,
     pub checked: usize,
     pub failed: usize,
+    /// Denetlenemeyen dosyalar; `checked` sayısına girmez.
+    #[serde(default)]
+    pub unchecked: usize,
     pub items: Vec<VerificationItem>,
 }
 
@@ -35,6 +39,7 @@ impl VerificationReport {
             passed: true,
             checked: 0,
             failed: 0,
+            unchecked: 0,
             items: Vec::new(),
         }
     }
@@ -161,113 +166,37 @@ fn check_basic_yaml(content: &str) -> Option<String> {
     None
 }
 
-fn check_basic_toml(content: &str) -> Option<String> {
-    for (idx, raw_line) in content.lines().enumerate() {
-        let t = raw_line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        // `["a",` başlık değil, satırlara bölünmüş dizinin parçasıdır.
-        if t.len() > 1 && t.starts_with('[') && !t.contains([']', ',']) {
-            return Some(format!(
-                "Satır {}: kapatılmamış TOML bölüm başlığı ('[').",
-                idx + 1
-            ));
-        }
+/// JavaScript ve Python sözdizimi; ikisi de dosyayı çalıştırmadan yalnızca derler.
+fn check_script_syntax(path: &Path, ext: &str, cancelled: &dyn Fn() -> bool) -> Outcome {
+    let tool = if ext == "py" { "python" } else { "node" };
+    let mut cmd = Command::new(tool);
+    if ext == "py" {
+        cmd.args(["-c", "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')"]);
+    } else {
+        cmd.arg("--check");
     }
-    None
-}
-
-fn check_node_js_syntax(path: &Path) -> Option<String> {
-    let mut cmd = Command::new("node");
-    cmd.arg("--check")
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let Ok(mut child) = cmd.spawn() else {
-        return None;
+    cmd.arg(path);
+    let done = match run(cmd, None, SYNTAX_LIMIT, cancelled) {
+        Ran::Done(done) => done,
+        Ran::Missing => return Outcome::Unchecked(format!("{tool} bulunamadı")),
+        Ran::Stopped(reason) => return Outcome::Unchecked(format!("{tool}: {reason}")),
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                if st.success() {
-                    return None;
-                }
-                let mut err_buf = Vec::new();
-                if let Some(mut se) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_end(&mut se, &mut err_buf);
-                }
-                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
-                let first = msg
-                    .lines()
-                    .find(|l| l.contains("SyntaxError") || l.contains("Error"))
-                    .or_else(|| msg.lines().last())
-                    .unwrap_or("JavaScript sözdizimi hatası")
-                    .trim();
-                return Some(first.chars().take(240).collect());
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    minus_core::kill_process_tree(&mut child);
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Err(_) => return None,
-        }
+    if done.ok {
+        return Outcome::Clean(tool);
+    }
+    // Hata adı taşımayan çıktı dosyanın değil aracın sorunudur (Windows'taki sahte `python` gibi).
+    match done.err.lines().rev().find(|l| l.contains("Error: ")) {
+        Some(line) => Outcome::Broken(tool, line.trim().chars().take(240).collect()),
+        None => Outcome::Unchecked(format!("{tool} çalışmadı")),
     }
 }
 
-fn check_python_syntax(path: &Path) -> Option<String> {
-    let mut cmd = Command::new("python");
-    // `py_compile` kullanıcının klasörüne `__pycache__` bırakırdı.
-    cmd.args(["-c", "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let Ok(mut child) = cmd.spawn() else {
-        // Sistemde `python` yoksa sahte hata üretme
-        return None;
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                if st.success() {
-                    return None;
-                }
-                let mut err_buf = Vec::new();
-                if let Some(mut se) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_end(&mut se, &mut err_buf);
-                }
-                let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
-                // Python kurulu değilse Windows'un yönlendiricisi de hata koduyla döner; o bir sözdizimi hatası değildir.
-                return msg.lines().last().filter(|l| l.contains("Error: ")).map(|l| l.trim().chars().take(240).collect());
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    minus_core::kill_process_tree(&mut child);
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Err(_) => return None,
-        }
-    }
-}
+/// Burada denetleyicisi olmayan kod dilleri; var diye "doğrulandı" denmez.
+const UNCHECKED_CODE: [&str; 20] = [
+    "jsx", "vue", "svelte", "go", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "php", "rb", "lua", "dart", "ps1", "sh", "sql",
+];
 
-fn verify_single_file(path: &Path) -> VerificationItem {
+fn verify_single_file(path: &Path, cancelled: &dyn Fn() -> bool) -> VerificationItem {
     let display = path.to_string_lossy().to_string();
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -313,21 +242,11 @@ fn verify_single_file(path: &Path) -> VerificationItem {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if ext == "py" {
-        if let Some(err) = check_python_syntax(path) {
-            return VerificationItem {
-                path: display,
-                ok: false,
-                check: "py_compile".to_string(),
-                message: err,
-            };
-        }
-        return VerificationItem {
-            path: display,
-            ok: true,
-            check: "py_compile".to_string(),
-            message: "Python sözdizimi doğrulandı.".to_string(),
-        };
+    if matches!(ext.as_str(), "py" | "js" | "mjs" | "cjs") {
+        return item_from(display, check_script_syntax(path, &ext, cancelled));
+    }
+    if UNCHECKED_CODE.contains(&ext.as_str()) && !(ext == "cs" && crate::hooks::is_unity_csharp(&display)) {
+        return item_from(display, Outcome::Unchecked(format!(".{ext} için denetleyici yok")));
     }
 
     let Ok(raw_text) = fs::read_to_string(path) else {
@@ -364,21 +283,11 @@ fn verify_single_file(path: &Path) -> VerificationItem {
             }
         }
         "toml" => {
-            if let Some(err) = check_basic_toml(clean) {
+            if let Some(err) = clean.parse::<toml::Table>().err().map(|e| e.to_string()) {
                 return VerificationItem {
                     path: display,
                     ok: false,
                     check: "toml_syntax".to_string(),
-                    message: err,
-                };
-            }
-        }
-        "js" | "mjs" | "cjs" => {
-            if let Some(err) = check_node_js_syntax(path) {
-                return VerificationItem {
-                    path: display,
-                    ok: false,
-                    check: "node_check".to_string(),
                     message: err,
                 };
             }
@@ -404,23 +313,46 @@ fn verify_single_file(path: &Path) -> VerificationItem {
     }
 }
 
+fn item_from(path: String, outcome: Outcome) -> VerificationItem {
+    let (ok, check, message) = match outcome {
+        Outcome::Clean(tool) => (true, tool.to_string(), "Doğrulandı.".to_string()),
+        Outcome::Broken(tool, errors) => (false, tool.to_string(), errors),
+        Outcome::Unchecked(reason) => (true, UNCHECKED.to_string(), format!("Denetlenmedi: {reason}.")),
+    };
+    VerificationItem { path, ok, check, message }
+}
+
+const UNCHECKED: &str = "unchecked";
+
 /// Tur boyunca dokunulan dosya yollarını tekilleştirip deterministik doğrulamadan geçirir.
-pub fn verify_turn_artifacts(paths: &[PathBuf]) -> VerificationReport {
+pub fn verify_turn_artifacts(paths: &[PathBuf], cancelled: &dyn Fn() -> bool) -> VerificationReport {
     let mut seen: HashSet<String> = HashSet::new();
-    let mut items: Vec<VerificationItem> = Vec::new();
-    for p in paths {
-        let key = p.to_string_lossy().to_ascii_lowercase();
-        if key.trim().is_empty() || !seen.insert(key) {
-            continue;
-        }
-        items.push(verify_single_file(p));
-    }
-    let checked = items.len();
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            !key.trim().is_empty() && seen.insert(key)
+        })
+        .cloned()
+        .collect();
+    let compiled = crate::project_check::check(&paths, cancelled);
+    let items: Vec<VerificationItem> = paths
+        .iter()
+        .map(|p| {
+            let mut item = verify_single_file(p, cancelled);
+            if item.ok && let Some(outcome) = compiled.get(p) {
+                item = item_from(item.path, outcome.clone());
+            }
+            item
+        })
+        .collect();
+    let unchecked = items.iter().filter(|i| i.check == UNCHECKED).count();
     let failed = items.iter().filter(|i| !i.ok).count();
     VerificationReport {
         passed: failed == 0,
-        checked,
+        checked: items.len() - unchecked,
         failed,
+        unchecked,
         items,
     }
 }
@@ -506,7 +438,7 @@ mod tests {
             ok_json.clone(),
             ok_js.clone(),
             ok_json.clone(), // duplicate should be deduplicated
-        ]);
+        ], &|| false);
         assert!(!rep.passed);
         assert_eq!(rep.checked, 6);
         assert_eq!(rep.failed, 4);
@@ -515,7 +447,7 @@ mod tests {
         assert!(fb.contains("bad.json"));
         assert!(fb.contains("bad.js"));
 
-        let ok_rep = verify_turn_artifacts(&[ok_json, ok_js]);
+        let ok_rep = verify_turn_artifacts(&[ok_json, ok_js], &|| false);
         assert!(ok_rep.passed);
         assert_eq!(ok_rep.checked, 2);
         assert_eq!(ok_rep.failed, 0);
@@ -552,13 +484,32 @@ mod tests {
         ] {
             let file = dir.join(name);
             fs::write(&file, text).unwrap();
-            let item = verify_single_file(&file);
+            let item = verify_single_file(&file, &|| false);
             assert!(item.ok, "{name}: {}", item.message);
         }
         for (name, text) in [("b.css", "a { color: red"), ("b.toml", "[bolum\nx = 1"), ("b.json", "{,}"), ("b.py", "")] {
             fs::write(dir.join(name), text).unwrap();
-            assert!(!verify_single_file(&dir.join(name)).ok, "{name}");
+            assert!(!verify_single_file(&dir.join(name), &|| false).ok, "{name}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_nobody_compiled_is_not_called_verified() {
+        let dir = std::env::temp_dir().join(format!("minus_verifier_denetsiz_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = [("a.rs", "pub fn a() -> u8 { \"x\" }\n"), ("b.ts", "const a: number = \"x\";\n"), ("c.go", "package x\n"), ("not.md", "# Not\n")]
+            .map(|(name, text)| {
+                fs::write(dir.join(name), text).unwrap();
+                dir.join(name)
+            });
+        let report = verify_turn_artifacts(&files, &|| false);
+        assert!(report.passed && report.failed == 0);
+        assert_eq!((report.checked, report.unchecked), (1, 3), "{:?}", report.items);
+        assert!(report.items[0].message.starts_with("Denetlenmedi"));
+        fs::write(dir.join("iki.toml"), "a = 1\na = 2\n").unwrap();
+        assert!(!verify_turn_artifacts(&[dir.join("iki.toml")], &|| false).passed);
         let _ = fs::remove_dir_all(&dir);
     }
 }

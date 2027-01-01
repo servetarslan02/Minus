@@ -17,6 +17,7 @@ const TOOLS = {
   list_background_jobs: ["job", "Arka plan işlerine bakılıyor", "Arka plan işlerine bakıldı", "kez işlere bakıldı"],
   stop_background_job: ["job", "İş durduruluyor", "İş durduruldu", "iş durduruldu"],
   spawn_subagent: ["agent", "Yardımcı çalışıyor", "Yardımcı bitirdi", "yardımcı çalıştı"],
+  schedule_task: ["plan", "Zamanlayıcı ayarlanıyor", "Zamanlayıcı ayarlandı", "zamanlama"],
   web_search: ["web", "Web'de aranıyor", "Web'de arandı", "web araması"],
   web_fetch_content: ["web", "Sayfa okunuyor", "Sayfa okundu", "sayfa okundu"],
   browser_control: ["web", "Tarayıcıda", "Tarayıcıda", "tarayıcı adımı"],
@@ -169,6 +170,21 @@ export function terminalLines(text) {
   return lines.length === 1 && /^(\(exit code: -?\d+\))?$/.test(lines[0]) ? [] : lines;
 }
 
+const SESSION_DIR = /[A-Za-z]:[\\/](?:[^\\/\n:*?"<>|]+[\\/])*calismalar[\\/]sohbetler[\\/][^\\/\n:*?"<>|]+[\\/]/g;
+
+/**
+ * Hata ve komut çıktısının ekrandaki hâli: çalışma klasöründeki dosya kısa yoluyla yazılır, modele verilen
+ * kurtarma ipucu gösterilmez. Kopyalanan metin ve modelin gördüğü sonuç değişmez.
+ */
+export function readableOutput(text, path = "") {
+  let out = String(text || "").replace(/\n*\[KURTARMA İPUCU: [^\n]*\]\s*$/, "").replace(SESSION_DIR, "");
+  const rel = String(path).replace(/^\.[\\/]/, "");
+  if (rel && !/^([A-Za-z]:|[\\/])/.test(rel)) {
+    const tail = rel.split(/[\\/]+/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]");
+    out = out.replace(new RegExp(`[A-Za-z]:[\\\\/](?:[^\\\\/\\n:*?"<>|]+[\\\\/])*${tail}(?![\\w.-])`, "gi"), () => rel);
+  }
+  return out;
+}
 
 /** Yanıt sürerken Minus'un şu an yaptığı iş; genel bakışın en üstünde durur. */
 export function currentWork(messages, streaming) {

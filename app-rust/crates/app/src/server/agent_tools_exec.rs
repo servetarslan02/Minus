@@ -10,7 +10,19 @@ pub(super) fn execute_agent_tool_with_ctx(
     name: &str,
     args: &Value,
 ) -> ToolExecResult {
-    execute_agent_tool_impl(Some(state_arc), Some(state_arc.as_ref()), sid, name, args)
+    let run = || execute_agent_tool_impl(Some(state_arc), Some(state_arc.as_ref()), sid, name, args);
+    match name {
+        "powershell" | "shell" => match resolve_command_cwd(state_arc, sid, args) {
+            Ok(cwd) => tools_fs::with_shell_history(state_arc, sid, &cwd, run),
+            Err(_) => run(),
+        },
+        "schedule_task" => {
+            let started = std::time::Instant::now();
+            let text = tools_schedule::schedule_task(state_arc, args);
+            ToolExecResult::from_text(text, started.elapsed().as_millis() as u64)
+        }
+        _ => run(),
+    }
 }
 
 fn execute_agent_tool_impl(
@@ -227,6 +239,26 @@ fn execute_agent_tool_impl(
     ToolExecResult::from_text(txt, started.elapsed().as_millis() as u64)
 }
 
+/// Sculta'nın yazacağı dosyalar (`out`, `path`, `paths`) yalnızca adla verildiyse sohbetin klasörüne konur; yoksa
+/// Minus'un kendi klasörüne düşer ve model onları arar. Sonuçta tam yol görünür.
+fn sculta_files_in_chat(state: &AppState, sid: Option<&str>, mut args: Value) -> Value {
+    let fix = |v: &mut Value| {
+        let Some(path) = v.as_str().map(str::trim).filter(|p| !p.is_empty()).map(|p| resolve_fs_tool_path(state, sid, p, true)) else { return };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        *v = json!(path.display().to_string());
+    };
+    for key in ["out", "path", "paths"] {
+        match args.get_mut(key) {
+            Some(Value::Array(items)) => items.iter_mut().for_each(fix),
+            Some(one) => fix(one),
+            None => {}
+        }
+    }
+    args
+}
+
 pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name: &str, args: &Value) -> String {
     if let Some(res) = try_exec_fs_tool(state, name, args) { return res; }
     if let Some(res) = try_exec_memory_tool(state, name, args) { return res; }
@@ -331,7 +363,8 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 return "Error: 'tool' name is required (eval, inspect, tx, export).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-            call_sculta_mcp_persistent(&state.paths.root, tool, &t_args)
+            let text = call_sculta_mcp_persistent(&state.paths.root, tool, &sculta_files_in_chat(state, sid, t_args));
+            if text.starts_with("Hata:") { text + &tool_catalog::mcp_usage_hint(&state.paths.arac_index_db, "sculta", tool) } else { text }
         }
         "desktop_control" => {
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -358,8 +391,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             if is_protected_windows_path(&target) {
                 return "Güvenlik engeli: Korumalı sistem veya sır dizini analiz edilemez.".to_string();
             }
-            let v = minus_tools::project_intel::analyze_project(&target);
-            truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000)
+            short_results::project(&minus_tools::project_intel::analyze_project(&target))
         }
         "ast_search" => {
             let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -381,7 +413,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             let target = target.unwrap_or_else(|| session_workspace(state, sid));
             match minus_tools::project_intel::run_ast_grep(&state.paths.root, pat, lang, &target, lim, &is_protected_windows_path) {
-                Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
+                Ok(v) => short_results::code_matches(&v),
                 Err(e) => format!("AST arama hatası: {e}"),
             }
         }
@@ -409,11 +441,20 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
             }
             tool_catalog::find_tool(&state.paths.arac_index_db, &state.paths.root, &load_mcps(state), query)
         }
+        "web_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max = minus_tools::builtin_dispatch::clamp_web_search_max_results(args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(8));
+            match web_search::search(query, max, backup_enabled(&state.paths.data_dir)) {
+                Ok(found) => web_search::render_results(query, &found),
+                Err(e) => format!("Araç hatası (web_search): {e}"),
+            }
+        }
         other => match dispatch_builtin_tool(
             &state.paths.skills_dir,
             other,
             args,
         ) {
+            Ok(v) if other == "search_skills" => short_results::skills(&v),
             Ok(v) => truncate_utf8_chars(&serde_json::to_string_pretty(&v).unwrap_or_default(), 10000),
             Err(e) => format!("Araç hatası ({other}): {e}"),
         },
@@ -614,13 +655,7 @@ pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspa
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let is_supported_media = matches!(
-        ext.as_str(),
-        "glb" | "gltf" | "fbx" | "obj" | "stl"
-            | "wav" | "mp3" | "ogg" | "m4a" | "flac"
-            | "mp4" | "webm" | "pdf" | "csv" | "json"
-            | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
-    );
+    let is_supported_media = media_api::media_type(&ext).is_some_and(|(_, kind)| kind != "text");
     if !is_supported_media {
         return Err("Hata: Geçerli bir http:// veya https:// URL ya da desteklenen bir yerel medya/3B/PDF dosyası gerekli.".to_string());
     }
@@ -649,7 +684,7 @@ pub(crate) fn validate_open_browser_target(raw_url: &str, web_port: u16, workspa
     Ok(format!("http://127.0.0.1:{web_port}/?media_viewer={encoded}"))
 }
 
-fn open_url_without_shell(target_url: &str) -> Result<(), String> {
+pub(super) fn open_url_without_shell(target_url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -844,5 +879,21 @@ mod command_wait_tests {
         let started = std::time::Instant::now();
         assert!(wait_for_command(&mut long, soon(20_000), "s:durdur").is_err());
         assert!(started.elapsed() < Duration::from_secs(5) && long.try_wait().unwrap().is_some(), "süreç hâlâ çalışıyor");
+    }
+}
+
+#[cfg(test)]
+mod sculta_tests {
+    use super::*;
+
+    #[test]
+    fn plain_model_names_land_in_the_chat_folder() {
+        let (state, _dir) = crate::server::tests::make_test_state("sculta_klasor");
+        let sid = "sculta-sohbeti";
+        let folder = session_workspace(&state, Some(sid));
+        let full = env::temp_dir().join("yol.png").display().to_string();
+        let args = sculta_files_in_chat(&state, Some(sid), json!({ "code": "x", "out": ["kutu.glb", full.clone()], "path": "a.stl", "scene": true }));
+        assert!(Path::new(args["out"][0].as_str().unwrap()).starts_with(&folder) && Path::new(args["path"].as_str().unwrap()).starts_with(&folder), "{args}");
+        assert!(args["out"][1] == full.as_str() && args["scene"] == true && args["code"] == "x");
     }
 }

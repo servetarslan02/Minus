@@ -82,7 +82,7 @@ export function useChatStream({
         setTimeout(() => loadSessions(), 450);
       } catch (e) {
         if (streamGenRef.current === myGen && streamingRef) streamingRef.current = false;
-        toast(`Oturum açılamadı: ${e.message}`, "err");
+        toast(`Sohbet açılamadı: ${e.message}`, "err");
         return;
       }
     } else if (setSessions) {
@@ -160,7 +160,7 @@ export function useChatStream({
         .then((r) => {
           if (r?.id && activeSessionRef.current === sid) setQueuedItems((prev) => [...prev, { id: r.id, content }]);
         })
-        .catch((e) => toast(`Mesaj kuyruğa geri konamadı: ${e.message}`, "err"));
+        .catch((e) => toast(`Mesaj sıraya geri konamadı: ${e.message}`, "err"));
 
     /** Sunucunun almadığı mesajı kaybetmez: kutu boşsa kutuya, değilse kuyruğa döner. */
     const giveBack = () => {
@@ -269,7 +269,7 @@ export function useChatStream({
           const nextSteer = pendingSteerRef.current;
           pendingSteerRef.current = null;
           abortRef.current = null;
-          toast("Mesaj hemen yönlendiriliyor…");
+          toast("Süren yanıt durduruldu, mesajın gönderiliyor.");
           const dispatchSteer = () => {
             if (activeSessionRef.current === sid && streamGenRef.current === myGen) {
               if (streamingRef) streamingRef.current = false;
@@ -300,7 +300,7 @@ export function useChatStream({
               }
               if (nextContent) {
                 setQueuedItems((prev) => prev.filter((it) => it.id !== qRes.item.id));
-                toast("Kuyruktaki sonraki mesaj otomatik gönderiliyor…");
+                toast("Sıradaki mesaj gönderiliyor.");
                 setTimeout(() => {
                   if (activeSessionRef.current === sid && !streamingRef?.current) {
                     sendMessageRef?.current?.(nextContent);
@@ -390,7 +390,7 @@ export function useChatStream({
     const stopPromise = sid
       ? api(`/api/sessions/${encodeURIComponent(sid)}/stop`, {
           method: "POST",
-        }).catch(() => {})
+        }).catch((e) => toast(`Model durdurulamadı, arkada yazmayı sürdürüyor olabilir: ${e.message}`, "err"))
       : Promise.resolve();
     abortRef.current?.abort();
     if (!keepStreamingVisual) {
@@ -408,9 +408,14 @@ export function useChatStream({
     if (queuedItemId !== null && queuedItemId !== undefined) {
       setQueuedItems((prev) => prev.filter((it) => it.id !== queuedItemId));
       if (sid) {
-        api(`/api/queue/${encodeURIComponent(sid)}/${encodeURIComponent(queuedItemId)}`, {
-          method: "DELETE",
-        }).catch(() => {});
+        // Sıradan çıkmadan gönderilirse aynı mesaj iki kez gider.
+        try {
+          await api(`/api/queue/${encodeURIComponent(sid)}/${encodeURIComponent(queuedItemId)}`, { method: "DELETE" });
+        } catch (e) {
+          toast(`Mesaj sıradan alınamadı, sırası gelince gidecek: ${e.message}`, "err");
+          if (activeSessionRef.current === sid) setQueuedItems((prev) => (prev.some((it) => it.id === queuedItemId) ? prev : [{ id: queuedItemId, content: clean }, ...prev]));
+          return;
+        }
       }
     } else {
       setInput("");

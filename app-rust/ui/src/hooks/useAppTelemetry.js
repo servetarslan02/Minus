@@ -15,8 +15,7 @@ export function useAppTelemetry({
   setSlots, setLiveMetrics, setSessionCtxById,
   setRunningSessionIds, setCompletedUnreadIds, toast,
   activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
-  scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
-  svcPopOpen, setSvcPopOpen, svcPopRef,
+  scrollRef, chatContentRef,
   slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
   setStudioOpen, setCmdOpen,
   newChat, openSession, messages,
@@ -602,32 +601,23 @@ export function useAppTelemetry({
         e.preventDefault();
         newChatNow();
       }
-      if (e.key === "Escape") {
-        setModelPopOpen(false);
-        setSvcPopOpen(false);
+      // Açık pencere Esc'i kendisi işler; aynı basış arkasındaki ekranı da kapatmasın.
+      if (e.key === "Escape" && !e.defaultPrevented) {
         setSlashOpen(false);
         setAtOpen(false);
         setPreviewArtifact(null);
-        setStudioOpen(false);
-        setCmdOpen(false);
         setRenamingId(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
-    setModelPopOpen, setSvcPopOpen, setSlashOpen, setAtOpen, setPreviewArtifact, setStudioOpen, setCmdOpen, setRenamingId,
+    setSlashOpen, setAtOpen, setPreviewArtifact, setStudioOpen, setCmdOpen, setRenamingId,
   ]);
 
   useEffect(() => {
-    if (!modelPopOpen && !svcPopOpen && !slashOpen) return;
+    if (!slashOpen) return;
     const onOutsideClick = (e) => {
-      if (modelPopOpen && modelPopRef.current && !modelPopRef.current.contains(e.target)) {
-        setModelPopOpen(false);
-      }
-      if (svcPopOpen && svcPopRef.current && !svcPopRef.current.contains(e.target)) {
-        setSvcPopOpen(false);
-      }
       if (
         slashOpen &&
         slashPopRef.current &&
@@ -641,8 +631,7 @@ export function useAppTelemetry({
     document.addEventListener("mousedown", onOutsideClick);
     return () => document.removeEventListener("mousedown", onOutsideClick);
   }, [
-    modelPopOpen, svcPopOpen, slashOpen, modelPopRef, svcPopRef, slashPopRef, slashBtnRef, inputRef,
-    setModelPopOpen, setSvcPopOpen, setSlashOpen,
+    slashOpen, slashPopRef, slashBtnRef, inputRef, setSlashOpen,
   ]);
 
   useEffect(() => {

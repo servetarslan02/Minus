@@ -16,6 +16,7 @@ minus-agent = { path = "../agent" }
 minus-proxy = { path = "../proxy" }
 minus-rag = { path = "../rag" }
 minus-scheduler = { path = "../scheduler" }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 minus-audio = { path = "../audio" }
 minus-browser = { path = "../browser" }
 minus-auth = { path = "../auth" }

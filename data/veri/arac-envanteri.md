@@ -1,4 +1,4 @@
-# Minus Araç Envanteri (2026-12-28)
+# Minus Araç Envanteri (2027-01-01)
 
 Canlı kaynak: `app-rust/crates/app/src/server/agent_schema.rs`, `data/mcps.json` ve `data/beceriler/`.
 Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` kayıtları kaldırılmıştır.
@@ -42,10 +42,11 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 - **Kod & Analiz:** `analyze_project`, `ast_search`, `directory_tree`
 - **Beceri & Alt Ajan:** `create_skill`, `search_skills`, `spawn_subagent`
 - **MCP Köprüsü:** `list_mcp`; çağrı `call_expert_tool(server, tool, args)`
-- **Hafıza & Graf:** `memory_update`, `memory_graph_add`, `memory_graph_query`, `memory_status`
-- **Notlar & Oturumlar:** `notes_list`, `note_read`, `note_write`, `list_sessions`, `read_session`
+- **Hafıza & Graf:** `memory_update`, `memory_delete`, `memory_graph_add`, `memory_graph_query`, `memory_status`
+- **Notlar & Oturumlar:** `notes_list`, `note_read`, `note_write`, `note_search`, `list_sessions`, `read_session`, `session_search`
+- **Zamanlama:** `schedule_task` (hatırlatma, bir kez ya da yinelenen iş; Minus'un kendi zamanlayıcısı)
 - **RAG & Tarayıcı:** `rag_ingest`, `open_browser`
-- **Harici Özel:** `call_sculta`, `unity_tools` *(genel test kapsamı dışı)*
+- **Harici Özel:** `call_sculta`; `unity_tools` aramada çıkmaz, adıyla çağrılır *(genel test kapsamı dışı)*
 
 ## C. Yapılandırılmış MCP Sunucuları (`data/mcps.json` — 13 sunucu)
 | Sunucu | Tür | Durum |
@@ -64,8 +65,8 @@ Not: Eski `docker-agent`, `windows-mcp`, `shell`, `arac_sistemi/mcp_server.py` k
 | `firecrawl` | `npx firecrawl-mcp@latest` | Devre dışı |
 | `memory-graph` | `npx @modelcontextprotocol/server-memory` | Devre dışı |
 
-## D. Beceriler (`data/beceriler/` — 30 klasör)
+## D. Beceriler (`data/beceriler/` — 31 beceri)
 - **Sistem & Güvenlik:** `sistem-durumu` (v1.1), `guvenlik-kontrolu` (v1.1), `dosya-duzenleme`, `windows-bakim`, `uygulama-yonetimi`, `ekran-otomasyonu` (v2.0), `tarayici-otomasyon` (v2.0)
-- **Geliştirme & Web:** `kodlama`, `kod-kurallari`, `rust-gelistirme`, `test-dongusu`, `github-is-akisi`, `docker-yonetimi`, `surum-kontrol`, `arayuz-tasarimi`, `web-tasarim`, `site-yayin-seo`, `yayin`, `uretim`
-- **Araştırma, İçerik & Medya:** `derin-arastirma`, `belge-uretimi`, `gorsel-bulma` (v2.0), `sculta`
+- **Geliştirme & Web:** `kodlama`, `kod-kurallari`, `rust-gelistirme`, `test-dongusu`, `github-is-akisi`, `docker-yonetimi`, `surum-kontrol`, `arayuz-tasarimi` (v2.0), `web-testi`, `site-yayin-seo`, `yayin`, `cloudflare`, `uretim`
+- **Araştırma, İçerik & Medya:** `derin-arastirma`, `belge-uretimi` (v2.0), `gorsel-bulma` (v2.0), `gosterim`, `sculta`
 - **Oyun & 3B (Unity hariç testte):** `oyun-tasarim`, `animasyon`, `efekt`, `sinematik`, `varlik-bulma`, `arac-test-beceri`, `unity` *(test kapsamı dışı)*

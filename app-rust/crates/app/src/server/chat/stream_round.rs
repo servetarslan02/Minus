@@ -833,6 +833,10 @@ fn unwrap_expert_call(call: &Value) -> Result<(String, Value, bool), String> {
             };
             (core.to_string(), json!({ "tool": tool, "args": args }), healed)
         }
+        // Sculta'nın tek yolu kendi köprüsüdür: aynı süreç, aynı sahne, sohbetin klasörü.
+        (Some("sculta"), tool) if !matches!(tool, "list_mcp" | "call_mcp") => {
+            ("call_sculta".to_string(), if tool == "call_sculta" { args } else { json!({ "tool": tool, "args": args }) }, healed)
+        }
         (Some(server), "list_mcp") => ("list_mcp".to_string(), json!({ "server": server }), healed),
         (Some(_), "call_mcp") => {
             return Err("Error: with 'server', set 'tool' to the MCP tool's own name: call_expert_tool(server=\"playwright\", tool=\"browser_navigate\", args={url: \"...\"}).".to_string());
@@ -895,6 +899,9 @@ mod stream_round_tests {
         assert_eq!(ok(json!({"server": "playwright", "tool": "browser_navigate", "args": {"url": "http://x"}})), ("call_mcp".into(), mcp.clone()));
         assert_eq!(ok(json!({"server": "playwright", "tool": "browser_navigate", "url": "http://x"})), ("call_mcp".into(), mcp));
         assert_eq!(ok(json!({"tool": "note_read", "args": "{\"name\": \"a\"}"})), ("note_read".into(), json!({"name": "a"})));
+        let eval = ("call_sculta".to_string(), json!({"tool": "eval", "args": {"code": "box(1,1,1)"}}));
+        assert_eq!(ok(json!({"server": "sculta", "tool": "eval", "args": {"code": "box(1,1,1)"}})), eval);
+        assert_eq!(ok(json!({"server": "sculta", "tool": "call_sculta", "args": eval.1})), eval);
         assert_eq!(ok(json!({"server": "unity", "tool": "list_mcp"})), ("list_mcp".into(), json!({"server": "unity"})));
         let nav = json!({"tool": "browser_navigate", "args": {"url": "http://x"}});
         assert_eq!(ok(json!({"server": "browser_control", "tool": "browser_navigate", "args": {"url": "http://x"}})), ("browser_control".into(), nav.clone()));

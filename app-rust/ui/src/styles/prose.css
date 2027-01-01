@@ -1,3 +1,4 @@
+/* Gösterilen içeriklerin (.media-card) içine bu kurallar girmez; onlar media.css'te. */
 /* Refined Markdown prose — Antigravity tipografi & tablo boyutlarıyla birebir */
 .prose-minus {
   font-size: 0.875rem; /* 14px */
@@ -14,55 +15,55 @@
 .prose-minus > *:last-child {
   margin-bottom: 0;
 }
-.prose-minus p {
+.prose-minus p:not(:where(.media-card *)) {
   margin: 0 0 0.72rem;
 }
-.prose-minus h1 {
+.prose-minus h1:not(:where(.media-card *)) {
   font-size: 1.1875rem; /* 19px */
   font-weight: 600;
   letter-spacing: -0.02em;
   margin: 1.25rem 0 0.5rem;
   color: var(--text-primary);
 }
-.prose-minus h2 {
+.prose-minus h2:not(:where(.media-card *)) {
   font-size: 1.03125rem; /* 16.5px */
   font-weight: 600;
   letter-spacing: -0.015em;
   margin: 1.1rem 0 0.45rem;
   color: var(--text-primary);
 }
-.prose-minus h3 {
+.prose-minus h3:not(:where(.media-card *)) {
   font-size: 0.9375rem; /* 15px */
   font-weight: 600;
   margin: 0.95rem 0 0.35rem;
   color: var(--text-primary);
 }
-.prose-minus ul,
-.prose-minus ol {
+.prose-minus ul:not(:where(.media-card *)),
+.prose-minus ol:not(:where(.media-card *)) {
   margin: 0.35rem 0 0.75rem 1.3rem;
   padding: 0;
 }
-.prose-minus ul {
+.prose-minus ul:not(:where(.media-card *)) {
   list-style-type: disc;
 }
-.prose-minus ol {
+.prose-minus ol:not(:where(.media-card *)) {
   list-style-type: decimal;
 }
-.prose-minus li {
+.prose-minus li:not(:where(.media-card *)) {
   margin-bottom: 0.25rem;
 }
-.prose-minus li::marker {
+.prose-minus li:not(:where(.media-card *))::marker {
   color: var(--text-muted);
 }
-.prose-minus strong {
+.prose-minus strong:not(:where(.media-card *)) {
   color: var(--text-primary);
   font-weight: 600;
 }
-.prose-minus em {
+.prose-minus em:not(:where(.media-card *)) {
   color: var(--text-secondary);
   font-style: italic;
 }
-.prose-minus blockquote {
+.prose-minus blockquote:not(:where(.media-card *)) {
   border-left: 2.5px solid var(--border-strong);
   padding: 0.4rem 0.85rem;
   margin: 0.8rem 0;
@@ -70,10 +71,10 @@
   background: rgba(255, 255, 255, 0.025);
   border-radius: 0 0.5rem 0.5rem 0;
 }
-[data-theme="light"] .prose-minus blockquote {
+[data-theme="light"] .prose-minus blockquote:not(:where(.media-card *)) {
   background: rgba(24, 24, 27, 0.03);
 }
-.prose-minus table {
+.prose-minus table:not(:where(.media-card *)) {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -86,73 +87,47 @@
   display: table;
   max-width: 100%;
 }
-[data-theme="light"] .prose-minus table {
+[data-theme="light"] .prose-minus table:not(:where(.media-card *)) {
   background: #ffffff;
   border: 1px solid rgba(24, 24, 27, 0.1);
 }
-.prose-minus th,
-.prose-minus td {
+.prose-minus th:not(:where(.media-card *)),
+.prose-minus td:not(:where(.media-card *)) {
   padding: 0.45rem 0.72rem;
   text-align: left;
   border-bottom: 1px solid var(--border-subtle);
   line-height: 1.45;
 }
-.prose-minus tr:last-child td {
+.prose-minus tr:last-child td:not(:where(.media-card *)) {
   border-bottom: none;
 }
-.prose-minus tbody tr:hover td {
+.prose-minus tbody tr:hover td:not(:where(.media-card *)) {
   background: rgba(255, 255, 255, 0.025);
 }
-[data-theme="light"] .prose-minus tbody tr:hover td {
+[data-theme="light"] .prose-minus tbody tr:hover td:not(:where(.media-card *)) {
   background: rgba(24, 24, 27, 0.025);
 }
-.prose-minus th {
+.prose-minus th:not(:where(.media-card *)) {
   background: rgba(255, 255, 255, 0.035);
   color: var(--text-primary);
   font-weight: 600;
   font-size: 0.75rem; /* 12px */
 }
-[data-theme="light"] .prose-minus th {
+[data-theme="light"] .prose-minus th:not(:where(.media-card *)) {
   background: rgba(24, 24, 27, 0.04);
 }
-.prose-minus td {
+.prose-minus td:not(:where(.media-card *)) {
   color: var(--text-secondary);
 }
-.prose-minus a {
+.prose-minus a:not(:where(.media-card *)) {
   color: var(--accent-text);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-.prose-minus hr {
+.prose-minus hr:not(:where(.media-card *)) {
   border: none;
   border-top: 1px solid var(--border);
   margin: 1.25rem 0;
-}
-
-/* Camsı sohbet & yazışma bileşenleri (RAM dostu: nested backdrop-filter olmadan parlak katmanlı yüzey) */
-.glass-user-bubble {
-  background: linear-gradient(
-    145deg,
-    rgba(91, 124, 250, 0.22) 0%,
-    rgba(48, 56, 86, 0.66) 45%,
-    rgba(28, 30, 42, 0.88) 100%
-  );
-  border: 1px solid rgba(133, 160, 255, 0.28);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
-    0 8px 22px -8px rgba(0, 0, 0, 0.42);
-}
-[data-theme="light"] .glass-user-bubble {
-  background: linear-gradient(
-    145deg,
-    rgba(59, 91, 219, 0.13) 0%,
-    rgba(255, 255, 255, 0.94) 65%,
-    rgba(244, 246, 255, 0.92) 100%
-  );
-  border: 1px solid rgba(59, 91, 219, 0.24);
-  box-shadow:
-    inset 0 1px 0 #ffffff,
-    0 6px 18px -8px rgba(59, 91, 219, 0.13);
 }
 
 /* Şeffaf, sohbete gömülü, sıfır GPU blur/gölge maliyetli araç & düşünme satırları */
@@ -168,58 +143,6 @@
 [data-theme="light"] .glass-reasoning-card:hover {
   background: rgba(24, 24, 27, 0.03);
   border-color: rgba(24, 24, 27, 0.08);
-}
-
-.glass-tool-card {
-  background: rgba(255, 255, 255, 0.018);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-.glass-tool-card:hover {
-  background: rgba(255, 255, 255, 0.032);
-  border-color: rgba(255, 255, 255, 0.09);
-}
-[data-theme="light"] .glass-tool-card {
-  background: rgba(24, 24, 27, 0.02);
-  border: 1px solid rgba(24, 24, 27, 0.08);
-}
-[data-theme="light"] .glass-tool-card:hover {
-  background: rgba(24, 24, 27, 0.04);
-}
-
-.glass-code-block {
-  background: #101216;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-[data-theme="light"] .glass-code-block {
-  background: #f8f8f6;
-  border: 1px solid rgba(24, 24, 27, 0.10);
-}
-.glass-code-header {
-  background: #14161b;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-}
-[data-theme="light"] .glass-code-header {
-  background: #f1f0eb;
-  border-bottom: 1px solid rgba(24, 24, 27, 0.08);
-}
-
-.glass-metrics-bar {
-  background: #14161b;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-[data-theme="light"] .glass-metrics-bar {
-  background: #ffffff;
-  border: 1px solid rgba(24, 24, 27, 0.09);
-}
-
-.glass-action-pill {
-  background: #181a20;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-}
-[data-theme="light"] .glass-action-pill {
-  background: #ffffff;
-  border: 1px solid rgba(24, 24, 27, 0.10);
 }
 
 /* Uzun listelerde ekran dışı satırların layout/paint maliyetini atla */

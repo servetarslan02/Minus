@@ -64,3 +64,53 @@ test("yazılan kod önceki ve yeni hâliyle sıralanır, henüz gelmeyen kısım
     ["ctx", "function f() {"], ["ctx", "  a();"], ["add", "  yeni();"], ["wait", "  b();"], ["wait", "}"],
   ]);
 });
+
+test("aynı oturumda işlem satırı, dosya kutusu, genel bakış ve değişiklikler paneli aynı sayıyı verir", async () => {
+  const { collectFileChanges } = await import("./fileChanges.js");
+  const { default: OverviewPanel } = await import("../components/chat/OverviewPanel.jsx");
+  globalThis.window ??= { innerWidth: 1440 };
+  const { default: ReviewPanel } = await import("../components/ReviewPanel.jsx");
+  const file = (name, path, fileChanges, extra = {}) => ({ type: "tool", id: `${path}${fileChanges.length}${JSON.stringify(fileChanges)}`, name, args: JSON.stringify({ path }), done: true, result: "", fileChanges, startedAt: 1, ...extra });
+  const change = (path, kind, added, removed, snapshot = null) => ({ path: `C:\\p\\${path}`, kind, added, removed, snapshot });
+  const m = {
+    role: "assistant",
+    meta: {},
+    blocks: [
+      file("write_file", "fiyat.js", [change("fiyat.js", "created", 6, 0)]),
+      file("edit_file", "sepet.js", [change("sepet.js", "modified", 2, 1, 7)]),
+      file("edit_file", "sepet.js", [change("sepet.js", "modified", 3, 1, 7)]),
+      file("edit_file", "yok.js", [], { isError: true, result: "bulunamadı" }),
+      file("powershell", "", [change("eski.js", "deleted", 0, 9, 8)]),
+    ],
+  };
+  const summary = collectFileChanges([m]);
+  const text = (type, props) => renderToStaticMarkup(React.createElement(type, props)).replace(/<(script|style)[\s\S]*?<\/\1>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const bubble = text(Bubble, { m, idx: 0, ctx: { messages: [m], liveMetrics: {}, theme: "dark" } });
+  const overview = text(OverviewPanel, { messages: [m], fileSummary: summary });
+  const review = text(ReviewPanel, { files: summary.files, allSessionFiles: summary.files, onWidthWanted: () => {}, width: 540 });
+  const total = /\+9 −10/;
+  assert.equal(bubble.match(new RegExp(total, "g"))?.length, 2, "işlem satırı ve dosya kutusu");
+  assert.match(bubble, /3 dosya değiştirildi/);
+  assert.match(overview, total);
+  assert.match(review, total);
+  for (const view of [renderToStaticMarkup(React.createElement(OverviewPanel, { messages: [m], fileSummary: summary })), renderToStaticMarkup(React.createElement(ReviewPanel, { files: summary.files, allSessionFiles: summary.files, onWidthWanted: () => {}, width: 540 }))]) {
+    for (const kind of ["Yeni dosya", "Değişti", "Silindi"]) assert.equal(times(view, `aria-label="${kind}"`), 1, kind);
+  }
+});
+
+test("hata metni çalışma klasöründeki dosyayı kısa yoluyla yazar, modele verilen ipucunu göstermez", async () => {
+  const { readableOutput } = await import("./toolActivity.js");
+  const raw = "Okuma hatası (Z:\\root\\work\\root\\calismalar\\sohbetler\\1a2-0\\src\\yok.js): bulunamadı\n\n[KURTARMA İPUCU: Önce find_files ile yolu doğrula.]";
+  assert.equal(readableOutput(raw, "src/yok.js"), "Okuma hatası (src\\yok.js): bulunamadı");
+  assert.equal(readableOutput("C:\\Oyun\\src\\a.js: hata, C:\\Oyun\\src\\a.json", "src/a.js"), "src/a.js: hata, C:\\Oyun\\src\\a.json");
+  assert.equal(readableOutput("C:\\Oyun\\a.js", "C:\\Oyun\\a.js"), "C:\\Oyun\\a.js");
+  const view = visible({ role: "assistant", blocks: [{ type: "tool", id: "e", name: "edit_file", args: '{"path":"src/yok.js"}', done: true, isError: true, result: raw }], meta: {} });
+  assert.doesNotMatch(view, /KURTARMA|sohbetler/);
+});
+
+test("yanıt beklenirken tek gösterge vardır", () => {
+  const html = renderToStaticMarkup(React.createElement(Bubble, { m: { role: "assistant", live: true, blocks: [], meta: { startTs: Date.now() } }, idx: 0, ctx: { messages: [], liveMetrics: {}, theme: "dark" } }));
+  assert.equal(times(html, 'class="mark'), 1);
+  assert.doesNotMatch(html, /animate-bounce/);
+  assert.match(html, /Yanıt hazırlanıyor/);
+});

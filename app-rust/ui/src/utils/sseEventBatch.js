@@ -1,4 +1,4 @@
-import { appendBlock, dropPendingCompaction, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
+import { appendBlock, dropPendingCompaction, mendText, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
 
 export function createApplyEventBatch({
   sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
@@ -145,7 +145,7 @@ export function createApplyEventBatch({
           ...(uWriteTps > 0 ? { measuredWriteSpeed: uWriteTps, writeFromStrata: true } : {}),
         });
         if (ctxLen > 0) nextCtxLen = ctxLen;
-        nextTokenMeta = `${(u.input_tokens || 0).toLocaleString()} giriş · ${(u.output_tokens || 0).toLocaleString()} çıkış token`;
+        nextTokenMeta = `${(u.input_tokens || 0).toLocaleString("tr-TR")} giriş · ${(u.output_tokens || 0).toLocaleString("tr-TR")} çıkış token`;
       } else if (t === "context_compacted") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
@@ -180,6 +180,8 @@ export function createApplyEventBatch({
           blocks = appendBlock(blocks, "text", chunk);
           meta.liveContent = (meta.liveContent || 0) + 1;
           meta.firstTokenTs = meta.firstTokenTs || turnMetaSnapshot.firstTokenTs || Date.now();
+        } else if (t === "answer_mended") {
+          blocks = mendText(blocks, ev.from || "", ev.to || "");
         } else if (t === "agent_choice_reasoning" || t === "reasoning") {
           const chunk = ev.content || "";
           blocks = appendBlock(blocks, "reasoning", chunk);
@@ -240,7 +242,7 @@ export function createApplyEventBatch({
         } else if (t === "stream_started") {
           meta.startTs = turnMetaSnapshot.startTs;
         } else if (t === "stream_stopped") {
-          meta = { ...meta, ...turnMetaSnapshot };
+          meta = { ...meta, ...turnMetaSnapshot, reviewing: false };
           blocks = dropPendingCompaction(blocks);
         } else if (t === "error") {
           blocks = appendBlock(
@@ -250,6 +252,8 @@ export function createApplyEventBatch({
           );
         } else if (t === "token_usage") {
           meta = { ...meta, ...turnMetaSnapshot };
+        } else if (t === "self_review") {
+          meta = { ...meta, reviewing: ev.phase === "started" };
         } else if (t === "verification_result") {
           meta = {
             ...meta,
@@ -257,6 +261,7 @@ export function createApplyEventBatch({
               passed: Boolean(ev.passed),
               checked: Number(ev.checked || 0),
               failed: Number(ev.failed || 0),
+              unchecked: Number(ev.unchecked || 0),
               attempt: Number(ev.attempt || 1),
               details: Array.isArray(ev.details) ? ev.details : [],
             },

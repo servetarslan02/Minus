@@ -833,6 +833,7 @@ async fn real_agent_multi_round_tool_loop_full_read_and_destructive_guard() {
     });
 
     let (base_state, dir) = make_test_state("tool_loop");
+    review_off(&base_state);
     let mut paths = base_state.paths.clone();
     paths.strata_port = llm_port;
     paths.llama_port = 1;
@@ -1644,6 +1645,11 @@ async fn compaction_engine(overflow: bool, summary_delay: Duration) -> (u16, Req
     (port, requests, server)
 }
 
+/// Tur sayısını sınayan testlerde biten işten sonraki denetim turu kapalıdır; onun testleri `elestiri_testleri` içinde.
+fn review_off(state: &AppState) {
+    fs::write(state.paths.data_dir.join("self-review-config.json"), r#"{"enabled":false}"#).unwrap();
+}
+
 struct LongChat {
     state: Arc<AppState>,
     dir: PathBuf,
@@ -1763,6 +1769,7 @@ async fn restarted_app_sends_the_same_text_the_engine_kept() {
         json!({ "content": "Üçüncü iş bitti." }),
     ];
     let chat = LongChat::with_engine("restart_prefix", 0, scripted_engine(32_768, answers).await).await;
+    review_off(&chat.state);
     chat.send("Klasöre bak").await;
     chat.send("Şimdi ikinci iş").await;
     chat::invalidate_session_prefix_cache(&chat.sid);
@@ -6267,14 +6274,11 @@ async fn p1_security_regressions_paket_22_to_27() {
         .unwrap();
     assert_eq!(r_mem_big.status(), StatusCode::BAD_REQUEST);
 
-    // 5. /api/local-image & /api/local-media: outside root & .json rejected with 403
-    let r_img_out = client
-        .get(format!("{base}/api/local-image"))
-        .query(&[("path", outside.join("secret.png").to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_img_out.status(), StatusCode::FORBIDDEN);
+    // 5. /api/local-image & /api/local-media: bilgisayarın her yerindeki resim gösterilir; korunan klasör ve .json 403
+    let image = |path: String| client.get(format!("{base}/api/local-image")).query(&[("path", path)]);
+    let outside_image = outside.join("secret.png").to_string_lossy().into_owned();
+    assert_eq!(image(outside_image).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(image("C:\\Windows\\System32\\config\\x.png".into()).send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
     let r_media_json = client
         .get(format!("{base}/api/local-media"))
@@ -6284,17 +6288,17 @@ async fn p1_security_regressions_paket_22_to_27() {
         .unwrap();
     assert_eq!(r_media_json.status(), StatusCode::FORBIDDEN);
 
-    // 5b. /api/file: tablo kartı çalışma alanındaki CSV'yi mutlak yolla okur; dışarısı 400, gizli dosyalar 403
+    // 5b. /api/file: tablo kartı bilgisayarın her yerindeki CSV'yi mutlak yolla okur; gizli dosyalar hiçbir yazılışla okunmaz
     let table = state.paths.root.join("tablo.csv");
     std::fs::write(&table, "a;b\n1;2\n").unwrap();
     std::fs::write(state.paths.root.join("auth.json"), "{}").unwrap();
-    std::fs::write(outside.join("disari.csv"), "x").unwrap();
+    std::fs::write(outside.join("disari.csv"), "a;b\n1;2\n").unwrap();
     for (path, want) in [
         (table.to_string_lossy().into_owned(), StatusCode::OK),
         ("tablo.csv".to_string(), StatusCode::OK),
         ("auth.json".to_string(), StatusCode::FORBIDDEN),
-        (state.paths.root.join("auth.json").to_string_lossy().into_owned(), StatusCode::FORBIDDEN),
-        (outside.join("disari.csv").to_string_lossy().into_owned(), StatusCode::BAD_REQUEST),
+        (state.paths.root.join("auth.json").to_string_lossy().into_owned(), StatusCode::BAD_REQUEST),
+        (outside.join("disari.csv").to_string_lossy().into_owned(), StatusCode::OK),
     ] {
         let r = client.get(format!("{base}/api/file")).query(&[("path", &path)]).send().await.unwrap();
         assert_eq!(r.status(), want, "{path}");
@@ -6757,3 +6761,12 @@ mod yukleme_testleri;
 
 #[path = "ofis_testleri.rs"]
 mod ofis_testleri;
+
+#[path = "chat/elestiri_testleri.rs"]
+mod elestiri_testleri;
+
+#[path = "medya_testleri.rs"]
+mod medya_testleri;
+
+#[path = "chat/gosterim_testleri.rs"]
+mod gosterim_testleri;

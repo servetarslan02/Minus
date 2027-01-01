@@ -6,14 +6,18 @@ pub mod guard;
 pub mod health;
 pub mod hooks;
 pub mod legacy;
+pub mod line_diff;
 pub mod mcp_client;
+pub mod project_check;
 pub mod project_intel;
 pub mod sandbox;
 pub mod screen_capture;
 pub mod search;
+pub mod shell_watch;
 pub mod todos;
 pub mod unity_bridge;
 pub mod verifier;
+pub mod web_page;
 pub mod web_search;
 
 pub use builtin_dispatch::{

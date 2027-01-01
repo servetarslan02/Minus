@@ -102,6 +102,7 @@ mod file_changes;
 mod agent_tools_exec;
 mod mcp_call;
 mod shell_host;
+mod snapshot_outline;
 mod tool_catalog;
 pub(crate) mod bg_jobs;
 pub(crate) mod characters;
@@ -115,18 +116,22 @@ mod skills_api;
 pub(crate) mod tools_fs;
 pub(crate) use tools_fs::is_protected_windows_path;
 mod tools_memory;
+mod tools_schedule;
 mod workspace_api;
 mod lifecycle;
+mod media_api;
 mod memory_api;
 mod models;
 mod models_cfg;
 mod sessions;
 mod sessions_ops;
+mod short_results;
 mod slots;
 mod startup;
 mod status;
 mod tools_cache_api;
 mod tools_dispatch;
+mod web_search_api;
 
 use agent_mcp_bridge::*;
 use agent_schema::*;
@@ -143,6 +148,7 @@ use routes::build_api_router;
 use skills_api::*;
 use tools_fs::*;
 use tools_memory::*;
+use media_api::*;
 use workspace_api::*;
 pub use lifecycle::shutdown_all_processes;
 pub use startup::{start_backend, StartError};
@@ -155,6 +161,7 @@ use slots::*;
 use status::*;
 use tools_cache_api::*;
 use tools_dispatch::*;
+use web_search_api::*;
 
 async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let want_prom = headers

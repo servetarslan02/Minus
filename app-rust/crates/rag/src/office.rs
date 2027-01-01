@@ -1,7 +1,7 @@
 //! Excel (`calamine`) ve PowerPoint (`zip` + `quick-xml`) dosyalarının metni.
 
 use crate::extractors::{attribute, guarded, push_reference, read_document, Package};
-use calamine::{Data, ExcelDateTime, Reader, SheetType, SheetVisible, Xls, Xlsb, Xlsx};
+use calamine::{Data, Dimensions, ExcelDateTime, Reader, SheetType, SheetVisible, Xls, Xlsb, Xlsx};
 use quick_xml::events::Event;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -17,6 +17,8 @@ const MAX_SHEET_TEXT: usize = 4 * 1024 * 1024;
 const MAX_STRINGS_BYTES: u64 = 256 * 1024 * 1024;
 /// Tablo bu boyda bloklara bölünür ve her bloğun başında sütun adları yinelenir. Taşınan satırlarla birlikte tek parçaya sığar.
 const BLOCK: usize = 1030;
+/// Sütun adları aranırken bir tablonun başından bakılan satır sayısı.
+const LOOK: usize = 12;
 /// Sütun adları ya da satır bundan uzunsa değerler adlarıyla yan yana yazılır.
 const WIDE: usize = 350;
 
@@ -91,7 +93,8 @@ fn all_sheets<R: Reader<File>>(mut book: R, limit: usize, read: impl Fn(&mut R, 
 fn read_xlsx(book: &mut Xlsx<File>, sheet: &str, table: &mut Table) -> Result<(), String> {
     fn pass(book: &mut Xlsx<File>, sheet: &str, formulas: &HashMap<(u32, u32), String>, table: &mut Table, empty: &mut BTreeSet<(u32, u32)>) -> Result<(), String> {
         let mut cells = book.worksheet_cells_reader(sheet).map_err(|e| e.to_string())?;
-        let formats: Vec<Format> = cells.styles().iter().map(|s| Format::of(s.number_format.as_ref().map_or("", |f| f.format_code.as_str()))).collect();
+        let of = |s: &calamine::Style| Format { bold: s.font.as_ref().is_some_and(|f| f.is_bold()), ..Format::of(s.number_format.as_ref().map_or("", |f| f.format_code.as_str())) };
+        let formats: Vec<Format> = cells.styles().iter().map(of).collect();
         while let Some((cell, style)) = cells.next_cell_with_style_id().map_err(|e| e.to_string())? {
             let at = cell.get_position();
             let shown = match Data::from(cell.get_value().clone()) {
@@ -113,6 +116,7 @@ fn read_xlsx(book: &mut Xlsx<File>, sheet: &str, table: &mut Table) -> Result<()
         Ok(())
     }
     let mut empty = BTreeSet::new();
+    table.merge(book.merge_cells_by_sheet_name(sheet).unwrap_or_default());
     let fresh = table.clone();
     pass(book, sheet, &HashMap::new(), table, &mut empty)?;
     if empty.is_empty() {
@@ -135,6 +139,7 @@ fn read_xlsx(book: &mut Xlsx<File>, sheet: &str, table: &mut Table) -> Result<()
 }
 
 fn read_xlsb(book: &mut Xlsb<File>, sheet: &str, table: &mut Table) -> Result<(), String> {
+    table.merge(book.merge_cells_by_sheet_name(sheet).unwrap_or_default());
     let mut cells = book.worksheet_cells_reader(sheet).map_err(|e| e.to_string())?;
     while let Some(cell) = cells.next_cell().map_err(|e| e.to_string())? {
         let value = Data::from(cell.get_value().clone());
@@ -146,6 +151,7 @@ fn read_xlsb(book: &mut Xlsb<File>, sheet: &str, table: &mut Table) -> Result<()
 }
 
 fn read_xls(book: &mut Xls<File>, sheet: &str, table: &mut Table) -> Result<(), String> {
+    table.merge(book.merge_cells_by_sheet_name(sheet).unwrap_or_default());
     let range = book.worksheet_range(sheet).map_err(|e| e.to_string())?;
     let (top, left) = range.start().unwrap_or_default();
     for (row, col, value) in range.used_cells() {
@@ -162,6 +168,7 @@ struct Format {
     percent: bool,
     decimals: Option<usize>,
     currency: String,
+    bold: bool,
 }
 
 impl Format {
@@ -185,7 +192,7 @@ impl Format {
             }
         }
         let decimals = plain.split_once('.').map(|(_, rest)| rest.chars().take_while(|c| *c == '0').count()).filter(|n| (1..=10).contains(n));
-        Self { percent: plain.contains('%'), decimals, currency }
+        Self { percent: plain.contains('%'), decimals, currency, bold: false }
     }
 }
 
@@ -201,11 +208,12 @@ enum Kind {
 struct Shown {
     text: String,
     kind: Kind,
+    bold: bool,
 }
 
 impl Shown {
     fn text(text: &str) -> Self {
-        Self { text: one_line(text), kind: Kind::Text }
+        Self { text: one_line(text), kind: Kind::Text, bold: false }
     }
 }
 
@@ -226,18 +234,24 @@ fn show(value: &Data, format: Option<&Format>) -> Shown {
         if !format.currency.is_empty() {
             text = format!("{text} {}", format.currency);
         }
-        Shown { text, kind: if year { Kind::Period } else { Kind::Number } }
+        (text, if year { Kind::Period } else { Kind::Number })
     };
-    match value {
-        Data::Empty => Shown::text(""),
-        Data::String(text) => Shown::text(text),
+    let (text, kind) = match value {
+        Data::Empty => (String::new(), Kind::Text),
+        Data::String(text) => {
+            // Başka programdan aktarılan tabloda sayılar yazı olarak durabilir.
+            let digits = text.chars().filter(char::is_ascii_digit).count();
+            let numeric = digits > 0 && text.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || ".,+-%₺$€()/".contains(c));
+            (one_line(text), if !numeric { Kind::Text } else if digits == 4 && text.trim().len() == 4 { Kind::Period } else { Kind::Number })
+        }
         Data::Int(n) => number(*n as f64),
         Data::Float(n) => number(*n),
-        Data::Bool(yes) => Shown { text: if *yes { "DOĞRU" } else { "YANLIŞ" }.into(), kind: Kind::Number },
-        Data::DateTime(at) => Shown { text: date(at), kind: Kind::Period },
-        Data::DateTimeIso(text) | Data::DurationIso(text) => Shown { text: text.clone(), kind: Kind::Period },
-        Data::Error(e) => Shown { text: e.to_string(), kind: Kind::Number },
-    }
+        Data::Bool(yes) => (if *yes { "DOĞRU" } else { "YANLIŞ" }.into(), Kind::Number),
+        Data::DateTime(at) => (date(at), Kind::Period),
+        Data::DateTimeIso(text) | Data::DurationIso(text) => (text.clone(), Kind::Period),
+        Data::Error(e) => (e.to_string(), Kind::Number),
+    };
+    Shown { text, kind, bold: format.is_some_and(|f| f.bold) }
 }
 
 /// Excel'in sakladığı on beş anlamlı basamak ve Türkçe ondalık virgülü: 0.1+0.2 → `0,3`.
@@ -270,6 +284,45 @@ fn date(at: &ExcelDateTime) -> String {
     }
 }
 
+/// Bir satırın dolu hücreleri ve o satırda başlayan yatay birleşik hücreler (ilk sütun, son sütun, metin).
+#[derive(Clone, Default)]
+struct Row {
+    cells: Vec<(u32, Shown)>,
+    spans: Vec<(u32, u32, String)>,
+}
+
+impl Row {
+    fn get(&self, col: u32) -> Option<&Shown> {
+        self.cells.iter().find(|(c, _)| *c == col).map(|(_, shown)| shown)
+    }
+
+    fn plain(&self) -> String {
+        self.cells.iter().map(|(_, c)| c.text.as_str()).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn could_be_names(&self) -> bool {
+        self.cells.len() > 1 && self.cells.iter().any(|(_, c)| c.kind == Kind::Text) && self.cells.iter().all(|(_, c)| c.kind != Kind::Number && c.text.len() <= 120)
+    }
+}
+
+/// Tablonun başındaki satırlardan sütun adlarını taşıyanın sırası. Üstteki "Firma | Kuzey Isı" gibi bilgi satırları ad sayılmaz.
+fn names_row(rows: &[Row]) -> Option<usize> {
+    let widest = rows.iter().map(|r| r.cells.len()).max()?;
+    let wide_enough = |row: &Row| row.cells.len() * 5 >= widest * 4;
+    let candidates: Vec<usize> = (0..rows.len()).filter(|i| rows[*i].could_be_names() && wide_enough(&rows[*i])).collect();
+    // En güçlü belirti: adı yazı olan bir sütunun altında yalnızca sayı ya da tarih vardır.
+    let above_numbers = |i: usize| {
+        rows[i].cells.iter().filter(|(_, c)| c.kind == Kind::Text).any(|(col, _)| {
+            let below: Vec<Kind> = rows[i + 1..].iter().filter_map(|r| r.get(*col)).map(|c| c.kind).collect();
+            below.len() >= if widest == 2 { 2 } else { 1 } && !below.contains(&Kind::Text)
+        })
+    };
+    let bold = |i: usize| rows[i].cells.iter().all(|(_, c)| c.bold) && rows.get(i + 1).is_some_and(|r| r.cells.iter().any(|(_, c)| !c.bold));
+    let strong = candidates.iter().find(|i| above_numbers(**i) || bold(**i));
+    // İki sütunlu, yalnızca yazıdan oluşan kısa bir tablo büyük olasılıkla "ad | değer" biçimindeki bir formdur.
+    strong.or_else(|| candidates.first().filter(|_| widest > 2 || rows.len() == LOOK)).copied()
+}
+
 /// Hücreleri satır satır metne çevirir.
 #[derive(Clone)]
 struct Table {
@@ -281,15 +334,38 @@ struct Table {
     at: u32,
     last: Option<u32>,
     header: Vec<(u32, String)>,
-    /// Yeni bir tablo başladı, sütun adları henüz görülmedi.
-    seeking: bool,
+    /// Yeni tablonun, sütun adları aranırken bekletilen ilk satırları.
+    waiting: Option<Vec<Row>>,
+    /// Birleşik hücreler, ilk satırlarına göre sıralı; sıradaki ve metni aşağı satırlara taşınanlar.
+    merged: Vec<Dimensions>,
+    next_merged: usize,
+    hanging: Vec<(Dimensions, Shown)>,
     block: usize,
     full: bool,
 }
 
 impl Table {
     fn new(limit: usize, started: Instant) -> Self {
-        Self { out: String::new(), limit, started, row: Vec::new(), at: 0, last: None, header: Vec::new(), seeking: true, block: 0, full: false }
+        Self {
+            out: String::new(),
+            limit,
+            started,
+            row: Vec::new(),
+            at: 0,
+            last: None,
+            header: Vec::new(),
+            waiting: Some(Vec::new()),
+            merged: Vec::new(),
+            next_merged: 0,
+            hanging: Vec::new(),
+            block: 0,
+            full: false,
+        }
+    }
+
+    fn merge(&mut self, mut merged: Vec<Dimensions>) {
+        merged.sort_by_key(|d| d.start);
+        self.merged = merged;
     }
 
     /// Sınır dolduysa `false`.
@@ -305,8 +381,8 @@ impl Table {
     }
 
     fn end_row(&mut self) {
-        let row = std::mem::take(&mut self.row);
-        if row.is_empty() || self.full {
+        let cells = std::mem::take(&mut self.row);
+        if cells.is_empty() || self.full {
             return;
         }
         if self.out.len() >= self.limit || (self.at.is_multiple_of(1024) && self.started.elapsed() > PATIENCE) {
@@ -314,33 +390,96 @@ impl Table {
             return;
         }
         if self.last.is_some_and(|last| self.at > last + 1) {
-            self.seeking = true;
-            self.block = 0;
+            self.begin();
+            self.waiting = Some(Vec::new());
         }
         self.last = Some(self.at);
-        if row.len() == 1 {
-            return self.line(&row[0].1.text, false);
+        let row = self.unmerge(cells);
+        match &mut self.waiting {
+            Some(waiting) => {
+                waiting.push(row);
+                if waiting.len() == LOOK {
+                    self.begin();
+                }
+            }
+            None => self.write(&row),
         }
-        if std::mem::take(&mut self.seeking) && row.iter().any(|(_, c)| c.kind == Kind::Text) && row.iter().all(|(_, c)| c.kind != Kind::Number && c.text.len() <= 120) {
-            self.header = row.into_iter().map(|(col, c)| (col, c.text)).collect();
-            self.block = 0;
-            let names = self.names();
-            return if names.len() <= WIDE { self.line("", true) } else { self.line(&names, false) };
+    }
+
+    /// Dosyada birleşik hücrenin yalnızca sol üstü doludur. Aşağı doğru birleşik metin her satırına yazılır; sayı yinelenmez, toplamı bozar.
+    fn unmerge(&mut self, cells: Vec<(u32, Shown)>) -> Row {
+        let mut row = Row { cells, spans: Vec::new() };
+        let at = self.at;
+        self.hanging.retain(|(area, _)| area.end.0 >= at);
+        for (area, shown) in &self.hanging {
+            if row.get(area.start.1).is_none() {
+                row.cells.push((area.start.1, shown.clone()));
+            }
         }
-        let names: HashMap<u32, &str> = self.header.iter().map(|(col, name)| (*col, name.as_str())).collect();
-        if names.is_empty() {
-            let line = row.iter().map(|(_, c)| c.text.as_str()).collect::<Vec<_>>().join(" | ");
-            return self.line(&line, false);
+        row.cells.sort_by_key(|(col, _)| *col);
+        while let Some(area) = self.merged.get(self.next_merged).filter(|area| area.start.0 <= at).copied() {
+            self.next_merged += 1;
+            let Some(shown) = row.get(area.start.1).filter(|_| area.start.0 == at).cloned() else { continue };
+            if area.end.1 > area.start.1 {
+                row.spans.push((area.start.1, area.end.1, shown.text.clone()));
+            }
+            if area.end.0 > at && shown.kind != Kind::Number {
+                self.hanging.push((area, shown));
+            }
         }
-        let values: HashMap<u32, &str> = row.iter().map(|(col, c)| (*col, c.text.as_str())).collect();
-        let columns: BTreeSet<u32> = names.keys().chain(values.keys()).copied().collect();
-        let line = columns.iter().map(|col| values.get(col).copied().unwrap_or("")).collect::<Vec<_>>().join(" | ");
+        row
+    }
+
+    /// Bekletilen satırlardan sütun adlarını bulur ve hepsini yazar.
+    fn begin(&mut self) {
+        let Some(rows) = self.waiting.take().filter(|rows| !rows.is_empty()) else { return };
+        let known = |rows: &[Row]| !self.header.is_empty() && rows.iter().all(|r| r.cells.iter().all(|(col, _)| self.header.iter().any(|(c, _)| c == col)));
+        // Boş satırla ayrılmış tek satır, önceki tablonun devamıdır.
+        let found = names_row(&rows).filter(|_| rows.len() > 1 || !known(&rows));
+        let Some(found) = found else {
+            if !known(&rows) {
+                self.header.clear();
+                self.block = 0;
+            }
+            rows.iter().for_each(|row| self.write(row));
+            return;
+        };
+        // Bir üst satırdaki yatay birleşik hücre, altındaki sütunların grubudur: "Ocak" altında "Adet" ve "Tutar".
+        let groups = found.checked_sub(1).map(|i| &rows[i].spans).filter(|spans| !spans.is_empty() && rows[found - 1].cells.len() > 1);
+        self.header.clear();
+        self.block = 0;
+        for row in &rows[..found - usize::from(groups.is_some())] {
+            self.line(&row.plain(), false);
+        }
+        let named = |(col, shown): &(u32, Shown)| {
+            let group = groups.and_then(|spans| spans.iter().find(|(from, to, _)| (from..=to).contains(&col))).map(|(.., text)| text);
+            (*col, group.filter(|g| **g != shown.text).map_or(shown.text.clone(), |g| format!("{g} {}", shown.text)))
+        };
+        self.header = rows[found].cells.iter().map(named).collect();
+        self.block = 0;
+        let names = self.names();
+        if names.len() <= WIDE { self.line("", true) } else { self.line(&names, false) };
+        rows[found + 1..].iter().for_each(|row| self.write(row));
+    }
+
+    fn write(&mut self, row: &Row) {
+        if let [(_, only)] = row.cells.as_slice() {
+            return self.line(&only.text, false);
+        }
+        if self.header.is_empty() {
+            return self.line(&row.plain(), false);
+        }
+        // Değerler adlarıyla aynı sıradadır; adsız sütunlar sona yazılır ki öteki değerler kaymasın.
+        let named = self.header.iter().map(|(col, _)| row.get(*col).map_or("", |c| c.text.as_str()));
+        let unnamed = row.cells.iter().filter(|(col, _)| self.header.iter().all(|(c, _)| c != col)).map(|(_, c)| c.text.as_str());
+        let line = named.chain(unnamed).collect::<Vec<_>>().join(" | ");
         let line = line.trim_end_matches([' ', '|']);
         if self.names().len() <= WIDE && self.names().len() + line.len() < BLOCK {
             return self.line(line, true);
         }
         // Geniş satır: her değer kendi sütun adıyla; bölünürse her bölüm satırın ilk değeriyle başlar.
-        let pairs: Vec<String> = row.iter().map(|(col, c)| names.get(col).map_or(c.text.clone(), |name| format!("{name}: {}", c.text))).collect();
+        let name = |col: u32| self.header.iter().find(|(c, _)| *c == col).map(|(_, name)| name);
+        let pairs: Vec<String> = row.cells.iter().map(|(col, c)| name(*col).map_or(c.text.clone(), |name| format!("{name}: {}", c.text))).collect();
         let mut lines = vec![pairs[0].clone()];
         for pair in &pairs[1..] {
             match lines.last_mut() {
@@ -377,6 +516,7 @@ impl Table {
 
     fn finish(mut self) -> String {
         self.end_row();
+        self.begin();
         if self.full {
             self.out.push_str(&format!("\n\n[Bu sayfanın ilk {} satırı okundu; kalanı arama sınırını aşıyor.]", self.last.map_or(0, |r| r + 1)));
         }
@@ -579,6 +719,7 @@ fn chart_text(xml: &[u8]) -> Result<String, String> {
     let (mut title, mut out): (String, Vec<String>) = Default::default();
     let (mut name, mut names, mut values): (String, Vec<String>, Vec<String>) = Default::default();
     let mut text = String::new();
+    let mut dated = false;
     loop {
         match reader.read_event().map_err(|e| format!("XML bozuk: {e}"))? {
             Event::Start(t) => {
@@ -591,8 +732,14 @@ fn chart_text(xml: &[u8]) -> Result<String, String> {
                 let inside = |tag: &str| path.iter().any(|p| p == tag);
                 match path.last().map(String::as_str) {
                     Some("t") if inside("title") && !inside("valAx") && !inside("catAx") => title.push_str(&text),
+                    Some("formatCode") if inside("cat") || inside("xVal") => dated = text.contains(['y', 'd']),
                     Some("v") if inside("ser") => {
                         let value = one_line(&text);
+                        let in_names = dated && (inside("cat") || inside("xVal"));
+                        let value = match value.parse().ok().filter(|_| in_names) {
+                            Some(day) => date(&ExcelDateTime::new(day, calamine::ExcelDateTimeType::DateTime, false)),
+                            None => value,
+                        };
                         if inside("cat") || inside("xVal") {
                             names.push(value);
                         } else if inside("val") || inside("yVal") {
@@ -607,6 +754,7 @@ fn chart_text(xml: &[u8]) -> Result<String, String> {
                         if !points.is_empty() {
                             out.push(format!("{label}: {}", points.join("; ")));
                         }
+                        dated = false;
                         name.clear();
                         names.clear();
                         values.clear();

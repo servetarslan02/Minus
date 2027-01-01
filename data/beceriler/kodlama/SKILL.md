@@ -27,7 +27,7 @@ metadata:
 ## 4. Dogrula
 - `edit_file`/`write_file` degisikliklerinde once sozdizimi ve derleme kontrolu yap (Rust `cargo check --offline`, JS/JSX `vite build`, Python `pyright`). Test varsa calistir.
 - Projenin kendi komutlariyla derle / lint / test calistir (ornek: `npm test`, `pytest`, `go test ./...`, `dotnet test`).
-- Tip/hata kontrolu: Python icin `pyright <dosya veya klasor>`, TypeScript icin `npx tsc --noEmit`; Python lint icin `ruff check <yol>`. Komut kurulu degilse bunu soyle, kurmadan once sor.
+- Tip/hata kontrolu: Python icin `pyright <dosya veya klasor>`, TypeScript icin `npx tsc --noEmit`; Python lint icin `ruff check <yol>`. Komut kurulu degilse kur ve bunu bildir.
 - Proje ruff/black veya prettier kullaniyorsa yalnizca degistirdigin dosyayi o aracla bicimlendir.
 - Uzun suren derleme/test veya sunucu icin `run_background_job` kullan; cikisini oku.
 - Hata "is not a function", "has no exported member", "deprecated", "unknown option" gibi API uyumsuzlugu gosteriyorsa tahminle duzeltme: `query-docs` ile dogru kullanimi bul, sonra duzelt.

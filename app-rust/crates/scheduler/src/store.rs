@@ -143,7 +143,7 @@ impl ScheduledTaskStore {
             return Err(format!("Geçersiz cron ifadesi: {schedule}"));
         };
         let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NAME_CHARS).collect();
-        let next = times.next_at_or_after(now_ms()).unwrap_or(0);
+        let next = times.next_at_or_after(now_ms()).ok_or("Bu zaman geçti; ileri bir tarih ve saat gerekli.")?;
         self.write(|conn| {
             conn.execute(
                 "INSERT INTO scheduled_tasks (name, schedule, action_kind, payload_json, enabled, next_run_ms)
@@ -168,7 +168,7 @@ impl ScheduledTaskStore {
         self.write(|conn| {
             let schedule: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row("SELECT schedule FROM scheduled_tasks WHERE id = ?1", [id], |r| r.get(0)))?;
             let Some(schedule) = schedule else { return Ok(false) };
-            let next = if enabled { Schedule::parse(&schedule).and_then(|s| s.next_after(now_ms())).unwrap_or(0) } else { 0 };
+            let next = if enabled { Schedule::parse(&schedule).and_then(|s| s.next_after(now_ms())).unwrap_or(i64::MAX) } else { 0 };
             conn.execute("UPDATE scheduled_tasks SET enabled = ?1, next_run_ms = ?2 WHERE id = ?3", params![i64::from(enabled), next, id])?;
             Ok(true)
         })
@@ -563,5 +563,21 @@ mod tests {
         let runs = store.runs(id, 1000).unwrap();
         assert_eq!(runs.len() as i64, MAX_TASK_RUNS_PER_TASK);
         assert!(runs[0].output.len() <= MAX_TASK_RUN_OUTPUT_BYTES && text.starts_with(&runs[0].output));
+    }
+
+    #[test]
+    fn a_one_time_task_runs_once_and_a_past_time_is_refused() {
+        let dir = Dir::new("bir_kez");
+        let store = dir.store();
+        let past = Schedule::once_at(now_ms() - 3_600_000).unwrap();
+        assert!(store.create("geç", &past, "prompt", &json!({ "prompt": "x" })).unwrap_err().contains("geçti"));
+        let at = now_ms() + 120_000;
+        store.create("bir kez", &Schedule::once_at(at).unwrap(), "prompt", &json!({ "prompt": "x" })).unwrap();
+        assert!(store.take_due(now_ms()).unwrap().is_empty());
+        let mut due = store.take_due(at).unwrap();
+        assert_eq!(due.len(), 1);
+        due.pop().unwrap().finish(Ok("tamam".into()));
+        assert!(store.take_due(at + 86_400_000).unwrap().is_empty());
+        assert_eq!(store.tasks().unwrap()[0].next_run_ms, i64::MAX);
     }
 }
