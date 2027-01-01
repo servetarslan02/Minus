@@ -199,11 +199,11 @@ fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_wri
 /// Dosya yolunu normalize eder ve yalnızca korumalı sistem/sır/ayrılmış aygıt yollarını engeller.
 /// PC genelinde tüm normal klasörlere (okuma, yazma, düzenleme, arama, listeleme) izin verir.
 /// Yolu `\\?\` öneki olmadan gösterir.
-fn shown(p: &Path) -> String {
+pub(super) fn shown(p: &Path) -> String {
     minus_tools::search::display_path(p, Path::new(""))
 }
 
-fn resolve_and_confine_fs_path(
+pub(super) fn resolve_and_confine_fs_path(
     state: &AppState,
     sid: Option<&str>,
     p_str: &str,

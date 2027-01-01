@@ -602,6 +602,7 @@ pub(super) async fn api_undo_revert_files(
     if paths.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Geri alınacak dosya listesi boş." }))).into_response();
     }
+    let since: HashMap<String, u64> = body.get("since").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let root = state.paths.root.clone();
     let (reverted, errors) = tokio::task::spawn_blocking(move || {
         let mut reverted = Vec::new();
@@ -613,7 +614,12 @@ pub(super) async fn api_undo_revert_files(
                 errors.push(format!("{p}: korumalı sistem yolu"));
                 continue;
             }
-            match crate::v4::system::global_file_history().undo_last_turn(&pb) {
+            let history = crate::v4::system::global_file_history();
+            let undone = match since.get(&p) {
+                Some(&version) => history.undo_to(&pb, version),
+                None => history.undo_last_turn(&pb),
+            };
+            match undone {
                 Ok(true) => reverted.push(p),
                 Ok(false) => errors.push(format!("{p}: geri alınacak snapshot yok")),
                 Err(e) => errors.push(format!("{p}: {e}")),
@@ -649,10 +655,12 @@ pub(super) async fn api_file_history_diff(
     if is_protected_windows_path(&pb) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Korumalı sistem yolu" }))).into_response();
     }
+    let since = q.get("since").and_then(|s| s.parse::<u64>().ok());
     let root = state.paths.root.clone();
     let diff_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let as_text = |bytes: Vec<u8>| tools_fs::TextEncoding::decode(&bytes).map(|(text, _)| text);
-        let before = crate::v4::system::global_file_history().before_last_turn(&pb).and_then(as_text);
+        let history = crate::v4::system::global_file_history();
+        let before = since.and_then(|v| history.content_at(&pb, v)).or_else(|| history.before_last_turn(&pb)).and_then(as_text);
         let in_workspace = std::fs::canonicalize(&root)
             .ok()
             .zip(std::fs::canonicalize(&pb).ok())

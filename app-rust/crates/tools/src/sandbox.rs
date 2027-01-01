@@ -325,8 +325,9 @@ const FILE_HISTORY_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 fn next_history_version_id() -> u64 {
     use std::sync::atomic::AtomicU64;
-    static NEXT_VERSION_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_VERSION_ID.fetch_add(1, Ordering::Relaxed)
+    // Açılış zamanından başlar: kayıtlı sohbetteki eski numara, yeniden açılan Minus'ta başka bir kaydı göstermez.
+    static NEXT_VERSION_ID: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    NEXT_VERSION_ID.get_or_init(|| AtomicU64::new(now_ms().max(0) as u64 * 1000)).fetch_add(1, Ordering::Relaxed)
 }
 
 fn total_snapshot_bytes(map: &SnapshotHistoryMap) -> usize {
@@ -492,6 +493,24 @@ impl FileHistory {
     /// Dosyayı, onu son düzenleyen turdan önceki hâline döndürür.
     pub fn undo_last_turn(&self, path: &Path) -> Result<bool, String> {
         self.undo(path, turn_start)
+    }
+
+    /// Dosyayı verilen kayıttaki hâline döndürür; kayıt düşmüşse son turun öncesine.
+    pub fn undo_to(&self, path: &Path, version: u64) -> Result<bool, String> {
+        self.undo(path, |entries| entries.iter().position(|e| e.version_id == version).or_else(|| turn_start(entries)))
+    }
+
+    /// Son kaydın numarası.
+    pub fn last_version(&self, path: &Path) -> Option<u64> {
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&resolve_normalized_path(path)).or_else(|| map.get(path))?.last().map(|e| e.version_id)
+    }
+
+    /// Dosyanın verilen kayıttaki içeriği.
+    pub fn content_at(&self, path: &Path, version: u64) -> Option<Vec<u8>> {
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = map.get(&resolve_normalized_path(path)).or_else(|| map.get(path))?;
+        zstd::stream::decode_all(&entries.iter().find(|e| e.version_id == version)?.compressed[..]).ok()
     }
 
     fn undo(&self, path: &Path, pick: impl Fn(&[SnapshotEntry]) -> Option<usize>) -> Result<bool, String> {

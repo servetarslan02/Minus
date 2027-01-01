@@ -1815,6 +1815,8 @@ pub(super) struct ToolExecResult {
     pub(super) duration_ms: u64,
     pub(super) combined: String,
     pub(super) cached: bool,
+    /// Aracın dosyalara yaptıkları (`file_changes.rs`); yalnız arayüze gider, modele verilmez.
+    pub(super) file_changes: Vec<Value>,
 }
 
 impl ToolExecResult {
@@ -1827,6 +1829,7 @@ impl ToolExecResult {
             duration_ms,
             combined: msg,
             cached: false,
+            file_changes: Vec::new(),
         }
     }
 
@@ -1840,6 +1843,7 @@ impl ToolExecResult {
             duration_ms,
             combined: txt,
             cached: false,
+            file_changes: Vec::new(),
         }
     }
 
@@ -1882,6 +1886,7 @@ impl ToolExecResult {
             duration_ms,
             combined: txt,
             cached: false,
+            file_changes: Vec::new(),
         }
     }
 }
