@@ -3,7 +3,7 @@ import { AlertCircle, Check, CheckCircle2, ChevronRight, Circle, Loader2, Lock, 
 import { api } from "../../api.js";
 import { formatDuration, summarizeToolGroup } from "../../utils/chatHelpers.js";
 import { newestFirst, shortDir } from "../../utils/fileChanges.js";
-import { backgroundTasks, currentWork, describeTool } from "../../utils/toolActivity.js";
+import { backgroundTasks, currentWork, describeTool, readableOutput, toolCall } from "../../utils/toolActivity.js";
 import FileChangeMark from "../FileChangeMark.jsx";
 import { PanelButton, PanelMenu } from "../SidePanel.jsx";
 import { Button } from "../ui.jsx";
@@ -192,7 +192,7 @@ export default function OverviewPanel({
                 {lastTurn.failed.slice(-4).map((b, i) => {
                   const info = describeTool(b);
                   return (
-                    <li key={b.id || i} className="overview-row" title={String(b.stderr || b.result || "").slice(0, 600)}>
+                    <li key={b.id || i} className="overview-row" title={readableOutput(b.stderr || b.result, toolCall(b).args.path).slice(0, 600)}>
                       <span className="overview-bar" data-state="failed" aria-hidden="true" />
                       <span className="truncate flex-1">{info.target || info.verb}</span>
                       <span className="text-[12px] text-[var(--danger-text)] shrink-0">hata</span>
