@@ -231,7 +231,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let hist = args.get("include_history").and_then(|v| v.as_bool()).unwrap_or(false);
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
-            let query = EdgeQuery { text: q, workspace: "", history: hist, as_of: None, known_at: None, limit: raw_lim.min(200) as usize, relevance: Relevance::Loose };
+            let query = EdgeQuery { text: q, workspace: "", history: hist, as_of: args.get("as_of").and_then(|v| v.as_str()), known_at: None, limit: raw_lim.min(200) as usize, relevance: Relevance::Loose };
             match find_memory_edges(&state.paths.memory_db, &query) {
                 Ok(rows) => truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000),
                 Err(e) => format!("Error: {e}"),

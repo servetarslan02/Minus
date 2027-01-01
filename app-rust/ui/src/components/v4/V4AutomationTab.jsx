@@ -3,9 +3,7 @@ import React, { useEffect, useEffectEvent, useState } from "react";
 import VsCodeOutputBox from "./VsCodeOutputBox.jsx";
 import {
   Clock,
-  Trash2,
   Plus,
-  ListOrdered,
   GitBranch,
   Download,
   RefreshCw,
@@ -25,8 +23,6 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
   });
 
   const [toolTasks, setToolTasks] = useState([]);
-  const [queue, setQueue] = useState([]);
-  const [qText, setQText] = useState("");
 
   const [gitPath, setGitPath] = useState("");
   const [gitOut, setGitOut] = useState("");
@@ -40,11 +36,9 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
     const results = await Promise.allSettled([
       api("/api/scheduled-tasks"),
       api("/api/tool-tasks"),
-      api("/api/queue/default"),
     ]);
     if (results[0].status === "fulfilled") setTasks(results[0].value?.tasks || []);
     if (results[1].status === "fulfilled") setToolTasks(results[1].value?.tasks || []);
-    if (results[2].status === "fulfilled") setQueue(results[2].value?.items || []);
     const failed = results.find((r) => r.status === "rejected");
     if (failed) {
       toast?.(`Otomasyon verileri yüklenemedi: ${failed.reason?.message || "Ağ hatası"}`, "err");
@@ -168,63 +162,6 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
     }
   };
 
-  const enqueuePrompt = async () => {
-    if (!qText.trim()) return;
-    setBusy((b) => ({ ...b, queue: true }));
-    try {
-      await api("/api/queue/default", {
-        method: "POST",
-        body: JSON.stringify({ content: qText.trim() }),
-      });
-      setQText("");
-      toast?.("Mesaj kuyruğa eklendi.");
-      loadAll();
-    } catch (e) {
-      toast?.(e.message, "err");
-    } finally {
-      setBusy((b) => ({ ...b, queue: false }));
-    }
-  };
-
-  const popQueueItem = async () => {
-    setBusy((b) => ({ ...b, queue: true }));
-    try {
-      const r = await api("/api/queue/default/pop", { method: "POST" });
-      if (r.item) {
-        toast?.(`Kuyruktan alındı (#${r.item.id}): ${r.item.content}`);
-      } else {
-        toast?.("Kuyruk zaten boş.");
-      }
-      loadAll();
-    } catch (e) {
-      toast?.(e.message, "err");
-    } finally {
-      setBusy((b) => ({ ...b, queue: false }));
-    }
-  };
-
-  const deleteQueueItem = async (id) => {
-    const key = `del_q_${id}`;
-    if (busy[key]) return;
-    const ok = await confirmAction({
-      title: "Kuyruk Öğesini Sil",
-      description: "Bu kuyruk öğesini silmek istediğinize emin misiniz?",
-      confirmText: "Sil",
-      tone: "danger",
-    });
-    if (!ok) return;
-    setBusy((b) => ({ ...b, [key]: true }));
-    try {
-      await api(`/api/queue/default/${encodeURIComponent(id)}`, { method: "DELETE" });
-      toast?.("Kuyruk öğesi silindi.");
-      loadAll();
-    } catch (e) {
-      toast?.(e.message, "err");
-    } finally {
-      setBusy((b) => ({ ...b, [key]: false }));
-    }
-  };
-
   const runGit = async (op) => {
     setBusy((b) => ({ ...b, git: true }));
     try {
@@ -271,7 +208,7 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
 
   return (
     <div className="space-y-4">
-      {/* Row 1: Scheduled Tasks + Prompt Queue */}
+      {/* Row 1: Scheduled Tasks + Background Tools */}
       <div className="grid grid-cols-1 @3xl:grid-cols-12 gap-4">
         <Panel className="@3xl:col-span-7 p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
@@ -359,78 +296,19 @@ export default function V4AutomationTab({ toast, refreshTick, onStatusChange }) 
           <div className="flex items-center justify-between gap-2 min-h-[32px]">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-[var(--info-soft)] border border-[var(--info-border)] flex items-center justify-center shrink-0">
-                <ListOrdered className="w-4 h-4 text-[var(--info-text)]" />
+                <Layers className="w-4 h-4 text-[var(--info-text)]" />
               </span>
               <h3 className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                Prompt Kuyruğu & Arka Plan İşleri
+                Arka Plan Araç Görevleri
               </h3>
             </div>
-            <Badge tone="neutral" className="tabular shrink-0">{queue.length} kuyrukta</Badge>
+            <Badge tone="neutral" className="tabular shrink-0">{toolTasks.length}</Badge>
           </div>
-          <div className="flex gap-2">
-            <input
-              value={qText}
-              onChange={(e) => setQText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !busy.queue) enqueuePrompt(); }}
-              placeholder="Sıradaki mesajı kuyruğa ekle…"
-              className="flex-1 min-w-0 ui-input !h-9 !rounded-xl text-xs"
-            />
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={busy.queue}
-              onClick={enqueuePrompt}
-              className="!h-9 !rounded-xl shrink-0"
-            >
-              Ekle
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={busy.queue || queue.length === 0}
-              onClick={popQueueItem}
-              className="!h-9 !rounded-xl shrink-0"
-              title="Sıradaki mesajı kuyruktan al"
-            >
-              Al
-            </Button>
-          </div>
-          <div className="space-y-1.5 max-h-28 overflow-y-auto">
-            {queue.length === 0 ? (
-              <div className="text-[11px] text-[var(--text-muted)] text-center py-2">
-                Kuyruk boş.
-              </div>
-            ) : (
-              queue.map((it) => (
-                <div
-                  key={it.id}
-                  className="px-3 py-2 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)] text-[11px] flex items-center justify-between gap-2"
-                >
-                  <span className="truncate">{it.content}</span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="font-mono text-[10px] tabular text-[var(--text-muted)]">#{it.id}</span>
-                    <button
-                      type="button"
-                      onClick={() => deleteQueueItem(it.id)}
-                      className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
-                      title="Kuyruktan sil"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-          <div className="pt-2.5 border-t border-[var(--border-subtle)]">
-            <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)] mb-1.5 tabular">
-              <Layers className="w-3.5 h-3.5" />
-              Arka Plan Araç Görevleri ({toolTasks.length})
-            </div>
+          <div>
             {toolTasks.length === 0 ? (
               <div className="text-[10.5px] text-[var(--text-muted)]">Aktif arka plan aracı yok.</div>
             ) : (
-              <div className="space-y-1.5 max-h-20 overflow-y-auto">
+              <div className="space-y-1.5 max-h-[420px] overflow-y-auto">
                 {toolTasks.map((tt, i) => (
                   <div key={tt.id || i} className="text-[10.5px] font-mono text-[var(--text-secondary)] flex items-center justify-between gap-2">
                     <span className="truncate">{tt.tool_name || tt.name || tt.id}</span>

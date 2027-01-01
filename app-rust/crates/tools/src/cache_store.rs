@@ -118,43 +118,23 @@ pub mod tool_cache {
             || s.contains("BEGIN EC PRIVATE KEY")
     }
 
-    fn redact_cache_secrets(input: &str) -> String {
-        let mut out = input.to_string();
-        for prefix in ["sk-", "AIza", "ghp_", "jvs_", "AKIA", "Bearer "] {
-            let mut search_from = 0usize;
-            while let Some(rel) = out[search_from..].find(prefix) {
-                let start = search_from + rel;
-                let after = start + prefix.len();
-                // "disk-kullanimi" içindeki "sk-" anahtar değildir; önbellekten dönen metni bozardı.
-                if out[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') {
-                    search_from = after;
-                    continue;
-                }
-                let mut end = after;
-                for ch in out[after..].chars() {
-                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
-                        end += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                if end > after + 3 {
-                    let replacement = "[REDACTED]";
-                    out.replace_range(start..end, replacement);
-                    search_from = start + replacement.len();
-                } else {
-                    search_from = after;
-                }
-            }
-        }
-        out
+    /// Metinde erişim anahtarı var mı? "disk-kullanimi" içindeki "sk-" anahtar değildir.
+    fn contains_key(text: &str) -> bool {
+        ["sk-", "AIza", "ghp_", "mns_", "jvs_", "AKIA", "Bearer "].into_iter().any(|prefix| {
+            text.match_indices(prefix).any(|(at, _)| {
+                let inside_word = text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-');
+                let token = text[at + prefix.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).count();
+                !inside_word && token >= 8
+            })
+        })
     }
 
     #[test]
-    fn only_real_keys_are_masked_in_cached_text() {
-        let text = "disk-kullanimi.md ve task-runner-123 açıldı, ağsk-abcdef";
-        assert_eq!(redact_cache_secrets(text), text);
-        assert_eq!(redact_cache_secrets("anahtar=sk-abcdef123 \"AKIAABCDEF12\""), "anahtar=[REDACTED] \"[REDACTED]\"");
+    fn only_real_keys_keep_a_result_out_of_the_cache() {
+        assert!(!contains_key("disk-kullanimi.md ve task-runner-123 açıldı, ağsk-abcdef"));
+        assert!(!contains_key("let token = get_token();"));
+        assert!(contains_key("anahtar=sk-abcdef123"));
+        assert!(contains_key("\"AKIAABCDEF12\""));
     }
 
     /// Tüm yazma işlemlerini tek `CACHE_WRITE_LOCK` altında seri ve `SQLITE_BUSY`-güvenli yürütür.
@@ -303,17 +283,17 @@ pub mod tool_cache {
             );
             return Ok(());
         }
-        if contains_private_key_block(result) {
+        // Anahtar diske yazılmaz; maskelenmiş kopya da saklanmaz, sonraki okuma gerçeğinden farklı olurdu.
+        if contains_private_key_block(result) || contains_key(result) {
             return Ok(());
         }
-        let sanitized = redact_cache_secrets(result);
         let mut stat_batch = drain_pending_stats(db_path);
         stat_batch.push((now_secs(), tool.to_string(), "yaz".to_string()));
         with_cache_write(db_path, |conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO tool_onbellek(anahtar, tool, sonuc, zaman, sorgu, ns)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![key, tool, sanitized, now_secs(), query, ns],
+                params![key, tool, result, now_secs(), query, ns],
             )
             .map_err(|e| e.to_string())?;
             let count: i64 = conn

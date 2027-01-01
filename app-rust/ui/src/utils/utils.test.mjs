@@ -538,15 +538,15 @@ test("resolveConfirmEnterTarget distinguishes cancel, secondary, and primary but
   assert.equal(resolveConfirmEnterTarget(null, cancelBtn, secondaryBtn), true);
 });
 
-test("api and apiOk handle Content-Type, ok:false, sessionStorage fallback, and 401 prompt", async () => {
+test("api and apiOk handle Content-Type, ok:false, kept key, and 401 prompt", async () => {
   const { api, apiOk, getAuthHeaders } = await import("../api.js");
   const origFetch = globalThis.fetch;
-  const origSessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const origSessionDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const origWindow = globalThis.window;
   const calls = [];
   const store = new Map();
 
-  Object.defineProperty(globalThis, "sessionStorage", {
+  Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
     value: {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -554,7 +554,7 @@ test("api and apiOk handle Content-Type, ok:false, sessionStorage fallback, and 
     },
   });
   globalThis.window = {
-    prompt: () => "secret-session-key",
+    prompt: () => "secret-device-key",
   };
   let authAttempt = 0;
   globalThis.fetch = async (url, opts) => {
@@ -582,13 +582,13 @@ test("api and apiOk handle Content-Type, ok:false, sessionStorage fallback, and 
 
     const authRes = await api("/api/auth-check");
     assert.equal(authRes.ok, true);
-    assert.equal(getAuthHeaders()["x-api-key"], "secret-session-key");
+    assert.equal(getAuthHeaders()["x-api-key"], "secret-device-key");
   } finally {
     globalThis.fetch = origFetch;
     if (origSessionDesc) {
-      Object.defineProperty(globalThis, "sessionStorage", origSessionDesc);
+      Object.defineProperty(globalThis, "localStorage", origSessionDesc);
     } else {
-      delete globalThis.sessionStorage;
+      delete globalThis.localStorage;
     }
     globalThis.window = origWindow;
   }

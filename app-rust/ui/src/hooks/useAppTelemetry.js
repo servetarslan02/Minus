@@ -29,6 +29,7 @@ export function useAppTelemetry({
   sbSearchRef.current = sbSearch;
   const statusInFlightRef = useRef(false);
   const statusAbortRef = useRef(null);
+  const failedStartRef = useRef(0);
   const slotsInFlightRef = useRef(false);
   const slotsAbortRef = useRef(null);
 
@@ -41,6 +42,11 @@ export function useAppTelemetry({
     try {
       const st = await api("/api/status", ctrl ? { signal: ctrl.signal } : {});
       setStatus(st);
+      const failed = st?.services?.failed_start;
+      if (failed && failedStartRef.current !== failed.started_at_ms) {
+        failedStartRef.current = failed.started_at_ms;
+        toast?.(`${failed.engine} motoru modeli yüklerken kapandı. Ayrıntı: ${failed.log}`, "err");
+      }
     } catch {
       /* yoksay */
     } finally {

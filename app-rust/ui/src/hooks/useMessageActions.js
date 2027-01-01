@@ -24,7 +24,7 @@ function sentParts(msg) {
 export function useMessageActions({
   sessionId, activeSessionRef, messages, setMessages, setInput, setEditingIdx, setEditDraft,
   editDraft, streaming, streamingRef, inputRef, sendMessageRef, toast,
-  askConfirm, loadSessions, setSessionCtxById, setAttachUrl, setAttachedDocs,
+  askConfirm, loadSessions, setSessionCtxById, setAttachUrl, setAttachedDocs, onMessagesCut,
 }) {
   const actionInFlightRef = useRef(false);
 
@@ -62,6 +62,7 @@ export function useMessageActions({
     });
     if (r?.ok) {
       setSessionCtxById((prev) => ({ ...prev, [reqSid]: Number(r.context_len || 0) }));
+      onMessagesCut?.(reqSid, messages.slice(0, targetIdx));
     }
     return r;
   };

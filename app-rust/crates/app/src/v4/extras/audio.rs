@@ -1,5 +1,6 @@
 use super::decode_base64_simple;
 use axum::{extract::State, Json};
+use base64::Engine;
 use minus_agent::{cloud::redact_error_secrets, AppState};
 use minus_audio::{SentenceStreamBuffer, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
 use minus_core::{now_ms, port_open};
@@ -15,7 +16,6 @@ use std::{
 const MAX_STT_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_STT_BASE64_CHARS: usize = (MAX_STT_AUDIO_BYTES / 3 + 2) * 4;
 const MAX_TTS_STREAM_CHARS: usize = 32_000;
-const MAX_TTS_DISPATCH_SENTENCES: usize = 32;
 static STT_BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn sanitize_audio_lang(raw: Option<&str>) -> String {
@@ -94,12 +94,21 @@ pub async fn api_audio_tts(
     match state.http.post(&url).json(&body).timeout(Duration::from_secs(120)).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let ok = resp.status().is_success();
-            let ms = started.elapsed().as_millis() as u64;
-            if ok {
-                eprintln!("[minus-audio] tts ok (status={status}, ms={ms})");
-                Json(json!({ "ok": true, "status": status, "ms": ms }))
+            if resp.status().is_success() {
+                let mime = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).filter(|m| m.starts_with("audio/")).unwrap_or("audio/wav").to_string();
+                let sound = resp.bytes().await.map_err(|e| e.to_string());
+                let ms = started.elapsed().as_millis() as u64;
+                match sound {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        eprintln!("[minus-audio] tts ok (bytes={}, ms={ms})", bytes.len());
+                        let audio = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        Json(json!({ "ok": true, "status": status, "ms": ms, "mime": mime, "audio_base64": audio }))
+                    }
+                    Ok(_) => Json(json!({ "ok": false, "status": status, "ms": ms, "error": "TTS sunucusu boş ses döndürdü." })),
+                    Err(e) => Json(json!({ "ok": false, "status": status, "ms": ms, "error": format!("Ses alınamadı: {e}") })),
+                }
             } else {
+                let ms = started.elapsed().as_millis() as u64;
                 eprintln!("[minus-audio] tts hata (status={status}, ms={ms})");
                 Json(json!({ "ok": false, "status": status, "ms": ms, "error": format!("TTS sunucusu HTTP {status} döndürdü.") }))
             }
@@ -112,13 +121,11 @@ pub async fn api_audio_tts(
     }
 }
 
+/// Metni okunacak cümlelere böler; arayüz cümleleri sırayla seslendirir.
 pub async fn api_audio_tts_stream_sentences(
-    State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let started = Instant::now();
-    let voice = body.get("voice").and_then(|v| v.as_str()).unwrap_or("alloy");
-    let send_to_tts = body.get("send_to_tts").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut total_chars = 0usize;
     let mut buf = SentenceStreamBuffer::default();
     let mut sentences: Vec<String> = Vec::new();
@@ -149,37 +156,11 @@ pub async fn api_audio_tts_stream_sentences(
     let tts_running = tokio::task::spawn_blocking(|| port_open(DEFAULT_AUDIO_TTS_PORT))
         .await
         .unwrap_or(false);
-    let mut tts_dispatched = 0usize;
-    let mut tts_failed = 0usize;
-    if send_to_tts && tts_running {
-        let url = format!("http://127.0.0.1:{DEFAULT_AUDIO_TTS_PORT}/v1/audio/speech");
-        for s in sentences.iter().take(MAX_TTS_DISPATCH_SENTENCES) {
-            match state
-                .http
-                .post(&url)
-                .json(&json!({ "input": s, "voice": voice }))
-                .timeout(Duration::from_secs(120))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => tts_dispatched += 1,
-                _ => tts_failed += 1,
-            }
-        }
-    }
     let ms = started.elapsed().as_millis() as u64;
-    eprintln!(
-        "[minus-audio] tts stream-sentences (count={}, dispatched={}, failed={}, ms={ms})",
-        sentences.len(),
-        tts_dispatched,
-        tts_failed
-    );
     Json(json!({
         "ok": true,
         "sentences": sentences,
         "count": sentences.len(),
-        "tts_dispatched": tts_dispatched,
-        "tts_failed": tts_failed,
         "tts_server_running": tts_running,
         "ms": ms
     }))

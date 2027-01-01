@@ -1,4 +1,18 @@
 use super::*;
+
+/// Sohbetin ilk başlığı: isteğin kendisi. Ekli belgelerin metni isteğin önünde gelir, başlığa girmez.
+fn title_of(user_text: &str) -> String {
+    let request = if user_text.starts_with("[Ekli Belge: ") { user_text.rsplit("\n\n").next().unwrap_or(user_text) } else { user_text };
+    request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn a_title_is_the_request_not_the_attached_text() {
+    assert_eq!(title_of("[Ekli Belge: a.txt]\nuzun metin\n\n[Ekli Belge: b.txt]\nbaşka\n\nBunları  karşılaştır"), "Bunları karşılaştır");
+    assert_eq!(title_of("İlk paragraf\n\nikinci"), "İlk paragraf ikinci");
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn save_direct_turn_to_session_db(
@@ -44,13 +58,7 @@ pub(super) fn save_direct_turn_to_session_db_with_llm_user(
 ) {
     if let Err(e) = with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
-        let title_snippet: String = user_text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(64)
-            .collect();
+        let title_snippet = title_of(user_text);
         tx.execute(
             "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, '')",
             params![sid, title_snippet],
@@ -135,13 +143,7 @@ pub(super) fn persist_turn_user_message(
 ) -> bool {
     match with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
-        let title_snippet: String = user_text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(64)
-            .collect();
+        let title_snippet = title_of(user_text);
         tx.execute(
             "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, '')",
             params![sid, title_snippet],

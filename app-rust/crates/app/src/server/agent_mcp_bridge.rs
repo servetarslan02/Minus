@@ -389,8 +389,8 @@ fn extract_window_title_hint(args: &Value) -> Option<String> {
 mod win_native {
     use std::collections::HashSet;
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::{BOOL, PCWSTR};
-    use windows::Win32::Foundation::{GENERIC_WRITE, HWND, LPARAM};
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HWND, LPARAM};
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
@@ -403,7 +403,10 @@ mod win_native {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
         UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
@@ -462,6 +465,23 @@ mod win_native {
             let _ = EnumWindows(Some(enum_proc), LPARAM(&mut list as *mut Vec<WinInfo> as isize));
         }
         list
+    }
+
+    pub(super) fn foreground() -> HWND {
+        unsafe { GetForegroundWindow() }
+    }
+
+    pub(super) fn process_name(pid: u32) -> Option<String> {
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let read = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len);
+            let _ = CloseHandle(handle);
+            read.ok()?;
+        }
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        path.rsplit('\\').next().map(str::to_string)
     }
 
     pub(super) fn force_focus(hwnd: HWND) {
@@ -856,28 +876,10 @@ mod win_native {
     }
 }
 
-fn fold_tr_title(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            'İ' | 'I' | 'ı' => out.push('i'),
-            '\u{0307}' => {}
-            _ => {
-                for lc in ch.to_lowercase() {
-                    if lc != '\u{0307}' {
-                        out.push(lc);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 fn focus_window_by_title_windows(title_hint: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
-        let ql = fold_tr_title(title_hint);
+        let ql = minus_core::fold_tr_lower(title_hint);
         let want_explorer = ql == "explorer"
             || ql == "explorer.exe"
             || ql.contains("dosya gezgini")
@@ -886,7 +888,7 @@ fn focus_window_by_title_windows(title_hint: &str) -> Result<String, String> {
             || ql.contains("gorev cubugu")
             || ql.contains("taskbar");
         for w in win_native::list_visible_windows() {
-            let hit = (!w.title.is_empty() && fold_tr_title(&w.title).contains(&ql))
+            let hit = (!w.title.is_empty() && minus_core::fold_tr_lower(&w.title).contains(&ql))
                 || (want_explorer && (w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass"))
                 || (want_taskbar && w.class_name == "Shell_TrayWnd");
             if hit {
@@ -928,8 +930,55 @@ fn validate_explorer_target_dir(target_dir: Option<&str>) -> Result<String, Stri
     Ok(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
 }
 
+#[cfg(windows)]
+fn explorer_windows() -> Vec<win_native::WinInfo> {
+    let mut all = win_native::list_visible_windows();
+    all.retain(|w| matches!(w.class_name.as_str(), "CabinetWClass" | "ExploreWClass"));
+    all
+}
+
+/// Tuş gönderilmeden önce hedef programı öne getirir. Hedef belirtilmemişse öndeki pencere kalır; öne getirilemezse hata
+/// döner, tuş yanlış pencereye gitmez.
+#[cfg(windows)]
+fn focus_key_target(args: &Value) -> Result<(), String> {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let title = text("title").or_else(|| text("window_title")).map(minus_core::fold_tr_lower);
+    let process = text("process").map(|p| minus_core::fold_tr_lower(p).trim_end_matches(".exe").to_string());
+    if title.is_none() && process.is_none() {
+        return Ok(());
+    }
+    let fits = |w: &win_native::WinInfo| {
+        let shown = minus_core::fold_tr_lower(&w.title);
+        let title_fits = title.as_ref().is_none_or(|t| !shown.is_empty() && shown.contains(t.as_str()));
+        title_fits && match process.as_deref() {
+            None => true,
+            // Görev çubuğu da explorer.exe'dir; kastedilen klasör penceresidir.
+            Some("explorer") => matches!(w.class_name.as_str(), "CabinetWClass" | "ExploreWClass"),
+            // Mağaza uygulamalarının penceresi başka bir sürecindir, adı başlıkta geçer.
+            Some(p) => !shown.is_empty() && (win_native::process_name(w.pid).is_some_and(|n| minus_core::fold_tr_lower(&n).trim_end_matches(".exe") == p) || shown.contains(p)),
+        }
+    };
+    let windows = win_native::list_visible_windows();
+    let front = win_native::foreground();
+    if windows.iter().any(|w| w.hwnd == front && fits(w)) {
+        return Ok(());
+    }
+    let wanted = title.as_deref().or(process.as_deref()).unwrap_or_default();
+    let target = windows.iter().find(|w| fits(w)).ok_or_else(|| format!("'{wanted}' penceresi bulunamadı, tuş gönderilmedi."))?;
+    for _ in 0..3 {
+        win_native::force_focus(target.hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if win_native::foreground() == target.hwnd {
+            return Ok(());
+        }
+    }
+    Err(format!("'{wanted}' penceresi öne getirilemedi, tuş gönderilmedi."))
+}
+
 fn open_explorer_window_windows(target_dir: Option<&str>) -> Result<String, String> {
     let target = validate_explorer_target_dir(target_dir)?;
+    #[cfg(windows)]
+    let already_open: Vec<_> = explorer_windows().into_iter().map(|w| w.hwnd).collect();
     std::process::Command::new("explorer.exe")
         .arg(&target)
         .spawn()
@@ -937,14 +986,12 @@ fn open_explorer_window_windows(target_dir: Option<&str>) -> Result<String, Stri
     #[cfg(windows)]
     {
         for _ in 0..16 {
-            for w in win_native::list_visible_windows() {
-                if w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass" {
-                    win_native::force_focus(w.hwnd);
-                    return Ok(format!(
-                        "Yeni Dosya Gezgini penceresi açıldı ve öne getirildi: {} (PID={})",
-                        w.title, w.pid
-                    ));
-                }
+            if let Some(w) = explorer_windows().into_iter().find(|w| !already_open.contains(&w.hwnd)) {
+                win_native::force_focus(w.hwnd);
+                return Ok(format!(
+                    "Yeni Dosya Gezgini penceresi açıldı ve öne getirildi: {} (PID={})",
+                    w.title, w.pid
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
@@ -959,11 +1006,11 @@ fn read_window_tree_windows(process_opt: Option<&str>, title_opt: Option<&str>) 
         let title_s = title_opt.unwrap_or("").trim();
         let want_explorer =
             proc_s.eq_ignore_ascii_case("explorer") || proc_s.eq_ignore_ascii_case("explorer.exe");
-        let title_low = title_s.to_lowercase();
+        let title_low = minus_core::fold_tr_lower(title_s);
         let wins = win_native::list_visible_windows();
         let target = wins.into_iter().find(|w| {
             if !title_low.is_empty() {
-                return !w.title.is_empty() && w.title.to_lowercase().contains(&title_low);
+                return !w.title.is_empty() && minus_core::fold_tr_lower(&w.title).contains(&title_low);
             }
             if want_explorer {
                 return w.class_name == "CabinetWClass" || w.class_name == "ExploreWClass";
@@ -1189,10 +1236,15 @@ pub(super) fn call_terminator_mcp_persistent(
             .or_else(|| args.get("shortcut"))
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(msg) = send_global_key_windows(key_expr) {
-                return msg;
-            }
+            .filter(|s| !s.is_empty()) {
+        #[cfg(windows)]
+        if let Err(e) = focus_key_target(args) {
+            return format!("Hata: {e}");
+        }
+        if let Ok(msg) = send_global_key_windows(key_expr) {
+            return msg;
+        }
+    }
 
     // Tam ekran görüntüsü: process verilmediyse veya entire_monitor=true ise doğrudan yerel hızlı çekim yap
     if tool == "capture_screenshot" {
@@ -1237,6 +1289,11 @@ pub(super) fn call_terminator_mcp_persistent(
             if !is_error_result(&val) {
                 if want_submit {
                     std::thread::sleep(std::time::Duration::from_millis(80));
+                    #[cfg(windows)]
+                    if let Err(e) = focus_key_target(args) {
+                        out.push_str(&format!("\n[submit=true -> {e}]"));
+                        return out;
+                    }
                     if send_global_key_windows("Enter").is_ok() {
                         out.push_str("\n[submit=true -> Enter gönderildi]");
                     }

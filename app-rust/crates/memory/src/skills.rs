@@ -4,9 +4,7 @@
 //! boyutu değişen dosya yeniden okunur. Katalog, arama, öneri, `@ad` çağrısı ve arayüz aynı listeyi kullanır.
 //! Üzerine yazılan `SKILL.md` ve silinen beceri klasörü `veri/beceri-gecmisi/<ad>/` altında kalır.
 
-use crate::{table_exists, with_db_write};
 use minus_core::safe_resolve_under;
-use rusqlite::params;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -800,44 +798,6 @@ pub fn create_skill(skills_dir: &Path, raw_name: &str, description: &str, conten
     let full = format!("{}\n{}\n", build_frontmatter(&name, &clip(&description, MAX_DESCRIPTION_CHARS), &version, keep), body.trim());
     write_skill(skills_dir, &name, &full)?;
     Ok(WrittenSkill { name, version, updated: old.is_some(), content: full })
-}
-
-// ---- arac-index.db kopyası ----
-
-/// `arac-index.db` içindeki `beceriler` ve `beceri_fts` tablolarını tek işlemde günceller.
-pub fn upsert_skill_index(arac_index_db: &Path, name: &str, skill_md_path: &Path, content: &str) -> Result<(), String> {
-    let (name, summary) = (name.trim(), extract_skill_description(content));
-    with_db_write(arac_index_db, |conn| {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS beceriler(ad TEXT PRIMARY KEY, yol TEXT, ozet TEXT, icerik TEXT, ekler TEXT DEFAULT '');\
-             CREATE VIRTUAL TABLE IF NOT EXISTS beceri_fts USING fts5(ad UNINDEXED, ozet, icerik);",
-        )?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO beceriler (ad, yol, ozet, icerik, ekler) VALUES (?1, ?2, ?3, ?4, '[]') \
-             ON CONFLICT(ad) DO UPDATE SET yol = excluded.yol, ozet = excluded.ozet, icerik = excluded.icerik",
-            params![name, skill_md_path.to_string_lossy(), summary, content],
-        )?;
-        tx.execute("DELETE FROM beceri_fts WHERE ad = ?1", [name])?;
-        tx.execute("INSERT INTO beceri_fts (ad, ozet, icerik) VALUES (?1, ?2, ?3)", params![name, summary, content])?;
-        tx.commit()
-    })
-}
-
-/// Beceriyi `arac-index.db` tablolarından siler; tablo ya da dosya yoksa yapılacak iş yoktur.
-pub fn delete_skill_index(arac_index_db: &Path, name: &str) -> Result<(), String> {
-    if !arac_index_db.exists() {
-        return Ok(());
-    }
-    with_db_write(arac_index_db, |conn| {
-        let tx = conn.transaction()?;
-        for table in ["beceriler", "beceri_fts"] {
-            if table_exists(&tx, table) {
-                tx.execute(&format!("DELETE FROM {table} WHERE ad = ?1"), [name.trim()])?;
-            }
-        }
-        tx.commit()
-    })
 }
 
 #[cfg(test)]

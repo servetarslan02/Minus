@@ -58,7 +58,7 @@ import ChatOutline from "./components/chat/ChatOutline.jsx";
 import ChatComposer from "./components/chat/ChatComposer.jsx";
 import OverviewPanel from "./components/chat/OverviewPanel.jsx";
 import { resolveAcceptedMutationCount } from "./utils/floatingDockLayout.js";
-import { collectFileChanges, pathKey } from "./utils/fileChanges.js";
+import { clampMarks, collectFileChanges, pathKey } from "./utils/fileChanges.js";
 import { useStableActions } from "./hooks/useStableActions.js";
 import { useAppTelemetry } from "./hooks/useAppTelemetry.js";
 import { useSessionActions } from "./hooks/useSessionActions.js";
@@ -320,6 +320,20 @@ export default function App() {
       } catch {}
       return next;
     });
+  };
+  const onMessagesCut = (sid, kept) => {
+    const marks = clampMarks(resolveAcceptedMutationCount(diffDismissedBySession?.[sid]), revertedBySession[sid], kept);
+    const store = (setter, name, value) =>
+      setter((prev) => {
+        if (!prev?.[sid]) return prev;
+        const next = { ...prev, [sid]: value };
+        try {
+          localStorage.setItem(name, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    store(setDiffDismissedBySession, "minus_diff_dismissed_v1", { acceptedCount: marks.accepted, sig: "" });
+    store(setRevertedBySession, "minus_diff_reverted_v1", marks.reverted);
   };
   const markPathsReverted = (paths) => {
     if (!Array.isArray(paths) || !paths.length) return;
@@ -595,7 +609,7 @@ export default function App() {
     saveEditAndResend, regenerateFromAssistant, quickSvc, activateModel,
   } = useSessionActions({
     sessionId, setSessionId, sessions, setSessions,
-    messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
+    messages, setMessages, setInput, setAttachUrl, setAttachedDocs, onMessagesCut,
     setTokenMeta, streaming, setStreaming, setEditingIdx, setEditDraft,
     setRenamingId, setRenameDraft, setModelPopOpen, setSvcPopOpen, setModelSwitching,
     setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,

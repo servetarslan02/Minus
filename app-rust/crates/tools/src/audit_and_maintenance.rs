@@ -21,7 +21,7 @@ static AUDIT_LOCK: Mutex<()> = Mutex::new(());
 
 const TOKEN_PREFIXES: &[&str] = &[
     "sk-", "sk_", "pk_", "rk_", "AIza", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "hf_", "xoxa-", "xoxb-",
-    "xoxp-", "xoxs-", "xapp-", "AKIA", "ASIA", "ya29.", "jvs_", "eyJ", "npm_", "tvly-", "gsk_", "KGAT_",
+    "xoxp-", "xoxs-", "xapp-", "AKIA", "ASIA", "ya29.", "mns_", "jvs_", "eyJ", "npm_", "tvly-", "gsk_", "KGAT_",
 ];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "secret", "token", "apikey", "authorization", "cookie", "privatekey", "accesskey", "credential", "parola", "sifre"];
 
@@ -39,7 +39,7 @@ pub fn mask_secrets(text: &str) -> String {
     // Bir önceki sözcük: sırrın adı ya da `Bearer` olabilir.
     let mut name = String::new();
     while let Some(first) = rest.chars().next() {
-        if rest.starts_with("-----BEGIN ") && rest[..rest.len().min(64)].contains("PRIVATE KEY") {
+        if rest.starts_with("-----BEGIN ") && rest.chars().take(64).collect::<String>().contains("PRIVATE KEY") {
             let end = rest.find("-----END ").and_then(|i| rest[i + 9..].find("-----").map(|j| i + 9 + j + 5)).unwrap_or(rest.len());
             out.push_str(MASK);
             rest = &rest[end..];
@@ -286,6 +286,7 @@ mod tests {
             ("postgres://ali:parolam@sunucu/db", "postgres://[REDACTED]@sunucu/db"),
             ("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY----- bitti", "[REDACTED] bitti"),
             ("disk-usage risk-analizi max_tokens=4096 token sayısı: 12", "disk-usage risk-analizi max_tokens=4096 token sayısı: 12"),
+            ("-----BEGIN şşşşşşşşşşşşşşşşşşşşşşşşşşşşşşşşşş bitti", "-----BEGIN şşşşşşşşşşşşşşşşşşşşşşşşşşşşşşşşşş bitti"),
             ("İğdır şubesinde çalıştı, https://ornek.com/a:b", "İğdır şubesinde çalıştı, https://ornek.com/a:b"),
         ] {
             assert_eq!(mask_secrets(raw), clean);
@@ -601,10 +602,10 @@ mod extra_migration_tests {
             "token sk-1234567890abcdef ok",
         )
         .unwrap();
-        let got = tool_cache::get_cached(&db, "tok_key", "web_search", 60.0).unwrap();
-        assert!(!got.contains("sk-1234567890abcdef"));
-        assert!(got.contains("[REDACTED]"));
+        // Anahtar karartılmış sonuç modele yanlış içerik gösterirdi; böyle sonuç hiç saklanmaz.
+        assert_eq!(tool_cache::get_cached(&db, "tok_key", "web_search", 60.0), None);
 
+        tool_cache::put_cached(&db, "plain", "web_search", "ns", "q3", "hava güneşli").unwrap();
         assert_eq!(tool_cache::prune_expired(&db, -10.0).unwrap(), 0);
         assert_eq!(tool_cache::stats(&db)["entries"], serde_json::json!(1));
         let _ = std::fs::remove_dir_all(&dir);

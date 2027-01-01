@@ -294,7 +294,7 @@ mod tests {
         })
         .unwrap();
 
-        let res = clean_old_images(&sdb, 1.0, Some("s1"));
+        let res = clean_old_images(&sdb, 1.0, Some("s1"), crate::Images::All);
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["images_removed"], json!(1));
         let _ = fs::remove_dir_all(&tmp);

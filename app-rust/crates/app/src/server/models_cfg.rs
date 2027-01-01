@@ -98,7 +98,7 @@ fn validate_model_path_with_roots(
             return Err("mmproj yolu bir dosya olmalıdır.".to_string());
         }
     } else if canon.is_file() {
-        let ext = canon
+        let ext = Path::new(trimmed)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
@@ -112,7 +112,10 @@ fn validate_model_path_with_roots(
     if !allowed_roots.is_empty() && !allowed_roots.iter().any(|r| canon.starts_with(r)) {
         return Err("Model/mmproj yolu izin verilen kök dizinlerin dışında.".to_string());
     }
-    Ok(canon.to_string_lossy().to_string())
+    // Hugging Face bağlantısının hedefinde uzantı yoktur ve parçalı model adından tanınır; bağlantının kendi adı verilir.
+    let linked = canon.is_file() && canon.extension().is_none();
+    let named = linked.then(|| Path::new(trimmed)).and_then(|p| Some(fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?)));
+    Ok(named.unwrap_or(canon).to_string_lossy().to_string())
 }
 
 fn collect_allowed_model_roots(state: &AppState) -> Vec<PathBuf> {
@@ -292,10 +295,11 @@ pub(super) async fn api_models_ini(
         }
         let ini_path = state.paths.modeller_ini.clone();
         let write_res = tokio::task::spawn_blocking(move || {
-            replace_ini(&ini_path, render_ini_sections(&sections).as_bytes())
+            let old = read_ini(&ini_path)?;
+            replace_ini(&ini_path, merge_ini_sections(&old, &sections).as_bytes()).map_err(|e| e.to_string())
         })
         .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = write_res {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
         }
@@ -740,7 +744,7 @@ pub(super) async fn api_models_configure(
                     entry.insert(k.to_string(), s);
                 }
         }
-        if let Err(e) = replace_ini(&state.paths.modeller_ini, render_ini_sections(&sections).as_bytes()) {
+        if let Err(e) = replace_ini(&state.paths.modeller_ini, merge_ini_sections(&ini_raw, &sections).as_bytes()) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": format!("modeller.ini yazılamadı: {e}") })),

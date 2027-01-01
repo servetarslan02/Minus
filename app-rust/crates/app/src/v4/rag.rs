@@ -248,14 +248,11 @@ pub async fn api_rag_sync_folder(
     {
         return Json(json!({ "ok": false, "error": "Sembolik bağ (symlink) klasör indekslenemez." }));
     }
-    let Ok(canon_root) = std::fs::canonicalize(&state.paths.root) else {
-        return Json(json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." }));
-    };
     let Ok(canon_dir) = std::fs::canonicalize(&cand) else {
         return Json(json!({ "ok": false, "error": "Klasör bulunamadı." }));
     };
-    if !canon_dir.starts_with(&canon_root) || crate::server::is_protected_windows_path(&canon_dir) {
-        return Json(json!({ "ok": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki klasörler indekslenebilir." }));
+    if crate::server::is_protected_windows_path(&canon_dir) {
+        return Json(json!({ "ok": false, "error": "Korumalı sistem klasörü indekslenemez." }));
     }
     let rag = RagStore::new(&state.paths.data_dir);
     match rag.sync_folder_async(&canon_dir).await {

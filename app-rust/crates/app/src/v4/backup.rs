@@ -17,6 +17,8 @@ use std::{
 
 #[path = "backup_compare.rs"]
 mod compare;
+#[path = "backup_mirror.rs"]
+mod mirror;
 
 const PREFIX: &str = "tam-yedek-";
 const OPENED: &str = ".geri-";
@@ -250,8 +252,10 @@ fn read_manifest(set: &Path) -> Option<Manifest> {
 }
 
 /// Yedek klasörleri: zamanı, yolu ve listesi. Eski sürümün yedeklerinde liste yoktur.
-fn sets(paths: &AppPaths) -> Vec<(i64, PathBuf, Option<Manifest>)> {
-    let mut sets: Vec<_> = fs::read_dir(backups_dir(paths)).into_iter().flatten().flatten().filter_map(|e| {
+type Set = (i64, PathBuf, Option<Manifest>);
+
+fn sets_in(dir: &Path) -> Vec<Set> {
+    let mut sets: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
         let at = e.file_name().to_str()?.strip_prefix(PREFIX)?.parse().ok()?;
         let path = e.path();
         path.is_dir().then(|| (at, path.clone(), read_manifest(&path)))
@@ -260,12 +264,24 @@ fn sets(paths: &AppPaths) -> Vec<(i64, PathBuf, Option<Manifest>)> {
     sets
 }
 
+/// Geri yüklenebilecek bütün yedekler; burada artık olmayanlar ikinci diskten gelir.
+fn sets(paths: &AppPaths) -> Vec<Set> {
+    let mut all = sets_in(&backups_dir(paths));
+    for set in mirror::dir(paths).map(|dir| sets_in(&dir)).unwrap_or_default() {
+        if !all.iter().any(|(at, ..)| *at == set.0) {
+            all.push(set);
+        }
+    }
+    all.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+    all
+}
+
 /// Yeni ve tam bir yedek varken eskileri azaltır. Eksik yedeklerin yalnızca sonuncusu kalır.
-fn drop_old_sets(paths: &AppPaths, keep: &Path) -> usize {
-    let (whole, partial): (Vec<_>, Vec<_>) = sets(paths).into_iter().partition(|(.., manifest)| manifest.as_ref().is_none_or(|m| m.complete));
-    let old = outdated(whole.into_iter().map(|(at, path, _)| (at, path)).collect());
+fn drop_old_sets(sets: &[Set], keep: &Path) -> usize {
+    let (whole, partial): (Vec<&Set>, Vec<&Set>) = sets.iter().partition(|(.., manifest)| manifest.as_ref().is_none_or(|m| m.complete));
+    let old = outdated(whole.into_iter().map(|(at, path, _)| (*at, path)).collect());
     let old = old.into_iter().chain(partial.into_iter().skip(1).map(|(_, path, _)| path));
-    old.filter(|path| path != keep && fs::remove_dir_all(path).is_ok()).count()
+    old.filter(|path| *path != keep && fs::remove_dir_all(path).is_ok()).count()
 }
 
 /// Yedeği hazırlık klasöründe kurar, her arşivi geri okur, sonra adını verir; yarıda kesilen yedek listede görünmez.
@@ -294,7 +310,7 @@ fn back_up(paths: &AppPaths, keep: &Path) -> Result<Value, String> {
     let (manifest, packed, done) = made.inspect_err(|_| {
         let _ = fs::remove_dir_all(&staging);
     })?;
-    let removed = if manifest.complete { drop_old_sets(paths, keep) } else { 0 };
+    let removed = if manifest.complete { drop_old_sets(&sets_in(&dir), keep) } else { 0 };
     let mut report = json!({
         "ok": manifest.complete,
         "backup_dir": done.to_string_lossy(),
@@ -305,7 +321,13 @@ fn back_up(paths: &AppPaths, keep: &Path) -> Result<Value, String> {
         "skipped": manifest.skipped,
         "errors": manifest.errors,
     });
-    if !manifest.complete {
+    if manifest.complete {
+        match mirror::dir(paths).map(|mirror| mirror::copy(&done, &mirror, &manifest)) {
+            Some(Ok(copy)) => report["second_copy"] = copy.to_string_lossy().into(),
+            Some(Err(e)) => report["second_copy_error"] = format!("Yedek alındı ama ikinci diske kopyalanamadı: {e}").into(),
+            None => {}
+        }
+    } else {
         report["error"] = format!("Yedek eksik kaldı, eski yedekler korunuyor. Alınamayanlar: {}", manifest.errors.join("; ")).into();
     }
     Ok(report)
@@ -345,7 +367,7 @@ fn fill(paths: &AppPaths, staging: &Path, stamp: i64) -> Result<(Manifest, u64),
 
 /// Son tam yedek bir günden eskiyse yenisini alır. Henüz yedeklenecek bir şey yoksa `None`.
 pub fn back_up_daily(paths: &AppPaths) -> Option<Value> {
-    let fresh = sets(paths).iter().any(|(at, _, manifest)| now_ms() - at < AUTO_EVERY_MS && manifest.as_ref().is_some_and(|m| m.complete));
+    let fresh = sets_in(&backups_dir(paths)).iter().any(|(at, _, manifest)| now_ms() - at < AUTO_EVERY_MS && manifest.as_ref().is_some_and(|m| m.complete));
     if fresh || !(paths.session_db.exists() || paths.memory_db.exists()) {
         return None;
     }
@@ -508,9 +530,11 @@ pub async fn api_maintenance_backup_all(State(state): State<Arc<AppState>>) -> J
 pub async fn api_maintenance_backups(State(state): State<Arc<AppState>>) -> Json<Value> {
     let paths = state.paths.clone();
     blocking(move || {
+        let here = backups_dir(&paths);
         let list: Vec<Value> = sets(&paths).into_iter().map(|(at, path, manifest)| json!({
             "name": path.file_name().unwrap_or_default().to_string_lossy(),
             "created_ms": at,
+            "second_disk": !path.starts_with(&here),
             "complete": manifest.as_ref().map(|m| m.complete),
             "files": manifest.as_ref().map(|m| m.files.len()),
             "bytes": manifest.as_ref().map(|m| m.files.iter().map(|f| f.bytes).sum::<u64>()),

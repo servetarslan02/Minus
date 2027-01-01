@@ -252,6 +252,48 @@ fn resolve_trusted_cloudflared_exe(runtime_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+const CLOUDFLARED_URL: &str = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
+
+/// Kurulu değilse Cloudflare'in kendi yayınını `runtime` klasörüne indirir. Yalnızca Cloudflare imzalı dosya kullanılır.
+async fn download_cloudflared(runtime_dir: &Path) -> Result<PathBuf, String> {
+    use std::io::Write;
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    if let Some(ready) = resolve_trusted_cloudflared_exe(runtime_dir) {
+        return Ok(ready);
+    }
+    std::fs::create_dir_all(runtime_dir).map_err(|e| e.to_string())?;
+    let (target, part) = (runtime_dir.join("cloudflared.exe"), runtime_dir.join("cloudflared.indirilen.exe"));
+    let result = async {
+        let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15)).read_timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+        let mut reply = client.get(CLOUDFLARED_URL).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        while let Some(chunk) = reply.chunk().await.map_err(|e| e.to_string())? {
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+        }
+        drop(file);
+        let mut check = tokio::process::Command::new("powershell.exe");
+        check.args(["-NoProfile", "-NonInteractive", "-Command", "$s = Get-AuthenticodeSignature -LiteralPath $env:MINUS_CHECK_FILE; \"$($s.Status)|$($s.SignerCertificate.Subject)\""]);
+        check.env("MINUS_CHECK_FILE", &part).env_remove("PSModulePath").kill_on_drop(true);
+        #[cfg(windows)]
+        check.creation_flags(0x0800_0000);
+        let signed = String::from_utf8_lossy(&check.output().await.map_err(|e| e.to_string())?.stdout).trim().to_string();
+        if !is_cloudflare_signature(&signed) {
+            return Err(format!("indirilen dosyada geçerli Cloudflare imzası yok ({signed})"));
+        }
+        std::fs::rename(&part, &target).map_err(|e| e.to_string())
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result.map(|()| target).map_err(|e| format!("cloudflared indirilemedi: {e}"))
+}
+
+fn is_cloudflare_signature(text: &str) -> bool {
+    text.split_once('|').is_some_and(|(status, subject)| status == "Valid" && subject.contains("O=\"Cloudflare, Inc.\""))
+}
+
 pub async fn api_remote_tunnel_start(
     State(state): State<Arc<AppState>>,
     Json(_body): Json<Value>,
@@ -272,18 +314,32 @@ pub async fn api_remote_tunnel_start(
     let runtime_dir = state.paths.runtime_dir.clone();
     let sup = state.supervisor.clone();
     let web_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
-    let res = tokio::task::spawn_blocking(move || {
-        let Some(exe) = resolve_trusted_cloudflared_exe(&runtime_dir) else {
-            return json!({
-                "ok": false,
-                "error": "Güvenilir konumda cloudflared.exe bulunamadı (runtime, Program Files veya WinGet konumuna kurun)."
-            });
-        };
-        start_cloudflare_tunnel(&exe, &sup, web_port)
-    })
+    let exe = match download_cloudflared(&runtime_dir).await {
+        Ok(exe) => exe,
+        Err(error) => return Json(json!({ "ok": false, "error": error })),
+    };
+    let res = tokio::task::spawn_blocking(move || start_cloudflare_tunnel(&exe, &sup, web_port))
     .await
     .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    if let Some(host) = res["url"].as_str().and_then(|url| url.strip_prefix("https://")) {
+        wait_until_published(&state.http, host).await;
+    }
     Json(res)
+}
+
+/// Yeni tünelin adı yayılana kadar bekler. Erken açılan adresi telefon "yok" diye belleğine alır ve dakikalarca açamaz;
+/// bu yüzden soru bu bilgisayarın ad sunucusuna değil, açık ad hizmetlerine sorulur.
+async fn wait_until_published(http: &reqwest::Client, host: &str) {
+    for turn in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let service = if turn % 2 == 0 { "https://dns.google/resolve" } else { "https://cloudflare-dns.com/dns-query" };
+        let asked = http.get(service).query(&[("name", host), ("type", "A")]).header("accept", "application/dns-json");
+        let Ok(reply) = asked.timeout(std::time::Duration::from_secs(4)).send().await else { continue };
+        let Ok(text) = reply.text().await else { continue };
+        if serde_json::from_str::<Value>(&text).is_ok_and(|v| v["Answer"].as_array().is_some_and(|a| !a.is_empty())) {
+            return;
+        }
+    }
 }
 
 pub async fn api_remote_tunnel_status() -> Json<Value> {
@@ -323,6 +379,14 @@ pub async fn api_eval_run() -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_signed_by_cloudflare_are_run() {
+        assert!(is_cloudflare_signature("Valid|CN=\"Cloudflare, Inc.\", O=\"Cloudflare, Inc.\", C=US"));
+        assert!(!is_cloudflare_signature("NotSigned|"));
+        assert!(!is_cloudflare_signature("HashMismatch|CN=\"Cloudflare, Inc.\", O=\"Cloudflare, Inc.\""));
+        assert!(!is_cloudflare_signature("Valid|CN=Baska, O=Baska"));
+    }
 
     #[test]
     fn capabilities_redacts_internal_details_when_remote_unauthenticated() {

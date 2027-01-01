@@ -362,6 +362,15 @@ async fn admit(mut req: Request, next: Next, verdict: Result<Pass, (StatusCode, 
     attach_security_headers(response)
 }
 
+/// Bu bilgisayarın yerel ağdaki adresi. UDP soketi yalnızca yol seçer, paket göndermez.
+fn lan_address() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    let port = crate::server::actual_web_port()?;
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| format!("http://{ip}:{port}"))
+}
+
 fn describe(config: &RemoteAuthConfig) -> Value {
     let active_bind_lan = crate::server::actual_bind_lan();
     json!({
@@ -371,6 +380,7 @@ fn describe(config: &RemoteAuthConfig) -> Value {
         "active_bind_lan": active_bind_lan,
         "restart_required": config.bind_lan != active_bind_lan,
         "disable_tools_remote": config.disable_tools_remote,
+        "lan_address": if active_bind_lan { lan_address() } else { None },
         "key_count": config.api_keys.len(),
         "keys": config.list_keys(),
     })

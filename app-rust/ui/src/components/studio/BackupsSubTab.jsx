@@ -163,7 +163,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
                   <span className="block text-xs font-medium truncate">{backupDate(backup.created_ms)}</span>
                   {backup.files != null && (
                     <span className="block text-[10.5px] tabular text-[var(--text-muted)]">
-                      {backup.files} dosya · {backupSize(backup.bytes)}
+                      {backup.files} dosya · {backupSize(backup.bytes)}{backup.second_disk ? " · ikinci diskte" : ""}
                     </span>
                   )}
                 </span>

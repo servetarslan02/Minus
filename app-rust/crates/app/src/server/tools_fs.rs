@@ -1,5 +1,8 @@
 use super::*;
 
+/// `read_file` bir görsel açtığında sonucunun başı; sohbet görselin kendisini modele buna bakarak ekler.
+pub(super) const IMAGE_OPENED: &str = "Görsel dosyası yüklendi (";
+
 pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
     use std::path::Component;
     let raw = path.to_string_lossy().replace('/', "\\");
@@ -288,7 +291,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     Ok(meta) => {
                         let ps = shown(&abs).to_string();
                         format!(
-                            "Görsel dosyası yüklendi ({} bayt): {ps}\n\n![Görsel]({ps})",
+                            "{IMAGE_OPENED}{} bayt): {ps}\n\n![Görsel]({ps})",
                             meta.len()
                         )
                     }

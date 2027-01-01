@@ -1,7 +1,7 @@
 //! Minus'un kendi MCP sunucusu: hafıza, belge araması, notlar, beceriler ve şablonlar dış istemcilere açılır.
 //! Aynı işleyiciyi `Minus.exe mcp-stdio` ve HTTP `/mcp` ucu kullanır.
 
-use minus_memory::{build_session_start_context, list_notes, list_skills, query_memory_edges, read_note, search_notes, upsert_memory_edge, LibraryStore};
+use minus_memory::{build_session_start_context, list_notes, list_skills, find_memory_edges, read_note, search_notes, upsert_memory_edge, EdgeQuery, LibraryStore, Relevance};
 use minus_rag::RagStore;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
@@ -252,7 +252,9 @@ impl Server<'_> {
                 if raw_lim == 0 {
                     json!([])
                 } else {
-                    json!(query_memory_edges(memory_db, q, hist, (raw_lim as usize).clamp(1, 50)))
+                    let as_of = args.get("as_of").and_then(|v| v.as_str());
+                    let query = EdgeQuery { text: q, workspace: "", history: hist, as_of, known_at: None, limit: raw_lim.min(50) as usize, relevance: Relevance::Loose };
+                    find_memory_edges(memory_db, &query).map_or_else(|e| json!({ "error": e }), |rows| json!(rows))
                 }
             }
             "notes_list" => json!(list_notes(notes_dir)),
@@ -350,6 +352,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string" },
                     "include_history": { "type": "boolean" },
+                    "as_of": { "type": "string", "description": "O gün geçerli olan bilgiyi döndürür; örneğin 2024-05-01." },
                     "limit": { "type": "integer" }
                 }
             }

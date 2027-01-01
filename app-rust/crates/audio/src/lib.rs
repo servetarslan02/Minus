@@ -80,6 +80,9 @@ fn http_health_ready(port: u16) -> bool {
     head.starts_with("HTTP/1.") && (head.contains(" 200") || head.contains(" 204"))
 }
 
+/// Büyük ses modeli soğuk diskten bir dakikaya yakın sürede açılır; erken kapanan süreç beklenmeden bildirilir.
+const MODEL_LOAD_WAIT_MS: u64 = 60_000;
+
 fn verify_spawned_server(
     child: Child,
     supervisor_name: &str,
@@ -90,7 +93,7 @@ fn verify_spawned_server(
     supervisor: &Arc<ProcessSupervisor>,
 ) -> Value {
     let pid = supervisor.register_child(supervisor_name, child, true);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(8000));
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(MODEL_LOAD_WAIT_MS));
     loop {
         if http_health_ready(port) {
             return json!({

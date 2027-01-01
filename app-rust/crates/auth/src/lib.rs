@@ -16,7 +16,7 @@ use std::{
 
 /// Anahtar sayısının sınırı.
 pub const MAX_KEYS: usize = 32;
-const KEY_PREFIX: &str = "jvs_";
+const KEY_PREFIX: &str = "mns_";
 const HASH_PREFIX: &str = "sha256:";
 /// Listede anahtarı tanımaya yeten, anahtarı ele vermeyen özet başı.
 const KEY_ID_LEN: usize = 12;
@@ -198,7 +198,7 @@ mod tests {
         for (api_key, auth) in [(None, None), (Some(""), None), (Some(hash.as_str()), None), (None, Some("ŞifreÇokBaytlıUTF8")), (None, Some("Basic abc"))] {
             assert!(config.authorize(api_key, auth).is_err(), "{api_key:?} {auth:?}");
         }
-        assert!(key.starts_with("jvs_") && key.len() == 68);
+        assert!(key.starts_with("mns_") && key.len() == 68);
         assert!(config.api_keys.contains(&hash) && !config.api_keys.contains(&key), "yalnızca özet saklanır");
         let shown = format!("{config:?}");
         assert!(!shown.contains(&key) && !shown.contains(&hash[7..]), "{shown}");

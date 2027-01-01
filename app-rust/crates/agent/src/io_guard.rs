@@ -20,6 +20,7 @@ const MAX_SINGLE_PAUSE_MS: u64 = 60;
 const MIN_SINGLE_PAUSE_MS: u64 = 20;
 const SAMPLE_INTERVAL_ACTIVE_MS: u64 = 25;
 const SAMPLE_INTERVAL_IDLE_MS: u64 = 200;
+const TREE_KEPT: Duration = Duration::from_secs(1);
 const RATE_WINDOW_MS: u64 = 1200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -322,6 +323,9 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
     let mut cached_ext_roots: Vec<(u32, String)> = Vec::new();
     let mut last_ext_scan: Option<Instant> = None;
     let mut sys_disk = win_io::SystemDiskMonitor::new();
+    // Bütün süreçleri listelemek pahalıdır; motorun süreç ağacı saniyede bir yenilenir.
+    let mut tree: Option<(Instant, Vec<u32>)> = None;
+    let (mut tree_all, mut tree_children): (Vec<u32>, Vec<u32>) = Default::default();
 
     while !shared.shutdown.load(Ordering::Acquire) {
         if shared.reset_requested.swap(false, Ordering::AcqRel) {
@@ -401,7 +405,11 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             continue;
         }
 
-        let (all_pids, child_pids) = win_io::collect_process_tree(&root_pids);
+        if tree.as_ref().is_none_or(|(at, roots)| *roots != root_pids || at.elapsed() >= TREE_KEPT) {
+            (tree_all, tree_children) = win_io::collect_process_tree(&root_pids);
+            tree = Some((Instant::now(), root_pids));
+        }
+        let (all_pids, child_pids) = (tree_all.clone(), tree_children.clone());
         let live_set: HashSet<u32> = all_pids.iter().copied().collect();
         prev_counters.retain(|pid, _| live_set.contains(pid));
         deprioritized_pids.retain(|pid| live_set.contains(pid));
@@ -549,7 +557,8 @@ fn run_io_guard_loop(shared: Arc<IoGuardShared>) {
             tel.engine_names = engine_names;
         }
 
-        std::thread::sleep(Duration::from_millis(SAMPLE_INTERVAL_ACTIVE_MS));
+        // Koruma kapalıyken yalnızca gösterge yenilenir.
+        std::thread::sleep(Duration::from_millis(if cfg.enabled { SAMPLE_INTERVAL_ACTIVE_MS } else { SAMPLE_INTERVAL_IDLE_MS }));
     }
     shared.started.store(false, Ordering::Release);
 }

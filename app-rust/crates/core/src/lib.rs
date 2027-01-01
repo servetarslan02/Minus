@@ -12,7 +12,7 @@ mod supervisor;
 mod user_env;
 
 pub use files::{persist_file, safe_open_under, safe_resolve_under, write_atomic};
-pub use ini::{parse_ini_sections, render_ini_sections, IniSections};
+pub use ini::{merge_ini_sections, parse_ini_sections, render_ini_sections, IniSections};
 pub use instance::{InstanceError, InstanceInfo, InstanceLock};
 pub use model_config::{
     find_field, read_active_model_from_yaml, read_compaction_threshold_from_yaml, read_max_iterations_from_yaml,

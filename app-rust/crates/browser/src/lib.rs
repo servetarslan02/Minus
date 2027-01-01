@@ -667,6 +667,7 @@ fn is_secret_core(core: &str) -> bool {
         || lower.starts_with("xoxs-")
         || lower.starts_with("glpat-")
         || lower.starts_with("npm_")
+        || lower.starts_with("mns_")
         || lower.starts_with("jvs_")
         || core.starts_with("ya29.")
     {

@@ -89,9 +89,9 @@ fn model_entry(id: &str, context: u64, created: u64) -> Value {
 }
 
 async fn active_model_entry(state: &Arc<AppState>) -> Value {
+    let (model, context) = crate::server::active_model_and_context(state).await;
     let yaml = state.paths.qwen_yaml.clone();
     tokio::task::spawn_blocking(move || {
-        let (model, _, context) = read_active_model_from_yaml(&yaml);
         // Ayar dosyasının tarihi: her istekte değişen bir tarih istemcinin model önbelleğini boşa düşürür.
         let created = std::fs::metadata(&yaml).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         model_entry(&model, context, created)
@@ -236,10 +236,7 @@ pub async fn api_agent_launch_profile(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let qwen_yaml = state.paths.qwen_yaml.clone();
-    let (active_model, _, context) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&qwen_yaml))
-        .await
-        .unwrap_or_else(|_| (String::new(), String::new(), 0));
+    let (active_model, context) = crate::server::active_model_and_context(&state).await;
     let agent = body.get("agent").and_then(|v| v.as_str()).unwrap_or("claude");
     let model = body.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&active_model);
     let lean = body.get("lean").and_then(|v| v.as_bool()).unwrap_or(false);

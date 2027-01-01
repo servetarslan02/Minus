@@ -392,17 +392,12 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 Err(e) => return format!("Hata: {e}"),
             };
             let path = state.paths.skills_dir.join(&written.name).join("SKILL.md");
-            let indexed = minus_memory::upsert_skill_index(&state.paths.arac_index_db, &written.name, &path, &written.content);
-            if let Err(e) = &indexed {
-                eprintln!("[minus] create_skill index hatası ({}): {e}", written.name);
-            }
             let _ = tool_cache::invalidate_ns(&tool_cache_db_path(state), "api_skills");
             json!({
                 "ok": true,
                 "skill": written.name,
                 "version": written.version,
                 "updated": written.updated,
-                "index_synced": indexed.is_ok(),
                 "path": path.display().to_string()
             })
             .to_string()

@@ -762,12 +762,13 @@ pub(super) async fn run_round_tools(
                 }
                 let mut tool_image_paths: Vec<PathBuf> = Vec::new();
                 for tm in tool_msgs {
-                    // Güvenlik: yalnızca güvenilir yerel `read_file` çıktılarındaki ve çalışma alanı/sandbox
-                    // sınırları içindeki görselleri otomatik vision'a ekle; keyfi yerel dosya sızdırmayı engelle.
+                    // Modelin `read_file` ile açtığı görsel bilgisayarın neresinde olursa olsun gösterilir. Okuduğu bir
+                    // metnin içinde anılan görsel ise yalnızca çalışma alanındaysa eklenir.
                     let tm_name = tm.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     if tm_name == "read_file"
                         && let Some(txt) = tm.get("content").and_then(|v| v.as_str()) {
-                            collect_markdown_image_paths(txt, &allowed_image_roots, &mut tool_image_paths);
+                            let opened = txt.starts_with(crate::server::tools_fs::IMAGE_OPENED);
+                            collect_markdown_image_paths(txt, (!opened).then_some(&allowed_image_roots), &mut tool_image_paths);
                         }
                     db_tool_history.push(tm.clone());
                     // `load_session_messages` aynı alanları yükler; fark olursa yeniden açılan sohbet önbellekten sürmez.
@@ -822,10 +823,7 @@ fn sanitize_untrusted_boundary_tags(text: &str) -> String {
     out
 }
 
-pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: &[PathBuf], out: &mut Vec<PathBuf>) {
-    if allowed_roots.is_empty() {
-        return;
-    }
+pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: Option<&Vec<PathBuf>>, out: &mut Vec<PathBuf>) {
     let mut rest = text;
     while let Some(start) = rest.find("![") {
         rest = &rest[start + 2..];
@@ -847,7 +845,7 @@ pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: &[PathBuf]
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
             continue;
         }
         let Ok(sym_meta) = std::fs::symlink_metadata(&pb) else { continue; };
@@ -858,7 +856,7 @@ pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: &[PathBuf]
         if crate::server::tools_fs::is_protected_windows_path(&canon) {
             continue;
         }
-        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        if allowed_roots.is_some_and(|roots| !roots.iter().any(|root| canon.starts_with(root))) {
             continue;
         }
         if !out.contains(&canon) {
@@ -884,17 +882,32 @@ fn detect_image_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Modelin açamadığı biçimdeki (BMP) ya da sınırdan büyük görseli, ayrıntısı okunur kalacak boyda PNG'ye çevirir.
+fn shrink_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_SIDE: u32 = 2048;
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > MAX_SIDE { img.thumbnail(MAX_SIDE, MAX_SIDE) } else { img };
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.to_rgb8().write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
 fn build_tool_images_user_message(paths: &[PathBuf]) -> Option<Value> {
     use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
     use std::io::Read;
     const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
     let mut parts: Vec<Value> = Vec::new();
     let mut attached: Vec<String> = Vec::new();
     for pb in paths {
         let Ok(file) = std::fs::File::open(pb) else { continue; };
         let mut bytes = Vec::new();
-        if file.take((MAX_IMAGE_BYTES + 1) as u64).read_to_end(&mut bytes).is_err() {
+        if file.take((MAX_SOURCE_BYTES + 1) as u64).read_to_end(&mut bytes).is_err() || bytes.len() > MAX_SOURCE_BYTES {
             continue;
+        }
+        if bytes.starts_with(b"BM") || bytes.len() > MAX_IMAGE_BYTES {
+            let Some(png) = shrink_to_png(&bytes) else { continue; };
+            bytes = png;
         }
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             continue;
@@ -916,7 +929,8 @@ fn build_tool_images_user_message(paths: &[PathBuf]) -> Option<Value> {
     let mut content = vec![json!({
         "type": "text",
         "text": format!(
-            "[Sistem: Araç çıktısındaki görsel doğrudan eklendi ({}). Görseli doğrudan inceleyebilirsin.]",
+            "{} doğrudan eklendi ({}). Görseli doğrudan inceleyebilirsin.]",
+            minus_memory::TOOL_IMAGE_NOTE,
             attached.join(", ")
         )
     })];
@@ -1061,6 +1075,12 @@ mod tool_runner_security_tests {
         let msg = build_tool_images_user_message(&[real_png]).expect("valid PNG magic bytes");
         let url = msg["content"][1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
+
+        let bmp = tmp.join("buyuk.bmp");
+        image::RgbImage::from_pixel(2400, 1200, image::Rgb([200, 10, 10])).save(&bmp).unwrap();
+        let msg = build_tool_images_user_message(&[bmp]).expect("BMP çevrilir");
+        let url = msg["content"][1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,") && url.len() < 1_000_000);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

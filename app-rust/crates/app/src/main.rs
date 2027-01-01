@@ -159,15 +159,16 @@ fn serve_mcp_stdio() -> ExitCode {
 fn start_agent(args: &[String]) -> ExitCode {
     let (agent, lean, extra_args) = parse_start_cli_args(args);
     let paths = AppPaths::from_env();
-    let port = match InstanceLock::acquire(&paths.logs_dir) {
-        Err(InstanceError::Running(Some(running))) => running.port,
+    let config = ModelConfig::load(&paths.qwen_yaml);
+    let model = config.active_model();
+    let (port, context) = match InstanceLock::acquire(&paths.logs_dir) {
+        Err(InstanceError::Running(Some(running))) => (running.port, running_context(running.port)),
         _ => {
             eprintln!("[minus start] Uyarı: Minus açık değil; ajan yerel modele bağlanamayacak.");
-            paths.web_port
+            (paths.web_port, None)
         }
     };
-    let config = ModelConfig::load(&paths.qwen_yaml);
-    let profile = match build_agent_launch_profile(&agent, port, config.active_model(), lean, config.context_size(config.active_model())) {
+    let profile = match build_agent_launch_profile(&agent, port, model, lean, context.or_else(|| config.context_size(model))) {
         Ok(profile) => profile,
         Err(e) => {
             eprintln!("[minus start] Hata: {e}");
@@ -183,6 +184,16 @@ fn start_agent(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Çalışan motorun gerçek bağlamı; ayar dosyasındakinden küçük olabilir.
+fn running_context(port: u16) -> Option<u64> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().ok()?;
+        let models: serde_json::Value = client.get(format!("http://127.0.0.1:{port}/v1/models")).send().await.ok()?.json().await.ok()?;
+        models.pointer("/data/0/context_length")?.as_u64().filter(|c| *c > 0)
+    })
 }
 
 #[cfg(test)]

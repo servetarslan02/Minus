@@ -197,11 +197,7 @@ pub async fn v1_embeddings(State(state): State<Arc<AppState>>, headers: HeaderMa
         Some("float") | None => false,
         Some(other) => return fail(exchange, ProxyError::bad_request(format!("encoding_format desteklenmiyor: {other}"))),
     };
-    let allow_cloud = {
-        let config = crate::v4::auth_mw::global_auth_config().read().unwrap_or_else(|e| e.into_inner());
-        !(config.enabled && config.disable_tools_remote)
-    };
-    if let Some(inputs) = inputs.filter(|i| allow_cloud && !i.is_empty())
+    if let Some(inputs) = inputs.filter(|i| !i.is_empty())
         && let Some(embedded) = minus_rag::embed_texts(&state.paths.data_dir, minus_rag::EmbedRole::Document, &inputs).await
         && embedded.vectors.len() == inputs.len()
     {

@@ -383,15 +383,15 @@ pub use maintenance::{
 pub use notes::{
     delete_note, list_notes, note_versions, read_note, read_note_version, save_note, search_notes, similar_notes, NoteVersion, MAX_NOTE_BYTES,
 };
-pub use retention::{clean_old_images, retention_clean_sessions, retention_clean_sessions_excluding, retention_find_old_sessions};
+pub use retention::{clean_old_images, Images, TOOL_IMAGE_NOTE, retention_clean_sessions, retention_clean_sessions_excluding, retention_find_old_sessions};
 pub use snapshot::{backup_memory_db, check_db, outdated, overwrite_db, snapshot_db};
 pub use notes_skills::{
     load_global_summary, save_global_summary,
 };
 pub use skills::{
-    build_skill_catalog, create_skill, delete_skill, delete_skill_index, extract_skill_description, is_valid_skill_name,
+    build_skill_catalog, create_skill, delete_skill, extract_skill_description, is_valid_skill_name,
     list_skill_catalog_entries, list_skills, read_skill, resolve_skill_dir, resolve_skill_mentions, save_skill, search_skills,
-    skill_slug, skipped_skills, suggest_skill, upsert_skill_index, MAX_SKILL_BYTES,
+    skill_slug, skipped_skills, suggest_skill, MAX_SKILL_BYTES,
 };
 
 /// Testlerin kısa yazımı: genel alan, vektörsüz.

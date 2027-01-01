@@ -1,4 +1,9 @@
 import { promptAction } from "./utils/confirmDialog.js";
+import { takeKeyFromLink } from "./utils/remoteAccess.js";
+
+try {
+  if (typeof window !== "undefined") takeKeyFromLink(window.location, window.history, localStorage);
+} catch {}
 
 export function getAuthHeaders() {
   let key = "";
@@ -74,8 +79,8 @@ export async function api(url, opts = {}) {
     });
     if (entered && entered.trim()) {
       try {
-        if (typeof sessionStorage !== "undefined") {
-          sessionStorage.setItem("minus_api_key", entered.trim());
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("minus_api_key", entered.trim());
         }
       } catch {}
       return api(url, { ...opts, _retriedAuth: true });

@@ -46,7 +46,7 @@ test("normalizeSkillSlug preserves Turkish dotted I (İ) without inserting stray
   assert.equal(normalizeSkillSlug("ĞÜŞÖÇİı"), "gusocii");
 });
 
-test("CommandPalette uses compact=1 skills endpoint and Studio confirms overwrites + checks index_synced", () => {
+test("CommandPalette uses compact=1 skills endpoint and Studio confirms overwrites", () => {
   const paletteSrc = read("../components/CommandPalette.jsx");
   assert.ok(
     paletteSrc.includes('api("/api/skills?compact=1")'),
@@ -55,9 +55,5 @@ test("CommandPalette uses compact=1 skills endpoint and Studio confirms overwrit
   assert.ok(
     skillsHookSrc.includes("Mevcut Becerinin Üzerine Yaz"),
     "createSkill must confirm before overwriting an existing skill"
-  );
-  assert.ok(
-    skillsHookSrc.includes("res?.index_synced === false"),
-    "useStudioSkillsMemory must surface index_synced failure warnings"
   );
 });

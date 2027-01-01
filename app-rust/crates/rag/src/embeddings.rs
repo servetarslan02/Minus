@@ -144,6 +144,7 @@ fn is_secret_token(core: &str) -> bool {
         || low.starts_with("npm_")
         || core.starts_with("ya29.")
         || low.starts_with("glpat-")
+        || low.starts_with("mns_")
         || low.starts_with("jvs_")
         || low.starts_with("gsk_")
         || low.starts_with("xai-")

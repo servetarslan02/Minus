@@ -49,7 +49,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     logs, logName, logQ, setLogQ, logContent,
     loadSkills, createSkill, saveSkill, deleteSkill, bulkDeleteSkills,
     loadMemory, addMemory, delMemory, archiveMemory, bulkDeleteMems, backupMemory, pruneMemory,
-    savedNote, newNote, loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
+    savedNote, newNote, loadNotes, openNote, noteVersions, openNoteVersion, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, runPs, runQuickAction,
   } = kn;
   const loadedTabsRef = useRef(new Set());
@@ -448,6 +448,8 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       noteContent={noteContent}
                       setNoteContent={setNoteContent}
                       openNote={openNote}
+                      noteVersions={noteVersions}
+                      openNoteVersion={openNoteVersion}
                       saveNote={saveNote}
                       savedNote={savedNote}
                       newNote={newNote}

@@ -578,18 +578,6 @@ mod tests {
         assert_eq!(entries[0].0, "kodlama");
         assert!(resolve_skill_mentions("@dev-beceri ile yap", &sdir).is_empty());
 
-        // P2 #9: beceriler/beceri_fts tablosu olmayan mevcut arac-index.db üzerinde delete_skill_index Ok(()) dönmeli
-        let db = tmp.join("arac-index.db");
-        {
-            let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.execute("CREATE TABLE dummy(id INTEGER)", []).unwrap();
-        }
-        crate::delete_skill_index(&db, "kodlama").expect("eksik tabloda delete_skill_index hata vermemeli");
-
-        // upsert_skill_index + delete_skill_index tam döngüsü
-        crate::upsert_skill_index(&db, "kodlama", &sdir.join("kodlama").join("SKILL.md"), "# Kodlama").unwrap();
-        crate::delete_skill_index(&db, "kodlama").unwrap();
-
         let _ = fs::remove_dir_all(&tmp);
     }
 

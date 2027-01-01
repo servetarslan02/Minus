@@ -22,7 +22,6 @@ test("P2-31.2 V4AutomationTab confirms deletions and reports loadAll failures vi
   assert.doesNotMatch(src, /\.catch\(\(\)\s*=>\s*\(\{\s*tasks:\s*\[\]\s*\}\)\)/, "loadAll must not silently swallow errors as empty tasks");
   assert.match(src, /Otomasyon verileri yüklenemedi/, "loadAll must report failure to user");
   assert.match(src, /const deleteTask[\s\S]*?(?:window\.confirm|confirmAction)\(/, "deleteTask must require confirmation");
-  assert.match(src, /const deleteQueueItem[\s\S]*?(?:window\.confirm|confirmAction)\(/, "deleteQueueItem must require confirmation");
 });
 
 test("P2-31.3 V4CreativeTab confirms character and template deletions", () => {

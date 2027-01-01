@@ -458,7 +458,6 @@ fn non_empty_env(name: &str) -> Option<String> {
 
 fn load_strata_api_key() -> Option<String> {
     non_empty_env("STRATA_API_KEY")
-        .or_else(|| non_empty_env("OPENAI_API_KEY"))
         .or_else(strata_mgr::get_active_strata_api_key)
 }
 

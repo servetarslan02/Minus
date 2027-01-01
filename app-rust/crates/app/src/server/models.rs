@@ -3,6 +3,12 @@ use super::*;
 const MODEL_SCAN_MAX_DEPTH: usize = 6;
 const MODEL_SCAN_MAX_FILES: usize = 4096;
 
+/// Modelin görsel dosyası: önce aynı klasördeki, yoksa aynı depodaki.
+fn mmproj_for(model: &Path, repo: &[PathBuf]) -> Option<String> {
+    let found = repo.iter().find(|p| p.parent() == model.parent()).or_else(|| repo.first());
+    found.map(|p| p.to_string_lossy().into_owned())
+}
+
 fn is_symlink_or_junction(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return true;
@@ -39,12 +45,13 @@ fn collect_files_recursive_bounded(
             break;
         }
         let path = entry.path();
-        if is_symlink_or_junction(&path) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        // Hugging Face önbelleğinde model dosyaları bağlantıdır: dosya bağlantısı izlenir, klasör bağlantısı izlenmez.
+        let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
+        if meta.is_dir() && is_symlink_or_junction(&path) {
+            continue;
+        }
         if meta.is_dir() {
             collect_files_recursive_bounded(&path, out, depth + 1, max_depth, max_files);
         } else if meta.is_file() {
@@ -434,6 +441,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
             let mut seen_fnames: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut total_repo_bytes: u64 = 0;
             let mut gguf_files: Vec<(PathBuf, String, u64)> = Vec::new();
+            let mut repo_mmprojs: Vec<PathBuf> = Vec::new();
             let mut has_shared_engram = false;
             for (p, sz) in files {
                 let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
@@ -456,6 +464,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                 }
                 if flower.ends_with(".gguf") {
                     if flower.contains("mmproj") {
+                        repo_mmprojs.push(p.clone());
                         mmprojs.push(json!({
                             "name": fname,
                             "path": p.to_string_lossy(),
@@ -556,6 +565,7 @@ pub(super) async fn api_models(State(state): State<Arc<AppState>>) -> Json<Value
                     "is_complete": is_complete,
                     "size_gb": round2(group_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                     "shards": shards_label,
+                    "suggested_mmproj": mmproj_for(Path::new(&first_path), &repo_mmprojs),
                     "kind": "llm",
                     "ini_config": ini_cfg
                 }));
@@ -717,3 +727,36 @@ mod model_scan_tests {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_model_files_are_seen_with_their_real_size() {
+        let dir = std::env::temp_dir().join(format!("minus_hf_links_{}", std::process::id()));
+        let (blobs, snapshot) = (dir.join("blobs"), dir.join("snapshots"));
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(blobs.join("abc"), vec![0u8; 4096]).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(blobs.join("abc"), snapshot.join("m.gguf"));
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(blobs.join("abc"), snapshot.join("m.gguf"));
+        let mut found = Vec::new();
+        collect_files_recursive_bounded(&snapshot, &mut found, 0, 3, 10);
+        // Windows bağlantı açmaya izin vermiyorsa (geliştirici kipi kapalı) sınanacak bir şey yoktur.
+        if linked.is_ok() {
+            assert_eq!(found, [(snapshot.join("m.gguf"), 4096)]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_model_is_offered_the_image_file_beside_it() {
+        let repo = [PathBuf::from("r/Q4/mmproj-F16.gguf"), PathBuf::from("r/Q3/mmproj-F16.gguf")];
+        assert_eq!(mmproj_for(Path::new("r/Q3/m.gguf"), &repo).unwrap(), repo[1].to_string_lossy());
+        assert_eq!(mmproj_for(Path::new("r/m.gguf"), &repo).unwrap(), repo[0].to_string_lossy());
+        assert_eq!(mmproj_for(Path::new("r/m.gguf"), &[]), None);
+    }
+}

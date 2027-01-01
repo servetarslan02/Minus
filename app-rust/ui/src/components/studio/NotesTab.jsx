@@ -8,6 +8,7 @@ import {
   Circle,
   Copy,
   FileText,
+  History,
   NotebookPen,
   Plus,
   Save,
@@ -16,6 +17,7 @@ import {
 import { foldTr } from "../../utils/chatHelpers.js";
 import { Badge, Button, SegmentedControl } from "../ui.jsx";
 import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
+import { PanelMenu } from "../SidePanel.jsx";
 import { EmptyState, SearchInput } from "./StudioPrimitives.jsx";
 
 export default function NotesTab({
@@ -25,6 +27,8 @@ export default function NotesTab({
   noteContent,
   setNoteContent,
   openNote,
+  noteVersions = [],
+  openNoteVersion,
   saveNote,
   savedNote,
   newNote,
@@ -243,6 +247,20 @@ export default function NotesTab({
                 placeholder="dosya-adi.md"
                 className="flex-1 min-w-0 ui-input !h-8 !rounded-xl font-mono text-xs"
               />
+              {noteVersions.length > 0 && noteName === savedNote.name && (
+                <PanelMenu
+                  label="Notun geçmişi"
+                  icon={History}
+                  items={noteVersions.slice(0, 15).map((v) => ({
+                    id: v.saved_ms,
+                    label: `${new Date(v.saved_ms).toLocaleString("tr-TR", { dateStyle: "medium", timeStyle: "short" })}, ${v.size.toLocaleString("tr-TR")} bayt`,
+                    onSelect: async () => {
+                      const ok = !isDirty || (await confirmAction({ title: "Eski Hâli Aç", description: "Kaydedilmemiş değişiklikler kaybolacak. Notun eski hâli açılsın mı?", confirmText: "Aç", tone: "danger" }));
+                      if (ok) openNoteVersion(v.version);
+                    },
+                  }))}
+                />
+              )}
               <Button
                 size="sm"
                 variant="primary"

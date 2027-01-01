@@ -43,7 +43,7 @@ use minus_core::{
     now_ms, parse_ini_sections, port_open,
     read_active_model_from_yaml, read_compaction_threshold_from_yaml,
     read_max_iterations_from_yaml, read_max_tokens_from_yaml, read_reasoning_effort_from_yaml,
-    kill_process_tree, safe_resolve_under, render_ini_sections, write_atomic, AppPaths, Job, ModelConfig,
+    kill_process_tree, safe_resolve_under, merge_ini_sections, write_atomic, AppPaths, Job, ModelConfig,
     ProcessSupervisor,
 };
 use minus_memory::{
@@ -133,6 +133,7 @@ use agent_schema::*;
 #[cfg(test)]
 use bg_jobs::*;
 use agent_tools_exec::*;
+pub(crate) use chat::active_model_and_context;
 use chat::*;
 use cloud_api::*;
 use config_api::*;

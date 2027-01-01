@@ -4,7 +4,7 @@ import { upsertToolBlock, groupAssistantBlocks, summarizeToolGroup, settleToolBl
 import { createApplyEventBatch } from "./sseEventBatch.js";
 import { classifyTerminalLine } from "./codeTheme.js";
 import { extractSessionFileChanges } from "./floatingDockLayout.js";
-import { collectFileChanges, lineDiff, newestFirst, toolDiffRows } from "./fileChanges.js";
+import { clampMarks, collectFileChanges, lineDiff, newestFirst, toolDiffRows } from "./fileChanges.js";
 import { describeRun, describeTool, terminalLines, toolRuns } from "./toolActivity.js";
 
 const tool = (name, args, extra = {}) => ({ type: "tool", id: `${name}-${JSON.stringify(args)}`, name, args: JSON.stringify(args), done: true, result: "", ...extra });
@@ -142,4 +142,12 @@ test("başarılı test özeti kırmızı olmaz, ilerleme çubuğu tek satır kal
   for (const line of ["test result: ok. 5 passed; 0 failed", "Found 0 errors", "0 hata, 0 uyarı"]) assert.notEqual(classifyTerminalLine(line, false), red, line);
   assert.equal(classifyTerminalLine("2 failed, 0 errors", false), red);
   assert.deepEqual(terminalLines("\u001b[32mtamam\u001b[0m\r\n%10\r%50\r%100\r\n\r\n"), ["tamam", "%100"]);
+});
+
+test("mesaj silinince onay ve geri alma kayıtları kalan değişikliklere iner", () => {
+  const change = (path) => ({ role: "assistant", blocks: [{ type: "tool", name: "edit_file", done: true, fileChanges: [{ path, kind: "modified", added: 1, removed: 0, snapshot: 1 }] }] });
+  const marks = clampMarks(3, { "c:/b.txt": 3 }, [change("C:/a.txt")]);
+  assert.deepEqual(marks, { accepted: 1, reverted: { "c:/b.txt": 1 } });
+  const later = collectFileChanges([change("C:/a.txt"), change("C:/b.txt")], { skip: marks.accepted, reverted: marks.reverted });
+  assert.deepEqual(later.files.map((f) => f.path), ["C:/b.txt"], "sonraki değişiklik gizlenmemeli");
 });

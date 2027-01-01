@@ -1163,7 +1163,7 @@ fn anthropic_sse_to_openai_stream(upstream: ChatByteStream) -> ChatByteStream {
                 st.done_sent = true;
                 return Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), st));
             }
-            match tokio::time::timeout(Duration::from_secs(120), st.upstream.next()).await {
+            match tokio::time::timeout(REPLY_TIMEOUT, st.upstream.next()).await {
                 Ok(Some(Ok(bytes))) => {
                     if st.buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
                         st.buf.clear();
@@ -1259,6 +1259,8 @@ where
 /// Akışın başlaması için beklenen en uzun süre. Akış başladıktan sonra toplam süre sınırı yoktur; sessizliği okuyan
 /// taraf izler.
 const STREAM_START_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
+/// Uzun düşünen model akış içinde de, tek parça yanıtta da dakikalarca sessiz kalabilir.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
 
 async fn start_stream<F>(build_req: F, api_key: &str) -> Result<reqwest::Response, CloudStreamError>
 where
@@ -1382,6 +1384,7 @@ pub fn redact_error_secrets(text: &str, api_key: &str) -> String {
         ("xai-", true),
         ("hf_", true),
         ("pplx-", true),
+        ("mns_", true),
         ("jvs_", true),
         ("eyJ", true),
     ] {
@@ -1445,7 +1448,7 @@ pub async fn send_cloud_chat_once(
                 .header("x-api-key", cfg.api_key.trim())
                 .header("anthropic-version", "2023-06-01")
                 .json(&anth_payload)
-                .timeout(Duration::from_secs(90))
+                .timeout(REPLY_TIMEOUT)
         })
         .await
         .map_err(|e| format!("Anthropic bağlantı hatası: {}", redact_error_secrets(&e.to_string(), &cfg.api_key)))?;
@@ -1491,7 +1494,7 @@ pub async fn send_cloud_chat_once(
         http.post(format!("{base}/chat/completions"))
             .bearer_auth(cfg.api_key.trim())
             .json(&clean)
-            .timeout(Duration::from_secs(90))
+            .timeout(REPLY_TIMEOUT)
     })
     .await
     .map_err(|e| format!("{} bağlantı hatası: {}", cfg.name, redact_error_secrets(&e.to_string(), &cfg.api_key)))?;

@@ -9,7 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import StartCharacterChat from "./StartCharacterChat.jsx";
-import { api } from "../../api.js";
+import { api, apiOk } from "../../api.js";
 import { Panel, Badge, Button } from "../ui.jsx";
 import V4AudioPipelineCard from "./V4AudioPipelineCard.jsx";
 
@@ -28,6 +28,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
   const reloadTimerRef = useRef(null);
   const mountedRef = useRef(true);
   const streamAbortRef = useRef(null);
+  const playerRef = useRef(null);
 
   const [busy, setBusy] = useState({});
   const loadSeqRef = useRef(0);
@@ -42,6 +43,7 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
     return () => {
       mountedRef.current = false;
       streamAbortRef.current?.abort();
+      playerRef.current?.pause();
       window.removeEventListener("minus:tts-barge-in", onBargeIn);
       clearTimeout(copyTimerRef.current);
       clearTimeout(reloadTimerRef.current);
@@ -95,15 +97,25 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
     }
   };
 
+  /** Metni ses sunucusuna okutur, ses bitince döner. `signal` iptal edilirse ses hemen kesilir. */
+  const playFromServer = async (text, signal) => {
+    const r = await apiOk("/api/audio/tts", { method: "POST", signal, timeoutMs: 120_000, body: JSON.stringify({ input: text, voice: "alloy" }) });
+    playerRef.current?.pause();
+    const player = new Audio(`data:${r.mime};base64,${r.audio_base64}`);
+    playerRef.current = player;
+    await new Promise((resolve, reject) => {
+      player.onended = player.onpause = resolve;
+      player.onerror = () => reject(new Error("Gelen ses çalınamadı."));
+      signal?.addEventListener("abort", () => player.pause());
+      player.play().catch(reject);
+    });
+  };
+
   const testTtsServer = async () => {
     if (!ttsText.trim()) return;
     setBusy((b) => ({ ...b, tts: true }));
     try {
-      const r = await api("/api/audio/tts", {
-        method: "POST",
-        body: JSON.stringify({ input: ttsText.trim(), voice: "alloy" }),
-      });
-      toast?.(r.ok ? "TTS sunucusu yanıt verdi." : r.error || "TTS sunucusu kapalı.", r.ok ? "ok" : "err");
+      await playFromServer(ttsText.trim());
     } catch (e) {
       toast?.(e.message, "err");
     } finally {
@@ -129,13 +141,18 @@ export default function V4CreativeTab({ toast, refreshTick, onStatusChange }) {
       const r = await api("/api/audio/tts/stream-sentences", {
         method: "POST",
         signal: ctrl?.signal,
-        body: JSON.stringify({ text: ttsText.trim(), send_to_tts: !!audioStatus.tts_running }),
+        body: JSON.stringify({ text: ttsText.trim() }),
       });
       if (!mountedRef.current || ctrl?.signal.aborted) return;
       const list = r.sentences || [];
       setStreamSentences(list);
       toast?.(`${list.length} cümleye ayrıldı.`);
-      if ("speechSynthesis" in window && list.length > 0) {
+      if (r.tts_server_running) {
+        for (const s of list) {
+          if (ctrl?.signal.aborted) break;
+          await playFromServer(s, ctrl?.signal);
+        }
+      } else if ("speechSynthesis" in window && list.length > 0) {
         window.speechSynthesis.cancel();
         for (const s of list) {
           const u = new SpeechSynthesisUtterance(s);

@@ -204,10 +204,13 @@ pub fn run_auto_maintenance(paths: &minus_core::AppPaths) -> Value {
     if let Some(error) = backup.as_ref().and_then(|b| b["error"].as_str()) {
         errors.push(error.to_string());
     }
+    if let Some(error) = backup.as_ref().and_then(|b| b["second_copy_error"].as_str()) {
+        errors.push(error.to_string());
+    }
 
     let mut images_cleaned = json!({ "ok": true, "images_removed": 0 });
     if paths.session_db.exists() {
-        images_cleaned = minus_memory::clean_old_images(&paths.session_db, 24.0, None);
+        images_cleaned = minus_memory::clean_old_images(&paths.session_db, 24.0, None, minus_memory::Images::FromTools);
         if let Some(error) = images_cleaned["error"].as_str() {
             errors.push(format!("eski görseller: {error}"));
         }

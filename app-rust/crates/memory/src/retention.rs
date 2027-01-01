@@ -110,9 +110,23 @@ fn drop_old_backups(backup_dir: &Path, max_age_days: i64) -> usize {
     ours.into_iter().skip(BACKUPS_KEPT).filter(|(at, path)| *at < oldest && fs::remove_file(path).is_ok()).count()
 }
 
+/// Araçların çektiği görselleri taşıyan iletinin metni bununla başlar; kişinin eklediği fotoğraflardan böyle ayrılır.
+pub const TOOL_IMAGE_NOTE: &str = "[Sistem: Araç çıktısındaki görsel";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Images {
+    All,
+    FromTools,
+}
+
 /// Görselin yerine yer tutucu koyar, kaldırılan görsel sayısını döner.
-fn strip_images(message: &mut Value) -> usize {
+fn strip_images(message: &mut Value, which: Images) -> usize {
     let key = if message["multi_content"].is_array() { "multi_content" } else { "content" };
+    let from_tool = message["role"] == "tool"
+        || message[key].as_array().into_iter().flatten().any(|part| part["text"].as_str().is_some_and(|t| t.starts_with(TOOL_IMAGE_NOTE)));
+    if which == Images::FromTools && !from_tool {
+        return 0;
+    }
     let mut removed = 0;
     for part in message.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
         let document = &part["document"];
@@ -128,7 +142,7 @@ fn strip_images(message: &mut Value) -> usize {
 
 /// Sohbetlerdeki, `max_age_hours` saatten eski görselleri kaldırır. Mesajın kendi zamanı saklanmadığından, ondan sonraki ilk
 /// yanıtın zamanı sayılır; henüz yanıtlanmamış mesaj yeni sayılır.
-pub fn clean_old_images(session_db: &Path, max_age_hours: f64, session_id: Option<&str>) -> Value {
+pub fn clean_old_images(session_db: &Path, max_age_hours: f64, session_id: Option<&str>, which: Images) -> Value {
     let fail = |e: String| json!({ "ok": false, "error": e, "messages": 0, "images_removed": 0, "bytes_saved": 0 });
     if !session_db.exists() {
         return fail("session_db bulunamadı".into());
@@ -173,7 +187,7 @@ pub fn clean_old_images(session_db: &Path, max_age_hours: f64, session_id: Optio
             for id in find(&tx)? {
                 let raw: String = tx.query_row("SELECT message_json FROM session_items WHERE id = ?1", [id], |r| r.get(0))?;
                 let Ok(mut message) = serde_json::from_str::<Value>(&raw) else { continue };
-                let removed = strip_images(&mut message);
+                let removed = strip_images(&mut message, which);
                 if removed > 0 {
                     let fresh = message.to_string();
                     tx.execute("UPDATE session_items SET message_json = ?1 WHERE id = ?2", params![fresh, id])?;
@@ -282,10 +296,17 @@ mod tests {
             conn.execute("INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES ('s', 2, 'message', ?1, '')", [picture])
         })
         .unwrap();
-        assert_eq!(clean_old_images(&db, 24.0, None)["images_removed"], 1, "yalnızca 60 gün önce yanıtlanmış olan");
+        assert_eq!(clean_old_images(&db, 24.0, None, Images::All)["images_removed"], 1, "yalnızca 60 gün önce yanıtlanmış olan");
         let left: String = open_sqlite_ro(&db).unwrap().query_row("SELECT message_json FROM session_items WHERE position = 2", [], |r| r.get(0)).unwrap();
         assert!(left.contains("base64"), "az önce gönderilen görsel silinmemeli");
-        assert_eq!(clean_old_images(&db, 0.0, Some("s"))["images_removed"], 1, "sıfır saat hepsini kaldırır");
+        assert_eq!(clean_old_images(&db, 0.0, Some("s"), Images::FromTools)["images_removed"], 0, "kişinin fotoğrafı araç görseli değildir");
+        assert_eq!(clean_old_images(&db, 0.0, Some("s"), Images::All)["images_removed"], 1, "sıfır saat hepsini kaldırır");
+        with_db_write(&db, |conn| {
+            let shot = json!({ "role": "user", "content": [{ "type": "text", "text": format!("{TOOL_IMAGE_NOTE} doğrudan eklendi (a.png).]") }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }] });
+            conn.execute("INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES ('s', 3, 'message', ?1, '')", [shot.to_string()])
+        })
+        .unwrap();
+        assert_eq!(clean_old_images(&db, 0.0, Some("s"), Images::FromTools)["images_removed"], 1, "aracın çektiği görüntü kaldırılır");
         let _ = fs::remove_dir_all(dir);
     }
 }

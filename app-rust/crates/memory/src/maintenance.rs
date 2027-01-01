@@ -453,7 +453,7 @@ mod tests {
         // P13-3: clean_old_images yazma hatasında (SALT-OKUNUR/kilitli/bozuk hedef) sessizce ok=true dönmemeli
         let bad_db = dir.join("readonly_or_dir");
         fs::create_dir_all(&bad_db).unwrap();
-        let res_bad = clean_old_images(&bad_db, 0.0, None);
+        let res_bad = clean_old_images(&bad_db, 0.0, None, crate::Images::All);
         // bad_db klasör olduğu için open_sqlite_ro hata verir -> ilk aşamada ok=false veya boş döner;
         // gerçek yazma hatası için geçerli DB'de session_items güncellemesini bozan trigger ekleyelim:
         let sdb_err = dir.join("sessions_write_err.db");
@@ -467,7 +467,7 @@ mod tests {
             )
         })
         .unwrap();
-        let res_err = clean_old_images(&sdb_err, 0.0, None);
+        let res_err = clean_old_images(&sdb_err, 0.0, None, crate::Images::All);
         assert_eq!(res_err["ok"], json!(false), "Yazma hatasında ok=false dönmeli: {res_err}");
         assert!(res_err["error"].as_str().unwrap_or("").contains("disk_write_blocked"), "err={res_err}");
         let _ = res_bad;

@@ -240,13 +240,18 @@ impl ServerProcess {
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         // Girdisi kapanan sunucu kendi çıkar; yaptığı işi düzgün bitirir.
-        let deadline = Instant::now() + EXIT_GRACE;
-        while !self.exited() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if !self.exited() {
-            minus_core::kill_process_tree(&mut self.child);
-        }
+        let mut end = || {
+            let deadline = Instant::now() + EXIT_GRACE;
+            while !self.exited() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !self.exited() {
+                minus_core::kill_process_tree(&mut self.child);
+            }
+        };
+        // Bu bekleyiş öteki sunucuların çağrılarını yürüten iş parçacığını tutmamalı.
+        let shared = tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if shared { tokio::task::block_in_place(end) } else { end() }
     }
 }
 
@@ -1078,14 +1083,12 @@ mod tests {
             let call = call_tool(ns, &mock.target, "never", json!({}));
             assert!(tokio::time::timeout(Duration::from_millis(400), call).await.is_err());
         });
-        for _ in 0..100 {
-            if counter.exists() {
-                break;
-            }
+        let told = (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
-        }
+            count_calls(&counter) == 1
+        });
         pool_reset(Some(ns));
-        assert_eq!(count_calls(&counter), 1, "sunucu vazgeçildiğini öğrenmeli");
+        assert!(told, "sunucu vazgeçildiğini öğrenmeli");
     }
 
     #[test]

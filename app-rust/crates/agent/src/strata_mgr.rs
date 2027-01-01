@@ -353,6 +353,7 @@ fn detect_ram_gib() -> Option<(f64, f64)> {
     None
 }
 
+/// Profile yazılan değer kalıcıdır; bu yüzden o an boş olan belleğe değil toplam belleğe bakar.
 /// 24 GiB ve altı sistemlerde `STRATA_RAM_KEEP_GIB` tek başına 15+ GB uzman arenasında
 /// RAM'i kısıtlamadığı için gerçek `--resident-budget-gib` tavanını hesaplar.
 fn compute_resident_budget_gib(total_ram_gib: f64, ram_keep_gib: u64) -> Option<u64> {
@@ -362,22 +363,6 @@ fn compute_resident_budget_gib(total_ram_gib: f64, ram_keep_gib: u64) -> Option<
     // Windows + Minus + WebView2 taban tüketimi (~6 GiB) + kullanıcının istediği boş RAM payı
     let budget = (total_ram_gib - (ram_keep_gib as f64) - 6.0).floor();
     Some((budget as i64).clamp(2, 12) as u64)
-}
-
-/// Anlık boş RAM (`avail_ram_gib`) verisi mevcutsa `--resident-budget-gib` değerini
-/// boş RAM'i taşırıp swap'a düşürmeyecek şekilde (`avail - 1 GiB`) sınırlar.
-fn compute_resident_budget_gib_with_avail(
-    total_ram_gib: f64,
-    avail_ram_gib: Option<f64>,
-    ram_keep_gib: u64,
-) -> Option<u64> {
-    let total_cap = compute_resident_budget_gib(total_ram_gib, ram_keep_gib)?;
-    if let Some(avail) = avail_ram_gib.filter(|a| a.is_finite() && *a > 0.0) {
-        let avail_cap = ((avail - 1.0).floor() as i64).clamp(2, 12) as u64;
-        Some(total_cap.min(avail_cap))
-    } else {
-        Some(total_cap)
-    }
 }
 
 /// Bir `native-instances/*.json` dosyasından UI'a güvenli (api_key hariç!) yapılandırma özetini çıkarır.
@@ -1215,21 +1200,10 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
                 .get("_test_total_ram_gib")
                 .and_then(|v| v.as_f64())
                 .filter(|f| f.is_finite() && *f > 0.0);
-            #[cfg(test)]
-            let test_avail_ram = patch
-                .get("_test_avail_ram_gib")
-                .and_then(|v| v.as_f64())
-                .filter(|f| f.is_finite() && *f > 0.0);
             #[cfg(not(test))]
-            let (test_total_ram, test_avail_ram): (Option<f64>, Option<f64>) = (None, None);
-            let live_ram = if test_total_ram.is_some() {
-                None
-            } else {
-                detect_ram_gib()
-            };
-            let total_ram = test_total_ram.or_else(|| live_ram.map(|(t, _)| t)).unwrap_or(0.0);
-            let avail_ram = test_avail_ram.or_else(|| live_ram.map(|(_, a)| a));
-            let budget = compute_resident_budget_gib_with_avail(total_ram, avail_ram, rk_val);
+            let test_total_ram: Option<f64> = None;
+            let total_ram = test_total_ram.or_else(|| detect_ram_gib().map(|(t, _)| t)).unwrap_or(0.0);
+            let budget = compute_resident_budget_gib(total_ram, rk_val);
             let min_free_mib = rk_val.saturating_mul(1024);
             for arr_key in ["args", "args_written", "user_args"] {
                 if let Some(arr) = obj.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
@@ -2604,16 +2578,12 @@ mod tests {
     }
 
     #[test]
-    fn read_api_key_handles_utf8_bom_and_resident_budget_caps_by_live_avail_ram() {
+    fn read_api_key_handles_utf8_bom() {
         let tmp = std::env::temp_dir().join(format!("minus_bom_apikey_{}.json", std::process::id()));
         let with_bom = format!("\u{FEFF}{}", json!({ "api_key": "sk-strata-bom-test" }));
         fs::write(&tmp, with_bom).unwrap();
         assert_eq!(read_api_key_from_file(&tmp).as_deref(), Some("sk-strata-bom-test"));
         let _ = fs::remove_file(&tmp);
-
-        assert_eq!(compute_resident_budget_gib_with_avail(15.71, Some(4.0), 4), Some(3));
-        assert_eq!(compute_resident_budget_gib_with_avail(15.71, Some(7.4), 4), Some(5));
-        assert_eq!(compute_resident_budget_gib_with_avail(15.71, Some(2.2), 4), Some(2));
     }
 
 }

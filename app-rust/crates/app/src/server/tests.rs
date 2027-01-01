@@ -4859,13 +4859,13 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         .to_string(),
     )
     .unwrap();
-    // Diğer sohbette 26 saatlik eski bitmiş iş -> sessizce silinmeli, sohbeti uyandırmamalı
+    // Diğer sohbette 8 günlük başarısız iş -> sessizce silinmeli, sohbeti uyandırmamalı
     fs::write(
         pending_dir.join("iskelet.json"),
         json!({
             "kimlik": "test/minus-iskelet",
             "hedef": dir.join("calismalar").join("sohbetler").join(&sid_other).join("medya").join("iskelet").to_string_lossy(),
-            "zaman": now_s - 26.0 * 3600.0,
+            "zaman": now_s - 8.0 * 24.0 * 3600.0,
             "session_id": sid_other
         })
         .to_string(),
@@ -4888,9 +4888,8 @@ async fn real_kaggle_startup_notification_full_http_pipeline() {
         state.clone(),
         Duration::from_secs(2),
         |kimlik| match kimlik {
-            "test/minus-model3d" | "test/minus-gorsel" | "test/minus-iskelet" => {
-                "COMPLETE".to_string()
-            }
+            "test/minus-model3d" | "test/minus-gorsel" => "COMPLETE".to_string(),
+            "test/minus-iskelet" => "ERROR".to_string(),
             "test/minus-muzik" => "QUEUED".to_string(),
             _ => "UNKNOWN".to_string(),
         },
@@ -5273,10 +5272,14 @@ fn regression_p0_markdown_image_blocks_outside_workspace() {
     );
     let roots = vec![fs::canonicalize(&ws).unwrap()];
     let mut found = Vec::new();
-    chat::tool_runner::collect_markdown_image_paths(&text, &roots, &mut found);
+    chat::tool_runner::collect_markdown_image_paths(&text, Some(&roots), &mut found);
 
     assert_eq!(found.len(), 1, "Yalnızca workspace içindeki görsel kabul edilmeli: {found:?}");
     assert_eq!(found[0], fs::canonicalize(&inside_img).unwrap());
+    // Modelin kendisinin açtığı görselde klasör sınırı yoktur.
+    found.clear();
+    chat::tool_runner::collect_markdown_image_paths(&text, None, &mut found);
+    assert_eq!(found.len(), 2);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -5733,28 +5736,6 @@ async fn regression_m13_skills_security_index_sync_and_tr_suggest() {
     let created_val: Value = serde_json::from_str(&created_raw.combined).expect("JSON yanıt dönmeli");
     assert_eq!(created_val["ok"], json!(true));
     assert_eq!(created_val["skill"], json!("tarayici-otomasyonu"));
-    assert_eq!(created_val["index_synced"], json!(true));
-
-    // arac-index.db beceriler + beceri_fts tablolarında anında bulunmalı
-    {
-        let conn = rusqlite::Connection::open(&state.paths.arac_index_db).unwrap();
-        let cnt: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM beceriler WHERE ad = 'tarayici-otomasyonu'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let fts_cnt: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM beceri_fts WHERE beceri_fts MATCH 'Playwright'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(cnt, 1);
-        assert_eq!(fts_cnt, 1);
-    }
 
     // P1-2: Türkçe ı/İ normalizasyonu ile suggest_matching_skill eşleşmeli ve katalog read_skill yazmalı
     let catalog = build_skill_catalog(&state.paths.skills_dir, 3600);

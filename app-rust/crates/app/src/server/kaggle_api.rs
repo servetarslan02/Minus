@@ -231,8 +231,10 @@ impl Drop for KaggleKindGuard {
     }
 }
 
-const STALE_FINISHED_TTL_SECS: f64 = 24.0 * 3600.0;
-const STALE_ANY_TTL_SECS: f64 = 48.0 * 3600.0;
+const FAILED_KEPT_SECS: f64 = 7.0 * 24.0 * 3600.0;
+const UNFINISHED_KEPT_SECS: f64 = 30.0 * 24.0 * 3600.0;
+/// Video ve ses modeli çıktıları yavaş bağlantıda dakikalarca iner.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 
 fn now_unix_secs() -> f64 {
     std::time::SystemTime::now()
@@ -245,15 +247,17 @@ fn is_finished_status(status: &str) -> bool {
     matches!(status, "COMPLETE" | "ERROR" | "CANCELLED")
 }
 
+/// Bitmiş ama indirilmemiş üretim kendiliğinden silinmez; yalnızca başarısız ya da unutulmuş kayıtlar eskir.
 fn should_auto_prune_kaggle_job(zaman: f64, now_secs: f64, status: &str) -> bool {
     if zaman <= 0.0 || now_secs <= zaman {
         return false;
     }
-    let age = now_secs - zaman;
-    if age > STALE_ANY_TTL_SECS {
-        return true;
-    }
-    is_finished_status(status) && age > STALE_FINISHED_TTL_SECS
+    let kept = match status {
+        "COMPLETE" => return false,
+        "ERROR" | "CANCELLED" => FAILED_KEPT_SECS,
+        _ => UNFINISHED_KEPT_SECS,
+    };
+    now_secs - zaman > kept
 }
 
 fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str) {
@@ -544,7 +548,7 @@ pub(super) async fn api_kaggle_resume(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        match run_cmd_with_timeout(&mut cmd, Duration::from_secs(180)) {
+        match run_cmd_with_timeout(&mut cmd, DOWNLOAD_TIMEOUT) {
             Ok(out) => {
                 if out.status.success() && pending_file.exists() {
                     let _ = fs::remove_file(&pending_file);
@@ -834,16 +838,6 @@ where
     .await
     .unwrap_or_default();
 
-    let auth_token = {
-        let cfg = crate::v4::auth_mw::global_auth_config()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if cfg.enabled {
-            cfg.api_keys.iter().find(|k| !k.trim().is_empty()).cloned()
-        } else {
-            None
-        }
-    };
     let port = actual_web_port().unwrap_or(state.paths.web_port);
     let mut sent = 0usize;
     for note in notifications {
@@ -863,11 +857,7 @@ where
                 "web_enabled": false,
                 "reasoning_effort": "low"
             });
-            let mut req = state.http.post(&url).json(&payload);
-            if let Some(ref tok) = auth_token {
-                req = req.bearer_auth(tok);
-            }
-            match req.send().await {
+            match state.http.post(&url).json(&payload).send().await {
                 Ok(resp) if resp.status().is_success() => delivered = true,
                 Ok(resp) => eprintln!("[minus] kaggle bildirim HTTP {} ({sid})", resp.status()),
                 Err(e) => eprintln!("[minus] kaggle bildirim hatası ({sid}): {e}"),
@@ -936,7 +926,7 @@ pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
                         use std::os::windows::process::CommandExt;
                         dl_cmd.creation_flags(0x0800_0000);
                     }
-                    match run_cmd_with_timeout(&mut dl_cmd, Duration::from_secs(180)) {
+                    match run_cmd_with_timeout(&mut dl_cmd, DOWNLOAD_TIMEOUT) {
                         Ok(out) => {
                             let text = format!(
                                 "{}{}",
@@ -1058,14 +1048,15 @@ mod tests {
 
     #[test]
     fn auto_prune_clears_stale_finished_and_expired_jobs_only() {
-        let now = 2_000_000.0;
-        assert!(!should_auto_prune_kaggle_job(now - 7200.0, now, "COMPLETE"));
-        assert!(!should_auto_prune_kaggle_job(now - 3600.0, now, "QUEUED"));
-        assert!(should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "COMPLETE"));
-        assert!(should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "ERROR"));
-        assert!(should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "CANCELLED"));
-        assert!(!should_auto_prune_kaggle_job(now - 25.0 * 3600.0, now, "PENDING"));
-        assert!(should_auto_prune_kaggle_job(now - 49.0 * 3600.0, now, "PENDING"));
+        let now = 200_000_000.0;
+        let day = 24.0 * 3600.0;
+        for status in ["ERROR", "CANCELLED"] {
+            assert!(!should_auto_prune_kaggle_job(now - 6.0 * day, now, status));
+            assert!(should_auto_prune_kaggle_job(now - 8.0 * day, now, status));
+        }
+        assert!(!should_auto_prune_kaggle_job(now - 8.0 * day, now, "PENDING"));
+        assert!(should_auto_prune_kaggle_job(now - 31.0 * day, now, "PENDING"));
+        assert!(!should_auto_prune_kaggle_job(now - 400.0 * day, now, "COMPLETE"), "indirilmemiş üretim silinmemeli");
     }
 
     #[test]
@@ -1160,13 +1151,13 @@ mod tests {
         )
         .unwrap();
 
-        // 6: Stale >24h completed job -> silently pruned, 0 notifications (never wakes old chat)
+        // 6: 7 günden eski başarısız iş -> silently pruned, 0 notifications (never wakes old chat)
         fs::write(
             pending.join("iskelet.json"),
             json!({
                 "kimlik": "u/iskelet",
                 "hedef": r"C:\Minus\calismalar\sohbetler\sess-c\medya\isk",
-                "zaman": now - 26.0 * 3600.0,
+                "zaman": now - 8.0 * 24.0 * 3600.0,
                 "session_id": "sess-c"
             })
             .to_string(),
@@ -1188,7 +1179,8 @@ mod tests {
 
         let status_fn = |kimlik: &str| -> String {
             match kimlik {
-                "u/gorsel" | "u/muzik" | "u/video" | "u/ses" | "u/iskelet" => "COMPLETE".into(),
+                "u/gorsel" | "u/muzik" | "u/video" | "u/ses" => "COMPLETE".into(),
+                "u/iskelet" => "ERROR".into(),
                 "u/model3d" => "QUEUED".into(),
                 _ => "UNKNOWN".into(),
             }
@@ -1214,7 +1206,7 @@ mod tests {
         assert!(!pending.join("gorsel.json").exists(), "downloaded job removed");
         assert!(!pending.join("muzik.json").exists(), "downloaded job removed");
         assert!(!pending.join("ses.json").exists(), "deleted-session job removed");
-        assert!(!pending.join("iskelet.json").exists(), "stale >24h job pruned silently");
+        assert!(!pending.join("iskelet.json").exists(), "stale failed job pruned silently");
         assert!(pending.join("model3d.json").exists(), "QUEUED job preserved");
         assert!(pending.join("hareket.json").exists(), "UNKNOWN job preserved");
         assert!(pending.join("video.json").exists(), "failed-download job kept with notified_at");

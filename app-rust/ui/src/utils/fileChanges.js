@@ -235,6 +235,18 @@ export function collectFileChanges(messages, { skip = 0, reverted } = {}) {
   return { files: finish(map), reverted: finish(undone), signature: `${lastMsg}:${map.size}:${total}`, totalMutations: total };
 }
 
+/**
+ * Sohbetten mesaj silinince onay ve geri alma kayıtları kalan değişiklik sayısına iner; yoksa sonra yapılan
+ * değişiklikler "zaten onaylandı" sayılıp gösterilmezdi.
+ */
+export function clampMarks(accepted, reverted, messages) {
+  const total = collectFileChanges(messages).totalMutations;
+  return {
+    accepted: Math.min(Number(accepted) || 0, total),
+    reverted: Object.fromEntries(Object.entries(reverted || {}).map(([key, at]) => [key, Math.min(Number(at) || 0, total)])),
+  };
+}
+
 export const newestFirst = (files) => [...(files || [])].sort((a, b) => b.seq - a.seq);
 
 /** Klasör adı satıra sığsın diye sondan iki klasör gösterilir; tam yol ipucunda durur. */

@@ -245,6 +245,15 @@ pub(super) async fn resolve_ctx_size(state: &Arc<AppState>, backend: &Backend, c
     [loaded, monitored].into_iter().flatten().filter(|&v| v > 0).min().unwrap_or(configured)
 }
 
+/// Etkin modelin adı ve çalışan motorun gerçek bağlamı; dış ajanlara bu bildirilir.
+pub(crate) async fn active_model_and_context(state: &Arc<AppState>) -> (String, u64) {
+    let yaml = state.paths.qwen_yaml.clone();
+    let (model, _, configured) = tokio::task::spawn_blocking(move || read_active_model_from_yaml(&yaml)).await.unwrap_or_default();
+    let backend = resolve_backend(state, &model).await;
+    let context = resolve_ctx_size(state, &backend, configured).await;
+    (model, context)
+}
+
 /// Sohbetin son bağlam uzunluğu ve ölçülen gerçek/tahmini belirteç oranı.
 pub(super) async fn load_calibration(state: &Arc<AppState>, sid: &str) -> (u64, f64) {
     let (state, sid) = (state.clone(), sid.to_string());

@@ -554,7 +554,7 @@ pub(super) async fn api_sessions_clean_images(
     let sid_for_inv = session_id.clone();
     let session_db = state.paths.session_db.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let out = clean_old_images(&session_db, max_age_hours, session_id.as_deref());
+        let out = clean_old_images(&session_db, max_age_hours, session_id.as_deref(), minus_memory::Images::All);
         if let Some(ref sid) = sid_for_inv {
             chat::invalidate_session_prefix_cache(sid);
         } else {

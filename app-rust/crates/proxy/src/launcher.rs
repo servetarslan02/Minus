@@ -1,6 +1,7 @@
 //! `minus start <ajan> [--lean]` oturum-bazlı başlatma profilleri.
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,22 +108,27 @@ pub fn build_agent_launch_profile(
             )
         }
         "opencode" => {
-            env.insert("OPENAI_BASE_URL".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
+            // OpenCode adresi ortam değişkeninden okumaz; sağlayıcı bu oturumluk ayarla tanıtılır.
+            let mut about = json!({ "name": model });
+            if let Some(context) = context.filter(|c| *c > 0) {
+                about["limit"] = json!({ "context": context, "output": (context / 4).min(8192) });
+            }
+            let settings = json!({ "provider": { "minus": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Minus",
+                "options": { "baseURL": base_v1, "apiKey": "minus-local" },
+                "models": { model: about },
+            }}});
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), settings.to_string());
             (
                 "opencode".into(),
-                vec!["--model".into(), model.into()],
+                vec!["--model".into(), format!("minus/{model}")],
                 if lean {
                     "OpenCode /lean/v1 profiliyle düşük bağlam modunda başlar.".into()
                 } else {
                     "OpenCode yerel OpenAI profiliyle başlar.".into()
                 },
             )
-        }
-        "gemini" | "hermes" | "cursor" => {
-            env.insert("OPENAI_BASE_URL".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
-            (agent.to_ascii_lowercase(), Vec::new(), format!("{agent} için yerel OpenAI uç noktası hazırlandı."))
         }
         "aider" => {
             env.insert("OPENAI_API_BASE".into(), base_v1);
@@ -148,7 +154,7 @@ pub fn build_agent_launch_profile(
         }
         other => {
             return Err(format!(
-                "Desteklenmeyen ajan: '{other}'. Desteklenenler: claude, codex, opencode, cursor, gemini, aider, hermes"
+                "Desteklenmeyen ajan: '{other}'. Desteklenenler: claude, codex, opencode, aider"
             ));
         }
     };
@@ -194,10 +200,11 @@ pub fn build_agent_launch_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn launcher_blocks_smart_quotes_control_chars_and_flag_injection() {
-        for agent in ["claude", "codex", "opencode", "aider", "gemini", "hermes", "cursor"] {
+        for agent in ["claude", "codex", "opencode", "aider"] {
             assert!(build_agent_launch_profile(agent, 8765, "--exec=calc", false, None).is_err(), "{agent} --exec");
             assert!(build_agent_launch_profile(agent, 8765, "qwen --exec=calc", false, None).is_err(), "{agent} embedded flag");
             assert!(build_agent_launch_profile(agent, 8765, "qwen\u{2019};calc", false, None).is_err(), "{agent} U+2019");
@@ -233,6 +240,17 @@ mod tests {
 
         let spaced = build_agent_launch_profile("codex", 8765, "Qwen4 35B", false, None).unwrap();
         assert!(spaced.powershell_command.contains("'Qwen4 35B'"));
+    }
+
+    #[test]
+    fn opencode_gets_minus_as_its_provider() {
+        let profile = build_agent_launch_profile("opencode", 8765, "Qwen4 35B", false, Some(32768)).unwrap();
+        let settings: Value = serde_json::from_str(&profile.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        let minus = &settings["provider"]["minus"];
+        assert_eq!(minus["options"]["baseURL"], "http://127.0.0.1:8765/v1");
+        assert_eq!(minus["models"]["Qwen4 35B"]["limit"]["context"], 32768);
+        assert_eq!(profile.args, ["--model", "minus/Qwen4 35B"]);
+        assert!(build_agent_launch_profile("cursor", 8765, "qwen4", false, None).is_err(), "denenmemiş program listelenmez");
     }
 
     #[test]

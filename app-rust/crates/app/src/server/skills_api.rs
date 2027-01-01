@@ -46,29 +46,15 @@ pub(super) async fn api_save_skill(
     let name_bg = name.clone();
     match tokio::task::spawn_blocking(move || {
         save_skill(&state_bg.paths.skills_dir, &name_bg, &content)?;
-        let clean = name_bg.trim();
-        let skill_md = state_bg.paths.skills_dir.join(clean).join("SKILL.md");
-        let index_synced = match minus_memory::upsert_skill_index(
-            &state_bg.paths.arac_index_db,
-            clean,
-            &skill_md,
-            &content,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("[minus] skill index upsert hatası ({clean}): {e}");
-                false
-            }
-        };
         let cache_db = tool_cache_db_path(&state_bg);
         let _ = tool_cache::invalidate_ns(&cache_db, "api_skills");
         let _ = tool_cache::invalidate_ns(&cache_db, "agent_tools");
-        Ok::<bool, String>(index_synced)
+        Ok::<(), String>(())
     })
     .await
     {
-        Ok(Ok(index_synced)) => {
-            Json(json!({ "ok": true, "name": name.trim(), "index_synced": index_synced })).into_response()
+        Ok(Ok(())) => {
+            Json(json!({ "ok": true, "name": name.trim() })).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
         Err(e) => (
@@ -89,27 +75,19 @@ pub(super) async fn api_delete_skill(
         let deleted = delete_skill(&state_bg.paths.skills_dir, &name_bg)
             .map_err(|e| e.to_string())?;
         if !deleted {
-            return Ok::<Option<bool>, String>(None);
+            return Ok::<bool, String>(false);
         }
-        let clean = name_bg.trim();
-        let index_synced = match minus_memory::delete_skill_index(&state_bg.paths.arac_index_db, clean) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("[minus] skill index silme hatası ({clean}): {e}");
-                false
-            }
-        };
         let cache_db = tool_cache_db_path(&state_bg);
         let _ = tool_cache::invalidate_ns(&cache_db, "api_skills");
         let _ = tool_cache::invalidate_ns(&cache_db, "agent_tools");
-        Ok(Some(index_synced))
+        Ok(true)
     })
     .await
     {
-        Ok(Ok(Some(index_synced))) => {
-            Json(json!({ "ok": true, "deleted": name.trim(), "index_synced": index_synced })).into_response()
+        Ok(Ok(true)) => {
+            Json(json!({ "ok": true, "deleted": name.trim() })).into_response()
         }
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Bulunamadı" }))).into_response(),
+        Ok(Ok(false)) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Bulunamadı" }))).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -178,7 +156,7 @@ mod skills_api_live_e2e_tests {
         let client = Client::new();
         let base = format!("{}://{addr}", "http");
 
-        // 1. POST /api/skills/canli-test -> 200 OK, index_synced: true
+        // 1. POST /api/skills/canli-test -> 200 OK
         let body_md = "---\nname: canli-test\ndescription: \"Canlı HTTP test becerisi\"\n---\n# İçerik\nDetaylı gövde";
         let post_res: Value = client
             .post(format!("{base}/api/skills/canli-test"))
@@ -190,7 +168,6 @@ mod skills_api_live_e2e_tests {
             .await
             .unwrap();
         assert_eq!(post_res["ok"], json!(true));
-        assert_eq!(post_res["index_synced"], json!(true));
 
         // 2. GET /api/skills -> junction ('dis-link') KESİNLİKLE sızmamalı, 'canli-test' tam içerikle dönmeli
         let full_res: Value = client
@@ -224,7 +201,7 @@ mod skills_api_live_e2e_tests {
         assert!(resolve_skill_mentions("@dis-link ile bak", &skills_dir).is_empty());
         assert!(!build_skill_catalog(&skills_dir, 6000).contains("dis-link"));
 
-        // 5. DELETE /api/skills/canli-test -> 200 OK, index_synced: true
+        // 5. DELETE /api/skills/canli-test -> 200 OK
         let del_res: Value = client
             .delete(format!("{base}/api/skills/canli-test"))
             .send()
@@ -234,7 +211,6 @@ mod skills_api_live_e2e_tests {
             .await
             .unwrap();
         assert_eq!(del_res["ok"], json!(true));
-        assert_eq!(del_res["index_synced"], json!(true));
 
         srv.abort();
         #[cfg(windows)]

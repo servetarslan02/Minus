@@ -129,6 +129,13 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
     let (models_json, stats_res, strata_metrics) = tokio::join!(http_fut, stats_fut, strata_metrics_fut);
     let (gpu, ram, cpu, disk) = stats_res.unwrap_or((None, None, None, None));
 
+    // Yüklenirken kapanan motor: arayüz bunu bir kez bildirir.
+    let failed_start = state
+        .supervisor
+        .snapshot()
+        .into_iter()
+        .find(|m| matches!(m.name.as_str(), "strata-server" | "llama-server") && !m.alive && !m.ready)
+        .map(|m| json!({ "engine": if m.name == "strata-server" { "Strata" } else { "llama.cpp" }, "log": format!("logs\\{}.log", m.name), "started_at_ms": m.started_at_ms }));
     let strata_managed = is_strata_managed_by_minus(&state);
     let strata_starting = strata_managed && !strata_up;
     let llama_managed = state
@@ -231,6 +238,7 @@ pub(super) async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value
         },
         "services": {
             "model_loading": model_loading,
+            "failed_start": failed_start,
             "strata": {
                 "running": strata_up,
                 "starting": strata_starting,

@@ -11,6 +11,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
   const [noteContent, setNoteContent] = useState("");
   // Diskteki hâl; sekme kapanıp açılsa da kaydedilmemiş değişiklik buradan anlaşılır.
   const [savedNote, setSavedNote] = useState({ name: "", content: "" });
+  const [noteVersions, setNoteVersions] = useState([]);
   const [todosData, setTodosData] = useState({ todos: [], web_todos: [] });
   const [newTodoText, setNewTodoText] = useState("");
 
@@ -44,6 +45,20 @@ export function useStudioNotesSystem({ setBusy, toast }) {
       setNoteName(d.name);
       setNoteContent(d.content || "");
       setSavedNote({ name: d.name, content: d.content || "" });
+      setNoteVersions(d.versions || []);
+    } catch (e) {
+      if (noteReqRef.current === reqId) toast(e.message, "err");
+    }
+  };
+
+  // Eski hâl yazı alanına gelir; kaydedilene kadar diskteki not değişmez.
+  const openNoteVersion = async (version) => {
+    const reqId = ++noteReqRef.current;
+    try {
+      const d = await api(`/api/notes/${encodeURIComponent(savedNote.name)}?version=${version}`);
+      if (noteReqRef.current !== reqId) return;
+      setNoteContent(d.content || "");
+      toast("Eski hâli açıldı. Geri almak için kaydet.");
     } catch (e) {
       if (noteReqRef.current === reqId) toast(e.message, "err");
     }
@@ -60,6 +75,8 @@ export function useStudioNotesSystem({ setBusy, toast }) {
       setSavedNote({ name: noteName, content: noteContent });
       toast(`'${noteName}' kaydedildi.`);
       await loadNotes();
+      const d = await api(`/api/notes/${encodeURIComponent(noteName)}`);
+      setNoteVersions(d.versions || []);
     } catch (e) {
       toast(e.message, "err");
     } finally {
@@ -72,6 +89,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     setNoteName(name);
     setNoteContent("");
     setSavedNote({ name, content: "" });
+    setNoteVersions([]);
   };
 
   const deleteNote = async (name) => {
@@ -84,6 +102,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
         setNoteName("");
         setNoteContent("");
         setSavedNote({ name: "", content: "" });
+        setNoteVersions([]);
       }
       toast(`'${target}' silindi.`);
       await loadNotes();
@@ -226,7 +245,7 @@ export function useStudioNotesSystem({ setBusy, toast }) {
     todosData, newTodoText, setNewTodoText,
     psCmd, setPsCmd, psOut, setPsOut,
     logs, logName, logQ, setLogQ, logContent,
-    savedNote, newNote, loadNotes, openNote, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
+    savedNote, newNote, loadNotes, openNote, noteVersions, openNoteVersion, saveNote, deleteNote, loadTodos, addTodo, toggleTodo,
     loadLogs, openLog, runPs, runQuickAction,
   };
 }

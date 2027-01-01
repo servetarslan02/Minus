@@ -16,7 +16,7 @@ const EXPERTS: &[(&str, &str, &str)] = &[
     ("memory_update", "id*, content*, category, importance", "Replace a memory record. hafıza güncelle"),
     ("memory_status", "", "Memory store statistics. hafıza durum"),
     ("memory_graph_add", "subject*, relation*, object*, confidence", "Add a knowledge-graph edge. hafıza graf ekle"),
-    ("memory_graph_query", "query*, include_history, limit", "Query the knowledge graph. hafıza graf ara"),
+    ("memory_graph_query", "query*, include_history, as_of, limit", "Query the knowledge graph; as_of (a date such as 2024-05-01) returns what was true then. hafıza graf ara"),
     ("notes_list", "", "List notes. not listele"),
     ("note_read", "name*", "Read a note. not oku"),
     ("note_write", "name*, content*", "Write a note. not yaz kaydet"),

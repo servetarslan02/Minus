@@ -138,6 +138,8 @@ fn sanitize_memory_text(s: &str) -> String {
                 Some(("AIza", 10, is_secret_char))
             } else if rest.starts_with("ghp_") {
                 Some(("ghp_", 10, |b: u8| b.is_ascii_alphanumeric()))
+            } else if rest.starts_with("mns_") {
+                Some(("mns_", 8, is_secret_char))
             } else if rest.starts_with("jvs_") {
                 Some(("jvs_", 8, is_secret_char))
             } else if rest.starts_with("AKIA") {

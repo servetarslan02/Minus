@@ -307,10 +307,11 @@ fn collect_ggufs_inner(dir: &Path, prio: u8, depth: usize, out: &mut Vec<(u8, Pa
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        // Hugging Face önbelleğinde model dosyaları bağlantıdır: dosya bağlantısı izlenir, klasör bağlantısı izlenmez.
+        let Ok(meta) = fs::metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if meta.is_dir() && entry.file_type().is_ok_and(|t| t.is_symlink()) {
             continue;
         }
         if meta.is_dir() {

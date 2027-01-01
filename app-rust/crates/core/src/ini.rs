@@ -47,9 +47,76 @@ pub fn render_ini_sections(sections: &IniSections) -> String {
     out
 }
 
+/// `wanted` ayarlarını `raw` metnine işler: yorumlar, sıra ve değişmeyen satırlar olduğu gibi kalır.
+pub fn merge_ini_sections(raw: &str, wanted: &IniSections) -> String {
+    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let current = parse_ini_sections(body);
+    if current.keys().all(String::is_empty) && !body.lines().any(|l| l.trim_start().starts_with([';', '#'])) {
+        return render_ini_sections(wanted);
+    }
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out: Vec<String> = Vec::new();
+    let mut left = wanted.clone();
+    left.remove("");
+    let mut name = String::new();
+    let mut keep = true;
+    for line in body.lines() {
+        let text = line.trim();
+        if text.starts_with('[') && text.ends_with(']') {
+            add_missing_keys(&mut out, left.get_mut(&name));
+            name = text[1..text.len() - 1].trim().to_string();
+            keep = wanted.contains_key(&name);
+        } else if keep && !name.is_empty() && !text.starts_with([';', '#']) && let Some((key, old)) = text.split_once('=') {
+            let (key, old) = (key.trim(), old.trim());
+            match left.get_mut(&name).and_then(|keys| keys.remove(key)) {
+                Some(value) if sanitize_ini_token(&value).trim() != old => out.push(format!("{key} = {}", sanitize_ini_token(&value))),
+                Some(_) => out.push(line.to_string()),
+                None => {}
+            }
+            continue;
+        }
+        if keep {
+            out.push(line.to_string());
+        }
+    }
+    add_missing_keys(&mut out, left.get_mut(&name));
+    for (name, keys) in left.iter_mut().filter(|(name, _)| !current.contains_key(*name)) {
+        if out.last().is_some_and(|l| !l.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push(format!("[{}]", sanitize_ini_token(name)));
+        add_missing_keys(&mut out, Some(keys));
+    }
+    out.join(eol) + eol
+}
+
+/// Bölümün dosyada olmayan ayarlarını, bölümü izleyen boş satırların önüne yazar.
+fn add_missing_keys(out: &mut Vec<String>, keys: Option<&mut BTreeMap<String, String>>) {
+    let at = out.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    for (key, value) in keys.map(std::mem::take).unwrap_or_default().into_iter().rev() {
+        out.insert(at, format!("{} = {}", sanitize_ini_token(&key), sanitize_ini_token(&value)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_keeps_comments_and_order() {
+        let raw = "; benim notum\r\nversion = 1\r\n\r\n[b]\r\n# hızlı olsun\r\nmodel = b.gguf\r\ntemp = 0.8\r\n\r\n[eski]\r\nmodel = e.gguf\r\n\r\n[a]\r\nmodel = a.gguf\r\n";
+        let wanted = IniSections::from([
+            ("a".into(), section(&[("model", "a.gguf")])),
+            ("b".into(), section(&[("model", "b.gguf"), ("temp", "0.5"), ("top-k", "20")])),
+            ("yeni".into(), section(&[("model", "y.gguf")])),
+        ]);
+        let merged = merge_ini_sections(raw, &wanted);
+        assert_eq!(merged, "; benim notum\r\nversion = 1\r\n\r\n[b]\r\n# hızlı olsun\r\nmodel = b.gguf\r\ntemp = 0.5\r\ntop-k = 20\r\n\r\n[a]\r\nmodel = a.gguf\r\n\r\n[yeni]\r\nmodel = y.gguf\r\n");
+        assert_eq!(merge_ini_sections(&merged, &wanted), merged, "ikinci kayıt hiçbir şeyi değiştirmez");
+        assert_eq!(merge_ini_sections("", &wanted), render_ini_sections(&wanted));
+        let evil = IniSections::from([("b".into(), section(&[("model", "x\n[kotu]\ny = 1")]))]);
+        assert!(!parse_ini_sections(&merge_ini_sections(raw, &evil)).contains_key("kotu"));
+    }
 
     fn section(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()

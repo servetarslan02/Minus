@@ -205,7 +205,10 @@ export default function ReviewPanel({
       const done = res?.reverted || [];
       if (done.length) onMarkReverted?.(done);
       if (res?.ok && done.length === list.length) toast?.(done.length > 1 ? `${done.length} dosya geri alındı.` : "Dosya geri alındı.");
-      else toast?.(done.length ? `${done.length} dosya geri alındı, ${list.length - done.length} dosya alınamadı.` : res?.error || "Geri alınacak kayıt bulunamadı.", "err");
+      else {
+        const errors = (res?.errors || []).join("\n") || res?.error || "Geri alınacak kayıt bulunamadı.";
+        toast?.(done.length ? `${done.length} dosya geri alındı, ${list.length - done.length} dosya alınamadı:\n${errors}` : errors, "err");
+      }
     } catch (e) {
       toast?.(`Geri alınamadı: ${e.message}`, "err");
     } finally {

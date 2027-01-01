@@ -7,6 +7,7 @@ pub(super) mod prefix_pin;
 mod stream_round;
 pub(super) mod tool_runner;
 
+pub(crate) use context_prep::active_model_and_context;
 pub(super) use context_prep::{clear_all_session_prefix_caches, invalidate_session_prefix_cache};
 use compaction::CompactionInput;
 use context_prep::{load_calibration, prepare_chat_context, resolve_ctx_size, snapshot_session_live_messages};
@@ -557,8 +558,14 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let mut forced_finish: Option<String> = None;
         // Araç çalışmış bir turda yalnızca son bölümün metni ayrıca kaydedilir; ondan önce yazılıp kullanıcının gördüğü
         // metinler araç geçmişiyle birlikte saklanır.
-        let keep_text = async |history: &mut Vec<Value>, text: &str| {
-            if history.is_empty() || text.trim().is_empty() {
+        let keep_text = async |history: &mut Vec<Value>, shown: &mut String, text: &str| {
+            if text.trim().is_empty() {
+                return;
+            }
+            // Sonraki bölüm önceki cümleye yapışmaz.
+            shown.push_str("\n\n");
+            push(Bytes::from(format!("data: {}\n\n", json!({ "type": "agent_choice", "content": "\n\n" }))));
+            if history.is_empty() {
                 return;
             }
             let item = json!({ "role": "assistant", "content": text });
@@ -733,7 +740,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             if let Some(loop_warn) = outcome.text_loop_warning {
                 text_loop_nudges = text_loop_nudges.saturating_add(1);
                 if text_loop_nudges <= 3 {
-                    keep_text(&mut db_tool_history, &outcome.round_text).await;
+                    keep_text(&mut db_tool_history, &mut full_text, &outcome.round_text).await;
                     if !outcome.round_text.trim().is_empty() {
                         messages.push(json!({ "role": "assistant", "content": outcome.round_text }));
                     }
@@ -812,7 +819,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             if calls_to_run.is_empty() {
                 let pending_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
                 if !pending_recalls.is_empty() {
-                    keep_text(&mut db_tool_history, &round_text).await;
+                    keep_text(&mut db_tool_history, &mut full_text, &round_text).await;
                     if !round_text.trim().is_empty() {
                         messages.push(json!({ "role": "assistant", "content": round_text }));
                     }
@@ -845,7 +852,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                             if is_adaptive_effort {
                                 effective_effort = escalate_effort(&effective_effort);
                             }
-                            keep_text(&mut db_tool_history, &round_text).await;
+                            keep_text(&mut db_tool_history, &mut full_text, &round_text).await;
                             if !round_text.trim().is_empty() {
                                 messages.push(json!({ "role": "assistant", "content": round_text }));
                             }

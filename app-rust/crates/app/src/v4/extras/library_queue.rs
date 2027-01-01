@@ -65,8 +65,6 @@ fn validate_and_extract_rag_ingest_file(
     raw_path: &str,
     workspace_root: &std::path::Path,
 ) -> Result<(String, String, i64), String> {
-    let canon_root = std::fs::canonicalize(workspace_root)
-        .map_err(|e| format!("Çalışma alanı kökü çözülemedi: {e}"))?;
     let raw_pb = PathBuf::from(raw_path);
     let cand = if raw_pb.is_absolute() {
         raw_pb
@@ -80,8 +78,8 @@ fn validate_and_extract_rag_ingest_file(
         return Err("Sembolik bağ (symlink) içeren yol indekslenemez.".to_string());
     }
     let canon = std::fs::canonicalize(&cand).map_err(|e| format!("Dosya bulunamadı: {e}"))?;
-    if !canon.starts_with(&canon_root) || crate::server::is_protected_windows_path(&canon) {
-        return Err("Güvenlik engeli: yalnızca çalışma alanı kökü içindeki dosyalar indekslenebilir.".to_string());
+    if crate::server::is_protected_windows_path(&canon) {
+        return Err("Korumalı sistem yolundaki dosya indekslenemez.".to_string());
     }
     let fname = canon.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if minus_rag::is_sensitive_filename(fname) {

@@ -84,6 +84,7 @@ fn redact_secrets_in_str(s: &str) -> String {
         "xai-",
         "pplx-",
         "ya29.",
+        "mns_",
         "jvs_",
         "npm_",
         "AKIA",
