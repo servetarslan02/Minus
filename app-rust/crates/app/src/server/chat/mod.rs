@@ -826,21 +826,22 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 if !turn_mutated_paths.is_empty() {
                     // Yazması başarılı olup artık yerinde olmayan dosyayı sonraki bir adım silmiş ya da taşımıştır.
                     let paths_for_verify: Vec<PathBuf> = turn_mutated_paths.iter().filter(|p| p.exists()).cloned().collect();
-                    let job_verify = job_bg.clone();
+                    let (job_verify, data_dir) = (job_bg.clone(), state_bg.paths.data_dir.clone());
                     let report = tokio::task::spawn_blocking(move || {
                         // Derleyici sürerken "durdur" basılırsa beklenmez.
                         let cancelled = || job_verify.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
-                        minus_tools::verifier::verify_turn_artifacts(&paths_for_verify, &cancelled)
+                        minus_tools::verifier::verify_turn_artifacts(&paths_for_verify, &minus_tools::compiler_trust::allowed(&data_dir), &cancelled)
                     })
                     .await
                     .unwrap_or_else(|_| minus_tools::verifier::VerificationReport::empty());
-                    if report.checked > 0 {
+                    if !report.items.is_empty() {
                         let ev_v = json!({
                             "type": "verification_result",
                             "passed": report.passed,
                             "checked": report.checked,
                             "failed": report.failed,
                             "unchecked": report.unchecked,
+                            "needs_permission": report.needs_permission,
                             "attempt": verification_retries + 1,
                             "details": report.items,
                         });

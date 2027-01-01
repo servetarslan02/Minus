@@ -7,6 +7,7 @@ pub mod hooks;
 pub mod legacy;
 pub mod line_diff;
 pub mod mcp_client;
+pub mod compiler_trust;
 pub mod project_check;
 pub mod project_intel;
 pub mod sandbox;
