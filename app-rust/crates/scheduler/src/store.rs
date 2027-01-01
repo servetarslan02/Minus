@@ -78,6 +78,14 @@ fn all_tasks(conn: &Connection, filter: &str) -> rusqlite::Result<Vec<ScheduledT
     conn.prepare(&format!("SELECT {COLUMNS} FROM scheduled_tasks {filter} ORDER BY id DESC"))?.query_map([], task_of)?.collect()
 }
 
+/// Başlayan çalışmayı bitişi boş bir satırla kaydeder.
+fn open_run(conn: &Connection, task: &mut ScheduledTask, now: i64) -> rusqlite::Result<i64> {
+    task.last_run_ms = now;
+    conn.execute("UPDATE scheduled_tasks SET last_run_ms = ?1 WHERE id = ?2", params![now, task.id])?;
+    conn.execute("INSERT INTO task_runs (task_id, started_at_ms, finished_at_ms, ok, output) VALUES (?1, ?2, 0, 0, '')", params![task.id, now])?;
+    Ok(conn.last_insert_rowid())
+}
+
 impl ScheduledTaskStore {
     pub fn new(data_dir: &Path) -> Self {
         Self { db_path: data_dir.join("veri").join("scheduled_tasks.db") }
@@ -244,16 +252,35 @@ impl ScheduledTaskStore {
                 }
                 tx.execute("UPDATE scheduled_tasks SET next_run_ms = ?1 WHERE id = ?2", params![task.next_run_ms, task.id])?;
                 if is_due && let Some(running) = Running::start(&self.db_path, task.id) {
-                    task.last_run_ms = now;
-                    tx.execute("UPDATE scheduled_tasks SET last_run_ms = ?1 WHERE id = ?2", params![now, task.id])?;
-                    tx.execute("INSERT INTO task_runs (task_id, started_at_ms, finished_at_ms, ok, output) VALUES (?1, ?2, 0, 0, '')", params![task.id, now])?;
-                    due.push((task, tx.last_insert_rowid(), running));
+                    let run_id = open_run(&tx, &mut task, now)?;
+                    due.push((task, run_id, running));
                 }
             }
             tx.commit()?;
             Ok(due)
         })?;
         Ok(due.into_iter().rev().map(|(task, run_id, running)| DueTask { task, run_id, store: self.clone(), running, closed: false }).collect())
+    }
+
+    /// Görevi zamanını beklemeden alır. Sıradaki zamanı değişmez; duraklatılmış görev duraklatılmış kalır.
+    pub fn take_now(&self, id: i64) -> Result<DueTask, String> {
+        if !self.db_path.exists() {
+            return Err("Görev bulunamadı.".into());
+        }
+        let running = Running::start(&self.db_path, id).ok_or("Görev zaten çalışıyor.")?;
+        let taken = self.write(|conn| {
+            let tx = conn.transaction()?;
+            let Some(mut task) = all_tasks(&tx, &format!("WHERE id = {id}"))?.pop() else { return Ok(None) };
+            let run_id = open_run(&tx, &mut task, now_ms())?;
+            tx.commit()?;
+            Ok(Some((task, run_id)))
+        })?;
+        let (task, run_id) = taken.ok_or("Görev bulunamadı.")?;
+        Ok(DueTask { task, run_id, store: self.clone(), running, closed: false })
+    }
+
+    pub fn is_running(&self, id: i64) -> bool {
+        running().lock().unwrap_or_else(PoisonError::into_inner).contains(&(self.db_path.clone(), id))
     }
 
     /// Uygulamanın ilk bakışında ve saat geri gittiğinde `true`.
@@ -439,6 +466,27 @@ mod tests {
         assert_eq!(names(&next), ["Kısa"]);
         drop((long, next));
         assert_eq!(store.take_due(now_ms() + 4 * MINUTE).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_task_can_be_run_now_without_moving_its_schedule() {
+        let d = Dir::new("now");
+        let store = d.store();
+        assert!(store.take_now(1).unwrap_err().contains("bulunamadı"));
+        let id = store.create("Aylık", "0 9 1 * *", "health", &json!({})).unwrap();
+        store.set_enabled(id, false).unwrap();
+        let run = store.take_now(id).unwrap();
+        assert!(store.is_running(id) && run.task.last_run_ms > 0);
+        assert!(store.take_now(id).unwrap_err().contains("zaten çalışıyor"));
+        run.finish(Ok("tamam".into()));
+        let paused = store.tasks().unwrap().remove(0);
+        assert_eq!((paused.enabled, paused.next_run_ms, paused.last_status.as_str(), store.is_running(id)), (false, 0, "ok", false));
+        store.set_enabled(id, true).unwrap();
+        let next = store.tasks().unwrap()[0].next_run_ms;
+        drop(store.take_now(id).unwrap());
+        assert_eq!(store.tasks().unwrap()[0].next_run_ms, next);
+        assert_eq!(store.runs(id, 9).unwrap().len(), 2);
+        assert!(store.take_now(id + 1).is_err() && !store.is_running(id + 1));
     }
 
     #[test]

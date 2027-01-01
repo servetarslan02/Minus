@@ -1,7 +1,7 @@
 //! Sunucuyla birlikte açılan arka plan işleri: yerel model, embedding sunucusu, zamanlanmış görevler ve bakım.
 
 use super::*;
-use minus_scheduler::{ScheduledTask, ScheduledTaskStore};
+use minus_scheduler::{DueTask, ScheduledTask, ScheduledTaskStore};
 use std::time::Instant;
 
 /// Açılışın yoğun anı geçsin.
@@ -114,11 +114,7 @@ async fn run_schedule(state: Arc<AppState>) {
         match tokio::task::spawn_blocking(move || due.take_due(now_ms())).await {
             Ok(Ok(due)) => {
                 for task in due {
-                    let (state, store) = (state.clone(), store.clone());
-                    tokio::spawn(async move {
-                        let result = run_scheduled_task(&state, &store, &task.task).await;
-                        let _ = tokio::task::spawn_blocking(move || task.finish(result)).await;
-                    });
+                    launch(&state, &store, task);
                 }
             }
             Ok(Err(e)) => eprintln!("[minus] zamanlanmış görevler okunamadı: {e}"),
@@ -127,6 +123,23 @@ async fn run_schedule(state: Arc<AppState>) {
         let to_next_minute = 60_000 - now_ms().rem_euclid(60_000);
         tokio::time::sleep(Duration::from_millis(to_next_minute as u64 + 20)).await;
     }
+}
+
+fn launch(state: &Arc<AppState>, store: &ScheduledTaskStore, task: DueTask) {
+    let (state, store) = (state.clone(), store.clone());
+    tokio::spawn(async move {
+        let result = run_scheduled_task(&state, &store, &task.task).await;
+        let _ = tokio::task::spawn_blocking(move || task.finish(result)).await;
+    });
+}
+
+/// Görevi zamanını beklemeden başlatır; sonucu beklemez, geçmişe yazılır.
+pub(crate) async fn run_task_now(state: &Arc<AppState>, id: i64) -> Result<(), String> {
+    let store = ScheduledTaskStore::new(&state.paths.data_dir);
+    let taking = store.clone();
+    let task = tokio::task::spawn_blocking(move || taking.take_now(id)).await.map_err(|e| e.to_string())??;
+    launch(state, &store, task);
+    Ok(())
 }
 
 async fn run_scheduled_task(state: &Arc<AppState>, store: &ScheduledTaskStore, task: &ScheduledTask) -> Result<String, String> {
@@ -334,6 +347,33 @@ mod tests {
         assert!(store.runs(id, 1).unwrap()[0].ok);
         let order: Vec<bool> = seen.lock().unwrap().iter().map(|r| r["messages"].to_string().contains("zamanlanmış iş")).collect();
         assert_eq!((order.first(), order.last()), (Some(&false), Some(&true)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_now_answers_at_once_and_writes_the_result_to_the_history() {
+        let (state, _dir, _seen) = app_with_model("sched_now", Duration::from_millis(400), "Hemen bitti.").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/scheduled-tasks", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, build_api_router(state.clone())).into_future());
+        let client = Client::new();
+        let store = ScheduledTaskStore::new(&state.paths.data_dir);
+        let id = store.create("Yıllık", "0 0 1 1 *", "prompt", &json!({ "prompt": "özetle" })).unwrap();
+        let run = async |id: i64| -> Value { client.post(format!("{base}/{id}/run")).send().await.unwrap().json().await.unwrap() };
+        let listed = async || -> Value { client.get(&base).send().await.unwrap().json().await.unwrap() };
+        assert_eq!(run(id + 1).await["ok"], false);
+        assert_eq!(run(id).await["ok"], true);
+        assert_eq!(listed().await["tasks"][0]["running"], true);
+        assert!(run(id).await["error"].as_str().unwrap().contains("zaten çalışıyor"));
+        for _ in 0..100 {
+            if !store.is_running(id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let history: Value = client.get(format!("{base}/{id}/runs")).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&history["runs"][0]["ok"], &history["runs"][0]["output"]), (&json!(true), &json!("Hemen bitti.")), "{history}");
+        assert_eq!(listed().await["tasks"][0]["running"], false);
+        server.abort();
     }
 
     #[tokio::test]
