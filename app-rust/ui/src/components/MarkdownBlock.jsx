@@ -1,6 +1,7 @@
-import React, { useMemo } from "react";
+import React, { Suspense, lazy, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import CodeCard from "./media/CodeCard.jsx";
 import { Gallery, Picture, RemoteImage } from "./media/ImageView.jsx";
 import LocalFile, { FileLink } from "./media/LocalFile.jsx";
@@ -8,7 +9,9 @@ import { localLinkPath, prepareMarkdown } from "../utils/markdownPrep.js";
 import { decodePath, detectMediaKind, isRemote } from "../utils/media.js";
 import { markdownUrlTransform } from "../utils/safeHtml.js";
 
-const REMARK_PLUGINS = [remarkGfm];
+const MathView = lazy(() => import("./media/MathView.jsx"));
+
+const REMARK_PLUGINS = [remarkGfm, [remarkMath, { singleDollarTextMath: false }]];
 
 const textOf = (node) => (node.type === "text" ? node.value : (node.children || []).map(textOf).join(""));
 
@@ -38,7 +41,13 @@ function makeComponents(theme, onPreview, open) {
       const lang = /language-([^\s]+)/.exec((code?.properties?.className || []).join(" "))?.[1]?.toLowerCase() || "";
       return <CodeCard text={textOf(code || node).replace(/\n$/, "")} lang={lang} theme={theme} onPreview={onPreview} open={open} />;
     },
-    code: ({ children }) => <code>{children}</code>,
+    code({ node, className, children }) {
+      if (/\bmath-inline\b/.test(className || "")) {
+        const tex = textOf(node);
+        return <Suspense fallback={<span className="math-wait">{tex}</span>}><MathView tex={tex} /></Suspense>;
+      }
+      return <code>{children}</code>;
+    },
     img: ({ src, alt }) => <Media src={src} alt={alt} theme={theme} />,
     p({ node, children }) {
       const items = galleryItems(node);

@@ -11,6 +11,7 @@ import { readDiff, readImageList } from "../../utils/codeBlocks.js";
 
 const MermaidBlock = lazy(() => import("../MermaidBlock.jsx"));
 const ChartBlock = lazy(() => import("./ChartBlock.jsx"));
+const MathView = lazy(() => import("./MathView.jsx"));
 const JsonTree = lazy(() => import("./JsonTree.jsx"));
 
 const NAMES = {
@@ -160,6 +161,7 @@ const CodeCard = React.memo(function CodeCard({ text, lang, theme, onPreview, op
   const wait = <div className="media-block"><MediaCard name={DRAWN[lang]}><MediaState busy title="Çiziliyor" style={{ height: 200 }} /></MediaCard></div>;
   if (lang === "mermaid") return <Suspense fallback={wait}><MermaidBlock code={text} theme={theme} onPreview={onPreview} /></Suspense>;
   if (lang === "chart") return <Suspense fallback={wait}><ChartBlock code={text} /></Suspense>;
+  if (lang === "math") return <Suspense fallback={<div className="math-wait" data-block>{text}</div>}><MathView tex={text} block /></Suspense>;
   if (lang === "compare" || lang === "gallery") {
     const items = readImageList(text);
     if (items.length >= 2) return <div className="media-block">{lang === "compare" && items.length === 2 ? <CompareView items={items} /> : <Gallery items={items} />}</div>;
