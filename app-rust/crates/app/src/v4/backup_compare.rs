@@ -208,7 +208,7 @@ mod tests {
     fn the_preview_names_what_a_restore_would_change_and_changes_nothing() {
         let paths = app("onizleme");
         chats(&paths.session_db, "INSERT INTO sessions VALUES ('a', 'Aynı'), ('b', 'Büyüyen'), ('c', 'Silinecek'); INSERT INTO session_items VALUES (1, 'a'), (2, 'b');");
-        CharacterStore::new(&paths.data_dir).upsert("Işık", "Kısa konuş.", "", "").unwrap();
+        CharacterStore::new(&paths.data_dir).upsert("Işık", "Kısa konuş.", "", "", "").unwrap();
         assert_eq!(back_up_everything(&paths).unwrap()["ok"], true);
 
         chats(&paths.session_db, "DELETE FROM sessions WHERE id = 'c'; INSERT INTO sessions VALUES ('d', ''); INSERT INTO session_items VALUES (3, 'b');");

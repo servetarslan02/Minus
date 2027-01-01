@@ -151,7 +151,11 @@ pub struct CharacterCard {
     pub name: String,
     pub system_prompt: String,
     pub first_message: String,
+    /// Kısa tanıtım: karakterin ne işe yaradığı.
     pub tags: String,
+    /// Arayüzdeki çizimin adı; boşsa adının baş harfi gösterilir.
+    #[serde(default)]
+    pub face: String,
 }
 
 #[derive(Clone, Debug)]
@@ -166,7 +170,7 @@ impl CharacterStore {
     }
 
     /// Karakteri ekler; aynı adda karakter varsa onu günceller.
-    pub fn upsert(&self, name: &str, system_prompt: &str, first_message: &str, tags: &str) -> Result<i64, String> {
+    pub fn upsert(&self, name: &str, system_prompt: &str, first_message: &str, tags: &str, face: &str) -> Result<i64, String> {
         let name = clip_single_line(name, MAX_CHARACTER_NAME_CHARS);
         if name.is_empty() {
             return Err("Karakter adı gerekli.".to_string());
@@ -174,6 +178,7 @@ impl CharacterStore {
         let system_prompt = bounded_text("Karakter talimatı", system_prompt, MAX_CHARACTER_SYSTEM_PROMPT_CHARS)?;
         let first_message = bounded_text("İlk mesaj", first_message, MAX_CHARACTER_FIRST_MSG_CHARS)?;
         let tags = clip_single_line(tags, MAX_CHARACTER_TAGS_CHARS);
+        let face = clip_single_line(face, MAX_CHARACTER_NAME_CHARS);
         with_db_write(&self.db_path, |conn| {
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS characters (
@@ -181,14 +186,18 @@ impl CharacterStore {
                     name TEXT NOT NULL UNIQUE,
                     system_prompt TEXT NOT NULL,
                     first_message TEXT NOT NULL DEFAULT '',
-                    tags TEXT NOT NULL DEFAULT ''
+                    tags TEXT NOT NULL DEFAULT '',
+                    face TEXT NOT NULL DEFAULT ''
                 );",
             )?;
+            if conn.prepare("SELECT face FROM characters").is_err() {
+                conn.execute_batch("ALTER TABLE characters ADD COLUMN face TEXT NOT NULL DEFAULT '';")?;
+            }
             conn.query_row(
-                "INSERT INTO characters (name, system_prompt, first_message, tags) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(name) DO UPDATE SET system_prompt = excluded.system_prompt, first_message = excluded.first_message, tags = excluded.tags
+                "INSERT INTO characters (name, system_prompt, first_message, tags, face) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(name) DO UPDATE SET system_prompt = excluded.system_prompt, first_message = excluded.first_message, tags = excluded.tags, face = excluded.face
                  RETURNING id",
-                params![name, system_prompt, first_message, tags],
+                params![name, system_prompt, first_message, tags, face],
                 |r| r.get(0),
             )
         })
@@ -199,8 +208,15 @@ impl CharacterStore {
     }
 
     pub fn list(&self) -> Result<Vec<CharacterCard>, String> {
-        let mut cards = read_rows(&self.db_path, "characters", "SELECT id, name, system_prompt, first_message, tags FROM characters", |r| {
-            Ok(CharacterCard { id: r.get(0)?, name: r.get(1)?, system_prompt: r.get(2)?, first_message: r.get(3)?, tags: r.get(4)? })
+        let mut cards = read_rows(&self.db_path, "characters", "SELECT * FROM characters", |r| {
+            Ok(CharacterCard {
+                id: r.get("id")?,
+                name: r.get("name")?,
+                system_prompt: r.get("system_prompt")?,
+                first_message: r.get("first_message")?,
+                tags: r.get("tags")?,
+                face: r.get("face").unwrap_or_default(), // eski dosyada bu sütun yok
+            })
         })?;
         // SQLite'ın sırası bayt sırasıdır: `Çağla` ve `İpek` en sona düşerdi.
         cards.sort_by_cached_key(|c| crate::sort_key_tr(&c.name));
@@ -425,7 +441,18 @@ mod tests {
         assert_eq!(lib.list_templates().len(), 1);
 
         let chars = CharacterStore::new(&tmp);
-        chars.upsert("Mimar", "Sen kıdemli Rust mimarısın.", "Merhaba!", "rust").unwrap();
+        with_db_write(&tmp.join("veri").join("characters.db"), |c| {
+            c.execute_batch(
+                "CREATE TABLE characters (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, system_prompt TEXT NOT NULL, first_message TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '');
+                 INSERT INTO characters (name, system_prompt) VALUES ('Eski', 'Kısa konuş.');",
+            )
+        })
+        .unwrap();
+        assert_eq!(chars.list().unwrap()[0].face, "", "resimsiz eski dosya okunur");
+        let old = chars.list().unwrap()[0].id;
+        chars.upsert("Mimar", "Sen kıdemli Rust mimarısın.", "Merhaba!", "rust", "kedi").unwrap();
+        assert_eq!(chars.list().unwrap().iter().find(|c| c.name == "Mimar").unwrap().face, "kedi");
+        chars.delete(old).unwrap();
         assert_eq!(chars.list().unwrap().len(), 1);
 
         let sdir = tmp.join("skills");
@@ -519,9 +546,9 @@ mod tests {
         assert!(lib.list_templates().is_empty());
 
         // P1-2 & P1-1: CharacterStore doğrulama + uzunluk tavanı + delete
-        assert!(chars.upsert("   ", "sys", "", "").is_err());
-        assert!(chars.upsert("Mimar", &"S".repeat(MAX_CHARACTER_SYSTEM_PROMPT_CHARS + 1), "", "").is_err(), "uzun metin sessizce kırpılmaz");
-        let cid = chars.upsert("Mimar", &"S".repeat(MAX_CHARACTER_SYSTEM_PROMPT_CHARS), "Selam", "rust").unwrap();
+        assert!(chars.upsert("   ", "sys", "", "", "").is_err());
+        assert!(chars.upsert("Mimar", &"S".repeat(MAX_CHARACTER_SYSTEM_PROMPT_CHARS + 1), "", "", "").is_err(), "uzun metin sessizce kırpılmaz");
+        let cid = chars.upsert("Mimar", &"S".repeat(MAX_CHARACTER_SYSTEM_PROMPT_CHARS), "Selam", "rust", "").unwrap();
         let clist = chars.list().unwrap();
         assert_eq!(clist.len(), 1);
         assert_eq!(clist[0].system_prompt.chars().count(), MAX_CHARACTER_SYSTEM_PROMPT_CHARS);
@@ -599,7 +626,7 @@ mod tests {
 
         let chars = CharacterStore::new(&tmp);
         chars
-            .upsert("Mimar\x00\nBot", "Sistem\nSatır2\x07", "Selam\x00", "rust\x1b\ntag")
+            .upsert("Mimar\x00\nBot", "Sistem\nSatır2\x07", "Selam\x00", "rust\x1b\ntag", "")
             .unwrap();
         let clist = chars.list().unwrap();
         assert_eq!(clist.len(), 1);
@@ -699,9 +726,9 @@ mod tests {
         assert_eq!(lib.list_templates().len(), 2);
         let chars = CharacterStore::new(&tmp);
         for name in ["Zeki", "İpek", "ahmet", "Çağla"] {
-            chars.upsert(name, "", "", "").unwrap();
+            chars.upsert(name, "", "", "", "").unwrap();
         }
-        let id = chars.upsert("İpek", "yeni", "", "").unwrap();
+        let id = chars.upsert("İpek", "yeni", "", "", "").unwrap();
         let list = chars.list().unwrap();
         assert_eq!(list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["ahmet", "Çağla", "İpek", "Zeki"]);
         assert!(list.iter().any(|c| c.id == id && c.system_prompt == "yeni"));

@@ -343,7 +343,7 @@ mod tests {
         let (state, dir) = crate::server::tests::make_test_state("karakter_istem");
         let db = state.paths.session_db.clone();
         with_db_write(&db, |c| c.execute_batch("INSERT INTO sessions (id) VALUES ('kart'), ('duz');")).unwrap();
-        let card = minus_memory::CharacterCard { id: 1, name: "Çağrı".into(), system_prompt: "Korsan gibi konuş.".into(), first_message: "Hoş geldin!".into(), tags: String::new() };
+        let card = minus_memory::CharacterCard { id: 1, name: "Çağrı".into(), system_prompt: "Korsan gibi konuş.".into(), first_message: "Hoş geldin!".into(), tags: String::new(), face: String::new() };
         characters::assign(&db, "kart", &card).unwrap();
         let first = prepare_chat_context(&state, "kart", "selam", "", "m", true).await;
         let plain = prepare_chat_context(&state, "duz", "selam", "", "m", true).await;

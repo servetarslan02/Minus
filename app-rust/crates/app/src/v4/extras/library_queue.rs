@@ -227,9 +227,9 @@ pub async fn api_characters_upsert(
     Json(body): Json<Value>,
 ) -> Response {
     let text = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let (name, sys, first, tags) = (text("name"), text("system_prompt"), text("first_message"), text("tags"));
+    let (name, sys, first, tags, face) = (text("name"), text("system_prompt"), text("first_message"), text("tags"), text("face"));
     let data_dir = state.paths.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).upsert(&name, &sys, &first, &tags))
+    let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).upsert(&name, &sys, &first, &tags, &face))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {

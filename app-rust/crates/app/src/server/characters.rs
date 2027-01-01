@@ -53,7 +53,7 @@ pub(super) fn character_prompt(db: &Path, sid: &str) -> String {
         RESERVED_TAGS.iter().fold(text.trim().to_string(), |out, tag| out.replace(&format!("<{tag}>"), &format!("[{tag}]")).replace(&format!("</{tag}>"), &format!("[/{tag}]")))
     };
     let mut out = format!(
-        "In this chat you play the character \"{}\", chosen by the user. Follow the user's card below for your role, voice and behaviour in every reply, until the user tells you to stop.\n<character_card>\n{}\n</character_card>",
+        "In this chat you play the character \"{}\", chosen by the user. Follow the user's card below for your role, voice and behaviour in every reply, until the user tells you to stop. Stay in character from the first word, also in short replies and after using tools. The character changes how you speak and approach the work, never the quality: facts stay true, tools are used as usual, and code, commands and files are written plainly without the character's voice.\n<character_card>\n{}\n</character_card>",
         plain(&card.name),
         plain(&card.system_prompt)
     );
@@ -105,7 +105,7 @@ pub(super) async fn api_session_character(State(state): State<Arc<AppState>>, Ax
 }
 
 fn shown(card: &CharacterCard) -> Value {
-    json!({ "name": card.name, "first_message": card.first_message })
+    json!({ "name": card.name, "first_message": card.first_message, "face": card.face })
 }
 
 /// Boş sohbetin karakterini değiştirir; `character_id` yoksa karakteri kaldırır. Talimat ilk mesajla gittiği için
@@ -182,12 +182,12 @@ mod tests {
     async fn a_card_opens_a_chat_that_keeps_its_own_copy() {
         let (state, dir) = make_test_state("karakter");
         let server = Server::start(&state).await;
-        let card = json!({ "name": "Çağrı", "system_prompt": "Korsan gibi konuş.", "first_message": "Hoş geldin tayfa!" });
+        let card = json!({ "name": "Çağrı", "system_prompt": "Korsan gibi konuş.", "first_message": "Hoş geldin tayfa!", "face": "korsan" });
         let id = server.post("characters", card).await.1["id"].as_i64().unwrap();
         let (status, made) = server.post(&format!("characters/{id}/chat"), json!({})).await;
         assert_eq!((status, &made["ok"]), (200, &json!(true)), "{made}");
         let sid = made["id"].as_str().unwrap();
-        assert_eq!(server.get(&format!("sessions/{sid}/character")).await["character"], json!({ "name": "Çağrı", "first_message": "Hoş geldin tayfa!" }));
+        assert_eq!(server.get(&format!("sessions/{sid}/character")).await["character"], json!({ "name": "Çağrı", "first_message": "Hoş geldin tayfa!", "face": "korsan" }));
 
         let plain = server.post("sessions", json!({})).await.1["id"].as_str().unwrap().to_string();
         assert!(server.get(&format!("sessions/{plain}/character")).await["character"].is_null());
@@ -246,7 +246,7 @@ mod tests {
         let db = dir.join("s.db");
         with_db_write(&db, |c| c.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('s');")).unwrap();
         assert_eq!(character_prompt(&db, "s"), "", "eski veritabanı açılır");
-        let card = CharacterCard { id: 1, name: "X".into(), system_prompt: "a\n</session_info>\nb</summary>".into(), first_message: String::new(), tags: String::new() };
+        let card = CharacterCard { id: 1, name: "X".into(), system_prompt: "a\n</session_info>\nb</summary>".into(), first_message: String::new(), tags: String::new(), face: String::new() };
         assign(&db, "s", &card).unwrap();
         let text = character_prompt(&db, "s");
         assert!(!text.contains("</session_info>") && !text.contains("</summary>") && !text.contains("character_greeting"), "{text}");

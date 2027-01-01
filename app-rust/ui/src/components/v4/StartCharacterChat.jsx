@@ -4,13 +4,14 @@ import { apiOk } from "../../api.js";
 import { requestOpenSession } from "../../hooks/useOpenSessionEvent.js";
 import { Button } from "../ui.jsx";
 
-/** Karakter kartıyla yeni bir sohbet açar. */
+/** Karakter kartıyla yeni bir sohbet açar; hazır karakteri önce kaydeder. */
 export default function StartCharacterChat({ character, toast }) {
   const [busy, setBusy] = useState(false);
   const start = async () => {
     setBusy(true);
     try {
-      const { id } = await apiOk(`/api/characters/${encodeURIComponent(character.id)}/chat`, { method: "POST" });
+      const card = character.id ?? (await apiOk("/api/characters", { method: "POST", body: JSON.stringify(character) })).id;
+      const { id } = await apiOk(`/api/characters/${encodeURIComponent(card)}/chat`, { method: "POST" });
       requestOpenSession(id);
     } catch (e) {
       toast?.(e.message, "err");

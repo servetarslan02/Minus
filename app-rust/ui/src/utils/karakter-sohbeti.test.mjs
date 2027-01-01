@@ -13,3 +13,17 @@ test("karakter kartı sohbet açar ve sohbet karakterini gösterir", () => {
   const composer = read("components/chat/ChatComposer.jsx");
   assert.match(composer, /<CharacterPicker character=\{character\}.*onPick=\{pickCharacter\}/);
 });
+
+test("hazır karakterlerin hepsinin resmi, kısa tanıtımı ve sınırı aşmayan metni var", async () => {
+  const { STARTERS, faceOf, nameTaken } = await import("./characters.js");
+  const art = read("components/characterArt.jsx");
+  for (const s of STARTERS) {
+    assert.ok(new RegExp(`^  ${s.face}: \\[`, "m").test(art), `${s.name}: çizim yok`);
+    assert.ok(s.tags && s.first_message && s.system_prompt.length > 200, s.name);
+    assert.ok(s.tags.length <= 60 && !nameTaken(STARTERS.filter((o) => o !== s), s.name), s.name);
+  }
+  assert.equal(new Set(STARTERS.map((s) => s.face)).size, STARTERS.length);
+  assert.equal(faceOf({ name: "kod ustası" }), "kod", "resimsiz kaydedilmiş eski kart da resmini bulur");
+  assert.equal(faceOf({ name: "Başka", face: "kedi" }), "kedi");
+  assert.equal(faceOf({ name: "Başka" }), "");
+});
