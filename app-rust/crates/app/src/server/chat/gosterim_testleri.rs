@@ -200,3 +200,32 @@ async fn a_stream_error_during_the_fix_keeps_everything_seen() {
     assert!(events.contains("kota doldu"), "{events}");
     assert_same(&chat, &events, &["#list_directory", FIRST]).await;
 }
+
+/// Gösterim düzeltmesi ve iş denetimi aynı turda: önce içerik düzelir, denetim bütün yanıtı görür, hiçbir söz yinelenmez.
+#[tokio::test]
+async fn a_fix_and_a_work_review_in_one_turn_keep_one_answer() {
+    let code: String = (0..80).map(|i| format!("x{i} = {i}\n")).collect();
+    let work = || tool_call("c1", "write_file", json!({ "path": "stok.py", "content": code }));
+    for (tag, fix) in [("g_denetim", vec![say(PICTURE)]), ("g_denetim_arac", vec![look("c2"), say(PICTURE)])] {
+        let with_tool = fix.len() == 2;
+        let answers = [vec![work(), say(FIRST)], fix, vec![look("c3"), say("Listeye baktım, sorun yok.")]].concat();
+        let chat = chat_with(tag, answers).await;
+        let events = chat.send("stok takip betiği yaz").await;
+        assert_eq!(events.matches("\"phase\":\"started\"").count(), 1, "{events}");
+        let whole = format!("{MENDED}\n\n{PICTURE}");
+        let last = format!("{}\n\nListeye baktım, sorun yok.", if with_tool { PICTURE } else { &whole });
+        let rows = reopened_screen(&chat).await;
+        assert_eq!(rows.last().unwrap(), &last, "{rows:#?}");
+        let all = rows.join("\n");
+        for once in ["Satışlar mayısta", "gün.png", "Listeye baktım"] {
+            assert_eq!(all.matches(once).count(), 1, "{once}: {rows:#?}");
+        }
+        assert!(!all.contains("yok.png"));
+        let live = live_screen(&events).join("\n");
+        for once in ["Satışlar mayısta", "gün.png", "Listeye baktım"] {
+            assert_eq!(live.matches(once).count(), 1, "{once}: {live}");
+        }
+        assert!(!live.contains("yok.png"));
+        assert_history_is_clean(&chat);
+    }
+}
