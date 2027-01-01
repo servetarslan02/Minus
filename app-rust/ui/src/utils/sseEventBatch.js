@@ -229,6 +229,7 @@ export function createApplyEventBatch({
             stderr: ev.stderr !== undefined ? String(ev.stderr).slice(0, 4000) : undefined,
             exitCode: ev.exit_code !== undefined ? ev.exit_code : undefined,
             isError: ev.is_error !== undefined ? !!ev.is_error : undefined,
+            aborted: ev.stopped || undefined,
             durationMs: ev.duration_ms !== undefined ? ev.duration_ms : undefined,
             cached: ev.cached !== undefined ? !!ev.cached : undefined,
             offloadedPath: ev.offloaded_path || "",

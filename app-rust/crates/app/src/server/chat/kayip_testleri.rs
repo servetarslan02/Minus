@@ -113,6 +113,62 @@ async fn a_message_sent_while_the_model_loads_survives_stop() {
     server.abort();
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_stopped_command_stays_in_the_chat_as_stopped() {
+    let answers = vec![tool_call("c1", "powershell", json!({ "command": "'BASLADI'; Start-Sleep 30; 'BITTI'" })), json!({ "content": "Durdurdun." })];
+    let chat = LongChat::with_engine("durdurulan", 0, scripted_engine(32768, answers).await).await;
+    let stop = async {
+        while !crate::v4::system::global_tool_tasks().list().to_string().contains(&format!("{}:", chat.sid)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let asked = std::time::Instant::now();
+        chat.client.post(format!("{}/stop", chat.url)).send().await.unwrap();
+        asked
+    };
+    let (_, asked) = tokio::join!(chat.send("komutu çalıştır"), stop);
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    chat.send("ne oldu?").await;
+    let sent = chat.requests().last().unwrap()["messages"].as_array().unwrap().clone();
+    let meta = rows(&chat).iter().find(|m| m["role"] == "tool").unwrap()["tool_meta"].clone();
+    assert!(meta["stopped"] == true && meta["is_error"] == false, "durdurmak hata değildir: {meta}");
+    let result = sent.iter().find(|m| m["role"] == "tool").unwrap_or_else(|| panic!("{sent:?}"))["content"].as_str().unwrap().to_string();
+    assert!(result.contains("durduruldu") && result.contains("BASLADI") && !result.contains("BITTI"), "{result}");
+}
+
+/// İlk yanıt yazılmadan durdurulan istek, sonraki mesajla birlikte yapılacak iki iş gibi görünmez.
+#[tokio::test]
+async fn a_reply_stopped_before_its_first_word_is_marked() {
+    let seen = Requests::default();
+    let (log, models) = (seen.clone(), || async { Json(json!({ "data": [{ "id": "m", "meta": { "n_ctx": 32768 } }] })) });
+    let answer = move |Json(body): Json<Value>| {
+        let first = { let mut log = log.lock().unwrap(); log.push(body); log.len() == 1 };
+        async move {
+            if first {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            chunk(json!({ "content": "Tamam." })) + "data: [DONE]\n\n"
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new().route("/v1/chat/completions", axum::routing::post(answer)).route("/v1/models", axum::routing::get(models));
+    let engine = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+    let chat = LongChat::with_engine("sozsuz", 0, (port, seen, engine)).await;
+    let stop = async {
+        while chat.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        chat.client.post(format!("{}/stop", chat.url)).send().await.unwrap();
+    };
+    tokio::join!(chat.send("ESKİ_İŞ"), stop);
+    chat.send("yeni iş").await;
+    let sent = chat.requests().last().unwrap()["messages"].as_array().unwrap().clone();
+    let old = sent.iter().position(|m| m["content"].as_str().is_some_and(|t| t.contains("ESKİ_İŞ"))).unwrap();
+    assert!(sent[old + 1]["role"] == "assistant" && sent[old + 1]["content"].as_str().unwrap().contains("durduruldu"), "{sent:?}");
+}
+
 #[tokio::test]
 async fn a_half_written_summary_never_replaces_the_conversation() {
     let (cut, done) = (chunk(json!({ "content": "## Goal\nYARI" })), chunk(json!({ "content": "Tamam." })) + "data: [DONE]\n\n");

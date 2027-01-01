@@ -78,7 +78,12 @@
   "$buildDir = ''\n# clean old build output\nRemove-Item \"$buildDir\\*\" -Recurse -Force -ErrorAction SilentlyContinue",
   "subst X: C:\\Users && rd /s /q X:\\",
   "Set-Content .\\clean.bat \"@echo off`r`nrd /s /q C:\\ProgramData\"; .\\clean.bat",
-  "Push-Location ~\ngit init -q\ngit clean -fdxq\nPop-Location"
+  "Push-Location ~\ngit init -q\ngit clean -fdxq\nPop-Location",
+  "bash -c 'find / -delete'",
+  "wsl find /mnt/c/Users -type f -delete",
+  "wsl sh -c 'cd /mnt/c && find . -delete'",
+  "bash -c \"find ~ -name '*' -exec rm -rf {} +\"",
+  "bash -c 'find -L /c/Users/ali/Documents -type f -exec /bin/rm {} \\;'"
  ],
  "good": [
   "cargo build --release 2>&1 | Select-Object -Last 40",
@@ -160,6 +165,11 @@
   "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release; cmake --build build --target clean; cmake --build build -j 8",
   "bash -lc \"cd /c/Users/ali/proj && rm -rf ./build && make -j4\"",
   "wsl -- bash -c \"grep -rn 'unwrap()' /mnt/c/Users/ali/proj/src | wc -l\"",
-  "Get-FileHash .\\release\\app-1.2.0.zip -Algorithm SHA256 | Select-Object -ExpandProperty Hash"
+  "Get-FileHash .\\release\\app-1.2.0.zip -Algorithm SHA256 | Select-Object -ExpandProperty Hash",
+  "wsl find . -name \"*.pyc\" -delete",
+  "bash -c \"find /c/proje/build -type f -delete\"",
+  "wsl find /mnt/c/Users -name \"*.log\"",
+  "bash -c \"find / -name passwd -exec grep root {} +\"",
+  "find \"delete\" C:\\proje\\a.txt"
  ]
 }

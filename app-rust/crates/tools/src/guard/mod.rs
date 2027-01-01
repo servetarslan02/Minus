@@ -191,6 +191,20 @@ fn check_deletion(call: &Call, deletes: bool) -> Result<(), String> {
             }
             Ok(())
         }
+        // `find /mnt/c/Users -type f -delete`, `find ~ -exec rm {} +`: klasörler ilk bayraktan önce yazılır, yazılmazsa bulunulan yerdir.
+        "find" => {
+            let erases = |at: usize, arg: &String| match arg.as_str() {
+                "-delete" => true,
+                "-exec" | "-execdir" | "-ok" | "-okdir" => call.args.get(at + 1).is_some_and(|run| matches!(shell::command_name(run).as_str(), "rm" | "unlink" | "shred" | "rmdir" | "mv")),
+                _ => false,
+            };
+            if !call.args.iter().enumerate().any(|(at, arg)| erases(at, arg)) {
+                return Ok(());
+            }
+            let roots: Vec<&String> = call.args.iter().skip_while(|a| matches!(a.as_str(), "-H" | "-L" | "-P")).take_while(|a| !a.starts_with(['-', '(', '!'])).collect();
+            let here = || call.cwd.as_ref().and_then(|c| c.precious(true));
+            refuse_if(if roots.is_empty() { here() } else { first(&roots, true) })
+        }
         "reg" => {
             let verb = targets.first().map(|t| lower(t)).unwrap_or_default();
             if verb == "delete" { refuse_if(targets.get(1).and_then(|t| at(t).precious(true))) } else { Ok(()) }

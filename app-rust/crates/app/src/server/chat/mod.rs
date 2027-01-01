@@ -1175,11 +1175,15 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             })
             .await;
         }
-        let assistant_to_save = if db_tool_history.is_empty() {
+        let mut assistant_to_save = if db_tool_history.is_empty() {
             full_text.clone()
         } else {
             final_round_text.clone()
         };
+        // Yanıtsız kalan istek, sonraki mesajla birlikte yeniden yapılacak iş gibi okunmasın.
+        if was_cancelled && assistant_to_save.trim().is_empty() {
+            assistant_to_save = "Yanıt kullanıcı tarafından durduruldu.".into();
+        }
         // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet
         if !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
             let ep_db = state_bg.paths.memory_db.clone();
@@ -1230,7 +1234,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             map.get(&sid_bg).is_none_or(|cur| Arc::ptr_eq(cur, &job_bg))
         };
         let mut live_history_saved = false;
-        if !deleted_mid_stream && (!full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty()) {
+        if !deleted_mid_stream && (!assistant_to_save.is_empty() || !full_text.is_empty() || !full_reasoning.is_empty() || !db_tool_history.is_empty()) {
             let db_path = state_bg.paths.session_db.clone();
             let sid_save = sid_bg.clone();
             let agent_save = agent_name.clone();

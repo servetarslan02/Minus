@@ -255,6 +255,9 @@ impl Drop for ToolTaskGuard {
     }
 }
 
+/// Çağrı sohbete bu sonuçla yazılır; yoksa model isteği yapılmamış sanıp sonraki mesajda baştan başlatır.
+const STOPPED_TOOL: &str = "Araç kullanıcı tarafından durduruldu; işin bir bölümü yapılmış olabilir.";
+
 const SUBAGENT_SYSTEM: &str = "Sen izole bir Minus alt-ajanısın. Yalnızca istenen analizi kısa, net ve yapılandırılmış olarak döndür.";
 
 /// Görevi ayrı bir bağlamda modele sorar. Boş ya da sınırda kesilmiş yanıt hatadır; tamammış gibi ana modele gitmez.
@@ -489,13 +492,20 @@ pub(super) async fn run_round_tools(
                     } else if let Some(hit_txt) = cached_hit {
                         ToolExecResult::from_cached_text(hit_txt, tool_start.elapsed().as_millis() as u64)
                     } else {
-                        let raw_res_opt = tokio::select! {
+                        let is_shell = matches!(nm.as_str(), "powershell" | "shell");
+                        let stopped = || ToolExecResult::error_only(STOPPED_TOOL.into(), tool_start.elapsed().as_millis() as u64);
+                        let raw_res = tokio::select! {
                             biased;
-                            _ = wait_job_cancelled(job_bg) => None,
+                            _ = async {
+                                wait_job_cancelled(job_bg).await;
+                                crate::v4::system::global_tool_tasks().cancel(&tool_task_guard.id);
+                                // Kabuk komutu kapanırken o ana kadarki çıktısını verir; öteki araçlar beklenmez.
+                                if is_shell {
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                }
+                            } => stopped(),
                             // Kabuk komutu iptali kendisi görür ve o ana kadarki çıktısını verir.
-                            _ = tool_task_guard.cancelled(), if !matches!(nm.as_str(), "powershell" | "shell") => Some(
-                                ToolExecResult::error_only("Araç kullanıcı tarafından durduruldu.".into(), tool_start.elapsed().as_millis() as u64)
-                            ),
+                            _ = tool_task_guard.cancelled(), if !is_shell => stopped(),
                             res = async {
                                 match nm.as_str() {
                         "rag_search" => {
@@ -571,10 +581,7 @@ pub(super) async fn run_round_tools(
                             .unwrap_or_else(|e| ToolExecResult::error_only(format!("Araç çalıştırma hatası: {e}"), 0))
                         }
                     }
-                            } => Some(res),
-                        };
-                        let Some(raw_res) = raw_res_opt else {
-                            break;
+                            } => res,
                         };
                         if !raw_res.is_error && !raw_res.cached
                             && let Some((c_ns, ref c_key, _)) = cache_spec
@@ -646,14 +653,15 @@ pub(super) async fn run_round_tools(
                     } else {
                         (result_txt.clone(), exec_res.stdout.clone(), exec_res.stderr.clone())
                     };
+                    let stopped_by_user = crate::v4::system::global_tool_tasks().is_cancelled(&tool_task_guard.id);
                     tool_task_guard.finish(!exec_res.is_error, &truncate_utf8_chars(&result_txt, 500));
                     // Salt gözlem: araç sağlık ve performans metriği kaydet (asla engelleme yapmaz)
                     {
                         let health_dir = state_bg.paths.data_dir.clone();
                         let health_nm = nm.clone();
-                        let health_ok = !exec_res.is_error;
+                        let health_ok = !exec_res.is_error || stopped_by_user;
                         let health_ms = exec_res.duration_ms;
-                        let health_err = if exec_res.is_error {
+                        let health_err = if !health_ok {
                             Some(truncate_utf8_chars(
                                 if !exec_res.stderr.trim().is_empty() {
                                     &exec_res.stderr
@@ -678,7 +686,8 @@ pub(super) async fn run_round_tools(
                         "stdout": ui_stdout,
                         "stderr": ui_stderr,
                         "exit_code": exec_res.exit_code,
-                        "is_error": exec_res.is_error,
+                        "is_error": exec_res.is_error && !stopped_by_user,
+                        "stopped": stopped_by_user,
                         "duration_ms": exec_res.duration_ms,
                         "cached": exec_res.cached,
                         "offloaded_path": offloaded_str,
@@ -693,7 +702,8 @@ pub(super) async fn run_round_tools(
                         "stdout": ui_stdout,
                         "stderr": ui_stderr,
                         "exit_code": exec_res.exit_code,
-                        "is_error": exec_res.is_error,
+                        "is_error": exec_res.is_error && !stopped_by_user,
+                        "stopped": stopped_by_user,
                         "duration_ms": exec_res.duration_ms,
                         "cached": exec_res.cached,
                         "offloaded_path": offloaded_str,

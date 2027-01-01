@@ -47,3 +47,24 @@ async fn opening_a_llama_model_frees_strata() {
     assert!(!minus_agent::strata_mgr::is_strata_managed_by_minus(&state), "iki motor birden VRAM'de kalmaz");
     let _ = fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn a_llama_model_that_fails_to_load_is_reported() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (last, want) in [("loaded", true), ("unloaded", false)] {
+        let (mut state, root) = make_test_state(&format!("llama_sonuc_{last}"));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let list = move || {
+            let now = if asked.fetch_add(1, Ordering::SeqCst) == 0 { "loading" } else { last };
+            std::future::ready(Json(json!({ "data": [{ "id": "m", "status": { "value": now } }] })))
+        };
+        let app = Router::new().route("/models", get(list)).route("/models/load", post(|| async { Json(json!({ "success": true })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::get_mut(&mut state).unwrap().paths.llama_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let report = configure(state.clone(), json!({ "id": "m", "activate": true })).await;
+        assert_eq!((report["load_ok"].as_bool(), report["load_error"].is_null()), (Some(want), want), "{report}");
+        server.abort();
+        let _ = fs::remove_dir_all(root);
+    }
+}

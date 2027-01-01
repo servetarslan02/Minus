@@ -558,6 +558,29 @@ fn yaml_quoted(value: &str) -> String {
     if plain { value.to_string() } else { json!(value).to_string() }
 }
 
+/// llama-server yükleme isteğini hemen kabul eder, modeli sonra açar; sonucu modelin durumundan okunur.
+async fn wait_llama_model(state: &AppState, id: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while std::time::Instant::now() < deadline {
+        let reply = state.http.get(format!("{}/models", state.paths.llama_base())).timeout(Duration::from_secs(5)).send().await;
+        let list = match reply {
+            Ok(r) => r.json::<Value>().await.unwrap_or_default(),
+            Err(_) if !port_open(state.paths.llama_port) => return Err("llama-server kapandı; logs\\llama-server.log dosyasını kontrol et.".into()),
+            Err(_) => Value::Null,
+        };
+        if let Some(all) = list["data"].as_array() {
+            match all.iter().find(|m| m["id"] == id).and_then(|m| m.pointer("/status/value")).and_then(Value::as_str) {
+                Some("unloaded") => return Err("Model açılamadı; logs\\llama-server.log dosyasını kontrol et.".into()),
+                // Tek modelli sunucu durum bildirmez; isteği kabul etmesi yeterlidir.
+                Some("loaded") | None => return Ok(()),
+                Some(_) => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    Err("Model 3 dakikada açılmadı; logs\\llama-server.log dosyasını kontrol et.".into())
+}
+
 pub(super) async fn api_models_configure(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -903,9 +926,10 @@ pub(super) async fn api_models_configure(
                 .send()
                 .await;
             match res {
-                Ok(r) if r.status().is_success() => {
-                    load_ok = true;
-                }
+                Ok(r) if r.status().is_success() => match wait_llama_model(&state, &id).await {
+                    Ok(()) => load_ok = true,
+                    Err(e) => load_error = Some(e),
+                },
                 _ => {
                     // Tekli llama-server modunda /models/load başarısızsa sunucuyu yeni modeller.ini ile yeniden başlat
                     let st = state.clone();
@@ -927,7 +951,10 @@ pub(super) async fn api_models_configure(
                             .send()
                             .await;
                         match r2 {
-                            Ok(r) if r.status().is_success() => load_ok = true,
+                            Ok(r) if r.status().is_success() => match wait_llama_model(&state, &id).await {
+                                Ok(()) => load_ok = true,
+                                Err(e) => load_error = Some(e),
+                            },
                             Ok(r) => load_error = Some(format!("HTTP {}", r.status())),
                             Err(e) => load_error = Some(e.to_string()),
                         }

@@ -174,8 +174,9 @@ export function useAppTelemetry({
             if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted" && document.hidden) {
               try { new Notification("Minus", { body: "Arka plandaki sohbet yanıtı hazır." }); } catch {}
             }
-            loadSessionsNow();
           }
+          // Durdurulan sohbet kapanırken okunan liste onu hâlâ çalışıyor gösterir; bitince yenilenir.
+          if (prevSids.some((id) => !activeSids.includes(id))) loadSessionsNow();
           prevActiveSidsRef.current = activeSids;
         }
         if (

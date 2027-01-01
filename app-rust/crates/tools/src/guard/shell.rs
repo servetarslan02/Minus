@@ -1410,7 +1410,7 @@ fn variable_name(text: &mut Text) -> String {
 }
 
 /// `C:\x\Foo.EXE` → `foo`.
-fn command_name(raw: &str) -> String {
+pub fn command_name(raw: &str) -> String {
     let low = lower(raw.trim());
     let base = low.rsplit(['\\', '/']).next().unwrap_or(&low);
     [".exe", ".com", ".cmd", ".bat"].iter().find_map(|ext| base.strip_suffix(ext)).unwrap_or(base).to_string()

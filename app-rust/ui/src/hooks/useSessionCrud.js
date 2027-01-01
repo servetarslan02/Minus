@@ -215,6 +215,7 @@ export function useSessionCrud({
             stderr: tm.stderr !== undefined ? String(tm.stderr).slice(0, 4000) : undefined,
             exitCode: tm.exit_code !== undefined ? tm.exit_code : undefined,
             isError: tm.is_error !== undefined ? !!tm.is_error : undefined,
+            aborted: tm.stopped || undefined,
             durationMs: tm.duration_ms !== undefined ? tm.duration_ms : undefined,
             cached: tm.cached !== undefined ? !!tm.cached : undefined,
             offloadedPath: tm.offloaded_path || "",

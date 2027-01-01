@@ -64,6 +64,16 @@ pub(super) fn sse_error(event: Option<&str>, data: &str) -> Option<String> {
     Some(message.unwrap_or(data).to_string())
 }
 
+/// Motorun isteği geri çevirme nedeni; ham JSON yerine içindeki ileti gösterilir.
+fn refusal_text(code: u16, body: &str) -> String {
+    let message = sse_error(None, body).unwrap_or_else(|| body.to_string());
+    let lower = message.to_lowercase();
+    if lower.contains("without the vision") || lower.contains("image input is not supported") {
+        return "Açık olan model görsel okuyamıyor. Görsel desteği açık bir modelle deneyin.".into();
+    }
+    format!("HTTP {code}: {message}")
+}
+
 struct LiveMetricsGuard<'a>(&'a Arc<AppState>);
 
 impl Drop for LiveMetricsGuard<'_> {
@@ -623,7 +633,7 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                         } else {
                             stream_error = Some(match code {
                                 502 => StreamError::EngineLost(txt),
-                                _ => StreamError::from_engine(format!("HTTP {code}: {txt}")),
+                                _ => StreamError::from_engine(refusal_text(code, &txt)),
                             });
                         }
                     }
@@ -867,8 +877,16 @@ pub(super) fn is_model_loading_error(code: u16, txt: &str) -> bool {
 
 #[cfg(test)]
 mod stream_round_tests {
-    use super::{sse_error, StreamError, is_model_loading_error, unwrap_expert_call};
+    use super::{refusal_text, sse_error, StreamError, is_model_loading_error, unwrap_expert_call};
     use serde_json::json;
+
+    #[test]
+    fn a_refused_request_shows_the_reason_not_raw_json() {
+        let body = |m: &str| json!({ "error": { "type": "invalid_request_error", "message": m } }).to_string();
+        assert!(refusal_text(400, &body("this server was started without the vision encoder")).contains("görsel okuyamıyor"));
+        assert_eq!(refusal_text(400, &body("bad tool")), "HTTP 400: bad tool");
+        assert_eq!(refusal_text(500, "düz metin"), "HTTP 500: düz metin");
+    }
 
     #[test]
     fn expert_gateway_routes_servers_and_experts_with_one_nesting_level() {

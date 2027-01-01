@@ -212,7 +212,7 @@ impl WarmPsWorker {
         let cmd_b64 = BASE64.encode(cmd);
         let cwd_b64 = BASE64.encode(cwd.to_string_lossy().as_bytes());
         let script = format!(
-            "$global:LASTEXITCODE=0; $__out=@(); $__err=@(); $__exc=''; try {{ $__cwd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cwd_b64}')); $__cmd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}')); Set-Location -LiteralPath $__cwd -ErrorAction Stop; $__raw=& ([ScriptBlock]::Create($__cmd)) 2>&1; foreach($__it in $__raw){{ if($__it -is [System.Management.Automation.ErrorRecord]){{ $__err+=$__it }} else {{ $__out+=$__it }} }} }} catch {{ $__exc=$_.ToString() + \"`n\"; if($global:LASTEXITCODE -eq 0){{ $global:LASTEXITCODE=1 }} }}; $__rc=0; if($null -ne $global:LASTEXITCODE){{ $__rc=[int]$global:LASTEXITCODE }}; $__os=''; if($__out.Count -gt 0){{ $__os=($__out | Out-String) }}; $__es=''; if($__err.Count -gt 0){{ $__es=($__err | Out-String) }}; if($__exc -ne ''){{ $__es+=$__exc }}; $__j=@{{rc=$__rc;out=$__os;err=$__es}} | ConvertTo-Json -Compress -Depth 2; [Console]::Out.WriteLine('{marker}'+$__j); [Console]::Out.Flush()"
+            "$global:LASTEXITCODE=$null; $global:__minus_ok=$true; $__out=@(); $__err=@(); $__exc=''; try {{ $__cwd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cwd_b64}')); $__cmd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}')); Set-Location -LiteralPath $__cwd -ErrorAction Stop; $__raw=& ([ScriptBlock]::Create($__cmd+\"`n`$global:__minus_ok=`$?\")) 2>&1; foreach($__it in $__raw){{ if($__it -is [System.Management.Automation.ErrorRecord]){{ $__err+=$__it }} else {{ $__out+=$__it }} }} }} catch {{ $__exc=$_.ToString() + \"`n\"; if(-not $global:LASTEXITCODE){{ $global:LASTEXITCODE=1 }} }}; if($null -eq $global:LASTEXITCODE -and -not $global:__minus_ok){{ $global:LASTEXITCODE=1 }}; $__rc=0; if($null -ne $global:LASTEXITCODE){{ $__rc=[int]$global:LASTEXITCODE }}; $__os=''; if($__out.Count -gt 0){{ $__os=($__out | Out-String) }}; $__es=''; if($__err.Count -gt 0){{ $__es=($__err | Out-String) }}; if($__exc -ne ''){{ $__es+=$__exc }}; $__j=@{{rc=$__rc;out=$__os;err=$__es}} | ConvertTo-Json -Compress -Depth 2; [Console]::Out.WriteLine('{marker}'+$__j); [Console]::Out.Flush()"
         );
         writeln!(self.stdin, "{script}").map_err(|e| PsFailure::NotSent(format!("Warm PS yazma hatası: {e}")))?;
         self.stdin.flush().map_err(|e| PsFailure::NotSent(format!("Warm PS flush hatası: {e}")))?;
@@ -348,7 +348,8 @@ fn run_ps(
 /// Tek komutluk yeni kabuk (Job Object + zaman aşımı + sınırlı pipe okuma).
 fn run_cold_ps(cmd: &str, cwd: &Path) -> Result<PsOutput, String> {
     let timeout = Duration::from_secs(WARM_PS_DEFAULT_TIMEOUT_SECS);
-    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+    let full = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}\n\
+         $__minus_ok=$?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $__minus_ok -and $null -eq $LASTEXITCODE) {{ exit 1 }}; exit 0");
     let mut ps_cmd = Command::new("powershell.exe");
     ps_cmd
         .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full])
@@ -510,6 +511,18 @@ mod ops_tests {
         let _ = dead.child.wait();
         let cold = run_ps(Some(dead), "dir", &cwd, || Ok((true, 0, "soğuk".into(), String::new()))).unwrap();
         assert_eq!(cold.2, "soğuk");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_console_command_is_not_reported_as_done() {
+        let cwd = std::env::temp_dir();
+        for (cmd, want) in [("Get-Item C:/olmayan_dosya", 1), ("cmd /c exit 3", 3), ("throw 'x'", 1), ("'tamam' # not", 0), ("cmd /c 'echo uyari 1>&2'", 0), ("Get-Item C:/olmayan_dosya; 'devam'", 0)] {
+            let (ok, rc, _, _, _) = run_ps(WarmPsWorker::spawn_new().ok(), cmd, &cwd, || panic!("açık kabuk bekleniyordu")).unwrap();
+            assert_eq!((ok, rc), (want == 0, want), "açık kabuk: {cmd}");
+            let (ok, rc, _, _) = run_cold_ps(cmd, &cwd).unwrap();
+            assert_eq!((ok, rc), (want == 0, want), "yeni kabuk: {cmd}");
+        }
     }
 
     #[cfg(windows)]
