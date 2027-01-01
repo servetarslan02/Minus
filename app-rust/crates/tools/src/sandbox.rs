@@ -294,6 +294,8 @@ struct SnapshotEntry {
     turn: String,
     /// Düzenlemeden sonra diskte kalan içeriğin özeti. Uymuyorsa dosyayı araç dışında biri değiştirmiştir.
     written: Option<u64>,
+    /// Araç değil, bir komut değiştirdi.
+    by_command: bool,
 }
 
 /// FNV-1a: kayıt diskte kaldığı için özet, Rust sürümüyle değişmeyen bir yöntemle alınır.
@@ -325,6 +327,8 @@ const FILE_HISTORY_MAX_VERSIONS: usize = 10;
 const FILE_HISTORY_MAX_FILES: usize = 4_096;
 const FILE_HISTORY_MAX_AGE_MS: i64 = 30 * 86_400_000;
 const FILE_HISTORY_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Komutların değiştirdiği dosyaların payı: art arda çalışan biçimleyici, düzenlemelerin kayıtlarını düşürmesin.
+const FILE_HISTORY_MAX_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 
 fn next_history_version_id() -> u64 {
     use std::sync::atomic::AtomicU64;
@@ -333,51 +337,53 @@ fn next_history_version_id() -> u64 {
     NEXT_VERSION_ID.get_or_init(|| AtomicU64::new(now_ms().max(0) as u64 * 1000)).fetch_add(1, Ordering::Relaxed)
 }
 
-fn total_snapshot_bytes(map: &SnapshotHistoryMap) -> usize {
-    map.values()
-        .flat_map(|vers| vers.iter())
-        .map(|e| e.compressed.len())
-        .sum()
+/// Yol, önceki içerik, şimdiki içeriğin özeti (`None`: dosya silinmiş).
+pub type OutsideEdit = (PathBuf, std::sync::Arc<[u8]>, Option<u64>);
+
+fn total_snapshot_bytes(map: &SnapshotHistoryMap, by_command: bool) -> usize {
+    map.values().flatten().filter(|e| !by_command || e.by_command).map(|e| e.compressed.len()).sum()
 }
 
-fn evict_oldest_snapshot(map: &mut SnapshotHistoryMap) -> bool {
+/// En eski kaydı siler; `by_command` ise yalnız komut kayıtları arasından.
+fn evict_oldest_snapshot(map: &mut SnapshotHistoryMap, by_command: bool) -> bool {
     let oldest = map
         .iter()
-        .filter_map(|(k, vers)| vers.first().map(|e| (k.clone(), e.version_id)))
-        .min_by_key(|(_, vid)| *vid)
-        .map(|(k, _)| k);
-    let Some(oldest_key) = oldest else {
+        .flat_map(|(path, entries)| entries.iter().map(move |e| (path, e)))
+        .filter(|(_, e)| !by_command || e.by_command)
+        .min_by_key(|(_, e)| e.version_id)
+        .map(|(path, e)| (path.clone(), e.version_id));
+    let Some((path, version)) = oldest else {
         return false;
     };
-    if let Some(vers) = map.get_mut(&oldest_key) {
-        vers.remove(0);
-        if vers.is_empty() {
-            map.remove(&oldest_key);
+    if let Some(entries) = map.get_mut(&path) {
+        entries.retain(|e| e.version_id != version);
+        if entries.is_empty() {
+            map.remove(&path);
         }
-        return true;
     }
-    false
+    true
 }
 
-fn insert_entry(map: &mut SnapshotHistoryMap, key: PathBuf, turn: &str, compressed: Vec<u8>, written: Option<u64>) {
-    if !map.contains_key(&key)
-        && map.len() >= FILE_HISTORY_MAX_FILES
-        && let Some(oldest_key) = map.iter().min_by_key(|(_, vers)| vers.last().map(|e| e.version_id).unwrap_or(0)).map(|(k, _)| k.clone())
-    {
-        map.remove(&oldest_key);
+fn insert_entry(map: &mut SnapshotHistoryMap, key: PathBuf, entry: SnapshotEntry) {
+    while !map.contains_key(&key) && map.len() >= FILE_HISTORY_MAX_FILES {
+        // Önce yalnız komutların dokunduğu dosyalar düşer.
+        let oldest = map.iter().min_by_key(|(_, v)| (!v.iter().all(|e| e.by_command), v.last().map_or(0, |e| e.version_id))).map(|(k, _)| k.clone());
+        let Some(oldest) = oldest else { break };
+        map.remove(&oldest);
     }
-    while total_snapshot_bytes(map).saturating_add(compressed.len()) > FILE_HISTORY_MAX_TOTAL_BYTES {
-        if !evict_oldest_snapshot(map) {
-            break;
+    for (by_command, limit) in [(true, FILE_HISTORY_MAX_COMMAND_BYTES), (false, FILE_HISTORY_MAX_TOTAL_BYTES)] {
+        if by_command && !entry.by_command {
+            continue;
         }
+        while total_snapshot_bytes(map, by_command) + entry.compressed.len() > limit && evict_oldest_snapshot(map, by_command) {}
     }
-    let entry = map.entry(key).or_default();
-    if entry.len() >= FILE_HISTORY_MAX_VERSIONS {
+    let entries = map.entry(key).or_default();
+    if entries.len() >= FILE_HISTORY_MAX_VERSIONS {
         // Önce turların ara kayıtları düşer; her turun ilk hâli kalır.
-        let middle = (1..entry.len()).find(|&i| !entry[i].turn.is_empty() && entry[i].turn == entry[i - 1].turn);
-        entry.remove(middle.unwrap_or(0));
+        let middle = (1..entries.len()).find(|&i| !entries[i].turn.is_empty() && entries[i].turn == entries[i - 1].turn);
+        entries.remove(middle.unwrap_or(0));
     }
-    entry.push(SnapshotEntry { version_id: next_history_version_id(), ts_ms: now_ms(), compressed, turn: turn.to_string(), written });
+    entries.push(entry);
 }
 
 /// Dosya, Minus'un bıraktığı hâlde mi? Yoksa ezilecek bir şey de yoktur; var olup bilinmeyen ya da
@@ -413,10 +419,14 @@ impl HistoryDisk {
                 turn TEXT NOT NULL, written INTEGER, content BLOB NOT NULL
              );",
         )?;
+        // İlk sürümün tablosunda bu sütun yoktu.
+        if db.prepare("SELECT by_command FROM file_versions LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE file_versions ADD COLUMN by_command INTEGER NOT NULL DEFAULT 0")?;
+        }
         db.execute("DELETE FROM file_versions WHERE ts_ms < ?1", [now_ms() - FILE_HISTORY_MAX_AGE_MS])?;
         let (mut map, mut stored) = (SnapshotHistoryMap::new(), HashMap::new());
         {
-            let mut rows = db.prepare("SELECT version, path, ts_ms, turn, written, content FROM file_versions ORDER BY version")?;
+            let mut rows = db.prepare("SELECT version, path, ts_ms, turn, written, content, by_command FROM file_versions ORDER BY version")?;
             let mut rows = rows.query([])?;
             while let Some(row) = rows.next()? {
                 let entry = SnapshotEntry {
@@ -425,6 +435,7 @@ impl HistoryDisk {
                     compressed: row.get(5)?,
                     turn: row.get(3)?,
                     written: row.get::<_, Option<i64>>(4)?.map(|w| w as u64),
+                    by_command: row.get(6)?,
                 };
                 stored.insert(entry.version_id, entry.written);
                 map.entry(PathBuf::from(row.get::<_, String>(1)?)).or_default().push(entry);
@@ -449,8 +460,8 @@ impl HistoryDisk {
                     }
                     None => {
                         tx.execute(
-                            "INSERT OR REPLACE INTO file_versions (version, path, ts_ms, turn, written, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            rusqlite::params![e.version_id as i64, path.to_string_lossy(), e.ts_ms, e.turn, written, e.compressed],
+                            "INSERT OR REPLACE INTO file_versions (version, path, ts_ms, turn, written, content, by_command) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            rusqlite::params![e.version_id as i64, path.to_string_lossy(), e.ts_ms, e.turn, written, e.compressed, e.by_command],
                         )?;
                     }
                 }
@@ -592,8 +603,7 @@ impl FileHistory {
     }
 
     /// Araç dışında (bir komutla) değişmiş dosyaların önceki içeriğini tek kayıtta saklar.
-    /// Her öğe: yol, önceki içerik, şimdiki içeriğin özeti (`None`: dosya silinmiş).
-    pub fn record_outside_edits(&self, turn: &str, edits: &[(PathBuf, std::sync::Arc<[u8]>, Option<u64>)]) {
+    pub fn record_outside_edits(&self, turn: &str, edits: &[OutsideEdit]) {
         let packed: Vec<_> = edits
             .iter()
             .filter(|(_, before, _)| before.len() as u64 <= FILE_HISTORY_MAX_BYTES)
@@ -604,7 +614,7 @@ impl FileHistory {
             // Üst üste binen iki komut aynı değişikliği iki kez görebilir.
             let known = map.get(&key).and_then(|v| v.last()).is_some_and(|e| e.written == now && e.compressed == compressed);
             if !known {
-                insert_entry(&mut map, key, turn, compressed, now);
+                insert_entry(&mut map, key, SnapshotEntry { version_id: next_history_version_id(), ts_ms: now_ms(), compressed, turn: turn.to_string(), written: now, by_command: true });
             }
         }
         self.save(&map);
@@ -612,7 +622,8 @@ impl FileHistory {
 
     fn push(&self, path: &Path, turn: &str, compressed: Vec<u8>) -> bool {
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        insert_entry(&mut map, resolve_normalized_path(path), turn, compressed, None);
+        let entry = SnapshotEntry { version_id: next_history_version_id(), ts_ms: now_ms(), compressed, turn: turn.to_string(), written: None, by_command: false };
+        insert_entry(&mut map, resolve_normalized_path(path), entry);
         self.save(&map);
         true
     }
@@ -1239,6 +1250,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Sıkışmayan içerikle üst üste çalışan komutlar bütçeyi doldurur; aracın düzenlemesi geri alınabilir kalır.
+    #[test]
+    fn command_records_never_push_out_edits() {
+        let dir = std::env::temp_dir().join(format!("minus_gecmis_pay_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (file, history) = (dir.join("a.txt"), FileHistory::default());
+        fs::write(&file, "ilk").unwrap();
+        history.snapshot_before_turn_edit(&file, "t1").unwrap();
+        fs::write(&file, "iki").unwrap();
+        history.record_written(&file, b"iki");
+        let (mut x, mut noise) = (1u64, Vec::with_capacity(1 << 20));
+        while noise.len() < 1 << 20 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            noise.extend_from_slice(&x.to_be_bytes()[..4]);
+        }
+        let noise: std::sync::Arc<[u8]> = noise.into();
+        for round in 0..3 {
+            let edits: Vec<_> = (0..32).map(|i| (dir.join(format!("{i}.bin")), noise.clone(), Some(round))).collect();
+            history.record_outside_edits(&format!("k{round}"), &edits);
+        }
+        assert!(total_snapshot_bytes(&history.snapshots.lock().unwrap(), true) <= FILE_HISTORY_MAX_COMMAND_BYTES);
+        assert!(history.undo_last_turn(&file).unwrap(), "düzenlemenin kaydı düştü");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn undo_survives_a_restart() {
         let dir = std::env::temp_dir().join(format!("minus_gecmis_kalici_{}", std::process::id()));
@@ -1272,6 +1309,14 @@ mod tests {
             assert_eq!(history.snapshot_count(&file), 1);
             assert!(history.undo_last_turn(&file).unwrap());
             assert_eq!(fs::read_to_string(&file).unwrap(), "ilk");
+        }
+        {
+            // Önceki sürümün tablosu kayıtları yitirmeden açılır.
+            let history = FileHistory::open(&db);
+            edit(&history, &file, "ara", "t5");
+            drop(history);
+            rusqlite::Connection::open(&db).unwrap().execute_batch("ALTER TABLE file_versions DROP COLUMN by_command").unwrap();
+            assert!(FileHistory::open(&db).undo_last_turn(&file).unwrap());
         }
         fs::write(&db, "bozuk dosya").unwrap();
         let _ = fs::remove_file(db.with_extension("db-wal"));
