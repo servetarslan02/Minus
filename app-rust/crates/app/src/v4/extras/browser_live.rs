@@ -219,6 +219,11 @@ pub async fn api_browser_native_layout(Json(body): Json<Value>) -> Json<Value> {
     }))
 }
 
+fn is_home_page(url: &str) -> bool {
+    let home = crate::window::default_home_url();
+    url == home || url.strip_prefix(&home).is_some_and(|rest| rest.starts_with(['?', '#']))
+}
+
 pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
     let ok = match action {
@@ -352,14 +357,11 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
             })
         }
         "new_tab" => {
-            let url = body
-                .get("url")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(crate::window::DEFAULT_HOME_URL)
-                .to_string();
-            if let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&url, false).await {
+            // Adres verilmezse pencere kendi başlangıç sayfasını açar; o sayfa yerel olduğu için adres denetiminden geçmez.
+            let url = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|u| !is_home_page(u)).unwrap_or("").to_string();
+            if !url.is_empty()
+                && let Err(e) = resolve_and_validate_parallel_fetch_url_with_mode(&url, false).await
+            {
                 return Json(json!({ "ok": false, "error": e }));
             }
             crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url))
@@ -869,6 +871,17 @@ pub async fn api_browser_live_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_empty_new_tab_opens_the_home_page() {
+        let home = crate::window::default_home_url();
+        for body in [json!({ "action": "new_tab" }), json!({ "action": "new_tab", "url": "" }), json!({ "action": "new_tab", "url": home })] {
+            let Json(r) = api_browser_native_action(Json(body.clone())).await;
+            assert_eq!(r["ok"], true, "{body} -> {r}");
+        }
+        let Json(r) = api_browser_native_action(Json(json!({ "action": "new_tab", "url": format!("{home}x") }))).await;
+        assert_eq!(r["ok"], false, "{r}");
+    }
 
     #[tokio::test]
     async fn parallel_fetch_validator_and_action_redaction_block_ssrf_and_leaks() {

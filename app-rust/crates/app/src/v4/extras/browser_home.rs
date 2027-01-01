@@ -301,7 +301,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
   const isBlockedInternalHost = (h) => {
     const clean = String(h || '').toLowerCase().replace(/^\[|\]$/g, '');
     if (!clean || clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local') || clean.endsWith('.internal')) return true;
-    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
+    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1' || /^(fe80|f[cd][0-9a-f]{0,2}):/.test(clean)) return true;
     if (/^(127\.|10\.|169\.254\.|0\.|192\.168\.)/.test(clean)) return true;
     const m = /^172\.(\d+)\./.exec(clean);
     if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
