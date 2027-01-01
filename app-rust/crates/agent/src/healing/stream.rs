@@ -611,6 +611,7 @@ fn is_stateful_observe_call(name: &str, args: &Value) -> bool {
                     | "get_window_tree"
                     | "validate_element"
                     | "wait_for_element"
+                    | "wait_for_change"
                     | "delay"
             )
         }
@@ -707,6 +708,18 @@ impl RepetitionGuard {
             if self.consecutive_same > self.max_same_tool_calls {
                 return Err(format!(
                     "Tekrar koruması: '{name}' aracını araya başka işlem yapmadan aynı argümanlarla art arda {} kez çağırdın — tekrara girdin. Mevcut sonuçlarla ilerle veya farklı bir eylem dene.",
+                    self.consecutive_same
+                ));
+            }
+            return Ok(());
+        }
+
+        // Ekranda aynı düğmeye ya da tuşa yeniden basmak olağandır ("İleri", Tab, 1-1-1): araya başka iş girince sayı
+        // sıfırlanır, yalnızca uzun ve kesintisiz bir dizi durdurulur.
+        if matches!(name, "desktop_control" | "browser_control") {
+            if self.consecutive_same > self.max_same_tool_calls * 4 {
+                return Err(format!(
+                    "Tekrar koruması: aynı ekran işlemini art arda {} kez yaptın. Ekrana bakıp işe yarayıp yaramadığını denetle, farklı bir yol dene.",
                     self.consecutive_same
                 ));
             }
@@ -844,6 +857,18 @@ mod tests {
 
         let loop_txt = "Bu cümle gereksiz yere kendini tekrar ediyor.\n".repeat(6);
         assert!(g.check_text_loop(&loop_txt).is_err());
+    }
+
+    #[test]
+    fn pressing_the_same_button_again_is_allowed_but_not_forever() {
+        let mut g = RepetitionGuard::new(3);
+        let next = json!({ "tool": "click_element", "args": { "x": 900, "y": 950 } });
+        for page in 0..30 {
+            assert!(g.check_tool_call("desktop_control", &next).is_ok(), "sayfa {page}");
+            assert!(g.check_tool_call("desktop_control", &json!({ "tool": "click_element", "args": { "x": page, "y": 1 } })).is_ok());
+        }
+        let stuck = (0..40).find(|_| g.check_tool_call("desktop_control", &next).is_err());
+        assert!(stuck.is_some_and(|n| (5..=12).contains(&n)), "{stuck:?}");
     }
 
     #[test]

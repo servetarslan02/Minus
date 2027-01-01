@@ -64,12 +64,14 @@ pub(super) fn sse_error(event: Option<&str>, data: &str) -> Option<String> {
     Some(message.unwrap_or(data).to_string())
 }
 
+pub(super) const NO_VISION_ERROR: &str = "Açık olan model görsel okuyamıyor. Görsel desteği açık bir modelle deneyin.";
+
 /// Motorun isteği geri çevirme nedeni; ham JSON yerine içindeki ileti gösterilir.
 fn refusal_text(code: u16, body: &str) -> String {
     let message = sse_error(None, body).unwrap_or_else(|| body.to_string());
     let lower = message.to_lowercase();
     if lower.contains("without the vision") || lower.contains("image input is not supported") {
-        return "Açık olan model görsel okuyamıyor. Görsel desteği açık bir modelle deneyin.".into();
+        return NO_VISION_ERROR.into();
     }
     format!("HTTP {code}: {message}")
 }

@@ -835,6 +835,11 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     persist_session_context_len(&state_m, &sid_m, round_live_ctx, Some(calibration_ratio));
                 });
             }
+            if matches!(&outcome.error, Some(stream_round::StreamError::Failed(m)) if m == stream_round::NO_VISION_ERROR)
+                && tool_runner::go_on_without_screens(&request_model, &mut messages)
+            {
+                continue;
+            }
             if outcome.should_break {
                 if !outcome.round_text.is_empty() {
                     final_round_text = outcome.round_text.clone();

@@ -237,7 +237,7 @@ pub(super) async fn dispatch_universal_tool(
     let (st, tool, args) = (state.clone(), tool.to_string(), args.clone());
     let res = tokio::task::spawn_blocking(move || {
         if terminator {
-            ToolExecResult::from_text(call_terminator_mcp_persistent(&st.paths.root, &tool, &args), 0)
+            ToolExecResult::from_text(call_terminator_mcp_persistent(&st.paths.root, &Caller { data_dir: st.paths.data_dir.clone(), ..Default::default() }, &tool, &args), 0)
         } else {
             execute_agent_tool_with_ctx(&st, None, &tool, &args)
         }

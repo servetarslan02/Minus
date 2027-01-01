@@ -95,6 +95,7 @@ pub(crate) fn actual_bind_lan() -> bool {
 
 
 mod agent_mcp_bridge;
+mod desktop_native;
 mod agent_schema;
 pub(crate) mod background;
 mod engine_watch;
@@ -123,6 +124,8 @@ mod media_api;
 mod memory_api;
 mod models;
 mod models_cfg;
+mod screen_files;
+mod screen_scale;
 mod sessions;
 mod sessions_ops;
 mod short_results;
@@ -134,6 +137,7 @@ mod tools_dispatch;
 mod web_search_api;
 
 use agent_mcp_bridge::*;
+use screen_scale::{Caller, Scale};
 use agent_schema::*;
 #[cfg(test)]
 use bg_jobs::*;
