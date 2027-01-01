@@ -25,7 +25,7 @@ const EXPERTS: &[(&str, &str, &str)] = &[
     ("read_session", "id*", "Read a past session. sohbet oturum oku"),
     ("session_search", "query*, limit", "Search past chats. geçmiş sohbet ara"),
     ("rag_ingest", "path*, text*", "Add text to the RAG store. belge ekle"),
-    ("spawn_subagent", "task*", "Run an isolated analysis without tools; task must contain all needed text. alt ajan"),
+    ("spawn_subagent", "task*", "Research a question in a separate context with read-only file, document and web tools; returns only the conclusion. task must be self-contained. alt ajan araştır incele"),
     ("open_browser", "url*", "Open a URL or local media file in the side browser. tarayıcı aç göster"),
 ];
 
