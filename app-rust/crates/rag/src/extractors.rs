@@ -1,7 +1,9 @@
-//! Dosyadan metin: PDF (`pdf_oxide`), DOCX (`zip` + `quick-xml`) ve her kodlamadaki düz metin.
+//! Dosyadan metin: PDF (`pdf_oxide`), DOCX (`zip` + `quick-xml`) ve her kodlamadaki düz metin. Excel ve PowerPoint `office` modülündedir.
 
+use crate::office::{extract_sheet_text, extract_slides_text};
 use quick_xml::events::{BytesStart, Event};
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::Path,
@@ -9,13 +11,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// PDF, DOCX ve resim için en büyük dosya.
+/// PDF, Office ve resim için en büyük dosya.
 pub const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
-const PDF_PATIENCE: Duration = Duration::from_secs(120);
+const PATIENCE: Duration = Duration::from_secs(120);
 
-fn read_document(path: &Path, kind: &str) -> Result<Vec<u8>, String> {
+/// Metni özel bir okuyucuyla çıkarılan türler (küçük harfli uzantı).
+pub fn is_document(extension: &str) -> bool {
+    matches!(extension, "pdf" | "docx" | "docm" | "xlsx" | "xlsm" | "xlsb" | "xls" | "pptx" | "pptm" | "ppsx")
+}
+
+/// `is_document` türündeki dosyanın metni.
+pub fn extract_document(path: &Path) -> Result<String, String> {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "pdf" => extract_pdf_text_basic(path),
+        "docx" | "docm" => extract_docx_text(path),
+        "xlsx" | "xlsm" | "xlsb" | "xls" => extract_sheet_text(path),
+        "pptx" | "pptm" | "ppsx" => extract_slides_text(path),
+        other => Err(format!("Bu dosya türü okunamıyor: {other}")),
+    }
+}
+
+/// Bozuk dosyada takılan ya da çöken okuyucu uygulamayı etkilemesin diye iş ayrı iş parçacığında yapılır.
+pub(crate) fn guarded(path: &Path, kind: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) -> Result<String, String> {
+    let (send, receive) = mpsc::channel();
+    let thread = std::thread::Builder::new().name(kind.to_string()).stack_size(32 * 1024 * 1024).spawn(move || send.send(work()));
+    thread.map_err(|e| e.to_string())?;
+    let text = match receive.recv_timeout(PATIENCE + Duration::from_secs(30)) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("okuma çok uzun sürdü".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("dosya bozuk".into()),
+    };
+    text.map_err(|e| format!("{kind} okunamadı ({}): {e}", path.display()))
+}
+
+pub(crate) fn read_document(path: &Path, kind: &str) -> Result<Vec<u8>, String> {
     let size = fs::metadata(path).map_err(|e| format!("{kind} okunamadı ({}): {e}", path.display()))?.len();
     if size == 0 {
         return Err(format!("{kind} dosyası boş (0 bayt): {}", path.display()));
@@ -49,30 +80,99 @@ pub fn decode_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Office dosyasının (zip) parçaları; açılan toplam boyut sınırlıdır.
+pub(crate) struct Package {
+    archive: zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
+    left: u64,
+}
+
+impl Package {
+    pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
+        // Parolalı Office dosyası zip değil, eski biçimdeki bir kabın içindedir.
+        if bytes.starts_with(b"\xD0\xCF\x11\xE0") {
+            return Err("parola ile korunuyor ya da eski Office biçiminde; parolasız ve yeni biçimde bir kopyasını ekleyin".into());
+        }
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        Ok(Self { archive, left: MAX_XML_BYTES })
+    }
+
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.archive.file_names().flatten().map(|n| n.into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    pub(crate) fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
+        let entry = self.archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        let mut xml = Vec::new();
+        entry.take(self.left + 1).read_to_end(&mut xml).map_err(|e| format!("{name}: {e}"))?;
+        self.left = self.left.checked_sub(xml.len() as u64).ok_or("açılmış boyutu 64 MB sınırını aşıyor")?;
+        Ok(xml)
+    }
+
+    /// Parçanın bağlı olduğu öteki parçalar: kimlik → (türün son sözcüğü, zip içindeki yol). Bağlantısı yoksa boş.
+    pub(crate) fn relations(&mut self, part: &str) -> Result<HashMap<String, (String, String)>, String> {
+        let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
+        let name = format!("{folder}/_rels/{file}.rels");
+        let mut found = HashMap::new();
+        if self.archive.index_for_name(&name).is_none() {
+            return Ok(found);
+        }
+        let xml = self.read(&name)?;
+        let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
+        loop {
+            match reader.read_event().map_err(|e| format!("{name}: {e}"))? {
+                Event::Start(t) | Event::Empty(t) if t.local_name().as_ref() == "Relationship" => {
+                    let (Some(id), Some(kind), Some(target)) = (attribute(&t, "Id"), attribute(&t, "Type"), attribute(&t, "Target")) else { continue };
+                    if attribute(&t, "TargetMode").as_deref() != Some("External") {
+                        found.insert(id, (kind.rsplit('/').next().unwrap_or("").to_string(), resolve(folder, &target)));
+                    }
+                }
+                Event::Eof => return Ok(found),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `ppt/slides` içindeki `../charts/a.xml` bağlantısı `ppt/charts/a.xml` olur.
+fn resolve(folder: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = if target.starts_with('/') { Vec::new() } else { folder.split('/').collect() };
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+pub(crate) fn attribute(tag: &BytesStart, name: &str) -> Option<String> {
+    let found = tag.attributes().flatten().find(|a| a.key.as_ref() == name)?;
+    Some(quick_xml::escape::unescape(&found.value).map_or_else(|_| found.value.to_string(), |v| v.into_owned()))
+}
+
+/// `&amp;` ya da `&#160;` gibi bir başvurunun karşılığı.
+pub(crate) fn push_reference(r: &quick_xml::events::BytesRef, out: &mut String) {
+    match r.resolve_char_ref() {
+        Ok(Some(c)) => out.push(c),
+        _ => out.push_str(quick_xml::escape::resolve_predefined_entity(r).unwrap_or("")),
+    }
+}
+
 /// Word belgesinin metni: gövde, tablolar, üst ve alt bilgi, dipnotlar. Başlıklar Markdown başlığı olur, silinmiş metin alınmaz.
 pub fn extract_docx_text(path: &Path) -> Result<String, String> {
     let bytes = read_document(path, "DOCX")?;
     let bad = |e: String| format!("DOCX açılamadı ({}): {e}", path.display());
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
-    let mut extra: Vec<String> = archive
-        .file_names()
-        .flatten()
-        .filter(|n| ["header", "footer", "footnotes", "endnotes", "comments"].iter().any(|part| n.strip_prefix("word/").is_some_and(|f| f.starts_with(part) && f.ends_with(".xml"))))
-        .map(|n| n.into_owned())
-        .collect();
-    extra.sort();
-    let mut left = MAX_XML_BYTES;
-    let mut read = |name: &str| -> Result<String, String> {
-        let entry = archive.by_name(name).map_err(|e| bad(format!("{name}: {e}")))?;
-        let mut xml = Vec::new();
-        entry.take(left + 1).read_to_end(&mut xml).map_err(|e| bad(e.to_string()))?;
-        left = left.checked_sub(xml.len() as u64).ok_or_else(|| bad("açılmış boyutu 64 MB sınırını aşıyor".into()))?;
-        word_text(&xml).map_err(&bad)
-    };
-    let mut parts = vec![read("word/document.xml")?];
-    for name in &extra {
+    let mut package = Package::open(bytes).map_err(bad)?;
+    let extra = package.names().into_iter().filter(|n| {
+        ["header", "footer", "footnotes", "endnotes", "comments"].iter().any(|part| n.strip_prefix("word/").is_some_and(|f| f.starts_with(part) && f.ends_with(".xml")))
+    });
+    let mut parts = Vec::new();
+    for name in std::iter::once("word/document.xml".to_string()).chain(extra) {
         // Her sayfa türünün üst bilgisi ayrı dosyadadır, çoğu birbirinin aynısıdır.
-        let text = read(name)?;
+        let text = package.read(&name).and_then(|xml| word_text(&xml)).map_err(bad)?;
         if !text.is_empty() && !parts.contains(&text) {
             parts.push(text);
         }
@@ -83,7 +183,6 @@ pub fn extract_docx_text(path: &Path) -> Result<String, String> {
 
 fn word_text(xml: &[u8]) -> Result<String, String> {
     let mut reader = quick_xml::Reader::from_reader(xml);
-    let attribute = |tag: &BytesStart, name: &str| tag.attributes().flatten().find(|a| a.key.as_ref() == name).map(|a| a.value.into_owned());
     let (mut out, mut line, mut cells): (String, String, Vec<String>) = Default::default();
     let (mut in_text, mut skipping, mut table_depth, mut heading) = (false, 0usize, 0usize, 0usize);
     loop {
@@ -117,10 +216,7 @@ fn word_text(xml: &[u8]) -> Result<String, String> {
                 _ => {}
             },
             Event::Text(t) if in_text => line.push_str(t),
-            Event::GeneralRef(r) if in_text => match r.resolve_char_ref() {
-                Ok(Some(c)) => line.push(c),
-                _ => line.push_str(quick_xml::escape::resolve_predefined_entity(r).unwrap_or("")),
-            },
+            Event::GeneralRef(r) if in_text => push_reference(r, &mut line),
             Event::CData(t) if in_text => line.push_str(t),
             Event::End(t) => match t.name().as_ref() {
                 "w:t" => in_text = false,
@@ -171,16 +267,7 @@ pub fn extract_pdf_text_basic(path: &Path) -> Result<String, String> {
     if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
         return Err(format!("Geçerli PDF başlığı yok: {}", path.display()));
     }
-    // Bozuk dosyada takılan ya da çöken okuyucu uygulamayı etkilemesin diye ayrı iş parçacığında çalışır.
-    let (send, receive) = mpsc::channel();
-    let work = std::thread::Builder::new().name("pdf".into()).stack_size(32 * 1024 * 1024).spawn(move || send.send(pdf_text(bytes)));
-    work.map_err(|e| e.to_string())?;
-    let text = match receive.recv_timeout(PDF_PATIENCE + Duration::from_secs(30)) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err("okuma çok uzun sürdü".into()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("dosya bozuk".into()),
-    };
-    text.map_err(|e| format!("PDF okunamadı ({}): {e}", path.display()))
+    guarded(path, "PDF", move || pdf_text(bytes))
 }
 
 fn pdf_text(bytes: Vec<u8>) -> Result<String, String> {
@@ -193,7 +280,7 @@ fn pdf_text(bytes: Vec<u8>) -> Result<String, String> {
     let mut out = String::new();
     let (mut read, mut failed) = (0, 0);
     for page in 0..pages {
-        if started.elapsed() > PDF_PATIENCE || out.len() > MAX_TEXT_BYTES {
+        if started.elapsed() > PATIENCE || out.len() > MAX_TEXT_BYTES {
             break;
         }
         read += 1;

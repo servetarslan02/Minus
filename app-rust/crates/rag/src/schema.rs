@@ -9,7 +9,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
 };
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// Parçalama yöntemi değişince artar; eski yöntemle bölünmüş dosyalar ilk eşitlemede yeniden bölünür.
 pub(crate) const CHUNKER: i64 = 2;
@@ -38,9 +38,14 @@ fn upgrade_file(path: &Path) -> Result<(), String> {
     with_db_write(path, |conn| {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < VERSION {
-            keep_copy(conn, path)?;
+            if version < 2 {
+                keep_copy(conn, path)?;
+            }
             let tx = conn.transaction()?;
-            upgrade(&tx)?;
+            if version < 2 {
+                upgrade(&tx)?;
+            }
+            index_words(&tx)?;
             tx.commit()?;
         }
         Ok(())
@@ -118,11 +123,16 @@ fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
         DELETE FROM sync_roots WHERE path LIKE '\\\\?\\_:\\%';
         -- Tek tek eklenen dosyaların türü uzantısıydı; silinen dosya bu yüzden aramada kalıyordu.
         UPDATE documents SET source_kind = 'file' WHERE source_kind NOT IN ('file', 'api', 'agent', 'web', 'conversation');",
-    )?;
-    let mut read = conn.prepare("SELECT c.id, c.content, d.path FROM chunks c JOIN documents d ON d.id = c.doc_id")?;
+    )
+}
+
+/// Arama dizinini parçaların metninden baştan kurar; `text::words` değişince sürüm artar ve eski kayıtlar da yeni sözcüklerle aranır.
+fn index_words(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM chunk_words", [])?;
+    let mut read = conn.prepare("SELECT c.id, c.content, d.path, c.heading FROM chunks c JOIN documents d ON d.id = c.doc_id")?;
     let mut rows = read.query([])?;
     while let Some(row) = rows.next()? {
-        add_words(conn, row.get(0)?, row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?, "")?;
+        add_words(conn, row.get(0)?, row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?, row.get_ref(3)?.as_str()?)?;
     }
     conn.execute_batch(&format!("PRAGMA user_version = {VERSION};"))
 }

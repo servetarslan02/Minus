@@ -29,7 +29,31 @@ pub fn fold(text: &str) -> String {
     out
 }
 
-/// Sözcükler; `runScheduledTask` gibi birleşik adların parçaları ayrıca eklenir.
+const MONTHS: [&str; 12] = ["ocak", "subat", "mart", "nisan", "mayis", "haziran", "temmuz", "agustos", "eylul", "ekim", "kasim", "aralik"];
+
+/// Aynı sayı ve tarihin öteki yazılışı: `55.000` için `55000`, `05.03.2026` için `5` ve `mart`.
+fn other_spellings(text: &str, out: &mut Vec<String>) {
+    for raw in text.split(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '/' | '-')) {
+        let token = raw.trim_matches(['.', '/', '-']);
+        if token.len() < 5 {
+            continue;
+        }
+        let parts: Vec<&str> = token.split(['.', '/', '-']).collect();
+        if !token.contains(['/', '-']) && parts.len() > 1 && (1..=3).contains(&parts[0].len()) && parts[1..].iter().all(|p| p.len() == 3) {
+            out.push(parts.concat());
+        } else if let [a, b, c] = parts[..] {
+            let day = if a.len() == 4 { c } else if c.len() == 4 { a } else { continue };
+            if let (Ok(1..=31), Ok(month @ 1..=12)) = (day.parse::<u8>(), b.parse::<usize>()) {
+                out.push(MONTHS[month - 1].into());
+                if let Some(short) = day.strip_prefix('0') {
+                    out.push(short.into());
+                }
+            }
+        }
+    }
+}
+
+/// Sözcükler; `runScheduledTask` gibi birleşik adların parçaları, sayı ve tarihlerin öteki yazılışları ayrıca eklenir.
 pub fn words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && !('\u{300}'..='\u{36f}').contains(&c)).filter(|w| !w.is_empty()) {
@@ -40,6 +64,7 @@ pub fn words(text: &str) -> Vec<String> {
             out.extend(edges().zip(edges().skip(1).chain([raw.len()])).map(|(from, to)| fold(&raw[from..to])));
         }
     }
+    other_spellings(text, &mut out);
     out.retain(|w| !w.is_empty());
     out
 }
@@ -214,6 +239,16 @@ mod tests {
         assert_eq!(words("İstanbul'un"), ["istanbul", "un"]);
         assert_eq!(words("runScheduledTask(kv_cache)"), ["runscheduledtask", "run", "scheduled", "task", "kv", "cache"]);
         assert_eq!((stem("kazanlarimiz"), stem("su"), stem("q4k5m6x7")), ("kazan", "su", "q4k5m6x7"));
+    }
+
+    #[test]
+    fn numbers_and_dates_match_however_they_are_written() {
+        let has = |text: &str, wanted: &[&str]| wanted.iter().all(|w| words(text).contains(&w.to_string()));
+        assert!(has("55.000 TL", &["55", "000", "55000"]) && has("1.250.000,50", &["1250000"]));
+        assert!(has("15.03.2026", &["15", "mart", "2026"]) && has("2026-08-05", &["5", "agustos"]) && has("01/12/2026'da", &["1", "aralik"]));
+        for text in ["192.168.1.1", "v1.2.3", "45.13.2026", "3.14", "0212-000-00-00"] {
+            assert!(words(text).iter().all(|w| text.contains(w.as_str())), "{text}: {:?}", words(text));
+        }
     }
 
     #[test]

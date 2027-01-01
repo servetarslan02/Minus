@@ -415,3 +415,39 @@ async fn past_chats_are_searchable_and_leave_with_the_chat() {
     assert_eq!((lib.paths("KuvarsParca").len(), lib.paths("OpalArsiv").len()), (0, 1), "sınırın dışında kalan sohbet silinmez");
     assert_eq!(lib.rag.archive_conversations(&lib.dir.join("yok.db"), 5).await["ok"], false);
 }
+
+#[test]
+fn office_files_in_a_folder_are_searched_and_lock_files_are_skipped() {
+    let lib = Library::new("office");
+    let sample = |name: &str| fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name)).unwrap();
+    for name in ["satis.xlsx", "satis.xls", "sunum.pptx", "parolali.xlsx"] {
+        lib.file(name, sample(name));
+    }
+    lib.file("~$satis.xlsx", [0u8; 165]);
+    let synced = lib.sync();
+    assert_eq!((&synced["files_scanned"], &synced["skipped_count"]), (&json!(4), &json!(1)), "{synced}");
+    assert!(synced["skipped"][0]["error"].as_str().unwrap().contains("parola"), "{synced}");
+    for (query, name) in [("IĞDIR radyatör", "satis.xlsx"), ("18.250 lira", "satis.xlsx"), ("mart ayındaki kombi", "satis.xlsx"), ("garanti kaç yıl", "sunum.pptx"), ("55.000 boru", "sunum.pptx")] {
+        assert!(lib.paths(query).iter().take(2).any(|p| p == name || p == &name.replace("xlsx", "xls")), "{query}: {:?}", lib.paths(query));
+    }
+    let hits = lib.rag.search("yoğuşmalı kazan", &[], 1, Relevance::Loose).unwrap();
+    assert!(hits[0].heading.contains("Slayt"), "{hits:?}");
+    assert_eq!(lib.sync()["files_changed"], json!(1), "değişmeyen dosya yeniden okunmaz, okunamayan yeniden denenir");
+}
+
+#[test]
+fn a_database_of_the_previous_index_learns_the_new_words() {
+    let lib = Library::new("dizin2");
+    lib.rag.ingest_text("fatura.md", "api", "# Gider\n\nÖdeme 05.03.2026, tutar 55.000 TL", 0).unwrap();
+    with_db_write(lib.rag.db_path(), |conn| conn.execute_batch("DELETE FROM chunk_words; INSERT INTO chunk_words (rowid, words, stems, title) VALUES (1, 'odeme', 'odeme', ''); PRAGMA user_version = 2;")).unwrap();
+    // Bu süreçte dosya daha önce hazırlandı; uygulama yeni açılmış gibi başka adla sınanır.
+    let other = lib.dir.join("baska");
+    fs::create_dir_all(other.join("veri")).unwrap();
+    rusqlite::Connection::open(lib.rag.db_path()).unwrap().execute("VACUUM INTO ?1", [other.join("veri").join("rag.db").to_string_lossy()]).unwrap();
+    let rag = RagStore::new(&other);
+    let new = Library { dir: other.clone(), rag };
+    for query in ["mart", "55000", "gider", "ödeme"] {
+        assert_eq!(new.paths(query), ["fatura.md"], "{query}");
+    }
+    assert!(!other.join("veri").join("rag-v1.db").exists(), "yalnızca ilk sürümün kopyası alınır");
+}

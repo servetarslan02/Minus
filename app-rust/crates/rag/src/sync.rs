@@ -1,7 +1,7 @@
 //! Klasörlerin ve geçmiş sohbetlerin belge deposuna eşitlenmesi.
 
 use crate::{
-    extractors::{decode_text, extract_docx_text, extract_pdf_text_basic, MAX_DOCUMENT_BYTES},
+    extractors::{decode_text, extract_document, is_document, MAX_DOCUMENT_BYTES},
     schema,
     store::{plain_path, Document, RagStore},
 };
@@ -33,7 +33,7 @@ struct Found {
 fn size_limit(path: &Path) -> Option<u64> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
-        "pdf" | "docx" => Some(MAX_DOCUMENT_BYTES),
+        extension if is_document(extension) => Some(MAX_DOCUMENT_BYTES),
         "md" | "markdown" | "txt" | "rst" | "adoc" | "org" | "tex" | "html" | "htm" | "csv" | "tsv" | "json" | "jsonl" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf"
         | "properties" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" | "css" | "scss" | "py" | "cs" | "go" | "php" | "java" | "kt" | "c" | "h" | "cc" | "cpp"
         | "hpp" | "rb" | "swift" | "lua" | "dart" | "scala" | "r" | "sql" | "sh" | "ps1" | "bat" | "cmd" | "shader" | "hlsl" | "glsl" | "proto" => Some(MAX_TEXT_FILE_BYTES),
@@ -53,7 +53,8 @@ fn walk(root: &Path) -> Vec<Found> {
                 if !name.starts_with('.') && !IGNORED_FOLDERS.contains(&name.as_str()) {
                     folders.push(path);
                 }
-            } else if kind.is_file() && size_limit(&path).is_some() && !is_sensitive_filename(&name) {
+            // `~$rapor.xlsx`, Office'in açık dosya için bıraktığı kilit dosyasıdır.
+            } else if kind.is_file() && size_limit(&path).is_some() && !is_sensitive_filename(&name) && !name.starts_with("~$") {
                 let Ok(meta) = entry.metadata() else { continue };
                 let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
                 found.push(Found { name: plain_path(&path), path, size: meta.len(), mtime_ms });
@@ -70,8 +71,7 @@ fn read_text(file: &Found) -> Result<String, String> {
         return Err(format!("{} MB sınırını aşıyor", limit / 1024 / 1024));
     }
     match file.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "pdf" => extract_pdf_text_basic(&file.path),
-        "docx" => extract_docx_text(&file.path),
+        extension if is_document(extension) => extract_document(&file.path),
         _ => decode_text(&fs::read(&file.path).map_err(|e| e.to_string())?).ok_or_else(|| "metin dosyası değil".into()),
     }
 }

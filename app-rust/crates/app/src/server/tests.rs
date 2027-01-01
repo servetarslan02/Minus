@@ -6746,3 +6746,6 @@ async fn live_http_checkpoint_resume_lifecycle() {
 
     server.abort();
 }
+
+#[path = "ofis_testleri.rs"]
+mod ofis_testleri;
