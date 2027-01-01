@@ -10,6 +10,9 @@ pub(super) fn execute_agent_tool_with_ctx(
     name: &str,
     args: &Value,
 ) -> ToolExecResult {
+    if let Some(error) = minus_agent::context::copied_mark_error(args) {
+        return ToolExecResult::error_only(error, 0);
+    }
     let run = || execute_agent_tool_impl(Some(state_arc), Some(state_arc.as_ref()), sid, name, args);
     match name {
         "powershell" | "shell" => match resolve_command_cwd(state_arc, sid, args) {

@@ -83,10 +83,42 @@ use serde_json::json;
         let mut edit = call("edit_file", json!({ "path": "a", "old_text": "kısa", "new_text": long, "replace_all": true }));
         assert!(clear_old_message(&mut edit, 600));
         assert_eq!((&args(&edit)["old_text"], &args(&edit)["replace_all"]), (&json!("kısa"), &json!(true)));
-        for mut same in [call("write_file", json!({ "path": "a", "content": "kısa" })), call("powershell", json!({ "command": long })), json!({ "role": "assistant", "tool_calls": [{ "function": { "name": "write_file", "arguments": "{bozuk" } }] })] {
+        for mut same in [call("write_file", json!({ "path": "a", "content": "kısa" })), call("read_file", json!({ "path": "k\\\\".repeat(400) })), json!({ "role": "assistant", "tool_calls": [{ "function": { "name": "write_file", "arguments": "{bozuk" } }] })] {
             let before = same.clone();
             assert!(!clear_old_message(&mut same, 600) && same == before);
         }
+    }
+
+    #[test]
+    fn old_commands_and_notes_keep_what_the_model_needs_and_cannot_be_sent_again() {
+        let long = |w: &str| format!("{w} ").repeat(300);
+        let script = format!("cd C:\\iş\n{}\nnpm run son", long("echo x;"));
+        let cases = [
+            ("powershell", json!({ "command": script, "cwd": "C:\\iş" }), "/command", ["komut, 3 satır", "başı: cd C:\\iş", "npm run son]"]),
+            ("run_background_job", json!({ "command": script }), "/command", ["komut, ", "cd C:", "npm run son]"]),
+            ("call_expert_tool", json!({ "tool": "note_write", "args": { "name": "alınacak", "content": long("süt") } }), "/args/content", ["uzun metin, 1 satır", "başı: süt", "süt]"]),
+            ("call_expert_tool", json!({ "server": "unity", "tool": "run", "args": { "steps": [{ "script": long("adım"), "object_id": "k7" }] } }), "/args/steps/0/script", ["komut", "adım", "]"]),
+            ("memory_add", json!({ "content": long("bilgi"), "category": "user" }), "/content", ["uzun metin", "bilgi", "]"]),
+        ];
+        for (name, args, field, wanted) in cases {
+            let mut msg = json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "1", "type": "function", "function": { "name": name, "arguments": args.to_string() } }] });
+            assert!(copied_mark_error(&args).is_none());
+            assert!(clear_old_message(&mut msg, 600), "{name}");
+            let mut left: Value = serde_json::from_str(msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            let text = left.pointer(field).unwrap().as_str().unwrap().to_string();
+            assert!(wanted.iter().all(|w| text.contains(w)) && !text.contains('\n') && text.chars().count() < 450, "{text}");
+            assert!(copied_mark_error(&left).is_some(), "{name}: yer tutucu araca ulaşmamalı");
+            *left.pointer_mut(field).unwrap() = args.pointer(field).unwrap().clone();
+            assert_eq!(left, args, "{name}: öteki alanlar aynen kalır");
+        }
+        // Parametreleri metin olarak yazılmış iç çağrı: ad kalır.
+        let inner = json!({ "name": "liste", "content": long("süt") }).to_string();
+        let mut msg = json!({ "role": "assistant", "tool_calls": [{ "function": { "name": "call_expert_tool", "arguments": json!({ "tool": "note_write", "args": inner }).to_string() } }] });
+        assert!(clear_old_message(&mut msg, 600) && msg.to_string().contains("liste") && msg.to_string().len() < 700);
+        for fine in ["[Temizlendi:", "let s = \"[Temizlendi: 5 krk\"", "süt"] {
+            assert!(copied_mark_error(&json!({ "query": fine })).is_none(), "{fine}");
+        }
+        assert!(copied_mark_error(&json!({ "command": "  \"[Temizlendi: komut, 2 satır, 900 krk, başı: a" })).is_some());
     }
 
     #[test]

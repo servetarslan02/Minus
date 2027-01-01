@@ -88,12 +88,12 @@ use serde_json::{Map, Value};
             || (low.contains(" karakter:") && low.contains(':'))
     }
 
-    /// PowerShell'in (İngilizce ve Türkçe) konum, `CategoryInfo` ve `FullyQualifiedErrorId` satırlarını ayıklar.
-    /// Parça parça gelen çıktıda da çalışır: karar her zaman bütün satıra bakılarak verilir, satır sonları korunur.
     /// Minus'un komutu sardığı metnin başı ve sonu (bkz. `shell_host::wrap_script`).
     pub const SCRIPT_HEAD: &str = "[Console]::OutputEncoding=";
     pub const SCRIPT_TAIL: &str = "; exit 0";
 
+    /// PowerShell'in (İngilizce ve Türkçe) konum, `CategoryInfo` ve `FullyQualifiedErrorId` satırlarını ayıklar.
+    /// Parça parça gelen çıktıda da çalışır: karar her zaman bütün satıra bakılarak verilir, satır sonları korunur.
     #[derive(Default)]
     pub struct PsErrorFilter {
         /// Satır sonu henüz gelmemiş parça.
