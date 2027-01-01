@@ -244,7 +244,7 @@ pub(super) async fn run_rag_search_tool(
     let vectors = rag.query_vectors(&minus_browser::redact_sensitive_text(&q)).await;
     let found = tokio::task::spawn_blocking(move || rag.search(&q, &vectors, lim, minus_memory::Relevance::Loose)).await.unwrap_or_else(|e| Err(e.to_string()));
     let out = match found {
-        Ok(hits) => truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 10000),
+        Ok(hits) => crate::server::short_results::documents(&hits),
         Err(e) => return ToolExecResult::error_only(e, started.elapsed().as_millis() as u64),
     };
     ToolExecResult::from_text(out, started.elapsed().as_millis() as u64)

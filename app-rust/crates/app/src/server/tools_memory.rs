@@ -15,10 +15,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 .iter()
                 .map(|m| json!({ "id": m["id"], "content": m["content"], "category": m["category"], "updated_at": m["updated_at"] }))
                 .collect();
-            if rows.is_empty() {
-                return Some("No matching memory.".to_string());
-            }
-            truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
+            short_results::memories(&rows)
         }
         "memory_status" => {
             if !state.paths.memory_db.exists() {
@@ -233,7 +230,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
             let query = EdgeQuery { text: q, workspace: "", history: hist, as_of: None, known_at: None, limit: raw_lim.min(200) as usize, relevance: Relevance::Loose };
             match find_memory_edges(&state.paths.memory_db, &query) {
-                Ok(rows) => truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000),
+                Ok(rows) => short_results::edges(&rows),
                 Err(e) => format!("Error: {e}"),
             }
         }
@@ -243,7 +240,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         }
         "notes_list" => {
             let notes = list_notes(&state.paths.notes_dir);
-            truncate_utf8_chars(&serde_json::to_string_pretty(&notes).unwrap_or_default(), 8000)
+            short_results::notes(&notes)
         }
         "note_read" => read_note_page(&state.paths.notes_dir, args),
         "note_write" => {
@@ -269,7 +266,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             } else {
                 search_notes(&state.paths.notes_dir, q, raw_lim.clamp(1, 50) as usize)
             };
-            truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 8000)
+            short_results::note_hits(&hits)
         }
         "session_search" => {
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -279,7 +276,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             } else {
                 search_sessions_history(&state.paths.session_db, q, raw_lim.clamp(1, 50) as usize)
             };
-            truncate_utf8_chars(&serde_json::to_string_pretty(&hits).unwrap_or_default(), 8000)
+            short_results::session_hits(&hits)
         }
         "list_sessions" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 50) as i64;
@@ -299,7 +296,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                             rows.push(row);
                         }
                     }
-            truncate_utf8_chars(&serde_json::to_string_pretty(&rows).unwrap_or_default(), 8000)
+            short_results::sessions(&rows)
         }
         "read_session" => {
             let mut sid = args.get("session_id").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -315,8 +312,11 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
             if sid.is_empty() {
                 return Some("Kayıtlı oturum bulunamadı.".to_string());
             }
-            let msgs = load_session_messages(&state.paths.session_db, &sid, None, HistoryRange::Last(24));
-            truncate_utf8_chars(&serde_json::to_string_pretty(&json!({ "session_id": sid, "messages": msgs })).unwrap_or_default(), 10000)
+            // Bir sayfaya sığacak kadarı ve geçilenler okunur; daha eskisi varsa sayfa bunu söyler.
+            let skip = args.get("skip").and_then(|v| v.as_u64()).unwrap_or(0).min(100_000) as usize;
+            let window = skip + 60;
+            let msgs = load_session_messages(&state.paths.session_db, &sid, None, HistoryRange::Last(window as i64));
+            short_results::session(&sid, &msgs, skip, msgs.len() >= window)
         }
         "manage_todos" => {
             let islem = args
