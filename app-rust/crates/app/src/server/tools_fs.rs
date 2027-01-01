@@ -171,7 +171,7 @@ pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
         .unwrap_or_default();
     match ext.as_str() {
         "py" | "js" | "jsx" | "ts" | "tsx" | "rs" | "ps1" | "sh" | "cs" | "cpp" | "c" | "h" | "go" | "java" => "kodlar",
-        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "glb" | "gltf" | "fbx" | "obj" | "stl" | "mp4" | "webm" | "wav" | "mp3" | "ogg" => "medya",
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "glb" | "gltf" | "fbx" | "obj" | "stl" | "ply" | "3mf" | "avif" | "mp4" | "webm" | "mov" | "mkv" | "wav" | "mp3" | "ogg" | "m4a" | "opus" | "flac" => "medya",
         "csv" | "json" | "tsv" | "xlsx" | "xml" | "yaml" | "yml" => "veriler",
         _ => "belgeler",
     }

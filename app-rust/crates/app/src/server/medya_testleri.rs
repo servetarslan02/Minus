@@ -1,0 +1,100 @@
+//! Sohbette gösterilen dosyaların sunucu ucu: akış, aralık, önbellek, model parçaları, sohbet klasörü.
+
+use super::*;
+use reqwest::{header as h, RequestBuilder, StatusCode as Code};
+
+struct Site {
+    root: PathBuf,
+    base: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Site {
+    async fn start(name: &str) -> Self {
+        let (state, root) = make_test_state(name);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_api_router(state)).await.unwrap() });
+        Self { root, base, server }
+    }
+    fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> String {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, data).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+    fn get(&self, query: &[(&str, &str)]) -> RequestBuilder {
+        Client::new().get(format!("{}/api/local-media", self.base)).query(query)
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn a_player_gets_exactly_the_bytes_it_asks_for() {
+    let site = Site::start("medya_aralik").await;
+    let data: Vec<u8> = (0..6_000_000u32).map(|i| (i % 251) as u8).collect();
+    let film = site.write("medya/tanıtım filmi.mp4", &data);
+    let ask = |range: &'static str| site.get(&[("path", &film)]).header(h::RANGE, range).send();
+    // 4 MB'tan uzun istek eskiden yarıda kesiliyordu.
+    for (range, from, to) in [("bytes=0-", 0, 5_999_999), ("bytes=100-4999999", 100, 4_999_999), ("bytes=-1000", 5_999_000, 5_999_999)] {
+        let r = ask(range).await.unwrap();
+        assert_eq!(r.status(), Code::PARTIAL_CONTENT, "{range}");
+        assert_eq!(r.headers()[h::CONTENT_RANGE], format!("bytes {from}-{to}/6000000"));
+        assert!(r.bytes().await.unwrap() == data[from..=to], "{range}");
+    }
+    assert_eq!(ask("bytes=6000000-").await.unwrap().status(), Code::RANGE_NOT_SATISFIABLE);
+
+    let whole = site.get(&[("path", &film), ("download", "1")]).send().await.unwrap();
+    assert!(whole.headers()[h::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename*=UTF-8''tan%C4%B1t%C4%B1m%20filmi"));
+    let tag = whole.headers()[h::ETAG].clone();
+    let again = site.get(&[("path", &film)]).header(h::IF_NONE_MATCH, tag.clone()).send().await.unwrap();
+    assert_eq!(again.status(), Code::NOT_MODIFIED);
+    // Dosya değişince eski parçaya yenisi eklenmez.
+    site.write("medya/tanıtım filmi.mp4", b"yeni");
+    let changed = site.get(&[("path", &film)]).header(h::RANGE, "bytes=2-").header(h::IF_RANGE, tag).send().await.unwrap();
+    assert_eq!((changed.status(), changed.text().await.unwrap().as_str()), (Code::OK, "yeni"));
+}
+
+#[tokio::test]
+async fn a_model_finds_its_textures_but_nothing_else() {
+    let site = Site::start("medya_parca").await;
+    let model = site.write("medya/lamba/lamba.gltf", "{}");
+    site.write("medya/lamba/lamba.bin", "veri");
+    site.write("medya/lamba/dokular/ahşap kaplama.png", "resim");
+    site.write("medya/gizli.txt", "x");
+    site.write("medya/lamba/anahtar.pem", "x");
+    let part = |p: &'static str| site.get(&[("path", &model), ("part", p)]).send();
+    for (name, body) in [("lamba.bin", "veri"), ("dokular/ahşap kaplama.png", "resim"), ("C:\\Users\\cizer\\ahşap kaplama.png", "resim")] {
+        let r = part(name).await.unwrap();
+        assert_eq!((r.status(), r.text().await.unwrap().as_str()), (Code::OK, body), "{name}");
+    }
+    for name in ["../gizli.txt", "anahtar.pem", "yok.bin", "../../../../Windows/win.ini"] {
+        assert!(part(name).await.unwrap().status().is_client_error(), "{name}");
+    }
+    let loose = site.write("medya/lamba/tek.stl", "x");
+    assert_eq!(site.get(&[("path", &loose), ("part", "lamba.bin")]).send().await.unwrap().status(), Code::FORBIDDEN);
+    assert_eq!(site.get(&[("path", "medya/lamba/lamba.bin")]).send().await.unwrap().status(), Code::FORBIDDEN, "ham .bin tek başına verilmez");
+}
+
+#[tokio::test]
+async fn a_short_name_is_found_in_the_chats_own_folder() {
+    let site = Site::start("medya_sohbet").await;
+    let png = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &[0, 0, 3, 32, 0, 0, 1, 194]].concat();
+    site.write("calismalar/sohbetler/abc-1/medya/grafik.png", &png);
+    let info = |path: &'static str, sid: &'static str| {
+        let ask = site.get(&[("path", path), ("sid", sid), ("info", "1")]);
+        async move { ask.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    for path in ["grafik.png", "medya/grafik.png", "medya\\grafik.png"] {
+        let got = info(path, "abc-1").await;
+        assert_eq!((&got["width"], &got["height"], &got["kind"]), (&json!(800), &json!(450), &json!("image")), "{path}: {got}");
+    }
+    assert!(info("grafik.png", "baska").await["error"].as_str().unwrap().contains("bulunamadı"));
+    assert_eq!(info("../../../config.json", "abc-1").await["ok"], false);
+}
