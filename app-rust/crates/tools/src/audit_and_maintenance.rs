@@ -614,11 +614,11 @@ mod extra_migration_tests {
     fn p1_19_20_web_search_http_status_zero_limit_and_clamp() {
         let html = r#"<a class="result__a" href="https://example.com">Ornek</a><a class="result__snippet">ozet</a>"#;
         assert!(crate::web_search::parse_ddg_html(html, 0).is_empty());
-        assert!(crate::web_search::parse_curl_http_response("body\n__MINUS_HTTP_STATUS__:429").is_err());
-        assert!(crate::web_search::parse_curl_http_response("body\n__MINUS_HTTP_STATUS__:403").is_err());
-        assert!(crate::web_search::parse_curl_http_response("body\n__MINUS_HTTP_STATUS__:500").is_err());
+        assert!(crate::web_search::read_ddg_answer("body\n__MINUS_HTTP_STATUS__:429", 5).is_err());
+        assert!(crate::web_search::read_ddg_answer("body\n__MINUS_HTTP_STATUS__:403", 5).is_err());
+        assert!(crate::web_search::read_ddg_answer("body\n__MINUS_HTTP_STATUS__:500", 5).is_err());
         let (body, code) =
-            crate::web_search::parse_curl_http_response("ok body\n__MINUS_HTTP_STATUS__:200").unwrap();
+            crate::web_search::split_status("ok body\n__MINUS_HTTP_STATUS__:200").unwrap();
         assert_eq!(body, "ok body");
         assert_eq!(code, 200);
         assert_eq!(crate::builtin_dispatch::clamp_web_search_max_results(0), 1);
