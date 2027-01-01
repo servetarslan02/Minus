@@ -96,7 +96,7 @@ pub(crate) fn actual_bind_lan() -> bool {
 
 mod agent_mcp_bridge;
 mod agent_schema;
-mod background;
+pub(crate) mod background;
 mod engine_watch;
 mod agent_tools_exec;
 mod mcp_call;
