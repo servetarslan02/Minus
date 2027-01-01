@@ -1,56 +1,64 @@
 ---
 name: arayuz-tasarimi
-description: "Web arayüzü kodlama: dashboard, yönetim paneli, form, tablo, grafik ve landing page (Next.js, Tailwind, shadcn/ui, React Hook Form/Zod, Recharts), tarayıcıda görsel doğrulama."
+description: "Web sitesi ve uygulama arayüzü (UI) tasarlama, kodlama: landing page, dashboard, yönetim paneli, form, tablo, React, Next.js, CSS, Tailwind, shadcn; renk, yazı tipi, düzen, koyu tema, sadeleştirme; buton, menü, modal geçişi ve hover animasyonu; tasarımı eleştirme, kusur ve kontrast bulma."
+license: "Apache-2.0 ve MIT (Anthropic frontend-design, Impeccable ve Emil Kowalski becerilerinden uyarlandı; ../_lisanslar/KAYNAKLAR.md)"
 metadata:
-  version: "1.2"
+  version: "2.0"
 ---
 
-# Arayuz Tasarimi Is Akisi
+# Arayüz tasarımı
 
-Amac: her seferinde ayni, temiz ve tutarli sonuc. Rastgele paket secme; asagidaki varsayilanlari kullan.
-
-## 1. Mevcut Projeyi Oku
-- `package.json`, `components.json`, `tailwind.config.*`, `app/` veya `src/` yapisina bak. Proje zaten bir arayuz kutuphanesi kullaniyorsa ONU kullan; ikinci bir tane ekleme.
-- Kullanici bir stil/renk/marka verdiyse varsayilanlar yerine onu uygula.
-
-## 2. Varsayilan Paket (Yeni Proje)
-| Is | Kullan |
+## 0. İşe göre dosya
+| İş | Yap |
 |---|---|
-| Tek sayfalik basit site | duz HTML + Tailwind (CDN olabilir) + Lucide SVG + Google Font |
-| Dashboard / uygulama / cok sayfa | Next.js (App Router, TypeScript) + Tailwind + shadcn/ui |
-| Ikon | Lucide (`lucide-react`) |
-| Yazi tipi | `next/font` ile Geist veya Inter; baska font gerekirse en fazla 1 tane daha |
-| Grafik | shadcn `chart` bileseni (Recharts) |
-| Tablo | shadcn Data Table (TanStack Table) |
-| Form | React Hook Form + Zod (shadcn `form`) |
-| Tema | `next-themes` ile acik/koyu |
-| Animasyon | CSS `transition` ve Tailwind sinifi. Framer Motion veya MagicUI yalnizca gerektiginde |
-| Backend | Next.js route handler; ayri servis gerekirse FastAPI/Axum. Veritabani SQLite (+ Drizzle) |
-| Giris/kullanici | Auth.js gibi hazir cozum. Parola/oturum kodunu kendin yazma |
-| Fotograf | yer tutucu (gri blok veya gradyan); gercek foto gerekirse `gorsel-bulma` becerisi (telifsiz, indirip yerel kullan) |
+| Yeni sayfa ya da ekran | 1, 2, 3, 4. Paket seçimi için `read_skill(name="arayuz-tasarimi", file="yigin.md")` |
+| Animasyon, geçiş, hover, açılır menü, pencere hareketi | Yazmadan önce `file="hareket.md"` oku |
+| "Tasarımı eleştir, kusurlarını bul, düzelt" | `file="denetim.md"` oku ve onu izle |
+| Küçük düzeltme | Var olan görünümü koru, yalnızca isteneni değiştir, 4. adımı yap |
 
-## 3. Bilesenleri shadcn ile Ekle
-- Proje kokunde `components.json` yoksa once: `npx shadcn@4.24.1 init`. `components.json` olmadan shadcn MCP hata verir.
-- Bilesen lazimsa uydurma: `shadcn` MCP ile `search_items_in_registries`, `get_item_examples_from_registries`, `get_add_command_for_items` kullan.
-- Dashboard icin sifirdan cizme: once `dashboard-01` gibi hazir blogu ara, uzerinde degistir.
-- Bir kutuphanenin API'sinden emin degilsen (Next.js, Tailwind, Recharts) `context7` MCP ile `resolve-library-id` + `query-docs` cagir.
+**Kullanıcının sözü her kuraldan üstündür.** Renk, yazı tipi, örnek site ya da "gradyan istiyorum" dediyse onu uygula.
 
-## 4. Gorsel Kurallar
-- Tek ana renk + gri tonlari. Renk anlam tasir (kirmizi hata, yesil basari); suslemek icin kullanma.
-- Cok bosluk: bolumler arasi buyuk, ogeler arasi tutarli (Tailwind 4 / 8 px kati sinifi). Ekrani karta bogma.
-- Tipografi: en fazla 2 font, 3-4 boyut. Sayilarda `tabular-nums`.
-- Her veri ekraninin 3 durumu olsun: yukleniyor (Skeleton), bos (aciklama + eylem), hata (mesaj + yeniden dene).
-- Kontrast yeterli, tiklanir alanlar en az 40 px, odak halkasi (focus) gorunur, gorsellere `alt`.
-- Mobil once: 375 px'de bozulmasin; tablo yatay kaydirilsin; menu mobilde daralsin.
-- Gereksiz animasyon, golge, gradyan ve renk ekleme.
+## 1. Oku
+- `package.json`, tema dosyaları, varsa `DESIGN.md`, benzer bir iki ekran. Projede bileşen kütüphanesi, renk değişkeni, yazı tipi varsa onları kullan; ikincisini ekleme.
+- Ekranın türünü belirle:
+  - **Tanıtım** (landing, portfolyo): akılda kalan tek bir fikir, cesur.
+  - **Araç** (dashboard, panel, form): hızlı okunan, tutarlı, sessiz. Süs yok.
+  - **Okuma** (blog, belge): satır uzunluğu ve başlık düzeni önce gelir.
 
-## 5. Gorsel Dogrulama (Bitti Demeden Zorunlu)
-1. Gelistirme sunucusunu baslat (port 3000 veya 5173; Minus portlari 8765 / 18081 / 47831 ASLA). Hazir olana kadar bekle.
-2. `browser_control` araciyla `browser_navigate` ac. `browser_resize` ile 375x812, 768x1024 ve 1280x800 boyutlarinda `browser_take_screenshot` al ve kontrol et; tasma, ust uste binen oge, kirik hizalama ara.
-3. Koyu tema varsa `browser_emulate_media` (colorScheme dark) ile bir kez daha bak.
-4. Menu, buton, kart gibi etkilesimli ogelerde `browser_hover` ve `browser_click` dene.
-5. `browser_console_messages` ile konsol hatasi/uyarisi kontrol et; gerekirse `chrome-devtools` MCP uzerinden `lighthouse_audit` ile performans olc.
-6. Buldugun sorunu duzelt, ilgili boyutu yeniden kontrol et ve gelistirme sunucusunu kapat.
+## 2. Kısa plan (kod yazmadan)
+Dört satır yaz:
+1. **Konu:** ürün ne, kim kullanacak, bu ekranın tek işi ne? Bilinmiyorsa makul bir varsayım yaz ve belirt.
+2. **Renk:** 4-6 değer: zemin, yüzey, ana yazı, soluk yazı, çizgi, tek vurgu. Renk konudan gelsin; kafe ile muhasebe programı aynı görünmez.
+3. **Yazı:** bir ya da iki aile, 4-5 boyut. Türkçe harfleri (ğ, ş, ı, İ) olan bir aile seç; Google Fonts'ta `latin-ext` iste.
+4. **Düzen:** tek cümle. Sayfada öne çıkan **tek** öğe hangisi?
 
-## 6. Raporla
-- Ne yapildi (dosya), hangi boyutlarda bakildi, bulunan/duzeltilen sorunlar ve kalan eksikler.
+Sonra sor: "Bu planı başka bir ürüne aynen koyabilir miyim?" Cevap evetse renk, yazı ya da düzeni konuya göre değiştir.
+
+## 3. Kur
+**Şablon izleri, kullanıcı istemedikçe yapma:**
+- mor-mavi gradyan, parlayan gölge, gradyanlı yazı, cam efekti, krem zemin üstüne tırnaklı başlık ve kiremit rengi vurgu
+- her bölümde ikon, başlık, metin içeren üç eş kart; kart içinde kart; bir kenarı renkli şeritli kutu
+- başlık üstünde küçük BÜYÜK HARFLİ etiket, 01 / 02 / 03 numaraları, başlıkta tek sözcüğü farklı renge boyama
+- büyük rakam ve küçük etiketten oluşan uydurma istatistik; "güçlendirin, yeni nesil, kusursuz deneyim" gibi boş sözler
+- ikon yerine emoji, "Lorem ipsum", "John Doe"
+
+**Her zaman yap:**
+- Renk, boşluk ve köşe değerleri CSS değişkeninde ya da temada dursun. Boşluk 4'ün katı; ilişkili öğeler yakın, bölümler uzak; başlığın üstü altından geniş.
+- Yazı en az 14 px (gövde 16), satır en çok 75 karakter, gövde satır aralığı 1,5. Sayılarda `tabular-nums`. Başlıkta `text-wrap: balance`.
+- Kontrast: yazıda en az 4,5:1, büyük başlık ve ikonda 3:1. Renkli zeminde gri yazı kullanma.
+- Her etkileşimli öğenin hover, `:focus-visible`, basılı ve kapalı hâli; her veri alanının yükleniyor, boş ve hata hâli.
+- Gerçek `<button>`, `<a>`, `<label>`. Dokunma alanı en az 40 px. Anlamlı resimde `alt`, sayfada `<html lang="tr">`.
+- 375 px genişlikte yatay kaydırma olmasın; geniş tablo kendi kutusunda kaysın. Esnek satırdaki metin sütununa `min-width: 0`.
+- Yazılar kullanıcının dilinde ve net: "Gönder" değil "Siparişi ver". Aynı eylem her yerde aynı adla geçsin. Hata mesajı neyin yanlış olduğunu ve ne yapılacağını söylesin. Boş ekran ilk adımı göstersin.
+- Büyük harfe CSS ile çevireceksen `lang="tr"` şart, yoksa `i` harfi `I` olur.
+
+## 4. Görerek doğrula (atlama)
+1. `powershell`: `python "${CLAUDE_SKILL_DIR}/denetim.py" <proje_klasörü>`. Kaynak koddaki kusurları dosya ve satırıyla verir. Gerçek olanları düzelt; bilerek yaptığın için satıra `denetim: yoksay` notu düş. Python yoksa `denetim.md` listesini elle uygula.
+2. Sunucuyu `run_background_job` ile başlat, `browser_control` ile aç. 375, 768 ve 1280 genişlikte `browser_resize` ve `browser_take_screenshot`; görüntüye bak. Koyu tema varsa onda da.
+3. `browser_console_messages` `{"level": "error"}` boş olmalı. Menü, form ve düğmeleri bir kez dene. Hız sorusu varsa `chrome-devtools` sunucusunda `lighthouse_audit`.
+4. Görüntüye son kez bak ve gereksiz bir süsü çıkar.
+
+Davranışı ayrıntılı sınamak için `web-testi`, yayın öncesi SEO ve hız için `site-yayin-seo` becerisi. Oyun karakteri hareketi bu becerinin işi değil: `animasyon`.
+
+## 5. Bildir
+Ne yaptığını, baktığın genişlikleri, varsayımlarını ve kalan eksikleri yaz. Bakmadığın şeye "çalışıyor" deme.
