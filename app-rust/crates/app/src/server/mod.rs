@@ -103,6 +103,7 @@ mod mcp_call;
 mod shell_host;
 mod tool_catalog;
 pub(crate) mod bg_jobs;
+pub(crate) mod characters;
 mod chat;
 mod cloud_api;
 mod config_api;
