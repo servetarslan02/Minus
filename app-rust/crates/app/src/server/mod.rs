@@ -126,6 +126,7 @@ mod startup;
 mod status;
 mod tools_cache_api;
 mod tools_dispatch;
+mod web_search_api;
 
 use agent_mcp_bridge::*;
 use agent_schema::*;
@@ -152,6 +153,7 @@ use slots::*;
 use status::*;
 use tools_cache_api::*;
 use tools_dispatch::*;
+use web_search_api::*;
 
 async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let want_prom = headers
