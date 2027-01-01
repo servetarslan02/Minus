@@ -120,8 +120,8 @@ test("LIVE-EN-1: Canlı Minus sunucusu ayakta, gömülü İngilizce UI bundle se
   assert.ok(jsMatch, "index.html içinde gömülü JS bundle bulunmalı");
   const jsBody = await (await fetch(`${BASE_URL}${jsMatch[1]}`)).text();
   assert.ok(
-    jsBody.includes("Arka Planda") && jsBody.includes("read_file"),
-    "Gömülü UI içinde Türkçe durum etiketi (Arka Planda) ve kanonik İngilizce araç adı (read_file) olmalı"
+    jsBody.includes("Arka plan işleri") && jsBody.includes("read_file"),
+    "Gömülü UI içinde Türkçe başlık (Arka plan işleri) ve kanonik İngilizce araç adı (read_file) olmalı"
   );
 });
 

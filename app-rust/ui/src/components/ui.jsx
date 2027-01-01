@@ -16,9 +16,14 @@ const subscribeTheme = (notify) => {
 /** Açık temada mıyız? CSS'in yetmediği yerler (resim dosyaları) için. */
 export const useLightTheme = () => useSyncExternalStore(subscribeTheme, () => root().getAttribute("data-theme") === "light", () => false);
 
+/** Zeminsiz logo: harf temanın yazı rengini alır. Zeminli hâli assets/minus-logo.svg. */
 export function MinusLogo({ size = 28, className = "" }) {
-  const light = useLightTheme();
-  return <img src={light ? "/assets/minus-logo-light.png?v=6" : "/assets/minus-logo.png?v=6"} alt="Minus" draggable={false} style={{ width: size, height: size }} className={`block shrink-0 select-none object-contain ${className}`} />;
+  return (
+    <svg viewBox="32 32 192 192" width={size} height={size} role="img" aria-label="Minus" className={`block shrink-0 select-none text-[var(--text-primary)] ${className}`}>
+      <path d="M40 36L116 83.5L116 124L76 99L76 124L40 124ZM40 164L76 164L76 197.5L40 220ZM216 36L140 83.5L140 124L180 99L180 124L216 124ZM216 164L180 164L180 197.5L216 220Z" fill="currentColor" />
+      <path d="M40 132H216V156H40Z" fill="#00df9e" />
+    </svg>
+  );
 }
 
 /** Minus çubuğu: yeşil çalışıyor, sarı bekliyor ya da kaydedilmedi, kırmızı sorunlu, gri kapalı, mavi okunuyor. `busy` iş sürerken solup yanar. */

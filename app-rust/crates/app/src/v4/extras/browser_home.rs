@@ -6,7 +6,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Yeni Sekme — Minus Tarayıcı</title>
-<link rel="icon" type="image/png" href="/assets/minus-favicon.png?v=6" />
+<link rel="icon" type="image/svg+xml" href="/assets/minus-logo.svg" />
 <style>
   :root {
     --bg: #0b0c11;
@@ -69,24 +69,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
     gap: 12px;
     text-align: center;
   }
-  .emblem {
-    width: 56px;
-    height: 56px;
-    border-radius: 16px;
-    background: linear-gradient(145deg, #0d2b22 0%, #091d17 100%);
-    border: 1px solid rgba(212,175,55,0.48);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.20), 0 14px 30px -8px rgba(16,185,129,0.42);
-    overflow: hidden;
-    display: grid;
-    place-items: center;
-  }
-  .emblem img {
-    width: 100%;
-    height: 100%;
-    padding: 4px;
-    object-fit: contain;
-    display: block;
-  }
+  .emblem { display: block; width: 56px; height: 56px; }
   .brand h1 {
     font-size: 21px;
     font-weight: 650;
@@ -234,9 +217,7 @@ const START_PAGE_HTML: &str = r#"<!doctype html>
 <body>
   <div class="wrap">
     <div class="brand">
-      <div class="emblem">
-        <img src="/assets/minus-logo.png?v=6" alt="Minus" />
-      </div>
+      <img class="emblem" src="/assets/minus-logo.svg" alt="Minus" />
       <h1>Minus Tarayıcı</h1>
       <p>Hızlı arama, canlı ajan kontrolü ve reklamsız gezinme</p>
     </div>
