@@ -6750,3 +6750,6 @@ async fn live_http_checkpoint_resume_lifecycle() {
 
 #[path = "chat/kayip_testleri.rs"]
 mod kayip_testleri;
+
+#[path = "dosya_testleri.rs"]
+mod dosya_testleri;

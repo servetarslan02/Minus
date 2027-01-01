@@ -521,8 +521,11 @@ pub(super) async fn api_upload_drop(
                 c if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') => c,
                 _ => '_',
             })
-            .take(120)
             .collect();
+        // Uzun adın ortası kısalır: uzantı giderse dosya türü tanınmaz.
+        if safe_name.len() > 120 {
+            safe_name = format!("{}{}", &safe_name[..90], &safe_name[safe_name.len() - 30..]);
+        }
         if safe_name.trim_matches('.').is_empty() {
             safe_name = "dosya.bin".to_string();
         }
@@ -609,7 +612,7 @@ pub(super) async fn api_undo_revert_files(
                 errors.push(format!("{p}: korumalı sistem yolu"));
                 continue;
             }
-            match crate::v4::system::global_file_history().undo_last_edit(&pb) {
+            match crate::v4::system::global_file_history().undo_last_turn(&pb) {
                 Ok(true) => reverted.push(p),
                 Ok(false) => errors.push(format!("{p}: geri alınacak snapshot yok")),
                 Err(e) => errors.push(format!("{p}: {e}")),
@@ -621,6 +624,7 @@ pub(super) async fn api_undo_revert_files(
     .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]));
     Json(json!({
         "ok": !reverted.is_empty(),
+        "error": if reverted.is_empty() { errors.join("\n") } else { String::new() },
         "reverted": reverted,
         "errors": errors
     }))
@@ -646,7 +650,8 @@ pub(super) async fn api_file_history_diff(
     }
     let root = state.paths.root.clone();
     let diff_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
-        let before = crate::v4::system::global_file_history().latest_snapshot(&pb);
+        let as_text = |bytes: Vec<u8>| tools_fs::TextEncoding::decode(&bytes).map(|(text, _)| text);
+        let before = crate::v4::system::global_file_history().before_last_turn(&pb).and_then(as_text);
         let in_workspace = std::fs::canonicalize(&root)
             .ok()
             .zip(std::fs::canonicalize(&pb).ok())
@@ -670,7 +675,7 @@ pub(super) async fn api_file_history_diff(
                     ),
                 ));
             }
-            Ok(_) => std::fs::read_to_string(&pb).ok(),
+            Ok(_) => std::fs::read(&pb).ok().and_then(as_text),
             Err(_) => None,
         };
         let filename = pb
@@ -1119,10 +1124,16 @@ pub(super) async fn api_file_write(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "content gerekli" }))).into_response();
     };
     let syntax_warning = hooks::validate_file_syntax(rel, content);
-    if let Some(target) = safe_resolve_under(&state.paths.root, rel) {
-        let _ = crate::v4::system::global_file_history().snapshot_before_edit(&target);
+    let history = crate::v4::system::global_file_history();
+    let target = safe_resolve_under(&state.paths.root, rel).filter(|t| matches!(history.snapshot_before_edit(t), Ok(true)));
+    let written = write_text_file_safe(&state.paths.root, rel, content);
+    if let Some(target) = target {
+        match written {
+            Ok(()) => history.record_written(&target, content.as_bytes()),
+            Err(_) => history.discard_last(&target),
+        }
     }
-    match write_text_file_safe(&state.paths.root, rel, content) {
+    match written {
         Ok(()) => Json(json!({ "ok": true, "path": rel, "syntax_warning": syntax_warning })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
