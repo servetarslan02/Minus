@@ -1,4 +1,5 @@
 import { themes } from "prism-react-renderer";
+import "./prismGrammars.js";
 
 const EXT_TO_PRISM_LANG = {
   js: "javascript", mjs: "javascript", cjs: "javascript",
@@ -51,7 +52,8 @@ export function getVsCodeChrome(theme) {
 }
 
 export function classifyTerminalLine(line, isLight) {
-  const s = String(line || "");
+  // "0 failed", "0 errors" iyi haberdir; hata rengi almaz.
+  const s = String(line || "").replace(/\b(0|no|sıfır)\s+(errors?|failed|failures?|warnings?|hata|uyarı)\b/gi, "");
   if (/\b(error|err|fatal|panic|failed|exception|traceback|hata)\b|^\s*✗|^\s*✖/i.test(s)) {
     return isLight ? "text-[#c72e0f]" : "text-[#f48771]";
   }

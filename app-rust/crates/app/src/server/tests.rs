@@ -6775,3 +6775,9 @@ mod ofis_testleri;
 
 #[path = "chat/elestiri_testleri.rs"]
 mod elestiri_testleri;
+
+#[path = "medya_testleri.rs"]
+mod medya_testleri;
+
+#[path = "chat/gosterim_testleri.rs"]
+mod gosterim_testleri;

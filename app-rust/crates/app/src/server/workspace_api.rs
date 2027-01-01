@@ -1,7 +1,6 @@
 use super::*;
-use bytes::Bytes;
 
-fn is_sensitive_filename(path: &Path) -> bool {
+pub(super) fn is_sensitive_filename(path: &Path) -> bool {
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -30,7 +29,7 @@ fn is_sensitive_filename(path: &Path) -> bool {
         )
 }
 
-fn is_under_allowed_workspace_roots(canon: &Path, root: &Path) -> bool {
+pub(super) fn is_under_allowed_workspace_roots(canon: &Path, root: &Path) -> bool {
     if let Ok(canon_root) = std::fs::canonicalize(root)
         && canon.starts_with(&canon_root)
     {
@@ -52,6 +51,9 @@ fn split_allowed_path(raw: &str, root: &Path) -> Option<(PathBuf, String)> {
     if !Path::new(cleaned).is_absolute() {
         return Some((root.to_path_buf(), cleaned.to_string()));
     }
+    if tools_fs::is_forbidden_path_form(Path::new(cleaned)) {
+        return None;
+    }
     let canon = std::fs::canonicalize(cleaned).ok()?;
     [root.to_path_buf(), minus_core::minus_temp_dir().join("drops")]
         .iter()
@@ -62,7 +64,7 @@ fn split_allowed_path(raw: &str, root: &Path) -> Option<(PathBuf, String)> {
         })
 }
 
-fn has_symlink_component(path: &Path, stop_at: Option<&Path>) -> bool {
+pub(super) fn has_symlink_component(path: &Path, stop_at: Option<&Path>) -> bool {
     let mut cur = path;
     loop {
         if let Ok(meta) = std::fs::symlink_metadata(cur)
@@ -119,298 +121,6 @@ pub(super) async fn api_file_read(
     match read_text_file_safe(&base, &inner) {
         Ok(content) => Json(json!({ "ok": true, "path": rel, "content": content })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
-pub(super) async fn api_local_image(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let raw = q.get("path").map(|s| s.as_str()).unwrap_or("").trim();
-    if raw.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
-    }
-    let cleaned = if let Some(rest) = raw.strip_prefix("file:") {
-        rest.trim_start_matches('/')
-    } else {
-        raw
-    };
-    let candidate = std::path::PathBuf::from(cleaned);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        state.paths.root.join(candidate)
-    };
-    if is_protected_windows_path(&resolved) || is_sensitive_filename(&resolved) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "korumalı sistem dizininden görsel okunamaz" })),
-        )
-            .into_response();
-    }
-    if has_symlink_component(&resolved, Some(&state.paths.root)) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "sembolik bağ (symlink) üzerinden görsel okunamaz" })),
-        )
-            .into_response();
-    }
-    let Ok(canon) = std::fs::canonicalize(&resolved) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "görsel bulunamadı" }))).into_response();
-    };
-    if !is_under_allowed_workspace_roots(&canon, &state.paths.root)
-        || is_protected_windows_path(&canon)
-        || is_sensitive_filename(&canon)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "çalışma alanı dışından veya korumalı dizinden görsel okunamaz" })),
-        )
-            .into_response();
-    }
-    let ext = canon
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        _ => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "yalnızca görsel dosyaları önizlenebilir" })),
-            )
-                .into_response();
-        }
-    };
-    const MAX_IMG_BYTES: u64 = 25 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(&canon)
-        && meta.len() > MAX_IMG_BYTES {
-            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "görsel 25 MB sınırını aşıyor" }))).into_response();
-        }
-    let csp = if ext == "svg" {
-        "default-src 'none'; sandbox"
-    } else {
-        "default-src 'none'"
-    };
-    match tokio::fs::read(&canon).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "no-cache"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::CONTENT_SECURITY_POLICY, csp),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("görsel okunamadı: {e}") })),
-        )
-            .into_response(),
-    }
-}
-
-pub(super) async fn api_local_media(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-    let raw = q.get("path").map(|s| s.as_str()).unwrap_or("").trim();
-    if raw.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "path gerekli" }))).into_response();
-    }
-    let cleaned = if let Some(rest) = raw.strip_prefix("file:") {
-        rest.trim_start_matches('/')
-    } else {
-        raw
-    };
-    let candidate = std::path::PathBuf::from(cleaned);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        state.paths.root.join(candidate)
-    };
-    if is_protected_windows_path(&resolved) || is_sensitive_filename(&resolved) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "korumalı sistem dizininden dosya okunamaz" })),
-        )
-            .into_response();
-    }
-    if has_symlink_component(&resolved, Some(&state.paths.root)) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "sembolik bağ (symlink) üzerinden medya okunamaz" })),
-        )
-            .into_response();
-    }
-    let Ok(canon) = std::fs::canonicalize(&resolved) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "medya dosyası bulunamadı" }))).into_response();
-    };
-    if !is_under_allowed_workspace_roots(&canon, &state.paths.root)
-        || is_protected_windows_path(&canon)
-        || is_sensitive_filename(&canon)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "çalışma alanı dışından veya korumalı dizinden medya okunamaz" })),
-        )
-            .into_response();
-    }
-    let ext = canon
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let mime = match ext.as_str() {
-        "glb" => "model/gltf-binary",
-        "gltf" => "model/gltf+json",
-        "fbx" => "application/octet-stream",
-        "obj" => "text/plain; charset=utf-8",
-        "stl" => "model/stl",
-        "wav" => "audio/wav",
-        "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
-        "m4a" => "audio/mp4",
-        "flac" => "audio/flac",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        _ => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": format!("desteklenmeyen medya uzantısı: .{ext}") })),
-            )
-                .into_response();
-        }
-    };
-    const MAX_MEDIA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-    let Ok(meta) = tokio::fs::metadata(&canon).await else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "dosya bilgisi okunamadı" }))).into_response();
-    };
-    let total_len = meta.len();
-    if total_len > MAX_MEDIA_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "medya 2 GB sınırını aşıyor" }))).into_response();
-    }
-
-    if total_len > 0
-        && let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
-            && let Some(spec) = range_val.strip_prefix("bytes=") {
-                let first_range = spec.split(',').next().unwrap_or("").trim();
-                let mut parts = first_range.splitn(2, '-');
-                let start_s = parts.next().unwrap_or("").trim();
-                let end_s = parts.next().unwrap_or("").trim();
-                let parsed_start: Option<u64> = if start_s.is_empty() {
-                    None
-                } else {
-                    start_s.parse().ok()
-                };
-                if let Some(start) = parsed_start {
-                    let max_chunk: u64 = 4 * 1024 * 1024;
-                    let max_end = start
-                        .saturating_add(max_chunk - 1)
-                        .min(total_len.saturating_sub(1));
-                    let end: u64 = if end_s.is_empty() {
-                        max_end
-                    } else if let Ok(req_end) = end_s.parse::<u64>() {
-                        req_end.min(max_end)
-                    } else {
-                        max_end
-                    };
-                    if start < total_len && start <= end {
-                        let len = (end - start + 1) as usize;
-                        if let Ok(mut f) = tokio::fs::File::open(&canon).await
-                            && f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                                let mut buf = vec![0u8; len];
-                                if f.read_exact(&mut buf).await.is_ok() {
-                                    let media_csp = if ext == "svg" {
-                                        "default-src 'none'; sandbox"
-                                    } else {
-                                        "default-src 'self'"
-                                    };
-                                    return (
-                                        StatusCode::PARTIAL_CONTENT,
-                                        [
-                                            (header::CONTENT_TYPE, mime.to_string()),
-                                            (header::ACCEPT_RANGES, "bytes".to_string()),
-                                            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}")),
-                                            (header::CONTENT_LENGTH, len.to_string()),
-                                            (header::CACHE_CONTROL, "no-cache".to_string()),
-                                            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                                            (header::CONTENT_SECURITY_POLICY, media_csp.to_string()),
-                                        ],
-                                        buf,
-                                    )
-                                        .into_response();
-                                }
-                            }
-                    } else if start >= total_len {
-                        return (
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                            [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
-                        )
-                            .into_response();
-                    }
-                }
-            }
-
-    match tokio::fs::File::open(&canon).await {
-        Ok(file) => {
-            let stream = futures_util::stream::unfold(Some(file), |state| async move {
-                let mut f = state?;
-                let mut buf = vec![0u8; 256 * 1024];
-                match f.read(&mut buf).await {
-                    Ok(0) => None,
-                    Ok(n) => {
-                        buf.truncate(n);
-                        Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), Some(f)))
-                    }
-                    Err(e) => Some((Err(e), None)),
-                }
-            });
-            let media_csp = if ext == "svg" {
-                "default-src 'none'; sandbox"
-            } else {
-                "default-src 'self'"
-            };
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime.to_string()),
-                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                    (header::CONTENT_LENGTH, total_len.to_string()),
-                    (header::CONTENT_DISPOSITION, "inline".to_string()),
-                    (header::CACHE_CONTROL, "no-cache".to_string()),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                    (header::CONTENT_SECURITY_POLICY, media_csp.to_string()),
-                ],
-                axum::body::Body::from_stream(stream),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("medya okunamadı: {e}") })),
-        )
-            .into_response(),
     }
 }
 
@@ -602,6 +312,7 @@ pub(super) async fn api_undo_revert_files(
     if paths.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Geri alınacak dosya listesi boş." }))).into_response();
     }
+    let since: HashMap<String, u64> = body.get("since").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let root = state.paths.root.clone();
     let (reverted, errors) = tokio::task::spawn_blocking(move || {
         let mut reverted = Vec::new();
@@ -613,7 +324,12 @@ pub(super) async fn api_undo_revert_files(
                 errors.push(format!("{p}: korumalı sistem yolu"));
                 continue;
             }
-            match crate::v4::system::global_file_history().undo_last_turn(&pb) {
+            let history = crate::v4::system::global_file_history();
+            let undone = match since.get(&p) {
+                Some(&version) => history.undo_to(&pb, version),
+                None => history.undo_last_turn(&pb),
+            };
+            match undone {
                 Ok(true) => reverted.push(p),
                 Ok(false) => errors.push(format!("{p}: geri alınacak snapshot yok")),
                 Err(e) => errors.push(format!("{p}: {e}")),
@@ -649,10 +365,12 @@ pub(super) async fn api_file_history_diff(
     if is_protected_windows_path(&pb) {
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "Korumalı sistem yolu" }))).into_response();
     }
+    let since = q.get("since").and_then(|s| s.parse::<u64>().ok());
     let root = state.paths.root.clone();
     let diff_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let as_text = |bytes: Vec<u8>| tools_fs::TextEncoding::decode(&bytes).map(|(text, _)| text);
-        let before = crate::v4::system::global_file_history().before_last_turn(&pb).and_then(as_text);
+        let history = crate::v4::system::global_file_history();
+        let before = since.and_then(|v| history.content_at(&pb, v)).or_else(|| history.before_last_turn(&pb)).and_then(as_text);
         let in_workspace = std::fs::canonicalize(&root)
             .ok()
             .zip(std::fs::canonicalize(&pb).ok())

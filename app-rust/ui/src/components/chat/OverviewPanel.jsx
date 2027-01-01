@@ -1,646 +1,217 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertCircle,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Circle,
-  FileDiff,
-  Loader2,
-  Lock,
-  MoreVertical,
-  Play,
-  Square,
-  Target,
-  TerminalSquare,
-  Trash2,
-  Check,
-  RefreshCw,
-} from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Check, CheckCircle2, ChevronRight, Circle, Loader2, Lock, Play, RefreshCw, Square, Trash2 } from "lucide-react";
 import { api } from "../../api.js";
+import { formatDuration, summarizeToolGroup } from "../../utils/chatHelpers.js";
+import { newestFirst, shortDir } from "../../utils/fileChanges.js";
+import { backgroundTasks, currentWork, describeTool, readableOutput, toolCall } from "../../utils/toolActivity.js";
+import FileChangeMark from "../FileChangeMark.jsx";
+import { PanelButton, PanelMenu } from "../SidePanel.jsx";
+import { Button } from "../ui.jsx";
+import { LiveElapsed } from "./ChatWidgets.jsx";
+import { Counts } from "./ToolActivity.jsx";
 
-const BG_TASK_TOOLS = new Set([
-  "run_background_job",
-  "spawn_subagent",
-]);
+const FILES_SHOWN = 8;
+const RESUMABLE = new Set(["running", "cancelled", "interrupted", "error"]);
+const todoState = (t) => String(t?.durum || "bekliyor").toLowerCase();
 
-/**
- * Sadece gerçekten arka planda başlatılan (run_background_job / spawn_subagent)
- * görevleri çıkarır; normal ön plan powershell komutlarını listeye doldurmaz.
- */
-function extractSessionBgTasks(messages) {
-  const ordered = [];
-  const seenIdx = new Map();
-  const list = Array.isArray(messages) ? messages : [];
-  for (let i = 0; i < list.length; i++) {
-    const m = list[i];
-    if (m?.role !== "assistant") continue;
-    for (let j = 0; j < (m.blocks || []).length; j++) {
-      const b = m.blocks[j];
-      if (b?.type !== "tool") continue;
-      let name = String(b.name || "");
-      let parsed = null;
-      try {
-        parsed = typeof b.args === "string" ? JSON.parse(b.args) : b.args;
-      } catch {}
-      if (name === "call_expert_tool" && parsed?.tool === "spawn_subagent") {
-        name = "spawn_subagent";
-        parsed = parsed.args || parsed;
-      }
-      if (!BG_TASK_TOOLS.has(name)) continue;
+function Section({ title, count, open, onToggle, testId, children }) {
+  return (
+    <section className="overview-section">
+      <h3>
+        {onToggle ? (
+          <button type="button" data-testid={testId} aria-expanded={open} onClick={onToggle}>
+            <span>{title}</span>
+            {count !== undefined && <span className="tabular text-[var(--text-muted)] font-normal">{count}</span>}
+            <ChevronRight className={`w-3.5 h-3.5 ml-auto text-[var(--text-muted)] transition-transform ${open ? "rotate-90" : ""}`} aria-hidden="true" />
+          </button>
+        ) : (
+          <span>{title}</span>
+        )}
+      </h3>
+      {(open || !onToggle) && children}
+    </section>
+  );
+}
 
-      const isRunning = b.done === false || b.partial === true;
-      if (!isRunning) continue;
-
-      const cmd = String(
-        parsed?.command || parsed?.cmd || parsed?.prompt || parsed?.task || ""
-      ).trim();
-      const label =
-        String(parsed?.label || parsed?.description || parsed?.title || "").trim() ||
-        cmd.split(/\r?\n/)[0].slice(0, 72) ||
-        (name === "run_background_job" ? "Arka plan komutu" : "Alt ajan görevi");
-      const key = b.id || `${name}:${i}:${j}`;
-      const entry = {
-        id: key,
-        label,
-        command: cmd || label,
-        status: "running",
-        source: "session",
-        seq: i * 1000 + j,
-      };
-      if (seenIdx.has(key)) {
-        ordered[seenIdx.get(key)] = entry;
-      } else {
-        seenIdx.set(key, ordered.length);
-        ordered.push(entry);
-      }
-    }
-  }
-  return ordered.sort((a, b) => b.seq - a.seq);
+function PlanRow({ item, todos, activeId }) {
+  const state = todoState(item);
+  const done = state === "bitti";
+  const failed = state === "hatali" || state === "failed";
+  const waiting = done || failed ? [] : (item.depends_on || []).filter((id) => !todos.some((t) => t.id === id && todoState(t) === "bitti"));
+  const running = !done && !failed && !waiting.length && item.id === activeId;
+  const Icon = done ? CheckCircle2 : failed ? AlertCircle : waiting.length ? Lock : running ? Loader2 : Circle;
+  const hint = failed && item.error ? `Hata: ${item.error}` : waiting.length ? `Önce bitmesi gereken: ${waiting.join(", ")}` : undefined;
+  return (
+    <li data-todo-status={failed ? "failed" : waiting.length ? "locked" : state} title={hint} className={`overview-row items-start ${waiting.length ? "opacity-60" : ""}`}>
+      <Icon className={`w-3.5 h-3.5 mt-[3px] shrink-0 ${done ? "text-[var(--live)]" : failed ? "text-[var(--danger)]" : running ? "text-[var(--live)] animate-spin" : "text-[var(--text-muted)]"}`} aria-hidden="true" />
+      <span className={`flex-1 min-w-0 break-words ${done ? "text-[var(--text-muted)] line-through" : failed ? "text-[var(--danger-text)]" : running ? "text-[var(--text-primary)]" : ""}`}>{item.aciklama}</span>
+    </li>
+  );
 }
 
 export default function OverviewPanel({
-  hidden = false,
-  theme = "dark",
-  sessionId,
-  messages = [],
-  todos = [],
-  streaming = false,
-  fileSummary = { files: [], signature: "", totalMutations: 0 },
-  revertedPaths = new Set(),
-  goalSummary = "",
-  goalConstraints = [],
-  latestCheckpoint = null,
-  onResumeCheckpoint,
-  onOpenReview,
-  onClearTodos,
-  onAcceptAllChanges,
-  toast,
+  hidden = false, sessionId, messages = [], todos = [], streaming = false, fileSummary = { files: [], signature: "", totalMutations: 0 },
+  goalSummary = "", goalConstraints = [], latestCheckpoint = null, onResumeCheckpoint, onOpenReview, onClearTodos, onAcceptAllChanges, toast,
 }) {
-  const isLight = theme === "light";
-  const [planOpen, setPlanOpen] = useState(() => todos.length > 0);
-  const [goalExpanded, setGoalExpanded] = useState(false);
-  const [bgOpen, setBgOpen] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [liveTasks, setLiveTasks] = useState([]);
-  const menuRef = useRef(null);
+  const [planOpen, setPlanOpen] = useState(todos.length > 0);
+  const [goalOpen, setGoalOpen] = useState(false);
+  const [allFiles, setAllFiles] = useState(false);
+  const [serverTasks, setServerTasks] = useState(null);
 
-  // Menü dışına tıklanınca kapat
+  const loadTasks = useCallback(() => api("/api/tool-tasks").then(setServerTasks, () => {}), []);
+  const jobs = useMemo(() => backgroundTasks(serverTasks, messages), [serverTasks, messages]);
+  const jobRunning = jobs.some((j) => j.running);
   useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (e) => {
-      if (menuRef.current && !menuRef.current.contains(e.target)) {
-        setMenuOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [menuOpen]);
-
-  // Canlı arka plan görevlerini (/api/tool-tasks -> bg_jobs + aktif alt ajanlar) periyodik çek
-  const fetchToolTasks = async () => {
-    try {
-      const res = await api("/api/tool-tasks");
-      const rawBgJobs = Array.isArray(res?.bg_jobs) ? res.bg_jobs : [];
-      const rawTasks = Array.isArray(res?.tasks)
-        ? res.tasks
-        : Array.isArray(res?.items)
-          ? res.items
-          : [];
-
-      const out = [];
-      const seen = new Set();
-
-      // 1) Gerçek arka plan süreçleri (run_background_job / arka plana alınan komutlar)
-      for (const j of rawBgJobs) {
-        const st = String(j.status || "").toLowerCase();
-        if (st !== "running" && st !== "queued") continue;
-        const id = String(j.id || j.job_id || "").trim();
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const cmd = String(j.command || "").trim();
-        const firstLine = cmd.split(/\r?\n/)[0].slice(0, 72);
-        out.push({
-          id,
-          label: firstLine || `Arka plan görevi (${id})`,
-          command: cmd || id,
-          status: st,
-          startedAt: Number(j.started_at_ms || 0),
-          source: "bg_job",
-        });
-      }
-
-      // 2) Çalışan arka plan araç / alt ajan görevleri (spawn_subagent vb.)
-      for (const t of rawTasks) {
-        const st = String(t.status || "").toLowerCase();
-        const tn = String(t.tool_name || t.tool || t.name || "");
-        if ((st !== "running" && st !== "queued") || !BG_TASK_TOOLS.has(tn)) continue;
-        const id = String(t.id || t.task_id || "").trim();
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const rawName = String(
-          t.title || t.command || t.tool_name || t.name || t.tool || id || "Görev"
-        ).trim();
-        const outFirst = String(t.output || "")
-          .trim()
-          .split(/\r?\n/)[0]
-          .slice(0, 48);
-        out.push({
-          id,
-          label: outFirst || rawName,
-          command: outFirst ? `${rawName} — ${outFirst}` : rawName,
-          status: st,
-          startedAt: Number(t.started_at_ms || 0),
-          source: "api",
-        });
-      }
-
-      out.sort((a, b) => Number(b.startedAt || 0) - Number(a.startedAt || 0));
-      setLiveTasks(out);
-    } catch {
-      // Sessizce geç (backend kapalıysa veya desteklemiyorsa)
-    }
-  };
-
-  useEffect(() => {
-    if (hidden) return;
-    fetchToolTasks();
-    const timer = setInterval(fetchToolTasks, streaming || bgOpen ? 3000 : 10000);
+    if (hidden) return undefined;
+    loadTasks();
+    const timer = setInterval(loadTasks, streaming || jobRunning ? 3000 : 10000);
     return () => clearInterval(timer);
-  }, [hidden, streaming, bgOpen, sessionId]);
+  }, [hidden, streaming, jobRunning, sessionId, loadTasks]);
 
-  const bgTasks = useMemo(() => {
-    const sessionTasks = extractSessionBgTasks(messages);
-    const merged = [...liveTasks];
-    const seenIds = new Set(merged.map((t) => t.id));
-    for (const st of sessionTasks) {
-      if (!seenIds.has(st.id)) {
-        merged.push(st);
-        seenIds.add(st.id);
-      }
-    }
-    return merged;
-  }, [liveTasks, messages]);
-
-  // Aktif (geri alınmamış) dosya değişim istatistikleri
-  const activeFiles = useMemo(
-    () => (fileSummary?.files || []).filter((f) => !revertedPaths.has(f.path)),
-    [fileSummary, revertedPaths]
-  );
-
-  const totalAdded = useMemo(
-    () => activeFiles.reduce((acc, f) => acc + (Number(f.added) || 0), 0),
-    [activeFiles]
-  );
-  const totalRemoved = useMemo(
-    () => activeFiles.reduce((acc, f) => acc + (Number(f.removed) || 0), 0),
-    [activeFiles]
-  );
-
-  // Plan istatistikleri
-  const totalTodos = todos.length;
-  const doneTodos = todos.filter((t) => String(t.durum || "").toLowerCase() === "bitti").length;
-  const explicitRunning = todos.find((t) => String(t.durum || "").toLowerCase() === "devam");
-  const implicitRunning =
-    !explicitRunning && streaming
-      ? todos.find((t) => String(t.durum || "").toLowerCase() !== "bitti")
-      : null;
-  const activeTodoId = (explicitRunning || implicitRunning)?.id || null;
-
-  // Yeni plan ilk kez geldiğinde otomatik aç (kullanıcı manuel kapattıysa tekrar açmaya zorlama)
-  const prevTotalTodosRef = useRef(totalTodos);
+  // İlk plan geldiğinde açılır; kullanıcı kapattıysa yeniden açılmaz.
+  const planSize = useRef(todos.length);
   useEffect(() => {
-    if (prevTotalTodosRef.current === 0 && totalTodos > 0 && doneTodos < totalTodos) {
-      setPlanOpen(true);
-    }
-    prevTotalTodosRef.current = totalTodos;
-  }, [totalTodos, doneTodos]);
+    if (!planSize.current && todos.length) setPlanOpen(true);
+    planSize.current = todos.length;
+  }, [todos.length]);
 
-  const cancelTask = async (task) => {
-    if (task.source !== "api" && task.source !== "bg_job") return;
-    try {
-      await api(`/api/tool-tasks/${encodeURIComponent(task.id)}/cancel`, { method: "POST" });
-      setLiveTasks((prev) => prev.filter((t) => t.id !== task.id));
-      toast?.("Arka plan görevi durduruldu.");
-      fetchToolTasks();
-    } catch (e) {
-      toast?.(`Görev durdurulamadı: ${e.message}`, "err");
-    }
-  };
+  const files = useMemo(() => newestFirst(fileSummary.files), [fileSummary.files]);
+  const work = useMemo(() => currentWork(messages, streaming), [messages, streaming]);
+  const lastTurn = useMemo(() => {
+    const last = messages.findLast?.((m) => m.role === "assistant");
+    if (!last || streaming) return null;
+    const tools = (last.blocks || []).filter((b) => b.type === "tool");
+    return tools.length ? { ...summarizeToolGroup(tools.map((block) => ({ block }))), ms: last.meta?.durMs, failed: tools.filter((b) => b.isError) } : null;
+  }, [messages, streaming]);
 
   if (hidden) return null;
+  const doneTodos = todos.filter((t) => todoState(t) === "bitti").length;
+  const activeTodo = todos.find((t) => todoState(t) === "devam") || (streaming ? todos.find((t) => !["bitti", "hatali", "failed"].includes(todoState(t))) : null);
+  const total = files.reduce((n, f) => ({ added: n.added + f.added, removed: n.removed + f.removed }), { added: 0, removed: 0 });
+  const resumable = !streaming && onResumeCheckpoint && RESUMABLE.has(String(latestCheckpoint?.status || "").toLowerCase());
+  const menu = [
+    { id: "refresh", label: "Görevleri yenile", icon: RefreshCw, onSelect: loadTasks },
+    files.length > 0 && onAcceptAllChanges && { id: "accept", label: "Değişiklikleri onayla", icon: Check, disabled: streaming, onSelect: () => onAcceptAllChanges(fileSummary.totalMutations, fileSummary.signature) },
+    todos.length > 0 && onClearTodos && { id: "clear", label: "Planı temizle", icon: Trash2, danger: true, onSelect: onClearTodos },
+  ].filter(Boolean);
 
-  const cardBg = isLight
-    ? "bg-[#f8f8f6]/95 border-[#18181b]/[0.11] text-[#18181b] shadow-[0_8px_28px_rgba(0,0,0,0.08)]"
-    : "bg-[#141518]/96 border-white/[0.085] text-[#e6e8ee] shadow-[0_12px_36px_rgba(0,0,0,0.48)]";
-  const dividerCls = isLight ? "border-[#18181b]/[0.08]" : "border-white/[0.07]";
-  const mutedHeaderCls = isLight ? "text-[#636670]" : "text-[#8e939e]";
-  const badgeCls = isLight
-    ? "bg-[#18181b]/[0.07] text-[#454852]"
-    : "bg-[#23252c] text-[#b4b9c4]";
-  const activeItemBg = isLight
-    ? "bg-[#18181b]/[0.06] hover:bg-[#18181b]/[0.09]"
-    : "bg-[#22242a] hover:bg-[#282b33]";
-  const rowHoverCls = isLight ? "hover:bg-[#18181b]/[0.045]" : "hover:bg-white/[0.045]";
+  const stopJob = async (job) => {
+    try {
+      await api(`/api/tool-tasks/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+      toast?.("Arka plan işi durduruldu.");
+    } catch (e) {
+      toast?.(`İş durdurulamadı: ${e.message}`, "err");
+    }
+    loadTasks();
+  };
 
   return (
-    <aside
-      data-testid="overview-panel"
-      aria-label="Genel Bakış"
-      className={`pointer-events-auto w-[268px] max-h-[calc(100vh-140px)] flex flex-col rounded-[14px] border select-none overflow-hidden transition-all duration-150 ${cardBg}`}
-    >
-      {/* Üst Başlık: Genel Bakış + ⋮ */}
-      <div className="flex items-center justify-between px-3.5 pt-3 pb-2 shrink-0">
-        <span className={`text-[12.5px] font-medium tracking-[-0.01em] ${mutedHeaderCls}`}>
-          Genel Bakış
-        </span>
-        <div ref={menuRef} className="relative">
-          <button
-            type="button"
-            onClick={() => setMenuOpen((v) => !v)}
-            title="Genel Bakış seçenekleri"
-            className={`w-6 h-6 rounded-lg inline-flex items-center justify-center transition cursor-pointer ${mutedHeaderCls} ${rowHoverCls}`}
-          >
-            <MoreVertical className="w-3.5 h-3.5" />
-          </button>
-          {menuOpen && (
-            <div
-              className={`absolute right-0 top-7 w-[196px] rounded-xl border py-1.5 z-50 ${
-                isLight
-                  ? "bg-white border-black/10 shadow-xl text-[#18181b]"
-                  : "bg-[#1c1e24] border-white/[0.11] shadow-[0_14px_36px_rgba(0,0,0,0.65)] text-[#e6e8ee]"
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  fetchToolTasks();
-                }}
-                className={`w-full px-3 py-1.5 text-left text-[12px] inline-flex items-center gap-2 cursor-pointer transition ${rowHoverCls}`}
-              >
-                <RefreshCw className="w-3.5 h-3.5 opacity-75" />
-                <span>Görevleri yenile</span>
-              </button>
-              {activeFiles.length > 0 && typeof onAcceptAllChanges === "function" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onAcceptAllChanges(fileSummary.totalMutations, fileSummary.signature);
-                  }}
-                  className={`w-full px-3 py-1.5 text-left text-[12px] inline-flex items-center gap-2 cursor-pointer transition ${rowHoverCls}`}
-                >
-                  <Check className="w-3.5 h-3.5 text-[#3fb950]" />
-                  <span>Değişiklikleri onayla</span>
-                </button>
-              )}
-              {totalTodos > 0 && typeof onClearTodos === "function" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onClearTodos();
-                  }}
-                  className={`w-full px-3 py-1.5 text-left text-[12px] inline-flex items-center gap-2 cursor-pointer transition text-[#f85149] ${rowHoverCls}`}
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Planı temizle</span>
-                </button>
-              )}
+    <aside data-testid="overview-panel" aria-label="Genel bakış" className="overview">
+      <header className="overview-head">
+        <h2>Genel bakış</h2>
+        <PanelMenu label="Genel bakış seçenekleri" items={menu} />
+      </header>
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        {work && (
+          <div className="overview-now" data-testid="overview-now">
+            <div className="min-w-0 flex-1">
+              <div className="text-[var(--text-primary)]">{work.verb}</div>
+              {work.target && <div className="truncate text-[12px] text-[var(--text-muted)]" title={work.title}>{work.target}</div>}
             </div>
-          )}
-        </div>
-      </div>
-
-      {/* Kaydırılabilir Gövde: İnceleme + Hedef + Plan + Arka plan görevleri birbirini ezmeden açılır */}
-      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
-      {/* Ana Öğe: İnceleme */}
-      <div className="px-2 pb-2.5 shrink-0">
-        <button
-          type="button"
-          data-testid="overview-review-btn"
-          onClick={() => onOpenReview?.(null)}
-          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] text-left transition cursor-pointer ${
-            activeFiles.length > 0 ? activeItemBg : rowHoverCls
-          }`}
-        >
-          <FileDiff
-            className={`w-[16px] h-[16px] shrink-0 ${
-              isLight ? "text-[#1f2328]" : "text-[#dce0e8]"
-            }`}
-          />
-          <span
-            className={`text-[13.5px] font-medium tracking-[-0.01em] ${
-              isLight ? "text-[#18181b]" : "text-[#f0f2f6]"
-            }`}
-          >
-            İnceleme
-          </span>
-          {(totalAdded > 0 || totalRemoved > 0 || activeFiles.length > 0) && (
-            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-mono tabular font-medium">
-              <span className="text-[#3fb950]">+{totalAdded}</span>
-              <span className="text-[#f85149]">-{totalRemoved}</span>
-            </span>
-          )}
-          {activeFiles.length > 0 && (
-            <span className={`ml-auto text-[10.5px] font-mono tabular px-1.5 py-[1px] rounded-full shrink-0 ${badgeCls}`}>
-              {activeFiles.length}
-            </span>
-          )}
-          {streaming && activeFiles.length > 0 && (
-            <span className="w-1.5 h-1.5 rounded-full bg-[#3b82f6] animate-pulse shrink-0" />
-          )}
-        </button>
-
-        {activeFiles.length > 0 && (
-          <div
-            data-testid="overview-review-files"
-            className="mt-1 px-0.5 max-h-[180px] overflow-y-auto space-y-0.5"
-          >
-            {activeFiles.map((f) => (
-              <button
-                key={f.path}
-                type="button"
-                title={f.path}
-                onClick={() => onOpenReview?.(f.path)}
-                className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg text-left transition cursor-pointer ${rowHoverCls}`}
-              >
-                <span
-                  className={`text-[11.5px] font-mono truncate min-w-0 flex-1 ${
-                    isLight ? "text-[#27272a]" : "text-[#cfd4df]"
-                  }`}
-                >
-                  {f.createdInSession && (
-                    <span className="text-[#3fb950] mr-1" title="Yeni oluşturuldu">●</span>
-                  )}
-                  {f.name}
-                </span>
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-mono tabular shrink-0">
-                  {Number(f.added) > 0 && <span className="text-[#3fb950]">+{f.added}</span>}
-                  {Number(f.removed) > 0 && <span className="text-[#f85149]">-{f.removed}</span>}
-                </span>
-              </button>
-            ))}
+            <span className="tabular text-[12px] text-[var(--live-text)] shrink-0"><LiveElapsed startTs={work.startedAt} /></span>
           </div>
         )}
-      </div>
 
-      {/* Kilitli Hedef & Kısıt Özeti (Goal Persistence 2.0 — yalnızca hedef varsa) */}
-      {Boolean(goalSummary && goalSummary.trim()) && (
-        <div className={`border-t ${dividerCls} px-3.5 py-2 shrink-0`} data-testid="overview-goal-lock">
-          <button
-            type="button"
-            onClick={() => setGoalExpanded((v) => !v)}
-            title={goalSummary}
-            className="w-full flex items-center gap-1.5 text-left cursor-pointer group"
-          >
-            <Target className="w-3.5 h-3.5 text-[#3b82f6] shrink-0" />
-            <span
-              className={`text-[12px] truncate flex-1 min-w-0 ${
-                isLight ? "text-[#27272a]" : "text-[#d4d8e1]"
-              }`}
-            >
-              {goalSummary}
-            </span>
-            {Array.isArray(goalConstraints) && goalConstraints.length > 0 && (
-              <span className={`text-[10px] font-mono px-1.5 py-[1px] rounded-full shrink-0 ${badgeCls}`}>
-                {goalConstraints.length} kısıt
-              </span>
-            )}
-          </button>
-          {goalExpanded && (
-            <div className="mt-1.5 space-y-1 text-[11.5px] leading-snug">
-              <div className={isLight ? "text-[#3f3f46]" : "text-[#b8becb]"}>{goalSummary}</div>
-              {Array.isArray(goalConstraints) && goalConstraints.length > 0 && (
-                <ul className={`space-y-0.5 pt-1 border-t ${isLight ? "border-black/[0.06]" : "border-white/[0.06]"}`}>
-                  {goalConstraints.map((c, idx) => (
-                    <li
-                      key={`${idx}-${c.slice(0, 16)}`}
-                      className={`text-[11px] flex items-start gap-1.5 ${
-                        isLight ? "text-[#52525b]" : "text-[#9aa1b0]"
-                      }`}
-                    >
-                      <span className="text-[#f0b44c] shrink-0">•</span>
-                      <span>{c}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Bölüm 2: Plan */}
-      <div className={`border-t ${dividerCls} flex flex-col shrink-0`}>
-        <button
-          type="button"
-          data-testid="overview-plan-toggle"
-          aria-expanded={planOpen}
-          onClick={() => setPlanOpen((v) => !v)}
-          className={`w-full flex items-center gap-2 px-3.5 py-2.5 text-left transition cursor-pointer shrink-0 ${rowHoverCls}`}
-        >
-          <span className={`text-[13px] font-medium ${mutedHeaderCls}`}>Plan</span>
-          <span
-            className={`text-[11px] font-mono tabular px-2 py-[1px] rounded-full leading-tight ${badgeCls}`}
-          >
-            {totalTodos > 0 ? `${doneTodos}/${totalTodos}` : "0"}
-          </span>
-          {planOpen ? (
-            <ChevronDown className={`w-3.5 h-3.5 ${mutedHeaderCls}`} />
-          ) : (
-            <ChevronRight className={`w-3.5 h-3.5 ${mutedHeaderCls}`} />
-          )}
-        </button>
-
-        {planOpen && (
-          <div data-testid="overview-plan-list" className="px-2 pb-2.5 max-h-[220px] overflow-y-auto space-y-0.5">
-            {totalTodos === 0 ? (
-              <div className={`px-2 py-1 text-[12px] ${mutedHeaderCls} opacity-75`}>
-                Aktif plan adımı yok
-              </div>
-            ) : (
-              todos.map((item) => {
-                const st = String(item.durum || "bekliyor").toLowerCase();
-                const isDone = st === "bitti";
-                const isFailed = st === "hatali" || st === "failed";
-                const doneSet = new Set(
-                  todos
-                    .filter((x) => String(x.durum || "").toLowerCase() === "bitti")
-                    .map((x) => x.id)
-                );
-                const unmetDeps = Array.isArray(item.depends_on)
-                  ? item.depends_on.filter((d) => !doneSet.has(d))
-                  : [];
-                const isLocked = !isDone && !isFailed && unmetDeps.length > 0;
-                const isRunning = !isDone && !isFailed && !isLocked && item.id === activeTodoId;
-                return (
-                  <div
-                    key={item.id}
-                    data-todo-status={isFailed ? "failed" : isLocked ? "locked" : st}
-                    title={
-                      isFailed && item.error
-                        ? `Hata: ${item.error}`
-                        : isLocked
-                          ? `Bekleniyor: ${unmetDeps.join(", ")}`
-                          : undefined
-                    }
-                    className={`flex items-start gap-2 px-2 py-1.5 rounded-lg transition ${rowHoverCls} ${
-                      isLocked ? "opacity-55" : ""
-                    }`}
-                  >
-                    <span className="mt-[2px] shrink-0">
-                      {isDone ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#3fb950]" />
-                      ) : isFailed ? (
-                        <AlertCircle className="w-3.5 h-3.5 text-[#f85149]" />
-                      ) : isLocked ? (
-                        <Lock className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                      ) : isRunning ? (
-                        <Loader2 className="w-3.5 h-3.5 text-[#5b7cfa] animate-spin" />
-                      ) : (
-                        <Circle className={`w-3.5 h-3.5 ${mutedHeaderCls} opacity-60`} />
-                      )}
-                    </span>
-                    <span
-                      className={`text-[12.5px] leading-snug break-words flex-1 min-w-0 ${
-                        isDone
-                          ? `${mutedHeaderCls} line-through opacity-75`
-                          : isFailed
-                            ? "text-[#f85149]"
-                            : isLight
-                              ? "text-[#1f2328]"
-                              : "text-[#dcdfe6]"
-                      }`}
-                    >
-                      {item.aciklama}
-                    </span>
-                  </div>
-                );
-              })
-            )}
+        {resumable && (
+          <div className="px-3 pb-3">
+            <Button variant="primary" data-testid="overview-resume-btn" onClick={() => onResumeCheckpoint()} className="w-full justify-center">
+              <Play className="w-3.5 h-3.5 fill-current" /> Kaldığın yerden devam et
+            </Button>
           </div>
         )}
-      </div>
 
-      {/* Kesintili Checkpoint: Tek tıkla kaldığın yerden devam et */}
-      {!streaming &&
-        latestCheckpoint &&
-        ["running", "cancelled", "interrupted", "error"].includes(
-          String(latestCheckpoint.status || "").toLowerCase()
-        ) &&
-        typeof onResumeCheckpoint === "function" && (
-          <div className={`border-t ${dividerCls} px-3 py-2 shrink-0`}>
-            <button
-              type="button"
-              data-testid="overview-resume-btn"
-              onClick={() => onResumeCheckpoint()}
-              className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-[9px] bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-[12px] font-medium transition cursor-pointer"
-            >
-              <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-              <span>Kaldığın yerden devam et</span>
+        <section className="overview-section">
+          <h3>
+            <button type="button" data-testid="overview-review-btn" onClick={() => onOpenReview?.(null)} title="Farkları aç">
+              <span>Değişiklikler</span>
+              {files.length > 0 && <span className="tabular text-[var(--text-muted)] font-normal">{files.length}</span>}
+              <Counts {...total} className="ml-auto text-[12px] font-normal" />
+              <ChevronRight className={`w-3.5 h-3.5 text-[var(--text-muted)] ${total.added || total.removed ? "" : "ml-auto"}`} aria-hidden="true" />
             </button>
-          </div>
-        )}
-
-      {/* Bölüm 3: Arka plan görevleri */}
-      <div className={`border-t ${dividerCls} flex flex-col shrink-0`}>
-        <button
-          type="button"
-          data-testid="overview-bg-toggle"
-          aria-expanded={bgOpen}
-          onClick={() => setBgOpen((v) => !v)}
-          className={`w-full flex items-center gap-2 px-3.5 py-2.5 text-left transition cursor-pointer shrink-0 ${rowHoverCls}`}
-        >
-          <span className={`text-[13px] font-medium ${mutedHeaderCls}`}>
-            Arka plan görevleri
-          </span>
-          <span
-            className={`text-[11px] font-mono tabular px-2 py-[1px] rounded-full leading-tight ${badgeCls}`}
-          >
-            {bgTasks.length}
-          </span>
-          {bgOpen ? (
-            <ChevronDown className={`w-3.5 h-3.5 ${mutedHeaderCls}`} />
+          </h3>
+          {files.length === 0 ? (
+            <p className="overview-empty">Onay bekleyen değişiklik yok.</p>
           ) : (
-            <ChevronRight className={`w-3.5 h-3.5 ${mutedHeaderCls}`} />
+            <ul data-testid="overview-review-files">
+              {(allFiles ? files : files.slice(0, FILES_SHOWN)).map((f) => (
+                <li key={f.key}>
+                  <button type="button" title={f.from ? `${f.from} → ${f.path}` : f.path} onClick={() => onOpenReview?.(f.path)} className="overview-row w-full text-left">
+                    <FileChangeMark file={f} />
+                    <span className={`truncate max-w-[75%] shrink-0 text-[var(--text-primary)] ${f.kind === "deleted" ? "line-through opacity-60" : ""}`}>{f.name}</span>
+                    <span className="truncate flex-1 text-[12px] text-[var(--text-muted)]">{shortDir(f.path).split("/").pop()}</span>
+                    <Counts added={f.added} removed={f.removed} className="text-[12px]" />
+                  </button>
+                </li>
+              ))}
+              {files.length > FILES_SHOWN && (
+                <li><button type="button" className="overview-more" onClick={() => setAllFiles((v) => !v)}>{allFiles ? "Daha az göster" : `${files.length - FILES_SHOWN} dosya daha`}</button></li>
+              )}
+            </ul>
           )}
-        </button>
+        </section>
 
-        {bgOpen && (
-          <div data-testid="overview-bg-list" className="px-2 pb-2.5 max-h-[220px] overflow-y-auto space-y-0.5">
-            {bgTasks.length === 0 ? (
-              <div className={`px-2 py-1 text-[12px] ${mutedHeaderCls} opacity-75`}>
-                Arka plan görevi yok
-              </div>
-            ) : (
-              bgTasks.map((task) => {
-                const running = task.status === "running" || task.status === "queued";
-                return (
-                  <div
-                    key={task.id}
-                    data-testid={`overview-bg-item-${task.id}`}
-                    title={task.command || task.label}
-                    className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg transition ${rowHoverCls}`}
-                  >
-                    <TerminalSquare
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        running ? "text-[#3fb950]" : mutedHeaderCls
-                      }`}
-                    />
-                    <span
-                      className={`flex-1 min-w-0 text-[12.5px] truncate ${
-                        isLight ? "text-[#1f2328]" : "text-[#dcdfe6]"
-                      }`}
-                    >
-                      {task.label}
-                    </span>
-                    {running && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#3fb950] animate-pulse shrink-0" />
-                    )}
-                    {running && (task.source === "bg_job" || task.source === "api") && (
-                      <button
-                        type="button"
-                        data-testid={`overview-bg-stop-${task.id}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          cancelTask(task);
-                        }}
-                        title="Görevi durdur"
-                        aria-label="Görevi durdur"
-                        className="w-6 h-6 rounded-md inline-flex items-center justify-center text-[#f85149] hover:bg-[#f85149]/15 transition cursor-pointer shrink-0"
-                      >
-                        <Square className="w-3 h-3 fill-current" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
+        <Section title="Plan" count={todos.length ? `${doneTodos}/${todos.length}` : undefined} open={planOpen} onToggle={() => setPlanOpen((v) => !v)} testId="overview-plan-toggle">
+          {todos.length > 0 && <div className="overview-progress" role="progressbar" aria-valuemin={0} aria-valuemax={todos.length} aria-valuenow={doneTodos}><span style={{ width: `${(doneTodos / todos.length) * 100}%` }} /></div>}
+          {todos.length === 0 ? <p className="overview-empty">Minus çok adımlı bir işe başlayınca adımlar burada görünür.</p> : (
+            <ul data-testid="overview-plan-list">{todos.map((item) => <PlanRow key={item.id} item={item} todos={todos} activeId={activeTodo?.id} />)}</ul>
+          )}
+        </Section>
+
+        {jobs.length > 0 && (
+          <Section title="Arka plan işleri">
+            <ul data-testid="overview-bg-list">
+              {jobs.map((job) => (
+                <li key={job.id} data-testid={`overview-bg-item-${job.id}`} title={job.command} className="overview-row">
+                  <span className="overview-bar" data-state={job.running ? "live" : job.failed ? "failed" : "done"} aria-hidden="true" />
+                  <span className="flex-1 min-w-0 truncate">{job.label}</span>
+                  <span className="text-[12px] tabular text-[var(--text-muted)] shrink-0">
+                    {job.running ? <LiveElapsed startTs={job.startedAt} /> : job.failed ? <span className="text-[var(--danger-text)]">{job.exitCode != null ? `hata, çıkış ${job.exitCode}` : "hata"}</span> : job.stopped ? "durduruldu" : "bitti"}
+                  </span>
+                  {job.running && job.cancellable && <PanelButton icon={Square} label="İşi durdur" danger data-testid={`overview-bg-stop-${job.id}`} className="!w-6 !h-6" iconClassName="!w-3 !h-3 fill-current" onClick={() => stopJob(job)} />}
+                </li>
+              ))}
+            </ul>
+          </Section>
         )}
-      </div>
+
+        {lastTurn && (
+          <Section title="Son yanıt">
+            <p className="overview-empty">{[lastTurn.breakdown, lastTurn.ms > 0 && formatDuration(lastTurn.ms)].filter(Boolean).join(", ")}</p>
+            {lastTurn.failed.length > 0 && (
+              <ul>
+                {lastTurn.failed.slice(-4).map((b, i) => {
+                  const info = describeTool(b);
+                  return (
+                    <li key={b.id || i} className="overview-row" title={readableOutput(b.stderr || b.result, toolCall(b).args.path).slice(0, 600)}>
+                      <span className="overview-bar" data-state="failed" aria-hidden="true" />
+                      <span className="truncate flex-1">{info.target || info.verb}</span>
+                      <span className="text-[12px] text-[var(--danger-text)] shrink-0">hata</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Section>
+        )}
+
+        {goalSummary.trim() && (
+          <Section title="Hedef" count={goalConstraints.length ? `${goalConstraints.length} koşul` : undefined} open={goalOpen} onToggle={() => setGoalOpen((v) => !v)} testId="overview-goal-lock">
+            <div className="px-3 pb-2 text-[12.5px] leading-[18px] text-[var(--text-secondary)]">
+              <p className="break-words">{goalSummary}</p>
+              {goalConstraints.length > 0 && <ul className="mt-1.5 pl-4 list-disc space-y-0.5">{goalConstraints.map((c, i) => <li key={i}>{c}</li>)}</ul>}
+            </div>
+          </Section>
+        )}
       </div>
     </aside>
   );

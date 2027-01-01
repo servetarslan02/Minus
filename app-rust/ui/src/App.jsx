@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /** Lazy modal/çekmece yükleme hatalarının tüm uygulamayı çökertmesini önleyen sınır. */
 class UiErrorBoundary extends React.Component {
@@ -12,42 +12,39 @@ class UiErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-[var(--danger-border)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-primary)] shadow-xl">
-          <div className="font-semibold text-[var(--danger-text)]">Panel yüklenemedi</div>
-          <div className="mt-1 text-[var(--text-secondary)]">{this.state.message}</div>
-          <button
-            type="button"
-            onClick={() => {
-              this.props.onRecover?.();
-              this.setState({ hasError: false, message: "" });
-            }}
-            className="mt-2.5 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition cursor-pointer"
-          >
-            Kapat ve Yeniden Dene
-          </button>
-        </div>
+        <CrashCard
+          title="Pencere açılamadı"
+          text="Sohbetin etkilenmedi. Kapatıp yeniden açmayı dene."
+          detail={this.state.message}
+          action="Kapat"
+          onAction={() => {
+            this.props.onRecover?.();
+            this.setState({ hasError: false, message: "" });
+          }}
+        />
       );
     }
     return this.props.children;
   }
 }
+import { copyFolds } from "./utils/folds.js";
 import { BUILTIN_SLASH_COMMANDS } from "./utils/appConstants.js";
 import { registerConfirmHandler } from "./utils/confirmDialog.js";
-import { AnimatePresence, motion } from "framer-motion";
+import CrashCard from "./components/CrashCard.jsx";
 import LiveErrorBanner from "./components/LiveErrorBanner.jsx";
-import CompareModal from "./components/CompareModal.jsx";
 import ReviewPanel from "./components/ReviewPanel.jsx";
 import { api } from "./api.js";
 const StudioModal = lazy(() => import("./components/StudioModal.jsx"));
+const CompareModal = lazy(() => import("./components/CompareModal.jsx"));
 const CommandPalette = lazy(() => import("./components/CommandPalette.jsx"));
 const ArtifactDrawer = lazy(() => import("./components/ArtifactDrawer.jsx"));
 const AgentBrowserDrawer = lazy(() => import("./components/AgentBrowserDrawer.jsx"));
 import { ConfirmDialog, ToastStack } from "./components/Notifications.jsx";
 import { useStrataUpdate } from "./hooks/useStrataUpdate.js";
-import StrataUpdateToast from "./components/StrataUpdateToast.jsx";
+import StrataUpdateCorner from "./components/StrataUpdateCorner.jsx";
 
 
-import { localDateStr } from "./utils/chatHelpers.js";
+import { sortSessions } from "./utils/sessionGroups.js";
 import ChatSidebar from "./components/chat/ChatSidebar.jsx";
 import ChatTopBar from "./components/chat/ChatTopBar.jsx";
 import ChatWelcome from "./components/chat/ChatWelcome.jsx";
@@ -57,7 +54,8 @@ import ChatMessageList from "./components/chat/ChatMessageList.jsx";
 import ChatOutline from "./components/chat/ChatOutline.jsx";
 import ChatComposer from "./components/chat/ChatComposer.jsx";
 import OverviewPanel from "./components/chat/OverviewPanel.jsx";
-import { extractSessionFileChanges, resolveAcceptedMutationCount } from "./utils/floatingDockLayout.js";
+import { resolveAcceptedMutationCount } from "./utils/floatingDockLayout.js";
+import { collectFileChanges, pathKey } from "./utils/fileChanges.js";
 import { useStableActions } from "./hooks/useStableActions.js";
 import { useAppTelemetry } from "./hooks/useAppTelemetry.js";
 import { useSessionActions } from "./hooks/useSessionActions.js";
@@ -65,7 +63,7 @@ import { useChatStream } from "./hooks/useChatStream.js";
 import { useChatCommands } from "./hooks/useChatCommands.js";
 import { useAttachments } from "./hooks/useAttachments.js";
 import { useVoiceMic } from "./hooks/useVoiceMic.js";
-import { fitLayout } from "./utils/floatingDockLayout.js";
+import { SIDEBAR_PX, fitLayout } from "./utils/floatingDockLayout.js";
 
 function useViewportWidth() {
   const [width, setWidth] = useState(() => window.innerWidth);
@@ -200,8 +198,8 @@ export default function App() {
         restart_strata: false,
         load_vram: false,
       }),
-    }).catch(() => {});
-  }, [modelsData, status]);
+    }).catch((e) => toast(`Düşünme düzeyi modele kaydedilemedi: ${e.message}`, "err"));
+  }, [modelsData, status, toast]);
   useEffect(() => {
     if (effortSyncedFromModelsRef.current || !modelsData?.models?.length) return;
     const activeId = modelsData?.active?.model || "";
@@ -245,13 +243,24 @@ export default function App() {
     };
     window.addEventListener("minus:open-browser", onOpenBrowser);
     window.addEventListener("minus:attach-image", onAttachImage);
+    const onToast = (e) => toast(e.detail?.message, e.detail?.kind);
+    window.addEventListener("minus:toast", onToast);
     return () => {
       window.removeEventListener("minus:open-browser", onOpenBrowser);
       window.removeEventListener("minus:attach-image", onAttachImage);
+      window.removeEventListener("minus:toast", onToast);
     };
   }, [toast]);
   const [previewArtifact, setPreviewArtifact] = useState(null);
-  const [revertedPaths, setRevertedPaths] = useState(() => new Set());
+  // Geri alınan dosyalar: sohbet -> dosya -> geri alındığı andaki değişiklik sırası. Sohbet yeniden açılınca da durur.
+  const [revertedBySession, setRevertedBySession] = useState(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("minus_diff_reverted_v1"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [diffDismissedBySession, setDiffDismissedBySession] = useState(() => {
     try {
       const raw = localStorage.getItem("minus_diff_dismissed_v1");
@@ -314,23 +323,26 @@ export default function App() {
   };
   const markPathsReverted = (paths) => {
     if (!Array.isArray(paths) || !paths.length) return;
-    setRevertedPaths((prev) => {
-      const next = new Set(prev);
-      for (const p of paths) next.add(p);
+    const key = sessionId || "__none__";
+    setRevertedBySession((prev) => {
+      const next = { ...prev, [key]: { ...prev[key], ...Object.fromEntries(paths.map((p) => [pathKey(p), fileSummary.totalMutations])) } };
+      try {
+        localStorage.setItem("minus_diff_reverted_v1", JSON.stringify(next));
+      } catch {}
       return next;
     });
   };
   useEffect(() => {
-    setRevertedPaths(new Set());
     setReviewOpen(false);
     setReviewInitialPath(null);
   }, [sessionId]);
   const [rightPaneWidth, setRightPaneWidth] = useState(520);
   const [reviewWidth, setReviewWidth] = useState(0);
+  const [artifactWidth, setArtifactWidth] = useState(0);
   const layout = fitLayout({
     viewportW,
     sidebarOpen: sbWanted,
-    paneWidth: browserOpen ? rightPaneWidth : reviewOpen ? reviewWidth || 540 : 0,
+    paneWidth: previewArtifact ? artifactWidth || 540 : browserOpen ? rightPaneWidth : reviewOpen ? reviewWidth || 540 : 0,
   });
   const sbOpen = sbWanted && layout.sidebarFits;
   const sidebarFits = layout.sidebarFits;
@@ -352,8 +364,6 @@ export default function App() {
     inputTextRef.current = input;
   }, [input]);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const modelPopRef = useRef(null);
-  const svcPopRef = useRef(null);
   const slashPopRef = useRef(null);
   const slashBtnRef = useRef(null);
   const [latestCheckpoint, setLatestCheckpoint] = useState(null);
@@ -384,8 +394,6 @@ export default function App() {
   const [runningSessionIds, setRunningSessionIds] = useState([]);
   const [completedUnreadIds, setCompletedUnreadIds] = useState([]);
   const [tokenMeta, setTokenMeta] = useState("");
-  const [modelPopOpen, setModelPopOpen] = useState(false);
-  const [svcPopOpen, setSvcPopOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const slashNavByKeyRef = useRef(false);
@@ -555,8 +563,7 @@ export default function App() {
     setSlots, setLiveMetrics, setSessionCtxById,
     setRunningSessionIds, setCompletedUnreadIds, toast,
     activeSessionRef, streamingRef, slotSampleRef, didMountSearchRef,
-    scrollRef, chatContentRef, modelPopOpen, setModelPopOpen, modelPopRef,
-    svcPopOpen, setSvcPopOpen, svcPopRef,
+    scrollRef, chatContentRef,
     slashOpen, setSlashOpen, slashPopRef, slashBtnRef,
     setStudioOpen, setCmdOpen,
     newChat: () => newChatRef.current?.(),
@@ -570,6 +577,8 @@ export default function App() {
 
   const strataUpdate = useStrataUpdate({
     toast,
+    streaming,
+    cardVisible: layout.chatVisible && !studioOpen,
     onChanged: () => {
       refreshStatus();
       loadModels();
@@ -585,7 +594,7 @@ export default function App() {
     sessionId, setSessionId, sessions, setSessions,
     messages, setMessages, setInput, setAttachUrl, setAttachedDocs,
     setTokenMeta, streaming, setStreaming, setEditingIdx, setEditDraft,
-    setRenamingId, setRenameDraft, setModelPopOpen, setSvcPopOpen, setModelSwitching,
+    setRenamingId, setRenameDraft, setModelSwitching,
     setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
     abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
     resetTurnMetrics, loadSessions, loadModels, refreshStatus,
@@ -653,7 +662,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ only_completed: false, session_id: reqSid || undefined }),
       });
-      toast("Ajan planı temizlendi.");
+      toast("Plan temizlendi.");
     } catch (e) {
       if ((activeSessionRef.current || sessionId) === reqSid) {
         setTodos(prevTodos);
@@ -683,47 +692,13 @@ export default function App() {
     streamingRef, inputTextRef, sendMessageRef, activeSessionRef, setInput,
     sendMessage, enqueuePrompt, toast,
   });
-  const today = localDateStr();
-  const weekAgo = localDateStr(new Date(Date.now() - 7 * 864e5));
-  const sessionActivityMs = (s) => {
-    const u = Number(s?.updated_at_ms || 0);
-    if (u > 0) return u;
-    const c = Date.parse(String(s?.created_at || ""));
-    return Number.isNaN(c) ? 0 : c;
-  };
   const { archivedCount, starredCount, visibleSessions } = useMemo(() => {
-    const archSet = new Set(archivedIds);
-    const archivedCnt = sessions.filter((s) => archSet.has(s.id)).length;
-    const starred = sessions.filter((s) => s.starred && !archSet.has(s.id)).length;
-    const vis = (
-      sbFilter === "archived"
-        ? sessions.filter((s) => archSet.has(s.id))
-        : sbFilter === "starred"
-          ? sessions.filter((s) => s.starred && !archSet.has(s.id))
-          : sessions.filter((s) => !archSet.has(s.id))
-    )
-      .slice()
-      .sort((a, b) => {
-        const starDiff = (b.starred ? 1 : 0) - (a.starred ? 1 : 0);
-        if (starDiff !== 0) return starDiff;
-        const tsDiff = sessionActivityMs(b) - sessionActivityMs(a);
-        if (tsDiff !== 0) return tsDiff;
-        return String(b.created_at || "").localeCompare(String(a.created_at || ""));
-      });
-    const grp = { Yıldızlı: [], Bugün: [], "Son 7 gün": [], "Daha eski": [] };
-    for (const s of vis) {
-      if (s.starred) {
-        grp["Yıldızlı"].push(s);
-        continue;
-      }
-      const actMs = sessionActivityMs(s);
-      const d = actMs > 0 ? localDateStr(new Date(actMs)) : String(s.created_at || "").slice(0, 10);
-      if (d >= today) grp["Bugün"].push(s);
-      else if (d >= weekAgo) grp["Son 7 gün"].push(s);
-      else grp["Daha eski"].push(s);
-    }
-    return { archivedCount: archivedCnt, starredCount: starred, visibleSessions: vis, groups: grp };
-  }, [sessions, sbFilter, archivedIds, today, weekAgo]);
+    const archived = new Set(archivedIds);
+    const open = sessions.filter((s) => !archived.has(s.id));
+    const starred = open.filter((s) => s.starred);
+    const list = sbFilter === "archived" ? sessions.filter((s) => archived.has(s.id)) : sbFilter === "starred" ? starred : open;
+    return { archivedCount: sessions.length - open.length, starredCount: starred.length, visibleSessions: sortSessions(list) };
+  }, [sessions, sbFilter, archivedIds]);
 
   const activeSession = sessions.find((s) => s.id === sessionId) || null;
   const activeModel = status?.active?.model || "Model yükleniyor…";
@@ -733,13 +708,14 @@ export default function App() {
   const currentSessionCtx = sessionId ? sessionCtxById[sessionId] || 0 : 0;
   const rightDrawerOpen = Boolean(browserOpen || reviewOpen || previewArtifact);
   const acceptedCount = resolveAcceptedMutationCount(diffDismissedBySession?.[sessionId || "__none__"]);
+  const reverted = revertedBySession[sessionId || "__none__"];
   const fileSummary = useMemo(
-    () => extractSessionFileChanges(messages, acceptedCount),
-    [messages, acceptedCount]
+    () => collectFileChanges(messages, { skip: acceptedCount, reverted }),
+    [messages, acceptedCount, reverted]
   );
   const allSessionFileSummary = useMemo(
-    () => extractSessionFileChanges(messages, 0),
-    [messages]
+    () => collectFileChanges(messages, { reverted }),
+    [messages, reverted]
   );
   const llamaUp = Boolean(status?.services?.llama?.running);
   const strataUp = Boolean(status?.services?.strata?.running);
@@ -752,6 +728,7 @@ export default function App() {
     modelSwitching ||
     (!cloudActive && (
       status?.services?.model_loading ||
+      strataUpdate.active ||
       strataStarting ||
       strataNotReady ||
       (!status && !modelUp)
@@ -788,7 +765,7 @@ export default function App() {
         const nextContent = qRes?.item?.content;
         if (nextContent) {
           setQueuedItems((prev) => prev.filter((it) => it.id !== qRes.item.id));
-          toast("Kuyruktaki mesaj otomatik gönderiliyor…");
+          toast("Sıradaki mesaj gönderiliyor.");
           setTimeout(() => {
             try {
               if (
@@ -814,7 +791,7 @@ export default function App() {
                     if (activeSessionRef.current === targetSid) {
                       setInput((prev) => prev || nextContent);
                     }
-                    toast("Kuyruk mesajı geri yüklenemedi, metin kutusuna taşındı.", "err");
+                    toast("Mesaj gönderilemedi, metin kutusuna geri kondu.", "err");
                   });
               }
             } finally {
@@ -870,6 +847,7 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       if (res?.ok && res.id) {
+        copyFolds(sid, res.id);
         await loadSessions();
         await openSession(res.id);
         toast(`Yeni sohbet dalı açıldı: ${res.title || "[Dal]"}`);
@@ -877,7 +855,7 @@ export default function App() {
         toast(res?.error || "Dallandırma başarısız.", "err");
       }
     } catch (e) {
-      toast(`Dallandırma hatası: ${e.message}`, "err");
+      toast(`Sohbet dalı açılamadı: ${e.message}`, "err");
     }
   };
 
@@ -914,43 +892,26 @@ export default function App() {
     archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort, fileRef,
     filteredCommands, greeting, input, inputRef, listening, liveMetrics, llamaUp, messages, modelLoading,
-    modelPopOpen, modelPopRef, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
+    modelsData, modelUp, overviewOpen, previewArtifact, queuedItems,
     renameDraft, renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId,
     sessions, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setBrowserOpen, setCmdOpen,
-    setEditDraft, setInput, setModelPopOpen, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
-    setSbSearch, setSlashIdx, setSlashOpen, setSvcPopOpen, setTheme, showScrollDown, slashIdx,
-    slashNavByKeyRef, slashOpen, slashPopRef, slots, starredCount, status, strataUp, streaming,
-    svcPopOpen, svcPopRef, theme, tokenMeta, visibleSessions,
+    setEditDraft, setInput, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
+    setSbSearch, setSlashIdx, setSlashOpen, setTheme, showScrollDown, slashIdx,
+    slashNavByKeyRef, slashOpen, slashPopRef, slots, starredCount, status, strataUp, strataUpdating: strataUpdate.active, showStrataUpdate: strataUpdate.show, streaming,
+    theme, tokenMeta, visibleSessions,
   }), [
     actions,
     activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
     archivedIds, atFiles, atIdx, atOpen, attachedDocs, attachUrl, autoSpeak, browserOpen, compacting,
     completedUnreadIds, currentSessionCtx, dragOver, editDraft, editingIdx, effort,
     filteredCommands, greeting, input, listening, liveMetrics, llamaUp, messages, modelLoading,
-    modelPopOpen, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
+    modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
     renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions, setSbOpen,
-    showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, streaming, svcPopOpen,
+    showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, strataUpdate.active, strataUpdate.show, streaming,
     theme, tokenMeta, visibleSessions,
   ]);
   return (
-    <div className="flex h-screen w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
-      <AnimatePresence>
-        {(modelPopOpen || svcPopOpen) && (
-          <motion.div
-            key="popover-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.14 }}
-            className="fixed inset-0 z-10"
-            onClick={() => {
-              setModelPopOpen(false);
-              setSvcPopOpen(false);
-            }}
-          />
-        )}
-      </AnimatePresence>
-
+    <div className="flex h-dvh w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
       {/* ================= SIDEBAR ================= */}
       <ChatSidebar ctx={ctx} />
 
@@ -973,18 +934,21 @@ export default function App() {
           const files = Array.from(e.dataTransfer?.files || []);
           for (const f of files) attachAnyFile(f);
         }}
-        className={`flex-1 flex-col min-w-0 h-screen relative ${layout.chatVisible ? "flex" : "hidden"}`}
+        className={`flex-1 flex-col min-w-0 h-dvh relative ${layout.chatVisible ? "flex" : "hidden"}`}
       >
         <ChatTopBar ctx={ctx} />
         <LiveErrorBanner
           onSendErrorToAgent={(report) => {
             setInput(report);
-            toast("Canlı hata raporu mesaj kutusuna eklendi — Enter ile gönderebilirsin.");
+            toast("Hata mesaj kutusuna yazıldı, Enter ile gönderebilirsin.");
             setTimeout(() => inputRef.current?.focus(), 40);
           }}
         />
         {(() => {
-          const overviewVisible = overviewOpen && !rightDrawerOpen;
+          const overviewVisible = overviewOpen && !rightDrawerOpen && viewportW - (sbOpen ? SIDEBAR_PX : 8) - 10 >= 760;
+          const updateCorner = (place) => (
+            <StrataUpdateCorner place={place} strata={strataUpdate} modelUp={strataUp} cloud={cloudActive} onStartModel={() => quickSvc("strata", "start")} />
+          );
           return (
             <>
               <div className={`@container flex-1 min-h-0 flex relative bg-[var(--bg-canvas)] rounded-[14px] border border-[var(--border-subtle)] mb-2 mr-2 ${sbOpen ? "" : "ml-2"} overflow-hidden`}>
@@ -1011,12 +975,13 @@ export default function App() {
                   <ChatComposer
                     ctx={ctx}
                     padClassName="px-4 @2xl:pl-11 @2xl:pr-6"
+                    corner={overviewVisible ? null : updateCorner("dock")}
                   />
                 </div>
 
                 {/* Sağ Genel Bakış Paneli (asla sohbetin üstüne binmez, başka sağ panel açılınca gizlenir) */}
                 {overviewVisible && (
-                  <div className="hidden @min-[760px]:flex shrink-0 pt-3 pr-3 pb-3 items-start">
+                  <div className="overview-col">
                     <OverviewPanel
                       hidden={rightDrawerOpen}
                       theme={theme}
@@ -1025,7 +990,6 @@ export default function App() {
                       todos={todos}
                       streaming={streaming}
                       fileSummary={fileSummary}
-                      revertedPaths={revertedPaths}
                       goalSummary={activeSession?.goal_summary || ""}
                       goalConstraints={activeSession?.constraints || []}
                       latestCheckpoint={latestCheckpoint}
@@ -1035,6 +999,7 @@ export default function App() {
                       onAcceptAllChanges={onAcceptOrDismissDiff}
                       toast={toast}
                     />
+                    {updateCorner("side")}
                   </div>
                 )}
               </div>
@@ -1068,6 +1033,11 @@ export default function App() {
             onEffortChange={(next) => setEffort(next, false)}
             status={status}
             strataUpdate={strataUpdate}
+            onPollStatus={refreshStatus}
+            theme={theme}
+            onThemeChange={setTheme}
+            autoSpeak={autoSpeak}
+            onToggleAutoSpeak={toggleAutoSpeak}
           />
         )}
       </Suspense>
@@ -1099,13 +1069,11 @@ export default function App() {
       <Suspense fallback={null}>
         {browserOpen && (
           <AgentBrowserDrawer
-            open={browserOpen}
-            obstructed={Boolean(studioOpen || cmdOpen || previewArtifact || confirmDialog || compareOpen)}
+            open={!previewArtifact}
+            obstructed={Boolean(studioOpen || cmdOpen || confirmDialog || compareOpen)}
             width={layout.paneWidth}
             onResize={setRightPaneWidth}
             refreshTick={browserRefreshTick}
-            hasArtifact={Boolean(previewArtifact)}
-            onSwitchToArtifact={() => {}}
             onSendPageToChat={(page) => {
               const title = String(page?.title || page?.url || "Web Sayfası").trim();
               const url = String(page?.url || "").trim();
@@ -1133,6 +1101,11 @@ export default function App() {
             open={compareOpen}
             onClose={() => setCompareOpen(false)}
             activeModel={activeModel}
+            models={modelsData?.models}
+            onOpenCloud={() => {
+              setCompareOpen(false);
+              openStudio("cloud");
+            }}
             theme={theme}
           />
         )}
@@ -1144,7 +1117,8 @@ export default function App() {
           files={fileSummary.files}
           allSessionFiles={allSessionFileSummary.files}
           initialExpandedPath={reviewInitialPath}
-          revertedPaths={revertedPaths}
+          revertedFiles={allSessionFileSummary.reverted}
+          askConfirm={askConfirm}
           onMarkReverted={markPathsReverted}
           onAcceptAll={onAcceptOrDismissDiff}
           totalMutations={fileSummary.totalMutations}
@@ -1164,6 +1138,8 @@ export default function App() {
           <ArtifactDrawer
             artifact={previewArtifact}
             theme={theme}
+            width={layout.paneWidth}
+            onWidthWanted={setArtifactWidth}
             onClose={() => setPreviewArtifact(null)}
           />
         )}
@@ -1171,11 +1147,6 @@ export default function App() {
       </UiErrorBoundary>
 
       {/* ================= TOASTS & CONFIRM DIALOG ================= */}
-      <StrataUpdateToast
-        strata={strataUpdate}
-        visible={studioOpen ? strataUpdate.opened : strataUpdate.wanted || strataUpdate.opened}
-        rightOffset={layout.chatVisible && !studioOpen ? layout.paneWidth : 0}
-      />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <ConfirmDialog dialog={confirmDialog} onResolve={resolveConfirm} />
     </div>

@@ -28,7 +28,7 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
         if (!prev) return null;
         return list.find((s) => s.name === prev.name) || null;
       });
-      if (announce) toast(`${list.length} beceri tarandı.`);
+      if (announce) toast(`${list.length} beceri bulundu.`);
       return list;
     } catch (e) {
       toast(e.message, "err");
@@ -190,7 +190,7 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
       setMemData(d);
       const ids = new Set((d.items || d.memories || []).map((x) => x.id));
       setSelectedMems((prev) => prev.filter((id) => ids.has(id)));
-      if (announce) toast(`${(d.items || d.memories || []).length} hafıza kaydı yüklendi.`);
+      if (announce) toast(`${(d.items || d.memories || []).length} hafıza kaydı okundu.`);
     } catch (e) {
       if (seq === memReqSeqRef.current) toast(e.message, "err");
     } finally {
@@ -214,6 +214,8 @@ export function useStudioSkillsMemory({ setBusy, toast, confirmAction }) {
   };
 
   const delMemory = async (id) => {
+    const ok = await confirmAction({ title: "Hafıza kaydını sil", description: "Kayıt kalıcı olarak silinir. Saklamak istersen arşive kaldırabilirsin.", confirmText: "Sil", tone: "danger" });
+    if (!ok) return;
     try {
       await api(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
       setSelectedMems((prev) => prev.filter((x) => x !== id));

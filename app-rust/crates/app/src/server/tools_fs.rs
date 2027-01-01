@@ -1,9 +1,12 @@
 use super::*;
 
-pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
+/// Diske ya da ağa dokunmadan, yalnız yazılışına bakarak: ağ yolu, aygıt yolu, sürücü-göreli yol ya da gizli akış mı?
+/// Ağ yolunda "dosya var mı" diye sormak bile Windows'un o sunucuya oturum bilgisiyle bağlanmasına yeter; bu yüzden
+/// dışarıdan gelen yola bakmadan önce çağrılır.
+pub(crate) fn is_forbidden_path_form(path: &Path) -> bool {
     let raw = path.to_string_lossy().replace('/', "\\");
     // Aygıt yolları (`\\.\`), UNC ağ yolları (`\\server\...`) ve sürücü-göreli yollar (`C:foo`) engellenir.
-    if raw.starts_with("\\\\.\\") || (raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\")) {
+    if raw.starts_with("\\\\.\\") || raw.starts_with("\\??\\") || (raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\")) {
         return true;
     }
     let raw_no_verbatim = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
@@ -21,10 +24,15 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
     } else {
         raw_no_verbatim
     };
-    if colon_check.contains(':') {
+    colon_check.contains(':')
+}
+
+pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
+    use std::path::Component;
+    if is_forbidden_path_form(path) {
         return true;
     }
-
+    let raw = path.to_string_lossy().replace('/', "\\");
     let raw_low = raw.to_ascii_lowercase();
     if raw_low == "\\etc\\shadow"
         || raw_low.starts_with("\\etc\\shadow\\")
@@ -178,7 +186,7 @@ pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
         .unwrap_or_default();
     match ext.as_str() {
         "py" | "js" | "jsx" | "ts" | "tsx" | "rs" | "ps1" | "sh" | "cs" | "cpp" | "c" | "h" | "go" | "java" => "kodlar",
-        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "glb" | "gltf" | "fbx" | "obj" | "stl" | "mp4" | "webm" | "wav" | "mp3" | "ogg" => "medya",
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "glb" | "gltf" | "fbx" | "obj" | "stl" | "ply" | "3mf" | "avif" | "mp4" | "webm" | "mov" | "mkv" | "wav" | "mp3" | "ogg" | "m4a" | "opus" | "flac" => "medya",
         "csv" | "json" | "tsv" | "xlsx" | "xml" | "yaml" | "yml" => "veriler",
         _ => "belgeler",
     }
@@ -206,11 +214,11 @@ pub(super) fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &
 /// Dosya yolunu normalize eder ve yalnızca korumalı sistem/sır/ayrılmış aygıt yollarını engeller.
 /// PC genelinde tüm normal klasörlere (okuma, yazma, düzenleme, arama, listeleme) izin verir.
 /// Yolu `\\?\` öneki olmadan gösterir.
-fn shown(p: &Path) -> String {
+pub(super) fn shown(p: &Path) -> String {
     minus_tools::search::display_path(p, Path::new(""))
 }
 
-fn resolve_and_confine_fs_path(
+pub(super) fn resolve_and_confine_fs_path(
     state: &AppState,
     sid: Option<&str>,
     p_str: &str,

@@ -276,7 +276,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
     <nav
       ref={navRef}
       data-testid="chat-outline-dots"
-      aria-label="Sohbet Başlıkları"
+      aria-label="Sohbetteki sorular"
       onMouseLeave={() => setHoveredIdx(null)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) setHoveredIdx(null);
@@ -312,10 +312,10 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
               onFocus={() => handleDotEnter(turnIndex)}
               onClick={() => jumpTo(turn, turnIndex)}
               aria-label={`${turn.turnNumber}/${turns.length}: ${turn.prompt}`}
-              className="w-4 h-[11px] flex items-center justify-center cursor-pointer outline-none"
+              className="w-4 h-[11px] flex items-center justify-center cursor-pointer"
             >
               <span
-                className={`rounded-full transition-all duration-150 ${
+                className={`rounded-full transition-[width,height,background-color] duration-150 ${
                   isHovered
                     ? "w-[9px] h-[9px] bg-[var(--text-secondary)] shadow-[0_0_8px_rgba(255,255,255,0.16)]"
                     : isActive
@@ -365,7 +365,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
                 {hoveredTurn.assistantPreview}
               </div>
             )}
-            <div className="mt-2.5 flex items-center justify-between text-[11.5px] tabular-nums text-[var(--text-muted)]">
+            <div className="mt-2.5 flex items-center justify-between text-[12px] tabular-nums text-[var(--text-muted)]">
               <span>
                 {hoveredTurn.turnNumber}/{turns.length}
               </span>

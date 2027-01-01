@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) mod compaction;
 pub(super) mod context_prep;
+mod display_check;
 mod open_files;
 pub(super) mod prefix_pin;
 mod code_read;
@@ -507,6 +508,11 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let mut turn_tools_used: Vec<String> = Vec::new();
         let mut last_tool_name = String::new();
         let mut verification_retries: u32 = 0;
+        let mut display_checked = false;
+        // Düzelen yanıt `final_round_text` içinde bütündür; `full_text` bozuk hâlini de taşır.
+        let mut display_mended = false;
+        // İçeriği görünmediği için geri gönderilen yanıt ve `db_tool_history` içindeki yeri.
+        let mut returned_draft: Option<(usize, display_check::Draft)> = None;
         let is_adaptive_effort = reasoning_effort_bg == "auto";
         let mut effective_effort = if is_adaptive_effort {
             let todos_p = session_todos_path(&state_bg, Some(&sid_bg));
@@ -586,7 +592,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         // Araç çalışmış bir turda yalnızca son bölümün metni ayrıca kaydedilir; ondan önce yazılıp kullanıcının gördüğü
         // metinler araç geçmişiyle birlikte saklanır.
         let keep_text = async |history: &mut Vec<Value>, text: &str, review_note: Option<&str>| {
-            if history.is_empty() || text.trim().is_empty() {
+            if text.trim().is_empty() {
                 return;
             }
             let mut item = json!({ "role": "assistant", "content": text });
@@ -594,6 +600,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 item["self_review"] = self_review::marker(note);
             }
             history.push(item.clone());
+            push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
             if user_msg_persisted_in_db {
                 let (db, sid, agent, model) = (state_bg.paths.session_db.clone(), sid_bg.clone(), agent_name.clone(), active_model.clone());
                 let _ = tokio::task::spawn_blocking(move || append_turn_tool_items(&db, &sid, &agent, &model, &[item])).await;
@@ -837,7 +844,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 }
                 break;
             }
-            let round_text = outcome.round_text;
+            let mut round_text = outcome.round_text;
             let mut calls_to_run = outcome.calls_to_run;
             total_tool_calls = total_tool_calls.saturating_add(calls_to_run.len() as u32);
             if calls_to_run.is_empty() {
@@ -893,7 +900,39 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                         failed_checks.extend(report.items.iter().filter(|i| !i.ok).map(|i| format!("{}: {}", i.path, i.message)));
                     }
                 }
+                // Yanıtta gösterilmek istenen dosya görünmeyecekse model bir kez uyarılır.
                 let stopped = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+                if !display_checked && !stopped && round + 1 < max_agent_rounds && !round_text.trim().is_empty() {
+                    display_checked = true;
+                    let (root, sid, text) = (state_bg.paths.root.clone(), sid_bg.clone(), round_text.clone());
+                    let found = tokio::task::spawn_blocking(move || display_check::check(&root, &sid, &text)).await.ok().flatten();
+                    if let Some(draft) = found {
+                        let row = db_tool_history.len();
+                        keep_text(&mut db_tool_history, &round_text, None).await;
+                        if let Some(sentence) = sentence_buf.flush() {
+                            push(Bytes::from(format!("data: {}\n\n", json!({ "type": "tts_sentence", "sentence": sentence }))));
+                        }
+                        messages.push(json!({ "role": "assistant", "content": round_text }));
+                        append_user_message_merged(&mut messages, &draft.message);
+                        returned_draft = Some((row, draft));
+                        continue;
+                    }
+                }
+                // Düzeltilen yanıt denetime bütün hâliyle girer.
+                if let Some((row, draft)) = returned_draft.take_if(|_| !stopped) {
+                    display_mended = true;
+                    let asked = json!(draft.message);
+                    let settled = draft.settle(&state_bg, &sid_bg, &mut db_tool_history, row, &round_text, true).await;
+                    if let Some(ev) = settled.event {
+                        push(Bytes::from(format!("data: {ev}\n\n")));
+                    }
+                    if let Some(head) = settled.head {
+                        if let Some(at) = messages.iter().rposition(|m| m["role"] == "user" && m["content"] == asked) {
+                            messages.truncate(at.saturating_sub(1));
+                        }
+                        round_text = [head.as_str(), round_text.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    }
+                }
                 let may_go_on = review_on && !stopped && round + 1 < max_agent_rounds;
                 // Denetimden sonra "denedim" diyen ama son değişiklikten beri hiçbir şey çalıştırmamış yanıt bir kez geri döner.
                 if let Some(r) = review.as_mut().filter(|r| may_go_on && !r.claim_returned && turn_log.claim_is_empty(&round_text)) {
@@ -902,7 +941,6 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     keep_text(&mut db_tool_history, &round_text, Some(note)).await;
                     messages.push(json!({ "role": "assistant", "content": round_text }));
                     append_user_message_merged(&mut messages, note);
-                    push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
                     continue;
                 }
                 // Gerçek iş teslimden önce bir kez denetlenir; gerek olup olmadığına turda olanların kaydı karar verir.
@@ -950,7 +988,6 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                             push(Bytes::from(format!("data: {}\n\n", json!({ "type": "tts_sentence", "sentence": sentence }))));
                         }
                         push(Bytes::from(format!("data: {}\n\n", json!({ "type": "self_review", "phase": "started", "level": level.name() }))));
-                        push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
                         continue;
                     }
                 }
@@ -1233,6 +1270,24 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let mut actual_cached = turn_telem.cached_tokens;
 
         let was_cancelled = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+        let mut assistant_to_save = if db_tool_history.is_empty() && !display_mended { full_text.clone() } else { std::mem::take(&mut final_round_text) };
+        // Sohbete yazılan son satır: arada araç çalışmadıysa geri gönderilen yanıt da onun başındadır.
+        let mut saved_text = assistant_to_save.clone();
+        if let Some((row, draft)) = returned_draft {
+            let finished = !was_cancelled && !had_stream_error && !sent_stopped;
+            let message = draft.message.clone();
+            let settled = draft.settle(&state_bg, &sid_bg, &mut db_tool_history, row, &assistant_to_save, finished).await;
+            if let Some(ev) = settled.event {
+                push(Bytes::from(format!("data: {ev}\n\n")));
+            }
+            if let Some(head) = settled.head {
+                if assistant_to_save.trim().is_empty() {
+                    // Karşılıksız kalan uyarı geçmişte kalmaz; geçerli olan ilk yanıttır.
+                    messages.pop_if(|m| m["role"] == "user" && m["content"] == json!(message));
+                }
+                saved_text = [head.as_str(), assistant_to_save.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+            }
+        }
         let concurrent_active = state_bg
             .active_streams
             .lock()
@@ -1361,13 +1416,6 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             })
             .await;
         }
-        let mut assistant_to_save = if db_tool_history.is_empty() {
-            full_text.clone()
-        } else {
-            final_round_text.clone()
-        };
-        // Sohbete yazılan son satır yanıtın bütünüdür: denetlenen yanıt ve denetimin ekledikleri.
-        let mut saved_text = assistant_to_save.clone();
         // (modele yeniden verilmeyecek baş kısım, denetimin izi kalsın mı)
         let mut settle: Option<(usize, bool)> = None;
         if let Some(r) = review {

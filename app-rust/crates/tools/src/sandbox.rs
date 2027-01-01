@@ -406,6 +406,24 @@ impl FileHistory {
         self.undo(path, turn_start)
     }
 
+    /// Dosyayı verilen kayıttaki hâline döndürür; kayıt düşmüşse son turun öncesine.
+    pub fn undo_to(&self, path: &Path, version: u64) -> Result<bool, String> {
+        self.undo(path, |entries| entries.iter().position(|e| e.version_id == version).or_else(|| turn_start(entries)))
+    }
+
+    /// Son kaydın numarası.
+    pub fn last_version(&self, path: &Path) -> Option<u64> {
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&resolve_normalized_path(path)).or_else(|| map.get(path))?.last().map(|e| e.version_id)
+    }
+
+    /// Dosyanın verilen kayıttaki içeriği.
+    pub fn content_at(&self, path: &Path, version: u64) -> Option<Vec<u8>> {
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = map.get(&resolve_normalized_path(path)).or_else(|| map.get(path))?;
+        zstd::stream::decode_all(&entries.iter().find(|e| e.version_id == version)?.compressed[..]).ok()
+    }
+
     fn undo(&self, path: &Path, pick: impl Fn(&[SnapshotEntry]) -> Option<usize>) -> Result<bool, String> {
         use std::io::Write;
         use std::sync::atomic::AtomicU64;

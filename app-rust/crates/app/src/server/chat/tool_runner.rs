@@ -576,7 +576,10 @@ pub(super) async fn run_round_tools(
                             }
                             let sid_exec = session_id.to_string();
                             tokio::task::spawn_blocking(move || {
-                                execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec)
+                                let watch = file_changes::Watch::start(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);
+                                let mut res = execute_agent_tool_with_ctx(&st_exec, Some(&sid_exec), &nm_exec, &args_exec);
+                                res.file_changes = watch.finish();
+                                res
                             })
                             .await
                             .unwrap_or_else(|e| ToolExecResult::error_only(format!("Araç çalıştırma hatası: {e}"), 0))
@@ -692,7 +695,8 @@ pub(super) async fn run_round_tools(
                         "is_error": exec_res.is_error,
                         "duration_ms": exec_res.duration_ms,
                         "cached": exec_res.cached,
-                        "offloaded_path": offloaded_str
+                        "offloaded_path": offloaded_str,
+                        "file_changes": exec_res.file_changes
                     });
 
                     let ev_res = json!({
@@ -706,7 +710,8 @@ pub(super) async fn run_round_tools(
                         "is_error": exec_res.is_error,
                         "duration_ms": exec_res.duration_ms,
                         "cached": exec_res.cached,
-                        "offloaded_path": offloaded_str
+                        "offloaded_path": offloaded_str,
+                        "file_changes": exec_res.file_changes
                     });
                     push(Bytes::from(format!("data: {ev_res}\n\n")));
                     if matches!(canon_nm, "browser_control" | "open_browser") {
@@ -847,6 +852,9 @@ pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: &[PathBuf]
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+            continue;
+        }
+        if crate::server::tools_fs::is_forbidden_path_form(&pb) {
             continue;
         }
         let Ok(sym_meta) = std::fs::symlink_metadata(&pb) else { continue; };

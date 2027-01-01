@@ -25,6 +25,7 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/models", get(api_models))
                 .route("/api/models/ini", post(api_models_ini))
                 .route("/api/models/configure", post(api_models_configure))
+                .route("/api/models/compaction", post(api_models_compaction))
                 .route("/api/models/server", post(api_models_server))
                 .route("/api/strata/server", post(api_strata_server))
                 .route("/api/strata/scan", post(api_strata_scan))
@@ -64,7 +65,9 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/file", get(api_file_read).post(api_file_write))
                 .route("/api/local-image", get(api_local_image))
                 .route("/api/local-media", get(api_local_media))
+                .route("/api/preview", get(api_preview_page).post(api_preview_create))
                 .route("/api/reveal-file", post(api_reveal_file))
+                .route("/api/open-file", post(api_open_file))
                 // 100 MB'lık dosya base64 ile 134 MB olur; genel gövde sınırı bu uca yetmez.
                 .route("/api/upload-drop", post(api_upload_drop).layer(axum::extract::DefaultBodyLimit::max(141 * 1024 * 1024)))
                 .route("/api/undo/revert-files", post(api_undo_revert_files))
