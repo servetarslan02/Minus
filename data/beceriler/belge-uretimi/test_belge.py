@@ -316,6 +316,17 @@ class TestDonusturme(Taban):
             self.assertEqual({n: z.read(n) for n in oncekiler}, oncekiler)
 
     @unittest.skipUnless(OFIS_VAR, "Office ya da LibreOffice yok")
+    def test_acik_dosyada_hesapla_iz_birakmaz(self):
+        yol = self.tablo({"A1": 2, "A2": "=A1*3"})
+        once = yol.read_bytes()
+        with mock.patch.object(belge.os, "replace", side_effect=PermissionError):
+            kod, cikti = self.calistir("hesapla", yol)
+        self.assertEqual(kod, 2)
+        self.assertIn("açıksa", cikti)
+        self.assertEqual([x.name for x in self.k.iterdir()], [yol.name])
+        self.assertEqual(yol.read_bytes(), once)
+
+    @unittest.skipUnless(OFIS_VAR, "Office ya da LibreOffice yok")
     def test_pdf_ve_resim(self):
         yol = self.sozlesme()
         self.assertEqual(self.calistir("pdf", yol)[0], 0)

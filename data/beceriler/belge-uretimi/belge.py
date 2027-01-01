@@ -760,7 +760,11 @@ def cmd_hesapla(a):
                 for bilgi in z.infolist():
                     cikti.writestr(bilgi, yeni.get(bilgi.filename) or z.read(bilgi))
     if yazilan:
-        os.replace(gecici_yol, p)
+        try:
+            os.replace(gecici_yol, p)
+        except PermissionError:
+            gecici_yol.unlink()
+            raise Hata(f"{p.name} yazılamadı; Excel'de açıksa kullanıcıdan kapatmasını iste. Dosya değişmedi.") from None
     print(f"{p.name}: {yazilan} formül {motor} ile hesaplandı, değerler dosyaya yazıldı.")
     if yapilamayan:
         print(f"Hesaplanamadı, Excel açınca hesaplar: {ornekler(yapilamayan)}")
