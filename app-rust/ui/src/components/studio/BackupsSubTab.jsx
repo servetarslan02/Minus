@@ -4,7 +4,8 @@ import { api, apiOk } from "../../api.js";
 import { confirmAction } from "../../utils/confirmDialog.js";
 import { backupDate, backupSize, backupState, defaultParts, partChanges, restoreQuestion, restoreResult } from "../../utils/backups.js";
 import { Badge, Button } from "../ui.jsx";
-import { Checkbox, EmptyState } from "./StudioPrimitives.jsx";
+import { Empty } from "../settings/kit.jsx";
+import { Checkbox } from "./StudioPrimitives.jsx";
 
 const EFFECTS = [
   { key: "lost", text: "silinecek", color: "var(--danger-text)" },
@@ -141,7 +142,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
         </div>
         <div className="max-h-80 overflow-y-auto p-2.5 space-y-1">
           {backups?.length === 0 && (
-            <EmptyState icon={FolderArchive} title="Henüz yedek yok" desc="Minus her gün kendiliğinden bir tam yedek alır. İstersen şimdi de alabilirsin." />
+            <Empty title="Henüz yedek yok" desc="Minus her gün kendiliğinden bir tam yedek alır. İstersen şimdi de alabilirsin." />
           )}
           {(backups || []).map((backup) => {
             const state = backupState(backup);
@@ -198,7 +199,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
             </div>
           )}
           {!selected && !notice && (
-            <EmptyState icon={ArchiveRestore} title="Listeden bir yedek seç" desc="Geri yüklemeden önce neyin silineceğini, değişeceğini ve geri geleceğini burada görürsün." />
+            <Empty title="Listeden bir yedek seç" desc="Geri yüklemeden önce neyin silineceğini, değişeceğini ve geri geleceğini burada görürsün." />
           )}
           {busy === "preview" && <div className="text-xs text-[var(--text-muted)]">Yedek açılıyor ve denetleniyor…</div>}
           {parts && (

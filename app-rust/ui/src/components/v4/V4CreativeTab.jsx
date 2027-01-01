@@ -256,7 +256,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
       />
     );
   }
-  const itemRow = (item, title, text, note, remove) => (
+  const itemRow = (item, title, text, note, remove, extra) => (
     <div key={item.id || title} className="set-item cv-row !items-start py-2.5">
       <div className="min-w-0 flex-1">
         <div className="set-item-line"><span className="truncate font-medium">{title}</span>{note && <span className="set-item-meta">{note}</span>}</div>
@@ -264,7 +264,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
         {item.first_message && <div className="set-item-desc">İlk mesajı: {item.first_message}</div>}
       </div>
       <span className="set-item-tail">
-        {remove === deleteCharacter && item.id && <StartCharacterChat character={item} toast={toast} />}
+        {extra}
         <CopyButton text={text} label={`${title}: metni kopyala`} />
         {item.id != null && <PanelButton icon={Trash2} label={`${title}: sil`} danger iconClassName="!w-3.5 !h-3.5" onClick={() => remove(item.id)} />}
       </span>
@@ -290,7 +290,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
             <Button type="submit" variant="primary" className="!h-[34px]" disabled={busy.char || !charForm.name.trim()}>Karakteri kaydet</Button>
           </div>
         </form>
-        <Many items={characters} noun="karakter" text={(c) => `${c.name} ${c.tags || ""}`} render={(c) => itemRow(c, c.name, c.system_prompt, c.tags, deleteCharacter)} empty={adding !== "char" && "Henüz karakter yok"} />
+        <Many items={characters} noun="karakter" text={(c) => `${c.name} ${c.tags || ""}`} render={(c) => itemRow(c, c.name, c.system_prompt, c.tags, deleteCharacter, c.id && <StartCharacterChat character={c} toast={toast} />)} empty={adding !== "char" && "Henüz karakter yok"} />
       </Module>
       <Module id="templates" sub={templates.length ? `${templates.length} şablon` : "Sık kullandığın komutlar"} actions={<Button aria-expanded={adding === "tpl"} onClick={() => setAdding((a) => (a === "tpl" ? "" : "tpl"))}>{adding === "tpl" ? "Vazgeç" : "Şablon ekle"}</Button>}>
         <form hidden={adding !== "tpl"} className="set-form" data-setting="templates" onSubmit={(e) => { e.preventDefault(); saveTemplate(); }}>
