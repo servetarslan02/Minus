@@ -946,16 +946,32 @@ fn normalize_eol_for_file(text: &str, use_crlf: bool) -> String {
     }
 }
 
+/// Süren sohbet turunun adı; tur yoksa boş.
+fn turn_id(state: &AppState, sid: Option<&str>) -> String {
+    sid.and_then(|sid| {
+        let job = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned()?;
+        let start = job.inner.lock().unwrap_or_else(|e| e.into_inner()).start_ts;
+        Some(format!("{sid}:{start}"))
+    })
+    .unwrap_or_default()
+}
+
+/// Kabuk komutunu çalıştırır; değiştirdiği ve sildiği metin dosyaları geri alınabilir olur.
+pub(super) fn with_shell_history(state: &AppState, sid: Option<&str>, cwd: &Path, run: impl FnOnce() -> ToolExecResult) -> ToolExecResult {
+    static WATCH: std::sync::LazyLock<minus_tools::shell_watch::ShellWatch> = std::sync::LazyLock::new(Default::default);
+    let Ok(root) = fs::canonicalize(cwd) else { return run() };
+    let watched = WATCH.before(&root, protected_path_filter());
+    let result = run();
+    if watched {
+        WATCH.after(&root, &turn_id(state, sid), crate::v4::system::global_file_history());
+    }
+    result
+}
+
 /// Dosyayı geçmişe kaydederek yazar. Aynı sohbet turundaki düzenlemeler birlikte geri alınabilir.
 fn write_with_history(state: &AppState, sid: Option<&str>, path: &Path, content: &[u8]) -> std::io::Result<()> {
     let history = crate::v4::system::global_file_history();
-    let turn = sid
-        .and_then(|sid| {
-            let job = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned()?;
-            let start = job.inner.lock().unwrap_or_else(|e| e.into_inner()).start_ts;
-            Some(format!("{sid}:{start}"))
-        })
-        .unwrap_or_default();
+    let turn = turn_id(state, sid);
     let taken = history.snapshot_before_turn_edit(path, &turn).unwrap_or_else(|e| {
         eprintln!("[tools_fs] dosya geçmişi kaydedilemedi ({}): {e}", shown(path));
         false
@@ -1080,6 +1096,26 @@ fn strip_numbers_near(new_text: &str, old_text: &str) -> String {
     let range = first..first + old_text.lines().count() + new_text.lines().count();
     let clean = |line: &str| number(line).filter(|(no, _)| range.contains(no)).map_or_else(|| line.to_string(), |(_, rest)| rest);
     new_text.split('\n').map(clean).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod shell_history_tests {
+    use super::*;
+
+    #[test]
+    fn what_a_command_changed_can_be_undone() {
+        let (state, root) = super::super::tests::make_test_state("kabuk_gecmis");
+        let file = root.join("ayar.txt");
+        fs::write(&file, "ilk hâl").unwrap();
+        let out = with_shell_history(&state, None, &root, || {
+            fs::write(&file, "komut yazdı").unwrap();
+            ToolExecResult::success("tamam".into(), 1)
+        });
+        assert_eq!(out.combined, "tamam");
+        assert!(crate::v4::system::global_file_history().undo_last_turn(&file).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ilk hâl");
+        let _ = fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]

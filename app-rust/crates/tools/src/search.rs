@@ -407,6 +407,37 @@ fn search_pass(req: &SearchRequest<'_>, respect_ignore: bool) -> SearchOutcome {
     out
 }
 
+/// Klasördeki metin dosyaları: yol, boyut, değişme zamanı. Sayı ya da süre aşılırsa `None`.
+pub fn text_files(root: &Path, max_files: usize, deadline: Instant, blocked: PathFilter) -> Option<Vec<(PathBuf, u64, SystemTime)>> {
+    let found: Mutex<Vec<(PathBuf, u64, SystemTime)>> = Mutex::new(Vec::new());
+    let stopped = AtomicBool::new(false);
+    walker(root, true, blocked).build_parallel().run(|| {
+        let (found, stopped) = (&found, &stopped);
+        Box::new(move |entry| {
+            if Instant::now() >= deadline {
+                stopped.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return WalkState::Continue };
+            let ext = entry.path().extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            // Kilit dosyası aranmaz ama komutla bozulabilir.
+            if !entry.file_type().is_some_and(|t| t.is_file()) || ext != "lock" && SKIP_EXTS.contains(&ext.as_str()) {
+                return WalkState::Continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mut list = found.lock().unwrap_or_else(|e| e.into_inner());
+                if list.len() >= max_files {
+                    stopped.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+                list.push((entry.path().to_path_buf(), meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+            }
+            WalkState::Continue
+        })
+    });
+    (!stopped.load(Ordering::Relaxed)).then(|| found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Ada/glob'a göre dosya ve klasör bulur; en son değişen önce gelir.
 pub fn find_files(root: &Path, workspace: &Path, pattern: &str, max_results: usize, blocked: PathFilter) -> Result<String, String> {
     let is_glob = pattern.contains(['*', '?', '[', '{']);

@@ -288,6 +288,7 @@ pub fn open_write_checked(policy: &SandboxPolicy, target: &Path) -> Result<fs::F
 struct SnapshotEntry {
     version_id: u64,
     ts_ms: i64,
+    /// Boşsa dosya düzenlemeden önce yoktu; geri almak onu kaldırır.
     compressed: Vec<u8>,
     /// Düzenlemeyi yapan sohbet turu; boşsa düzenleme tek başınadır.
     turn: String,
@@ -295,11 +296,9 @@ struct SnapshotEntry {
     written: Option<u64>,
 }
 
+/// FNV-1a: kayıt diskte kaldığı için özet, Rust sürümüyle değişmeyen bir yöntemle alınır.
 fn content_fingerprint(content: &[u8]) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    hasher.finish()
+    content.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Son düzenlemeyi yapan turun ilk kaydı: dosyanın o turdan önceki hâli.
@@ -312,21 +311,25 @@ fn turn_start(entries: &[SnapshotEntry]) -> Option<usize> {
 type SnapshotHistoryMap = HashMap<PathBuf, Vec<SnapshotEntry>>;
 
 /// Her araç düzenlemesinden önce zstd-sıkıştırılmış anlık görüntü alır ve tek tıkla geri alma (`undo`) sağlar.
-/// Bellek sınırları: dosya başına en fazla 2 MiB ham boyut, 10 sürüm, toplamda 64 dosya ve 64 MiB sıkıştırılmış bütçe.
+/// Sınırlar: dosya başına en fazla 2 MiB ham boyut, 10 sürüm, toplamda 256 dosya ve 64 MiB sıkıştırılmış bütçe.
+/// `open` ile açılırsa kayıtlar diskte de durur ve uygulama yeniden açılınca geri alınabilir.
 #[derive(Default)]
 pub struct FileHistory {
     snapshots: Mutex<SnapshotHistoryMap>,
+    disk: Option<Mutex<HistoryDisk>>,
 }
 
 pub const FILE_HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const FILE_HISTORY_MAX_VERSIONS: usize = 10;
-const FILE_HISTORY_MAX_FILES: usize = 64;
+const FILE_HISTORY_MAX_FILES: usize = 256;
+const FILE_HISTORY_MAX_AGE_MS: i64 = 30 * 86_400_000;
 const FILE_HISTORY_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 fn next_history_version_id() -> u64 {
     use std::sync::atomic::AtomicU64;
-    static NEXT_VERSION_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_VERSION_ID.fetch_add(1, Ordering::Relaxed)
+    // Açılış zamanından başlar: kayıtlı sohbetteki eski numara, yeniden açılan Minus'ta başka bir kaydı göstermez.
+    static NEXT_VERSION_ID: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    NEXT_VERSION_ID.get_or_init(|| AtomicU64::new(now_ms().max(0) as u64 * 1000)).fetch_add(1, Ordering::Relaxed)
 }
 
 fn total_snapshot_bytes(map: &SnapshotHistoryMap) -> usize {
@@ -355,7 +358,101 @@ fn evict_oldest_snapshot(map: &mut SnapshotHistoryMap) -> bool {
     false
 }
 
+/// Kayıtların diskteki eşi. Bellekteki liste asıldır; her değişiklikten sonra yalnız fark yazılır.
+struct HistoryDisk {
+    db: rusqlite::Connection,
+    /// Diskteki kayıtlar: sürüm numarası ve yazılan içeriğin özeti.
+    stored: HashMap<u64, Option<u64>>,
+}
+
+impl HistoryDisk {
+    fn open(path: &Path) -> rusqlite::Result<(Self, SnapshotHistoryMap)> {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let db = rusqlite::Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=OFF;
+             CREATE TABLE IF NOT EXISTS file_versions (
+                version INTEGER PRIMARY KEY, path TEXT NOT NULL, ts_ms INTEGER NOT NULL,
+                turn TEXT NOT NULL, written INTEGER, content BLOB NOT NULL
+             );",
+        )?;
+        db.execute("DELETE FROM file_versions WHERE ts_ms < ?1", [now_ms() - FILE_HISTORY_MAX_AGE_MS])?;
+        let (mut map, mut stored) = (SnapshotHistoryMap::new(), HashMap::new());
+        {
+            let mut rows = db.prepare("SELECT version, path, ts_ms, turn, written, content FROM file_versions ORDER BY version")?;
+            let mut rows = rows.query([])?;
+            while let Some(row) = rows.next()? {
+                let entry = SnapshotEntry {
+                    version_id: row.get::<_, i64>(0)? as u64,
+                    ts_ms: row.get(2)?,
+                    compressed: row.get(5)?,
+                    turn: row.get(3)?,
+                    written: row.get::<_, Option<i64>>(4)?.map(|w| w as u64),
+                };
+                stored.insert(entry.version_id, entry.written);
+                map.entry(PathBuf::from(row.get::<_, String>(1)?)).or_default().push(entry);
+            }
+        }
+        Ok((Self { db, stored }, map))
+    }
+
+    fn save(&mut self, map: &SnapshotHistoryMap) -> rusqlite::Result<()> {
+        let now: HashMap<u64, Option<u64>> = map.values().flatten().map(|e| (e.version_id, e.written)).collect();
+        let tx = self.db.transaction()?;
+        for version in self.stored.keys().filter(|v| !now.contains_key(v)) {
+            tx.execute("DELETE FROM file_versions WHERE version = ?1", [*version as i64])?;
+        }
+        for (path, entries) in map {
+            for e in entries {
+                let written = e.written.map(|w| w as i64);
+                match self.stored.get(&e.version_id) {
+                    Some(old) if *old == e.written => {}
+                    Some(_) => {
+                        tx.execute("UPDATE file_versions SET written = ?2 WHERE version = ?1", rusqlite::params![e.version_id as i64, written])?;
+                    }
+                    None => {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO file_versions (version, path, ts_ms, turn, written, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            rusqlite::params![e.version_id as i64, path.to_string_lossy(), e.ts_ms, e.turn, written, e.compressed],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        self.stored = now;
+        Ok(())
+    }
+}
+
 impl FileHistory {
+    /// Kayıtları `path` veritabanında saklar. Dosya bozuksa kenara alınır ve boş geçmişle sürer.
+    pub fn open(path: &Path) -> Self {
+        let opened = HistoryDisk::open(path).or_else(|e| {
+            eprintln!("[minus] dosya geçmişi okunamadı, yenisi açılıyor ({}): {e}", path.display());
+            let _ = fs::rename(path, path.with_extension("bozuk"));
+            HistoryDisk::open(path)
+        });
+        match opened {
+            Ok((disk, map)) => Self { snapshots: Mutex::new(map), disk: Some(Mutex::new(disk)) },
+            Err(e) => {
+                eprintln!("[minus] dosya geçmişi yalnız bellekte tutulacak: {e}");
+                Self::default()
+            }
+        }
+    }
+
+    fn save(&self, map: &SnapshotHistoryMap) {
+        if let Some(disk) = &self.disk
+            && let Err(e) = disk.lock().unwrap_or_else(|e| e.into_inner()).save(map)
+        {
+            eprintln!("[minus] dosya geçmişi diske yazılamadı: {e}");
+        }
+    }
+
     pub fn snapshot_before_edit(&self, path: &Path) -> Result<bool, String> {
         self.snapshot_before_turn_edit(path, "")
     }
@@ -374,6 +471,7 @@ impl FileHistory {
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&resolve_normalized_path(path));
         map.remove(path);
+        self.save(&map);
     }
 
     /// Son kaydın ait olduğu düzenlemenin diske yazdığı içeriği işaretler.
@@ -382,6 +480,7 @@ impl FileHistory {
         if let Some(entry) = map.get_mut(&resolve_normalized_path(path)).and_then(|v| v.last_mut()) {
             entry.written = Some(content_fingerprint(content));
         }
+        self.save(&map);
     }
 
     /// Yazılamayan düzenlemenin kaydını geri çeker.
@@ -389,7 +488,11 @@ impl FileHistory {
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entries) = map.get_mut(&resolve_normalized_path(path)) {
             entries.pop();
+            if entries.is_empty() {
+                map.remove(&resolve_normalized_path(path));
+            }
         }
+        self.save(&map);
     }
 
     fn take_snapshot(&self, path: &Path, turn: &str) -> Result<bool, String> {
@@ -418,7 +521,7 @@ impl FileHistory {
                         }
                         f
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.push(path, turn, Vec::new(), None)),
                     Err(e) => return Err(e.to_string()),
                 }
             }
@@ -426,7 +529,7 @@ impl FileHistory {
             {
                 let sym_meta = match fs::symlink_metadata(path) {
                     Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.push(path, turn, Vec::new(), None)),
                     Err(e) => return Err(e.to_string()),
                 };
                 if sym_meta.file_type().is_symlink() {
@@ -451,6 +554,18 @@ impl FileHistory {
         if compressed.len() > FILE_HISTORY_MAX_TOTAL_BYTES {
             return Ok(false);
         }
+        Ok(self.push(path, turn, compressed, None))
+    }
+
+    /// Araç dışında (ör. bir komutla) değişmiş dosyanın önceki içeriğini kaydeder. `now`, dosyanın şimdiki içeriğidir.
+    pub fn record_outside_edit(&self, path: &Path, turn: &str, before: &[u8], now: Option<&[u8]>) {
+        // Bu turda zaten kaydı olan dosyada turun ilk hâli aranan hâldir; araya giren sürüm yine de saklanır.
+        if before.len() as u64 <= FILE_HISTORY_MAX_BYTES && let Ok(compressed) = zstd::bulk::compress(before, 3) {
+            self.push(path, turn, compressed, now.map(content_fingerprint));
+        }
+    }
+
+    fn push(&self, path: &Path, turn: &str, compressed: Vec<u8>, written: Option<u64>) -> bool {
         let key = resolve_normalized_path(path);
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&key)
@@ -480,9 +595,10 @@ impl FileHistory {
             ts_ms: now_ms(),
             compressed,
             turn: turn.to_string(),
-            written: None,
+            written,
         });
-        Ok(true)
+        self.save(&map);
+        true
     }
 
     pub fn undo_last_edit(&self, path: &Path) -> Result<bool, String> {
@@ -525,7 +641,29 @@ impl FileHistory {
         {
             return Err("Dosya bu düzenlemeden sonra başka bir yerden değiştirilmiş; yeni değişiklikler silinmesin diye geri alınmadı.".into());
         }
+        if compressed.is_empty() {
+            // Dosyayı bu düzenleme oluşturmuştu. Sonradan değişmediği yukarıda görülmeden silinmez.
+            if path.exists() {
+                if written.is_none() {
+                    return Err("Dosyanın sonradan değişip değişmediği bilinmiyor; silinmedi.".into());
+                }
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+            let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = map.get_mut(&key) {
+                entries.retain(|e| e.version_id < expected_vid);
+                if entries.is_empty() {
+                    map.remove(&key);
+                }
+            }
+            self.save(&map);
+            return Ok(true);
+        }
         let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| e.to_string())?;
+        // Komut klasörüyle birlikte sildiyse klasör de geri gelir.
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let seq = UNDO_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
             ".{}.undo.{}.{}.{}",
@@ -582,6 +720,7 @@ impl FileHistory {
                 map.remove(&key);
             }
         }
+        self.save(&map);
         Ok(true)
     }
 
@@ -589,7 +728,8 @@ impl FileHistory {
     pub fn before_last_turn(&self, path: &Path) -> Option<Vec<u8>> {
         let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         let entries = map.get(&resolve_normalized_path(path)).or_else(|| map.get(path))?;
-        zstd::stream::decode_all(&entries[turn_start(entries)?].compressed[..]).ok()
+        let first = &entries[turn_start(entries)?].compressed;
+        if first.is_empty() { None } else { zstd::stream::decode_all(&first[..]).ok() }
     }
 
     pub fn snapshot_count(&self, path: &Path) -> usize {
@@ -1058,6 +1198,49 @@ mod tests {
         fs::write(&huge, vec![0u8; FILE_HISTORY_MAX_BYTES as usize + 64]).unwrap();
         assert!(!hist.snapshot_before_edit(&huge).unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("minus_gecmis_kalici_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (db, file, made) = (dir.join("veri").join("gecmis.db"), dir.join("ığüş.txt"), dir.join("yeni.txt"));
+        fs::write(&file, "ilk").unwrap();
+        let edit = |h: &FileHistory, path: &Path, text: &str, turn: &str| {
+            assert!(h.snapshot_before_turn_edit(path, turn).unwrap());
+            fs::write(path, text).unwrap();
+            h.record_written(path, text.as_bytes());
+        };
+        {
+            let history = FileHistory::open(&db);
+            edit(&history, &file, "iki", "t1");
+            edit(&history, &file, "üç", "t2");
+            edit(&history, &made, "oluştu", "t2");
+        }
+        {
+            let history = FileHistory::open(&db);
+            assert_eq!(history.snapshot_count(&file), 2);
+            assert!(history.undo_last_turn(&file).unwrap());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "iki");
+            assert!(history.undo_last_turn(&made).unwrap() && !made.exists(), "düzenlemenin oluşturduğu dosya kalkar");
+            edit(&history, &made, "yeniden", "t3");
+            fs::write(&made, "kullanıcı ekledi").unwrap();
+            assert!(history.undo_last_turn(&made).is_err() && made.exists(), "sonradan değişen dosya silinmez");
+        }
+        {
+            let history = FileHistory::open(&db);
+            assert_eq!(history.snapshot_count(&file), 1);
+            assert!(history.undo_last_turn(&file).unwrap());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "ilk");
+        }
+        fs::write(&db, "bozuk dosya").unwrap();
+        let _ = fs::remove_file(db.with_extension("db-wal"));
+        let history = FileHistory::open(&db);
+        edit(&history, &file, "dört", "t4");
+        assert!(history.undo_last_turn(&file).unwrap(), "bozuk kayıt geçmişi durdurmaz");
+        drop(history);
         let _ = fs::remove_dir_all(&dir);
     }
 
