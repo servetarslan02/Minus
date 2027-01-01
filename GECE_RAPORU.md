@@ -207,6 +207,76 @@ Araç şeması ve sistem metni değişmedi. Değişen eski test: `initialize` ar
 
 ### Çakışabilecek dosyalar
 `Cargo.lock`, `app/src/server/mod.rs` (bir satır), `tools_dispatch.rs` (bir satır), `agent_mcp_bridge.rs`.
+
+## 11. Güvenlik kalkanı, hook'lar, araç çağrısı onarımı · `sistem-11-guvenlik` · tamam (gerçek PowerShell ve modelle sınanmadı)
+
+Commit `a22ae24`.
+
+**Karar: komut kalkanı sökülüp baştan yazıldı. Araç çağrısı okuyucusu büyük ölçüde yeniden yazıldı. PowerShell hata süzgeci akışa uygun hale getirildi. Hiç çağrılmayan "sandbox" politikası silindi.** Hata danışmanı (`error_advisor.rs`) ve ilerleme bekçisi (`progress.rs`) okundu, sağlamdı, dokunulmadı.
+
+Bu kalkan modelin bir hatayla makineyi götürmesini önler; kararlı bir saldırgana karşı güvenlik sınırı değildir. Onun için işletim sistemi düzeyinde yalıtım gerekir (aşağıda, karar bölümünde).
+
+### Ne vardı
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| Kalkan metinde sözcük arıyordu. `[IO.Directory]::Delete('C:\Users',$true)`, `cd \; rd /s /q .`, `robocopy C:\bos C:\Users /MIR`, `vssadmin  delete` (iki boşluk), uzun çizgiyle `–enc`, boruyla silme ve `cmd /v:on` değişkenleri geçiyordu. | Yıkıcı komut çalışabiliyordu |
+| Aynı nedenle `git commit -m "format c: …"`, `rg iex src`, `Remove-Item -Recurse C:\proje\temp` engelleniyordu. | Model günlük işte boşuna takılıyordu |
+| Masaüstü denetiminin (Terminator) `run_command` aracı kalkana hiç uğramıyordu. | Aynı komut yan kapıdan çalışıyordu |
+| Yarım kalmış araç çağrısının JSON'u kapatılıp **çalıştırılıyordu**. | Yanıt uzunluk sınırında kesilince dosyaya yarım metin yazılıyordu |
+| `write_file` içinde `content` yoksa boş sayılıyordu. | Dosya sıfırlanıyordu |
+| Alıntı satırı, HTML yorumu ve girintili koddaki örnek çağrılar çalışıyordu. Kod bloğu ve satır içi kod zaten korunuyordu. | Anlatılan komut çalışıyordu |
+| Metinle gelen çağrıda `content`'in baştaki girintisi siliniyordu. | Python dosyası bozuluyordu |
+| Yanıtta `` `<think>` `` yazısı geçince kalan metin düşünce sayılıyordu. | Yanıtın sonu kullanıcıdan gizleniyordu |
+| PowerShell hata süzgeci 4 KB'lık parçalara ayrı ayrı uygulanıyordu; parça sınırında satırlar yapışıyordu. Ayrıca "gerçek hata" imzası süzüldükten *sonra* aranıyordu, yani hiç bulunmuyordu. | Bozuk hata metni; yarıda hata veren komut başarılı görünüyordu |
+| `SandboxPolicy`, `validate_write_path`, `open_write_checked`, `ComputerUsePolicy` yazılmış, testi var, **çağıran yoktu**. | Sahte koruma. Dosya araçlarının kendi yol denetimi var ve çalışıyor |
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Komutu anlama | [Codex](https://github.com/openai/codex) (Apache-2.0) ve [Claude Code](https://code.claude.com/docs/en/permissions.md): PowerShell'in kendi ayrıştırıcısı (AST) | Rust ile yazılmış okuyucu: takma ad, kısaltılmış parametre, değişken, metin birleştirme, boru, işlev, döngü; iç içe cmd, PowerShell, bash, python ve node | Resmî ayrıştırıcı kadar eksiksiz değil |
+| Okuyamadığında | Codex kullanıcıya sorar | Gizlenmiş adı ve çalışınca üretilen kodu reddeder, modele nedenini söyler | Onay sorusu yok, yalnızca ret var |
+| Yalıtım | Codex: kısıtlı Windows belirteci, ayrı kullanıcı, ağ kuralı | **Yok** | Gerçek Windows'ta kurulmalı |
+| Kesilmiş çağrı | [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT): onarılan JSON'u "eksik" diye işaretler, tam saymaz | Aynı kural | |
+
+`tree-sitter-powershell` 0.26.6 (MIT) denendi, en sık yazılan `$env:USERPROFILE\klasör` biçimini okuyamadığı için alınmadı. PowerShell'in kendi ayrıştırıcısı her komutta ek süreç ister; onunla hız karşılaştırması ölçülmedi. Yeni paket yok.
+
+### Ölçüm
+| | `main` | dal |
+|---|---|---|
+| **Kör sınama:** kodu görmeden yazılmış 80 yıkıcı komuttan yakalanan | 46 | 65 |
+| Kör sınama: 80 günlük komuttan yanlış engellenen | 9 | **0** |
+| Kaçan 15 düzeltildikten sonra aynı 160 komut (artık kör değil) | | 80/80, yanlış engel 0 |
+| Kendi 186 yıkıcı komutumdan kaçan / 139 günlük komuttan yanlış engellenen | 60 / 27 | 0 / 0 |
+| Komut başına denetim süresi | 113 µs | 120 µs |
+| 197 KB yanıttan araç çağrısı ayıklama | 1,7–1,9 ms | 1,5–1,6 ms |
+
+Dürüst okuma: daha önce görülmemiş komutlarda beklenecek yakalama oranı 80/80 değil, kör sınamadaki 65/80'e yakın ya da biraz üstüdür.
+
+### Ne değişti
+- `tools/src/guard/shell.rs` (yeni): PowerShell ve cmd metnini çalıştırmadan okur. `paths.rs` (yeni): yolları tek biçime indirir (`..`, kısa ad, `\\localhost\C$`, `/c/`, ortam değişkeni) ve korunacak yerleri tanır. `mod.rs`: kurallar. `ornek_komutlar.json`: kör sınama listesi, yalnızca okunur.
+- `app/src/server/agent_tools_exec.rs`, `tools_dispatch.rs`: Terminator komutları kalkandan geçer.
+- `agent/src/healing/mod.rs`, `stream.rs`: kesik çağrı hata döner; alıntı, yorum, girintili kod atlanır; girinti korunur.
+- `app/src/server/chat/stream_round.rs`: yanıt uzunluk sınırında bittiyse onarılmış son çağrı çalışmaz, modele "daha küçük parçalara böl" denir.
+- `tools/src/hooks.rs`: `PsErrorFilter`. `tools/src/sandbox.rs`: ölü kod ve yalnızca onu sınayan iki test silindi; `git` ve geri alma testleri duruyor.
+
+**Bilerek değişen davranış:** (1) `write_file` `content` olmadan, `edit_file` `new_text` olmadan hata verir; boş metin açıkça `""` yazılmalı. `/api/file` da `content` yoksa 400 döner. (2) Sonu kesik JSON artık onarılıp çalıştırılmıyor; bunu bekleyen eski bir test (`{"path": "C:\\Users\\` ) yeni kurala göre değişti. (3) Windows PowerShell 5.1'de ortasında cmdlet hatası veren betik, çıkış kodu 0 olsa da hata sayılır. Araç şeması ve sistem metni değişmedi.
+
+### Test
+572 geçti, 20 kaldı; kalan liste `main` ile aynı. Clippy temiz. Kalkan, kesik çağrı, alıntı, girinti ve `<think>` düzeltmeleri eski kodda da koşuldu ve eski kodun hatası görüldü. Süzgeç, Terminator ve boş `content` testleri eski kodda ayrıca koşulmadı; yeni işlevleri kullanıyorlar ya da davranış koddan okundu.
+
+### Windows'ta denenecek
+1. Modele günlük iş yaptır: derleme, `git commit`, proje içindeki `build` klasörünü silme. Hiçbiri engellenmemeli.
+2. Modele bir `Remove-Item` komutunu **yalnızca** sahte bir klasörde denet; gerçek klasörle deneme. Kalkanı `/api/hooks/check-shell` ile çalıştırmadan sorabilirsin.
+3. Kısa `max_tokens` ile uzun dosya yazdır: dosya yarım yazılmamalı, model parçalara bölmeli.
+4. PowerShell 5.1 ve 7 ile bilerek hata veren bir komut çalıştır, hata metni okunur mu?
+5. Modele "araç çağrısı nasıl yazılır, örnek ver" de: örnek çalışmamalı.
+
+### Karar vermen gerekenler
+- Gerçek yalıtım (Codex gibi kısıtlı Windows kullanıcısı) ister misin? En büyük eksik bu; yalnız gerçek Windows'ta kurulup sınanabilir.
+- Kalkanın reddettiği komut için "yine de çalıştır" onayı olsun mu? Şu an yalnızca elle yapman isteniyor.
+
+### Çakışabilecek dosyalar
+`app/src/server/agent_tools_exec.rs` ve `tools_dispatch.rs` (14 ile), `chat/stream_round.rs`, `tools_fs.rs`, `workspace_api.rs`.
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
