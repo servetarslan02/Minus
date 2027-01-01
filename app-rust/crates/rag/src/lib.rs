@@ -24,7 +24,7 @@ pub use embeddings::{
     embed_from, embed_query_blocking, embed_query_fast, embed_sources, embed_texts, redact_for_cloud_embedding, test_cloud_embeddings,
     validate_cloud_embed_url, EmbedRole, EmbedSource, Embedded,
 };
-pub use extractors::{decode_text, extract_docx_text, extract_pdf_text_basic, MAX_DOCUMENT_BYTES};
+pub use extractors::{decode_text, extract_docx_text, extract_pdf_pages, extract_pdf_text_basic, MAX_DOCUMENT_BYTES};
 pub use ocr::extract_image_ocr_windows;
 pub use store::{plain_path, Document, Ingested, RagHit, RagStore, WORDS_ONLY};
 pub use sync::{canonicalize_and_validate_sync_root, conversation_path, is_sensitive_filename};

@@ -295,7 +295,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     Err(e) => format!("Görsel okuma hatası ({}): {e}", shown(&abs)),
                 });
             }
-            if ext_lower == "pdf" {
+            if is_document(&abs) {
                 let start_opt = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
                 let end_opt = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
                 return Some(read_pdf_text_with_slice(&abs, start_opt, end_opt));
@@ -1186,41 +1186,32 @@ fn build_edit_not_found_diagnostic(existing: &str, old_text: &str, abs: &Path) -
     msg
 }
 
-
-
-fn extract_pdf_plain_text(abs: &Path) -> Result<String, String> {
-    const PY_SCRIPT: &str = r#"import sys
-try:
-    from pypdf import PdfReader
-except Exception as e:
-    print(f"PYPDF_IMPORT_ERR: {e}", file=sys.stderr)
-    sys.exit(2)
-reader = PdfReader(sys.argv[1])
-out = []
-for idx, page in enumerate(reader.pages, 1):
-    txt = page.extract_text() or ""
-    out.append(f"--- Sayfa {idx} / {len(reader.pages)} ---\n{txt}")
-sys.stdout.write("\n\n".join(out))
-"#;
-    let mut cmd = Command::new("python");
-    cmd.args(["-c", PY_SCRIPT, &abs.to_string_lossy()])
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+/// `read_file` ve `search_files` için PDF (sayfa numaralı) ve Word metni. Uzun belge sayfa sayfa okunurken
+/// ya da art arda aranırken yeniden çözülmesin diye son belgelerin metni bellekte kalır.
+fn document_text(abs: &Path) -> Result<Arc<str>, String> {
+    type Known = (PathBuf, u64, Option<std::time::SystemTime>, Arc<str>);
+    static RECENT: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
+    const KEPT_DOCUMENTS: usize = 40;
+    const KEPT_BYTES: usize = 32 * 1024 * 1024;
+    let meta = fs::metadata(abs).map_err(|e| format!("Okuma hatası ({}): {e}", shown(abs)))?;
+    let (size, changed) = (meta.len(), meta.modified().ok());
+    let recent = || RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((.., text)) = recent().iter().find(|(p, s, t, _)| p == abs && *s == size && *t == changed) {
+        return Ok(text.clone());
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("PDF okuma için Python çalıştırılamadı ({}): {e}", shown(abs)))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("PDF metin çıkarma hatası ({}): {err}", shown(abs)));
+    let word = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx"));
+    let text: Arc<str> = if word { minus_rag::extract_docx_text(abs) } else { minus_rag::extract_pdf_pages(abs) }.map_err(|e| format!("Hata: {e}"))?.into();
+    let mut kept = recent();
+    kept.retain(|(p, ..)| p != abs);
+    kept.push((abs.to_path_buf(), size, changed, text.clone()));
+    while kept.len() > KEPT_DOCUMENTS || (kept.len() > 1 && kept.iter().map(|(.., t)| t.len()).sum::<usize>() > KEPT_BYTES) {
+        kept.remove(0);
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(text)
+}
+
+fn is_document(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf") || e.eq_ignore_ascii_case("docx"))
 }
 
 fn read_pdf_text_with_slice(abs: &Path, start_opt: Option<usize>, end_opt: Option<usize>) -> String {
@@ -1229,24 +1220,24 @@ fn read_pdf_text_with_slice(abs: &Path, start_opt: Option<usize>, end_opt: Optio
         && meta.len() > MAX_PDF_BYTES
     {
         return format!(
-            "Hata: PDF dosyası çok büyük ({:.1} MB > 64 MB sınırı): {}",
+            "Hata: Belge çok büyük ({:.1} MB > 64 MB sınırı): {}",
             (meta.len() as f64) / (1024.0 * 1024.0),
             shown(abs)
         );
     }
-    let text = match extract_pdf_plain_text(abs) {
+    let text = match document_text(abs) {
         Ok(t) => t,
         Err(e) => return e,
     };
     let all_lines: Vec<&str> = text.lines().collect();
     let total_lines = all_lines.len();
     if total_lines == 0 {
-        return format!("[PDF — 0 satır metin çıkarıldı: {}]", shown(abs));
+        return format!("[Belge — 0 satır metin çıkarıldı: {}]", shown(abs));
     }
     let req_s = start_opt.unwrap_or(1).max(1);
     let req_e = end_opt.unwrap_or(total_lines).max(req_s).min(total_lines);
     if req_s > total_lines {
-        return format!("[PDF Satır {req_s}..{req_s} / Toplam {total_lines}]\n(istenen başlangıç satırı PDF sonunu aşıyor)");
+        return format!("[PDF Satır {req_s}..{req_s} / Toplam {total_lines}]\n(istenen başlangıç satırı belgenin sonunu aşıyor)");
     }
     const MAX_READ_CHARS: usize = 64_000;
     let mut out = format!("[PDF Satır {req_s}..{req_e} / Toplam {total_lines}]\n");
@@ -1331,9 +1322,8 @@ fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> Strin
 
     let run = |m: &LineMatcher| -> Result<(String, bool, usize), String> {
         if base.is_file() {
-            let is_pdf = base.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-            let text = if is_pdf {
-                extract_pdf_plain_text(&base)?
+            let text = if is_document(&base) {
+                document_text(&base)?.to_string()
             } else {
                 let bytes = fs::read(&base).map_err(|e| format!("Okuma hatası ({}): {e}", shown(&base)))?;
                 decode_text_bytes(&bytes)
@@ -1349,8 +1339,8 @@ fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> Strin
             }
             return Ok((out, false, 1));
         }
-        if ext.as_deref() == Some("pdf") {
-            return Ok((search_pdfs_in_dir(&workspace, &base, m, context, max_results), false, 0));
+        if let Some(kind @ ("pdf" | "docx")) = ext.as_deref() {
+            return Ok((search_documents_in_dir(&workspace, &base, kind, m, context, max_results), false, 0));
         }
         let r = search_dir(&SearchRequest {
             root: &base,
@@ -1394,31 +1384,70 @@ fn search_files_tool(state: &AppState, sid: Option<&str>, args: &Value) -> Strin
     }
 }
 
-fn search_pdfs_in_dir(
+fn search_documents_in_dir(
     workspace: &Path,
     base: &Path,
+    ext: &str,
     matcher: &minus_tools::search::LineMatcher,
     context: usize,
     max_results: usize,
 ) -> String {
     let listing =
-        minus_tools::search::find_files(base, Path::new(""), "*.pdf", 40, protected_path_filter()).unwrap_or_default();
+        minus_tools::search::find_files(base, Path::new(""), &format!("*.{ext}"), 40, protected_path_filter()).unwrap_or_default();
     let mut out = String::new();
     let mut total = 0usize;
-    for path in listing.lines().filter_map(|l| l.split_once('\t').map(|(p, _)| PathBuf::from(p))) {
+    let paths: Vec<PathBuf> = listing.lines().filter_map(|l| l.split_once('\t').map(|(p, _)| PathBuf::from(p))).collect();
+    // Belgeler dörderli çözülür; metinleri `document_text` belleğinden okunur.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4.min(paths.len()) {
+            scope.spawn(|| {
+                while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = document_text(path);
+                }
+            });
+        }
+    });
+    for path in &paths {
         if total >= max_results {
             break;
         }
-        let Ok(text) = extract_pdf_plain_text(&path) else { continue };
+        let Ok(text) = document_text(path) else { continue };
         let (lines, n) = minus_tools::search::search_text(matcher, &text, context, max_results - total);
         if n > 0 {
             total += n;
             out.push_str(&format!(
                 "{}\n{}\n",
-                minus_tools::search::display_path(&path, workspace),
+                minus_tools::search::display_path(path, workspace),
                 lines.join("\n")
             ));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+
+    #[test]
+    fn documents_are_read_and_searched_without_python() {
+        let (state, dir) = crate::server::tests::make_test_state("belge_oku");
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rag/testdata/rapor.pdf");
+        fs::create_dir_all(dir.join("belgeler")).unwrap();
+        let pdf = dir.join("belgeler").join("ığdır.pdf");
+        fs::copy(sample, &pdf).unwrap();
+        let run = |tool: &str, args: Value| execute_agent_tool(&state, tool, &args).combined;
+        let read = run("read_file", json!({ "path": pdf }));
+        assert!(read.contains("--- Sayfa 1 / ") && read.contains("İstanbul'daki ığdır ve şırnak"), "{read}");
+        let found = run("search_files", json!({ "query": "Kazan", "path": dir.join("belgeler"), "ext": "pdf" }));
+        assert!(found.contains("Kazan") && found.contains("ığdır.pdf"), "{found}");
+        // Dosya değişince eski metin kalmaz.
+        fs::write(&pdf, b"%PDF-1.7\nbozuk").unwrap();
+        assert!(run("read_file", json!({ "path": pdf })).starts_with("Hata"));
+        let word = dir.join("belgeler").join("a.docx");
+        fs::write(&word, b"zip degil").unwrap();
+        assert!(run("read_file", json!({ "path": word })).starts_with("Hata"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
