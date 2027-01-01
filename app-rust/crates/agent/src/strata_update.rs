@@ -566,6 +566,7 @@ fn sync_strata_profile_vision_exe_in_dirs(
                     continue;
                 }
             }
+            let _writing = crate::strata_mgr::profile_write_lock();
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
