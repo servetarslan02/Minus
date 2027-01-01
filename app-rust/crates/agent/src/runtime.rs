@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 static LLAMA_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn rotate_and_create_log(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn rotate_and_create_log(path: &Path) -> std::io::Result<fs::File> {
     if let Ok(meta) = fs::metadata(path)
         && meta.len() > 0
     {
