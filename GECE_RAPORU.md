@@ -10,7 +10,9 @@
 
 ### Windows'ta ilk bakılacaklar
 
-Her dalı ayrı kopyada aç; `data` klasörünün yedeğini al, çünkü 05, 07, 06, 12 ve 25 veritabanlarına yeni sütun ve tablo ekliyor (eski veriler testlerde korundu).
+Adım adım liste ayrı dosyada: `WINDOWS_TEST_LISTESI.md` (sohbette verildi, depoda yok). Kısası:
+
+Her dalı ayrı kopyada aç; `data` klasörünün yedeğini al, çünkü 05, 06, 12 ve 14 veritabanlarına yeni sütun ya da tablo ekliyor (eski veriler testlerde korundu).
 
 1. **Sohbet (`duzeltme-08-sohbet`, `duzeltme-26-arayuz`):** belge ve görselle mesaj gönder, yanıtı yeniden üret, üretirken durdur, uygulamayı kapat aç. Hiçbir mesaj kaybolmamalı.
 2. **Güvenlik (`sistem-11-guvenlik`):** günlük komutlarını modele çalıştır. Gereksiz yere engellenen komut var mı?
@@ -869,7 +871,7 @@ Sıra: 05, 16, 14, 11, 07, 12, 06, 25, 24, 13, ardından `duzeltme-` dalları (0
 | 24 → `app/src/server/bg_jobs.rs` | 12'deki dosyayı al |
 | 13 → `memory/src/lib.rs`, `extras.rs` | `notes_skills`'ten yalnız `load_global_summary` ve `save_global_summary` kalsın, beceriler `skills`'ten, notlar `notes`'tan gelsin |
 | 19, 20, 15-motor, 26 → `app/src/server/tests.rs` sonu | iki tarafın `mod` satırlarını da bırak |
-| 20 → `app/src/v4/extras/workspace_files.rs` | 20'nin `decode_attached_text` satırını al |
+| 20 → `app/src/v4/extras/workspace_files.rs` | yalnız çakışan satırda 20'nin `decode_attached_text` satırını al; 06'nın `decode_text` satırı kalsın |
 
 Dalları tek tek almak da mümkün; yukarıdakiler dışında hiçbir ikili çakışmıyor.
 
