@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+getrandom = "0.4.4"
 minus-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.3"
 
 [lints]
 workspace = true

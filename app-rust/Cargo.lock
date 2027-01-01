@@ -2083,9 +2083,11 @@ dependencies = [
 name = "minus-auth"
 version = "1.1.0"
 dependencies = [
+ "getrandom",
  "minus-core",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
