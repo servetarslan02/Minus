@@ -860,6 +860,9 @@ pub(crate) fn collect_markdown_image_paths(text: &str, allowed_roots: &[PathBuf]
         if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
             continue;
         }
+        if crate::server::tools_fs::is_forbidden_path_form(&pb) {
+            continue;
+        }
         let Ok(sym_meta) = std::fs::symlink_metadata(&pb) else { continue; };
         if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
             continue;

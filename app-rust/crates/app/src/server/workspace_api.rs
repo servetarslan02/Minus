@@ -51,6 +51,9 @@ fn split_allowed_path(raw: &str, root: &Path) -> Option<(PathBuf, String)> {
     if !Path::new(cleaned).is_absolute() {
         return Some((root.to_path_buf(), cleaned.to_string()));
     }
+    if tools_fs::is_forbidden_path_form(Path::new(cleaned)) {
+        return None;
+    }
     let canon = std::fs::canonicalize(cleaned).ok()?;
     [root.to_path_buf(), minus_core::minus_temp_dir().join("drops")]
         .iter()

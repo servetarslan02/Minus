@@ -1,10 +1,12 @@
 use super::*;
 
-pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
-    use std::path::Component;
+/// Diske ya da ağa dokunmadan, yalnız yazılışına bakarak: ağ yolu, aygıt yolu, sürücü-göreli yol ya da gizli akış mı?
+/// Ağ yolunda "dosya var mı" diye sormak bile Windows'un o sunucuya oturum bilgisiyle bağlanmasına yeter; bu yüzden
+/// dışarıdan gelen yola bakmadan önce çağrılır.
+pub(crate) fn is_forbidden_path_form(path: &Path) -> bool {
     let raw = path.to_string_lossy().replace('/', "\\");
     // Aygıt yolları (`\\.\`), UNC ağ yolları (`\\server\...`) ve sürücü-göreli yollar (`C:foo`) engellenir.
-    if raw.starts_with("\\\\.\\") || (raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\")) {
+    if raw.starts_with("\\\\.\\") || raw.starts_with("\\??\\") || (raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\")) {
         return true;
     }
     let raw_no_verbatim = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
@@ -22,10 +24,15 @@ pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
     } else {
         raw_no_verbatim
     };
-    if colon_check.contains(':') {
+    colon_check.contains(':')
+}
+
+pub(crate) fn is_protected_windows_path(path: &Path) -> bool {
+    use std::path::Component;
+    if is_forbidden_path_form(path) {
         return true;
     }
-
+    let raw = path.to_string_lossy().replace('/', "\\");
     let raw_low = raw.to_ascii_lowercase();
     if raw_low == "\\etc\\shadow"
         || raw_low.starts_with("\\etc\\shadow\\")

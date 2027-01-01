@@ -4,8 +4,8 @@
 //! `part` bir 3B modelin yanındaki dosyayı (doku, `.bin`, `.mtl`) verir, `info=1` yalnız bilgisini, `download=1` indirilecek
 //! hâlini döndürür. `/api/local-image` aynı ucun yalnız resim veren hâlidir.
 
-use super::workspace_api::{has_symlink_component, is_sensitive_filename, is_under_allowed_workspace_roots};
-use super::tools_fs::{is_protected_windows_path, sandbox_category_for_file};
+use super::workspace_api::{is_sensitive_filename, is_under_allowed_workspace_roots};
+use super::tools_fs::{is_forbidden_path_form, is_protected_windows_path, sandbox_category_for_file};
 use super::*;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
@@ -133,6 +133,10 @@ pub(super) fn locate(root: &Path, sid: Option<&str>, raw: &str) -> Result<PathBu
         return Err(refuse(StatusCode::BAD_REQUEST, "Dosya yolu boş."));
     }
     let given = PathBuf::from(cleaned);
+    let protected = || refuse(StatusCode::FORBIDDEN, "Korunan bir dosya; burada gösterilmez.");
+    if is_forbidden_path_form(&given) {
+        return Err(protected());
+    }
     let mut candidates = Vec::new();
     if given.is_absolute() {
         candidates.push(given);
@@ -146,11 +150,17 @@ pub(super) fn locate(root: &Path, sid: Option<&str>, raw: &str) -> Result<PathBu
         }
         candidates.push(root.join(&given));
     }
-    let target = candidates.iter().find(|p| p.is_file()).or(candidates.last()).cloned().unwrap_or_default();
-    if is_protected_windows_path(&target) || is_sensitive_filename(&target) {
-        return Err(refuse(StatusCode::FORBIDDEN, "Korunan bir dosya; burada gösterilmez."));
+    // Bağın ucu da ağda olabilir: yol, üstünde bağ olmadığı görülmeden açılmaz.
+    let linked = |p: &Path| {
+        let above: Vec<&Path> = p.ancestors().take_while(|a| *a != root).collect();
+        above.iter().rev().any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
+    };
+    let target = candidates.iter().find(|p| linked(p) || p.is_file()).or(candidates.last()).cloned().unwrap_or_default();
+    let on_link = linked(&target);
+    if !on_link && is_protected_windows_path(&target) || is_sensitive_filename(&target) {
+        return Err(protected());
     }
-    if has_symlink_component(&target, Some(root)) {
+    if on_link {
         return Err(refuse(StatusCode::FORBIDDEN, "Sembolik bağ üzerinden dosya gösterilmez."));
     }
     let Ok(canon) = std::fs::canonicalize(&target) else {

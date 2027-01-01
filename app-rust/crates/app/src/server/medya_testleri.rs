@@ -146,3 +146,44 @@ async fn only_harmless_files_open_outside_and_only_from_this_pc() {
     assert!(ask("medya/yok.pdf".into()).send().await.unwrap().status().is_client_error());
     assert_eq!(super::media_api::LAUNCHED.lock().unwrap().len(), before);
 }
+
+const NETWORK: &str = "203.0.113.9";
+
+/// Ağ yolu hangi yazılışla gelirse gelsin açılmadan geri çevrilir. Testin adı `WINEDEBUG=+file` iziyle birlikte
+/// koşulduğunda izde sunucunun adresi hiç geçmemelidir (`KURULUM.md`, medya raporu).
+#[tokio::test]
+async fn a_network_path_is_refused_without_being_opened() {
+    let site = Site::start("ag_yolu").await;
+    let paths = [
+        format!(r"\\{NETWORK}\p\a.png"),
+        format!("//{NETWORK}/p/a.png"),
+        format!(r"\/{NETWORK}\p/a.png"),
+        format!(r"\\?\UNC\{NETWORK}\p\a.png"),
+        format!("//?/unc/{NETWORK}/p/a.png"),
+        format!(r"\??\UNC\{NETWORK}\p\a.png"),
+        format!(r"\\.\UNC\{NETWORK}\p\a.png"),
+        format!(r"\\?\GLOBALROOT\Device\Mup\{NETWORK}\p\a.png"),
+        format!(r"\\{NETWORK}@80\DavWWWRoot\a.png"),
+        format!(r"file:\\{NETWORK}\p\a.png"),
+        format!(r"file:///\\{NETWORK}\p\a.png"),
+    ];
+    for path in &paths {
+        for sid in [None, Some("s1")] {
+            let (code, _) = media_api::locate(&site.root, sid, path).expect_err(path);
+            assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+        }
+        let text = Client::new().get(format!("{}/api/file", site.base)).query(&[("path", path)]).send().await.unwrap();
+        assert!(!text.status().is_success(), "{path}");
+        let mut images = Vec::new();
+        chat::tool_runner::collect_markdown_image_paths(&format!("![a]({path})"), std::slice::from_ref(&site.root), &mut images);
+        assert!(images.is_empty());
+    }
+    // `file://sunucu/…` ağ yoluna çevrilmez, olmayan göreli dosya sayılır.
+    for path in [format!("file://{NETWORK}/p/a.png"), format!("file:////{NETWORK}/p/a.png")] {
+        assert_eq!(media_api::locate(&site.root, None, &path).unwrap_err().0, Code::NOT_FOUND, "{path}");
+    }
+    let here = site.write("calismalar/a.png", b"x").replace('/', r"\");
+    for path in [here.clone(), format!(r"\\?\{here}"), here.replace('\\', "/"), format!("file:///{}", here.replace('\\', "/"))] {
+        assert!(media_api::locate(&site.root, None, &path).is_ok(), "{path}");
+    }
+}
